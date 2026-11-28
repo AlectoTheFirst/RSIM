@@ -13,9 +13,9 @@ use rsim_routing::Platform;
 use rsim_routing::bgp::{
     AdminValue, Asn, BgpInput, BgpOrigin, BgpProcess, BgpResult, Clause, ConvergenceKind,
     ExtCommunity, Family, IgpRoute, IgpSource, IgpView, Leaked, LocalOrigin, MatchTerm,
-    OspfRouteType, PolicyBody, PrefixList, RedistSource, Redistribution, Resolution, RouteAt,
-    RouteDistinguisher, RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind,
-    compute, install_candidates, overlay_candidates,
+    OspfRouteType, PolicyBody, PrefixList, Reason, RedistSource, Redistribution, Resolution,
+    RouteAt, RouteDistinguisher, RouteKey, RoutePolicy, RouteState, Session, SessionEnd,
+    SessionKind, compute, install_candidates, overlay_candidates,
 };
 use rsim_routing::rounds::{self, Rounds};
 
@@ -180,6 +180,23 @@ fn ios_xe_offers_only_internal_ospf_routes_and_a_match_clause_or_ios_xr_offers_e
     // Another OSPF process is not redistributed.
     lab.proc("r1").redistributions[0].source = RedistSource::Ospf(Some("2".into()));
     assert!(state(&lab.run(), "r1", "10.1.0.0/24").is_none());
+}
+
+#[test]
+fn an_ospf_route_with_no_known_process_or_type_is_unknown_for_each_ospf_statement() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.proc("r1").redistributions = vec![redistribute(RedistSource::Ospf(Some("1".into())), None)];
+    let mut r = route("r1", "default", "10.4.0.0/24", IgpSource::OspfNotKnown, 0);
+    r.unknown = Some("ospfv2 database gap: an external LSA is left out".to_string());
+    lab.input.igp_routes = vec![r];
+    let out = lab.run();
+    let Some(RouteState::Unknown(u)) = state(&out, "r1", "10.4.0.0/24") else {
+        panic!("{:?}", out.routes);
+    };
+    assert_eq!(u.reason, Reason::RedistributedRouteNotKnown);
+    lab.proc("r1").redistributions[0].source = RedistSource::Connected;
+    assert!(state(&lab.run(), "r1", "10.4.0.0/24").is_none());
 }
 
 #[test]

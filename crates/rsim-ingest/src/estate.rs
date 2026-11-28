@@ -1862,6 +1862,7 @@ fn igp_tables(
         .map(|(vrf, fib)| {
             let routes = crate::ospf::routes::OspfRoutes::of(ospf, &vrf, platform);
             let mut incomplete = BTreeMap::new();
+            let mut gap_prefixes = BTreeMap::new();
             for (v4, version) in [(true, Version::V2), (false, Version::V3)] {
                 let runs = input.is_some_and(|i| {
                     i.config
@@ -1869,9 +1870,13 @@ fn igp_tables(
                         .iter()
                         .any(|p| p.vrf == vrf && p.version == version)
                 });
-                if let Some(why) = runs.then(|| routes.incomplete(version)).flatten() {
+                if !runs {
+                    continue;
+                }
+                if let Some(why) = routes.incomplete(version) {
                     incomplete.insert(v4, why);
                 }
+                gap_prefixes.extend(routes.gap_prefixes(version));
             }
             let mut t = crate::bgp_build::IgpTable::new(
                 fib.cands,
@@ -1881,6 +1886,7 @@ fn igp_tables(
             t.ospf = routes.metrics().into_iter().collect();
             t.ospf_types = routes.route_types().into_iter().collect();
             t.incomplete = incomplete;
+            t.gap_prefixes = gap_prefixes;
             (vrf, t)
         })
         .collect()

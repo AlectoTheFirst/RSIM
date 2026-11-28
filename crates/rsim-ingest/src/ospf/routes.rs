@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use rsim_core::Prefix;
 use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
 use rsim_routing::bgp::OspfRouteType;
-use rsim_routing::ospf::{Calculation, LsaType, OspfProfile, PathType, Version, compute};
+use rsim_routing::ospf::{Calculation, GapReach, LsaType, OspfProfile, PathType, Version, compute};
 use rsim_routing::{Candidate, Platform};
 
 use super::DeviceOspf;
@@ -183,16 +183,35 @@ impl OspfRoutes {
     }
 
     /// The reason why the version `v` is not computed in full: the version
-    /// is not computed, or a calculation has a gap. `None` when it is.
+    /// is not computed, or a calculation has a gap that can reach any
+    /// prefix. `None` when it is.
     pub fn incomplete(&self, v: Version) -> Option<String> {
         match self.by_version.get(&v)? {
             Err(why) => Some(why.clone()),
             Ok(calcs) => calcs.iter().find_map(|c| {
                 c.gaps
-                    .first()
+                    .iter()
+                    .find(|g| !matches!(g.reach, GapReach::Prefixes(_)))
                     .map(|g| format!("{} database gap: {}", v.name(), g.detail))
             }),
         }
+    }
+
+    /// Each prefix that a gap of a calculation of the version `v` reaches
+    /// alone (`GapReach::Prefixes`), with the reason of its first gap.
+    pub fn gap_prefixes(&self, v: Version) -> BTreeMap<Prefix, String> {
+        let mut out = BTreeMap::new();
+        if let Some(Ok(calcs)) = self.by_version.get(&v) {
+            for g in calcs.iter().flat_map(|c| &c.gaps) {
+                if let GapReach::Prefixes(list) = &g.reach {
+                    for p in list {
+                        out.entry(*p)
+                            .or_insert_with(|| format!("{} database gap: {}", v.name(), g.detail));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// The guard class of a collected OSPF route of `prefix`. It is not

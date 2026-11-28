@@ -34,6 +34,8 @@ pub enum IgpSource {
         process: String,
         route_type: OspfRouteType,
     },
+    /// An OSPF route whose process or route type is not known.
+    OspfNotKnown,
 }
 
 /// An installed route of the route table of a VRF from a protocol other
@@ -72,6 +74,7 @@ fn takes(r: &Redistribution, source: &IgpSource, internal_only: bool) -> bool {
                     None => !internal_only || *route_type == OspfRouteType::Internal,
                 }
         }
+        (RedistSource::Ospf(_), IgpSource::OspfNotKnown) => true,
         _ => false,
     }
 }

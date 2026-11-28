@@ -41,9 +41,9 @@ use rsim_functions::{Fib, Route, RouteKind, RouteProtocol};
 use rsim_guard::Class;
 use rsim_routing::bgp::{
     AsPath, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence, DEFAULT_VRF as ROUTING_DEFAULT,
-    Event, Family, IgpRoute, IgpSource, IgpView, LocalOrigin, OspfRouteType, OverlayCandidate,
-    Peer, Resolution, RouteAt, RouteKey, RouteState, Seed, Session, SessionEnd, SessionKind,
-    install_candidates, overlay_candidates,
+    Event, Family, IgpRoute, IgpSource, IgpView, LocalOrigin, OverlayCandidate, Peer, Resolution,
+    RouteAt, RouteKey, RouteState, Seed, Session, SessionEnd, SessionKind, install_candidates,
+    overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -84,6 +84,10 @@ pub struct IgpTable {
     /// The reason of each family, `true` for IPv4, whose OSPF version runs
     /// in the VRF and is not computed in full.
     pub incomplete: BTreeMap<bool, String>,
+    /// The prefixes that an OSPF gap of a version that runs in the VRF
+    /// reaches alone, with the reason. A route of such a prefix can be
+    /// missing from `cands`.
+    pub gap_prefixes: BTreeMap<Prefix, String>,
     /// The process and the route type of each computed OSPF route, or the
     /// reason why the route is unknown.
     pub ospf_types: BTreeMap<Prefix, crate::ospf::routes::RouteType>,
@@ -147,9 +151,12 @@ impl IgpTable {
 
     /// The resolution of `addr`. A connected or a local route gives the
     /// cost 0. With the OSPF of the family not computed in full, each other
-    /// lookup is unknown. A static route gives the cost 0 and an OSPF route
-    /// its metric. Each other route, an unknown route and no route give an
-    /// unknown resolution.
+    /// lookup is unknown. A prefix of `gap_prefixes` that holds `addr` and
+    /// is longer than the route of the lookup, or of the same length as a
+    /// route other than a static or an OSPF route, makes the lookup unknown.
+    /// A static route gives the cost 0 and an OSPF route its metric. Each
+    /// other route, an unknown route and no route give an unknown
+    /// resolution.
     pub fn resolve(&self, addr: IpAddr) -> Resolution {
         let found = self.lookup(addr);
         if let Some((_, r)) = found
@@ -160,6 +167,23 @@ impl IgpTable {
         }
         if let Some(why) = self.incomplete.get(&addr.is_ipv4()) {
             return Resolution::Unknown(why.clone());
+        }
+        let hidden = self.gap_prefixes.iter().find(|(g, _)| {
+            g.contains(addr)
+                && match found {
+                    None => true,
+                    Some((p, r)) => {
+                        g.len() > p.len()
+                            || (g.len() == p.len()
+                                && !matches!(
+                                    r.kind,
+                                    RouteKind::Static | RouteKind::Learned(RouteProtocol::Ospf)
+                                ))
+                    }
+                }
+        });
+        if let Some((g, why)) = hidden {
+            return Resolution::Unknown(format!("route {g} unknown: {why}"));
         }
         let Some((p, r)) = found else {
             return Resolution::Unknown("no computed route".to_string());
@@ -182,7 +206,8 @@ impl IgpTable {
 
     /// Whether the routes of the candidates alone hold a route of `prefix`.
     /// With the OSPF of the family not computed in full, only a connected or
-    /// a local route gives an answer.
+    /// a local route gives an answer. A prefix of `gap_prefixes` with no
+    /// route gives no answer.
     pub fn has_route(&self, prefix: Prefix) -> Option<bool> {
         let r = self.plain.get(&prefix);
         if let Some(r) = r
@@ -197,6 +222,7 @@ impl IgpTable {
         match r {
             Some(r) if unknown_route(r) => None,
             Some(_) => Some(true),
+            None if self.gap_prefixes.contains_key(&prefix) => None,
             None => Some(false),
         }
     }
@@ -481,13 +507,7 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
                 ),
                 Some(Err(why)) => {
                     unknown.get_or_insert_with(|| why.clone());
-                    (
-                        IgpSource::Ospf {
-                            process: String::new(),
-                            route_type: OspfRouteType::Internal,
-                        },
-                        metric,
-                    )
+                    (IgpSource::OspfNotKnown, metric)
                 }
                 None => return None,
             }
@@ -922,6 +942,24 @@ pub fn build(
                 }
                 igp_routes.push(route);
             }
+        }
+        // A prefix that an OSPF gap reaches alone and that has no installed
+        // route can have an OSPF route that the view does not hold.
+        for (prefix, why) in &t.gap_prefixes {
+            if t.plain.contains_key(prefix) || held.is_some_and(|h| h.routes.contains_key(prefix)) {
+                continue;
+            }
+            igp_routes.push(IgpRoute {
+                device: p.device.clone(),
+                vrf: p.vrf.clone(),
+                prefix: *prefix,
+                source: IgpSource::OspfNotKnown,
+                metric: 0,
+                tag: None,
+                next_hop: None,
+                unknown: Some(why.clone()),
+                spans: Vec::new(),
+            });
         }
     }
     let input = BgpInput {
@@ -1363,6 +1401,26 @@ mod tests {
         assert_eq!(t.has_route(pfx("10.0.0.0/16")), None);
         assert_eq!(t.has_route(pfx("10.9.0.0/16")), None);
         assert_eq!(t.has_route(pfx("192.0.2.0/30")), Some(true));
+    }
+
+    #[test]
+    fn a_gap_of_known_prefixes_makes_only_the_lookups_of_those_prefixes_unknown() {
+        let cands = vec![
+            connected("192.0.2.0/30", "eth1"),
+            ospf("10.0.0.0/16", "192.0.2.2"),
+        ];
+        let mut t = view(cands, &[("10.0.0.0/16", 20)], &[]);
+        let why = "ospfv2 database gap: an external LSA is left out";
+        t.gap_prefixes.insert(pfx("10.0.5.0/24"), why.to_string());
+        assert_eq!(t.resolve(ip("10.0.1.1")), Resolution::Resolved { cost: 20 });
+        assert_eq!(
+            t.resolve(ip("10.0.5.1")),
+            Resolution::Unknown(format!("route 10.0.5.0/24 unknown: {why}"))
+        );
+        assert_eq!(t.resolve(ip("192.0.2.2")), Resolution::Resolved { cost: 0 });
+        assert_eq!(t.has_route(pfx("10.0.0.0/16")), Some(true));
+        assert_eq!(t.has_route(pfx("10.0.5.0/24")), None);
+        assert_eq!(t.has_route(pfx("10.0.6.0/24")), Some(false));
     }
 
     #[test]
