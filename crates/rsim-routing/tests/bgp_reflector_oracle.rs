@@ -263,7 +263,7 @@ fn enumerate(lab: &Lab, sessions: &[(usize, usize)]) -> Option<usize> {
 
 #[test]
 fn the_result_of_each_reflector_instance_agrees_with_the_enumeration() {
-    let mut rng = Rng(0x5eed_0f_0123);
+    let mut rng = Rng(0x5e_ed0f_0123);
     let mut checked = 0;
     let mut unique = 0;
     for case in 0..120 {
