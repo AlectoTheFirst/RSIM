@@ -13,9 +13,9 @@ use rsim_routing::Platform;
 use rsim_routing::bgp::{
     AdminValue, Asn, BgpInput, BgpOrigin, BgpProcess, BgpResult, Clause, ConvergenceKind,
     ExtCommunity, Family, IgpRoute, IgpSource, IgpView, Leaked, LocalOrigin, MatchTerm,
-    OspfRouteType, PolicyBody, PrefixList, Reason, RedistSource, Redistribution, Resolution,
-    RouteAt, RouteDistinguisher, RouteKey, RoutePolicy, RouteState, Session, SessionEnd,
-    SessionKind, compute, install_candidates, overlay_candidates,
+    OspfRouteType, PolicyBody, PrefixList, RedistSource, Redistribution, Resolution, RouteAt,
+    RouteDistinguisher, RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind,
+    compute, install_candidates, overlay_candidates,
 };
 use rsim_routing::rounds::{self, Rounds};
 
@@ -194,7 +194,10 @@ fn an_ospf_route_with_no_known_process_or_type_is_unknown_for_each_ospf_statemen
     let Some(RouteState::Unknown(u)) = state(&out, "r1", "10.4.0.0/24") else {
         panic!("{:?}", out.routes);
     };
-    assert_eq!(u.reason, Reason::RedistributedRouteNotKnown);
+    assert!(
+        u.to_string().contains("redistributed route not known"),
+        "{u}"
+    );
     lab.proc("r1").redistributions[0].source = RedistSource::Connected;
     assert!(state(&lab.run(), "r1", "10.4.0.0/24").is_none());
 }

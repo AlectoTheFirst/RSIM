@@ -153,7 +153,7 @@ impl IgpTable {
     /// cost 0. With the OSPF of the family not computed in full, each other
     /// lookup is unknown. A prefix of `gap_prefixes` that holds `addr` and
     /// is longer than the route of the lookup, or of the same length as a
-    /// route other than a static or an OSPF route, makes the lookup unknown.
+    /// route other than an OSPF route, makes the lookup unknown.
     /// A static route gives the cost 0 and an OSPF route its metric. Each
     /// other route, an unknown route and no route give an unknown
     /// resolution.
@@ -175,10 +175,7 @@ impl IgpTable {
                     Some((p, r)) => {
                         g.len() > p.len()
                             || (g.len() == p.len()
-                                && !matches!(
-                                    r.kind,
-                                    RouteKind::Static | RouteKind::Learned(RouteProtocol::Ospf)
-                                ))
+                                && r.kind != RouteKind::Learned(RouteProtocol::Ospf))
                     }
                 }
         });
@@ -939,6 +936,13 @@ pub fn build(
                     route.unknown.get_or_insert_with(|| {
                         "the bgp route of the round before is unknown".to_string()
                     });
+                }
+                // An OSPF route that the view does not hold can replace a
+                // static route of the prefix.
+                if r.kind == RouteKind::Static
+                    && let Some(why) = t.gap_prefixes.get(prefix)
+                {
+                    route.unknown.get_or_insert_with(|| why.clone());
                 }
                 igp_routes.push(route);
             }
