@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use bgp_common::*;
 use rsim_routing::Platform;
-use rsim_routing::bgp::converge::{NOT_CHECKED, NOT_SAFE};
-use rsim_routing::bgp::{Asn, BgpResult, Convergence, Event, Reason, RouteState};
+use rsim_routing::bgp::converge::{NOT_CHECKED, NOT_SAFE, compute_with_limit};
+use rsim_routing::bgp::{Asn, BgpResult, Convergence, Event, Method, Reason, RouteState};
 
 fn spp(perm: &[&[&[usize]]]) -> Spp {
     let mut p = vec![Vec::new()];
@@ -442,12 +442,10 @@ fn generated_instances_give_the_stable_assignments_of_the_definition() {
                 let Convergence::MultipleStableOutcomes { outcomes } = conv else {
                     panic!("case {case} {s:?}: {conv:?}");
                 };
-                // The search stops at the second distinct outcome, so the
-                // result holds 2 distinct stable outcomes of the enumeration.
                 let got: BTreeSet<_> = outcomes.iter().map(|o| spp_paths(&s, &o.routes)).collect();
-                assert_eq!(got.len(), 2, "case {case}");
+                assert_eq!(got.len(), outcomes.len(), "case {case}");
                 let want: BTreeSet<_> = stable.iter().cloned().collect();
-                assert!(got.is_subset(&want), "case {case} {s:?}");
+                assert_eq!(got, want, "case {case} {s:?}");
             }
         }
         if let Convergence::Converged { .. } = conv
@@ -621,6 +619,46 @@ fn a_med_cycle_with_no_deterministic_med_has_one_outcome_for_each_order_winner()
     assert!(matches!(
         state(&r, "r1", SPP_PREFIX),
         Some(RouteState::Unknown(u)) if u.reason == Reason::MultipleStableOutcomes
+    ));
+    assert!(r.affected.contains(&key(SPP_PREFIX)));
+}
+
+#[test]
+fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
+    let lab = med_cycle(None);
+    let full = lab.run();
+    assert!(
+        full.groups[0]
+            .parts
+            .iter()
+            .any(|p| p.method == Method::CompleteSearch && p.steps > 1),
+        "{:?}",
+        full.groups[0].parts
+    );
+
+    let r = compute_with_limit(&lab.input, &lab.igp, 1).unwrap();
+    let Convergence::Unknown { reason } = only_group(&r) else {
+        panic!("{:?}", r.groups[0].convergence);
+    };
+    let limited: Vec<_> = r.groups[0]
+        .parts
+        .iter()
+        .filter(|p| p.method == Method::StepLimit)
+        .collect();
+    assert_eq!(limited.len(), 1, "{:?}", r.groups[0].parts);
+    let part = limited[0];
+    assert_eq!(part.steps, 1);
+    let text = format!(
+        "the search of the component of {} variables with the prefixes {SPP_PREFIX} ends at the \
+         limit of 1 steps after 1 steps",
+        part.variables
+    );
+    assert_eq!(reason.reason, Reason::ConvergenceNotDetermined);
+    assert_eq!(reason.details, BTreeSet::from([text.clone()]));
+    assert!(matches!(
+        state(&r, "r1", SPP_PREFIX),
+        Some(RouteState::Unknown(u))
+            if u.reason == Reason::ConvergenceNotDetermined && u.details.contains(&text)
     ));
     assert!(r.affected.contains(&key(SPP_PREFIX)));
 }

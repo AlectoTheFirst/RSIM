@@ -31,7 +31,8 @@
 //!    or a seed, and the stable assignments are the combinations of the
 //!    components. A variable has an unknown source only when it can be
 //!    unknown, and a check does not wait for a link or a leak that gives no
-//!    path for each possible value of its source. The search has no bound.
+//!    path for each possible value of its source. The search of a component
+//!    stops after `limit` steps. A step is one node of the walk.
 //! 4. 2 stable assignments are distinct when they differ in the paths that
 //!    a variable installs or in a path that a variable sends. 0 distinct
 //!    outcomes give `NoConvergence` with the cycle of the forward pass, and
@@ -46,6 +47,10 @@
 //!    and the routes of the group are unknown.
 //!    0 outcomes with a fixed point of the forward pass give the result
 //!    `Unknown` with the reason "internal error".
+//! 5. A component whose search stops at the limit gives the result
+//!    `Unknown` with the reason "convergence not determined", the count of
+//!    variables and the prefixes of the component, the limit and the steps.
+//!    It never gives one of the 3 results.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +76,9 @@ pub const NOT_SAFE: &str = "not safe under all timings";
 /// The note of a group with one stable outcome of the search, a fixed point
 /// of the forward pass and no dispute wheel.
 pub const NOT_CHECKED: &str = "safety under all timings not checked";
+
+/// The steps of the search of one component in [`compute`].
+pub const SEARCH_STEP_LIMIT: usize = 1_000_000;
 
 /// A route key at a process.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -183,9 +191,11 @@ pub enum Method {
     /// The search walks each assignment of the variables that the check
     /// does not fix and finds each stable outcome.
     CompleteSearch,
-    /// The search stops at the second distinct stable outcome, so the
-    /// component has more than 1.
-    SecondOutcome,
+    /// The search stops at the step limit.
+    StepLimit,
+    /// Each variable has 1 possible value, so the component has exactly 1
+    /// stable outcome.
+    OneValue,
 }
 
 impl Method {
@@ -193,7 +203,8 @@ impl Method {
         match self {
             Method::UniquenessCheck => "uniqueness check",
             Method::CompleteSearch => "complete search",
-            Method::SecondOutcome => "search to the second stable outcome",
+            Method::StepLimit => "search to the step limit",
+            Method::OneValue => "one possible value of each variable",
         }
     }
 }
@@ -207,7 +218,7 @@ pub struct PartResult {
     pub method: Method,
     /// The nodes that the search walks.
     pub steps: usize,
-    /// The count of distinct stable outcomes: 0, 1, or 2 for 2 or more.
+    /// The count of distinct stable outcomes that the search finds.
     pub outcomes: usize,
     pub convergence: ConvergenceKind,
 }
@@ -369,7 +380,7 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
 /// The forward pass: the fixed point, or the cycle states with the first
 /// round of the cycle, and the number of rounds.
 enum Forward {
-    Fixed(Vec<BestPath>),
+    Fixed,
     Cycle {
         first_round: usize,
         states: Vec<Vec<BestPath>>,
@@ -408,7 +419,7 @@ fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, u
         lam += 1;
     }
     if lam == 1 {
-        return (Forward::Fixed(hare), rounds);
+        return (Forward::Fixed, rounds);
     }
     let mut t = x0.clone();
     let mut h = x0;
@@ -1038,23 +1049,28 @@ fn unknowable(
     }
 }
 
-/// The best paths of each stable assignment, in the order of the search.
-/// The options of a variable are no path, and with a possible candidate of
-/// the domains `dom` each source of a possible candidate and, for a
-/// variable of [`unknowable`], an unknown selection.
 /// The result of the search of one component.
 struct Searched {
-    /// The stable assignments with distinct outcomes, at most 2.
+    /// The stable assignments with distinct outcomes, in the order of the
+    /// search.
     distinct: Vec<Vec<BestPath>>,
     steps: usize,
-    /// True if the search stops at the second distinct outcome.
-    stopped: bool,
+    /// True if the search stops at the step limit.
+    limited: bool,
 }
 
 /// The stable assignments of the free variables of `fixed`, which are one
 /// component, with distinct outcomes over the variables of the component.
-/// The search stops at the second distinct outcome.
-fn search(g: &Group<'_, '_>, fixed: &[Option<BestPath>], dom: &[BTreeSet<BestPath>]) -> Searched {
+/// The options of a variable are no path, and with a possible candidate of
+/// the domains `dom` each source of a possible candidate and, for a
+/// variable of [`unknowable`], an unknown selection. The search stops after
+/// `limit` steps.
+fn search(
+    g: &Group<'_, '_>,
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    limit: usize,
+) -> Searched {
     let n = g.vars.len();
     let free = search_order(g, fixed);
     // A link or a leak whose source gives no path for each value of its
@@ -1133,12 +1149,15 @@ fn search(g: &Group<'_, '_>, fixed: &[Option<BestPath>], dom: &[BTreeSet<BestPat
         domains: &'w [Vec<Assign>],
         silent: &'w BTreeSet<(usize, Source)>,
         distinct: Vec<Vec<BestPath>>,
-        keys: Vec<Vec<(Option<BTreeSet<BgpPath>>, Vec<BestPath>)>>,
+        keys: Vec<OutcomeKey>,
         steps: usize,
+        limit: usize,
+        limited: bool,
     }
     impl Walk<'_, '_, '_, '_> {
         fn walk(&mut self, depth: usize, assign: &mut Vec<Option<Assign>>) {
-            if self.distinct.len() >= 2 {
+            if self.steps >= self.limit {
+                self.limited = true;
                 return;
             }
             self.steps += 1;
@@ -1193,20 +1212,33 @@ fn search(g: &Group<'_, '_>, fixed: &[Option<BestPath>], dom: &[BTreeSet<BestPat
         distinct: Vec::new(),
         keys: Vec::new(),
         steps: 0,
+        limit,
+        limited: false,
     };
     let mut assign: Vec<Option<Assign>> = vec![None; n];
     w.walk(0, &mut assign);
     Searched {
-        stopped: w.distinct.len() >= 2,
         distinct: w.distinct,
         steps: w.steps,
+        limited: w.limited,
     }
+}
+
+/// The method, the steps, the count of distinct outcomes and the stop at
+/// the step limit of the search of one component of a group.
+#[derive(Clone, Copy)]
+struct Searching {
+    method: Method,
+    steps: usize,
+    outcomes: usize,
+    limited: bool,
 }
 
 fn run_group(
     net: &Net<'_>,
     gi: usize,
     keys: &BTreeSet<RouteKey>,
+    limit: usize,
     events: &mut Vec<Event>,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let g = Group::new(net, keys);
@@ -1219,8 +1251,20 @@ fn run_group(
     let parts = components(&g, &vec![None; n]);
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
     let mut wheel = None;
+    let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
     for part in &parts {
-        if !strict(&g, &dom, part) {
+        let checked = strict(&g, &dom, part);
+        searched.push(Searching {
+            method: if checked {
+                Method::UniquenessCheck
+            } else {
+                Method::OneValue
+            },
+            steps: 0,
+            outcomes: 1,
+            limited: false,
+        });
+        if !checked {
             continue;
         }
         let mut active = vec![false; n];
@@ -1245,21 +1289,21 @@ fn run_group(
     // The search of the variables that the check does not fix, for each
     // component of them alone, with the free variables of the other
     // components at no path. The candidates of a variable read only the
-    // variables of its component.
-    let mut picks: Vec<BestPath> = fixed
+    // variables of its component, so the stable assignments are the
+    // combinations of the outcomes of the components.
+    let base: Vec<BestPath> = fixed
         .iter()
         .map(|f| f.clone().unwrap_or(BestPath::None))
         .collect();
-    let mut alternative: Option<Vec<BestPath>> = None;
+    let mut picks = base.clone();
     let subs = components(&g, &fixed);
-    let mut searched: Vec<(Method, usize, usize)> =
-        vec![(Method::UniquenessCheck, 0, 1); parts.len()];
     let mut part_of = vec![0; n];
     for (pi, part) in parts.iter().enumerate() {
         for &v in part {
             part_of[v] = pi;
         }
     }
+    let mut found: Vec<Vec<Vec<BestPath>>> = Vec::with_capacity(subs.len());
     for sub in &subs {
         let mut inside = vec![false; n];
         for &v in sub {
@@ -1273,41 +1317,33 @@ fn run_group(
                 f => f.clone(),
             })
             .collect();
-        let r = search(&g, &local, &dom);
-        let entry = &mut searched[part_of[sub[0]]];
-        entry.1 += r.steps;
-        if entry.0 == Method::UniquenessCheck {
-            entry.0 = Method::CompleteSearch;
-        }
-        if r.stopped {
-            entry.0 = Method::SecondOutcome;
-        }
-        match r.distinct.len() {
-            0 => entry.2 = 0,
-            k => {
-                for &v in sub {
-                    picks[v] = r.distinct[0][v].clone();
-                }
-                if k >= 2 {
-                    if entry.2 != 0 {
-                        entry.2 = 2;
-                    }
-                    if alternative.is_none() {
-                        let mut alt = picks.clone();
-                        for &v in sub {
-                            alt[v] = r.distinct[1][v].clone();
-                        }
-                        alternative = Some(alt);
-                    }
-                }
+        let r = search(&g, &local, &dom, limit);
+        let e = &mut searched[part_of[sub[0]]];
+        e.steps += r.steps;
+        e.limited |= r.limited;
+        e.method = if e.limited {
+            Method::StepLimit
+        } else {
+            Method::CompleteSearch
+        };
+        e.outcomes = e.outcomes.saturating_mul(r.distinct.len());
+        if let Some(first) = r.distinct.first() {
+            for &v in sub {
+                picks[v] = first[v].clone();
             }
         }
+        found.push(r.distinct);
     }
     let (_, mut routes) = outcome(&g, &picks);
     let mut results = Vec::new();
     let mut not_determined: BTreeSet<String> = BTreeSet::new();
     for (pi, part) in parts.iter().enumerate() {
-        let (method, steps, outcomes) = searched[pi];
+        let Searching {
+            method,
+            steps,
+            outcomes,
+            limited,
+        } = searched[pi];
         let unknown: BTreeSet<String> = part
             .iter()
             .filter_map(|&v| match &picks[v] {
@@ -1316,6 +1352,23 @@ fn run_group(
             })
             .collect();
         let (kind, reason) = match (outcomes, &fwd) {
+            _ if limited => {
+                let prefixes: BTreeSet<String> = part
+                    .iter()
+                    .map(|&v| g.vars[v].1.prefix.to_string())
+                    .collect();
+                let text = format!(
+                    "the search of the component of {} variables with the prefixes {} ends at \
+                     the limit of {limit} steps after {steps} steps",
+                    part.len(),
+                    prefixes.into_iter().collect::<Vec<_>>().join(" ")
+                );
+                not_determined.insert(text.clone());
+                (
+                    ConvergenceKind::Unknown,
+                    Some(Unknown::new(Reason::ConvergenceNotDetermined, text)),
+                )
+            }
             (
                 0,
                 Forward::Cycle {
@@ -1332,7 +1385,7 @@ fn run_group(
                     ),
                 )),
             ),
-            (0, Forward::Fixed(_)) => (
+            (0, Forward::Fixed) => (
                 ConvergenceKind::Unknown,
                 Some(Unknown::new(
                     Reason::Internal,
@@ -1350,11 +1403,11 @@ fn run_group(
                 )
             }
             (1, _) => (ConvergenceKind::Converged, None),
-            _ => (
+            (k, _) => (
                 ConvergenceKind::MultipleStableOutcomes,
                 Some(Unknown::new(
                     Reason::MultipleStableOutcomes,
-                    format!("{} found by the {}", "2 or more outcomes", method.text()),
+                    format!("{k} outcomes found by the {}", method.text()),
                 )),
             ),
         };
@@ -1382,11 +1435,13 @@ fn run_group(
         .map(|r| r.convergence)
         .max()
         .unwrap_or(ConvergenceKind::Converged);
-    let searched_any = results.iter().any(|r| r.method != Method::UniquenessCheck);
+    let searched_any = results
+        .iter()
+        .any(|r| matches!(r.method, Method::CompleteSearch | Method::StepLimit));
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
             note: match (wheel, &fwd, searched_any) {
-                (_, Forward::Fixed(_), false) => None,
+                (_, Forward::Fixed, false) => None,
                 (Some(w), _, _) => Some(Note {
                     text: NOT_SAFE,
                     wheel: w,
@@ -1395,24 +1450,37 @@ fn run_group(
                     text: NOT_SAFE,
                     wheel: Vec::new(),
                 }),
-                (None, Forward::Fixed(_), true) => Some(Note {
+                (None, Forward::Fixed, true) => Some(Note {
                     text: NOT_CHECKED,
                     wheel: Vec::new(),
                 }),
             },
         },
         ConvergenceKind::MultipleStableOutcomes => {
-            let alt = alternative.clone().unwrap_or_else(|| picks.clone());
-            Convergence::MultipleStableOutcomes {
-                outcomes: vec![
-                    Outcome {
-                        routes: outcome(&g, &picks).1,
-                    },
-                    Outcome {
-                        routes: outcome(&g, &alt).1,
-                    },
-                ],
+            let mut all = vec![base];
+            for (sub, options) in subs.iter().zip(&found) {
+                let mut next = Vec::with_capacity(all.len() * options.len());
+                for a in &all {
+                    for o in options {
+                        let mut x = a.clone();
+                        for &v in sub {
+                            x[v] = o[v].clone();
+                        }
+                        next.push(x);
+                    }
+                }
+                all = next;
             }
+            let mut seen: Vec<OutcomeKey> = Vec::new();
+            let mut outcomes = Vec::new();
+            for a in &all {
+                let (k, routes) = outcome(&g, a);
+                if !seen.contains(&k) {
+                    seen.push(k);
+                    outcomes.push(Outcome { routes });
+                }
+            }
+            Convergence::MultipleStableOutcomes { outcomes }
         }
         ConvergenceKind::NoConvergence => match &fwd {
             Forward::Cycle {
@@ -1436,7 +1504,7 @@ fn run_group(
                     },
                 }
             }
-            Forward::Fixed(_) => Convergence::Unknown {
+            Forward::Fixed => Convergence::Unknown {
                 reason: Unknown::new(
                     Reason::Internal,
                     "no stable outcome at the fixed point of the forward pass",
@@ -1464,7 +1532,7 @@ fn run_group(
             result: convergence.kind(),
         });
     }
-    let fixed_point = matches!(fwd, Forward::Fixed(_));
+    let fixed_point = matches!(fwd, Forward::Fixed);
     (
         GroupResult {
             keys: keys.clone(),
@@ -1480,12 +1548,21 @@ fn run_group(
 /// The BGP calculation: the selection of each route at each process, with
 /// the convergence result of each prefix group.
 pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputError> {
+    compute_with_limit(input, igp, SEARCH_STEP_LIMIT)
+}
+
+/// [`compute`] with `limit` steps for the search of each component.
+pub fn compute_with_limit(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    limit: usize,
+) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let mut routes = BTreeMap::new();
     let mut groups = Vec::new();
     let mut events = Vec::new();
     for (gi, keys) in key_groups(&net).iter().enumerate() {
-        let (r, rs) = run_group(&net, gi, keys, &mut events);
+        let (r, rs) = run_group(&net, gi, keys, limit, &mut events);
         routes.extend(rs);
         groups.push(r);
     }

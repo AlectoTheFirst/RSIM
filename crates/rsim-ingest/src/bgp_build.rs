@@ -441,7 +441,7 @@ fn describe(c: &Convergence) -> String {
         Convergence::Converged { note: None } => "converged".to_string(),
         Convergence::Converged { note: Some(n) } => format!("converged, {}", n.text),
         Convergence::MultipleStableOutcomes { outcomes } => {
-            format!("2 or more stable outcomes, 2 shown: {}", outcomes.len())
+            format!("multiple stable outcomes: {}", outcomes.len())
         }
         Convergence::NoConvergence { cycle } => format!(
             "no convergence: a cycle of {} rounds from round {}",
