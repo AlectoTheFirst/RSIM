@@ -1,0 +1,58 @@
+╭ no-unknown ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ claim run no-unknown --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22  │
+│ confirmed  scope query  6 confirmed  0 refuted  0 unknown                                                                                │
+│ Subject                     Result     Expected               Observed  Reason  Detail                                                   │
+│ branch 0                    confirmed  deliver, exit or drop  deliver   match   Deliver                                                  │
+│ branch 1                    confirmed  deliver, exit or drop  deliver   match   Deliver                                                  │
+│ reply of branch 0 branch 0  confirmed  deliver, exit or drop  deliver   match   Deliver                                                  │
+│ reply of branch 0 branch 1  confirmed  deliver, exit or drop  deliver   match   Deliver                                                  │
+│ reply of branch 1 branch 0  confirmed  deliver, exit or drop  deliver   match   Deliver                                                  │
+│ reply of branch 1 branch 1  confirmed  deliver, exit or drop  deliver   match   Deliver                                                  │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Space row   d diff   Esc back   : command   ? keys   q quit                                                                                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddcca
+aceeeeeeeeeccfffffffffffccfffffffffffffffffffffffffffffffffcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbbcccccccccccccccccccccbbbbbbcccccbbbbbbbbcccccccccccccccbbbbbbbbccbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccca
+aggggggggggggggggggggggggggggghhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggiiiiiiigggggggggggggggggggggggggggggggggggggggggggggggggca
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjca
+acccccccccccccccccccccccccccccmmmmmmmmmcccccccccccccccccccccccccccccccccccccccccccfffffffcccccccccccccccccccccccccccccccccccccccccccccccccca
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjca
+acccccccccccccccccccccccccccccmmmmmmmmmcccccccccccccccccccccccccccccccccccccccccccfffffffcccccccccccccccccccccccccccccccccccccccccccccccccca
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+nooooonpppnnnonppppnnnooonppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+l fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+m fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
