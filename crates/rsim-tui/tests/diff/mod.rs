@@ -15,6 +15,10 @@ use crate::common::*;
 /// The query of the store of `fixture_store::write`.
 const QUERY: &str = "path --source.ip 192.0.2.10 --destination.ip 192.0.2.70 --network.transport udp --destination.port 53";
 
+/// The difference of `devices` with each column other than `provenance`,
+/// whose values hold the hashes of the random store keys.
+const DEVICES_DIFF: &str = "devices diff --columns device,vendor,platform,os_version,serial,management_address,collected_at,store_device";
+
 /// The names of the 2 snapshots of the store of `two_snapshots`.
 fn snapshots(a: &rsim_tui::app::App) -> (String, String) {
     let store = a.twins.as_ref().unwrap().entry("store").unwrap().clone();
@@ -27,7 +31,7 @@ fn the_difference_of_a_table_shows_the_removed_rows() {
     let (mut a, api) = started_on(local, false);
     let (first, second) = snapshots(&a);
     assert_eq!(a.pinned.as_deref(), Some(second.as_str()));
-    command(&mut a, &api, "devices diff");
+    command(&mut a, &api, DEVICES_DIFF);
     assert_eq!(a.screen, Screen::Diff);
     let d = a.diff.as_ref().unwrap();
     assert_eq!(d.against, first);
@@ -48,20 +52,28 @@ fn the_difference_of_a_table_shows_the_removed_rows() {
 }
 
 #[test]
-fn diff_in_the_table_view_compares_the_rows_of_the_selection() {
+fn diff_in_the_table_view_compares_the_columns_of_the_view() {
     let (local, _) = two_snapshots("diff-table-view");
     let (mut a, api) = started_on(local, false);
-    command(&mut a, &api, "devices show --device ap1,r1");
+    command(
+        &mut a,
+        &api,
+        "devices show --device ap1,r1 --columns device,vendor",
+    );
     command(&mut a, &api, "diff");
     let d = a.diff.as_ref().unwrap();
     assert_eq!(
         d.of,
         DiffOf::Table {
             table: "devices".into(),
-            sel: rsim_tui::command::Sel::filtered(vec![("device".into(), "ap1,r1".into())]),
+            sel: rsim_tui::command::Sel {
+                columns: Some(vec!["device".into(), "vendor".into()]),
+                ..Default::default()
+            },
         }
     );
-    assert_eq!(d.lines.as_ref().unwrap().len(), 1);
+    assert_eq!(d.columns, ["device", "vendor"]);
+    assert_eq!(d.lines.as_ref().unwrap().len(), 3);
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Table);
 }
@@ -78,7 +90,7 @@ fn the_difference_of_a_query_and_of_a_claim_against_the_previous_snapshot() {
     assert_eq!(d.command(), QUERY);
     assert_eq!(d.against, first);
     assert!(d.lines.is_some());
-    check("diff-query", &draw(&mut a, 160, 20));
+    let mut frames = vec![("diff-query".to_string(), draw(&mut a, 160, 20))];
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Query);
     press_run(&mut a, &api, KeyCode::Esc);
@@ -96,11 +108,12 @@ fn the_difference_of_a_query_and_of_a_claim_against_the_previous_snapshot() {
         }
     );
     assert!(d.results.is_some());
-    check("diff-claim", &draw(&mut a, 160, 20));
+    frames.push(("diff-claim".to_string(), draw(&mut a, 160, 20)));
     command(&mut a, &api, "claim diff path-mtu");
     let again = a.diff.as_ref().unwrap();
     assert_eq!(again.lines, d.lines);
     assert_eq!(again.results, d.results);
+    check_all(&frames);
 }
 
 #[test]
@@ -130,7 +143,7 @@ fn a_twin_with_no_previous_snapshot_has_no_difference() {
 fn fade() -> Vec<(String, Buffer)> {
     let (local, _) = two_snapshots("diff-fade");
     let (mut a, api) = started_on(local, true);
-    command(&mut a, &api, "devices diff");
+    command(&mut a, &api, DEVICES_DIFF);
     assert!(a.fade.is_some());
     assert!(a.animating());
     let mut out = Vec::new();
@@ -149,17 +162,17 @@ fn fade() -> Vec<(String, Buffer)> {
 fn the_changed_rows_fade_from_selected_to_their_colour_in_400_ms() {
     assert_eq!(FADE_MS, 400);
     let frames = fade();
+    check_all(&frames);
     let again = fade();
     for ((_, x), (_, y)) in frames.iter().zip(&again) {
         assert_eq!(frame_text(x), frame_text(y));
     }
     assert_ne!(frame_text(&frames[0].1), frame_text(&frames[2].1));
-    check_all(&frames);
 
     // With motion off, the view shows the end state of the fade.
     let (local, _) = two_snapshots("diff-fade-off");
     let (mut a, api) = started_on(local, false);
-    command(&mut a, &api, "devices diff");
+    command(&mut a, &api, DEVICES_DIFF);
     assert!(a.fade.is_none());
     assert_eq!(frame_text(&draw(&mut a, 160, 20)), frame_text(&frames[2].1));
 }

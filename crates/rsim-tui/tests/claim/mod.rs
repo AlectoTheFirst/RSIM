@@ -48,7 +48,7 @@ fn a_claim_runs_on_the_twin_on_devices_and_on_a_query() {
         a.claim.as_ref().unwrap().out.as_ref().unwrap().scope,
         "twin"
     );
-    check("claim-path-mtu", &draw(&mut a, 140, 30));
+    let mut frames = vec![("claim-path-mtu".to_string(), draw(&mut a, 140, 30))];
     command(&mut a, &api, "claim run path-mtu --device leaf1");
     assert_eq!(
         a.claim.as_ref().unwrap().out.as_ref().unwrap().scope,
@@ -58,9 +58,10 @@ fn a_claim_runs_on_the_twin_on_devices_and_on_a_query() {
     let c = a.claim.as_ref().unwrap();
     assert!(c.qid.is_some());
     assert_eq!(c.out.as_ref().unwrap().scope, "query");
-    check("claim-no-unknown", &draw(&mut a, 140, 20));
+    frames.push(("claim-no-unknown".to_string(), draw(&mut a, 140, 20)));
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Tables);
+    check_all(&frames);
 }
 
 #[test]

@@ -1,0 +1,45 @@
+╭ Claims ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Claim              Description                                       Scopes                                          │
+│ link-speed-duplex  Same speed and duplex on both link ends           twin, devices, query                            │
+│ path-mtu           Same MTU on both link ends, at least the minimum  twin, devices, query                            │
+│ no-unknown         No Unknown branch                                 query                                           │
+│ bgp-peers-up       BGP neighbours established                        twin, devices, query                            │
+│ bgp-peers-agree    BGP peerings agree                                twin, devices, query                            │
+│ rib-fib-agree      Computed routes agree with the collected routes   twin, devices                                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter run   Esc back   : command   ? keys   q quit                                                                     
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                              
+                                                                                                                        
+--
+abbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acbbbbbccccccccccccccbbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccbbbbbbcccccccccccccccccccccccccccccccccccccccccca
+addddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeedddddddddddeeeeeeeeeeeeeeeeeeeedddddddddddddddddddddddddddca
+affffffffffffffffffffggggggggggggggggggggggggggggggggggggggggggggggggffggggggggggggggggggggfffffffffffffffffffffffffffca
+acccccccccccccccccccchhhhhhhhhhhhhhhhhccccccccccccccccccccccccccccccccchhhhhccccccccccccccccccccccccccccccccccccccccccca
+affffffffffffffffffffggggggggggggggggggggggggggffffffffffffffffffffffffggggggggggggggggggggfffffffffffffffffffffffffffca
+acccccccccccccccccccchhhhhhhhhhhhhhhhhhcccccccccccccccccccccccccccccccchhhhhhhhhhhhhhhhhhhhcccccccccccccccccccccccccccca
+affffffffffffffffffffgggggggggggggggggggggggggggggggggggggggggggggggfffgggggggggggggffffffffffffffffffffffffffffffffffca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ijjjjjikkkiiijjjikkkkiiijikkkkkkkiiijikkkkiiijikkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+h fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+j fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+k fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
