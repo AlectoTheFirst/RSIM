@@ -1,0 +1,1553 @@
+//! The state of the client: the views, the keys, the requests that the
+//! views need and their answers, and the time of the animations. The app
+//! does no I/O. It gives each request as a `Job`, and the event loop or a
+//! test runs the job and gives the result back as a `Done`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use rsim_contract::source::SourceLinesOut;
+use rsim_contract::table::{ColumnType, SummarizeOut, TableOut, UniqueOut};
+use serde_json::Value;
+use tachyonfx::{EffectTimer, Interpolation};
+
+use crate::catalog::{Catalog, TableEntry, TwinList};
+use crate::client::{Api, ApiError};
+use crate::command::{self, Command, Form, Format, Sel};
+use crate::theme::Theme;
+
+/// The time between 2 reads of `GET /v1/twins`.
+pub const POLL: Duration = Duration::from_secs(60);
+
+/// The time of the slide of a panel, in ms.
+pub const SLIDE_MS: u32 = 150;
+
+/// The largest number of spans of a row whose source lines the row panel
+/// gets.
+pub const MAX_SPANS: usize = 8;
+
+/// A request of the app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job {
+    Json {
+        id: u64,
+        path: String,
+        query: Vec<(String, String)>,
+    },
+    Download {
+        id: u64,
+        path: String,
+        query: Vec<(String, String)>,
+        to: PathBuf,
+    },
+}
+
+/// The result of a job.
+#[derive(Clone, Debug)]
+pub enum Done {
+    Json {
+        id: u64,
+        result: Result<Value, ApiError>,
+    },
+    Download {
+        id: u64,
+        result: Result<u64, ApiError>,
+    },
+}
+
+/// Runs a job on the API.
+pub fn run(api: &Api, job: Job) -> Done {
+    match job {
+        Job::Json { id, path, query } => Done::Json {
+            id,
+            result: api.json(&path, &query),
+        },
+        Job::Download {
+            id,
+            path,
+            query,
+            to,
+        } => Done::Download {
+            id,
+            result: api.download(&path, &query, &to),
+        },
+    }
+}
+
+/// What a running request is for.
+#[derive(Clone, Debug)]
+enum Want {
+    Twins { repin: bool },
+    Catalog,
+    Page { generation: u64 },
+    Source { generation: u64, span: String },
+    Export { to: PathBuf },
+}
+
+/// The view of the main area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Tables,
+    Table,
+    Twins,
+}
+
+/// The region with the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Main,
+    Panel,
+    Line,
+}
+
+/// What the text of the command line is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    Command,
+    Filter,
+}
+
+/// The text of the command line with its cursor, as a char index.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineEdit {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl LineEdit {
+    pub fn new(text: &str) -> LineEdit {
+        LineEdit {
+            text: text.to_string(),
+            cursor: text.chars().count(),
+        }
+    }
+
+    fn byte(&self, char_index: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_index)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    /// Applies an edit key. True if the key is an edit key.
+    fn key(&mut self, code: KeyCode) -> bool {
+        let len = self.text.chars().count();
+        match code {
+            KeyCode::Char(c) => {
+                let at = self.byte(self.cursor);
+                self.text.insert(at, c);
+                self.cursor += 1;
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                let at = self.byte(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Delete if self.cursor < len => {
+                let at = self.byte(self.cursor);
+                self.text.remove(at);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = len,
+            KeyCode::Backspace | KeyCode::Delete => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The rows of an answer as a grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grid {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// The number of rows of the selection, for a page of `rows`.
+    pub total: Option<usize>,
+    /// The cursor of the next page.
+    pub next: Option<String>,
+    /// The column that shows its values as bars.
+    pub bar: Option<usize>,
+}
+
+/// A move to the rows of a table with filters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Go {
+    pub table: String,
+    pub filters: Vec<(String, String)>,
+    /// Open the row panel of the first row.
+    pub open_row: bool,
+}
+
+/// The table view: one form of a table with its selection and its page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableView {
+    pub table: String,
+    pub form: Form,
+    pub sel: Sel,
+    /// The cursor of each page after the first.
+    pub cursors: Vec<String>,
+    /// The index of the first row of each page after the first.
+    pub starts: Vec<usize>,
+    pub grid: Option<Grid>,
+    pub row: usize,
+    pub col: usize,
+    /// The first row on the screen.
+    pub top: usize,
+    /// The first column on the screen.
+    pub left: usize,
+    pub open_row: bool,
+}
+
+impl TableView {
+    pub fn new(table: &str, form: Form, sel: Sel) -> TableView {
+        TableView {
+            table: table.to_string(),
+            form,
+            sel,
+            cursors: Vec::new(),
+            starts: Vec::new(),
+            grid: None,
+            row: 0,
+            col: 0,
+            top: 0,
+            left: 0,
+            open_row: false,
+        }
+    }
+
+    /// The index of the first row of the page.
+    pub fn start(&self) -> usize {
+        self.starts.last().copied().unwrap_or(0)
+    }
+}
+
+/// The state of the source lines of a span in the row panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lines {
+    Loading,
+    Lines(Vec<(u32, String)>),
+    Refused(String),
+}
+
+/// One item of the row panel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Value {
+        column: String,
+        value: Value,
+        reason: Option<Value>,
+        go: Option<Go>,
+    },
+    /// A table with the column `device`, filtered to the device of the row.
+    Table { go: Go },
+    /// A source span of the row.
+    Span { span: String },
+}
+
+impl Item {
+    pub fn go(&self) -> Option<&Go> {
+        match self {
+            Item::Value { go, .. } => go.as_ref(),
+            Item::Table { go } => Some(go),
+            Item::Span { .. } => None,
+        }
+    }
+}
+
+/// The row panel of a selected row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Panel {
+    pub title: String,
+    pub items: Vec<Item>,
+    pub selected: usize,
+    pub top: usize,
+    pub lines: BTreeMap<String, Lines>,
+}
+
+/// A saved table view, for `Esc` after a move.
+#[derive(Clone, Debug, PartialEq)]
+struct Saved {
+    view: TableView,
+    panel: Option<Panel>,
+}
+
+/// The settings of the app.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub theme: Theme,
+    pub motion: bool,
+    /// The instance in the status line.
+    pub instance: String,
+    /// The twin of the start, else `store` or the first twin.
+    pub twin: Option<String>,
+}
+
+/// The screen regions of the last frame, for the mouse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hits {
+    /// The rows of the main list or table, and the index of the first row.
+    pub body: Rect,
+    pub body_first: usize,
+    /// The items of the panel.
+    pub panel: Rect,
+}
+
+/// The state of the client.
+pub struct App {
+    pub theme: Theme,
+    pub motion: bool,
+    pub instance: String,
+    pub(crate) start_twin: Option<String>,
+    pub twins: Option<TwinList>,
+    /// The twin that the person selected: `store` or a twin of the list.
+    pub chosen: Option<String>,
+    /// The twin of the requests: the snapshot name of `store`, else
+    /// `chosen`.
+    pub pinned: Option<String>,
+    /// The held snapshot of the store when it is newer than `pinned`.
+    pub newer: Option<String>,
+    pub catalog: Option<Catalog>,
+    pub screen: Screen,
+    pub focus: Focus,
+    pub line: Option<(LineKind, LineEdit)>,
+    pub keys_open: bool,
+    pub list_filter: String,
+    pub list_selected: usize,
+    pub list_top: usize,
+    pub twin_selected: usize,
+    pub view: Option<TableView>,
+    pub panel: Option<Panel>,
+    moves: Vec<Saved>,
+    pub note: Option<String>,
+    pub error: Option<String>,
+    pending: BTreeMap<u64, Want>,
+    next_id: u64,
+    generation: u64,
+    /// The time since the oldest running request started.
+    pub busy: Duration,
+    /// The slide of the panel.
+    pub slide: Option<EffectTimer>,
+    since_poll: Duration,
+    pub quit: bool,
+    /// The problem title of a 401.
+    pub fatal: Option<String>,
+    pub hits: Hits,
+    /// The row of the panel items on the screen: the index of the item of
+    /// each row from `hits.panel.y`.
+    pub panel_rows: Vec<usize>,
+}
+
+impl App {
+    pub fn new(o: Options) -> App {
+        App {
+            theme: o.theme,
+            motion: o.motion,
+            instance: o.instance,
+            start_twin: o.twin,
+            twins: None,
+            chosen: None,
+            pinned: None,
+            newer: None,
+            catalog: None,
+            screen: Screen::Tables,
+            focus: Focus::Main,
+            line: None,
+            keys_open: false,
+            list_filter: String::new(),
+            list_selected: 0,
+            list_top: 0,
+            twin_selected: 0,
+            view: None,
+            panel: None,
+            moves: Vec::new(),
+            note: None,
+            error: None,
+            pending: BTreeMap::new(),
+            next_id: 0,
+            generation: 0,
+            busy: Duration::ZERO,
+            slide: None,
+            since_poll: Duration::ZERO,
+            quit: false,
+            fatal: None,
+            hits: Hits::default(),
+            panel_rows: Vec::new(),
+        }
+    }
+
+    /// The requests of the start: the twin list and the table catalog.
+    pub fn start(&mut self) -> Vec<Job> {
+        vec![
+            self.json(Want::Twins { repin: false }, "/v1/twins".into(), Vec::new()),
+            self.json(Want::Catalog, "/v1/tables".into(), Vec::new()),
+        ]
+    }
+
+    /// True while a request runs.
+    pub fn loading(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// True while an animation runs.
+    pub fn animating(&self) -> bool {
+        self.motion && (self.loading() || self.slide.is_some())
+    }
+
+    /// The time until the next read of the twin list.
+    pub fn until_poll(&self) -> Duration {
+        POLL.saturating_sub(self.since_poll)
+    }
+
+    fn json(&mut self, want: Want, path: String, query: Vec<(String, String)>) -> Job {
+        self.next_id += 1;
+        self.pending.insert(self.next_id, want);
+        Job::Json {
+            id: self.next_id,
+            path,
+            query,
+        }
+    }
+
+    /// Advances the time of the animations and of the poll of the twin list.
+    pub fn tick(&mut self, dt: Duration) -> Vec<Job> {
+        if self.loading() {
+            self.busy += dt;
+        } else {
+            self.busy = Duration::ZERO;
+        }
+        if let Some(t) = &mut self.slide {
+            let _ = t.process(tachyonfx::Duration::from(dt));
+            if t.done() {
+                self.slide = None;
+            }
+        }
+        self.since_poll += dt;
+        let polling = self
+            .pending
+            .values()
+            .any(|w| matches!(w, Want::Twins { .. }));
+        if self.since_poll >= POLL && !polling {
+            self.since_poll = Duration::ZERO;
+            return vec![self.json(Want::Twins { repin: false }, "/v1/twins".into(), Vec::new())];
+        }
+        Vec::new()
+    }
+
+    /// The table entry of the open table view.
+    pub fn entry(&self) -> Option<&TableEntry> {
+        let v = self.view.as_ref()?;
+        self.catalog.as_ref()?.table(&v.table)
+    }
+
+    /// The tables of the list after the filter, in the order of the catalog.
+    pub fn listed(&self) -> Vec<&TableEntry> {
+        let Some(c) = &self.catalog else {
+            return Vec::new();
+        };
+        let f = self.list_filter.to_lowercase();
+        c.tables
+            .iter()
+            .filter(|t| {
+                f.is_empty()
+                    || t.name.to_lowercase().contains(&f)
+                    || t.description.to_lowercase().contains(&f)
+            })
+            .collect()
+    }
+
+    // The answers.
+
+    pub fn done(&mut self, d: Done) -> Vec<Job> {
+        let (id, result) = match d {
+            Done::Json { id, result } => (id, result),
+            Done::Download { id, result } => {
+                if let Some(Want::Export { to }) = self.pending.remove(&id) {
+                    match result {
+                        Ok(n) => self.note = Some(format!("{}: {n} bytes", to.display())),
+                        Err(e) => return self.failed(e),
+                    }
+                }
+                return Vec::new();
+            }
+        };
+        let Some(want) = self.pending.remove(&id) else {
+            return Vec::new();
+        };
+        let value = match result {
+            Ok(v) => v,
+            Err(e) => return self.request_failed(want, e),
+        };
+        match want {
+            Want::Twins { repin } => self.got_twins(value, repin),
+            Want::Catalog => {
+                match serde_json::from_value::<Catalog>(value) {
+                    Ok(c) => self.catalog = Some(c),
+                    Err(e) => self.error = Some(format!("the table catalog is not readable: {e}")),
+                }
+                Vec::new()
+            }
+            Want::Page { generation } if generation == self.generation => self.got_page(value),
+            Want::Source { generation, span } if generation == self.generation => {
+                let lines = match serde_json::from_value::<SourceLinesOut>(value) {
+                    Ok(s) => Lines::Lines(
+                        s.source
+                            .lines
+                            .into_iter()
+                            .map(|l| (l.number, l.text))
+                            .collect(),
+                    ),
+                    Err(e) => Lines::Refused(e.to_string()),
+                };
+                if let Some(p) = &mut self.panel {
+                    p.lines.insert(span, lines);
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn failed(&mut self, e: ApiError) -> Vec<Job> {
+        if let ApiError::Unauthorized { title } = &e {
+            self.fatal = Some(title.clone());
+            self.quit = true;
+            return Vec::new();
+        }
+        self.error = Some(e.to_string());
+        Vec::new()
+    }
+
+    fn request_failed(&mut self, want: Want, e: ApiError) -> Vec<Job> {
+        match want {
+            Want::Source { generation, span } if generation == self.generation => {
+                if matches!(e, ApiError::Unauthorized { .. }) {
+                    return self.failed(e);
+                }
+                if let Some(p) = &mut self.panel {
+                    p.lines.insert(span, Lines::Refused(e.to_string()));
+                }
+                Vec::new()
+            }
+            Want::Page { generation } if generation == self.generation => {
+                if e.code() == "snapshot_replaced" {
+                    self.note = Some(format!(
+                        "snapshot {} replaced",
+                        self.pinned.clone().unwrap_or_default()
+                    ));
+                    return vec![self.json(
+                        Want::Twins { repin: true },
+                        "/v1/twins".into(),
+                        Vec::new(),
+                    )];
+                }
+                if let Some(v) = &mut self.view {
+                    v.grid = None;
+                }
+                self.failed(e)
+            }
+            Want::Page { .. } | Want::Source { .. } => Vec::new(),
+            _ => self.failed(e),
+        }
+    }
+
+    fn got_twins(&mut self, value: Value, repin: bool) -> Vec<Job> {
+        let list = match serde_json::from_value::<TwinList>(value) {
+            Ok(l) => l,
+            Err(e) => {
+                self.error = Some(format!("the twin list is not readable: {e}"));
+                return Vec::new();
+            }
+        };
+        let first = self.chosen.is_none();
+        if first {
+            let chosen = self.start_twin.clone().or_else(|| list.first());
+            match chosen {
+                Some(c) if list.entry(&c).is_some() => {
+                    self.pinned = Some(list.pin(&c).unwrap_or_else(|| c.clone()));
+                    self.chosen = Some(c);
+                }
+                Some(c) => self.error = Some(format!("the instance has no twin {c}")),
+                None => self.error = Some("the instance has no twin".into()),
+            }
+        }
+        let mut jobs = Vec::new();
+        if first && self.screen == Screen::Table {
+            jobs = self.reload();
+        }
+        if repin && self.chosen.as_deref() == Some("store") {
+            if let Some(h) = list.pin("store") {
+                self.note = Some(format!(
+                    "snapshot {} replaced by {h}",
+                    self.pinned.clone().unwrap_or_default()
+                ));
+                self.pinned = Some(h);
+            }
+            jobs = self.reload();
+        }
+        self.newer = self.pinned.as_deref().and_then(|p| list.newer_than(p));
+        self.twins = Some(list);
+        jobs
+    }
+
+    fn got_page(&mut self, value: Value) -> Vec<Job> {
+        let bar = self.bar_column();
+        let Some(v) = &mut self.view else {
+            return Vec::new();
+        };
+        let grid = match &v.form {
+            Form::Summarize => serde_json::from_value::<SummarizeOut>(value).map(|s| Grid {
+                columns: ["column", "distinct", "nulls", "top"]
+                    .map(String::from)
+                    .to_vec(),
+                rows: s
+                    .columns
+                    .into_iter()
+                    .map(|c| {
+                        let top = c
+                            .top
+                            .iter()
+                            .map(|(v, n)| format!("{} ({n})", crate::view::plain(v)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        vec![
+                            Value::from(c.column),
+                            Value::from(c.distinct),
+                            Value::from(c.nulls),
+                            Value::from(top),
+                        ]
+                    })
+                    .collect(),
+                total: Some(s.total),
+                next: None,
+                bar: None,
+            }),
+            Form::Unique { .. } => serde_json::from_value::<UniqueOut>(value).map(|u| Grid {
+                columns: u.columns,
+                rows: u.rows,
+                total: None,
+                next: None,
+                bar: None,
+            }),
+            _ => serde_json::from_value::<TableOut>(value).map(|t| {
+                if self.pinned.as_deref() == Some("store") {
+                    self.pinned = Some(t.twin.id.clone());
+                }
+                let bar = bar.and_then(|name| t.columns.iter().position(|c| *c == name));
+                Grid {
+                    columns: t.columns,
+                    rows: t.rows,
+                    total: Some(t.total),
+                    next: t.next_cursor,
+                    bar,
+                }
+            }),
+        };
+        match grid {
+            Ok(g) => {
+                v.row = v.row.min(g.rows.len().saturating_sub(1));
+                v.col = v.col.min(g.columns.len().saturating_sub(1));
+                let open = v.open_row && !g.rows.is_empty();
+                v.open_row = false;
+                v.grid = Some(g);
+                if open {
+                    return self.open_panel();
+                }
+                Vec::new()
+            }
+            Err(e) => {
+                self.error = Some(format!("the answer is not readable: {e}"));
+                Vec::new()
+            }
+        }
+    }
+
+    /// The column of `top` when it is an integer column.
+    fn bar_column(&self) -> Option<String> {
+        let v = self.view.as_ref()?;
+        let Form::Top { column, .. } = &v.form else {
+            return None;
+        };
+        let c = self.entry()?.column(column)?;
+        (c.kind == ColumnType::Integer).then(|| column.clone())
+    }
+
+    // The requests of the views.
+
+    /// The request of the page of the table view.
+    fn request_page(&mut self) -> Vec<Job> {
+        self.generation += 1;
+        self.error = None;
+        let Some(twin) = self.pinned.clone() else {
+            return Vec::new();
+        };
+        let Some(v) = &self.view else {
+            return Vec::new();
+        };
+        let Some(route) = v.form.route() else {
+            let grid = self.describe(&v.table);
+            if let Some(v) = &mut self.view {
+                v.grid = grid;
+            }
+            return Vec::new();
+        };
+        let path = format!("/v1/twins/{twin}/tables/{}/{route}", v.table);
+        let mut query = v.form.query(&v.sel);
+        if v.form == Form::Show
+            && let Some(c) = v.cursors.last()
+        {
+            query.push(("cursor".into(), c.clone()));
+        }
+        let generation = self.generation;
+        vec![self.json(Want::Page { generation }, path, query)]
+    }
+
+    /// The grid of `describe`: the columns of the catalog.
+    fn describe(&self, table: &str) -> Option<Grid> {
+        let t = self.catalog.as_ref()?.table(table)?;
+        let text = |s: &str| Value::from(s);
+        Some(Grid {
+            columns: [
+                "column",
+                "type",
+                "semantic",
+                "unit",
+                "refers_to",
+                "description",
+            ]
+            .map(String::from)
+            .to_vec(),
+            rows: t
+                .columns
+                .iter()
+                .map(|c| {
+                    vec![
+                        text(&c.name),
+                        serde_json::to_value(c.kind).unwrap_or(Value::Null),
+                        text(&c.semantic),
+                        c.unit.as_deref().map_or(Value::Null, text),
+                        c.refers_to
+                            .as_ref()
+                            .map_or(Value::Null, |(t, c)| Value::from(format!("{t}.{c}"))),
+                        text(&c.description),
+                    ]
+                })
+                .collect(),
+            total: None,
+            next: None,
+            bar: None,
+        })
+    }
+
+    /// Requests the current view again, on the pinned twin.
+    fn reload(&mut self) -> Vec<Job> {
+        if let Some(v) = &mut self.view {
+            v.cursors.clear();
+            v.starts.clear();
+        }
+        self.panel = None;
+        if self.focus == Focus::Panel {
+            self.focus = Focus::Main;
+        }
+        match self.screen {
+            Screen::Table => self.request_page(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Opens a table view and requests its first page.
+    fn open_view(&mut self, view: TableView) -> Vec<Job> {
+        self.view = Some(view);
+        self.panel = None;
+        self.focus = Focus::Main;
+        self.screen = Screen::Table;
+        self.request_page()
+    }
+
+    /// Opens the row panel of the selected row and requests the source
+    /// lines of its spans.
+    fn open_panel(&mut self) -> Vec<Job> {
+        let Some(panel) = self.row_panel() else {
+            return Vec::new();
+        };
+        let spans: Vec<String> = panel
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Span { span } => Some(span.clone()),
+                _ => None,
+            })
+            .collect();
+        self.panel = Some(panel);
+        self.focus = Focus::Panel;
+        self.slide = self
+            .motion
+            .then(|| EffectTimer::from_ms(SLIDE_MS, Interpolation::QuadOut));
+        let mut jobs = Vec::new();
+        let Some(twin) = self.pinned.clone() else {
+            return jobs;
+        };
+        for span in spans {
+            let Some((file, lines)) = span_range(&span) else {
+                continue;
+            };
+            let generation = self.generation;
+            if let Some(p) = &mut self.panel {
+                p.lines.insert(span.clone(), Lines::Loading);
+            }
+            let query = vec![("file".into(), file), ("lines".into(), lines)];
+            jobs.push(self.json(
+                Want::Source { generation, span },
+                format!("/v1/twins/{twin}/sources"),
+                query,
+            ));
+        }
+        jobs
+    }
+
+    /// The row panel of the selected row of the table view.
+    fn row_panel(&self) -> Option<Panel> {
+        let v = self.view.as_ref()?;
+        let g = v.grid.as_ref()?;
+        let row = g.rows.get(v.row)?;
+        let entry = self.entry();
+        let semantic = |name: &str| {
+            entry
+                .and_then(|t| t.column(name))
+                .map(|c| c.semantic.as_str())
+        };
+        let mut items = Vec::new();
+        let mut spans = Vec::new();
+        for i in shown_columns(g) {
+            let name = &g.columns[i];
+            let value = row.get(i).cloned().unwrap_or(Value::Null);
+            let reason = reason_of(g, row, name);
+            if semantic(name) == Some("source_span") {
+                spans.extend(span_texts(&value));
+            }
+            items.push(Item::Value {
+                column: name.clone(),
+                go: self.go_of(g, row, i),
+                value,
+                reason,
+            });
+        }
+        let device = if v.table == "devices" {
+            cell(g, row, "device").and_then(|d| d.as_str().map(str::to_string))
+        } else {
+            None
+        };
+        if let (Some(d), Some(c)) = (device, &self.catalog) {
+            for t in c.device_tables() {
+                items.push(Item::Table {
+                    go: Go {
+                        table: t.name.clone(),
+                        filters: vec![("device".into(), d.clone())],
+                        open_row: false,
+                    },
+                });
+            }
+        }
+        for span in spans.into_iter().take(MAX_SPANS) {
+            items.push(Item::Span { span });
+        }
+        let key: Vec<String> = entry
+            .map(|t| t.key.clone())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|k| cell(g, row, k))
+            .map(crate::view::plain)
+            .collect();
+        let title = if key.is_empty() {
+            v.table.clone()
+        } else {
+            key.join(" ")
+        };
+        Some(Panel {
+            title,
+            items,
+            selected: 0,
+            top: 0,
+            lines: BTreeMap::new(),
+        })
+    }
+
+    /// The move of a cell by the semantic type of its column.
+    pub fn go_of(&self, g: &Grid, row: &[Value], col: usize) -> Option<Go> {
+        let v = self.view.as_ref()?;
+        if matches!(v.form, Form::Summarize | Form::Describe) {
+            return None;
+        }
+        let name = g.columns.get(col)?;
+        let semantic = self.entry()?.column(name)?.semantic.as_str();
+        let text = row.get(col)?.as_str()?.to_string();
+        if text.is_empty() {
+            return None;
+        }
+        let go = match semantic {
+            "device" => Go {
+                table: "devices".into(),
+                filters: vec![("device".into(), text)],
+                open_row: true,
+            },
+            "function" => Go {
+                table: "functions".into(),
+                filters: vec![("function".into(), text)],
+                open_row: true,
+            },
+            "mac" => Go {
+                table: "mac".into(),
+                filters: vec![("mac".into(), text)],
+                open_row: false,
+            },
+            "interface" => {
+                let device = cell(g, row, "device")?.as_str()?.to_string();
+                Go {
+                    table: "interfaces".into(),
+                    filters: vec![("device".into(), device), ("interface".into(), text)],
+                    open_row: true,
+                }
+            }
+            _ => return None,
+        };
+        let same = go.table == v.table && v.form == Form::Show && go.filters == v.sel.filters;
+        (!same).then_some(go)
+    }
+
+    /// Follows a move and saves the current view for `Esc`.
+    fn follow(&mut self, go: Go) -> Vec<Job> {
+        if let Some(view) = self.view.clone() {
+            self.moves.push(Saved {
+                view,
+                panel: self.panel.clone(),
+            });
+        }
+        let mut view = TableView::new(&go.table, Form::Show, Sel::filtered(go.filters));
+        view.open_row = go.open_row;
+        self.open_view(view)
+    }
+
+    /// Goes back along the moves, or to the table list.
+    fn back(&mut self) {
+        self.slide = None;
+        if let Some(s) = self.moves.pop() {
+            self.generation += 1;
+            self.view = Some(s.view);
+            self.focus = if s.panel.is_some() {
+                Focus::Panel
+            } else {
+                Focus::Main
+            };
+            self.panel = s.panel;
+            return;
+        }
+        let table = self.view.as_ref().map(|v| v.table.clone());
+        self.panel = None;
+        self.focus = Focus::Main;
+        self.screen = Screen::Tables;
+        if let Some(t) = table {
+            if !self.listed().iter().any(|e| e.name == t) {
+                self.list_filter.clear();
+            }
+            let at = self.listed().iter().position(|e| e.name == t);
+            if let Some(i) = at {
+                self.list_selected = i;
+            }
+        }
+    }
+
+    // The keys.
+
+    /// The keys of the current view, each as the key and the action name.
+    pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        let mut k: Vec<(&'static str, &'static str)> = Vec::new();
+        if self.keys_open {
+            return vec![("Esc", "close")];
+        }
+        match (self.focus, self.screen) {
+            (Focus::Line, _) => return vec![("Enter", "run"), ("Esc", "cancel")],
+            (Focus::Panel, _) => k.extend([("Enter", "open"), ("Esc", "close")]),
+            (Focus::Main, Screen::Tables) => {
+                k.extend([("Enter", "open"), ("f", "filter"), ("w", "twins")])
+            }
+            (Focus::Main, Screen::Table) => k.extend([
+                ("Enter", "open"),
+                ("Space", "row"),
+                ("Tab", "form"),
+                ("f", "filter"),
+                ("s", "sort"),
+                ("n", "next page"),
+                ("N", "previous page"),
+                ("e", "export"),
+                ("Esc", "back"),
+            ]),
+            (Focus::Main, Screen::Twins) => k.extend([("Enter", "select"), ("Esc", "back")]),
+        }
+        if self.newer.is_some() {
+            k.push(("L", "load newest"));
+        }
+        k.extend([(":", "command"), ("?", "keys"), ("q", "quit")]);
+        k
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Vec<Job> {
+        if k.kind != KeyEventKind::Press {
+            return Vec::new();
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return Vec::new();
+        }
+        if self.focus == Focus::Line {
+            return self.line_key(k.code);
+        }
+        if self.keys_open {
+            if matches!(k.code, KeyCode::Esc | KeyCode::Char('?')) {
+                self.keys_open = false;
+            }
+            return Vec::new();
+        }
+        match k.code {
+            KeyCode::Char('?') => {
+                self.keys_open = true;
+                return Vec::new();
+            }
+            KeyCode::Char('q') => {
+                self.quit = true;
+                return Vec::new();
+            }
+            KeyCode::Char(':') => {
+                self.edit(LineKind::Command, "");
+                return Vec::new();
+            }
+            KeyCode::Char('T') => {
+                self.screen = Screen::Tables;
+                self.panel = None;
+                self.focus = Focus::Main;
+                return Vec::new();
+            }
+            KeyCode::Char('w') => {
+                self.screen = Screen::Twins;
+                self.panel = None;
+                self.focus = Focus::Main;
+                return Vec::new();
+            }
+            KeyCode::Char('L') if self.newer.is_some() => {
+                self.pinned = self.newer.take();
+                self.note = None;
+                return self.reload();
+            }
+            _ => {}
+        }
+        match (self.focus, self.screen) {
+            (Focus::Panel, _) => self.panel_key(k.code),
+            (_, Screen::Tables) => self.list_key(k.code),
+            (_, Screen::Table) => self.table_key(k.code),
+            (_, Screen::Twins) => self.twins_key(k.code),
+        }
+    }
+
+    fn edit(&mut self, kind: LineKind, text: &str) {
+        self.line = Some((kind, LineEdit::new(text)));
+        self.focus = Focus::Line;
+        self.error = None;
+        self.note = None;
+    }
+
+    fn end_edit(&mut self) {
+        self.line = None;
+        self.focus = if self.panel.is_some() {
+            Focus::Panel
+        } else {
+            Focus::Main
+        };
+    }
+
+    fn line_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let Some((kind, edit)) = &mut self.line else {
+            self.focus = Focus::Main;
+            return Vec::new();
+        };
+        let kind = *kind;
+        match code {
+            KeyCode::Esc => {
+                if kind == LineKind::Filter {
+                    self.list_filter.clear();
+                }
+                self.end_edit();
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let text = edit.text.clone();
+                self.end_edit();
+                match kind {
+                    LineKind::Filter => Vec::new(),
+                    LineKind::Command => self.command(&text),
+                }
+            }
+            c => {
+                edit.key(c);
+                if kind == LineKind::Filter {
+                    self.list_filter = edit.text.clone();
+                    self.list_selected = 0;
+                    self.list_top = 0;
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Runs a command of the command line.
+    pub fn command(&mut self, text: &str) -> Vec<Job> {
+        let Some(catalog) = &self.catalog else {
+            self.error = Some("the table catalog is not loaded".into());
+            return Vec::new();
+        };
+        let current = self.view.as_ref().map(|v| v.table.clone());
+        let cmd = match command::parse(text, catalog, current.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(e);
+                return Vec::new();
+            }
+        };
+        match cmd {
+            Command::Quit => {
+                self.quit = true;
+                Vec::new()
+            }
+            Command::Tables => {
+                self.screen = Screen::Tables;
+                self.panel = None;
+                self.focus = Focus::Main;
+                Vec::new()
+            }
+            Command::Twins => {
+                self.screen = Screen::Twins;
+                self.panel = None;
+                self.focus = Focus::Main;
+                Vec::new()
+            }
+            Command::Twin(id) => self.choose_twin(&id),
+            Command::View { table, form, sel } => {
+                self.moves.clear();
+                self.open_view(TableView::new(&table, form, sel))
+            }
+            Command::Export {
+                table,
+                sel,
+                format,
+                to,
+            } => self.export(&table, &sel, format, PathBuf::from(to)),
+        }
+    }
+
+    fn export(&mut self, table: &str, sel: &Sel, format: Format, to: PathBuf) -> Vec<Job> {
+        let Some(twin) = self.pinned.clone() else {
+            return Vec::new();
+        };
+        let mut query = sel.filter_query();
+        query.push(("format".into(), format.name().into()));
+        if let Some(c) = &sel.columns {
+            query.push(("columns".into(), c.join(",")));
+        }
+        if let Some(s) = &sel.sort {
+            query.push(("sort".into(), s.join(",")));
+        }
+        self.next_id += 1;
+        self.pending
+            .insert(self.next_id, Want::Export { to: to.clone() });
+        vec![Job::Download {
+            id: self.next_id,
+            path: format!("/v1/twins/{twin}/tables/{table}/export"),
+            query,
+            to,
+        }]
+    }
+
+    fn choose_twin(&mut self, id: &str) -> Vec<Job> {
+        let pin = self.twins.as_ref().and_then(|l| {
+            l.entry(id)?;
+            Some(l.pin(id).unwrap_or_else(|| id.to_string()))
+        });
+        let Some(pin) = pin else {
+            self.error = Some(format!("the instance has no twin {id}"));
+            return Vec::new();
+        };
+        self.chosen = Some(id.to_string());
+        self.pinned = Some(pin);
+        self.newer = None;
+        self.moves.clear();
+        self.view = None;
+        self.panel = None;
+        self.focus = Focus::Main;
+        self.screen = Screen::Tables;
+        Vec::new()
+    }
+
+    fn list_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let n = self.listed().len();
+        match code {
+            KeyCode::Char('f') => {
+                let f = self.list_filter.clone();
+                self.edit(LineKind::Filter, &f);
+            }
+            KeyCode::Esc => {
+                self.list_filter.clear();
+            }
+            KeyCode::Enter => {
+                let name = self
+                    .listed()
+                    .get(self.list_selected)
+                    .map(|t| t.name.clone());
+                if let Some(name) = name {
+                    self.moves.clear();
+                    return self.open_view(TableView::new(&name, Form::Show, Sel::default()));
+                }
+            }
+            c => self.list_selected = step(self.list_selected, n, c, 10),
+        }
+        Vec::new()
+    }
+
+    fn twins_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let ids: Vec<String> = self
+            .twins
+            .as_ref()
+            .map(|l| l.twins.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        match code {
+            KeyCode::Esc => self.screen = Screen::Tables,
+            KeyCode::Enter => {
+                if let Some(id) = ids.get(self.twin_selected) {
+                    let id = id.clone();
+                    return self.choose_twin(&id);
+                }
+            }
+            c => self.twin_selected = step(self.twin_selected, ids.len(), c, 10),
+        }
+        Vec::new()
+    }
+
+    fn table_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let names: Vec<String> = self
+            .entry()
+            .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        let Some(v) = &mut self.view else {
+            return Vec::new();
+        };
+        let rows = v.grid.as_ref().map_or(0, |g| g.rows.len());
+        match code {
+            KeyCode::Esc => {
+                self.back();
+                Vec::new()
+            }
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(g) = &v.grid {
+                    let cols = shown_columns(g);
+                    let at = cols.iter().position(|&i| i == v.col).unwrap_or(0);
+                    let at = if code == KeyCode::Left {
+                        at.saturating_sub(1)
+                    } else {
+                        (at + 1).min(cols.len().saturating_sub(1))
+                    };
+                    if let Some(&i) = cols.get(at) {
+                        v.col = i;
+                    }
+                }
+                Vec::new()
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let column = v
+                    .grid
+                    .as_ref()
+                    .and_then(|g| g.columns.get(v.col))
+                    .filter(|c| names.contains(c))
+                    .or(names.first())
+                    .cloned();
+                let forms = forms(&v.form, column);
+                let at = forms.iter().position(|f| *f == v.form).unwrap_or(0);
+                let next = if code == KeyCode::Tab {
+                    (at + 1) % forms.len()
+                } else {
+                    (at + forms.len() - 1) % forms.len()
+                };
+                v.form = forms[next].clone();
+                v.cursors.clear();
+                v.starts.clear();
+                v.row = 0;
+                v.col = 0;
+                v.top = 0;
+                v.left = 0;
+                v.grid = None;
+                self.panel = None;
+                self.request_page()
+            }
+            KeyCode::Enter => {
+                let (row, col) = (v.row, v.col);
+                let go = self.view.as_ref().and_then(|v| {
+                    let g = v.grid.as_ref()?;
+                    self.go_of(g, g.rows.get(row)?, col)
+                });
+                match go {
+                    Some(go) => self.follow(go),
+                    None => self.open_panel(),
+                }
+            }
+            KeyCode::Char(' ') => self.open_panel(),
+            KeyCode::Char('f') => {
+                let text = v.form.text(&v.sel);
+                self.edit(LineKind::Command, &format!("{text} "));
+                Vec::new()
+            }
+            KeyCode::Char('e') => {
+                let mut text = format!("export --as csv --to {}.csv", v.table);
+                let flags = v.sel.flags();
+                if !flags.is_empty() {
+                    text = format!("{text} {flags}");
+                }
+                self.edit(LineKind::Command, &text);
+                Vec::new()
+            }
+            KeyCode::Char('s') if v.form == Form::Show => {
+                let Some(column) = v.grid.as_ref().and_then(|g| g.columns.get(v.col).cloned())
+                else {
+                    return Vec::new();
+                };
+                v.sel.sort = Some(vec![if v.sel.sort.as_deref()
+                    == Some(std::slice::from_ref(&column))
+                {
+                    format!("-{column}")
+                } else {
+                    column
+                }]);
+                v.cursors.clear();
+                v.starts.clear();
+                v.row = 0;
+                v.top = 0;
+                self.request_page()
+            }
+            KeyCode::Char('n') => {
+                let Some(next) = v.grid.as_ref().and_then(|g| g.next.clone()) else {
+                    return Vec::new();
+                };
+                let start = v.start() + rows;
+                v.cursors.push(next);
+                v.starts.push(start);
+                v.row = 0;
+                v.top = 0;
+                self.request_page()
+            }
+            KeyCode::Char('N') if !v.cursors.is_empty() => {
+                v.cursors.pop();
+                v.starts.pop();
+                v.row = 0;
+                v.top = 0;
+                self.request_page()
+            }
+            c => {
+                v.row = step(v.row, rows, c, 10);
+                Vec::new()
+            }
+        }
+    }
+
+    fn panel_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let Some(p) = &mut self.panel else {
+            self.focus = Focus::Main;
+            return Vec::new();
+        };
+        match code {
+            KeyCode::Esc => {
+                self.panel = None;
+                self.slide = None;
+                self.focus = Focus::Main;
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let go = p.items.get(p.selected).and_then(Item::go).cloned();
+                match go {
+                    Some(go) => self.follow(go),
+                    None => Vec::new(),
+                }
+            }
+            c => {
+                p.selected = step(p.selected, p.items.len(), c, 10);
+                Vec::new()
+            }
+        }
+    }
+
+    // The mouse.
+
+    pub fn mouse(&mut self, m: MouseEvent) -> Vec<Job> {
+        let inside = |r: Rect| {
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
+        };
+        let (body, first, panel) = (self.hits.body, self.hits.body_first, self.hits.panel);
+        let code = match m.kind {
+            MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            _ => None,
+        };
+        if let Some(code) = code {
+            for _ in 0..3 {
+                match self.focus {
+                    Focus::Panel => {
+                        self.panel_key(code);
+                    }
+                    Focus::Main => match self.screen {
+                        Screen::Tables => {
+                            self.list_key(code);
+                        }
+                        Screen::Table => {
+                            self.table_key(code);
+                        }
+                        Screen::Twins => {
+                            self.twins_key(code);
+                        }
+                    },
+                    Focus::Line => {}
+                }
+            }
+            return Vec::new();
+        }
+        if m.kind != MouseEventKind::Down(MouseButton::Left) || self.focus == Focus::Line {
+            return Vec::new();
+        }
+        if self.panel.is_some() && inside(panel) {
+            let at = usize::from(m.row - panel.y);
+            if let (Some(&i), Some(p)) = (self.panel_rows.get(at), &mut self.panel) {
+                p.selected = i;
+                self.focus = Focus::Panel;
+            }
+            return Vec::new();
+        }
+        if inside(body) {
+            let i = first + usize::from(m.row - body.y);
+            self.focus = Focus::Main;
+            match self.screen {
+                Screen::Tables => {
+                    if i < self.listed().len() {
+                        self.list_selected = i;
+                    }
+                }
+                Screen::Table => {
+                    if let Some(v) = &mut self.view {
+                        let n = v.grid.as_ref().map_or(0, |g| g.rows.len());
+                        if i < n {
+                            v.row = i;
+                        }
+                    }
+                }
+                Screen::Twins => {
+                    let n = self.twins.as_ref().map_or(0, |l| l.twins.len());
+                    if i < n {
+                        self.twin_selected = i;
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// The forms of the tabs: `show`, `summarize`, `unique` and `top`, with
+/// `unique` and `top` on the column `column`, and the form `current` when
+/// it is `lpm` or `describe`.
+pub fn forms(current: &Form, column: Option<String>) -> Vec<Form> {
+    let tab = |f: &Form| std::mem::discriminant(f);
+    let column = column.unwrap_or_default();
+    let mut out = vec![
+        Form::Show,
+        Form::Summarize,
+        Form::Unique {
+            columns: vec![column.clone()],
+        },
+        Form::Top {
+            column,
+            count: None,
+            ascending: false,
+        },
+    ];
+    match out.iter().position(|f| tab(f) == tab(current)) {
+        Some(i) => out[i] = current.clone(),
+        None => out.push(current.clone()),
+    }
+    out
+}
+
+/// The index after a move key in a list of `n` items.
+fn step(at: usize, n: usize, code: KeyCode, page: usize) -> usize {
+    let last = n.saturating_sub(1);
+    match code {
+        KeyCode::Up => at.saturating_sub(1),
+        KeyCode::Down => (at + 1).min(last),
+        KeyCode::PageUp => at.saturating_sub(page),
+        KeyCode::PageDown => (at + page).min(last),
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        _ => at.min(last),
+    }
+}
+
+/// The indices of the columns that the table view and the row panel show:
+/// each column other than a column `<name>_reason` of a column `<name>` of
+/// the grid.
+pub fn shown_columns(g: &Grid) -> Vec<usize> {
+    g.columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            !c.strip_suffix("_reason")
+                .is_some_and(|n| g.columns.iter().any(|x| x == n))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The value of a column of a row.
+pub fn cell<'a>(g: &Grid, row: &'a [Value], name: &str) -> Option<&'a Value> {
+    let i = g.columns.iter().position(|c| c == name)?;
+    row.get(i)
+}
+
+/// The value of the column `<name>_reason` of a row, when the value of
+/// `name` is null.
+pub fn reason_of(g: &Grid, row: &[Value], name: &str) -> Option<Value> {
+    if !cell(g, row, name)?.is_null() {
+        return None;
+    }
+    cell(g, row, &format!("{name}_reason"))
+        .filter(|r| !r.is_null())
+        .cloned()
+}
+
+/// The span texts `<file>:<first>-<last>` of a value of a column of the
+/// semantic type `source_span`.
+fn span_texts(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The file and the line range of a span text, or `None` for a row span.
+pub fn span_range(span: &str) -> Option<(String, String)> {
+    let (file, lines) = span.rsplit_once(':')?;
+    if file.ends_with("#row") || !lines.contains('-') {
+        return None;
+    }
+    Some((file.to_string(), lines.to_string()))
+}

@@ -1,0 +1,45 @@
+╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────╮
+│ show  summarize  unique  top                                                                     │
+│ device  count                                                                                    │
+│ leaf1   8                                                                                        │
+│ leaf2   8                                                                                        │
+│ leaf3   8                                                                                        │
+│ leaf4   8                                                                                        │
+│ spine2  4                                                                                        │
+│ spine1  3                                                                                        │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
+ http://127.0.0.1:8787  builtin.leaf-spine                                                          
+                                                                                                    
+--
+abbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddccdddddddddcceeeeeeccdddccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbccbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+afgggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ijjjjjikkkkiiijjjjjikkkiiijjjikkkkiiijikkkkkkiiijikkkkiiijikkkkkkkkkiiijikkkkkkkkkkkkkiiijikkkkkkiii
+hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+j fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+k fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

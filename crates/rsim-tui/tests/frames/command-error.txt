@@ -1,0 +1,40 @@
+╭ fib ───────────────────────────────────────────────────────────────────────────────── 1-39 of 39 ╮
+│ show  summarize  unique  top                                                                     │
+│ device  vrf      prefix        kind       function      next_hops                         proven │
+│ leaf1   default  192.0.2.1/32  local      leaf1/route                                     leaf1.┃│
+│ leaf1   default  192.0.2.2/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.││
+│ leaf1   default  192.0.2.3/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.││
+│ leaf1   default  192.0.2.4/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.││
+│ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9                              leaf1.││
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
+ http://127.0.0.1:8787  builtin.leaf-spine                                                          
+ fib has no column nope                                                                             
+--
+abbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccca
+adeeeeddcccccccccddccccccddcccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adbbbbbbddbbbddddddbbbbbbddddddddbbbbdddddddbbbbbbbbddddddbbbbbbbbbdddddddddddddddddddddddddbbbbbbda
+afgggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+klllllkmmmmkkklllllkmmmkkklllkmmmmkkklkmmmmmmkkklkmmmmkkklkmmmmmmmmmkkklkmmmmmmmmmmmmmkkklkmmmmmmkkk
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+knnnnnnnnnnnnnnnnnnnnnnkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+j fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+l fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+m fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+n fg=Rgb(255, 141, 117) bg=Rgb(15, 19, 24) modifier=NONE

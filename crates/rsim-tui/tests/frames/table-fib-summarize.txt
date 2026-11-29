@@ -1,0 +1,45 @@
+╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ show  summarize  unique  top                                                                                                             │
+│ column      distinct  nulls  top                                                                                                         │
+│ device      6         0      leaf1 (8), leaf2 (8), leaf3 (8), leaf4 (8), spine2 (4)                                                      │
+│ vrf         2         0      default (23), tenant (16)                                                                                   │
+│ prefix      8         0      192.0.2.1/32 (6), 192.0.2.2/32 (6), 192.0.2.3/32 (6), 192.0.2.4/32 (5), 10.1.0.0/24 (4)                     │
+│ kind        3         0      static (31), connected (4), local (4)                                                                       │
+│ function    6         0      leaf1/route (8), leaf2/route (8), leaf3/route (8), leaf4/route (8), spine2/route (4)                        │
+│ next_hops   20        0      eth9 (4), 172.16.1.2@eth1 (3), 172.16.1.4@eth1 (3), 172.16.1.6@eth1 (3), 172.16.1.8@eth1 (3)                │
+│ provenance  39        0      leaf1.conf:11-11 (1), leaf1.conf:12-12 (1), leaf1.conf:13-13 (1), leaf1.conf:14-14 (1), leaf1.conf:15-15 (1 │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddcceeeeeeeeeccddddddccdddccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbccccccbbbbbbbbccbbbbbccbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+afggggggffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ijjjjjikkkkiiijjjjjikkkiiijjjikkkkiiijikkkkkkiiijikkkkiiijikkkkkkkkkiiijikkkkkkkkkkkkkiiijikkkkkkiiijjjikkkkiiijikkkkkkkiiijikkkkiiijikkkkii
+hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+j fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+k fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
