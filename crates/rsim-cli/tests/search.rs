@@ -123,7 +123,7 @@ fn a_search_gives_a_group_for_each_table_with_a_match() {
             K::Text,
             vec![
                 group("devices", &[("device", Eq, 1)], 1),
-                group("functions", &[("device", Eq, 12)], 12),
+                group("functions", &[("device", Eq, 11)], 11),
                 group("attachments", &[("device", Eq, 1)], 1),
                 group("edge-interfaces", &[("device", Eq, 1)], 1),
                 group("fib", &[("device", Eq, 8)], 8),
@@ -147,10 +147,14 @@ fn a_search_gives_a_group_for_each_table_with_a_match() {
                 group("devices", &[("device", Contains, 2)], 2),
                 group(
                     "functions",
-                    &[("function", Contains, 20), ("device", Contains, 20)],
-                    20,
+                    &[("function", Contains, 23), ("device", Contains, 23)],
+                    23,
                 ),
-                group("fib", &[("device", Contains, 7)], 7),
+                group(
+                    "fib",
+                    &[("device", Contains, 7), ("function", Contains, 7)],
+                    7,
+                ),
                 group(
                     "links",
                     &[("device", Contains, 8), ("peer_device", Contains, 8)],
@@ -196,7 +200,7 @@ fn a_search_gives_a_group_for_each_table_with_a_match() {
             K::Device,
             vec![
                 group("devices", &[("device", Eq, 1)], 1),
-                group("functions", &[("device", Eq, 7)], 7),
+                group("functions", &[("device", Eq, 8)], 8),
                 group("attachments", &[("device", Eq, 1)], 1),
                 group("edge-interfaces", &[("device", Eq, 1)], 1),
                 group("fib", &[("device", Eq, 4)], 4),
