@@ -46,8 +46,10 @@ Complete:
 - the crate `rsim-guard`: the database guard (the table `ospf-guard`) and the route guard (the table `rib-guard`, the claim `rib-fib-agree` and the guard flag of each route lookup step)
 - the BGP calculation in `rsim-routing`: the policy evaluator, the decision function, the propagation and the convergence detection, on hand-built inputs
 - BGP from the config of VyOS, NX-OS, IOS-XR and IOS-XE, the section `bgp_routes` and the BGP rows of the guard
+- redistribution, VRF leaking and the EVPN import
+- the routing benchmark `cargo bench -p rsim-routing --bench routing`
 
-Not started: redistribution, VRF leaking, the EVPN import and the benchmark.
+Not done: a recorded result of the routing benchmark.
 
 ## Step 5
 
