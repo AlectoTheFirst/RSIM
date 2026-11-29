@@ -46,8 +46,10 @@ Complete:
 - the crate `rsim-guard`: the database guard (the table `ospf-guard`) and the route guard (the table `rib-guard`, the claim `rib-fib-agree` and the guard flag of each route lookup step)
 - the BGP calculation in `rsim-routing`: the policy evaluator, the decision function, the propagation and the convergence detection, on hand-built inputs
 - BGP from the config of VyOS, NX-OS, IOS-XR and IOS-XE, the section `bgp_routes` and the BGP rows of the guard
+- redistribution, VRF leaking and the EVPN import
+- the routing benchmark `cargo bench -p rsim-routing --bench routing`
 
-Not started: redistribution, VRF leaking, the EVPN import and the benchmark.
+Not done: a recorded result of the routing benchmark.
 
 ## Step 5
 
@@ -66,6 +68,7 @@ Complete:
 - the second VLAN tag with the TPIDs
 - the container images, the compose file, the Helm chart and the CI image build
 - part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
+- part T2a of `rsim-tui`: the route `GET /v1/twins/{twin}/search`, `tables::search`, the MCP tool `search` and the command `rsim <twin> search <text>`
 - part T3 of `rsim-tui`: the history and the completion of the command line, the commands `path` and `set`, the path list, the hop list with the reply, the step panel with the source lines, the packet replay on the hop list, and the part table of a set query
 - part T4 of `rsim-tui`: the claim catalog and the claim view on the twin, the devices and a query, the difference of a table, a query and a claim against the previous snapshot with the fade of the changed rows, and the link-down layers `down` and `up`
 - part T5 of `rsim-tui`: the topology view of a scope and of the paths of a query, with the Braille lines on the canvas, the device cards, the links that are down in the link-down layers, the limit of 300 devices with the device field, the packet replay on the map and the move of the view with the mouse

@@ -5,25 +5,51 @@
 //! with the keys inside it, and each key whose prefix holds a possible next
 //! hop with all keys. Each group runs alone, in the order of its first key.
 //!
+//! A tie of a selection gives the tied path whose next hop is a collected
+//! next hop of [`BgpInput::observed`], when exactly 1 tied path has one.
+//! The result of a component lists these routes.
+//!
 //! 1. The forward pass runs synchronous rounds from the state with no best
 //!    path. Each round computes the best path of each variable from the
 //!    best paths of the round before. Brent's algorithm finds the fixed
 //!    point or the cycle by exact comparison of the states.
 //! 2. The uniqueness check builds the possible candidates of each variable
-//!    by a closure over the sessions. It applies when no process with a
-//!    candidate in the group has a route-reflector client, no candidate is unknown, and no
-//!    pair of candidates of a variable is decided by the MED with no
-//!    always-compare-med, by the IGP cost, or by a tie. The greedy
+//!    by a closure over the sessions. It runs on each component of the
+//!    variables over the dependencies of their candidates, and it applies to
+//!    a component when no candidate is unknown and no pair of candidates
+//!    of a variable from 2 sources is decided by the MED with no
+//!    always-compare-med, by the IGP cost, or by a tie that the collected
+//!    next hops do not decide. A pair that
+//!    the cluster list, the originator ID or the neighbour address decides
+//!    has a strict order, also at a route reflector. The greedy
 //!    construction of Griffin, Shepherd and Wilfong then fixes a variable
 //!    when its selection from the fixed variables does not change by any
 //!    possible candidate from a variable that is not fixed. A fixed point
 //!    with each variable fixed to its value is `Converged`.
+//!    A component where the check does not apply takes the state of the
+//!    rounds with the collected selection, with no search, when the
+//!    collected selection confirms it. In these rounds, a variable with a
+//!    collected selection takes the candidate that it marks, when it marks
+//!    exactly 1. The state is confirmed when a variable of the component has
+//!    a collected selection, the selection of each variable from the state
+//!    is its best path and no tie, and the collected selection of each
+//!    variable marks its best path. Its method is the check of the
+//!    collected state, and the group gets the note "another stable state is
+//!    possible" when the forward pass reaches a fixed point. Else the detail
+//!    of the component holds the reason why the check stops.
 //! 3. Else the search assigns each variable that is not fixed a source:
 //!    no path, an unknown path, the `network` path, the aggregate path, a
-//!    seed or a session. The path of a variable follows from its source and
-//!    the path of the sender. An assignment is stable when the source of
-//!    each variable gives its selection, or a tied path of it. The search
-//!    has no bound.
+//!    seed, a session or a leak. The path of a variable follows from its
+//!    source and the path of the sender. An assignment is stable when the
+//!    source of each variable gives its selection, or a tied path of it.
+//!    A variable with no possible candidate has no path. The search runs on
+//!    each component of the variables over the dependencies of their
+//!    candidates, from the variables with an origination, a redistribution
+//!    or a seed, and the stable assignments are the combinations of the
+//!    components. A variable has an unknown source only when it can be
+//!    unknown, and a check does not wait for a link or a leak that gives no
+//!    path for each possible value of its source. The search of a component
+//!    stops after `limit` steps. A step is one node of the walk.
 //! 4. 2 stable assignments are distinct when they differ in the paths that
 //!    a variable installs or in a path that a variable sends. 0 distinct
 //!    outcomes give `NoConvergence` with the cycle of the forward pass, and
@@ -35,13 +61,20 @@
 //!    the reason "convergence not determined" and the text of each unknown
 //!    route of the outcome as its details, and each variable with a
 //!    possible candidate is unknown. More give `MultipleStableOutcomes`,
-//!    and the routes of the group are unknown.
+//!    and the routes of the component are unknown. The routes of the other
+//!    components keep their result.
 //!    0 outcomes with a fixed point of the forward pass give the result
 //!    `Unknown` with the reason "internal error".
+//! 5. A component whose search stops at the limit gives the result
+//!    `Unknown` with the reason "convergence not determined", the count of
+//!    variables and the prefixes of the component, the limit and the steps.
+//!    It never gives one of the 3 results.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
+use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
 
 use super::decision::{Decision, DecisionStep, decide};
@@ -50,7 +83,7 @@ use super::propagate::{
     BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source, inside,
 };
 use super::session::Offer;
-use super::{BgpPath, Family, LocalOrigin, Reason, RouteKey, SessionKind, Unknown};
+use super::{BgpPath, Family, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown};
 use crate::install::Candidate;
 use crate::platform::{Origin, Platform};
 
@@ -61,6 +94,13 @@ pub const NOT_SAFE: &str = "not safe under all timings";
 /// The note of a group with one stable outcome of the search, a fixed point
 /// of the forward pass and no dispute wheel.
 pub const NOT_CHECKED: &str = "safety under all timings not checked";
+
+/// The note of a group with a component whose state the collected
+/// selection confirms.
+pub const OTHER_STATE: &str = "another stable state is possible";
+
+/// The steps of the search of one component in [`compute`].
+pub const SEARCH_STEP_LIMIT: usize = 1_000_000;
 
 /// A route key at a process.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,9 +197,59 @@ pub struct GroupResult {
     /// The rounds that the forward pass runs until Brent's algorithm finds
     /// the fixed point or the cycle.
     pub rounds: usize,
-    /// True if the forward pass reaches a fixed point. The routes of a
-    /// converged group are then the routes of the fixed point.
+    /// True if the forward pass reaches a fixed point.
     pub fixed_point: bool,
+    /// The result of each component of the group, with the method that
+    /// decides it.
+    pub parts: Vec<PartResult>,
+}
+
+/// The method that decides the result of a component of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Method {
+    /// The uniqueness check fixes each variable, so the component has
+    /// exactly 1 stable outcome.
+    UniquenessCheck,
+    /// The search walks each assignment of the variables that the check
+    /// does not fix and finds each stable outcome.
+    CompleteSearch,
+    /// The search stops at the step limit.
+    StepLimit,
+    /// Each variable has 1 possible value, so the component has exactly 1
+    /// stable outcome.
+    OneValue,
+    /// The stable state of the rounds with the collected selection is the
+    /// state that the collected selection confirms. Another stable state is
+    /// possible.
+    CollectedState,
+}
+
+impl Method {
+    pub fn text(self) -> &'static str {
+        match self {
+            Method::UniquenessCheck => "uniqueness check",
+            Method::CompleteSearch => "complete search",
+            Method::StepLimit => "search to the step limit",
+            Method::OneValue => "one possible value of each variable",
+            Method::CollectedState => "check of the collected state",
+        }
+    }
+}
+
+/// The result of one component of a group: the variables whose candidates
+/// read each other, and no other variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartResult {
+    pub keys: BTreeSet<RouteKey>,
+    pub variables: usize,
+    pub method: Method,
+    /// The nodes that the search walks.
+    pub steps: usize,
+    /// The count of distinct stable outcomes that the search finds.
+    pub outcomes: usize,
+    pub convergence: ConvergenceKind,
+    /// The routes of the result whose tie the collected next hops decide.
+    pub observed: BTreeSet<RouteAt>,
 }
 
 /// An event of the calculation for the 3D view.
@@ -184,8 +274,8 @@ pub enum Event {
 /// The result of the BGP calculation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BgpResult {
-    /// The state of each route with a path. The routes of a group with a
-    /// result other than `Converged` are unknown.
+    /// The state of each route with a path. The routes of a component with
+    /// a result other than `Converged` are unknown.
     pub routes: BTreeMap<RouteAt, RouteState>,
     pub groups: Vec<GroupResult>,
     pub events: Vec<Event>,
@@ -222,6 +312,13 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
                     union(&mut parent, ai, j);
                 }
             }
+        }
+    }
+    for (j, k) in keys.iter().enumerate() {
+        if k.family == Family::EvpnIpPrefix
+            && let Ok(u) = keys.binary_search(&RouteKey::unicast(k.prefix))
+        {
+            union(&mut parent, u, j);
         }
     }
     let hops = net.next_hop_addresses();
@@ -312,7 +409,7 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
 /// The forward pass: the fixed point, or the cycle states with the first
 /// round of the cycle, and the number of rounds.
 enum Forward {
-    Fixed(Vec<BestPath>),
+    Fixed,
     Cycle {
         first_round: usize,
         states: Vec<Vec<BestPath>>,
@@ -351,7 +448,7 @@ fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, u
         lam += 1;
     }
     if lam == 1 {
-        return (Forward::Fixed(hare), rounds);
+        return (Forward::Fixed, rounds);
     }
     let mut t = x0.clone();
     let mut h = x0;
@@ -433,8 +530,21 @@ fn possible(
     if let Some(n) = &g.network[v] {
         push(None, Source::Network, n.clone());
     }
+    for (ri, o) in &g.redistributed[v] {
+        push(None, Source::Redistribute(*ri), o.clone());
+    }
     for (si, o) in &g.seeds[v] {
         push(None, Source::Seed(*si), o.clone());
+    }
+    for (pos, &(li, w)) in g.inleaks[v].iter().enumerate() {
+        match &fixed[w] {
+            Some(x) => push(None, Source::Leak(pos), g.leak(li, x)),
+            None => {
+                for x in values(w) {
+                    push(Some(w), Source::Leak(pos), g.leak(li, &x));
+                }
+            }
+        }
     }
     if g.has_aggregate[v] {
         let cs = &g.contributors[v];
@@ -497,47 +607,172 @@ fn domains(g: &Group<'_, '_>) -> Vec<BTreeSet<BestPath>> {
     }
 }
 
-/// True if the uniqueness check applies to the group with the domains
-/// `dom`.
-fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>]) -> bool {
-    for (v, d) in dom.iter().enumerate() {
-        if d.iter().any(|b| matches!(b, BestPath::Unknown(_))) {
-            return false;
+/// `Ok` if the uniqueness check applies to the variables `part` of the
+/// group with the domains `dom`: no possible candidate is unknown, and each
+/// pair of possible candidates from different sources has a best path that
+/// no IGP cost decides, and no MED with no always-compare-med unless each
+/// possible candidate of the variable has the same neighbour AS. A tie that
+/// the observed next hops decide applies. 2 candidates from one source never
+/// compete, because a source sends 1 path at a time. `Err` holds the first
+/// variable and pair where the check does not apply.
+fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Result<(), String> {
+    let none = vec![None; g.vars.len()];
+    for &v in part {
+        let (p, k) = g.at(v);
+        let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
+        let cands = possible(g, v, dom, &none);
+        let mut held: Vec<(Source, &BgpPath)> = Vec::with_capacity(cands.len());
+        for (_, c) in &cands {
+            match &c.offer {
+                Ok(x) => held.push((c.source, x)),
+                Err(u) => return Err(format!("{at}: a candidate is unknown: {u}")),
+            }
         }
-        let held: Vec<&BgpPath> = d
-            .iter()
-            .filter_map(|b| match b {
-                BestPath::Path(x) => Some(x),
-                _ => None,
-            })
-            .collect();
         if held.is_empty() {
             continue;
         }
-        let (p, _) = g.at(v);
-        if p.neighbors.values().any(|nb| nb.route_reflector_client) {
-            return false;
-        }
         let Some(profile) = p.profile() else {
-            return false;
+            return Err(format!("{at}: no bgp profile"));
         };
+        let first = held[0].1.as_path.neighbour_as();
+        let one_as = first != NeighbourAs::Set
+            && held.iter().all(|(_, x)| x.as_path.neighbour_as() == first);
+        let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {
-                let pair = [held[i].clone(), held[j].clone()];
-                match decide(&pair, &p.options, Some(&profile)) {
-                    Decision::Best { step, .. } => {
-                        if step == Some(DecisionStep::IgpCost)
-                            || (step == Some(DecisionStep::Med) && !p.options.always_compare_med)
-                        {
-                            return false;
+                if held[i].0 == held[j].0 {
+                    continue;
+                }
+                let (a, b) = (held[i].1, held[j].1);
+                let pair = [a.clone(), b.clone()];
+                let what = match decide(&pair, &p.options, Some(&profile)) {
+                    Decision::Tie { .. } if g.observed_between(v, a, b) => continue,
+                    Decision::Best { step, .. } => match step {
+                        Some(DecisionStep::IgpCost) => "the igp cost decides",
+                        Some(DecisionStep::Med) if !p.options.always_compare_med && !one_as => {
+                            "the med decides and the candidates have more than 1 neighbour as"
                         }
+                        _ => continue,
+                    },
+                    Decision::Tie { .. } => "a tie with no observed next hop of 1 of the paths",
+                    _ => "the decision is not known",
+                };
+                return Err(format!(
+                    "{at}: {what} between the paths with the next hops {} and {}",
+                    hop(a),
+                    hop(b)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rounds of the forward pass in which a variable with a collected
+/// selection takes the candidate that it marks, when it marks exactly 1
+/// candidate. The fixed point, or `Err` after `4 * n + 16` rounds for `n`
+/// variables with no fixed point.
+fn collected_pass(g: &Group<'_, '_>) -> Result<Vec<BestPath>, String> {
+    let n = g.vars.len();
+    let mut state = vec![BestPath::None; n];
+    for _ in 0..4 * n + 16 {
+        let get = |w: usize| Some(state[w].clone());
+        let next: Vec<BestPath> = (0..n)
+            .map(|v| {
+                let cands = g
+                    .candidates(v, &get)
+                    .expect("a full state gives each variable");
+                if let Some(o) = g.net.observed.get(&g.vars[v]) {
+                    let mut hit = cands
+                        .iter()
+                        .filter_map(|c| c.offer.as_ref().ok())
+                        .filter(|x| o.marks(x));
+                    if let (Some(x), None) = (hit.next(), hit.next()) {
+                        return BestPath::Path(x.clone());
                     }
-                    _ => return false,
+                }
+                g.choose(v, &cands).pick()
+            })
+            .collect();
+        if next == state {
+            return Ok(state);
+        }
+        state = next;
+    }
+    let get = |w: usize| Some(state[w].clone());
+    let mut by: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (v, now) in state.iter().enumerate() {
+        let cands = g
+            .candidates(v, &get)
+            .expect("a full state gives each variable");
+        if g.choose(v, &cands).pick() != *now {
+            let at = route_at(g, v);
+            by.entry((at.device, at.vrf))
+                .or_default()
+                .insert(at.key.prefix.to_string());
+        }
+    }
+    let list: Vec<String> = by
+        .into_iter()
+        .map(|((d, vrf), p)| {
+            format!(
+                "{d} in vrf {vrf} for {}",
+                p.into_iter().collect::<Vec<_>>().join(" ")
+            )
+        })
+        .collect();
+    Err(format!(
+        "the rounds with the collected selection reach no fixed point, and the routes that change \
+         are {}",
+        list.join(", ")
+    ))
+}
+
+/// `Ok` if `state` is a stable state that the collected selection confirms
+/// for the variables `part`: a variable of `part` has a collected
+/// selection, the selection of each variable from `state` is its best path
+/// and no tie, and the collected selection of each variable marks its best
+/// path or its best path is unknown. `Err` holds the first variable where
+/// the check stops.
+fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<(), String> {
+    let get = |w: usize| Some(state[w].clone());
+    let mut any = false;
+    for &v in part {
+        let (p, k) = g.at(v);
+        let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
+        let Some(cands) = g.candidates(v, &get) else {
+            return Err(format!("{at}: the candidates are not known"));
+        };
+        let choice = g.choose(v, &cands);
+        if matches!(choice, Choice::Tie(_)) {
+            return Err(format!("{at}: a tie with no collected selection"));
+        }
+        if choice.pick() != state[v] {
+            return Err(format!("{at}: the state is not stable"));
+        }
+        if let Some(o) = g.net.observed.get(&g.vars[v]) {
+            any = true;
+            match &state[v] {
+                BestPath::Path(b) if o.marks(b) => {}
+                BestPath::Unknown(_) => {}
+                BestPath::Path(b) => {
+                    return Err(format!(
+                        "{at}: the collected selection does not mark the best path with the next \
+                         hop {}",
+                        b.next_hop.map_or("none".to_string(), |h| h.to_string())
+                    ));
+                }
+                BestPath::None => {
+                    return Err(format!("{at}: a collected selection and no best path"));
                 }
             }
         }
     }
-    true
+    if any {
+        Ok(())
+    } else {
+        Err("no variable has a collected selection".to_string())
+    }
 }
 
 /// The greedy construction: the fixed value of each variable that it
@@ -545,6 +780,7 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>]) -> bool {
 fn greedy(
     g: &Group<'_, '_>,
     dom: &[BTreeSet<BestPath>],
+    active: &[bool],
 ) -> (Vec<Option<BestPath>>, Option<Vec<WheelSpoke>>) {
     let n = g.vars.len();
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
@@ -552,7 +788,7 @@ fn greedy(
     loop {
         let mut progress = false;
         for v in 0..n {
-            if fixed[v].is_some() {
+            if fixed[v].is_some() || !active[v] {
                 continue;
             }
             blocks[v] = None;
@@ -594,7 +830,7 @@ fn greedy(
     }
     let mut wheel = None;
     'start: for start in 0..n {
-        if fixed[start].is_some() {
+        if fixed[start].is_some() || !active[start] {
             continue;
         }
         let mut seen: Vec<usize> = Vec::new();
@@ -655,6 +891,9 @@ struct Derive<'s, 'g, 'n, 'a> {
     g: &'g Group<'n, 'a>,
     fixed: &'s [Option<BestPath>],
     assign: &'s [Option<Assign>],
+    /// The links and leaks into a variable that give no path for each
+    /// possible value of their source variable.
+    silent: &'s BTreeSet<(usize, Source)>,
     memo: RefCell<Vec<Memo>>,
 }
 
@@ -702,12 +941,24 @@ impl Derive<'_, '_, '_, '_> {
                     .collect::<Result<_, _>>()?;
                 Self::path(&g.aggregate(v, &cs))
             }
+            Assign::From(Source::Redistribute(ri)) => {
+                let (_, o) = g.redistributed[v]
+                    .iter()
+                    .find(|(r, _)| *r == ri)
+                    .ok_or(Fail::Invalid)?;
+                Self::path(o)
+            }
             Assign::From(Source::Seed(si)) => {
                 let (_, o) = g.seeds[v]
                     .iter()
                     .find(|(s, _)| *s == si)
                     .ok_or(Fail::Invalid)?;
                 Self::path(o)
+            }
+            Assign::From(Source::Leak(pos)) => {
+                let &(li, w) = g.inleaks[v].get(pos).ok_or(Fail::Invalid)?;
+                let b = self.best(w)?;
+                Self::path(&g.leak(li, &b))
             }
             Assign::From(Source::Link(l)) => {
                 let &(_, w) = g.inlinks[v]
@@ -742,7 +993,8 @@ impl Derive<'_, '_, '_, '_> {
                 None
             }
         };
-        let Some(cands) = self.g.candidates(v, &get) else {
+        let skip = |s: Source| self.silent.contains(&(v, s));
+        let Some(cands) = self.g.candidates_with(v, &get, &skip) else {
             return match fail.into_inner() {
                 Some(Fail::Missing) => Err(Fail::Missing),
                 _ => Ok(false),
@@ -804,14 +1056,219 @@ fn grounded(g: &Group<'_, '_>, assign: &[Option<Assign>], picks: &mut [BestPath]
     }
 }
 
-/// The best paths of each stable assignment, in the order of the search.
-fn search(g: &Group<'_, '_>, fixed: &[Option<BestPath>]) -> Vec<Vec<BestPath>> {
+/// The variables that the candidates of `v` read.
+fn dependencies(g: &Group<'_, '_>, v: usize) -> Vec<usize> {
+    let mut out = g.contributors[v].clone();
+    for &(_, w) in &g.inlinks[v] {
+        out.push(w);
+        out.extend(g.suppressors[w].iter().copied());
+    }
+    out.extend(g.inleaks[v].iter().map(|(_, w)| *w));
+    out
+}
+
+/// The free variables of `fixed` in the components over the dependencies
+/// of their candidates, each in the order of the variables.
+fn components(g: &Group<'_, '_>, fixed: &[Option<BestPath>]) -> Vec<Vec<usize>> {
     let n = g.vars.len();
-    let free: Vec<usize> = (0..n).filter(|&v| fixed[v].is_none()).collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for v in (0..n).filter(|&v| fixed[v].is_none()) {
+        for w in dependencies(g, v) {
+            if fixed[w].is_none() {
+                let (a, b) = (root(&mut parent, v), root(&mut parent, w));
+                if a != b {
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut by: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for v in (0..n).filter(|&v| fixed[v].is_none()) {
+        let r = root(&mut parent, v);
+        by.entry(r).or_default().push(v);
+    }
+    by.into_values().collect()
+}
+
+/// The free variables of `fixed` in the order of the search: a
+/// breadth-first walk from the variables with an origination, a
+/// redistribution or a seed, and from the variables whose dependencies are
+/// fixed, along the variables that read them, then the other free variables
+/// in their order.
+fn search_order(g: &Group<'_, '_>, fixed: &[Option<BestPath>]) -> Vec<usize> {
+    let n = g.vars.len();
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for v in (0..n).filter(|&v| fixed[v].is_none()) {
+        for w in dependencies(g, v) {
+            readers[w].push(v);
+        }
+    }
+    let mut seen = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    for v in (0..n).filter(|&v| fixed[v].is_none()) {
+        let sourced = g.network[v].is_some()
+            || g.has_aggregate[v]
+            || !g.redistributed[v].is_empty()
+            || !g.seeds[v].is_empty()
+            || dependencies(g, v).iter().all(|&w| fixed[w].is_some());
+        if sourced {
+            seen[v] = true;
+            queue.push_back(v);
+        }
+    }
+    for v in (0..n).filter(|&v| fixed[v].is_some()) {
+        for &r in &readers[v] {
+            if !seen[r] {
+                seen[r] = true;
+                queue.push_back(r);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(v) = queue.pop_front() {
+        out.push(v);
+        for &r in &readers[v] {
+            if !seen[r] {
+                seen[r] = true;
+                queue.push_back(r);
+            }
+        }
+    }
+    out.extend((0..n).filter(|&v| fixed[v].is_none() && !seen[v]));
+    out
+}
+
+/// The variables that can have an unknown selection: a variable with an
+/// unknown possible candidate of the domains `dom`, a variable whose
+/// decision over 1, 2 or all of its possible paths is unknown, a variable
+/// with an unknown fixed value, and each variable that reads one of them
+/// through a source of `dependencies` that is not in `silent`.
+fn unknowable(
+    g: &Group<'_, '_>,
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    silent: &BTreeSet<(usize, Source)>,
+) -> Vec<bool> {
+    let n = g.vars.len();
+    let mut can = vec![false; n];
+    for v in 0..n {
+        if let Some(f) = &fixed[v] {
+            can[v] = matches!(f, BestPath::Unknown(_));
+            continue;
+        }
+        let cands: Vec<Cand> = possible(g, v, dom, fixed)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        if cands.iter().any(|c| c.offer.is_err()) {
+            can[v] = true;
+            continue;
+        }
+        let unknown = |set: &[Cand]| matches!(g.choose(v, set), Choice::Unknown(_));
+        can[v] = unknown(&cands)
+            || (0..cands.len())
+                .any(|i| (i..cands.len()).any(|j| unknown(&[cands[i].clone(), cands[j].clone()])));
+    }
+    let reads = |v: usize| -> Vec<usize> {
+        let mut out = g.contributors[v].clone();
+        for &(l, w) in &g.inlinks[v] {
+            if !silent.contains(&(v, Source::Link(l))) {
+                out.push(w);
+                out.extend(g.suppressors[w].iter().copied());
+            }
+        }
+        for (pos, &(_, w)) in g.inleaks[v].iter().enumerate() {
+            if !silent.contains(&(v, Source::Leak(pos))) {
+                out.push(w);
+            }
+        }
+        out
+    };
+    loop {
+        let mut changed = false;
+        for v in 0..n {
+            if fixed[v].is_none() && !can[v] && reads(v).iter().any(|&w| can[w]) {
+                can[v] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return can;
+        }
+    }
+}
+
+/// The result of the search of one component.
+struct Searched {
+    /// The stable assignments with distinct outcomes, in the order of the
+    /// search.
+    distinct: Vec<Vec<BestPath>>,
+    steps: usize,
+    /// True if the search stops at the step limit.
+    limited: bool,
+}
+
+/// The stable assignments of the free variables of `fixed`, which are one
+/// component, with distinct outcomes over the variables of the component.
+/// The options of a variable are no path, and with a possible candidate of
+/// the domains `dom` each source of a possible candidate and, for a
+/// variable of [`unknowable`], an unknown selection. The search stops after
+/// `limit` steps.
+fn search(
+    g: &Group<'_, '_>,
+    fixed: &[Option<BestPath>],
+    dom: &[BTreeSet<BestPath>],
+    limit: usize,
+) -> Searched {
+    let n = g.vars.len();
+    let free = search_order(g, fixed);
+    // A link or a leak whose source gives no path for each value of its
+    // domain and for an unknown value gives no candidate, so the check of a
+    // variable does not wait for that source.
+    let probe = BestPath::Unknown(Unknown::new(Reason::SelectionNotKnown, String::new()));
+    let mut silent: BTreeSet<(usize, Source)> = BTreeSet::new();
+    for &v in &free {
+        for &(l, w) in &g.inlinks[v] {
+            if g.suppressors[w].is_empty()
+                && dom[w]
+                    .iter()
+                    .chain([&probe])
+                    .all(|x| matches!(g.transfer(l, w, x), Offer::None))
+            {
+                silent.insert((v, Source::Link(l)));
+            }
+        }
+        for (pos, &(li, w)) in g.inleaks[v].iter().enumerate() {
+            if dom[w]
+                .iter()
+                .chain([&probe])
+                .all(|x| matches!(g.leak(li, x), Offer::None))
+            {
+                silent.insert((v, Source::Leak(pos)));
+            }
+        }
+    }
+    let can = unknowable(g, fixed, dom, &silent);
     let domains: Vec<Vec<Assign>> = free
         .iter()
         .map(|&v| {
-            let mut d = vec![Assign::Empty, Assign::Unknown];
+            let cands = possible(g, v, dom, fixed);
+            let sources: BTreeSet<Source> = cands
+                .iter()
+                .filter(|(_, c)| c.offer.is_ok())
+                .map(|(_, c)| c.source)
+                .collect();
+            let mut d = vec![Assign::Empty];
+            if !cands.is_empty() && can[v] {
+                d.push(Assign::Unknown);
+            }
             if g.network[v].is_some() {
                 d.push(Assign::From(Source::Network));
             }
@@ -819,225 +1276,501 @@ fn search(g: &Group<'_, '_>, fixed: &[Option<BestPath>]) -> Vec<Vec<BestPath>> {
                 d.push(Assign::From(Source::Aggregate));
             }
             d.extend(
+                g.redistributed[v]
+                    .iter()
+                    .map(|(r, _)| Assign::From(Source::Redistribute(*r))),
+            );
+            d.extend(
                 g.seeds[v]
                     .iter()
                     .map(|(s, _)| Assign::From(Source::Seed(*s))),
             );
+            d.extend((0..g.inleaks[v].len()).map(|pos| Assign::From(Source::Leak(pos))));
             d.extend(
                 g.inlinks[v]
                     .iter()
                     .map(|(l, _)| Assign::From(Source::Link(*l))),
             );
+            d.retain(|a| match a {
+                Assign::From(s) => sources.contains(s),
+                _ => true,
+            });
             d
         })
         .collect();
-    let mut assign: Vec<Option<Assign>> = vec![None; n];
-    let mut found = Vec::new();
-    fn walk(
-        g: &Group<'_, '_>,
-        fixed: &[Option<BestPath>],
-        free: &[usize],
-        domains: &[Vec<Assign>],
-        depth: usize,
-        assign: &mut Vec<Option<Assign>>,
-        found: &mut Vec<Vec<BestPath>>,
-    ) {
-        let n = g.vars.len();
-        let d = Derive {
-            g,
-            fixed,
-            assign: &assign[..],
-            memo: RefCell::new(vec![Memo::Todo; n]),
-        };
-        let mut complete = true;
-        for &u in &free[..depth] {
-            match d.stable(u) {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(_) => complete = false,
+    struct Walk<'w, 'g, 'n, 'a> {
+        g: &'g Group<'n, 'a>,
+        fixed: &'w [Option<BestPath>],
+        free: &'w [usize],
+        domains: &'w [Vec<Assign>],
+        silent: &'w BTreeSet<(usize, Source)>,
+        distinct: Vec<Vec<BestPath>>,
+        keys: Vec<OutcomeKey>,
+        steps: usize,
+        limit: usize,
+        limited: bool,
+    }
+    impl Walk<'_, '_, '_, '_> {
+        fn walk(&mut self, depth: usize, assign: &mut Vec<Option<Assign>>) {
+            if self.steps >= self.limit {
+                self.limited = true;
+                return;
             }
-        }
-        if depth == free.len() {
-            if complete {
-                let picks: Result<Vec<BestPath>, Fail> = (0..n).map(|v| d.best(v)).collect();
-                if let Ok(mut p) = picks
-                    && grounded(g, assign, &mut p)
-                {
-                    found.push(p);
+            self.steps += 1;
+            let g = self.g;
+            let n = g.vars.len();
+            let d = Derive {
+                g,
+                fixed: self.fixed,
+                assign: &assign[..],
+                silent: self.silent,
+                memo: RefCell::new(vec![Memo::Todo; n]),
+            };
+            let mut complete = true;
+            for &u in &self.free[..depth] {
+                match d.stable(u) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(_) => complete = false,
                 }
             }
-            return;
+            if depth == self.free.len() {
+                if complete {
+                    let picks: Result<Vec<BestPath>, Fail> = (0..n).map(|v| d.best(v)).collect();
+                    if let Ok(mut p) = picks
+                        && grounded(g, assign, &mut p)
+                    {
+                        let all = outcome(g, &p).0;
+                        let key: Vec<_> = self.free.iter().map(|&v| all[v].clone()).collect();
+                        if !self.keys.contains(&key) {
+                            self.keys.push(key);
+                            self.distinct.push(p);
+                        }
+                    }
+                }
+                return;
+            }
+            drop(d);
+            let v = self.free[depth];
+            for i in 0..self.domains[depth].len() {
+                assign[v] = Some(self.domains[depth][i]);
+                self.walk(depth + 1, assign);
+            }
+            assign[v] = None;
         }
-        drop(d);
-        let v = free[depth];
-        for &a in &domains[depth] {
-            assign[v] = Some(a);
-            walk(g, fixed, free, domains, depth + 1, assign, found);
-        }
-        assign[v] = None;
     }
-    walk(g, fixed, &free, &domains, 0, &mut assign, &mut found);
-    found
+    let mut w = Walk {
+        g,
+        fixed,
+        free: &free,
+        domains: &domains,
+        silent: &silent,
+        distinct: Vec::new(),
+        keys: Vec::new(),
+        steps: 0,
+        limit,
+        limited: false,
+    };
+    let mut assign: Vec<Option<Assign>> = vec![None; n];
+    w.walk(0, &mut assign);
+    Searched {
+        distinct: w.distinct,
+        steps: w.steps,
+        limited: w.limited,
+    }
 }
 
-fn unknown_routes(
-    g: &Group<'_, '_>,
-    unknown: impl Fn(usize) -> bool,
-    u: &Unknown,
-) -> BTreeMap<RouteAt, RouteState> {
-    (0..g.vars.len())
-        .filter(|&v| unknown(v))
-        .map(|v| (route_at(g, v), RouteState::Unknown(u.clone())))
-        .collect()
+/// The method, the steps, the count of distinct outcomes and the stop at
+/// the step limit of the search of one component of a group.
+#[derive(Clone)]
+struct Searching {
+    method: Method,
+    steps: usize,
+    outcomes: usize,
+    limited: bool,
+    /// The first variable and pair where the uniqueness check does not
+    /// apply.
+    blocked: Option<String>,
+    /// The reason why the check of the collected state does not apply.
+    unconfirmed: Option<String>,
 }
 
 fn run_group(
     net: &Net<'_>,
     gi: usize,
     keys: &BTreeSet<RouteKey>,
+    limit: usize,
     events: &mut Vec<Event>,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let g = Group::new(net, keys);
     let (fwd, rounds) = forward(&g, gi, events);
     let dom = domains(&g);
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
-    let (fixed, wheel) = if strict(&g, &dom) {
-        greedy(&g, &dom)
-    } else {
-        (vec![None; g.vars.len()], None)
-    };
-    let result = |convergence: Convergence| GroupResult {
-        keys: keys.clone(),
-        convergence,
-        rounds,
-        fixed_point: matches!(fwd, Forward::Fixed(_)),
-    };
-    if let Forward::Fixed(state) = &fwd
-        && fixed.iter().zip(state).all(|(f, s)| f.as_ref() == Some(s))
-    {
-        let (_, routes) = outcome(&g, state);
-        return (result(Convergence::Converged { note: None }), routes);
-    }
-    let stable = search(&g, &fixed);
-    let mut keys_seen: Vec<OutcomeKey> = Vec::new();
-    let mut picks: Vec<Vec<BestPath>> = Vec::new();
-    let mut outcomes: Vec<Outcome> = Vec::new();
-    for s in stable {
-        let (k, routes) = outcome(&g, &s);
-        if !keys_seen.contains(&k) {
-            keys_seen.push(k);
-            picks.push(s);
-            outcomes.push(Outcome { routes });
+    // The uniqueness check runs on each component of the variables where it
+    // applies.
+    let n = g.vars.len();
+    let parts = components(&g, &vec![None; n]);
+    let mut fixed: Vec<Option<BestPath>> = vec![None; n];
+    let mut wheel = None;
+    let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
+    let mut collected: Option<Result<Vec<BestPath>, String>> = None;
+    for part in &parts {
+        let check = strict(&g, &dom, part);
+        let checked = check.is_ok();
+        searched.push(Searching {
+            method: if checked {
+                Method::UniquenessCheck
+            } else {
+                Method::OneValue
+            },
+            steps: 0,
+            outcomes: 1,
+            limited: false,
+            blocked: check.err(),
+            unconfirmed: None,
+        });
+        if !checked {
+            let e = searched.last_mut().expect("just pushed");
+            let check = collected
+                .get_or_insert_with(|| collected_pass(&g))
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|state| confirmed(&g, part, state).map(|()| state.clone()));
+            match check {
+                Ok(state) => {
+                    for &v in part {
+                        fixed[v] = Some(state[v].clone());
+                    }
+                    e.method = Method::CollectedState;
+                }
+                Err(why) => e.unconfirmed = Some(why),
+            }
+            continue;
+        }
+        let mut active = vec![false; n];
+        for &v in part {
+            active[v] = true;
+        }
+        let (f, w) = greedy(&g, &dom, &active);
+        for &v in part {
+            fixed[v] = f[v].clone();
+        }
+        if wheel.is_none() {
+            wheel = w;
         }
     }
-    let convergence = match (outcomes.len(), &fwd) {
-        (
-            0,
+    // A variable with no possible candidate has its domain of no path only,
+    // and has no path in each stable assignment.
+    for (v, f) in fixed.iter_mut().enumerate() {
+        if f.is_none() && dom[v].len() == 1 {
+            *f = dom[v].iter().next().cloned();
+        }
+    }
+    // The search of the variables that the check does not fix, for each
+    // component of them alone, with the free variables of the other
+    // components at no path. The candidates of a variable read only the
+    // variables of its component, so the stable assignments are the
+    // combinations of the outcomes of the components.
+    let base: Vec<BestPath> = fixed
+        .iter()
+        .map(|f| f.clone().unwrap_or(BestPath::None))
+        .collect();
+    let mut picks = base.clone();
+    let subs = components(&g, &fixed);
+    let mut part_of = vec![0; n];
+    for (pi, part) in parts.iter().enumerate() {
+        for &v in part {
+            part_of[v] = pi;
+        }
+    }
+    let mut found: Vec<Vec<Vec<BestPath>>> = Vec::with_capacity(subs.len());
+    for sub in &subs {
+        let mut inside = vec![false; n];
+        for &v in sub {
+            inside[v] = true;
+        }
+        let local: Vec<Option<BestPath>> = fixed
+            .iter()
+            .enumerate()
+            .map(|(v, f)| match f {
+                None if !inside[v] => Some(BestPath::None),
+                f => f.clone(),
+            })
+            .collect();
+        let r = search(&g, &local, &dom, limit);
+        let e = &mut searched[part_of[sub[0]]];
+        e.steps += r.steps;
+        e.limited |= r.limited;
+        e.method = if e.limited {
+            Method::StepLimit
+        } else {
+            Method::CompleteSearch
+        };
+        e.outcomes = e.outcomes.saturating_mul(r.distinct.len());
+        if let Some(first) = r.distinct.first() {
+            for &v in sub {
+                picks[v] = first[v].clone();
+            }
+        }
+        found.push(r.distinct);
+    }
+    let (_, mut routes) = outcome(&g, &picks);
+    let mut results = Vec::new();
+    let mut not_determined: BTreeSet<String> = BTreeSet::new();
+    for (pi, part) in parts.iter().enumerate() {
+        let Searching {
+            method,
+            steps,
+            outcomes,
+            limited,
+            ref blocked,
+            ref unconfirmed,
+        } = searched[pi];
+        let unknown: BTreeSet<String> = part
+            .iter()
+            .filter_map(|&v| match &picks[v] {
+                BestPath::Unknown(u) => Some(u.to_string()),
+                _ => None,
+            })
+            .collect();
+        let (kind, reason) = match (outcomes, &fwd) {
+            _ if limited => {
+                let prefixes: BTreeSet<String> = part
+                    .iter()
+                    .map(|&v| g.vars[v].1.prefix.to_string())
+                    .collect();
+                let mut text = format!(
+                    "the search of the component of {} variables with the prefixes {} ends at \
+                     the limit of {limit} steps after {steps} steps",
+                    part.len(),
+                    prefixes.into_iter().collect::<Vec<_>>().join(" ")
+                );
+                if let Some(b) = blocked {
+                    text.push_str(&format!(", the uniqueness check stops at {b}"));
+                }
+                if let Some(c) = unconfirmed {
+                    text.push_str(&format!(", the check of the collected state stops: {c}"));
+                }
+                not_determined.insert(text.clone());
+                (
+                    ConvergenceKind::Unknown,
+                    Some(Unknown::new(Reason::ConvergenceNotDetermined, text)),
+                )
+            }
+            (
+                0,
+                Forward::Cycle {
+                    first_round,
+                    states,
+                },
+            ) => (
+                ConvergenceKind::NoConvergence,
+                Some(Unknown::new(
+                    Reason::NoConvergence,
+                    format!(
+                        "a cycle of {} rounds from round {first_round}",
+                        states.len()
+                    ),
+                )),
+            ),
+            (0, Forward::Fixed) => (
+                ConvergenceKind::Unknown,
+                Some(Unknown::new(
+                    Reason::Internal,
+                    "no stable outcome at the fixed point of the forward pass",
+                )),
+            ),
+            (1, _) if !unknown.is_empty() => {
+                not_determined.extend(unknown.iter().cloned());
+                (
+                    ConvergenceKind::Unknown,
+                    Some(Unknown {
+                        reason: Reason::ConvergenceNotDetermined,
+                        details: unknown,
+                    }),
+                )
+            }
+            (1, _) => (ConvergenceKind::Converged, None),
+            (k, _) => (
+                ConvergenceKind::MultipleStableOutcomes,
+                Some(Unknown::new(
+                    Reason::MultipleStableOutcomes,
+                    format!("{k} outcomes found by the {}", method.text()),
+                )),
+            ),
+        };
+        if let Some(u) = &reason {
+            for &v in part {
+                let at = route_at(&g, v);
+                if possible_path(v) {
+                    routes.insert(at, RouteState::Unknown(u.clone()));
+                } else {
+                    routes.remove(&at);
+                }
+            }
+        }
+        let observed = if kind == ConvergenceKind::Converged {
+            part.iter()
+                .filter(|&&v| {
+                    let get = |w: usize| Some(picks[w].clone());
+                    g.candidates(v, &get).is_some_and(|c| {
+                        matches!(g.choose_unobserved(v, &c), Choice::Tie(_))
+                            && matches!(g.choose(v, &c), Choice::Best(..))
+                    })
+                })
+                .map(|&v| route_at(&g, v))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        results.push(PartResult {
+            keys: part.iter().map(|&v| g.vars[v].1).collect(),
+            variables: part.len(),
+            method,
+            steps,
+            outcomes,
+            convergence: kind,
+            observed,
+        });
+    }
+    let worst = results
+        .iter()
+        .map(|r| r.convergence)
+        .max()
+        .unwrap_or(ConvergenceKind::Converged);
+    let searched_any = results
+        .iter()
+        .any(|r| matches!(r.method, Method::CompleteSearch | Method::StepLimit));
+    let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
+    let convergence = match worst {
+        ConvergenceKind::Converged => Convergence::Converged {
+            note: match (wheel, &fwd, searched_any) {
+                (None, Forward::Fixed, _) if by_collected => Some(Note {
+                    text: OTHER_STATE,
+                    wheel: Vec::new(),
+                }),
+                (_, Forward::Fixed, false) => None,
+                (Some(w), _, _) => Some(Note {
+                    text: NOT_SAFE,
+                    wheel: w,
+                }),
+                (None, Forward::Cycle { .. }, _) => Some(Note {
+                    text: NOT_SAFE,
+                    wheel: Vec::new(),
+                }),
+                (None, Forward::Fixed, true) => Some(Note {
+                    text: NOT_CHECKED,
+                    wheel: Vec::new(),
+                }),
+            },
+        },
+        ConvergenceKind::MultipleStableOutcomes => {
+            let mut all = vec![base];
+            for (sub, options) in subs.iter().zip(&found) {
+                let mut next = Vec::with_capacity(all.len() * options.len());
+                for a in &all {
+                    for o in options {
+                        let mut x = a.clone();
+                        for &v in sub {
+                            x[v] = o[v].clone();
+                        }
+                        next.push(x);
+                    }
+                }
+                all = next;
+            }
+            let mut seen: Vec<OutcomeKey> = Vec::new();
+            let mut outcomes = Vec::new();
+            for a in &all {
+                let (k, routes) = outcome(&g, a);
+                if !seen.contains(&k) {
+                    seen.push(k);
+                    outcomes.push(Outcome { routes });
+                }
+            }
+            Convergence::MultipleStableOutcomes { outcomes }
+        }
+        ConvergenceKind::NoConvergence => match &fwd {
             Forward::Cycle {
                 first_round,
                 states,
-            },
-        ) => {
-            let changing = (0..g.vars.len())
-                .filter(|&v| states.iter().any(|s| s[v] != states[0][v]))
-                .map(|v| {
-                    (
-                        route_at(&g, v),
-                        states.iter().map(|s| s[v].clone()).collect(),
-                    )
-                })
-                .collect();
-            Convergence::NoConvergence {
-                cycle: CycleWitness {
-                    first_round: *first_round,
-                    length: states.len(),
-                    changing,
-                },
+            } => {
+                let changing = (0..n)
+                    .filter(|&v| states.iter().any(|s| s[v] != states[0][v]))
+                    .map(|v| {
+                        (
+                            route_at(&g, v),
+                            states.iter().map(|s| s[v].clone()).collect(),
+                        )
+                    })
+                    .collect();
+                Convergence::NoConvergence {
+                    cycle: CycleWitness {
+                        first_round: *first_round,
+                        length: states.len(),
+                        changing,
+                    },
+                }
             }
-        }
-        (0, Forward::Fixed(_)) => Convergence::Unknown {
-            reason: Unknown::new(
-                Reason::Internal,
-                "no stable outcome at the fixed point of the forward pass",
-            ),
-        },
-        (1, _) if picks[0].iter().any(|b| matches!(b, BestPath::Unknown(_))) => {
-            Convergence::Unknown {
-                reason: Unknown {
-                    reason: Reason::ConvergenceNotDetermined,
-                    details: picks[0]
-                        .iter()
-                        .filter_map(|b| match b {
-                            BestPath::Unknown(u) => Some(u.to_string()),
-                            _ => None,
-                        })
-                        .collect(),
-                },
-            }
-        }
-        (1, _) => Convergence::Converged {
-            note: Some(match (wheel, &fwd) {
-                (Some(w), _) => Note {
-                    text: NOT_SAFE,
-                    wheel: w,
-                },
-                (None, Forward::Cycle { .. }) => Note {
-                    text: NOT_SAFE,
-                    wheel: Vec::new(),
-                },
-                (None, Forward::Fixed(_)) => Note {
-                    text: NOT_CHECKED,
-                    wheel: Vec::new(),
-                },
-            }),
-        },
-        _ => Convergence::MultipleStableOutcomes {
-            outcomes: outcomes.clone(),
-        },
-    };
-    events.push(Event::Search {
-        group: gi,
-        outcomes: outcomes.len(),
-        result: convergence.kind(),
-    });
-    let routes = match &convergence {
-        Convergence::Converged { .. } => match &fwd {
-            Forward::Fixed(state) => outcome(&g, state).1,
-            Forward::Cycle { .. } => outcomes.swap_remove(0).routes,
-        },
-        Convergence::MultipleStableOutcomes { outcomes } => unknown_routes(
-            &g,
-            |v| picks.iter().any(|s| s[v] != BestPath::None),
-            &Unknown::new(
-                Reason::MultipleStableOutcomes,
-                format!("{} outcomes", outcomes.len()),
-            ),
-        ),
-        Convergence::NoConvergence { cycle } => unknown_routes(
-            &g,
-            possible_path,
-            &Unknown::new(
-                Reason::NoConvergence,
-                format!(
-                    "a cycle of {} rounds from round {}",
-                    cycle.length, cycle.first_round
+            Forward::Fixed => Convergence::Unknown {
+                reason: Unknown::new(
+                    Reason::Internal,
+                    "no stable outcome at the fixed point of the forward pass",
                 ),
-            ),
-        ),
-        Convergence::Unknown { reason } => unknown_routes(&g, possible_path, reason),
+            },
+        },
+        ConvergenceKind::Unknown => Convergence::Unknown {
+            reason: if not_determined.is_empty() {
+                Unknown::new(
+                    Reason::Internal,
+                    "no stable outcome at the fixed point of the forward pass",
+                )
+            } else {
+                Unknown {
+                    reason: Reason::ConvergenceNotDetermined,
+                    details: not_determined,
+                }
+            },
+        },
     };
-    (result(convergence), routes)
+    if searched_any {
+        events.push(Event::Search {
+            group: gi,
+            outcomes: results.iter().map(|r| r.outcomes).max().unwrap_or(1),
+            result: convergence.kind(),
+        });
+    }
+    let fixed_point = matches!(fwd, Forward::Fixed);
+    (
+        GroupResult {
+            keys: keys.clone(),
+            convergence,
+            rounds,
+            fixed_point,
+            parts: results,
+        },
+        routes,
+    )
 }
 
 /// The BGP calculation: the selection of each route at each process, with
 /// the convergence result of each prefix group.
 pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputError> {
+    compute_with_limit(input, igp, SEARCH_STEP_LIMIT)
+}
+
+/// [`compute`] with `limit` steps for the search of each component.
+pub fn compute_with_limit(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    limit: usize,
+) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let mut routes = BTreeMap::new();
     let mut groups = Vec::new();
     let mut events = Vec::new();
     for (gi, keys) in key_groups(&net).iter().enumerate() {
-        let (r, rs) = run_group(&net, gi, keys, &mut events);
+        let (r, rs) = run_group(&net, gi, keys, limit, &mut events);
         routes.extend(rs);
         groups.push(r);
     }
@@ -1068,22 +1801,83 @@ const PLATFORMS: [Platform; 5] = [
     Platform::FrrDatacenter,
 ];
 
+/// An EVPN IP prefix route that a VRF imports, for the install: the next
+/// hops are tunnel ends, and the route enters the tunnel of the VRF.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlayCandidate {
+    pub prefix: Prefix,
+    pub distance: u8,
+    /// The tunnel ends of the best path and its multipath.
+    pub tunnel_ends: Vec<IpAddr>,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// The install candidates of the EVPN IP prefix routes that the VRFs of
+/// `result` import, by device and VRF, with the distance of the session of
+/// the best path.
+pub fn overlay_candidates(
+    result: &BgpResult,
+    processes: &[BgpProcess],
+) -> BTreeMap<(String, String), Vec<OverlayCandidate>> {
+    let mut out: BTreeMap<(String, String), Vec<OverlayCandidate>> = BTreeMap::new();
+    for (at, state) in &result.routes {
+        let RouteState::Selected(sel) = state else {
+            continue;
+        };
+        if at.key.family == Family::EvpnIpPrefix
+            || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn)
+        {
+            continue;
+        }
+        let profile = processes
+            .iter()
+            .find(|p| p.device == at.device && p.vrf == at.vrf)
+            .and_then(|p| p.profile());
+        let lowest = lowest_ebgp();
+        let mut tunnel_ends: Vec<IpAddr> =
+            sel.multipath.iter().filter_map(|p| p.next_hop).collect();
+        tunnel_ends.sort();
+        tunnel_ends.dedup();
+        out.entry((at.device.clone(), at.vrf.clone()))
+            .or_default()
+            .push(OverlayCandidate {
+                prefix: at.key.prefix,
+                distance: profile.map_or(lowest, |p| p.distance(sel.best.peer.kind)),
+                tunnel_ends,
+                spans: sel
+                    .multipath
+                    .iter()
+                    .flat_map(|p| p.spans.iter().cloned())
+                    .collect(),
+            });
+    }
+    out
+}
+
+/// The lowest eBGP distance of any platform.
+fn lowest_ebgp() -> u8 {
+    PLATFORMS
+        .iter()
+        .map(|p| p.distance(Origin::Ebgp))
+        .min()
+        .unwrap_or(0)
+}
+
 /// The install candidates of the unicast routes of `result`, by device and
 /// VRF. A best path from a session gives a BGP route through the next hops
 /// of its multipath with the distance of the profile. An aggregate gives a
 /// discard route with the distance of a local path. A `network` or a
-/// redistributed path gives no candidate. An unknown route gives an unknown
-/// BGP route with the lowest eBGP distance of any platform.
+/// redistributed path gives no candidate. An EVPN IP prefix route that a
+/// VRF imports gives no candidate here, and [`overlay_candidates`] gives
+/// it. A path that a VRF leaks from another VRF gives an unknown BGP route
+/// with the distance of the profile. An unknown route gives an unknown BGP
+/// route with the lowest eBGP distance of any platform.
 pub fn install_candidates(
     result: &BgpResult,
     processes: &[BgpProcess],
 ) -> BTreeMap<(String, String), Vec<Candidate>> {
     let mut out: BTreeMap<(String, String), Vec<Candidate>> = BTreeMap::new();
-    let lowest = PLATFORMS
-        .iter()
-        .map(|p| p.distance(Origin::Ebgp))
-        .min()
-        .unwrap_or(0);
+    let lowest = lowest_ebgp();
     for (at, state) in &result.routes {
         if at.key.family == Family::EvpnIpPrefix {
             continue;
@@ -1102,13 +1896,23 @@ pub fn install_candidates(
                     .iter()
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect();
-                match kind {
-                    SessionKind::Local(LocalOrigin::Aggregate) => Candidate::new(
+                match (kind, &sel.best.leaked) {
+                    (_, Some(l)) if l.evpn => continue,
+                    (_, Some(l)) => Candidate::new(
+                        prefix,
+                        distance,
+                        Route::unknown(
+                            RouteKind::Learned(RouteProtocol::Bgp),
+                            format!("next hop in vrf {} not installed", l.vrf),
+                            spans,
+                        ),
+                    ),
+                    (SessionKind::Local(LocalOrigin::Aggregate), _) => Candidate::new(
                         prefix,
                         distance,
                         Route::new(RouteKind::Null, Vec::new(), spans),
                     ),
-                    SessionKind::Local(_) => continue,
+                    (SessionKind::Local(_), _) => continue,
                     _ => {
                         let mut gateways: Vec<_> =
                             sel.multipath.iter().filter_map(|p| p.next_hop).collect();
