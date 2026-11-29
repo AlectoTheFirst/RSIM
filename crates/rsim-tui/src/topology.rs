@@ -12,6 +12,7 @@ use rsim_contract::topology::{TopoEdge, TopologyOut};
 use serde_json::Value;
 
 use crate::app::{App, Focus, Job, LineKind, Screen, TableView, Want, step};
+use crate::client::ApiError;
 use crate::command::{Form, Scope, Sel};
 use crate::layout::{CARD_H, Layout, LinkKind, NodeIn, layout};
 
@@ -233,6 +234,25 @@ impl TopologyView {
         self.selected = self.selected.filter(|&i| i < l.cards.len());
         self.layout = Some(l);
     }
+}
+
+/// The node count of the 422 of `GET .../topology` for a view of more than
+/// 2000 nodes, whose detail starts with "the view has <n> nodes".
+pub(crate) fn node_count(e: &ApiError) -> Option<usize> {
+    let ApiError::Problem {
+        status: 422,
+        detail,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let rest = detail.strip_prefix("the view has ")?;
+    let (n, rest) = rest.split_once(' ')?;
+    if !rest.starts_with("nodes") {
+        return None;
+    }
+    n.parse().ok()
 }
 
 /// The nodes of a topology answer.
@@ -568,6 +588,20 @@ impl App {
             self.edit(LineKind::Device, "");
         }
         jobs
+    }
+
+    /// The device field for the 422 of a scope above the node limit of the
+    /// server.
+    pub(crate) fn topology_too_many(&mut self, e: &ApiError) -> Vec<Job> {
+        let Some(v) = &mut self.topology else {
+            return Vec::new();
+        };
+        v.too_many = node_count(e);
+        v.layout = None;
+        if self.screen == Screen::Topology && self.focus != Focus::Line {
+            self.edit(LineKind::Device, "");
+        }
+        Vec::new()
     }
 
     /// The topology view of the scope around a device of the device field,

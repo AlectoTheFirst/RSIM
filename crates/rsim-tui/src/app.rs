@@ -725,6 +725,9 @@ impl App {
             }
             Want::Topology { generation, .. } if generation != self.topo_gen => Vec::new(),
             Want::Topology { .. } if e.code() == "snapshot_replaced" => self.replaced(),
+            Want::Topology {
+                piece: Piece::Twin, ..
+            } if crate::topology::node_count(&e).is_some() => self.topology_too_many(&e),
             Want::Search { generation } if generation != self.search_gen => Vec::new(),
             Want::Search { .. } if e.code() == "snapshot_replaced" => self.replaced(),
             Want::Source { generation, span } if generation == self.generation => {
@@ -779,11 +782,8 @@ impl App {
                 None => self.error = Some("the instance has no twin".into()),
             }
         }
-        let mut jobs = Vec::new();
-        if first && self.screen == Screen::Table {
-            jobs = self.reload();
-        }
-        if repin && self.chosen.as_deref() == Some("store") {
+        let repinned = repin && self.chosen.as_deref() == Some("store");
+        if repinned {
             self.keep_rows();
             if let Some(h) = list.pin("store") {
                 self.note = Some(format!(
@@ -792,11 +792,15 @@ impl App {
                 ));
                 self.pinned = Some(h);
             }
-            jobs = self.reload();
         }
         self.newer = self.pinned.as_deref().and_then(|p| list.newer_than(p));
+        // `reload` reads the new list through `App::against`.
         self.twins = Some(list);
-        jobs
+        if repinned || (first && self.screen == Screen::Table) {
+            self.reload()
+        } else {
+            Vec::new()
+        }
     }
 
     fn got_page(&mut self, value: Value) -> Vec<Job> {
