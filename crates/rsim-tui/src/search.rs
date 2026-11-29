@@ -148,6 +148,7 @@ impl App {
             (Screen::Search, Some(s)) => s.back,
             (s, _) => s,
         };
+        self.table_back = Screen::Tables;
         self.search = Some(SearchView {
             q,
             out: None,

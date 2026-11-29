@@ -92,9 +92,9 @@ fn slash_in_the_table_list_opens_the_search_of_a_text() {
         ]
     );
     frames.push(("search-text".to_string(), draw(&mut a, 140, 40)));
-    check_all(&frames);
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Tables);
+    check_all(&frames);
 }
 
 #[test]
@@ -195,7 +195,15 @@ fn enter_on_a_group_opens_the_table_with_the_filter_of_the_search() {
     assert_eq!(filters(&a), [pair("peer_device", "leaf1")]);
     let g = a.view.as_ref().unwrap().grid.as_ref().unwrap();
     assert_eq!(g.total, Some(2));
-    check("search-filter", &draw(&mut a, 140, 12));
+    let filter = draw(&mut a, 140, 12);
+
+    command(&mut a, &api, "search spine");
+    assert_eq!(a.search.as_ref().unwrap().back, Screen::Table);
+    press_run(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Table);
+    press_run(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Tables);
+    check("search-filter", &filter);
 }
 
 #[test]
@@ -232,7 +240,7 @@ fn a_filter_of_an_op_opens_the_table_with_the_op() {
     );
     assert!(filters(&a).is_empty());
     assert!(!v.grid.as_ref().unwrap().rows.is_empty());
-    check("search-lpm", &draw(&mut a, 140, 14));
+    let lpm = draw(&mut a, 140, 14);
 
     command(&mut a, &api, "search 10.2.0.0/16");
     let at = line_at(&a, SearchLine::Head { group: 3 });
@@ -241,6 +249,7 @@ fn a_filter_of_an_op_opens_the_table_with_the_op() {
     assert_eq!(filters(&a), [pair("prefix.in_prefix", "10.2.0.0/16")]);
     let g = a.view.as_ref().unwrap().grid.as_ref().unwrap();
     assert_eq!(g.total, Some(4));
+    check("search-lpm", &lpm);
 }
 
 #[test]
@@ -268,10 +277,6 @@ fn enter_on_a_row_opens_the_row_in_its_table() {
     assert_eq!(a.focus, Focus::Panel);
     assert_eq!(a.panel.as_ref().unwrap().title, "leaf1");
     let panel = draw(&mut a, 140, 20);
-    check_all(&[
-        ("search-row-selected".to_string(), selected),
-        ("search-row".to_string(), panel),
-    ]);
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.focus, Focus::Main);
     press_run(&mut a, &api, KeyCode::Esc);
@@ -294,6 +299,10 @@ fn enter_on_a_row_opens_the_row_in_its_table() {
         .collect();
     assert_eq!(filters(&a), want);
     assert_eq!(a.focus, Focus::Panel);
+    check_all(&[
+        ("search-row-selected".to_string(), selected),
+        ("search-row".to_string(), panel),
+    ]);
 }
 
 #[test]
