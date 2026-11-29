@@ -565,11 +565,14 @@ impl App {
                 if n == 0 {
                     return Vec::new();
                 }
-                let r = q.replay.get_or_insert(Replay {
-                    at: 0,
-                    playing: false,
-                    elapsed: Duration::ZERO,
-                });
+                let Some(r) = &mut q.replay else {
+                    q.replay = Some(Replay {
+                        at: 0,
+                        playing: false,
+                        elapsed: Duration::ZERO,
+                    });
+                    return Vec::new();
+                };
                 r.playing = false;
                 r.elapsed = Duration::ZERO;
                 r.at = if code == KeyCode::Char('.') {
@@ -679,7 +682,7 @@ impl App {
         if let Some(code) = code {
             let mut jobs = Vec::new();
             for _ in 0..3 {
-                jobs = self.query_key(code);
+                jobs.extend(self.query_key(code));
             }
             return jobs;
         }

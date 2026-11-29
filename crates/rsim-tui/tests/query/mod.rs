@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use rsim_contract::args::Form;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::source::{SourceLineJson, SourceTextJson, StepSourceJson};
@@ -376,6 +376,37 @@ fn the_replay_goes_through_the_forward_path_and_the_reply_and_stops() {
     assert!(r.playing);
     key(&mut a, &api, KeyCode::Char('p'));
     assert!(!a.query.as_ref().unwrap().replay.as_ref().unwrap().playing);
+}
+
+#[test]
+fn the_first_step_key_puts_the_mark_on_the_first_step() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Char('.'));
+    assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, 0);
+    key(&mut a, &api, KeyCode::Char('.'));
+    assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, 1);
+}
+
+#[test]
+fn the_wheel_in_the_hop_list_reads_the_step_of_each_row() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::Enter);
+    assert!(!a.loading());
+    let jobs = a.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(jobs.len(), 3);
+    run(&mut a, &api, jobs);
+    assert!(!a.loading());
+    let q = a.query.as_ref().unwrap();
+    assert_eq!(q.hop, 3);
+    let p = q.step.as_ref().unwrap();
+    assert_eq!(p.row, 3);
+    assert!(p.entries.is_some());
 }
 
 #[test]
