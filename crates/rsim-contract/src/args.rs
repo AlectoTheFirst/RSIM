@@ -331,3 +331,13 @@ pub struct TopologyViewArgs {
     /// Claims
     pub claims: Option<Vec<String>>,
 }
+
+/// Search
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchArgs {
+    /// Topology
+    pub topology: String,
+    /// Search text, with an optional kind ip:, prefix:, mac:, device: or text:
+    pub q: String,
+}

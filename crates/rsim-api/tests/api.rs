@@ -705,6 +705,33 @@ fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
     );
 }
 
+#[test]
+fn the_search_route_gives_the_answer_of_the_cli() {
+    let s = state(None);
+    let r = get(&s, "/v1/twins/builtin.leaf-spine/search?q=leaf1");
+    assert_eq!(r.status, 200);
+    let t = rsim_cli::commands::load("leaf-spine").unwrap();
+    let want = rsim_cli::tables::search("leaf-spine", &t, "leaf1").unwrap();
+    assert_eq!(
+        json(&r)["groups"],
+        serde_json::to_value(&want).unwrap()["groups"]
+    );
+    assert_eq!(json(&r)["kind"], "search");
+    assert_eq!(get(&s, "/v1/twins/builtin.leaf-spine/search").status, 422);
+    assert_eq!(
+        get(&s, "/v1/twins/builtin.leaf-spine/search?q=ip:leaf1").status,
+        422
+    );
+    assert_eq!(
+        get(
+            &s,
+            "/v1/twins/builtin.leaf-spine/search?q=leaf1&down=leaf1:eth1"
+        )
+        .status,
+        422
+    );
+}
+
 /// Each `$ref` in `v` names a schema of `components`.
 fn refs(v: &Value, out: &mut BTreeSet<String>) {
     match v {

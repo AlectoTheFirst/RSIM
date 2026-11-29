@@ -28,6 +28,7 @@ mod oracle {
     }
 
     fn in_prefix(addr: &str, prefix: &str) -> Option<bool> {
+        let addr = addr.split_once('@').map_or(addr, |(a, _)| a);
         let (a, alen, abits) = parse_prefix(addr)?;
         if !prefix.contains('/') {
             return None;

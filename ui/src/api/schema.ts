@@ -799,6 +799,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/twins/{twin}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search */
+        get: operations["searchTwin"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/twins/{twin}/sources": {
         parameters: {
             query?: never;
@@ -2030,6 +2047,57 @@ export interface components {
          * @enum {string}
          */
         RowChange: "added" | "removed" | "changed";
+        /** @description Search filter */
+        SearchFilter: {
+            column: string;
+            op: components["schemas"]["SearchOp"];
+            /**
+             * Format: uint
+             * @description Matching rows
+             */
+            rows: number;
+            value: string;
+        };
+        /** @description Search group */
+        SearchGroup: {
+            columns: string[];
+            /** @description Filters with a match */
+            filters: components["schemas"]["SearchFilter"][];
+            /** @description First rows in key order */
+            rows: unknown[][];
+            table: string;
+            /**
+             * Format: uint
+             * @description Matching rows
+             */
+            total: number;
+        };
+        /**
+         * @description Kind of the search text
+         * @enum {string}
+         */
+        SearchKind: "address" | "prefix" | "mac" | "device" | "text";
+        /**
+         * @description Filter operation
+         * @enum {string}
+         */
+        SearchOp: "eq" | "contains" | "in_prefix" | "lpm";
+        /**
+         * SearchOut
+         * @description Search answer
+         */
+        SearchOut: {
+            groups: components["schemas"]["SearchGroup"][];
+            kind: string;
+            /** @description Search text */
+            q: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            /** @description Kind of the text */
+            text_kind: components["schemas"]["SearchKind"];
+            topology: string;
+            twin: components["schemas"]["TwinJson"];
+        };
         /** @description Secret */
         SecretInput: {
             /** @description Passphrase */
@@ -4512,6 +4580,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TopologyOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    searchTwin: {
+        parameters: {
+            query?: {
+                /** @description Search text */
+                q?: string;
+                /** @description Links down, each as <device>:<interface> */
+                down?: string[];
+            };
+            header?: never;
+            path: {
+                twin: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchOut"];
                 };
             };
             /** @description Problem */

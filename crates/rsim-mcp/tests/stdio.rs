@@ -334,6 +334,7 @@ fn check_tools_list(r: &Value) {
             "explain_step",
             "list_tables",
             "table_query",
+            "search",
             "list_claims",
             "run_claim",
             "get_topology"

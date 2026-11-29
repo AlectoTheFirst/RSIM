@@ -620,6 +620,14 @@ impl Tools {
                 }
             }),
             "list_tables" => Ok(text(&tables::catalog())),
+            "search" => serde_json::from_value::<rsim_contract::args::SearchArgs>(Value::Object(
+                arguments.clone(),
+            ))
+            .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
+            .and_then(|a| {
+                let twin = self.twin_with(&a.topology, down)?;
+                tables::search(&a.topology, &twin, &a.q).map(|o| text(&o))
+            }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(
                 Value::Object(arguments.clone()),

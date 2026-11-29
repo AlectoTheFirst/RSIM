@@ -3576,6 +3576,141 @@
         ],
         "type": "string"
       },
+      "SearchFilter": {
+        "description": "Search filter",
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "op": {
+            "$ref": "#/components/schemas/SearchOp"
+          },
+          "rows": {
+            "description": "Matching rows",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "column",
+          "op",
+          "value",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "SearchGroup": {
+        "description": "Search group",
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filters": {
+            "description": "Filters with a match",
+            "items": {
+              "$ref": "#/components/schemas/SearchFilter"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "First rows in key order",
+            "items": {
+              "items": true,
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "table": {
+            "type": "string"
+          },
+          "total": {
+            "description": "Matching rows",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "table",
+          "filters",
+          "total",
+          "columns",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "SearchKind": {
+        "description": "Kind of the search text",
+        "enum": [
+          "address",
+          "prefix",
+          "mac",
+          "device",
+          "text"
+        ],
+        "type": "string"
+      },
+      "SearchOp": {
+        "description": "Filter operation",
+        "enum": [
+          "eq",
+          "contains",
+          "in_prefix",
+          "lpm"
+        ],
+        "type": "string"
+      },
+      "SearchOut": {
+        "description": "Search answer",
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/SearchGroup"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "q": {
+            "description": "Search text",
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text_kind": {
+            "$ref": "#/components/schemas/SearchKind",
+            "description": "Kind of the text"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "q",
+          "text_kind",
+          "groups"
+        ],
+        "title": "SearchOut",
+        "type": "object"
+      },
       "SecretInput": {
         "additionalProperties": false,
         "description": "Secret",
@@ -8743,6 +8878,77 @@
           }
         ],
         "summary": "Path drawing"
+      }
+    },
+    "/v1/twins/{twin}/search": {
+      "get": {
+        "operationId": "searchTwin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Search text",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Links down, each as <device>:<interface>",
+            "in": "query",
+            "name": "down",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Search"
       }
     },
     "/v1/twins/{twin}/sources": {
