@@ -571,6 +571,10 @@ impl App {
                         self.slide = None;
                     }
                     Region::Hops => q.region = Region::Paths,
+                    Region::Paths if q.step.is_some() => {
+                        q.step = None;
+                        self.slide = None;
+                    }
                     Region::Paths => {
                         self.screen = self.query_back;
                         self.focus = Focus::Main;
