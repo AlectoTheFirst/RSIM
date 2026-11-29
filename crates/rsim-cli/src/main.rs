@@ -753,9 +753,10 @@ fn search_command(cli: &Cli, args: &[String]) -> ExitCode {
                 })
                 .collect();
             out.push_str(&format!(
-                "{}: {} rows, {}\n",
+                "{}: {} {}, {}\n",
                 g.table,
                 g.total,
+                if g.total == 1 { "row" } else { "rows" },
                 filters.join(", ")
             ));
             out.push_str(&rows_text(&g.columns, &g.rows));
