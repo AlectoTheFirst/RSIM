@@ -1,0 +1,75 @@
+╭ fib ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1-39 of 39 ╮
+│ show  summarize  unique  top                                                                                                             │
+│ device  vrf      prefix        kind       function      next_hops                         provenance                                     │
+│ leaf1   default  192.0.2.1/32  local      leaf1/route                                     leaf1.conf:12-12                              ┃│
+│ leaf1   default  192.0.2.2/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:14-14                              ┃│
+│ leaf1   default  192.0.2.3/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16-16                              ┃│
+│ leaf1   default  192.0.2.4/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18-18                              ┃│
+│ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9                              leaf1.conf:11-11                              ┃│
+│ leaf1   tenant   10.2.0.0/24   static     leaf1/route   192.0.2.2@nve1                    leaf1.conf:13-13                              ┃│
+│ leaf1   tenant   10.3.0.0/24   static     leaf1/route   192.0.2.3@nve1                    leaf1.conf:15-15                              ┃│
+│ leaf1   tenant   10.4.0.0/24   static     leaf1/route   192.0.2.4@nve1                    leaf1.conf:17-17                              ┃│
+│ leaf2   default  192.0.2.1/32  static     leaf2/route   172.16.1.4@eth1, 172.16.2.4@eth2  leaf2.conf:14-14                              ┃│
+│ leaf2   default  192.0.2.2/32  local      leaf2/route                                     leaf2.conf:12-12                              ┃│
+│ leaf2   default  192.0.2.3/32  static     leaf2/route   172.16.1.4@eth1, 172.16.2.4@eth2  leaf2.conf:16-16                              ┃│
+│ leaf2   default  192.0.2.4/32  static     leaf2/route   172.16.1.4@eth1, 172.16.2.4@eth2  leaf2.conf:18-18                              ┃│
+│ leaf2   tenant   10.1.0.0/24   static     leaf2/route   192.0.2.1@nve1                    leaf2.conf:13-13                              ┃│
+│ leaf2   tenant   10.2.0.0/24   connected  leaf2/route   eth9                              leaf2.conf:11-11                              ││
+│ leaf2   tenant   10.3.0.0/24   static     leaf2/route   192.0.2.3@nve1                    leaf2.conf:15-15                              ││
+│ leaf2   tenant   10.4.0.0/24   static     leaf2/route   192.0.2.4@nve1                    leaf2.conf:17-17                              ││
+│ leaf3   default  192.0.2.1/32  static     leaf3/route   172.16.1.6@eth1, 172.16.2.6@eth2  leaf3.conf:14-14                              ││
+│ leaf3   default  192.0.2.2/32  static     leaf3/route   172.16.1.6@eth1, 172.16.2.6@eth2  leaf3.conf:16-16                              ││
+│ leaf3   default  192.0.2.3/32  local      leaf3/route                                     leaf3.conf:12-12                              ││
+│ leaf3   default  192.0.2.4/32  static     leaf3/route   172.16.1.6@eth1, 172.16.2.6@eth2  leaf3.conf:18-18                              ││
+│ leaf3   tenant   10.1.0.0/24   static     leaf3/route   192.0.2.1@nve1                    leaf3.conf:13-13                              ││
+│ leaf3   tenant   10.2.0.0/24   static     leaf3/route   192.0.2.2@nve1                    leaf3.conf:15-15                              ││
+│ leaf3   tenant   10.3.0.0/24   connected  leaf3/route   eth9                              leaf3.conf:11-11                              ││
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccca
+adeeeeddcccccccccddccccccddcccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adbbbbbbddbbbddddddbbbbbbddddddddbbbbdddddddbbbbbbbbddddddbbbbbbbbbdddddddddddddddddddddddddbbbbbbbbbbddddddddddddddddddddddddddddddddddddda
+afgggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiha
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiha
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiha
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiha
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiha
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiha
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddha
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiija
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddja
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+klllllkmmmmkkklllllkmmmkkklllkmmmmkkklkmmmmmmkkklkmmmmkkklkmmmmmmmmmkkklkmmmmmmmmmmmmmkkklkmmmmmmkkklllkmmmmkkklkmmmmmmmkkklkmmmmkkklkmmmmkk
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+j fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+l fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+m fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

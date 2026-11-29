@@ -1,0 +1,60 @@
+╭ devices ─────────────────────────────────────── 1-6 of 6 ╮                           ╭ leaf1 ─────────────────────────
+│ show  summarize  unique  top                             │                           │ device              leaf1      
+│ device  vendor             platform           os_version │                           │ vendor              ╱╱╱ not_col
+│ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_co │                           │ platform            ╱╱╱ not_col
+│ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_co │                           │ os_version          ╱╱╱ not_col
+│ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_co │                           │ serial              ╱╱╱ not_col
+│ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_co │                           │ management_address  ╱╱╱ not_col
+│ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_co │                           │ collected_at        ╱╱╱ not_col
+│ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_co │                           │ store_device        ╱╱╱ not ava
+│                                                          │                           │ provenance                     
+│                                                          │                           │ Tables                         
+│                                                          │                           │ functions                      
+│                                                          │                           │ attachments                    
+│                                                          │                           │ edge-interfaces                
+│                                                          │                           │ fib                            
+│                                                          │                           │ rib-guard                      
+╰──────────────────────────────────────────────────────────╯                           ╰────────────────────────────────
+ Enter open   Esc close   : command   ? keys   q quit                                                                   
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                              
+                                                                                                                        
+--
+abbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccccccccadddddddddddddddddddddddddddebbbbbbbeeeeeeeeeeeeeeeeeeeeeeeee
+afggggffcccccccccffccccccffcccfffffffffffffffffffffffffffffadddddddddddddddddddddddddddehiiiiiiiiiiiiiiiiiiiijjjjjhhhhhh
+afbbbbbbffbbbbbbfffffffffffffbbbbbbbbfffffffffffbbbbbbbbbbfadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+ahhhhhhhhhlllhiiiiiiiiiiiiihhlllhiiiiiiiiiiiiihhlllhiiiiiifadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+ammmmmmmmmnnnmooooooooooooommnnnmooooooooooooommnnnmoooooofadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+afffffffffkkkfcccccccccccccffkkkfcccccccccccccffkkkfccccccfadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+ammmmmmmmmnnnmooooooooooooommnnnmooooooooooooommnnnmoooooofadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+afffffffffkkkfcccccccccccccffkkkfcccccccccccccffkkkfccccccfadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+ammmmmmmmmnnnmooooooooooooommnnnmooooooooooooommnnnmoooooofadddddddddddddddddddddddddddefcccccccccccccccccccckkkkkkkkkkk
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefccccccccccccccccccccfffffffffff
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefbbbbbbfffffffffffffffffffffffff
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefpppppppppffffffffffffffffffffff
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefpppppppppppffffffffffffffffffff
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefpppppppppppppppffffffffffffffff
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefpppffffffffffffffffffffffffffff
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffffadddddddddddddddddddddddddddefpppppppppffffffffffffffffffffff
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaadddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+dqqqqqdrrrrdddqqqdrrrrrdddqdrrrrrrrdddqdrrrrdddqdrrrrddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+--
+a fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+e fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+h fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+j fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(110, 121, 135) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+n fg=Rgb(110, 121, 135) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+p fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+q fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+r fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

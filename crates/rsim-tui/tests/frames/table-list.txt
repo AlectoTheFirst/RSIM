@@ -1,0 +1,73 @@
+╭ Tables ──────────────────────────────────────────────────────────────────────────────────────────╮
+│ devices             Devices                                                                      │
+│ functions           Network functions                                                            │
+│ endpoints           Endpoints                                                                    │
+│ attachments         Attachment records                                                           │
+│ edge-interfaces     Edge interfaces                                                              │
+│ fib                 Forwarding table                                                             │
+│ rib-guard           RIB guard                                                                    │
+│ ospf-guard          OSPF database guard                                                          │
+│ coverage            Unhandled config stanzas                                                     │
+│ neighbours          External neighbours                                                          │
+│ fabric-connections  Fabric connections                                                           │
+│ bgp-sessions        BGP peers                                                                    │
+│ sdwan-paths         SD-WAN paths                                                                 │
+│ interfaces          Interfaces                                                                   │
+│ routes              Collected routes                                                             │
+│ mac                 MAC table                                                                    │
+│ arp                 ARP and neighbour discovery                                                  │
+│ links               Links                                                                        │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   f filter   w twins   : command   ? keys   q quit                                      
+ http://127.0.0.1:8787  builtin.leaf-spine                                                          
+                                                                                                    
+--
+abbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acccccccccccccccccccccdddddddcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccea
+afffffffffffffffffffffgggggggggggggggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggggggggggggggggggffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggggggggggggggggffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffgggggggggggggggggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhhhhhhhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffgggggggggggggggggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffgggggggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggggggggggffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffgggggggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeehhhhhhhhhhhhhhhhhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffgggggfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ijjjjjikkkkiiijikkkkkkiiijikkkkkiiijikkkkkkkiiijikkkkiiijikkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+d fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+h fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+j fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+k fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

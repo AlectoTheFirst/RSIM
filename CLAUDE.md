@@ -241,20 +241,20 @@ Section 18 of the brief defines layer 2.
 
 ### Dependencies and runtime
 
-- The product is Rust. `ring` is the only dependency that builds C code, and only `rsim-collect` and `rsim-inventory` use it, for SSH and TLS; `rsim-api` has it through `rsim-inventory`. Do not add another dependency that builds C or C++ code. A development dependency of the tests or the benchmarks can build C code, for example `alloca` through `criterion`.
-- Do not turn on `aws-lc-rs` in `russh`, `rustls` or `tokio-rustls`. `blake3` uses its `pure` feature, and `parquet` uses the pure Rust Snappy codec. On Linux, the dependency tree has no `-sys` crate. On macOS, `chrono` adds `core-foundation-sys` and `whoami` of `tokio-postgres` adds `objc2-system-configuration`, bindings to system frameworks.
+- The product is Rust. `ring` is the only dependency that builds C code, and only `rsim-collect`, `rsim-inventory` and `rsim-tui` use it, for SSH and TLS; `rsim-api` has it through `rsim-inventory`. Do not add another dependency that builds C or C++ code. A development dependency of the tests or the benchmarks can build C code, for example `alloca` through `criterion`.
+- Do not turn on `aws-lc-rs` in `russh`, `rustls` or `tokio-rustls`. `blake3` uses its `pure` feature, and `parquet` uses the pure Rust Snappy codec. On Linux, the only `-sys` crate of the dependency tree is `linux-raw-sys`, which `rustix` of `crossterm` adds to `rsim-tui`. It has no C code. On macOS, `chrono` adds `core-foundation-sys` and `whoami` of `tokio-postgres` adds `objc2-system-configuration`, bindings to system frameworks.
 - `russh` is pinned to one exact version. Turn on the `Legacy` SSH algorithm set only for the devices that need it.
 - OxiDD and Batfish are test aids for oracle comparison only. Do not make them a dependency of the product.
-- Only `rsim-collect`, `rsim-inventory` and the server of `rsim-api` use an async runtime.
-- A clock and random bytes are used only in `rsim-collect`, in the writer of `rsim-store`, and for the sign-in: `rsim-inventory` makes the random session tokens, API tokens and password salts, and `rsim-api` uses a monotonic timer for the limit of the request rate. The reader of `rsim-store` and `rsim-ingest` use neither. The database gives the time of each audit record, sign-in event and session, so `rsim-api` and `rsim-inventory` read no wall clock.
-- `crates/rsim-cli/clippy.toml` and `crates/rsim-mcp/clippy.toml` deny the file write functions and the network socket types. `crates/rsim-api/clippy.toml` denies the file write functions; the server opens its TCP listener and, with `--inventory`, its connection to the inventory database, and it writes only to that database. Only a test helper can allow them.
+- Only `rsim-collect`, `rsim-inventory` and the server of `rsim-api` use an async runtime. `rsim-tui` has no async runtime, and its client test runs `rsim-api` on `tokio`.
+- A clock and random bytes are used only in `rsim-collect`, in the writer of `rsim-store`, and for the sign-in: `rsim-inventory` makes the random session tokens, API tokens and password salts, and `rsim-api` uses a monotonic timer for the limit of the request rate. The reader of `rsim-store` and `rsim-ingest` use neither. The database gives the time of each audit record, sign-in event and session, so `rsim-api` and `rsim-inventory` read no wall clock. `rsim-tui` uses a monotonic timer for the animations, the poll of the twin list and the wait of `Retry-After`. It reads no wall clock and makes no random bytes. `rustls` reads the wall clock for the validity of a certificate and makes the random bytes of TLS.
+- `crates/rsim-cli/clippy.toml` and `crates/rsim-mcp/clippy.toml` deny the file write functions and the network socket types. `crates/rsim-api/clippy.toml` denies the file write functions; the server opens its TCP listener and, with `--inventory`, its connection to the inventory database, and it writes only to that database. `crates/rsim-tui/clippy.toml` denies the file write functions and the network socket types of `std`, and only the module `export` allows the file writes. Only a test helper can allow them.
 - The UI dependencies have exact versions in `ui/package.json`, and the lockfile is committed.
 - Each GitHub action is pinned by its commit SHA, with the release tag as a comment. Each base image of `Containerfile` is pinned by its digest. `compose.yaml` uses only features of both `podman compose` and Docker Compose.
 
 ### CLI, MCP and JSON
 
 - The product has no built-in topology. A twin comes only from collected data, the newest snapshot of a store.
-- `rsim-topologies` holds the hand-built topologies, which are test fixtures. The tests, the benchmarks, `rsim-cli` and `rsim-mcp` use it. `rsim-cli` loads them by name only with its feature `test-fixtures`, which only the dev-dependencies of `rsim-cli`, `rsim-mcp` and `rsim-api` turn on: a test build has them and no binary of the product has them. CI fails when `rsim-topologies` is a normal dependency of `rsim-api`, `rsim-cli` or `rsim-mcp`.
+- `rsim-topologies` holds the hand-built topologies, which are test fixtures. The tests, the benchmarks, `rsim-cli` and `rsim-mcp` use it. `rsim-cli` loads them by name only with its feature `test-fixtures`, which only the dev-dependencies of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` turn on: a test build has them and no binary of the product has them. CI fails when `rsim-topologies` is a normal dependency of `rsim-api`, `rsim-cli` or `rsim-mcp`.
 - The JSON output is versioned and deterministic: the same query gives the same bytes.
 - The JSON output is version 2. The summary is a list of parts, and each packet value is a set of members with field values. The field names are the names of the Elastic Common Schema where it has one, for example `source.ip`.
 - If an intended change alters the JSON output, make the stored answers in `crates/rsim-cli/tests/golden/` again (section "Commands"). The CLI test and the MCP stdio test compare their outputs with these files.
@@ -295,6 +295,7 @@ CI is in `.github/workflows/ci.yml`. For each pull request, it runs the format c
 | `core.md` | `rsim-core` |
 | `api.md` | `rsim-api` |
 | `ui.md` | UI |
+| `tui.md` | `rsim-tui` |
 | `inventory.md` | `rsim-inventory` |
 | `store.md` | `rsim-store` |
 | `routing.md` | `rsim-routing` |
