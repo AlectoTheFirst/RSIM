@@ -824,7 +824,8 @@ impl App {
         };
         let mut items = Vec::new();
         let mut spans = Vec::new();
-        for (i, name) in g.columns.iter().enumerate() {
+        for i in shown_columns(g) {
+            let name = &g.columns[i];
             let value = row.get(i).cloned().unwrap_or(Value::Null);
             let reason = reason_of(g, row, name);
             if semantic(name) == Some("source_span") {
@@ -1242,21 +1243,25 @@ impl App {
         let Some(v) = &mut self.view else {
             return Vec::new();
         };
-        let (rows, cols) = v
-            .grid
-            .as_ref()
-            .map_or((0, 0), |g| (g.rows.len(), g.columns.len()));
+        let rows = v.grid.as_ref().map_or(0, |g| g.rows.len());
         match code {
             KeyCode::Esc => {
                 self.back();
                 Vec::new()
             }
-            KeyCode::Left => {
-                v.col = v.col.saturating_sub(1);
-                Vec::new()
-            }
-            KeyCode::Right => {
-                v.col = (v.col + 1).min(cols.saturating_sub(1));
+            KeyCode::Left | KeyCode::Right => {
+                if let Some(g) = &v.grid {
+                    let cols = shown_columns(g);
+                    let at = cols.iter().position(|&i| i == v.col).unwrap_or(0);
+                    let at = if code == KeyCode::Left {
+                        at.saturating_sub(1)
+                    } else {
+                        (at + 1).min(cols.len().saturating_sub(1))
+                    };
+                    if let Some(&i) = cols.get(at) {
+                        v.col = i;
+                    }
+                }
                 Vec::new()
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -1491,6 +1496,21 @@ fn step(at: usize, n: usize, code: KeyCode, page: usize) -> usize {
         KeyCode::End => last,
         _ => at.min(last),
     }
+}
+
+/// The indices of the columns that the table view and the row panel show:
+/// each column other than a column `<name>_reason` of a column `<name>` of
+/// the grid.
+pub fn shown_columns(g: &Grid) -> Vec<usize> {
+    g.columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            !c.strip_suffix("_reason")
+                .is_some_and(|n| g.columns.iter().any(|x| x == n))
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 /// The value of a column of a row.

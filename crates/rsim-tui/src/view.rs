@@ -471,12 +471,14 @@ impl App {
                 widths[i] = widths[i].max(w as u16);
             }
         }
+        let cols = app::shown_columns(g);
+        let at = cols.iter().position(|&i| i == v.col).unwrap_or(0);
         let avail = right.saturating_sub(inner.x + 1);
-        let mut left = v.left.min(v.col);
-        while left < v.col {
-            let used = widths[left..=v.col]
-                .iter()
-                .fold(0u16, |a, w| a.saturating_add(w.saturating_add(GAP)));
+        let mut left = v.left.min(at);
+        while left < at {
+            let used = cols[left..=at].iter().fold(0u16, |a, &i| {
+                a.saturating_add(widths[i].saturating_add(GAP))
+            });
             if used <= avail {
                 break;
             }
@@ -485,11 +487,11 @@ impl App {
         // The header row.
         let head = Style::new().fg(t.ink).add_modifier(Modifier::BOLD);
         let mut x = inner.x + 1;
-        for (i, name) in g.columns.iter().enumerate().skip(left) {
+        for &i in cols.iter().skip(left) {
             if x >= right {
                 break;
             }
-            put(buf, x, y, right, name, head);
+            put(buf, x, y, right, &g.columns[i], head);
             x = x.saturating_add(widths[i] + GAP);
         }
         y += 1;
@@ -531,10 +533,11 @@ impl App {
                 Style::new().bg(bg),
             );
             let mut x = inner.x + 1;
-            for (i, s) in row.iter().enumerate().skip(left) {
+            for &i in cols.iter().skip(left) {
                 if x >= right {
                     break;
                 }
+                let s = &row[i];
                 let mut style = Style::new().bg(bg).fg(t.ink);
                 if selected && i == v.col && focused {
                     style = style.fg(t.action_ink).add_modifier(Modifier::BOLD);
