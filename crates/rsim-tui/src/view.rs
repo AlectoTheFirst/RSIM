@@ -1,6 +1,6 @@
 //! The drawing of the screen: the main area with the table list, the table
-//! view or the twin list, the row panel at the right, the key line, the
-//! status line and the command line in the last row.
+//! view, the twin list or the query view, the row panel at the right, the
+//! key line, the status line and the command line in the last row.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -19,7 +19,7 @@ pub const HATCH: &str = "╱╱╱";
 pub const BAR: usize = 20;
 
 /// The gap between 2 columns.
-const GAP: u16 = 2;
+pub(crate) const GAP: u16 = 2;
 
 /// The keys of all views: the key, the view and the action name.
 pub const KEY_LIST: &[(&str, &str, &str)] = &[
@@ -50,7 +50,19 @@ pub const KEY_LIST: &[(&str, &str, &str)] = &[
     ("Esc", "row", "close"),
     ("Enter", "twins", "select"),
     ("Esc", "twins", "back"),
+    ("Enter", "paths", "open"),
+    ("Tab", "query", "next region"),
+    ("Shift Tab", "query", "previous region"),
+    ("p", "query", "replay or pause"),
+    (".", "query", "next replay step"),
+    (",", "query", "previous replay step"),
+    ("Esc", "query", "back"),
+    ("Enter", "hops", "step"),
+    ("Up Down", "step", "scroll"),
+    ("Esc", "step", "close"),
     ("Enter", "command", "run"),
+    ("Tab", "command", "complete"),
+    ("Up Down", "command", "history"),
     ("Esc", "command", "cancel"),
 ];
 
@@ -95,7 +107,7 @@ impl Shown {
     }
 }
 
-fn put(buf: &mut Buffer, x: u16, y: u16, right: u16, text: &str, style: Style) -> u16 {
+pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, right: u16, text: &str, style: Style) -> u16 {
     if x >= right {
         return x;
     }
@@ -123,7 +135,7 @@ fn put_shown(
 }
 
 /// The text cut into lines of at most `w` cells.
-fn wrap(text: &str, w: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
     let mut out = vec![String::new()];
     let mut used = 0;
@@ -143,7 +155,7 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
 
 /// The index of the first row on the screen that keeps `at` on a screen of
 /// `rows` rows.
-fn scrolled(top: usize, at: usize, rows: usize) -> usize {
+pub(crate) fn scrolled(top: usize, at: usize, rows: usize) -> usize {
     if rows == 0 {
         return at;
     }
@@ -158,7 +170,7 @@ fn scrolled(top: usize, at: usize, rows: usize) -> usize {
 
 /// Draws a scrollbar in the column `x` from `y` for `rows` rows of `n`
 /// rows with the first row `top`.
-fn scrollbar(
+pub(crate) fn scrollbar(
     buf: &mut Buffer,
     x: u16,
     y: u16,
@@ -184,7 +196,7 @@ fn scrollbar(
 }
 
 impl App {
-    fn block(&self, title: &str, focused: bool) -> Block<'static> {
+    pub(crate) fn block(&self, title: &str, focused: bool) -> Block<'static> {
         let t = &self.theme;
         Block::bordered()
             .border_type(BorderType::Rounded)
@@ -230,6 +242,7 @@ impl App {
             Screen::Tables => self.draw_list(buf, left),
             Screen::Table => self.draw_table(buf, left),
             Screen::Twins => self.draw_twins(buf, left),
+            Screen::Query => self.draw_query(buf, left),
         }
         if with_panel {
             let right = Rect::new(main.x + main.width - panel_w, main.y, panel_w, main.height);
@@ -759,6 +772,12 @@ impl App {
         let t = self.theme;
         let right = area.right();
         let mut x = area.x + 1;
+        if self.focus == Focus::Line && !self.completions.is_empty() {
+            for c in &self.completions {
+                x = put(buf, x, area.y, right, c, Style::new().fg(t.ink_muted)) + GAP;
+            }
+            return;
+        }
         for (k, a) in self.keys() {
             x = put(
                 buf,
@@ -891,7 +910,7 @@ impl App {
             .max()
             .unwrap_or(0)
             .max(6) as u16;
-        let w = (key_w + view_w + act_w + 2 * GAP + 4).min(area.width);
+        let w = (key_w + view_w + act_w + 2 * GAP + 5).min(area.width);
         let h = (KEY_LIST.len() as u16 + 3).min(area.height);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
@@ -916,11 +935,9 @@ impl App {
         for (x, h) in cols.iter().zip(["Key", "View", "Action"]) {
             put(buf, *x, inner.y, right, h, head);
         }
-        for (k, (key, view, action)) in KEY_LIST
-            .iter()
-            .enumerate()
-            .take(usize::from(inner.height) - 1)
-        {
+        let rows = usize::from(inner.height) - 1;
+        let top = self.keys_top.min(KEY_LIST.len().saturating_sub(rows));
+        for (k, (key, view, action)) in KEY_LIST.iter().skip(top).take(rows).enumerate() {
             let y = inner.y + 1 + k as u16;
             put(
                 buf,
@@ -933,5 +950,14 @@ impl App {
             put(buf, cols[1], y, right, view, Style::new().fg(t.ink_muted));
             put(buf, cols[2], y, right, action, Style::new().fg(t.ink));
         }
+        scrollbar(
+            buf,
+            inner.right() - 1,
+            inner.y + 1,
+            inner.height - 1,
+            KEY_LIST.len(),
+            top,
+            &t,
+        );
     }
 }

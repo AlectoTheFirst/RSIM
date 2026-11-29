@@ -2,6 +2,7 @@
 //! `TestBackend` of `ratatui` and compared with `tests/frames/`.
 
 mod common;
+mod query;
 
 use std::time::Duration;
 

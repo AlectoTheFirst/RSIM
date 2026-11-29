@@ -1,0 +1,104 @@
+╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ path --source.ip 10.1.0.10 --destination.ip 10.4.0.10 --network.transport udp --source.port 40000 --destination.port 53                  │
+│   Path  Outcome  Devices             Place  Reason                                                                                       │
+│   1     drop     leaf1 spine1               no route in VRF default                                                                      │
+│   2     deliver  leaf1 spine2 leaf4  host4                                                                                               │
+│   2.1   deliver  leaf4 spine1 leaf1  host1                                                                                               │
+│   2.2   deliver  leaf4 spine2 leaf1  host1                                                                                               │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│     Step  Device  Function           Kind           Outcome  Reason                                                                      │
+│ ●   0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9                                                         │
+│ ●   1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant                                                │
+│ ●   2     leaf1   leaf1/route                       forward  10.4.0.0/24 in VRF tenant via 192.0.2.4 on nve1                             │
+│ ●   3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.4, VRF tenant                     │
+│ ●╮  4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.4/32 in VRF default via 172.16.1.2 on eth1                          │
+│ ●   5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1                                                  │
+│ ●   6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1                                             │
+│ ●   7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1                                                        │
+│ ●   8     spine1  spine1/vrf                        forward  interface eth1 in VRF default                                               │
+│ ●   9     spine1  spine1/route                      drop     no route in VRF default                                                     │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddcccccccccccccccccca
+acccbbbbccbbbbbbbccbbbbbbbcccccccccccccbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aeeefeeeeeggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeca
+ahhhihhhhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+accckkkccclllllllcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+ahhhmmmhhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+nbbbbbbbbnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+ncccccbbbbccbbbbbbccbbbbbbbbcccccccccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+neffeeoeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeoooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeecn
+nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhsssshhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+tuuuuutvvvvtttuuutvvvvvvtttutvvvvvvtttuuutvvvvtttutvvvvvvvtttutvvvvtttutvvvvtttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt
+hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+f fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+i fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+j fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+n fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+o fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+p fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+q fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+s fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
+t fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+u fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+v fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

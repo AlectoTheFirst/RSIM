@@ -1,0 +1,545 @@
+//! The frames of the query view on the stored answers of
+//! `crates/rsim-cli/tests/golden/`.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+use rsim_contract::args::Form;
+use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
+use rsim_contract::source::{SourceLineJson, SourceTextJson, StepSourceJson};
+use rsim_tui::answer::step_entries;
+use rsim_tui::app::{self, App, Job, Options, Screen};
+use rsim_tui::client::{Api, Reply, Transport};
+use rsim_tui::command::{PATH_FIELDS, SET_FIELDS};
+use rsim_tui::query::{HopRow, Region};
+use rsim_tui::theme::{Depth, Scheme, Theme};
+use serde_json::{Value, json};
+
+use crate::common::*;
+
+/// The stored path and set answers.
+const ANSWERS: [&str; 17] = [
+    "chain",
+    "ecmp",
+    "edge-dnat",
+    "equinix-fabric",
+    "equinix-fabric-no-circuit",
+    "equinix-fabric-qinq",
+    "equinix-fabric-service-profile",
+    "hairpin",
+    "leaf-spine",
+    "leaf-spine-acl",
+    "leaf-spine-no-route",
+    "leaf-spine.steps",
+    "leaf-spine.summary",
+    "mini-enterprise",
+    "routing-loop",
+    "set-mini-enterprise",
+    "set-mini-enterprise.summary",
+];
+
+/// A stored answer of `crates/rsim-cli/tests/golden/`.
+fn stored(name: &str) -> Value {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rsim-cli/tests/golden")
+        .join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// The body of a stored answer in a form: the brief form of a full answer,
+/// or the file itself.
+fn body(file: &Value, form: &str) -> Vec<u8> {
+    let brief = match form {
+        "steps" => Form::Steps,
+        "full" => return serde_json::to_vec(file).unwrap(),
+        _ => Form::Summary,
+    };
+    match file["kind"].as_str() {
+        Some("path_answer") => {
+            let full: PathAnswerOut = serde_json::from_value(file.clone()).unwrap();
+            serde_json::to_vec(&PathBriefOut::from_full(&full, brief)).unwrap()
+        }
+        Some("set_answer") => {
+            let full: SetAnswerOut = serde_json::from_value(file.clone()).unwrap();
+            serde_json::to_vec(&SetBriefOut::from_full(&full, brief)).unwrap()
+        }
+        _ => serde_json::to_vec(file).unwrap(),
+    }
+}
+
+/// The transport of a stored answer: a query resource answers with the
+/// stored answer in the form of the parameter `form`, and each other
+/// request goes to the request handler of `rsim-api`.
+struct Golden {
+    local: Local,
+    file: Value,
+}
+
+impl Transport for Golden {
+    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
+        let segs: Vec<&str> = path.split('/').collect();
+        if segs.len() == 6 && segs[4] == "queries" {
+            let form = query
+                .iter()
+                .find(|(k, _)| k == "form")
+                .map_or("summary", |(_, v)| v.as_str());
+            return Ok(Reply {
+                status: 200,
+                content_type: Some("application/json".into()),
+                retry_after: None,
+                body: Box::new(std::io::Cursor::new(body(&self.file, form))),
+            });
+        }
+        self.local.get(path, query)
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Result<Reply, String> {
+        self.local.post(path, body)
+    }
+}
+
+/// The command of the query of a stored answer.
+fn command(file: &Value) -> String {
+    let set = file["kind"].as_str().unwrap().starts_with("set");
+    let q = &file["query"];
+    let fields: &[&str] = if set {
+        &SET_FIELDS[..]
+    } else {
+        &PATH_FIELDS[..]
+    };
+    let mut words = vec![if set { "set" } else { "path" }.to_string()];
+    for f in fields {
+        let v = &q[*f];
+        if v.is_null() || (*f == "network.iana_number" && q["network.transport"].is_string()) {
+            continue;
+        }
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a
+                .iter()
+                .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+                .collect::<Vec<_>>()
+                .join(","),
+            x => x.to_string(),
+        };
+        words.push(format!("--{f}"));
+        words.push(text);
+    }
+    if q["reply"] == json!(false) {
+        words.push("--no-reply".into());
+    }
+    words.join(" ")
+}
+
+/// True for the request of the full form of a query.
+fn is_full(j: &Job) -> bool {
+    matches!(j, Job::Json { query, .. } if query.iter().any(|(k, v)| k == "form" && v == "full"))
+}
+
+/// Runs the jobs and the jobs of their answers, in order. With `brief`, the
+/// request of the full form gets no answer.
+fn run_brief(a: &mut App, api: &Api, jobs: Vec<Job>, brief: bool) {
+    let mut queue: VecDeque<Job> = jobs.into();
+    while let Some(j) = queue.pop_front() {
+        if brief && is_full(&j) {
+            continue;
+        }
+        let more = a.done(app::run(api, j));
+        queue.extend(more);
+    }
+}
+
+/// The app with the query of a stored file on its twin, with the answers
+/// from the file.
+fn opened_file(file: Value, motion: bool) -> (App, Api) {
+    let brief = file["kind"].as_str().unwrap().ends_with("_brief");
+    let twin = file["twin"]["id"].as_str().unwrap().to_string();
+    let text = command(&file);
+    let api = Api::new(Arc::new(Golden {
+        local: Local::new(),
+        file,
+    }));
+    let mut a = App::new(Options {
+        theme: Theme::new(Scheme::Dark, Depth::True),
+        motion,
+        instance: "http://127.0.0.1:8787".into(),
+        twin: Some(twin),
+    });
+    let jobs = a.start();
+    run(&mut a, &api, jobs);
+    let jobs = a.command(&text);
+    run_brief(&mut a, &api, jobs, brief);
+    assert_eq!(a.error, None, "{text}");
+    assert_eq!(a.screen, Screen::Query);
+    (a, api)
+}
+
+/// The app with the query of a stored answer.
+fn opened(name: &str, motion: bool) -> (App, Api) {
+    opened_file(stored(name), motion)
+}
+
+fn key(a: &mut App, api: &Api, code: KeyCode) {
+    press_run(a, api, code);
+}
+
+#[test]
+fn each_stored_answer_shows_its_paths_and_the_hops_of_the_first_path() {
+    let mut frames: Vec<(String, Buffer)> = Vec::new();
+    for name in ANSWERS {
+        let file = stored(name);
+        let (mut a, _) = opened(name, false);
+        let q = a.query.as_ref().unwrap();
+        let answer = q.answer.as_ref().unwrap();
+        let branches = file["answer"]["branches"].as_array().unwrap().len();
+        assert_eq!(answer.paths.len(), branches, "{name}");
+        assert_eq!(answer.full, !name.contains('.'), "{name}");
+        let steps = file["answer"]["branches"][0]["steps"].as_array().unwrap();
+        let forward = q
+            .hop_rows()
+            .iter()
+            .filter(|r| matches!(r, HopRow::Forward(_)))
+            .count();
+        assert_eq!(forward, steps.len(), "{name}");
+        frames.push((format!("query-{name}"), draw(&mut a, 140, 40)));
+    }
+    check_all(&frames);
+}
+
+#[test]
+fn the_path_list_has_a_row_for_each_path_of_a_reply() {
+    let (mut a, api) = opened("leaf-spine", false);
+    let numbers: Vec<String> = a
+        .query
+        .as_ref()
+        .unwrap()
+        .path_rows()
+        .into_iter()
+        .map(rsim_tui::answer::Answer::number)
+        .collect();
+    assert_eq!(numbers, ["1", "1.1", "1.2", "2", "2.1", "2.2"]);
+    key(&mut a, &api, KeyCode::Down);
+    key(&mut a, &api, KeyCode::Down);
+    let q = a.query.as_ref().unwrap();
+    assert!(q.hop_rows().contains(&HopRow::Head("Reply 1.2".into())));
+    check("query-leaf-spine-reply", &draw(&mut a, 140, 40));
+}
+
+#[test]
+fn the_step_panel_shows_the_step_the_rewrite_the_packet_set_and_the_source_lines() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.query.as_ref().unwrap().region, Region::Hops);
+    for _ in 0..3 {
+        key(&mut a, &api, KeyCode::Down);
+    }
+    key(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.error, None);
+    let q = a.query.as_ref().unwrap();
+    let p = q.step.as_ref().unwrap();
+    assert_eq!(p.title, "leaf1/vxlan-encap");
+    let entries = p.entries.as_ref().unwrap();
+    let heads: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            rsim_tui::answer::Entry::Head(h) => Some(h.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heads, ["Rewrite", "Packet set", "Source lines"]);
+    let mut frames = vec![("query-step".to_string(), draw(&mut a, 160, 45))];
+
+    // The source lines of a hand-built step resource.
+    let file = stored("leaf-spine");
+    let mut o = StepOut {
+        rsim_json: 2,
+        kind: "step".into(),
+        topology: "leaf-spine".into(),
+        twin: serde_json::from_value(file["twin"].clone()).unwrap(),
+        query: serde_json::from_value(file["query"].clone()).unwrap(),
+        reply_of: None,
+        branch: 0,
+        step: 3,
+        trace_step: serde_json::from_value(file["answer"]["branches"][0]["steps"][3].clone())
+            .unwrap(),
+        source_lines: None,
+    };
+    o.source_lines = Some(vec![StepSourceJson::Lines(SourceTextJson {
+        file: "leaf1.conf".into(),
+        first_line: 60,
+        last_line: 62,
+        lines: vec![
+            SourceLineJson {
+                number: 60,
+                text: "interface nve1".into(),
+            },
+            SourceLineJson {
+                number: 61,
+                text: "  source-interface loopback0".into(),
+            },
+            SourceLineJson {
+                number: 62,
+                text: "  member vni 50001 associate-vrf".into(),
+            },
+        ],
+        left_out: Vec::new(),
+        cut: 0,
+        note: None,
+    })]);
+    let entries = step_entries(&o);
+    {
+        let q = a.query.as_mut().unwrap();
+        q.step.as_mut().unwrap().entries = Some(entries);
+    }
+    key(&mut a, &api, KeyCode::Tab);
+    assert_eq!(a.query.as_ref().unwrap().region, Region::Step);
+    key(&mut a, &api, KeyCode::End);
+    frames.push(("query-step-source".to_string(), draw(&mut a, 160, 45)));
+    check_all(&frames);
+    key(&mut a, &api, KeyCode::Esc);
+    let q = a.query.as_ref().unwrap();
+    assert!(q.step.is_none());
+    assert_eq!(q.region, Region::Hops);
+}
+
+#[test]
+fn the_step_panel_of_a_reply_step_reads_the_reply() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::End);
+    let q = a.query.as_ref().unwrap();
+    assert!(matches!(q.hop_rows()[q.hop], HopRow::Reply(_)));
+    key(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.error, None);
+    let p = a.query.as_ref().unwrap().step.as_ref().unwrap();
+    assert_eq!(p.error, None);
+    assert!(p.entries.is_some());
+    assert_eq!(p.title, "leaf1/out/eth9");
+}
+
+/// The frames of the packet replay of path 1 of `leaf-spine` at 0, 300
+/// and 600 ms.
+fn replay() -> Vec<(String, Buffer)> {
+    let (mut a, api) = opened("leaf-spine", true);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::Char('p'));
+    assert!(a.animating());
+    let mut out = Vec::new();
+    for (i, ms) in [0, 300, 600].into_iter().enumerate() {
+        if i > 0 {
+            assert!(a.tick(Duration::from_millis(300)).is_empty());
+        }
+        assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, i);
+        out.push((format!("replay-{ms}"), draw(&mut a, 140, 30)));
+    }
+    out
+}
+
+#[test]
+fn the_replay_moves_the_mark_one_step_each_300_ms() {
+    let frames = replay();
+    let again = replay();
+    for ((_, x), (_, y)) in frames.iter().zip(&again) {
+        assert_eq!(frame_text(x), frame_text(y));
+    }
+    check_all(&frames);
+}
+
+#[test]
+fn the_replay_goes_through_the_forward_path_and_the_reply_and_stops() {
+    let (mut a, api) = opened("leaf-spine", true);
+    key(&mut a, &api, KeyCode::Char('p'));
+    let n = a.query.as_ref().unwrap().replay_rows().len();
+    assert_eq!(n, 19 + 19);
+    a.tick(Duration::from_millis(300 * 100));
+    let q = a.query.as_ref().unwrap();
+    let r = q.replay.as_ref().unwrap();
+    assert_eq!(r.at, n - 1);
+    assert!(!r.playing);
+    assert!(!a.animating());
+    assert!(matches!(
+        q.hop_rows()[q.replay_row().unwrap()],
+        HopRow::Reply(_)
+    ));
+    key(&mut a, &api, KeyCode::Char(','));
+    assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, n - 2);
+    key(&mut a, &api, KeyCode::Char('.'));
+    key(&mut a, &api, KeyCode::Char('.'));
+    assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, n - 1);
+    key(&mut a, &api, KeyCode::Char('p'));
+    let r = a.query.as_ref().unwrap().replay.clone().unwrap();
+    assert_eq!(r.at, 0);
+    assert!(r.playing);
+    key(&mut a, &api, KeyCode::Char('p'));
+    assert!(!a.query.as_ref().unwrap().replay.as_ref().unwrap().playing);
+}
+
+#[test]
+fn the_first_step_key_puts_the_mark_on_the_first_step() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Char('.'));
+    assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, 0);
+    key(&mut a, &api, KeyCode::Char('.'));
+    assert_eq!(a.query.as_ref().unwrap().replay.as_ref().unwrap().at, 1);
+}
+
+#[test]
+fn the_wheel_in_the_hop_list_reads_the_step_of_each_row() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::Enter);
+    assert!(!a.loading());
+    let jobs = a.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(jobs.len(), 3);
+    run(&mut a, &api, jobs);
+    assert!(!a.loading());
+    let q = a.query.as_ref().unwrap();
+    assert_eq!(q.hop, 3);
+    let p = q.step.as_ref().unwrap();
+    assert_eq!(p.row, 3);
+    assert!(p.entries.is_some());
+}
+
+#[test]
+fn with_motion_off_the_replay_shows_its_end_state() {
+    let (mut a, api) = opened("leaf-spine", false);
+    key(&mut a, &api, KeyCode::Char('p'));
+    let q = a.query.as_ref().unwrap();
+    let r = q.replay.as_ref().unwrap();
+    assert!(!r.playing);
+    assert_eq!(r.at, q.replay_rows().len() - 1);
+    assert!(!a.animating());
+}
+
+#[test]
+fn a_part_of_a_set_query_opens_the_hops_of_its_branch() {
+    let (mut a, api) = opened("set-mini-enterprise", false);
+    let q = a.query.as_ref().unwrap();
+    let parts = &q.answer.as_ref().unwrap().parts;
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| !p.fields.is_empty()));
+    key(&mut a, &api, KeyCode::Down);
+    key(&mut a, &api, KeyCode::Enter);
+    let q = a.query.as_ref().unwrap();
+    assert_eq!(q.region, Region::Hops);
+    assert_eq!(q.selected, 1);
+    check("query-set-part-2", &draw(&mut a, 140, 40));
+}
+
+#[test]
+fn a_flood_copy_is_a_branch_of_the_line() {
+    let mut file = stored("leaf-spine");
+    for (b, index) in [(0, 0), (1, 1)] {
+        let s = &mut file["answer"]["branches"][b]["steps"][4];
+        s["alternative"] = Value::Null;
+        s["flood_copy"] =
+            json!({"flood": "leaf1/route", "port": "eth1", "index": index, "count": 2});
+    }
+    let (mut a, _) = opened_file(file, false);
+    let q = a.query.as_ref().unwrap();
+    let (h, _) = q.hop_at(4).unwrap();
+    assert_eq!(h.copy, Some((0, 2)));
+    assert_eq!(h.kind_text(), "copy 1 of 2");
+    check("query-flood", &draw(&mut a, 140, 30));
+}
+
+#[test]
+fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_view_before() {
+    let (mut a, api) = opened("mini-enterprise", false);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::Enter);
+    assert!(a.query.as_ref().unwrap().step.is_some());
+    key(&mut a, &api, KeyCode::Esc);
+    assert!(a.query.as_ref().unwrap().step.is_none());
+    key(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.query.as_ref().unwrap().region, Region::Paths);
+    key(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Tables);
+}
+
+#[test]
+fn esc_on_the_paths_closes_an_open_step_panel_first() {
+    let (mut a, api) = opened("mini-enterprise", false);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::Enter);
+    assert!(a.query.as_ref().unwrap().step.is_some());
+    for _ in 0..3 {
+        if a.query.as_ref().unwrap().region == Region::Paths {
+            break;
+        }
+        key(&mut a, &api, KeyCode::Tab);
+    }
+    assert_eq!(a.query.as_ref().unwrap().region, Region::Paths);
+    key(&mut a, &api, KeyCode::Esc);
+    assert!(a.query.as_ref().unwrap().step.is_none());
+    assert_eq!(a.screen, Screen::Query);
+    key(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Tables);
+}
+
+#[test]
+fn tab_completes_the_flags_of_a_path_query() {
+    let (mut a, api) = started(false);
+    key(&mut a, &api, KeyCode::Char(':'));
+    for c in "path --source.".chars() {
+        key(&mut a, &api, KeyCode::Char(c));
+    }
+    key(&mut a, &api, KeyCode::Tab);
+    assert_eq!(
+        a.completions,
+        ["--source.ip", "--source.mac", "--source.port"]
+    );
+    key(&mut a, &api, KeyCode::Char('i'));
+    key(&mut a, &api, KeyCode::Tab);
+    assert_eq!(a.line.as_ref().unwrap().1.text, "path --source.ip ");
+    assert!(a.completions.is_empty());
+    for c in "10.1.0.10 --dest".chars() {
+        key(&mut a, &api, KeyCode::Char(c));
+    }
+    key(&mut a, &api, KeyCode::Tab);
+    assert_eq!(
+        a.line.as_ref().unwrap().1.text,
+        "path --source.ip 10.1.0.10 --destination."
+    );
+    check("command-complete", &draw(&mut a, 100, 12));
+}
+
+#[test]
+fn up_on_the_command_line_shows_the_command_before() {
+    let (mut a, api) = started(false);
+    for text in ["fib show", "devices show"] {
+        key(&mut a, &api, KeyCode::Char(':'));
+        for c in text.chars() {
+            key(&mut a, &api, KeyCode::Char(c));
+        }
+        key(&mut a, &api, KeyCode::Enter);
+    }
+    key(&mut a, &api, KeyCode::Char(':'));
+    key(&mut a, &api, KeyCode::Char('x'));
+    key(&mut a, &api, KeyCode::Up);
+    assert_eq!(a.line.as_ref().unwrap().1.text, "devices show");
+    key(&mut a, &api, KeyCode::Up);
+    assert_eq!(a.line.as_ref().unwrap().1.text, "fib show");
+    key(&mut a, &api, KeyCode::Up);
+    assert_eq!(a.line.as_ref().unwrap().1.text, "fib show");
+    key(&mut a, &api, KeyCode::Down);
+    key(&mut a, &api, KeyCode::Down);
+    assert_eq!(a.line.as_ref().unwrap().1.text, "x");
+}
+
+#[test]
+fn the_key_list_scrolls_to_its_last_row() {
+    let (mut a, api) = started(false);
+    key(&mut a, &api, KeyCode::Char('?'));
+    key(&mut a, &api, KeyCode::End);
+    check("keys-end", &draw(&mut a, 100, 40));
+}
