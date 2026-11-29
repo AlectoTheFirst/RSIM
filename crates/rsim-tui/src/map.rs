@@ -180,7 +180,9 @@ impl App {
             Source::Query => self.query.as_ref().map(|q| q.command()).unwrap_or_default(),
         };
         let mut block = self.block("Topology", self.focus == Focus::Main);
-        if !scope.is_empty() {
+        // The scope shows when it fits beside " Topology ", the 2 corners
+        // and 4 spaces.
+        if !scope.is_empty() && scope.chars().count() + 16 <= usize::from(area.width) {
             block = block.title_top(
                 Line::styled(format!(" {scope} "), Style::new().fg(t.parameter)).right_aligned(),
             );

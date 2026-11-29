@@ -213,7 +213,7 @@ fn a_link_down_in_a_layer_is_a_dashed_line_in_drop() {
         links.contains(&link("r2", "r3", LinkKind::Plain)),
         "{links:?}"
     );
-    check("topology-layer", &draw(&mut a, 100, 20));
+    let mut frames = vec![("topology-layer".to_string(), draw(&mut a, 100, 20))];
     command(&mut a, &api, TRIANGLE);
     command(&mut a, &api, "topology");
     let links = links_of(&a);
@@ -224,7 +224,7 @@ fn a_link_down_in_a_layer_is_a_dashed_line_in_drop() {
     ] {
         assert!(links.contains(&l), "{links:?}");
     }
-    check("topology-layer-query", &draw(&mut a, 100, 20));
+    frames.push(("topology-layer-query".to_string(), draw(&mut a, 100, 20)));
     command(&mut a, &api, "up r1:Ethernet1/1");
     assert_eq!(a.screen, Screen::Topology);
     let links = links_of(&a);
@@ -236,6 +236,7 @@ fn a_link_down_in_a_layer_is_a_dashed_line_in_drop() {
         links.contains(&link("r1", "r2", LinkKind::Path)),
         "{links:?}"
     );
+    check_all(&frames);
 }
 
 /// The request handler of `rsim-api` with `MAX_DRAWN` more nodes in each

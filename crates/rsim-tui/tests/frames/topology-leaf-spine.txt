@@ -1,0 +1,51 @@
+╭ Topology ────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                     ╭────────╮   ╭────────╮                                      │
+│                                     │ spine1 │   │ spine2 │                                      │
+│                                     ╰────────╯⢄⡀⢀╰────────╯                                      │
+│                                     ⣀⠔⠁  ⡎  ⣈⠦⡔⠊⠑⣢⢔⡁  ⡎  ⠈⠢⡀                                     │
+│                                   ⡠⠊   ⢀⡠⡧⠒⠉  ⠈⡢⡊  ⠈⠑⠢⡧⣀   ⠈⠢⡀                                   │
+│                                ⢀⠔⠊ ⣀⠤⠔⠊⠁ ⡇  ⢀⠔⠊ ⠈⠢⡀   ⡇ ⠉⠒⠤⣀ ⠈⠢⡀                                 │
+│                        ╭───────╮⠤⠒⠉ ╭───────╮    ╭───────╮  ⠉⠒╭───────╮                          │
+│                        │ leaf1 │    │ leaf2 │    │ leaf3 │    │ leaf4 │                          │
+│                        ╰───────╯    ╰───────╯    ╰───────╯    ╰───────╯                          │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Esc back   : command   ? keys   q quit                                                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                          
+                                                                                                    
+--
+abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccddddddddddcccddddddddddcccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccdccccccccdcccdccccccccdcccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccddddddddddeeeddddddddddcccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccceeeccecceeeeeeeeccecceeeccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccceeccceeeeecceeecceeeeeccceeeccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccceeeceeeeececceeeceeeccceceeeeceeeccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccdddddddddeeecdddddddddccccdddddddddcceedddddddddcccccccccccccccccccccccccca
+accccccccccccccccccccccccdcccccccdccccdcccccccdccccdcccccccdccccdcccccccdcccccccccccccccccccccccccca
+accccccccccccccccccccccccdddddddddccccdddddddddccccdddddddddccccdddddddddcccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+fgggggfhhhhfffgggfhhhhfffgfhhhhhhhfffgfhhhhfffgfhhhhffffffffffffffffffffffffffffffffffffffffffffffff
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+g fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+h fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
