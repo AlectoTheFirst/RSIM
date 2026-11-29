@@ -1,0 +1,115 @@
+╭ Paths ───────────────────────────────────────────────────────────────────────────────────────╮╭ leaf1/vxlan-encap ───────────────────────────────────────────╮
+│ path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port  ││ step               3                                        ┃│
+│   Path  Outcome  Devices             Place  Reason                                           ││ device             leaf1                                    ┃│
+│   1     deliver  leaf1 spine1 leaf2  host2                                                   ││ kind               encapsulation                            ┃│
+│   1.1   deliver  leaf2 spine1 leaf1  host1                                                   ││ outcome            forward                                  ┃│
+│   1.2   deliver  leaf2 spine2 leaf1  host1                                                   ││ next               leaf1/route                              ┃│
+│   2     deliver  leaf1 spine2 leaf2  host2                                                   ││ reason             VXLAN VNI 50001 from 192.0.2.1 to 192.0.2┃│
+│   2.1   deliver  leaf2 spine1 leaf1  host1                                                   ││                    .2, VRF tenant                           ┃│
+│   2.2   deliver  leaf2 spine2 leaf1  host1                                                   ││ code               encapsulated                             ┃│
+│                                                                                              ││ Rewrite                                                     ┃│
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯│ source.mac         00:00:00:00:00:00-ff:ff:ff:ff:ff:ff to no┃│
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────╮│                    t known                                  ┃│
+│     Step  Device  Function           Kind           Outcome  Reason                          ││ destination.mac    00:00:00:00:00:00-ff:ff:ff:ff:ff:ff to no┃│
+│ ●   0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9            ┃││                    t known                                  ┃│
+│ ●   1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant   ┃││ source.ip          10.1.0.10 to 192.0.2.1                   ┃│
+│ ●   2     leaf1   leaf1/route                       forward  10.2.0.0/24 in VRF tenant via 1┃││ destination.ip     10.2.0.10 to 192.0.2.2                   ┃│
+│ ●   3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 ┃││ network.transport  tcp to udp                               ┃│
+│ ●╮  4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.2/32 in VRF default via┃││ dscp               0-63 to not known                        ┃│
+│ ●   5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1     ┃││ ecn                0-3 to not known                         ┃│
+│ ●   6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1┃││ source.port        40000 to not known                       ┃│
+│ ●   7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1           ┃││ destination.port   22 to 4789                               ┃│
+│ ●   8     spine1  spine1/vrf                        forward  interface eth1 in VRF default  ┃││ encap              absent to vxlan src 192.0.2.1 dst 192.0.2┃│
+│ ●   9     spine1  spine1/route                      forward  192.0.2.2/32 in VRF default via┃││                    .2 vni 50001                             ┃│
+│ ●   10    spine1  spine1/nexthop                    forward  172.16.1.5, leaf2 on eth2      ┃││ network.vlan.id    absent or 0-4095 to absent               ┃│
+│ ●   11    spine1  spine1/out/eth2                   forward  leave on eth2 to leaf2/in/eth1 ┃││ l2_priority        absent or 0-7 to absent                  ┃│
+│ ●   12    leaf2   leaf2/in/eth1                     forward  enter leaf2 on eth1            ┃││ tcp_flags          0-255 to absent                          ┃│
+│ ●   13    leaf2   leaf2/vrf                         forward  interface eth1 in VRF default  ┃││ Packet set                                                  ┃│
+│ ●   14    leaf2   leaf2/route                       forward  192.0.2.2/32, address of leaf2 ┃││ source.mac         ╱╱╱ not known                            ┃│
+│ ●   15    leaf2   leaf2/vxlan-decap  decapsulation  forward  VXLAN VNI 50001, VRF tenant    ┃││ destination.mac    ╱╱╱ not known                            ┃│
+│ ●   16    leaf2   leaf2/route                       forward  10.2.0.0/24 in VRF tenant conne┃││ source.ip          192.0.2.1                                ┃│
+│ ●   17    leaf2   leaf2/nexthop                     forward  10.2.0.10, host2 on eth9       ┃││ destination.ip     192.0.2.2                                ┃│
+│ ●   18    leaf2   leaf2/out/eth9                    deliver  deliver to host2 on eth9       ┃││ network.transport  udp                                      ┃│
+│ Reply 1.1                                                                                   ┃││ dscp               ╱╱╱ not known                            ┃│
+│ ●   0     leaf2   leaf2/in/eth9                     forward  enter leaf2 on eth9            │││ ecn                ╱╱╱ not known                            ┃│
+│ ●   1     leaf2   leaf2/vrf                         forward  interface eth9 in VRF tenant   │││ fragment           unfragmented                             ┃│
+│ ●   2     leaf2   leaf2/route                       forward  10.1.0.0/24 in VRF tenant via 1│││ source.port        ╱╱╱ not known                            ┃│
+│ ●   3     leaf2   leaf2/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.2 │││ destination.port   4789                                     ┃│
+│ ●╮  4     leaf2   leaf2/route        choice 1 of 2  forward  192.0.2.1/32 in VRF default via│││ encap              vxlan src 192.0.2.1 dst 192.0.2.2 vni 500┃│
+│ ●   5     leaf2   leaf2/nexthop                     forward  172.16.1.4, spine1 on eth1     │││                    01                                       ┃│
+│ ●   6     leaf2   leaf2/out/eth1                    forward  leave on eth1 to spine1/in/eth2│││ Source lines                                                ┃│
+│ ●   7     spine1  spine1/in/eth2                    forward  enter spine1 on eth2           │││ leaf1.conf:60-62                                            ││
+╰──────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
+ Enter step   Tab region   p replay   . next   , previous   Esc back   : command   ? keys   q quit                                                              
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                                      
+                                                                                                                                                                
+--
+abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddcaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+acccbbbbccbbbbbbbccbbbbbbbcccccccccccccbbbbbccbbbbbbcccccccccccccccccccccccccccccccccccccccccccaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+aggghgggggiiiiiiigggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggcaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+ajjjkkkjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjcaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+acccmmmcccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+ajjjojjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjcaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+acccmmmcccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+ajjjkkkjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjcaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+accccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccaacbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccfa
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pbbbbbbbbpppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcccccbbbbccbbbbbbccbbbbbbbbcccccccccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pghhggsgggggggggggggggggggggggggggggggggggggggggggggggsssssssgggggggggggggggggggggggggggggggggfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceecccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceecccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpacbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceecccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeefffeeeeeeeeeeccccccccccccccccccccccccccccfa
+pjoojjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeefffeeeeeeeeeeccccccccccccccccccccccccccccfa
+pcqqcceecccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjoojjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcqqcceeccccccccccccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccfpaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjtttttttttjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjfpaceeeeeeeeeeeeeeeeeeefffeeeeeeeeeeccccccccccccccccccccccccccccfa
+pcmmcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccapaceeeeeeeeeeeeeeeeeeefffeeeeeeeeeeccccccccccccccccccccccccccccfa
+pjkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjapaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcmmcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccapaceeeeeeeeeeeeeeeeeeefffeeeeeeeeeeccccccccccccccccccccccccccccfa
+pjkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjapaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcmmcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccapaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pjkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjapaceeeeeeeeeeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccfa
+pcmmcceccccccccccccccccccccccccccccccccccccccccccccccceeeeeeecccccccccccccccccccccccccccccccccapacbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccfa
+pjkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjapaceeeeeeeeeeeeeeeeccccccccccccccccccccccccccccccccccccccccccccaa
+ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+uvvvvvuwwwwuuuvvvuwwwwwwuuuvuwwwwwwuuuvuwwwwuuuvuwwwwwwwwuuuvvvuwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+--
+a fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+l fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+m fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+o fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+p fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+q fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+s fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+t fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
+u fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+v fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+w fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

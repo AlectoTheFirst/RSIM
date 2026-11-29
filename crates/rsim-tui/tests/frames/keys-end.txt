@@ -1,0 +1,96 @@
+╭ Tables ───────────────╭ Keys ───────────────────────────────────────────╮────────────────────────╮
+│ devices             De│ Key              View     Action                │                        │
+│ functions           Ne│ ?                all      keys                 ││                        │
+│ endpoints           En│ q                all      quit                 ││                        │
+│ attachments         At│ Enter            tables   open                 ││                        │
+│ edge-interfaces     Ed│ f                tables   filter               ││                        │
+│ fib                 Fo│ Esc              tables   clear filter         ││                        │
+│ rib-guard           RI│ Enter            table    open                 ││                        │
+│ ospf-guard          OS│ Space            table    row                  ┃│                        │
+│ coverage            Un│ Tab              table    next form            ┃│                        │
+│ neighbours          Ex│ Shift Tab        table    previous form        ┃│                        │
+│ fabric-connections  Fa│ Left Right       table    column               ┃│                        │
+│ bgp-sessions        BG│ f                table    filter               ┃│                        │
+│ sdwan-paths         SD│ s                table    sort                 ┃│                        │
+│ interfaces          In│ n                table    next page            ┃│                        │
+│ routes              Co│ N                table    previous page        ┃│                        │
+│ mac                 MA│ e                table    export               ┃│                        │
+│ arp                 AR│ Esc              table    back                 ┃│                        │
+│ links               Li│ Enter            row      open                 ┃│                        │
+│                       │ Esc              row      close                ┃│                        │
+│                       │ Enter            twins    select               ┃│                        │
+│                       │ Esc              twins    back                 ┃│                        │
+│                       │ Enter            paths    open                 ┃│                        │
+│                       │ Tab              query    next region          ┃│                        │
+│                       │ Shift Tab        query    previous region      ┃│                        │
+│                       │ p                query    replay or pause      ┃│                        │
+│                       │ .                query    next replay step     ┃│                        │
+│                       │ ,                query    previous replay step ┃│                        │
+│                       │ Esc              query    back                 ┃│                        │
+│                       │ Enter            hops     step                 ┃│                        │
+│                       │ Up Down          step     scroll               ┃│                        │
+│                       │ Esc              step     close                ┃│                        │
+│                       │ Enter            command  run                  ┃│                        │
+│                       │ Tab              command  complete             ┃│                        │
+│                       │ Up Down          command  history              ┃│                        │
+│                       │ Esc              command  cancel               ┃│                        │
+╰───────────────────────╰─────────────────────────────────────────────────╯────────────────────────╯
+ Up Down scroll   Esc close                                                                         
+ http://127.0.0.1:8787  builtin.leaf-spine                                                          
+                                                                                                    
+--
+abbbbbbbbaaaaaaaaaaaaaaaabbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acccccccccccccccccccccddaebbbeeeeeeeeeeeeeebbbbeeeeebbbbbbeeeeeeeeeeeeeeeeacccccccccccccccccccccccea
+afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhhhheeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaehhhhhhhhhheeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhheeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhheeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+lmmmmmmmlnnnnnnlllmmmlnnnnnlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+d fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+h fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

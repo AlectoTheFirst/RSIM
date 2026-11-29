@@ -7,7 +7,7 @@
 │ leaf1   default  192.0.2.4/32  static     leaf1/route   172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.││
 │ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9                              leaf1.││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter run   Esc cancel                                                                             
+ Enter run   Tab complete   Up Down history   Esc cancel                                            
  http://127.0.0.1:8787  builtin.leaf-spine                                                          
 :show                                                                                               
 --
@@ -20,7 +20,7 @@ addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhaa
 adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddaa
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ijjjjjikkkiiijjjikkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ijjjjjikkkiiijjjikkkkkkkkiiijjjjjjjikkkkkkkiiijjjikkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 liiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 --
