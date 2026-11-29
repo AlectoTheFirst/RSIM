@@ -7,11 +7,14 @@ use crate::command::{PATH_FIELDS, SET_FIELDS};
 pub const HISTORY: usize = 200;
 
 /// The commands of the command line that are not a table name.
-pub const COMMANDS: [&str; 6] = ["path", "quit", "set", "tables", "twin", "twins"];
+pub const COMMANDS: [&str; 10] = [
+    "claim", "diff", "down", "path", "quit", "set", "tables", "twin", "twins", "up",
+];
 
 /// The verbs of a table.
-pub const VERBS: [&str; 7] = [
+pub const VERBS: [&str; 8] = [
     "describe",
+    "diff",
     "export",
     "lpm",
     "show",
@@ -112,6 +115,8 @@ pub struct Names<'a> {
     pub claims: &'a [String],
     /// The table of the open table view.
     pub current: Option<&'a str>,
+    /// The link-down layers `<device>:<interface>`.
+    pub layers: &'a [String],
 }
 
 fn owned(l: &[&str]) -> Vec<String> {
@@ -159,8 +164,20 @@ fn candidates(before: &[&str], word: &str, names: &Names) -> Vec<String> {
     }
     if first == Some("claim") {
         return match before.len() {
-            1 => owned(&["list", "run"]),
-            2 if before[1] == "run" => names.claims.to_vec(),
+            1 => owned(&["diff", "list", "run"]),
+            2 if before[1] == "run" || before[1] == "diff" => names.claims.to_vec(),
+            _ if word.starts_with("--") && before[1] == "run" => PATH_FIELDS
+                .iter()
+                .chain(&["device", "min", "no-reply"])
+                .map(|f| format!("--{f}"))
+                .collect(),
+            _ if word.starts_with("--") && before[1] == "diff" => owned(&["--device", "--min"]),
+            _ => Vec::new(),
+        };
+    }
+    if first == Some("up") {
+        return match before.len() {
+            1 => names.layers.to_vec(),
             _ => Vec::new(),
         };
     }
@@ -194,9 +211,9 @@ fn candidates(before: &[&str], word: &str, names: &Names) -> Vec<String> {
 }
 
 /// Completes the word before the cursor of a text with the table names,
-/// the column names, the claim names, the commands, the verbs and the
-/// flags. One name replaces the word and adds a space. More names replace
-/// the word with their longest common start.
+/// the column names, the claim names, the link-down layers after `up`, the
+/// commands, the verbs and the flags. One name replaces the word and adds a
+/// space. More names replace the word with their longest common start.
 pub fn complete(text: &str, cursor: usize, names: &Names) -> Completion {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());

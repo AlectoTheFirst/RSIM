@@ -1,18 +1,21 @@
 //! The terminal client of `rsim-api`: the env file, the HTTP client, the
-//! state of the views, the drawing of the screen, the export of a table and
-//! the query view.
+//! state of the views, the drawing of the screen, the export of a table,
+//! the query view, the claim view and the difference view.
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod answer;
 pub mod app;
 pub mod catalog;
+pub mod claim;
 pub mod client;
 pub mod command;
+pub mod diff;
 pub mod env;
 pub mod export;
 pub mod line;
 pub mod query;
+pub mod report;
 pub mod theme;
 pub mod trace;
 pub mod view;

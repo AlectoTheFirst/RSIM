@@ -1,7 +1,10 @@
 //! The commands of the command line in the syntax of the `rsim` CLI with no
 //! twin argument: `tables`, `twins`, `twin <id>`, `quit`, `path [flags]`,
-//! `set [flags]`, and `[<table>] <verb> [flags]` with the verbs `show`,
-//! `summarize`, `unique`, `top`, `lpm`, `describe` and `export`.
+//! `set [flags]`, `claim list`, `claim run <claim> [flags]`, `claim diff
+//! <claim> [flags]`, `diff`, `down <device>:<interface>`, `up
+//! <device>:<interface>`, and `[<table>] <verb> [flags]` with the verbs
+//! `show`, `summarize`, `unique`, `top`, `lpm`, `describe`, `diff` and
+//! `export`.
 
 use serde_json::{Map, Value};
 
@@ -293,6 +296,28 @@ pub enum Command {
         body: Map<String, Value>,
         flags: String,
     },
+    /// `claim list`
+    Claims,
+    /// `claim run` or, with `diff`, `claim diff`: the claim, the parameters
+    /// `device` and `min` in order, and the body and the flags of a path
+    /// query.
+    Claim {
+        claim: String,
+        diff: bool,
+        params: Vec<(String, String)>,
+        query: Option<(Map<String, Value>, String)>,
+    },
+    /// The difference of the current view.
+    Diff,
+    /// The difference of the rows of a table.
+    TableDiff {
+        table: String,
+        sel: Sel,
+    },
+    /// A link-down layer `<device>:<interface>`.
+    Down(String),
+    /// The removal of a link-down layer.
+    Up(String),
 }
 
 /// The words of a text. A pair of `"` holds a word with spaces.
@@ -352,11 +377,18 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
     if first == "path" || first == "set" {
         return query(first == "set", &w[1..]);
     }
+    if first == "claim" {
+        return claim(&w[1..]);
+    }
     match (first.as_str(), w.len()) {
         ("tables", 1) => return Ok(Command::Tables),
         ("twins", 1) => return Ok(Command::Twins),
         ("quit", 1) => return Ok(Command::Quit),
         ("twin", 2) => return Ok(Command::Twin(w[1].clone())),
+        ("diff", 1) => return Ok(Command::Diff),
+        ("down", 2) => return link(&w[1]).map(Command::Down),
+        ("up", 2) => return link(&w[1]).map(Command::Up),
+        ("down" | "up", _) => return Err(format!("use {first} <device>:<interface>")),
         _ => {}
     }
     let (table, rest) = match catalog.table(first) {
@@ -380,6 +412,7 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
         "top",
         "lpm",
         "describe",
+        "diff",
         "export",
     ];
     if !verbs.contains(&verb) {
@@ -473,6 +506,7 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
             address: address.ok_or("lpm needs an address")?,
             column,
         },
+        "diff" => return Ok(Command::TableDiff { table: name, sel }),
         _ => {
             return Ok(Command::Export {
                 table: name,
@@ -489,11 +523,81 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
     })
 }
 
+/// The text of a link-down layer `<device>:<interface>`.
+fn link(text: &str) -> Result<String, String> {
+    match text.split_once(':') {
+        Some((d, i)) if !d.is_empty() && !i.is_empty() => Ok(text.to_string()),
+        _ => Err(format!("{text} is not <device>:<interface>")),
+    }
+}
+
+/// Reads `claim list`, `claim run <claim> [flags]` and `claim diff <claim>
+/// [flags]`. `--device` and `--min` are parameters of the claim, and the
+/// other flags are the flags of a path query. `claim diff` takes only
+/// `--device` and `--min`.
+fn claim(args: &[String]) -> Result<Command, String> {
+    let usage = || "use claim list, claim run <claim> or claim diff <claim>".to_string();
+    let verb = args.first().map(String::as_str);
+    match (verb, args.len()) {
+        (Some("list"), 1) => return Ok(Command::Claims),
+        (Some("run" | "diff"), _) => {}
+        _ => return Err(usage()),
+    }
+    let diff = verb == Some("diff");
+    let Some(name) = args.get(1).filter(|n| !n.starts_with("--")) else {
+        return Err(format!("claim {} needs a claim", args[0]));
+    };
+    let mut params = Vec::new();
+    let mut rest = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "--device" | "--min" => {
+                let v = args.get(i + 1).ok_or_else(|| format!("{a} has no value"))?;
+                if a == "--min" && v.parse::<u64>().is_err() {
+                    return Err(format!("--min {v} is not a number"));
+                }
+                params.push((a[2..].to_string(), v.clone()));
+                i += 2;
+            }
+            f if f.starts_with("--") && f != "--no-reply" => {
+                rest.extend(args[i..].iter().take(2).cloned());
+                i += 2;
+            }
+            _ => {
+                rest.push(a.clone());
+                i += 1;
+            }
+        }
+    }
+    let query = match rest.first() {
+        None => None,
+        Some(f) if diff => return Err(format!("{f} is not a flag of claim diff")),
+        Some(_) if params.iter().any(|(k, _)| k == "device") => {
+            return Err("a claim runs on a query or on the devices of --device".into());
+        }
+        Some(_) => Some(query_body(false, &rest)?),
+    };
+    Ok(Command::Claim {
+        claim: name.clone(),
+        diff,
+        params,
+        query,
+    })
+}
+
 /// Reads the flags of `path` or `set` into the body of a query. A path
 /// query takes a number for each field other than the addresses and
 /// `ingress`, and `tcp_flags` as a comma list. A set query takes each value
 /// as a text and has `mode` `set`.
 fn query(set: bool, args: &[String]) -> Result<Command, String> {
+    let (body, flags) = query_body(set, args)?;
+    Ok(Command::Query { set, body, flags })
+}
+
+/// The body of a query and the flags of the command.
+fn query_body(set: bool, args: &[String]) -> Result<(Map<String, Value>, String), String> {
     let (verb, fields): (&str, &[&str]) = if set {
         ("set", &SET_FIELDS[..])
     } else {
@@ -531,13 +635,10 @@ fn query(set: bool, args: &[String]) -> Result<Command, String> {
     if set {
         body.insert("mode".into(), Value::from("set"));
     }
-    Ok(Command::Query {
-        set,
-        body,
-        flags: args
-            .iter()
-            .map(|a| quoted(a.as_str()))
-            .collect::<Vec<_>>()
-            .join(" "),
-    })
+    let flags = args
+        .iter()
+        .map(|a| quoted(a.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((body, flags))
 }
