@@ -1,10 +1,79 @@
-//! The claim catalog and the claim view on the fixture `leaf-spine`.
+//! The claim catalog and the claim view on the fixture `leaf-spine`, and
+//! the claim view on the stored claim answers of
+//! `crates/rsim-cli/tests/golden/`.
+
+use std::path::Path;
+use std::sync::Arc;
 
 use ratatui::crossterm::event::KeyCode;
 use rsim_contract::claim::CLAIMS;
 use rsim_tui::app::{Focus, Screen};
+use rsim_tui::client::{Api, Reply, Transport};
+use serde_json::Value;
 
 use crate::common::*;
+
+/// The stored claim answers.
+const STORED: [&str; 4] = [
+    "claim-bgp-peers-agree",
+    "claim-bgp-peers-agree-confirmed",
+    "claim-bgp-peers-up",
+    "claim-bgp-peers-up-no-neighbour",
+];
+
+/// The transport of a stored claim answer: a claim resource answers with
+/// the stored answer, and each other request goes to the request handler of
+/// `rsim-api`.
+struct StoredClaim {
+    local: Local,
+    body: Vec<u8>,
+}
+
+impl Transport for StoredClaim {
+    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
+        let segs: Vec<&str> = path.split('/').collect();
+        if segs.len() == 6 && segs[4] == "claims" {
+            return Ok(Reply {
+                status: 200,
+                content_type: Some("application/json".into()),
+                retry_after: None,
+                body: Box::new(std::io::Cursor::new(self.body.clone())),
+            });
+        }
+        self.local.get(path, query)
+    }
+}
+
+#[test]
+fn the_claim_view_shows_each_stored_claim_answer() {
+    let mut frames = Vec::new();
+    for name in STORED {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rsim-cli/tests/golden")
+            .join(format!("{name}.json"));
+        let body = std::fs::read(p).unwrap();
+        let file: Value = serde_json::from_slice(&body).unwrap();
+        let api = Api::new(Arc::new(StoredClaim {
+            local: Local::new(),
+            body,
+        }));
+        let mut a = app(false);
+        let jobs = a.start();
+        run(&mut a, &api, jobs);
+        let claim = file["claim"].as_str().unwrap();
+        command(&mut a, &api, &format!("claim run {claim}"));
+        assert_eq!(a.screen, Screen::Claim, "{name}");
+        let o = a.claim.as_ref().unwrap().out.as_ref().unwrap();
+        assert_eq!(o.claim, claim);
+        assert_eq!(
+            o.evidence.len(),
+            file["evidence"].as_array().unwrap().len(),
+            "{name}"
+        );
+        frames.push((name.to_string(), draw(&mut a, 140, 30)));
+    }
+    check_all(&frames);
+}
 
 /// The flags of the stored query `leaf-spine`.
 const QUERY: &str = "--source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22";

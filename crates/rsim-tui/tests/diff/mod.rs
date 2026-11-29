@@ -8,6 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::KeyCode;
 use rsim_contract::table::RowChange;
 use rsim_tui::app::{FADE_MS, POLL, Screen};
+use rsim_tui::client::Transport;
 use rsim_tui::diff::DiffOf;
 
 use crate::common::*;
@@ -49,6 +50,28 @@ fn the_difference_of_a_table_shows_the_removed_rows() {
     check("diff-table", &draw(&mut a, 160, 20));
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Tables);
+}
+
+#[test]
+fn a_replaced_snapshot_compares_against_the_previous_snapshot_of_the_new_list() {
+    let (local, dir) = two_snapshots("diff-repin");
+    let local = Arc::new(local);
+    let (mut a, api) = started_arc(local.clone(), false);
+    let (first, second) = snapshots(&a);
+    command(&mut a, &api, DEVICES_DIFF);
+    assert_eq!(a.diff.as_ref().unwrap().against, first);
+    let third = remove_device(&dir, "r1");
+    local.get("/v1/twins", &[]).unwrap();
+    local.wait_store();
+    local.get("/v1/twins/store", &[]).unwrap();
+    local.wait_store();
+    command(&mut a, &api, DEVICES_DIFF);
+    assert_eq!(a.pinned.as_deref(), Some(third.as_str()));
+    assert_eq!(a.diff.as_ref().unwrap().against, second);
+    assert_eq!(
+        a.note.as_deref(),
+        Some(format!("snapshot {second} replaced by {third}").as_str())
+    );
 }
 
 #[test]
