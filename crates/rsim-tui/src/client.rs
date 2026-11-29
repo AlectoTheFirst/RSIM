@@ -31,11 +31,12 @@ pub struct Reply {
 }
 
 /// The requests of the client: a GET request of a path with its query
-/// parameters in order, and a POST request of a path with a JSON body.
+/// parameters in order, and a POST request of a path with its query
+/// parameters and a JSON body.
 pub trait Transport: Send + Sync {
     fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String>;
 
-    fn post(&self, path: &str, _body: &[u8]) -> Result<Reply, String> {
+    fn post(&self, path: &str, _query: &[(String, String)], _body: &[u8]) -> Result<Reply, String> {
         Err(format!("the transport sends no POST request to {path}"))
     }
 }
@@ -169,9 +170,20 @@ impl Api {
     /// The JSON answer of a POST request with a JSON body. The answer has
     /// the status 200 or 303.
     pub fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, ApiError> {
+        self.post_query(path, &[], body)
+    }
+
+    /// The JSON answer of a POST request with query parameters and a JSON
+    /// body. The answer has the status 200 or 303.
+    pub fn post_query<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(String, String)],
+        body: &Value,
+    ) -> Result<T, ApiError> {
         let bytes = serde_json::to_vec(body)
             .map_err(|e| ApiError::Failed(format!("the body of {path} is not JSON: {e}")))?;
-        let r = self.send(&[200, 303], || self.transport.post(path, &bytes))?;
+        let r = self.send(&[200, 303], || self.transport.post(path, query, &bytes))?;
         read_json(path, r)
     }
 
@@ -269,11 +281,14 @@ impl Transport for Http {
         Ok(reply(resp))
     }
 
-    fn post(&self, path: &str, body: &[u8]) -> Result<Reply, String> {
+    fn post(&self, path: &str, query: &[(String, String)], body: &[u8]) -> Result<Reply, String> {
         let mut req = self
             .agent
             .post(format!("{}{path}", self.base))
             .content_type("application/json");
+        for (k, v) in query {
+            req = req.query(k, v);
+        }
         if let Some(a) = &self.auth {
             req = req.header("authorization", a.as_str());
         }

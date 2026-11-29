@@ -97,8 +97,8 @@ impl Transport for Golden {
         self.local.get(path, query)
     }
 
-    fn post(&self, path: &str, body: &[u8]) -> Result<Reply, String> {
-        self.local.post(path, body)
+    fn post(&self, path: &str, query: &[(String, String)], body: &[u8]) -> Result<Reply, String> {
+        self.local.post(path, query, body)
     }
 }
 

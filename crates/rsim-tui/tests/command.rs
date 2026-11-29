@@ -160,3 +160,138 @@ fn a_pair_of_quotes_holds_a_word_with_spaces() {
     );
     assert_eq!(words("--name \"\"").unwrap(), ["--name", ""]);
 }
+
+#[test]
+fn the_claim_commands_give_the_claim_its_parameters_and_its_query() {
+    let cat = catalog();
+    assert_eq!(parse("claim list", &cat, None).unwrap(), Command::Claims);
+    assert_eq!(
+        parse(
+            "claim run path-mtu --device leaf1,leaf2 --min 9000",
+            &cat,
+            None
+        )
+        .unwrap(),
+        Command::Claim {
+            claim: "path-mtu".into(),
+            diff: false,
+            params: pairs(&[("device", "leaf1,leaf2"), ("min", "9000")]),
+            query: None,
+        }
+    );
+    let c = parse(
+        "claim run no-unknown --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --destination.port 22 --no-reply",
+        &cat,
+        None,
+    )
+    .unwrap();
+    let Command::Claim {
+        claim,
+        diff: false,
+        params,
+        query: Some((body, flags)),
+    } = c
+    else {
+        panic!("{c:?}");
+    };
+    assert_eq!(claim, "no-unknown");
+    assert!(params.is_empty());
+    assert_eq!(
+        serde_json::Value::Object(body),
+        serde_json::json!({
+            "source.ip": "10.1.0.10",
+            "destination.ip": "10.2.0.10",
+            "destination.port": 22,
+            "reply": false
+        })
+    );
+    assert_eq!(
+        flags,
+        "--source.ip 10.1.0.10 --destination.ip 10.2.0.10 --destination.port 22 --no-reply"
+    );
+    assert_eq!(
+        parse("claim diff path-mtu --min 1500", &cat, None).unwrap(),
+        Command::Claim {
+            claim: "path-mtu".into(),
+            diff: true,
+            params: pairs(&[("min", "1500")]),
+            query: None,
+        }
+    );
+}
+
+#[test]
+fn diff_down_and_up_are_commands() {
+    let cat = catalog();
+    assert_eq!(parse("diff", &cat, Some("fib")).unwrap(), Command::Diff);
+    let sel = Sel {
+        columns: Some(vec!["device".into(), "prefix".into()]),
+        limit: Some(10),
+        ..Sel::default()
+    };
+    assert_eq!(
+        parse("fib diff --columns device,prefix --limit 10", &cat, None).unwrap(),
+        Command::TableDiff {
+            table: "fib".into(),
+            sel: sel.clone(),
+        }
+    );
+    assert_eq!(
+        parse("diff --columns device,prefix --limit 10", &cat, Some("fib")).unwrap(),
+        Command::TableDiff {
+            table: "fib".into(),
+            sel,
+        }
+    );
+    for text in ["fib diff --device leaf1", "fib diff --sort prefix"] {
+        assert_eq!(
+            parse(text, &cat, None).unwrap_err(),
+            "diff takes only --columns and --limit"
+        );
+    }
+    assert_eq!(
+        parse("down r1:Ethernet1/1", &cat, None).unwrap(),
+        Command::Down("r1:Ethernet1/1".into())
+    );
+    assert_eq!(
+        parse("up r1:Ethernet1/1", &cat, None).unwrap(),
+        Command::Up("r1:Ethernet1/1".into())
+    );
+}
+
+#[test]
+fn a_wrong_claim_or_layer_command_gives_an_error() {
+    let cat = catalog();
+    for (text, error) in [
+        (
+            "claim",
+            "use claim list, claim run <claim> or claim diff <claim>",
+        ),
+        (
+            "claim list x",
+            "use claim list, claim run <claim> or claim diff <claim>",
+        ),
+        ("claim run", "claim run needs a claim"),
+        ("claim run --min 1", "claim run needs a claim"),
+        ("claim run path-mtu --min x", "--min x is not a number"),
+        ("claim run path-mtu --min", "--min has no value"),
+        (
+            "claim run path-mtu --device leaf1 --source.ip 10.1.0.10",
+            "a claim runs on a query or on the devices of --device",
+        ),
+        (
+            "claim diff path-mtu --source.ip 10.1.0.10",
+            "--source.ip is not a flag of claim diff",
+        ),
+        (
+            "claim run no-unknown --nope 1",
+            "--nope is not a flag of path",
+        ),
+        ("down r1", "r1 is not <device>:<interface>"),
+        ("up :eth1", ":eth1 is not <device>:<interface>"),
+        ("down", "use down <device>:<interface>"),
+        ("up a:b c:d", "use up <device>:<interface>"),
+    ] {
+        assert_eq!(parse(text, &cat, None).unwrap_err(), error, "{text}");
+    }
+}

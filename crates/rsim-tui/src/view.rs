@@ -1,16 +1,19 @@
 //! The drawing of the screen: the main area with the table list, the table
-//! view, the twin list or the query view, the row panel at the right, the
-//! key line, the status line and the command line in the last row.
+//! view, the twin list, the query view, the claim catalog, the claim view
+//! or the difference view, the row panel at the right, the key line, the
+//! status line and the command line in the last row.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use serde_json::Value;
+use tachyonfx::ColorSpace;
 
 use crate::app::{self, App, Focus, Hits, Item, LineKind, Lines, Screen};
+use crate::theme::{Depth, nearest};
 
 /// The hatch of a value that is not known or not available.
 pub const HATCH: &str = "╱╱╱";
@@ -64,6 +67,14 @@ pub const KEY_LIST: &[(&str, &str, &str)] = &[
     ("Tab", "command", "complete"),
     ("Up Down", "command", "history"),
     ("Esc", "command", "cancel"),
+    ("Enter", "claims", "run"),
+    ("Esc", "claims", "back"),
+    ("Space", "claim", "row"),
+    ("d", "claim", "diff"),
+    ("Esc", "claim", "back"),
+    ("n", "diff", "next page"),
+    ("N", "diff", "previous page"),
+    ("Esc", "diff", "back"),
 ];
 
 /// The text of a value: a text as itself, a list as its items joined by
@@ -196,6 +207,45 @@ pub(crate) fn scrollbar(
 }
 
 impl App {
+    /// Fades the background of each row of `rows` from `selected` to its
+    /// colour, at the time of the fade of the changed rows. The foreground
+    /// stays.
+    pub(crate) fn fade_rows(&self, buf: &mut Buffer, rows: &[Rect]) {
+        let Some(timer) = self.fade else {
+            return;
+        };
+        let t = self.theme;
+        for row in rows {
+            let area = row.intersection(buf.area);
+            if area.is_empty() {
+                continue;
+            }
+            let mut tmp = Buffer::empty(area);
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if let (Some(src), Some(dst)) = (buf.cell((x, y)), tmp.cell_mut((x, y))) {
+                        *dst = src.clone();
+                    }
+                }
+            }
+            let mut fx = tachyonfx::fx::fade_from(t.ink, t.selected, timer)
+                .with_color_space(ColorSpace::Rgb);
+            let _ = fx.process(tachyonfx::Duration::ZERO, &mut tmp, area);
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if let (Some(src), Some(dst)) = (tmp.cell((x, y)), buf.cell_mut((x, y))) {
+                        dst.bg = match (src.bg, t.depth) {
+                            (Color::Rgb(r, g, b), Depth::Indexed) => {
+                                Color::Indexed(nearest(r, g, b))
+                            }
+                            (c, _) => c,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn block(&self, title: &str, focused: bool) -> Block<'static> {
         let t = &self.theme;
         Block::bordered()
@@ -232,7 +282,9 @@ impl App {
         let panel_w = (main.width / 2)
             .clamp(32, 64)
             .min(main.width.saturating_sub(24));
-        let with_panel = self.panel.is_some() && self.screen == Screen::Table && panel_w >= 16;
+        let with_panel = self.panel.is_some()
+            && matches!(self.screen, Screen::Table | Screen::Claim)
+            && panel_w >= 16;
         let left = if with_panel {
             Rect::new(main.x, main.y, main.width - panel_w, main.height)
         } else {
@@ -243,6 +295,9 @@ impl App {
             Screen::Table => self.draw_table(buf, left),
             Screen::Twins => self.draw_twins(buf, left),
             Screen::Query => self.draw_query(buf, left),
+            Screen::Claims => self.draw_claims(buf, left),
+            Screen::Claim => self.draw_claim(buf, left),
+            Screen::Diff => self.draw_diff(buf, left),
         }
         if with_panel {
             let right = Rect::new(main.x + main.width - panel_w, main.y, panel_w, main.height);
@@ -573,6 +628,13 @@ impl App {
             }
         }
         scrollbar(buf, inner.right() - 1, y, body_rows, g.rows.len(), top, &t);
+        let changed: Vec<Rect> = v
+            .changed
+            .iter()
+            .filter(|&&k| k != v.row && (top..top + usize::from(body_rows)).contains(&k))
+            .map(|&k| Rect::new(inner.x, y + (k - top) as u16, inner.width - 1, 1))
+            .collect();
+        self.fade_rows(buf, &changed);
         if let Some(view) = &mut self.view {
             view.left = left;
             view.top = top;
@@ -806,6 +868,9 @@ impl App {
             && Some(p) != self.chosen.as_ref()
         {
             x = put(buf, x + GAP, area.y, right, p, s.fg(t.ink_muted));
+        }
+        if let Some(id) = self.scenario.as_ref().filter(|_| !self.layers.is_empty()) {
+            x = put(buf, x + GAP, area.y, right, id, s.fg(t.parameter));
         }
         if let Some(n) = &self.newer {
             x = put(

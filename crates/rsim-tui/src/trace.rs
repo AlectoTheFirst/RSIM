@@ -29,10 +29,10 @@ pub const FORK: &str = "╮";
 pub const COPY: &str = "┤";
 
 /// A cell of a row: its text and its style.
-type Cell = (String, Style);
+pub(crate) type Cell = (String, Style);
 
 /// A row of a list: cells in the columns, or one text over the row.
-enum Row {
+pub(crate) enum Row {
     Cells(Vec<Cell>),
     Span(Cell),
 }
@@ -51,7 +51,7 @@ pub fn outcome(kind: &str, t: &Theme) -> (String, Style) {
 /// Draws the head row and the rows of a list in `area`, with the row
 /// `selected` on the colour `selected` and the other rows in alternate
 /// shades, and gives the first row on the screen.
-fn draw_list(
+pub(crate) fn draw_list(
     buf: &mut Buffer,
     area: Rect,
     head: &[&str],

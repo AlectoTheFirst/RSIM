@@ -18,8 +18,10 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls", "jso
 webpki-root-certs = "1.0.12"
 
 [dev-dependencies]
+getrandom = "0.4.3"
 rsim-api.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }
+rsim-store.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net"] }
 
 [lints]

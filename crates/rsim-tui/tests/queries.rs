@@ -106,10 +106,12 @@ fn the_history_walks_back_and_forward_and_keeps_the_text_of_the_edit() {
 fn the_completion_gives_the_tables_the_verbs_the_columns_and_the_claims() {
     let cat = catalog();
     let claims = vec!["bgp-peers-agree".to_string(), "bgp-peers-up".to_string()];
+    let layers = vec!["r1:Ethernet1/1".to_string()];
     let names = Names {
         catalog: Some(&cat),
         claims: &claims,
         current: None,
+        layers: &layers,
     };
     let c = complete("rib-g", 5, &names);
     assert_eq!(c.text, "rib-guard ");
@@ -128,6 +130,18 @@ fn the_completion_gives_the_tables_the_verbs_the_columns_and_the_claims() {
     let c = complete("fib show --nothing", 18, &names);
     assert_eq!(c.text, "fib show --nothing");
     assert!(c.candidates.is_empty());
+    let c = complete("claim d", 7, &names);
+    assert_eq!(c.text, "claim diff ");
+    let c = complete("claim diff bgp-peers-a", 22, &names);
+    assert_eq!(c.text, "claim diff bgp-peers-agree ");
+    let c = complete("claim run bgp-peers-up --dev", 28, &names);
+    assert_eq!(c.text, "claim run bgp-peers-up --device ");
+    let c = complete("up r", 4, &names);
+    assert_eq!(c.text, "up r1:Ethernet1/1 ");
+    let c = complete("fib di", 6, &names);
+    assert_eq!(c.text, "fib diff ");
+    let c = complete("do", 2, &names);
+    assert_eq!(c.text, "down ");
 }
 
 #[test]

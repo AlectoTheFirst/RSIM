@@ -23,11 +23,11 @@
 │                       │ N                table    previous page        ┃│                        │
 │                       │ e                table    export               ┃│                        │
 │                       │ Esc              table    back                 ┃│                        │
-│                       │ Enter            row      open                 ┃│                        │
-│                       │ Esc              row      close                ┃│                        │
-│                       │ Enter            twins    select               ┃│                        │
-│                       │ Esc              twins    back                 ┃│                        │
-│                       │ Enter            paths    open                 ┃│                        │
+│                       │ Enter            row      open                 ││                        │
+│                       │ Esc              row      close                ││                        │
+│                       │ Enter            twins    select               ││                        │
+│                       │ Esc              twins    back                 ││                        │
+│                       │ Enter            paths    open                 ││                        │
 │                       │ Tab              query    next region          ││                        │
 │                       │ Shift Tab        query    previous region      ││                        │
 │                       │ p                query    replay or pause      ││                        │
@@ -64,11 +64,11 @@ aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeee
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea

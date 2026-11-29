@@ -1,7 +1,10 @@
 //! The frames of the views on the fixture `leaf-spine`, drawn on the
 //! `TestBackend` of `ratatui` and compared with `tests/frames/`.
 
+mod claim;
 mod common;
+mod diff;
+mod layer;
 mod query;
 
 use std::time::Duration;

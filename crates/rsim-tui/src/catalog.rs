@@ -1,5 +1,6 @@
-//! The table catalog of `GET /v1/tables` and the twin list of
-//! `GET /v1/twins`, read into owned types.
+//! The table catalog of `GET /v1/tables`, the claim catalog of
+//! `GET /v1/claims` and the twin list of `GET /v1/twins`, read into owned
+//! types.
 
 use rsim_contract::table::ColumnType;
 use serde::Deserialize;
@@ -62,6 +63,21 @@ impl TableEntry {
     }
 }
 
+/// The answer of `GET /v1/claims`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ClaimCatalog {
+    pub claims: Vec<ClaimEntry>,
+}
+
+/// One claim of the catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ClaimEntry {
+    pub name: String,
+    pub description: String,
+    pub scopes: Vec<String>,
+    pub reads: Vec<String>,
+}
+
 /// The answer of `GET /v1/twins`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct TwinList {
@@ -117,6 +133,17 @@ impl TwinList {
         self.entry("store")
             .map(|t| t.id.clone())
             .or_else(|| self.twins.first().map(|t| t.id.clone()))
+    }
+
+    /// The previous snapshot of the store when it is older than the
+    /// snapshot `pinned`.
+    pub fn previous_of(&self, pinned: &str) -> Option<String> {
+        if !pinned.starts_with("snapshot-") {
+            return None;
+        }
+        self.entry("store")
+            .and_then(|s| s.previous.clone())
+            .filter(|p| p.as_str() < pinned)
     }
 
     /// The detail of the reload error of the store.

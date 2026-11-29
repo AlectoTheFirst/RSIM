@@ -1,0 +1,58 @@
+╭ path-mtu ──────────────────────────────────────────────────────────────────────────────────────────────────────────────── against snapshot-2026-11-22-140512 ╮
+│ claim diff path-mtu                                                                                                                                          │
+│ ╎unknown╎  before ╎unknown╎  0 added  6 removed  0 changed                                                                                                   │
+│ Change   Subject                            Result     Expected                 Observed      Reason         Detail                                          │
+│ removed  ap1/port/1/out to sw1/port/3/in    ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected              │
+│ removed  r1/out/eth0 to sw1/port/1/in       ╎unknown╎  {"min":null,"mtu":1500}  {"mtu":null}  not_collected  the MTU of an end is not collected              │
+│ removed  r1/out/eth0.10 to sw1/port/1/in    ╎unknown╎  {"min":null,"mtu":1500}  {"mtu":null}  not_collected  the MTU of an end is not collected              │
+│ removed  r1/out/eth0.110 to sw1/port/1/in   ╎unknown╎  {"min":null,"mtu":1500}  {"mtu":null}  not_collected  the MTU of an end is not collected              │
+│ removed  sw1/port/1/out to r1/handoff/eth0  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected              │
+│ removed  sw1/port/3/out to ap1/port/1/in    ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Esc back   : command   ? keys   q quit                                                                                                                         
+ http://127.0.0.1:8787  store  snapshot-2026-11-22-140513                                                                                                       
+                                                                                                                                                                
+--
+abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccccccccccccccccccca
+adeeeeeeeeeeeeeeeeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adfffffffffddccccccdcccccccccddcccccccccccccccccccccccccccccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adbbbbbbdddbbbbbbbddddddddddddddddddddddddddddbbbbbbdddddbbbbbbbbdddddddddddddddddbbbbbbbbddddddbbbbbbdddddddddbbbbbbdddddddddddddddddddddddddddddddddddddddddda
+aghhhhhhhgggggggggggggggggggggggggggggggggggggiiiiiiiiigggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggda
+ajkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjda
+admmmmmmmdddddddddddddddddddddddddddddddddddddcccccccccdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+ajkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjda
+admmmmmmmdddddddddddddddddddddddddddddddddddddcccccccccdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+ajkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjda
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+nooonppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjlllllllllllllllllllllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=BOLD
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
+l fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+m fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

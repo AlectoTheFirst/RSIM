@@ -1,11 +1,15 @@
 //! The helpers of the tests: the transport on the request handler of
-//! `rsim-api` with no socket, the app on the fixture `leaf-spine`, the run
-//! of the jobs, and the text of a frame with its styles.
+//! `rsim-api` with no socket, the app on the fixture `leaf-spine`, the
+//! stores of `fixture_store.rs` of `rsim-cli`, the run of the jobs, and the
+//! text of a frame with its styles.
 
 #![allow(dead_code, clippy::disallowed_methods)]
 
+#[path = "../../../rsim-cli/tests/support/fixture_store.rs"]
+pub mod fixture_store;
+
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ratatui::Terminal;
@@ -43,6 +47,24 @@ impl Local {
             state: State::new(settings("127.0.0.1:8787".parse().unwrap())),
         }
     }
+
+    /// The request handler on the data folder `dir`, after the build of
+    /// the newest snapshot of its store.
+    pub fn with_store(dir: &Path) -> Local {
+        let mut s = settings("127.0.0.1:8787".parse().unwrap());
+        s.store = Some(dir.display().to_string());
+        let local = Local {
+            state: State::new(s),
+        };
+        local.get("/v1/twins/store", &[]).unwrap();
+        local.wait_store();
+        local
+    }
+
+    /// Waits for the build of the newest snapshot of the store.
+    pub fn wait_store(&self) {
+        self.state.wait_store();
+    }
 }
 
 impl Local {
@@ -67,10 +89,11 @@ impl Transport for Local {
         }))
     }
 
-    fn post(&self, path: &str, body: &[u8]) -> Result<Reply, String> {
+    fn post(&self, path: &str, query: &[(String, String)], body: &[u8]) -> Result<Reply, String> {
         Ok(self.send(&Request {
             method: "POST".into(),
             path: path.into(),
+            query: query.to_vec(),
             body: body.to_vec(),
             ..Request::default()
         }))
@@ -79,6 +102,81 @@ impl Transport for Local {
 
 pub fn local() -> Api {
     Api::new(Arc::new(Local::new()))
+}
+
+/// The empty folder `rsim-tui-<name>` in the temporary folder of the
+/// tests.
+pub fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-tui-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Writes a snapshot of the second after the newest snapshot of the store
+/// in `dir` with the device `device` removed, and gives its name.
+pub fn remove_device(dir: &Path, device: &str) -> String {
+    let keys = std::fs::read_to_string(dir.join("keys")).unwrap();
+    let store = rsim_store::Store::open(
+        dir.join("store"),
+        rsim_store::Keys::from_hex(&keys).unwrap(),
+    )
+    .unwrap();
+    let newest = store.head_manifest().unwrap().unwrap().time;
+    let mut c = store.begin(newest / 1000 * 1000 + 1000).unwrap();
+    c.remove(device);
+    let time = c
+        .prepare()
+        .unwrap()
+        .expect("the cycle removes the device")
+        .publish()
+        .unwrap()
+        .manifest
+        .time;
+    rsim_contract::twin::snapshot_name(time)
+}
+
+/// The request handler on a store of `fixture_store::write` with 2
+/// snapshots: the first one, and the second one with the console `site1`
+/// removed. The store holds the second one and the previous one.
+pub fn two_snapshots(name: &str) -> (Local, PathBuf) {
+    let dir = folder(name);
+    fixture_store::write(&dir);
+    let local = Local::with_store(&dir);
+    remove_device(&dir, "site1");
+    local.get("/v1/twins", &[]).unwrap();
+    local.wait_store();
+    local.get("/v1/twins/store", &[]).unwrap();
+    local.wait_store();
+    (local, dir)
+}
+
+/// The app with no start twin on a transport, after the twin list and the
+/// catalogs arrived.
+pub fn started_on(local: Local, motion: bool) -> (App, Api) {
+    started_arc(Arc::new(local), motion)
+}
+
+/// The app with no start twin on a shared transport, after the twin list
+/// and the catalogs arrived.
+pub fn started_arc(local: Arc<Local>, motion: bool) -> (App, Api) {
+    let api = Api::new(local);
+    let mut a = App::new(Options {
+        theme: Theme::new(Scheme::Dark, Depth::True),
+        motion,
+        instance: "http://127.0.0.1:8787".into(),
+        twin: None,
+    });
+    let jobs = a.start();
+    run(&mut a, &api, jobs);
+    (a, api)
+}
+
+/// The app after a command and its requests on an API.
+pub fn command(a: &mut App, api: &Api, text: &str) {
+    let jobs = a.command(text);
+    run(a, api, jobs);
+    assert_eq!(a.error, None, "{text}");
 }
 
 /// The app on the twin `builtin.leaf-spine` with the scheme `dark` in

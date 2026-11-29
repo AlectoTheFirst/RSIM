@@ -305,12 +305,14 @@ impl App {
         self.slide = None;
         self.error = None;
         let generation = self.query_gen;
+        let down = self.down();
         vec![self.post(
             Want::Query {
                 generation,
                 stage: Stage::Post,
             },
             format!("/v1/twins/{twin}/queries"),
+            down,
             Value::Object(body),
         )]
     }
@@ -331,6 +333,12 @@ impl App {
         let Some(twin) = self.pinned.clone() else {
             return Vec::new();
         };
+        let down = self.down();
+        let form = |f: &str| {
+            let mut q = vec![("form".to_string(), f.to_string())];
+            q.extend(down.iter().cloned());
+            q
+        };
         let Some(q) = &mut self.query else {
             return Vec::new();
         };
@@ -349,7 +357,7 @@ impl App {
                         stage: Stage::Steps,
                     },
                     path,
-                    vec![("form".into(), "steps".into())],
+                    form("steps"),
                 )]
             }
             Stage::Steps => {
@@ -376,7 +384,7 @@ impl App {
                         stage: Stage::Full,
                     },
                     format!("/v1/twins/{twin}/queries/{qid}"),
-                    vec![("form".into(), "full".into())],
+                    form("full"),
                 )]
             }
             Stage::Full => {
@@ -458,6 +466,7 @@ impl App {
         if let Some(r) = reply_of {
             query.push(("reply_of".into(), r.to_string()));
         }
+        query.extend(self.down());
         let generation = self.query_gen;
         vec![self.json(
             Want::Query {

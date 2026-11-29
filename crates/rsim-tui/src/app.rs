@@ -16,9 +16,11 @@ use rsim_contract::table::{ColumnType, SummarizeOut, TableOut, UniqueOut};
 use serde_json::Value;
 use tachyonfx::{EffectTimer, Interpolation};
 
-use crate::catalog::{Catalog, TableEntry, TwinList};
+use crate::catalog::{Catalog, ClaimCatalog, ClaimEntry, TableEntry, TwinList};
+use crate::claim::{ClaimStage, ClaimView};
 use crate::client::{Api, ApiError};
 use crate::command::{self, Command, Form, Format, Sel};
+use crate::diff::DiffView;
 use crate::line::{self, History, Names};
 use crate::query::{QueryView, Stage};
 use crate::theme::Theme;
@@ -28,6 +30,9 @@ pub const POLL: Duration = Duration::from_secs(60);
 
 /// The time of the slide of a panel, in ms.
 pub const SLIDE_MS: u32 = 150;
+
+/// The time of the fade of the changed rows, in ms.
+pub const FADE_MS: u32 = 400;
 
 /// The largest number of spans of a row whose source lines the row panel
 /// gets.
@@ -47,8 +52,13 @@ pub enum Job {
         query: Vec<(String, String)>,
         to: PathBuf,
     },
-    /// A POST request with a JSON body.
-    Post { id: u64, path: String, body: Value },
+    /// A POST request with query parameters and a JSON body.
+    Post {
+        id: u64,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Value,
+    },
 }
 
 /// The result of a job.
@@ -80,9 +90,14 @@ pub fn run(api: &Api, job: Job) -> Done {
             id,
             result: api.download(&path, &query, &to),
         },
-        Job::Post { id, path, body } => Done::Json {
+        Job::Post {
             id,
-            result: api.post(&path, &body),
+            path,
+            query,
+            body,
+        } => Done::Json {
+            id,
+            result: api.post_query(&path, &query, &body),
         },
     }
 }
@@ -97,6 +112,8 @@ pub(crate) enum Want {
     Source { generation: u64, span: String },
     Export { to: PathBuf },
     Query { generation: u64, stage: Stage },
+    Claim { generation: u64, stage: ClaimStage },
+    Diff { generation: u64 },
 }
 
 /// The view of the main area.
@@ -106,6 +123,12 @@ pub enum Screen {
     Table,
     Twins,
     Query,
+    /// The claim catalog.
+    Claims,
+    /// The result of a claim.
+    Claim,
+    /// The difference of a table, a query or a claim.
+    Diff,
 }
 
 /// The region with the keys.
@@ -214,6 +237,11 @@ pub struct TableView {
     /// The first column on the screen.
     pub left: usize,
     pub open_row: bool,
+    /// The rows of the page that differ from the rows of the page before
+    /// the load of a newer snapshot.
+    pub changed: Vec<usize>,
+    /// The rows of the page before the load of a newer snapshot.
+    pub(crate) compare: Option<Vec<Vec<Value>>>,
 }
 
 impl TableView {
@@ -230,6 +258,8 @@ impl TableView {
             top: 0,
             left: 0,
             open_row: false,
+            changed: Vec::new(),
+            compare: None,
         }
     }
 
@@ -327,6 +357,22 @@ pub struct App {
     pub catalog: Option<Catalog>,
     /// The claim names of `GET /v1/claims`.
     pub claims: Vec<String>,
+    /// The claims of `GET /v1/claims`.
+    pub claim_defs: Vec<ClaimEntry>,
+    pub claims_selected: usize,
+    pub claims_top: usize,
+    /// The view that `Esc` of the claim catalog goes back to.
+    pub claims_back: Screen,
+    pub claim: Option<ClaimView>,
+    pub(crate) claim_gen: u64,
+    pub diff: Option<DiffView>,
+    pub(crate) diff_gen: u64,
+    /// The link-down layers `<device>:<interface>` of the session, in
+    /// order.
+    pub layers: Vec<String>,
+    /// The twin identifier of the scenario of the layers, from the last
+    /// answer.
+    pub scenario: Option<String>,
     pub screen: Screen,
     pub focus: Focus,
     pub line: Option<(LineKind, LineEdit)>,
@@ -357,6 +403,8 @@ pub struct App {
     pub busy: Duration,
     /// The slide of the panel.
     pub slide: Option<EffectTimer>,
+    /// The fade of the changed rows.
+    pub fade: Option<EffectTimer>,
     since_poll: Duration,
     pub quit: bool,
     /// The problem title of a 401.
@@ -380,6 +428,16 @@ impl App {
             newer: None,
             catalog: None,
             claims: Vec::new(),
+            claim_defs: Vec::new(),
+            claims_selected: 0,
+            claims_top: 0,
+            claims_back: Screen::Tables,
+            claim: None,
+            claim_gen: 0,
+            diff: None,
+            diff_gen: 0,
+            layers: Vec::new(),
+            scenario: None,
             screen: Screen::Tables,
             focus: Focus::Main,
             line: None,
@@ -404,6 +462,7 @@ impl App {
             generation: 0,
             busy: Duration::ZERO,
             slide: None,
+            fade: None,
             since_poll: Duration::ZERO,
             quit: false,
             fatal: None,
@@ -429,7 +488,8 @@ impl App {
 
     /// True while an animation runs.
     pub fn animating(&self) -> bool {
-        self.motion && (self.loading() || self.slide.is_some() || self.replaying())
+        self.motion
+            && (self.loading() || self.slide.is_some() || self.fade.is_some() || self.replaying())
     }
 
     /// The time until the next read of the twin list.
@@ -447,14 +507,36 @@ impl App {
         }
     }
 
-    pub(crate) fn post(&mut self, want: Want, path: String, body: Value) -> Job {
+    pub(crate) fn post(
+        &mut self,
+        want: Want,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Value,
+    ) -> Job {
         self.next_id += 1;
         self.pending.insert(self.next_id, want);
         Job::Post {
             id: self.next_id,
             path,
+            query,
             body,
         }
+    }
+
+    /// The parameter `down` of each link-down layer, in order.
+    pub(crate) fn down(&self) -> Vec<(String, String)> {
+        self.layers
+            .iter()
+            .map(|l| ("down".to_string(), l.clone()))
+            .collect()
+    }
+
+    /// Starts the fade of the changed rows.
+    pub(crate) fn start_fade(&mut self) {
+        self.fade = self
+            .motion
+            .then(|| EffectTimer::from_ms(FADE_MS, Interpolation::QuadOut));
     }
 
     /// Advances the time of the animations and of the poll of the twin list.
@@ -468,6 +550,12 @@ impl App {
             let _ = t.process(tachyonfx::Duration::from(dt));
             if t.done() {
                 self.slide = None;
+            }
+        }
+        if let Some(t) = &mut self.fade {
+            let _ = t.process(tachyonfx::Duration::from(dt));
+            if t.done() {
+                self.fade = None;
             }
         }
         self.query_tick(dt);
@@ -527,6 +615,19 @@ impl App {
             Ok(v) => v,
             Err(e) => return self.request_failed(want, e),
         };
+        let current = match &want {
+            Want::Page { generation } => *generation == self.generation,
+            Want::Query { generation, .. } => *generation == self.query_gen,
+            Want::Claim { generation, .. } => *generation == self.claim_gen,
+            Want::Diff { generation } => *generation == self.diff_gen,
+            _ => false,
+        };
+        if current
+            && !self.layers.is_empty()
+            && let Some(id) = scenario_id(&value)
+        {
+            self.scenario = Some(id);
+        }
         match want {
             Want::Twins { repin } => self.got_twins(value, repin),
             Want::Catalog => {
@@ -537,19 +638,18 @@ impl App {
                 Vec::new()
             }
             Want::Claims => {
-                self.claims = value
-                    .get("claims")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| c.get("name").and_then(Value::as_str))
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                match serde_json::from_value::<ClaimCatalog>(value) {
+                    Ok(c) => {
+                        self.claims = c.claims.iter().map(|d| d.name.clone()).collect();
+                        self.claim_defs = c.claims;
+                    }
+                    Err(e) => self.error = Some(format!("the claim catalog is not readable: {e}")),
+                }
                 Vec::new()
             }
             Want::Query { generation, stage } => self.query_done(generation, stage, value),
+            Want::Claim { generation, stage } => self.claim_done(generation, stage, value),
+            Want::Diff { generation } => self.diff_done(generation, value),
             Want::Page { generation } if generation == self.generation => self.got_page(value),
             Want::Source { generation, span } if generation == self.generation => {
                 let lines = match serde_json::from_value::<SourceLinesOut>(value) {
@@ -592,6 +692,11 @@ impl App {
             return self.failed(e);
         }
         match want {
+            Want::Claim { generation, .. } if generation != self.claim_gen => Vec::new(),
+            Want::Diff { generation } if generation != self.diff_gen => Vec::new(),
+            Want::Claim { .. } | Want::Diff { .. } if e.code() == "snapshot_replaced" => {
+                self.replaced()
+            }
             Want::Source { generation, span } if generation == self.generation => {
                 if matches!(e, ApiError::Unauthorized { .. }) {
                     return self.failed(e);
@@ -644,11 +749,9 @@ impl App {
                 None => self.error = Some("the instance has no twin".into()),
             }
         }
-        let mut jobs = Vec::new();
-        if first && self.screen == Screen::Table {
-            jobs = self.reload();
-        }
-        if repin && self.chosen.as_deref() == Some("store") {
+        let repinned = repin && self.chosen.as_deref() == Some("store");
+        if repinned {
+            self.keep_rows();
             if let Some(h) = list.pin("store") {
                 self.note = Some(format!(
                     "snapshot {} replaced by {h}",
@@ -656,11 +759,15 @@ impl App {
                 ));
                 self.pinned = Some(h);
             }
-            jobs = self.reload();
         }
         self.newer = self.pinned.as_deref().and_then(|p| list.newer_than(p));
+        // `reload` reads the new list through `App::against`.
         self.twins = Some(list);
-        jobs
+        if repinned || (first && self.screen == Screen::Table) {
+            self.reload()
+        } else {
+            Vec::new()
+        }
     }
 
     fn got_page(&mut self, value: Value) -> Vec<Job> {
@@ -704,7 +811,7 @@ impl App {
             }),
             _ => serde_json::from_value::<TableOut>(value).map(|t| {
                 if self.pinned.as_deref() == Some("store") {
-                    self.pinned = Some(t.twin.id.clone());
+                    self.pinned = Some(t.twin.base.clone());
                 }
                 let bar = bar.and_then(|name| t.columns.iter().position(|c| *c == name));
                 Grid {
@@ -720,9 +827,19 @@ impl App {
             Ok(g) => {
                 v.row = v.row.min(g.rows.len().saturating_sub(1));
                 v.col = v.col.min(g.columns.len().saturating_sub(1));
+                v.changed = match v.compare.take() {
+                    Some(old) => (0..g.rows.len())
+                        .filter(|&i| !old.contains(&g.rows[i]))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let fade = !v.changed.is_empty();
                 let open = v.open_row && !g.rows.is_empty();
                 v.open_row = false;
                 v.grid = Some(g);
+                if fade {
+                    self.start_fade();
+                }
                 if open {
                     return self.open_panel();
                 }
@@ -771,6 +888,7 @@ impl App {
         {
             query.push(("cursor".into(), c.clone()));
         }
+        query.extend(self.down());
         let generation = self.generation;
         vec![self.json(Want::Page { generation }, path, query)]
     }
@@ -825,8 +943,37 @@ impl App {
         match self.screen {
             Screen::Table => self.request_page(),
             Screen::Query => self.rerun_query(),
+            Screen::Claim => self.rerun_claim(),
+            Screen::Diff => self.rerun_diff(),
             _ => Vec::new(),
         }
+    }
+
+    /// Keeps the rows of the current view for the comparison with the rows
+    /// of a newer snapshot.
+    fn keep_rows(&mut self) {
+        match self.screen {
+            Screen::Table => {
+                if let Some(v) = &mut self.view
+                    && v.cursors.is_empty()
+                {
+                    v.compare = v.grid.as_ref().map(|g| g.rows.clone());
+                }
+            }
+            Screen::Claim => {
+                if let Some(c) = &mut self.claim {
+                    c.compare = c.out.as_ref().map(|o| o.evidence.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reloads the current view after a change of the link-down layers.
+    fn layers_changed(&mut self) -> Vec<Job> {
+        self.scenario = None;
+        self.generation += 1;
+        self.reload()
     }
 
     /// Opens a table view and requests its first page.
@@ -844,6 +991,11 @@ impl App {
         let Some(panel) = self.row_panel() else {
             return Vec::new();
         };
+        self.show_panel(panel)
+    }
+
+    /// Opens a panel and requests the source lines of its spans.
+    pub(crate) fn show_panel(&mut self, panel: Panel) -> Vec<Job> {
         let spans: Vec<String> = panel
             .items
             .iter()
@@ -1067,6 +1219,11 @@ impl App {
             ]),
             (Focus::Main, Screen::Twins) => k.extend([("Enter", "select"), ("Esc", "back")]),
             (Focus::Main, Screen::Query) => k.extend(self.query_keys()),
+            (Focus::Main, Screen::Claims) => k.extend([("Enter", "run"), ("Esc", "back")]),
+            (Focus::Main, Screen::Claim) => {
+                k.extend([("Space", "row"), ("d", "diff"), ("Esc", "back")])
+            }
+            (Focus::Main, Screen::Diff) => k.extend(self.diff_keys()),
         }
         if self.newer.is_some() {
             k.push(("L", "load newest"));
@@ -1120,6 +1277,7 @@ impl App {
                 return Vec::new();
             }
             KeyCode::Char('L') if self.newer.is_some() => {
+                self.keep_rows();
                 self.pinned = self.newer.take();
                 self.note = None;
                 return self.reload();
@@ -1132,10 +1290,13 @@ impl App {
             (_, Screen::Tables) => self.list_key(k.code),
             (_, Screen::Table) => self.table_key(k.code),
             (_, Screen::Twins) => self.twins_key(k.code),
+            (_, Screen::Claims) => self.claims_key(k.code),
+            (_, Screen::Claim) => self.claim_key(k.code),
+            (_, Screen::Diff) => self.diff_key(k.code),
         }
     }
 
-    fn edit(&mut self, kind: LineKind, text: &str) {
+    pub(crate) fn edit(&mut self, kind: LineKind, text: &str) {
         self.line = Some((kind, LineEdit::new(text)));
         self.focus = Focus::Line;
         self.error = None;
@@ -1197,6 +1358,7 @@ impl App {
                     catalog: self.catalog.as_ref(),
                     claims: &self.claims,
                     current: self.view.as_ref().map(|v| v.table.as_str()),
+                    layers: &self.layers,
                 };
                 let c = line::complete(&edit.text, edit.cursor, &names);
                 edit.text = c.text;
@@ -1260,6 +1422,47 @@ impl App {
                 to,
             } => self.export(&table, &sel, format, PathBuf::from(to)),
             Command::Query { set, body, flags } => self.run_query(set, body, flags),
+            Command::Claims => {
+                if self.screen != Screen::Claims {
+                    self.claims_back = self.screen;
+                }
+                self.screen = Screen::Claims;
+                self.panel = None;
+                self.focus = Focus::Main;
+                Vec::new()
+            }
+            Command::Claim {
+                claim,
+                diff: false,
+                params,
+                query,
+            } => self.claim_command(claim, params, query),
+            Command::Claim {
+                claim,
+                diff: true,
+                params,
+                ..
+            } => self.open_diff(crate::diff::DiffOf::Claim { claim, params }),
+            Command::Diff => self.diff_command(),
+            Command::TableDiff { table, sel } => {
+                self.open_diff(crate::diff::DiffOf::Table { table, sel })
+            }
+            Command::Down(l) => {
+                if self.layers.contains(&l) {
+                    self.error = Some(format!("{l} is down"));
+                    return Vec::new();
+                }
+                self.layers.push(l);
+                self.layers_changed()
+            }
+            Command::Up(l) => {
+                let Some(i) = self.layers.iter().position(|x| *x == l) else {
+                    self.error = Some(format!("{l} is not down"));
+                    return Vec::new();
+                };
+                self.layers.remove(i);
+                self.layers_changed()
+            }
         }
     }
 
@@ -1275,6 +1478,7 @@ impl App {
         if let Some(s) = &sel.sort {
             query.push(("sort".into(), s.join(",")));
         }
+        query.extend(self.down());
         self.next_id += 1;
         self.pending
             .insert(self.next_id, Want::Export { to: to.clone() });
@@ -1531,6 +1735,15 @@ impl App {
                         Screen::Twins => {
                             self.twins_key(code);
                         }
+                        Screen::Claims => {
+                            self.claims_key(code);
+                        }
+                        Screen::Claim => {
+                            self.claim_key(code);
+                        }
+                        Screen::Diff => {
+                            self.diff_key(code);
+                        }
                         Screen::Query => {}
                     },
                     Focus::Line => {}
@@ -1570,6 +1783,27 @@ impl App {
                     let n = self.twins.as_ref().map_or(0, |l| l.twins.len());
                     if i < n {
                         self.twin_selected = i;
+                    }
+                }
+                Screen::Claims => {
+                    if i < self.claim_defs.len() {
+                        self.claims_selected = i;
+                    }
+                }
+                Screen::Claim => {
+                    if let Some(c) = &mut self.claim {
+                        let n = c.out.as_ref().map_or(0, |o| o.evidence.len());
+                        if i < n {
+                            c.row = i;
+                        }
+                    }
+                }
+                Screen::Diff => {
+                    if let Some(d) = &mut self.diff {
+                        let n = d.lines.as_ref().map_or(0, Vec::len);
+                        if i < n {
+                            d.row = i;
+                        }
                     }
                 }
                 Screen::Query => {}
@@ -1622,15 +1856,31 @@ pub(crate) fn step(at: usize, n: usize, code: KeyCode, page: usize) -> usize {
 /// each column other than a column `<name>_reason` of a column `<name>` of
 /// the grid.
 pub fn shown_columns(g: &Grid) -> Vec<usize> {
-    g.columns
+    shown_of(&g.columns)
+}
+
+/// The indices of the columns other than a column `<name>_reason` of a
+/// column `<name>` of `columns`.
+pub fn shown_of(columns: &[String]) -> Vec<usize> {
+    columns
         .iter()
         .enumerate()
         .filter(|(_, c)| {
             !c.strip_suffix("_reason")
-                .is_some_and(|n| g.columns.iter().any(|x| x == n))
+                .is_some_and(|n| columns.iter().any(|x| x == n))
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+/// The twin identifier of an answer on a scenario: an answer whose twin has
+/// layers.
+fn scenario_id(v: &Value) -> Option<String> {
+    let twin = v.get("twin")?;
+    if twin.get("layers")?.as_array()?.is_empty() {
+        return None;
+    }
+    twin.get("id")?.as_str().map(str::to_string)
 }
 
 /// The value of a column of a row.

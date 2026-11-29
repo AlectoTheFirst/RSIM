@@ -3384,10 +3384,12 @@ name = "rsim-tui"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "getrandom 0.4.3",
  "ratatui",
  "rsim-api",
  "rsim-cli",
  "rsim-contract",
+ "rsim-store",
  "serde",
  "serde_json",
  "tachyonfx",
