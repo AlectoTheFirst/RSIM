@@ -148,6 +148,9 @@ impl App {
                 .into_iter()
                 .take(DETAIL_LINES)
             {
+                if y >= inner.bottom() {
+                    break;
+                }
                 put(buf, inner.x + 1, y, right, &part, Style::new().fg(t.ink));
                 y += 1;
             }
@@ -248,10 +251,11 @@ impl App {
                 let mut cells = vec![change];
                 for &i in &shown {
                     let v = l.cells.get(i).unwrap_or(&Value::Null);
+                    let reason_column = format!("{}_reason", d.columns[i]);
                     let reason = d
                         .columns
                         .iter()
-                        .position(|c| *c == format!("{}_reason", d.columns[i]))
+                        .position(|c| *c == reason_column)
                         .and_then(|r| l.cells.get(r))
                         .filter(|r| v.is_null() && !r.is_null());
                     let style = if l.change.is_none() {
