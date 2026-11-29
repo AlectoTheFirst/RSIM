@@ -1,0 +1,76 @@
+╭ bgp-peers-agree ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ claim run bgp-peers-agree                                                                                                                │
+│ confirmed  scope devices  5 confirmed  0 refuted  0 unknown                                                                              │
+│ Subject                                 Result     Expected                                                           Observed           │
+│ r10 vrf default neighbour 192.0.2.11    confirmed  {"local_asn":[64506],"peer_asn":[64506],"source":"192.0.2.10"}     {"device":"r11","l │
+│ r11 vrf default neighbour 192.0.2.10    confirmed  {"local_asn":[64506],"peer_asn":[64506],"source":"192.0.2.11"}     {"device":"r10","l │
+│ r6 vrf default neighbour 198.51.100.14  confirmed  {"local_asn":[64502],"peer_asn":[64503],"source":"198.51.100.13"}  {"device":"r7","lo │
+│ r7 vrf default neighbour 198.51.100.13  confirmed  {"local_asn":[64503],"peer_asn":[64502],"source":"198.51.100.14"}  {"device":"r6","lo │
+│ r9 vrf default neighbour 198.51.100.17  confirmed  {"local_asn":[64504],"peer_asn":[64505],"source":"198.51.100.18"}  {"device":"r8","lo │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Space row   d diff   Esc back   : command   ? keys   q quit                                                                                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acdddddddddddddddddddddddddcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aceeeeeeeeeccfffffffffffffccfffffffffffffffffffffffffffffffffcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbbcccccccccccccccccccccccccccccccccbbbbbbcccccbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccbbbbbbbbccccccccccca
+aggggggggggggggggggggggggggggggggggggggggghhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccckkkkkkkkkcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccckkkkkkkkkcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+lmmmmmlnnnlllmlnnnnlllmmmlnnnnlllmlnnnnnnnlllmlnnnnlllmlnnnnllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+j fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

@@ -1,0 +1,79 @@
+╭ bgp-peers-agree ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ claim run bgp-peers-agree                                                                                                                │
+│ refuted  scope twin  8 confirmed  5 refuted  5 unknown                                                                                   │
+│ left out: 1 with shutdown, 1 with the peer outside the twin                                                                              │
+│ Subject                                  Result     Expected                                                                             │
+│ r1 vrf default neighbour 198.51.100.2    refuted    {"local_asn":[64496],"peer_asn":[64499],"source":"198.51.100.1"}                     │
+│ r1 vrf default neighbour 2001:db8::2     confirmed  {"local_asn":[64496],"peer_asn":[64497],"source":"2001:db8::1"}                      │
+│ r10 vrf default neighbour 192.0.2.11     confirmed  {"local_asn":[64506],"peer_asn":[64506],"source":"192.0.2.10"}                       │
+│ r11 vrf default neighbour 192.0.2.10     confirmed  {"local_asn":[64506],"peer_asn":[64506],"source":"192.0.2.11"}                       │
+│ r12 vrf default neighbour 198.51.100.42  ╎unknown╎  {"local_asn":[64507],"peer_asn":[64508],"source":"198.51.100.41"}                    │
+│ r13 vrf default neighbour 198.51.100.41  confirmed  {"local_asn":[64508],"peer_asn":[64507],"source":"198.51.100.42"}                    │
+│ r14 vrf default neighbour 198.51.100.50  ╎unknown╎  {"local_asn":[64509],"peer_asn":{"unknown":"inheritance gap: template peer-session M │
+│ r14 vrf default neighbour 198.51.100.54  ╎unknown╎  {"local_asn":[64509],"peer_asn":[64511],"source":{"unknown":"source address not reso │
+│ r15 vrf default neighbour 198.51.100.49  ╎unknown╎  {"local_asn":[64509],"peer_asn":[64509],"source":"198.51.100.50"}                    │
+│ r16 vrf default neighbour 198.51.100.53  ╎unknown╎  {"local_asn":[64511],"peer_asn":[64509],"source":"198.51.100.54"}                    │
+│ r2 vrf default neighbour 198.51.100.1    refuted    {"local_asn":[64497],"peer_asn":[64496],"source":"198.51.100.2"}                     │
+│ r2 vrf default neighbour 2001:db8::1     confirmed  {"local_asn":[64497],"peer_asn":[64496],"source":"2001:db8::2"}                      │
+│ r3 vrf default neighbour 203.0.113.2     refuted    {"local_asn":[64498],"peer_asn":[64499],"source":"203.0.113.1"}                      │
+│ r3 vrf default neighbour 203.0.113.7     refuted    {"local_asn":[64498],"peer_asn":[64500],"source":"203.0.113.5"}                      │
+│ r5 vrf default neighbour 203.0.113.1     refuted    {"local_asn":[64500],"peer_asn":[64498],"source":"203.0.113.6"}                      │
+│ r6 vrf default neighbour 198.51.100.14   confirmed  {"local_asn":[64502],"peer_asn":[64503],"source":"198.51.100.13"}                    │
+│ r7 vrf default neighbour 198.51.100.13   confirmed  {"local_asn":[64503],"peer_asn":[64502],"source":"198.51.100.14"}                    │
+│ r9 vrf default neighbour 198.51.100.17   confirmed  {"local_asn":[64504],"peer_asn":[64505],"source":"198.51.100.18"}                    │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Space row   d diff   Esc back   : command   ? keys   q quit                                                                                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acdddddddddddddddddddddddddcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aceeeeeeeccffffffffffccfffffffffffffffffffffffffffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbbccccccccccccccccccccccccccccccccccbbbbbbcccccbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+agggggggggggggggggggggggggggggggggggggggggghhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+acccccccccccccccccccccccccccccccccccccccccckkkkkkkkkccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiillllllllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiillllllllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccccmmmmmmmccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccccmmmmmmmccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+accccccccccccccccccccccccccccccccccccccccccmmmmmmmccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+acccccccccccccccccccccccccccccccccccccccccckkkkkkkkkccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+opppppoqqqooopoqqqqooopppoqqqqooopoqqqqqqqooopoqqqqooopoqqqqoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+j fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+m fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
