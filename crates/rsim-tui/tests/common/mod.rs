@@ -164,13 +164,31 @@ pub fn frame_text(buf: &Buffer) -> String {
 /// the test writes the file. On a difference, the test prints each line of
 /// the frame between `FRAME|` and `|`.
 pub fn check(name: &str, buf: &Buffer) {
+    check_all(&[(name.to_string(), buf.clone())]);
+}
+
+/// Compares each frame as `check` does, and fails after the last frame.
+pub fn check_all(frames: &[(String, Buffer)]) {
+    let differ: Vec<&str> = frames
+        .iter()
+        .filter(|(name, buf)| !same(name, buf))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "the frames {differ:?} differ from tests/frames/"
+    );
+}
+
+/// True if a frame is the stored frame. A different frame is printed.
+fn same(name: &str, buf: &Buffer) -> bool {
     let actual = frame_text(buf);
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/frames")
         .join(format!("{name}.txt"));
     if std::env::var_os("RSIM_BLESS").is_some() {
         std::fs::write(&path, &actual).unwrap();
-        return;
+        return true;
     }
     let stored = std::fs::read_to_string(&path).unwrap_or_default();
     if stored != actual {
@@ -180,8 +198,9 @@ pub fn check(name: &str, buf: &Buffer) {
         }
         out.push_str(&format!("FRAME-END {name}\n"));
         eprintln!("{out}");
-        panic!("the frame {name} differs from tests/frames/{name}.txt");
+        return false;
     }
+    true
 }
 
 /// The text of the rows of a frame.

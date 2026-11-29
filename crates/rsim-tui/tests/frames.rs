@@ -267,12 +267,14 @@ fn the_panel_slides_in_from_the_right_in_150_ms() {
     assert_eq!(frames, slide());
     let (mut a, api) = after(true, "devices show");
     press_run(&mut a, &api, KeyCode::Char(' '));
+    let mut drawn = Vec::new();
     for (i, ms) in [0, 50, 100, 150].into_iter().enumerate() {
         if i > 0 {
             a.tick(Duration::from_millis(50));
         }
-        check(&format!("slide-{ms}"), &draw(&mut a, 120, 20));
+        drawn.push((format!("slide-{ms}"), draw(&mut a, 120, 20)));
     }
+    check_all(&drawn);
     assert_ne!(frames[0], frames[3]);
 }
 
