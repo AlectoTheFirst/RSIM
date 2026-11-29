@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::env::ClientEnv;
 
@@ -29,9 +30,14 @@ pub struct Reply {
     pub body: Box<dyn Read>,
 }
 
-/// One GET request of a path with its query parameters in order.
+/// The requests of the client: a GET request of a path with its query
+/// parameters in order, and a POST request of a path with a JSON body.
 pub trait Transport: Send + Sync {
     fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String>;
+
+    fn post(&self, path: &str, _body: &[u8]) -> Result<Reply, String> {
+        Err(format!("the transport sends no POST request to {path}"))
+    }
 }
 
 /// The error of a request.
@@ -125,11 +131,21 @@ impl Api {
     /// The reply of a request with the status 200. A 429 waits for the time
     /// of `Retry-After`, 1 s with no header, and sends the request again.
     fn reply(&self, path: &str, query: &[(String, String)]) -> Result<Reply, ApiError> {
+        self.send(&[200], || self.transport.get(path, query))
+    }
+
+    /// The reply of a request with a status of `ok`, with the wait and the
+    /// retries of a 429.
+    fn send(
+        &self,
+        ok: &[u16],
+        request: impl Fn() -> Result<Reply, String>,
+    ) -> Result<Reply, ApiError> {
         let mut tries = 0;
         loop {
-            let mut r = self.transport.get(path, query).map_err(ApiError::Failed)?;
+            let mut r = request().map_err(ApiError::Failed)?;
             match r.status {
-                200 => return Ok(r),
+                s if ok.contains(&s) => return Ok(r),
                 429 if tries < RETRIES => {
                     tries += 1;
                     let secs = r.retry_after.unwrap_or(1).clamp(1, MAX_WAIT);
@@ -147,18 +163,16 @@ impl Api {
         query: &[(String, String)],
     ) -> Result<T, ApiError> {
         let r = self.reply(path, query)?;
-        let mut bytes = Vec::new();
-        r.body
-            .take(JSON_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))?;
-        if bytes.len() as u64 > JSON_LIMIT {
-            return Err(ApiError::Failed(format!(
-                "the answer of {path} is larger than {JSON_LIMIT} bytes"
-            )));
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))
+        read_json(path, r)
+    }
+
+    /// The JSON answer of a POST request with a JSON body. The answer has
+    /// the status 200 or 303.
+    pub fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, ApiError> {
+        let bytes = serde_json::to_vec(body)
+            .map_err(|e| ApiError::Failed(format!("the body of {path} is not JSON: {e}")))?;
+        let r = self.send(&[200, 303], || self.transport.post(path, &bytes))?;
+        read_json(path, r)
     }
 
     /// Writes the body of a request to the file `to` and gives its length.
@@ -171,6 +185,22 @@ impl Api {
         let mut r = self.reply(path, query)?;
         crate::export::write(to, &mut r.body).map_err(ApiError::Failed)
     }
+}
+
+/// The JSON of a reply body of at most `JSON_LIMIT` bytes.
+fn read_json<T: DeserializeOwned>(path: &str, r: Reply) -> Result<T, ApiError> {
+    let mut bytes = Vec::new();
+    r.body
+        .take(JSON_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))?;
+    if bytes.len() as u64 > JSON_LIMIT {
+        return Err(ApiError::Failed(format!(
+            "the answer of {path} is larger than {JSON_LIMIT} bytes"
+        )));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::Failed(format!("the answer of {path} is not readable: {e}")))
 }
 
 /// The HTTP transport on `ureq` with `rustls` on `ring`.
@@ -236,20 +266,37 @@ impl Transport for Http {
             req = req.header("authorization", a.as_str());
         }
         let resp = req.call().map_err(|e| format!("{}: {e}", self.base))?;
-        let status = resp.status().as_u16();
-        let header = |name: &str| {
-            resp.headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        let content_type = header("content-type");
-        let retry_after = header("retry-after").and_then(|s| s.trim().parse().ok());
-        Ok(Reply {
-            status,
-            content_type,
-            retry_after,
-            body: Box::new(resp.into_body().into_reader()),
-        })
+        Ok(reply(resp))
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Result<Reply, String> {
+        let mut req = self
+            .agent
+            .post(format!("{}{path}", self.base))
+            .content_type("application/json");
+        if let Some(a) = &self.auth {
+            req = req.header("authorization", a.as_str());
+        }
+        let resp = req.send(body).map_err(|e| format!("{}: {e}", self.base))?;
+        Ok(reply(resp))
+    }
+}
+
+/// The reply of a response of `ureq`.
+fn reply(resp: ureq::http::Response<ureq::Body>) -> Reply {
+    let status = resp.status().as_u16();
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_type = header("content-type");
+    let retry_after = header("retry-after").and_then(|s| s.trim().parse().ok());
+    Reply {
+        status,
+        content_type,
+        retry_after,
+        body: Box::new(resp.into_body().into_reader()),
     }
 }

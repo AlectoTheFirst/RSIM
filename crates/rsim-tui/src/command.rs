@@ -1,9 +1,68 @@
 //! The commands of the command line in the syntax of the `rsim` CLI with no
-//! twin argument: `tables`, `twins`, `twin <id>`, `quit`, and
-//! `[<table>] <verb> [flags]` with the verbs `show`, `summarize`, `unique`,
-//! `top`, `lpm`, `describe` and `export`.
+//! twin argument: `tables`, `twins`, `twin <id>`, `quit`, `path [flags]`,
+//! `set [flags]`, and `[<table>] <verb> [flags]` with the verbs `show`,
+//! `summarize`, `unique`, `top`, `lpm`, `describe` and `export`.
+
+use serde_json::{Map, Value};
 
 use crate::catalog::{Catalog, TableEntry};
+
+/// The flags of `path`, the fields of a path query. `--no-reply` sets
+/// `reply` to false.
+pub const PATH_FIELDS: [&str; 22] = [
+    "ingress",
+    "source.ip",
+    "destination.ip",
+    "network.iana_number",
+    "network.transport",
+    "source.port",
+    "destination.port",
+    "source.mac",
+    "destination.mac",
+    "network.vlan.id",
+    "l2_priority",
+    "network.vlan.tpid",
+    "network.inner.vlan.id",
+    "inner_l2_priority",
+    "network.inner.vlan.tpid",
+    "tcp_flags",
+    "icmp_type",
+    "icmp_code",
+    "dscp",
+    "ecn",
+    "fragment",
+    "unstated",
+];
+
+/// The flags of `set`, the fields of a set query. `--no-reply` sets `reply`
+/// to false.
+pub const SET_FIELDS: [&str; 21] = [
+    "ingress",
+    "source.ip",
+    "destination.ip",
+    "network.iana_number",
+    "network.transport",
+    "source.port",
+    "destination.port",
+    "source.mac",
+    "destination.mac",
+    "network.vlan.id",
+    "l2_priority",
+    "network.vlan.tpid",
+    "network.inner.vlan.id",
+    "inner_l2_priority",
+    "network.inner.vlan.tpid",
+    "tcp_flags",
+    "icmp_type",
+    "icmp_code",
+    "dscp",
+    "ecn",
+    "fragment",
+];
+
+/// The fields of a path query whose value stays a text when it is a
+/// number.
+const TEXT_FIELDS: [&str; 3] = ["source.ip", "destination.ip", "ingress"];
 
 /// The selection of a table request: the filters in their order, the
 /// columns, the sort order and the page size.
@@ -227,6 +286,13 @@ pub enum Command {
         format: Format,
         to: String,
     },
+    /// A path query or a set query: the body of `POST .../queries` and the
+    /// flags of the command.
+    Query {
+        set: bool,
+        body: Map<String, Value>,
+        flags: String,
+    },
 }
 
 /// The words of a text. A pair of `"` holds a word with spaces.
@@ -283,6 +349,9 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
     let Some(first) = w.first() else {
         return Err("the command is empty".into());
     };
+    if first == "path" || first == "set" {
+        return query(first == "set", &w[1..]);
+    }
     match (first.as_str(), w.len()) {
         ("tables", 1) => return Ok(Command::Tables),
         ("twins", 1) => return Ok(Command::Twins),
@@ -417,5 +486,58 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
         table: name,
         form,
         sel,
+    })
+}
+
+/// Reads the flags of `path` or `set` into the body of a query. A path
+/// query takes a number for each field other than the addresses and
+/// `ingress`, and `tcp_flags` as a comma list. A set query takes each value
+/// as a text and has `mode` `set`.
+fn query(set: bool, args: &[String]) -> Result<Command, String> {
+    let (verb, fields): (&str, &[&str]) = if set {
+        ("set", &SET_FIELDS[..])
+    } else {
+        ("path", &PATH_FIELDS[..])
+    };
+    let mut body = Map::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let Some(flag) = a.strip_prefix("--") else {
+            return Err(format!("{a} is not a flag"));
+        };
+        if flag == "no-reply" {
+            body.insert("reply".into(), Value::Bool(false));
+            i += 1;
+            continue;
+        }
+        if !fields.contains(&flag) {
+            return Err(format!("--{flag} is not a flag of {verb}"));
+        }
+        let v = args
+            .get(i + 1)
+            .ok_or_else(|| format!("--{flag} has no value"))?;
+        i += 2;
+        let value = match flag {
+            _ if set => Value::from(v.as_str()),
+            "tcp_flags" => Value::from(v.split(',').collect::<Vec<_>>()),
+            f if TEXT_FIELDS.contains(&f) => Value::from(v.as_str()),
+            _ => v
+                .parse::<u64>()
+                .map_or_else(|_| Value::from(v.as_str()), Value::from),
+        };
+        body.insert(flag.to_string(), value);
+    }
+    if set {
+        body.insert("mode".into(), Value::from("set"));
+    }
+    Ok(Command::Query {
+        set,
+        body,
+        flags: args
+            .iter()
+            .map(|a| quoted(a.as_str()))
+            .collect::<Vec<_>>()
+            .join(" "),
     })
 }

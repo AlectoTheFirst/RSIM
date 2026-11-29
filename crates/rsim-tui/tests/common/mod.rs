@@ -45,21 +45,35 @@ impl Local {
     }
 }
 
-impl Transport for Local {
-    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
-        let req = Request {
-            method: "GET".into(),
-            path: path.into(),
-            query: query.to_vec(),
-            ..Request::default()
-        };
-        let res = rsim_api::handler::handle(&self.state, &req);
-        Ok(Reply {
+impl Local {
+    fn send(&self, req: &Request) -> Reply {
+        let res = rsim_api::handler::handle(&self.state, req);
+        Reply {
             status: res.status,
             content_type: res.header("content-type").map(str::to_string),
             retry_after: res.header("retry-after").and_then(|s| s.parse().ok()),
             body: Box::new(std::io::Cursor::new(res.body)),
-        })
+        }
+    }
+}
+
+impl Transport for Local {
+    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
+        Ok(self.send(&Request {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.to_vec(),
+            ..Request::default()
+        }))
+    }
+
+    fn post(&self, path: &str, body: &[u8]) -> Result<Reply, String> {
+        Ok(self.send(&Request {
+            method: "POST".into(),
+            path: path.into(),
+            body: body.to_vec(),
+            ..Request::default()
+        }))
     }
 }
 

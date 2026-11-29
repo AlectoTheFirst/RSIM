@@ -19,6 +19,8 @@ use tachyonfx::{EffectTimer, Interpolation};
 use crate::catalog::{Catalog, TableEntry, TwinList};
 use crate::client::{Api, ApiError};
 use crate::command::{self, Command, Form, Format, Sel};
+use crate::line::{self, History, Names};
+use crate::query::{QueryView, Stage};
 use crate::theme::Theme;
 
 /// The time between 2 reads of `GET /v1/twins`.
@@ -45,6 +47,8 @@ pub enum Job {
         query: Vec<(String, String)>,
         to: PathBuf,
     },
+    /// A POST request with a JSON body.
+    Post { id: u64, path: String, body: Value },
 }
 
 /// The result of a job.
@@ -76,17 +80,23 @@ pub fn run(api: &Api, job: Job) -> Done {
             id,
             result: api.download(&path, &query, &to),
         },
+        Job::Post { id, path, body } => Done::Json {
+            id,
+            result: api.post(&path, &body),
+        },
     }
 }
 
 /// What a running request is for.
 #[derive(Clone, Debug)]
-enum Want {
+pub(crate) enum Want {
     Twins { repin: bool },
     Catalog,
+    Claims,
     Page { generation: u64 },
     Source { generation: u64, span: String },
     Export { to: PathBuf },
+    Query { generation: u64, stage: Stage },
 }
 
 /// The view of the main area.
@@ -95,6 +105,7 @@ pub enum Screen {
     Tables,
     Table,
     Twins,
+    Query,
 }
 
 /// The region with the keys.
@@ -314,10 +325,18 @@ pub struct App {
     /// The held snapshot of the store when it is newer than `pinned`.
     pub newer: Option<String>,
     pub catalog: Option<Catalog>,
+    /// The claim names of `GET /v1/claims`.
+    pub claims: Vec<String>,
     pub screen: Screen,
     pub focus: Focus,
     pub line: Option<(LineKind, LineEdit)>,
+    /// The commands that ran.
+    pub history: History,
+    /// The names that fit the word of the last completion.
+    pub completions: Vec<String>,
     pub keys_open: bool,
+    /// The first row of the key list on the screen.
+    pub keys_top: usize,
     pub list_filter: String,
     pub list_selected: usize,
     pub list_top: usize,
@@ -325,9 +344,13 @@ pub struct App {
     pub view: Option<TableView>,
     pub panel: Option<Panel>,
     moves: Vec<Saved>,
+    pub query: Option<QueryView>,
+    /// The view that `Esc` of the query view goes back to.
+    pub query_back: Screen,
+    pub(crate) query_gen: u64,
     pub note: Option<String>,
     pub error: Option<String>,
-    pending: BTreeMap<u64, Want>,
+    pub(crate) pending: BTreeMap<u64, Want>,
     next_id: u64,
     generation: u64,
     /// The time since the oldest running request started.
@@ -356,10 +379,14 @@ impl App {
             pinned: None,
             newer: None,
             catalog: None,
+            claims: Vec::new(),
             screen: Screen::Tables,
             focus: Focus::Main,
             line: None,
+            history: History::default(),
+            completions: Vec::new(),
             keys_open: false,
+            keys_top: 0,
             list_filter: String::new(),
             list_selected: 0,
             list_top: 0,
@@ -367,6 +394,9 @@ impl App {
             view: None,
             panel: None,
             moves: Vec::new(),
+            query: None,
+            query_back: Screen::Tables,
+            query_gen: 0,
             note: None,
             error: None,
             pending: BTreeMap::new(),
@@ -382,11 +412,13 @@ impl App {
         }
     }
 
-    /// The requests of the start: the twin list and the table catalog.
+    /// The requests of the start: the twin list, the table catalog and the
+    /// claim catalog.
     pub fn start(&mut self) -> Vec<Job> {
         vec![
             self.json(Want::Twins { repin: false }, "/v1/twins".into(), Vec::new()),
             self.json(Want::Catalog, "/v1/tables".into(), Vec::new()),
+            self.json(Want::Claims, "/v1/claims".into(), Vec::new()),
         ]
     }
 
@@ -397,7 +429,7 @@ impl App {
 
     /// True while an animation runs.
     pub fn animating(&self) -> bool {
-        self.motion && (self.loading() || self.slide.is_some())
+        self.motion && (self.loading() || self.slide.is_some() || self.replaying())
     }
 
     /// The time until the next read of the twin list.
@@ -405,13 +437,23 @@ impl App {
         POLL.saturating_sub(self.since_poll)
     }
 
-    fn json(&mut self, want: Want, path: String, query: Vec<(String, String)>) -> Job {
+    pub(crate) fn json(&mut self, want: Want, path: String, query: Vec<(String, String)>) -> Job {
         self.next_id += 1;
         self.pending.insert(self.next_id, want);
         Job::Json {
             id: self.next_id,
             path,
             query,
+        }
+    }
+
+    pub(crate) fn post(&mut self, want: Want, path: String, body: Value) -> Job {
+        self.next_id += 1;
+        self.pending.insert(self.next_id, want);
+        Job::Post {
+            id: self.next_id,
+            path,
+            body,
         }
     }
 
@@ -428,6 +470,7 @@ impl App {
                 self.slide = None;
             }
         }
+        self.query_tick(dt);
         self.since_poll += dt;
         let polling = self
             .pending
@@ -493,6 +536,20 @@ impl App {
                 }
                 Vec::new()
             }
+            Want::Claims => {
+                self.claims = value
+                    .get("claims")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.get("name").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Vec::new()
+            }
+            Want::Query { generation, stage } => self.query_done(generation, stage, value),
             Want::Page { generation } if generation == self.generation => self.got_page(value),
             Want::Source { generation, span } if generation == self.generation => {
                 let lines = match serde_json::from_value::<SourceLinesOut>(value) {
@@ -525,6 +582,15 @@ impl App {
     }
 
     fn request_failed(&mut self, want: Want, e: ApiError) -> Vec<Job> {
+        if let Want::Query { generation, stage } = want {
+            if let Some(jobs) = self.query_failed(generation, stage, &e) {
+                return jobs;
+            }
+            if e.code() == "snapshot_replaced" {
+                return self.replaced();
+            }
+            return self.failed(e);
+        }
         match want {
             Want::Source { generation, span } if generation == self.generation => {
                 if matches!(e, ApiError::Unauthorized { .. }) {
@@ -537,15 +603,7 @@ impl App {
             }
             Want::Page { generation } if generation == self.generation => {
                 if e.code() == "snapshot_replaced" {
-                    self.note = Some(format!(
-                        "snapshot {} replaced",
-                        self.pinned.clone().unwrap_or_default()
-                    ));
-                    return vec![self.json(
-                        Want::Twins { repin: true },
-                        "/v1/twins".into(),
-                        Vec::new(),
-                    )];
+                    return self.replaced();
                 }
                 if let Some(v) = &mut self.view {
                     v.grid = None;
@@ -555,6 +613,15 @@ impl App {
             Want::Page { .. } | Want::Source { .. } => Vec::new(),
             _ => self.failed(e),
         }
+    }
+
+    /// The note of a 410 `snapshot_replaced` and the read of the twin list.
+    fn replaced(&mut self) -> Vec<Job> {
+        self.note = Some(format!(
+            "snapshot {} replaced",
+            self.pinned.clone().unwrap_or_default()
+        ));
+        vec![self.json(Want::Twins { repin: true }, "/v1/twins".into(), Vec::new())]
     }
 
     fn got_twins(&mut self, value: Value, repin: bool) -> Vec<Job> {
@@ -757,6 +824,7 @@ impl App {
         }
         match self.screen {
             Screen::Table => self.request_page(),
+            Screen::Query => self.rerun_query(),
             _ => Vec::new(),
         }
     }
@@ -968,10 +1036,20 @@ impl App {
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         let mut k: Vec<(&'static str, &'static str)> = Vec::new();
         if self.keys_open {
-            return vec![("Esc", "close")];
+            return vec![("Up Down", "scroll"), ("Esc", "close")];
         }
         match (self.focus, self.screen) {
-            (Focus::Line, _) => return vec![("Enter", "run"), ("Esc", "cancel")],
+            (Focus::Line, _) => {
+                return match self.line.as_ref().map(|(k, _)| *k) {
+                    Some(LineKind::Command) => vec![
+                        ("Enter", "run"),
+                        ("Tab", "complete"),
+                        ("Up Down", "history"),
+                        ("Esc", "cancel"),
+                    ],
+                    _ => vec![("Enter", "run"), ("Esc", "cancel")],
+                };
+            }
             (Focus::Panel, _) => k.extend([("Enter", "open"), ("Esc", "close")]),
             (Focus::Main, Screen::Tables) => {
                 k.extend([("Enter", "open"), ("f", "filter"), ("w", "twins")])
@@ -988,6 +1066,7 @@ impl App {
                 ("Esc", "back"),
             ]),
             (Focus::Main, Screen::Twins) => k.extend([("Enter", "select"), ("Esc", "back")]),
+            (Focus::Main, Screen::Query) => k.extend(self.query_keys()),
         }
         if self.newer.is_some() {
             k.push(("L", "load newest"));
@@ -1008,14 +1087,16 @@ impl App {
             return self.line_key(k.code);
         }
         if self.keys_open {
-            if matches!(k.code, KeyCode::Esc | KeyCode::Char('?')) {
-                self.keys_open = false;
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('?') => self.keys_open = false,
+                c => self.keys_top = step(self.keys_top, crate::view::KEY_LIST.len(), c, 10),
             }
             return Vec::new();
         }
         match k.code {
             KeyCode::Char('?') => {
                 self.keys_open = true;
+                self.keys_top = 0;
                 return Vec::new();
             }
             KeyCode::Char('q') => {
@@ -1046,6 +1127,7 @@ impl App {
             _ => {}
         }
         match (self.focus, self.screen) {
+            (_, Screen::Query) => self.query_key(k.code),
             (Focus::Panel, _) => self.panel_key(k.code),
             (_, Screen::Tables) => self.list_key(k.code),
             (_, Screen::Table) => self.table_key(k.code),
@@ -1058,10 +1140,14 @@ impl App {
         self.focus = Focus::Line;
         self.error = None;
         self.note = None;
+        self.completions.clear();
+        self.history.reset();
     }
 
     fn end_edit(&mut self) {
         self.line = None;
+        self.completions.clear();
+        self.history.reset();
         self.focus = if self.panel.is_some() {
             Focus::Panel
         } else {
@@ -1088,10 +1174,38 @@ impl App {
                 self.end_edit();
                 match kind {
                     LineKind::Filter => Vec::new(),
-                    LineKind::Command => self.command(&text),
+                    LineKind::Command => {
+                        self.history.push(&text);
+                        self.command(&text)
+                    }
                 }
             }
+            KeyCode::Up | KeyCode::Down if kind == LineKind::Command => {
+                let text = if code == KeyCode::Up {
+                    self.history.up(&edit.text)
+                } else {
+                    self.history.down()
+                };
+                if let Some(t) = text {
+                    *edit = LineEdit::new(&t);
+                }
+                self.completions.clear();
+                Vec::new()
+            }
+            KeyCode::Tab if kind == LineKind::Command => {
+                let names = Names {
+                    catalog: self.catalog.as_ref(),
+                    claims: &self.claims,
+                    current: self.view.as_ref().map(|v| v.table.as_str()),
+                };
+                let c = line::complete(&edit.text, edit.cursor, &names);
+                edit.text = c.text;
+                edit.cursor = c.cursor;
+                self.completions = c.candidates;
+                Vec::new()
+            }
             c => {
+                self.completions.clear();
                 edit.key(c);
                 if kind == LineKind::Filter {
                     self.list_filter = edit.text.clone();
@@ -1145,6 +1259,7 @@ impl App {
                 format,
                 to,
             } => self.export(&table, &sel, format, PathBuf::from(to)),
+            Command::Query { set, body, flags } => self.run_query(set, body, flags),
         }
     }
 
@@ -1397,6 +1512,9 @@ impl App {
             MouseEventKind::ScrollDown => Some(KeyCode::Down),
             _ => None,
         };
+        if self.screen == Screen::Query && self.focus == Focus::Main {
+            return self.query_mouse(m);
+        }
         if let Some(code) = code {
             for _ in 0..3 {
                 match self.focus {
@@ -1413,6 +1531,7 @@ impl App {
                         Screen::Twins => {
                             self.twins_key(code);
                         }
+                        Screen::Query => {}
                     },
                     Focus::Line => {}
                 }
@@ -1453,6 +1572,7 @@ impl App {
                         self.twin_selected = i;
                     }
                 }
+                Screen::Query => {}
             }
         }
         Vec::new()
@@ -1485,7 +1605,7 @@ pub fn forms(current: &Form, column: Option<String>) -> Vec<Form> {
 }
 
 /// The index after a move key in a list of `n` items.
-fn step(at: usize, n: usize, code: KeyCode, page: usize) -> usize {
+pub(crate) fn step(at: usize, n: usize, code: KeyCode, page: usize) -> usize {
     let last = n.saturating_sub(1);
     match code {
         KeyCode::Up => at.saturating_sub(1),
