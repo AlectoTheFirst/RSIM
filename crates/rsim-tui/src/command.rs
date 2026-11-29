@@ -2,9 +2,9 @@
 //! twin argument: `tables`, `twins`, `twin <id>`, `quit`, `path [flags]`,
 //! `set [flags]`, `claim list`, `claim run <claim> [flags]`, `claim diff
 //! <claim> [flags]`, `diff`, `down <device>:<interface>`, `up
-//! <device>:<interface>`, and `[<table>] <verb> [flags]` with the verbs
-//! `show`, `summarize`, `unique`, `top`, `lpm`, `describe`, `diff` and
-//! `export`.
+//! <device>:<interface>`, `topology [flags]`, and `[<table>] <verb>
+//! [flags]` with the verbs `show`, `summarize`, `unique`, `top`, `lpm`,
+//! `describe`, `diff` and `export`.
 
 use serde_json::{Map, Value};
 
@@ -318,6 +318,82 @@ pub enum Command {
     Down(String),
     /// The removal of a link-down layer.
     Up(String),
+    /// The topology view of a scope.
+    Topology(Scope),
+}
+
+/// The scope of the topology view: the devices, and the device of a
+/// neighbourhood with its hops.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub devices: Vec<String>,
+    pub around: Option<String>,
+    pub hops: Option<u32>,
+}
+
+impl Scope {
+    pub fn is_empty(&self) -> bool {
+        *self == Scope::default()
+    }
+
+    /// The parameters `device`, `around` and `hops` of the route
+    /// `.../topology`.
+    pub fn query(&self) -> Vec<(String, String)> {
+        let mut q = Vec::new();
+        if !self.devices.is_empty() {
+            q.push(("device".into(), self.devices.join(",")));
+        }
+        if let Some(a) = &self.around {
+            q.push(("around".into(), a.clone()));
+        }
+        if let Some(h) = self.hops {
+            q.push(("hops".into(), h.to_string()));
+        }
+        q
+    }
+
+    /// The flags of the scope in the syntax of the command line.
+    pub fn flags(&self) -> String {
+        self.query()
+            .iter()
+            .map(|(k, v)| format!("--{k} {}", quoted(v)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Reads the flags `--device`, `--around` and `--hops` of `topology`.
+/// `--hops` needs `--around`.
+fn topology(args: &[String]) -> Result<Command, String> {
+    let mut s = Scope::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let Some(flag) = a.strip_prefix("--") else {
+            return Err(format!("{a} is not a flag"));
+        };
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| format!("--{flag} has no value"))?
+            .clone();
+        i += 2;
+        match flag {
+            "device" => s.devices = list(&value),
+            "around" => s.around = Some(value),
+            "hops" => {
+                s.hops = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--hops {value} is not a number"))?,
+                )
+            }
+            f => return Err(format!("--{f} is not a flag of topology")),
+        }
+    }
+    if s.hops.is_some() && s.around.is_none() {
+        return Err("--hops needs --around".into());
+    }
+    Ok(Command::Topology(s))
 }
 
 /// The words of a text. A pair of `"` holds a word with spaces.
@@ -379,6 +455,9 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
     }
     if first == "claim" {
         return claim(&w[1..]);
+    }
+    if first == "topology" {
+        return topology(&w[1..]);
     }
     match (first.as_str(), w.len()) {
         ("tables", 1) => return Ok(Command::Tables),

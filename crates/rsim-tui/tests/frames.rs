@@ -6,6 +6,7 @@ mod common;
 mod diff;
 mod layer;
 mod query;
+mod topology;
 
 use std::time::Duration;
 

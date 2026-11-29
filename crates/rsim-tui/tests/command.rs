@@ -3,7 +3,7 @@
 mod common;
 
 use rsim_tui::catalog::Catalog;
-use rsim_tui::command::{Command, Form, Format, Sel, parse, words};
+use rsim_tui::command::{Command, Form, Format, Scope, Sel, parse, words};
 
 fn catalog() -> Catalog {
     common::local().json("/v1/tables", &[]).unwrap()
@@ -280,6 +280,47 @@ fn a_wrong_claim_or_layer_command_gives_an_error() {
         ("up :eth1", ":eth1 is not <device>:<interface>"),
         ("down", "use down <device>:<interface>"),
         ("up a:b c:d", "use up <device>:<interface>"),
+    ] {
+        assert_eq!(parse(text, &cat, None).unwrap_err(), error, "{text}");
+    }
+}
+
+#[test]
+fn topology_takes_the_devices_the_device_around_and_the_hops() {
+    let cat = catalog();
+    assert_eq!(
+        parse("topology", &cat, None).unwrap(),
+        Command::Topology(Scope::default())
+    );
+    let scope = Scope {
+        devices: Vec::new(),
+        around: Some("leaf1".into()),
+        hops: Some(2),
+    };
+    assert_eq!(
+        parse("topology --around leaf1 --hops 2", &cat, None).unwrap(),
+        Command::Topology(scope.clone())
+    );
+    assert_eq!(scope.flags(), "--around leaf1 --hops 2");
+    assert_eq!(
+        parse("topology --device leaf1,spine1", &cat, None).unwrap(),
+        Command::Topology(Scope {
+            devices: vec!["leaf1".into(), "spine1".into()],
+            ..Scope::default()
+        })
+    );
+    for (text, error) in [
+        ("topology --hops 2", "--hops needs --around"),
+        (
+            "topology --around leaf1 --hops x",
+            "--hops x is not a number",
+        ),
+        (
+            "topology --level device",
+            "--level is not a flag of topology",
+        ),
+        ("topology leaf1", "leaf1 is not a flag"),
+        ("topology --around", "--around has no value"),
     ] {
         assert_eq!(parse(text, &cat, None).unwrap_err(), error, "{text}");
     }

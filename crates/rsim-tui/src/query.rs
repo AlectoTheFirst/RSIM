@@ -1,7 +1,8 @@
 //! The query view: a path query or a set query with the path list or the
 //! part table, the hop list of the selected path with its reply, the step
-//! panel and the packet replay on the hop list.
+//! panel and the packet replay on the hop list and on the map.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
@@ -102,6 +103,8 @@ pub struct QueryView {
     pub step: Option<StepPanel>,
     pub replay: Option<Replay>,
     pub hits: QueryHits,
+    /// True while the topology view draws the paths of the query.
+    pub map: bool,
 }
 
 impl QueryView {
@@ -120,6 +123,7 @@ impl QueryView {
             step: None,
             replay: None,
             hits: QueryHits::default(),
+            map: false,
         }
     }
 
@@ -254,6 +258,31 @@ impl QueryView {
         }
     }
 
+    /// The devices with the mark of the replay: the device of the step of
+    /// the mark on each forward path with that step, or on each path of
+    /// the reply of the selected forward path with that step.
+    pub fn replay_devices(&self) -> BTreeSet<String> {
+        let (Some(a), Some(sel), Some(row)) =
+            (&self.answer, self.selected_path(), self.replay_row())
+        else {
+            return BTreeSet::new();
+        };
+        let at = |paths: &[Path], i: usize| -> BTreeSet<String> {
+            paths
+                .iter()
+                .filter_map(|p| p.hops.get(i)?.device.clone())
+                .collect()
+        };
+        match self.hop_rows().get(row) {
+            Some(HopRow::Forward(i)) => at(&a.paths, *i),
+            Some(HopRow::Reply(i)) => a
+                .reply_of(sel.forward)
+                .map(|r| at(&r.paths, *i))
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        }
+    }
+
     /// Takes a new answer and keeps the selection in its rows.
     fn take(&mut self, a: Answer) {
         let keep = self.answer.as_ref().map(|old| old.paths.len()) == Some(a.paths.len());
@@ -317,12 +346,23 @@ impl App {
         )]
     }
 
-    /// Runs the query of the view again, on the pinned twin.
+    /// Runs the query of the view again, on the pinned twin. The map of the
+    /// query stays open.
     pub(crate) fn rerun_query(&mut self) -> Vec<Job> {
         let Some(q) = self.query.take() else {
             return Vec::new();
         };
-        self.run_query(q.set, q.body, q.flags)
+        let map = q.map && self.screen == Screen::Topology;
+        let back = self.query_back;
+        let jobs = self.run_query(q.set, q.body, q.flags);
+        self.query_back = back;
+        if map {
+            if let Some(v) = &mut self.query {
+                v.map = true;
+            }
+            self.screen = Screen::Topology;
+        }
+        jobs
     }
 
     /// The answer of a request of the query view.
@@ -350,15 +390,20 @@ impl App {
                     return Vec::new();
                 };
                 q.qid = Some(qid.to_string());
+                let map = q.map;
                 let path = format!("/v1/twins/{twin}/queries/{qid}");
-                vec![self.json(
+                let mut jobs = vec![self.json(
                     Want::Query {
                         generation,
                         stage: Stage::Steps,
                     },
                     path,
                     form("steps"),
-                )]
+                )];
+                if map {
+                    jobs.extend(self.map_jobs(qid));
+                }
+                jobs
             }
             Stage::Steps => {
                 let a = if q.set {
@@ -509,7 +554,6 @@ impl App {
 
     /// A key of the query view.
     pub(crate) fn query_key(&mut self, code: KeyCode) -> Vec<Job> {
-        let motion = self.motion;
         let Some(q) = &mut self.query else {
             self.screen = self.query_back;
             return Vec::new();
@@ -548,49 +592,7 @@ impl App {
                 };
                 Vec::new()
             }
-            KeyCode::Char('p') => {
-                let n = q.replay_rows().len();
-                if n == 0 {
-                    return Vec::new();
-                }
-                let r = q.replay.get_or_insert(Replay {
-                    at: n - 1,
-                    playing: false,
-                    elapsed: Duration::ZERO,
-                });
-                if r.playing {
-                    r.playing = false;
-                } else {
-                    if r.at + 1 >= n || !motion {
-                        r.at = if motion { 0 } else { n - 1 };
-                    }
-                    r.playing = motion;
-                    r.elapsed = Duration::ZERO;
-                }
-                Vec::new()
-            }
-            KeyCode::Char('.') | KeyCode::Char(',') => {
-                let n = q.replay_rows().len();
-                if n == 0 {
-                    return Vec::new();
-                }
-                let Some(r) = &mut q.replay else {
-                    q.replay = Some(Replay {
-                        at: 0,
-                        playing: false,
-                        elapsed: Duration::ZERO,
-                    });
-                    return Vec::new();
-                };
-                r.playing = false;
-                r.elapsed = Duration::ZERO;
-                r.at = if code == KeyCode::Char('.') {
-                    (r.at + 1).min(n - 1)
-                } else {
-                    r.at.saturating_sub(1)
-                };
-                Vec::new()
-            }
+            KeyCode::Char('p') | KeyCode::Char('.') | KeyCode::Char(',') => self.replay_key(code),
             KeyCode::Enter | KeyCode::Char(' ') => match q.region {
                 Region::Paths => {
                     q.region = Region::Hops;
@@ -642,6 +644,52 @@ impl App {
         }
     }
 
+    /// A key of the packet replay: `p` starts and pauses it, `.` and `,` go
+    /// one step forward and back.
+    pub(crate) fn replay_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let motion = self.motion;
+        let Some(q) = &mut self.query else {
+            return Vec::new();
+        };
+        let n = q.replay_rows().len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if code == KeyCode::Char('p') {
+            let r = q.replay.get_or_insert(Replay {
+                at: n - 1,
+                playing: false,
+                elapsed: Duration::ZERO,
+            });
+            if r.playing {
+                r.playing = false;
+            } else {
+                if r.at + 1 >= n || !motion {
+                    r.at = if motion { 0 } else { n - 1 };
+                }
+                r.playing = motion;
+                r.elapsed = Duration::ZERO;
+            }
+            return Vec::new();
+        }
+        let Some(r) = &mut q.replay else {
+            q.replay = Some(Replay {
+                at: 0,
+                playing: false,
+                elapsed: Duration::ZERO,
+            });
+            return Vec::new();
+        };
+        r.playing = false;
+        r.elapsed = Duration::ZERO;
+        r.at = if code == KeyCode::Char('.') {
+            (r.at + 1).min(n - 1)
+        } else {
+            r.at.saturating_sub(1)
+        };
+        Vec::new()
+    }
+
     /// Advances the packet replay by the time step `dt`.
     pub(crate) fn query_tick(&mut self, dt: Duration) {
         let Some(q) = &mut self.query else {
@@ -665,9 +713,14 @@ impl App {
         }
     }
 
-    /// True while the packet replay plays.
+    /// True while the packet replay plays in the query view or on its map.
     pub(crate) fn replaying(&self) -> bool {
-        self.screen == Screen::Query
+        let map = self.screen == Screen::Topology
+            && self
+                .topology
+                .as_ref()
+                .is_some_and(|v| v.source == crate::topology::Source::Query);
+        (self.screen == Screen::Query || map)
             && self
                 .query
                 .as_ref()
