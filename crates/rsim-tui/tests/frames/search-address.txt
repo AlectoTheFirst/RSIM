@@ -1,0 +1,63 @@
+╭ Search ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ search 10.1.0.10  address                                                                                                                │
+│ endpoints  1 row                                                                                                                         │
+│   addresses = 10.1.0.10  1 row                                                                                                           │
+│   endpoint  addresses                                                                                                                    │
+│   host1     10.1.0.10                                                                                                                    │
+│ attachments  1 row                                                                                                                       │
+│   address = 10.1.0.10  1 row                                                                                                             │
+│   address    device  interface  kind    host                                                                                             │
+│   10.1.0.10  leaf1   eth9       client  host1                                                                                            │
+│ fib  4 rows                                                                                                                              │
+│   prefix lpm 10.1.0.10  4 rows                                                                                                           │
+│   device  vrf     prefix       kind       function     next_hops       provenance                                                        │
+│   leaf1   tenant  10.1.0.0/24  connected  leaf1/route  eth9            leaf1.conf:11-11                                                  │
+│   leaf2   tenant  10.1.0.0/24  static     leaf2/route  192.0.2.1@nve1  leaf2.conf:13-13                                                  │
+│   leaf3   tenant  10.1.0.0/24  static     leaf3/route  192.0.2.1@nve1  leaf3.conf:13-13                                                  │
+│   leaf4   tenant  10.1.0.0/24  static     leaf4/route  192.0.2.1@nve1  leaf4.conf:13-13                                                  │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Esc back   : command   ? keys   q quit                                                                                        
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddddddddddddddcceeeeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+afgggggggggffhhhhhffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca
+accciiiiiiiiicecdddddddddcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccbbbbbbbbccbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbbbbbbcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+accciiiiiiicecdddddddddcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccbbbbbbbccccbbbbbbccbbbbbbbbbccbbbbccccbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbcceeeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+accciiiiiiceeecdddddddddcceeeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccbbbbbbccbbbcccccbbbbbbcccccccbbbbcccccccbbbbbbbbcccccbbbbbbbbbcccccccbbbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+jkkkkkjlllljjjkkkjlllljjjkjllllllljjjkjlllljjjkjlllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+k fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+l fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE

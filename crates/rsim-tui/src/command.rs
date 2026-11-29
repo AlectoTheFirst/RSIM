@@ -2,9 +2,9 @@
 //! twin argument: `tables`, `twins`, `twin <id>`, `quit`, `path [flags]`,
 //! `set [flags]`, `claim list`, `claim run <claim> [flags]`, `claim diff
 //! <claim> [flags]`, `diff`, `down <device>:<interface>`, `up
-//! <device>:<interface>`, `topology [flags]`, and `[<table>] <verb>
-//! [flags]` with the verbs `show`, `summarize`, `unique`, `top`, `lpm`,
-//! `describe`, `diff` and `export`.
+//! <device>:<interface>`, `topology [flags]`, `search <text>`, and
+//! `[<table>] <verb> [flags]` with the verbs `show`, `summarize`, `unique`,
+//! `top`, `lpm`, `describe`, `diff` and `export`.
 
 use serde_json::{Map, Value};
 
@@ -320,6 +320,8 @@ pub enum Command {
     Up(String),
     /// The topology view of a scope.
     Topology(Scope),
+    /// A search of the tables for a text.
+    Search(String),
 }
 
 /// The scope of the topology view: the devices, and the device of a
@@ -458,6 +460,13 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
     }
     if first == "topology" {
         return topology(&w[1..]);
+    }
+    if first == "search" {
+        let q = w[1..].join(" ");
+        if q.trim().is_empty() {
+            return Err("search needs a text".into());
+        }
+        return Ok(Command::Search(q));
     }
     match (first.as_str(), w.len()) {
         ("tables", 1) => return Ok(Command::Tables),

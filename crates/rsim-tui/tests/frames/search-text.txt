@@ -1,0 +1,97 @@
+╭ Search ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ search leaf1  text                                                                                                                       │
+│ devices  1 row                                                                                                                          ┃│
+│   device = leaf1  1 row                                                                                                                 ┃│
+│   device  vendor             platform           os_version         serial             management_address  collected_at       store_devic┃│
+│   leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  ╱╱╱ not ava┃│
+│ functions  11 rows                                                                                                                      ┃│
+│   device = leaf1  11 rows                                                                                                               ┃│
+│   function           device  kind                 provenance                                                                            ┃│
+│   leaf1/in/eth1      leaf1   ingress              leaf1.conf:2-2                                                                        ┃│
+│   leaf1/in/eth2      leaf1   ingress              leaf1.conf:3-3                                                                        ┃│
+│   leaf1/in/eth9      leaf1   ingress              leaf1.conf:1-1                                                                        ┃│
+│   leaf1/nexthop      leaf1   next_hop_resolution  leaf1.conf:40-40                                                                      ┃│
+│   leaf1/out/eth1     leaf1   egress               leaf1.conf:51-51                                                                      ┃│
+│   leaf1/out/eth2     leaf1   egress               leaf1.conf:52-52                                                                      ┃│
+│   leaf1/out/eth9     leaf1   egress               leaf1.conf:50-50                                                                      ┃│
+│   leaf1/route        leaf1   route_lookup         leaf1.conf:10-18                                                                      ┃│
+│   leaf1/vrf          leaf1   vrf_selection        leaf1.conf:5-6                                                                        ┃│
+│   leaf1/vxlan-decap  leaf1   decapsulation        leaf1.conf:60-62                                                                      ┃│
+│   leaf1/vxlan-encap  leaf1   encapsulation        leaf1.conf:60-62                                                                      ┃│
+│ attachments  1 row                                                                                                                      ┃│
+│   device = leaf1  1 row                                                                                                                 ┃│
+│   address    device  interface  kind    host                                                                                            ┃│
+│   10.1.0.10  leaf1   eth9       client  host1                                                                                           ┃│
+│ edge-interfaces  1 row                                                                                                                  ┃│
+│   device = leaf1  1 row                                                                                                                 ┃│
+│   device  interface  networks                                                                                                           ┃│
+│   leaf1   eth9       10.1.0.0/24                                                                                                        ││
+│ fib  8 rows                                                                                                                             ││
+│   device = leaf1  8 rows                                                                                                                ││
+│   device  vrf      prefix        kind       function     next_hops                         provenance                                   ││
+│   leaf1   default  192.0.2.1/32  local      leaf1/route                                    leaf1.conf:12-12                             ││
+│   leaf1   default  192.0.2.2/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:14-14                             ││
+│   leaf1   default  192.0.2.3/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16-16                             ││
+│   leaf1   default  192.0.2.4/32  static     leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18-18                             ││
+│   leaf1   tenant   10.1.0.0/24   connected  leaf1/route  eth9                              leaf1.conf:11-11                             ││
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Esc back   : command   ? keys   q quit                                                                                        
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddddddddddcceeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+afgggggggffhhhhhffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffia
+acccjjjjjjcecdddddcceeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccbbbbbbccbbbbbbcccccccccccccbbbbbbbbcccccccccccbbbbbbbbbbcccccccccbbbbbbcccccccccccccbbbbbbbbbbbbbbbbbbccbbbbbbbbbbbbcccccccbbbbbbbbbbbia
+accccccccccciiiceeeeeeeeeeeeecciiiceeeeeeeeeeeeecciiiceeeeeeeeeeeeecciiiceeeeeeeeeeeeecciiiceeeeeeeeeeeeeccciiiceeeeeeeeeeeeecciiiceeeeeeeia
+acbbbbbbbbbcceeeeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccjjjjjjcecdddddcceeeeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccbbbbbbbbcccccccccccbbbbbbccbbbbcccccccccccccccccbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acbbbbbbbbbbbcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccjjjjjjcecdddddcceeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccbbbbbbbccccbbbbbbccbbbbbbbbbccbbbbccccbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acbbbbbbbbbbbbbbbcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccjjjjjjcecdddddcceeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccbbbbbbccbbbbbbbbbccbbbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccia
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acbbbcceeeeeecccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acccjjjjjjcecdddddcceeeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acccbbbbbbccbbbccccccbbbbbbccccccccbbbbcccccccbbbbbbbbcccccbbbbbbbbbcccccccccccccccccccccccccbbbbbbbbbbcccccccccccccccccccccccccccccccccccka
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccka
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+lmmmmmlnnnnlllmmmlnnnnlllmlnnnnnnnlllmlnnnnlllmlnnnnllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+o fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE

@@ -336,3 +336,23 @@ fn topology_takes_the_devices_the_device_around_and_the_hops() {
         assert_eq!(parse(text, &cat, None).unwrap_err(), error, "{text}");
     }
 }
+
+#[test]
+fn search_takes_the_words_of_its_text() {
+    let cat = catalog();
+    assert_eq!(
+        parse("search leaf1", &cat, None).unwrap(),
+        Command::Search("leaf1".into())
+    );
+    assert_eq!(
+        parse("search \"core 01\" ip:10.1.0.10", &cat, Some("fib")).unwrap(),
+        Command::Search("core 01 ip:10.1.0.10".into())
+    );
+    for text in ["search", "search \"\""] {
+        assert_eq!(
+            parse(text, &cat, None).unwrap_err(),
+            "search needs a text",
+            "{text}"
+        );
+    }
+}

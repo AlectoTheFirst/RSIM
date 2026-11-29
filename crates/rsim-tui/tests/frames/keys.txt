@@ -11,16 +11,17 @@
 │ neighbours          Ex│ q                all      quit                 ┃│                        │
 │ fabric-connections  Fa│ Enter            tables   open                 ┃│                        │
 │ bgp-sessions        BG│ f                tables   filter               ┃│                        │
-│ sdwan-paths         SD│ Esc              tables   clear filter         ┃│                        │
-│ interfaces          In│ Enter            table    open                 ┃│                        │
-│ routes              Co│ Space            table    row                  ┃│                        │
-│ mac                 MA│ Tab              table    next form            ┃│                        │
-│ arp                 AR│ Shift Tab        table    previous form        ┃│                        │
-│ links               Li│ Left Right       table    column               ┃│                        │
+│ sdwan-paths         SD│ /                tables   search               ┃│                        │
+│ interfaces          In│ Esc              tables   clear filter         ┃│                        │
+│ routes              Co│ Enter            table    open                 ┃│                        │
+│ mac                 MA│ Space            table    row                  ┃│                        │
+│ arp                 AR│ Tab              table    next form            ┃│                        │
+│ links               Li│ Shift Tab        table    previous form        ┃│                        │
+│                       │ Left Right       table    column               ┃│                        │
 │                       │ f                table    filter               ┃│                        │
 │                       │ s                table    sort                 ┃│                        │
-│                       │ n                table    next page            ┃│                        │
-│                       │ N                table    previous page        ┃│                        │
+│                       │ n                table    next page            ││                        │
+│                       │ N                table    previous page        ││                        │
 │                       │ e                table    export               ││                        │
 │                       │ Esc              table    back                 ││                        │
 │                       │ Enter            row      open                 ││                        │
@@ -33,7 +34,6 @@
 │                       │ p                query    replay or pause      ││                        │
 │                       │ .                query    next replay step     ││                        │
 │                       │ ,                query    previous replay step ││                        │
-│                       │ Esc              query    back                 ││                        │
 ╰───────────────────────╰─────────────────────────────────────────────────╯────────────────────────╯
  Up Down scroll   Esc close                                                                         
  http://127.0.0.1:8787  builtin.leaf-spine                                                          
@@ -52,16 +52,17 @@ aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejaeeeee
 afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
 aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhheeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
 aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhhhhhhhhheeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+afffffffffffffffffffffggaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeiiaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+afffffffffffffffffffffggaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhhhhheeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
@@ -74,7 +75,6 @@ aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeee
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 lmmmmmmmlnnnnnnlllmmmlnnnnnlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff

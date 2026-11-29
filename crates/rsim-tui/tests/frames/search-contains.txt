@@ -1,0 +1,47 @@
+╭ Search ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ search dns  text                                                                                                                         │
+│ endpoints  1 row                                                                                                                         │
+│   endpoint contains dns  1 row                                                                                                           │
+│   endpoint   addresses                                                                                                                   │
+│   fra01-dns  10.20.0.53                                                                                                                  │
+│ attachments  1 row                                                                                                                       │
+│   host contains dns  1 row                                                                                                               │
+│   address     device         interface  kind    host                                                                                     │
+│   10.20.0.53  fra01-core-01  vlan100    client  fra01-dns                                                                                │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   Esc back   : command   ? keys   q quit                                                                                        
+ http://127.0.0.1:8787  builtin.mini-enterprise                                                                                             
+                                                                                                                                            
+--
+abbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddddddddcceeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+afgggggggggffhhhhhffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca
+accciiiiiiiiceeeeeeeecdddcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccbbbbbbbbcccbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbbbbbbcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+accciiiiceeeeeeeecdddcceeeeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccbbbbbbbcccccbbbbbbcccccccccbbbbbbbbbccbbbbccccbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+jkkkkkjlllljjjkkkjlllljjjkjllllllljjjkjlllljjjkjlllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+h fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+k fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+l fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE

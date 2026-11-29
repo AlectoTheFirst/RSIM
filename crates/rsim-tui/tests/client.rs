@@ -1,6 +1,6 @@
 //! The client against `rsim-api` with no inventory on a loopback port: a
-//! request of each route of the table view, and the table view of each
-//! table of `GET /v1/tables` on the fixture `leaf-spine`.
+//! request of each route of the table view and of the search, and the table
+//! view of each table of `GET /v1/tables` on the fixture `leaf-spine`.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use common::*;
 use rsim_api::handler::State;
-use rsim_contract::table::{SummarizeOut, TableOut, UniqueOut};
+use rsim_contract::table::{SearchOut, SummarizeOut, TableOut, UniqueOut};
 use rsim_tui::catalog::{Catalog, TwinList};
 use rsim_tui::client::{Api, ApiError, Http};
 use rsim_tui::env::ClientEnv;
@@ -81,6 +81,10 @@ fn the_client_reads_each_route_of_the_table_view_over_http() {
     let _: TableOut = api
         .json(&format!("{fib}/lpm"), &q(&[("address", "10.1.0.10")]))
         .unwrap();
+    let found: SearchOut = api
+        .json(&format!("{base}/search"), &q(&[("q", "leaf1")]))
+        .unwrap();
+    assert_eq!(found.groups[0].table, "devices");
     let to = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("rsim-tui-export-{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&to);
