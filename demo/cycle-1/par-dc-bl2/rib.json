@@ -14,7 +14,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -33,7 +33,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 130,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -52,7 +52,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 130,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -71,7 +71,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 130,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -90,7 +90,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 130,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -109,7 +109,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 130,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -128,7 +128,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 120,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -145,9 +145,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -164,9 +164,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -183,9 +183,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -202,9 +202,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -221,9 +221,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -240,9 +240,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 130,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -259,9 +259,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -278,9 +278,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -297,9 +297,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 130,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -316,9 +316,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 130,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -335,9 +335,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -354,9 +354,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 130,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -373,9 +373,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 150,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -392,9 +392,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -411,18 +411,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
-                          "pref": 20,
-                          "ubest": "true",
-                          "uptime": "P41DT3H12M"
-                        },
-                        {
-                          "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 140,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -432,7 +423,7 @@
                     "attached": false,
                     "ipprefix": "10.19.0.0/31",
                     "mcast-nhops": 0,
-                    "ucast-nhops": 2
+                    "ucast-nhops": 1
                   },
                   {
                     "TABLE_path": {
@@ -441,7 +432,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/2",
                           "ipnexthop": "10.99.0.2",
-                          "metric": 120,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -460,7 +451,7 @@
                           "clientname": "bgp-65120",
                           "encap": "vxlan",
                           "ipnexthop": "10.20.2.1",
-                          "metric": 10,
+                          "metric": 0,
                           "pref": 200,
                           "segid": 50001,
                           "tunnelid": "0x0a140201",
@@ -481,7 +472,7 @@
                           "clientname": "bgp-65120",
                           "encap": "vxlan",
                           "ipnexthop": "10.20.2.2",
-                          "metric": 10,
+                          "metric": 0,
                           "pref": 200,
                           "segid": 50001,
                           "tunnelid": "0x0a140202",
@@ -502,7 +493,7 @@
                           "clientname": "bgp-65120",
                           "encap": "vxlan",
                           "ipnexthop": "10.20.2.1",
-                          "metric": 10,
+                          "metric": 0,
                           "pref": 200,
                           "segid": 50001,
                           "tunnelid": "0x0a140201",
@@ -523,7 +514,7 @@
                           "clientname": "bgp-65120",
                           "encap": "vxlan",
                           "ipnexthop": "10.20.2.2",
-                          "metric": 10,
+                          "metric": 0,
                           "pref": 200,
                           "segid": 50001,
                           "tunnelid": "0x0a140202",
@@ -582,7 +573,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -601,7 +592,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -620,7 +611,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -639,7 +630,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 20,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -658,7 +649,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 20,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -677,7 +668,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 30,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -696,7 +687,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -715,7 +706,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -734,7 +725,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 30,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -753,7 +744,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 30,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -772,7 +763,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 20,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -791,7 +782,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 30,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -810,7 +801,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 50,
+                          "metric": 21,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -829,7 +820,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -846,23 +837,10 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "encap": "vxlan",
-                          "ipnexthop": "10.20.2.1",
-                          "metric": 20,
-                          "pref": 200,
-                          "segid": 50001,
-                          "tunnelid": "0x0a140201",
-                          "ubest": "true",
-                          "uptime": "P41DT3H12M"
-                        },
-                        {
-                          "clientname": "bgp-65120",
-                          "encap": "vxlan",
-                          "ipnexthop": "10.20.2.2",
-                          "metric": 20,
-                          "pref": 200,
-                          "segid": 50001,
-                          "tunnelid": "0x0a140202",
+                          "ifname": "Ethernet1/1",
+                          "ipnexthop": "10.29.0.2",
+                          "metric": 11,
+                          "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
                         }
@@ -871,7 +849,7 @@
                     "attached": false,
                     "ipprefix": "10.29.0.0/31",
                     "mcast-nhops": 0,
-                    "ucast-nhops": 2
+                    "ucast-nhops": 1
                   },
                   {
                     "TABLE_path": {
@@ -910,38 +888,6 @@
                     "ipprefix": "10.29.0.3/32",
                     "mcast-nhops": 0,
                     "ucast-nhops": 1
-                  },
-                  {
-                    "TABLE_path": {
-                      "ROW_path": [
-                        {
-                          "clientname": "bgp-65120",
-                          "encap": "vxlan",
-                          "ipnexthop": "10.20.2.1",
-                          "metric": 20,
-                          "pref": 200,
-                          "segid": 50001,
-                          "tunnelid": "0x0a140201",
-                          "ubest": "true",
-                          "uptime": "P41DT3H12M"
-                        },
-                        {
-                          "clientname": "bgp-65120",
-                          "encap": "vxlan",
-                          "ipnexthop": "10.20.2.2",
-                          "metric": 20,
-                          "pref": 200,
-                          "segid": 50001,
-                          "tunnelid": "0x0a140202",
-                          "ubest": "true",
-                          "uptime": "P41DT3H12M"
-                        }
-                      ]
-                    },
-                    "attached": false,
-                    "ipprefix": "10.99.0.0/31",
-                    "mcast-nhops": 0,
-                    "ucast-nhops": 2
                   },
                   {
                     "TABLE_path": {
@@ -988,7 +934,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -1007,7 +953,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 30,
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -1026,7 +972,7 @@
                           "clientname": "bgp-65120",
                           "ifname": "Ethernet1/1",
                           "ipnexthop": "10.29.0.2",
-                          "metric": 40,
+                          "metric": 11,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
@@ -1043,9 +989,9 @@
                       "ROW_path": [
                         {
                           "clientname": "bgp-65120",
-                          "ifname": "Ethernet1/1",
-                          "ipnexthop": "10.29.0.2",
-                          "metric": 140,
+                          "ifname": "Ethernet1/2",
+                          "ipnexthop": "10.99.0.2",
+                          "metric": 0,
                           "pref": 20,
                           "ubest": "true",
                           "uptime": "P41DT3H12M"
