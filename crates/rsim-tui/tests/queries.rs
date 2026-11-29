@@ -146,6 +146,11 @@ fn the_completion_gives_the_tables_the_verbs_the_columns_and_the_claims() {
     assert_eq!(c.text, "fib diff ");
     let c = complete("do", 2, &names);
     assert_eq!(c.text, "down ");
+    let c = complete("sea", 3, &names);
+    assert_eq!(c.text, "search ");
+    let c = complete("search --dev", 12, &names);
+    assert_eq!(c.text, "search --dev");
+    assert!(c.candidates.is_empty());
 }
 
 #[test]

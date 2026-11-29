@@ -23,6 +23,7 @@ use crate::command::{self, Command, Form, Format, Sel};
 use crate::diff::DiffView;
 use crate::line::{self, History, Names};
 use crate::query::{QueryView, Stage};
+use crate::search::SearchView;
 use crate::theme::Theme;
 use crate::topology::{Piece, TopologyView};
 
@@ -116,6 +117,7 @@ pub(crate) enum Want {
     Claim { generation: u64, stage: ClaimStage },
     Diff { generation: u64 },
     Topology { generation: u64, piece: Piece },
+    Search { generation: u64 },
 }
 
 /// The view of the main area.
@@ -133,6 +135,8 @@ pub enum Screen {
     Diff,
     /// The topology of a scope or the drawing of the paths of a query.
     Topology,
+    /// The groups of a search of the tables.
+    Search,
 }
 
 /// The region with the keys.
@@ -375,6 +379,11 @@ pub struct App {
     pub(crate) diff_gen: u64,
     pub topology: Option<TopologyView>,
     pub(crate) topo_gen: u64,
+    pub search: Option<SearchView>,
+    pub(crate) search_gen: u64,
+    /// The view that `Esc` of a table view with no moves before it goes
+    /// back to: the table list or the search view.
+    pub table_back: Screen,
     /// The link-down layers `<device>:<interface>` of the session, in
     /// order.
     pub layers: Vec<String>,
@@ -446,6 +455,9 @@ impl App {
             diff_gen: 0,
             topology: None,
             topo_gen: 0,
+            search: None,
+            search_gen: 0,
+            table_back: Screen::Tables,
             layers: Vec::new(),
             scenario: None,
             screen: Screen::Tables,
@@ -631,6 +643,7 @@ impl App {
             Want::Claim { generation, .. } => *generation == self.claim_gen,
             Want::Diff { generation } => *generation == self.diff_gen,
             Want::Topology { generation, .. } => *generation == self.topo_gen,
+            Want::Search { generation } => *generation == self.search_gen,
             _ => false,
         };
         if current
@@ -662,6 +675,7 @@ impl App {
             Want::Claim { generation, stage } => self.claim_done(generation, stage, value),
             Want::Diff { generation } => self.diff_done(generation, value),
             Want::Topology { generation, piece } => self.topology_done(generation, piece, value),
+            Want::Search { generation } => self.search_done(generation, value),
             Want::Page { generation } if generation == self.generation => self.got_page(value),
             Want::Source { generation, span } if generation == self.generation => {
                 let lines = match serde_json::from_value::<SourceLinesOut>(value) {
@@ -711,6 +725,8 @@ impl App {
             }
             Want::Topology { generation, .. } if generation != self.topo_gen => Vec::new(),
             Want::Topology { .. } if e.code() == "snapshot_replaced" => self.replaced(),
+            Want::Search { generation } if generation != self.search_gen => Vec::new(),
+            Want::Search { .. } if e.code() == "snapshot_replaced" => self.replaced(),
             Want::Source { generation, span } if generation == self.generation => {
                 if matches!(e, ApiError::Unauthorized { .. }) {
                     return self.failed(e);
@@ -959,6 +975,7 @@ impl App {
             Screen::Claim => self.rerun_claim(),
             Screen::Diff => self.rerun_diff(),
             Screen::Topology => self.rerun_topology(),
+            Screen::Search => self.rerun_search(),
             _ => Vec::new(),
         }
     }
@@ -994,6 +1011,7 @@ impl App {
     /// page.
     pub(crate) fn open_table(&mut self, view: TableView) -> Vec<Job> {
         self.moves.clear();
+        self.table_back = Screen::Tables;
         self.open_view(view)
     }
 
@@ -1174,7 +1192,8 @@ impl App {
         self.open_view(view)
     }
 
-    /// Goes back along the moves, or to the table list.
+    /// Goes back along the moves, then to the view of `table_back`: the
+    /// search view or the table list.
     fn back(&mut self) {
         self.slide = None;
         if let Some(s) = self.moves.pop() {
@@ -1188,9 +1207,13 @@ impl App {
             self.panel = s.panel;
             return;
         }
-        let table = self.view.as_ref().map(|v| v.table.clone());
         self.panel = None;
         self.focus = Focus::Main;
+        if self.table_back == Screen::Search && self.search.is_some() {
+            self.screen = Screen::Search;
+            return;
+        }
+        let table = self.view.as_ref().map(|v| v.table.clone());
         self.screen = Screen::Tables;
         if let Some(t) = table {
             if !self.listed().iter().any(|e| e.name == t) {
@@ -1224,9 +1247,12 @@ impl App {
                 };
             }
             (Focus::Panel, _) => k.extend([("Enter", "open"), ("Esc", "close")]),
-            (Focus::Main, Screen::Tables) => {
-                k.extend([("Enter", "open"), ("f", "filter"), ("w", "twins")])
-            }
+            (Focus::Main, Screen::Tables) => k.extend([
+                ("Enter", "open"),
+                ("f", "filter"),
+                ("/", "search"),
+                ("w", "twins"),
+            ]),
             (Focus::Main, Screen::Table) => k.extend([
                 ("Enter", "open"),
                 ("Space", "row"),
@@ -1246,6 +1272,7 @@ impl App {
             }
             (Focus::Main, Screen::Diff) => k.extend(self.diff_keys()),
             (Focus::Main, Screen::Topology) => k.extend(self.topology_keys()),
+            (Focus::Main, Screen::Search) => k.extend(self.search_keys()),
         }
         if self.newer.is_some() {
             k.push(("L", "load newest"));
@@ -1316,6 +1343,7 @@ impl App {
             (_, Screen::Claims) => self.claims_key(k.code),
             (_, Screen::Claim) => self.claim_key(k.code),
             (_, Screen::Diff) => self.diff_key(k.code),
+            (_, Screen::Search) => self.search_key(k.code),
         }
     }
 
@@ -1436,8 +1464,7 @@ impl App {
             }
             Command::Twin(id) => self.choose_twin(&id),
             Command::View { table, form, sel } => {
-                self.moves.clear();
-                self.open_view(TableView::new(&table, form, sel))
+                self.open_table(TableView::new(&table, form, sel))
             }
             Command::Export {
                 table,
@@ -1488,6 +1515,7 @@ impl App {
                 self.layers_changed()
             }
             Command::Topology(scope) => self.topology_command(scope),
+            Command::Search(q) => self.search_command(q),
         }
     }
 
@@ -1542,6 +1570,7 @@ impl App {
                 let f = self.list_filter.clone();
                 self.edit(LineKind::Filter, &f);
             }
+            KeyCode::Char('/') => self.edit(LineKind::Command, "search "),
             KeyCode::Esc => {
                 self.list_filter.clear();
             }
@@ -1551,8 +1580,7 @@ impl App {
                     .get(self.list_selected)
                     .map(|t| t.name.clone());
                 if let Some(name) = name {
-                    self.moves.clear();
-                    return self.open_view(TableView::new(&name, Form::Show, Sel::default()));
+                    return self.open_table(TableView::new(&name, Form::Show, Sel::default()));
                 }
             }
             c => self.list_selected = step(self.list_selected, n, c, 10),
@@ -1772,6 +1800,9 @@ impl App {
                         Screen::Diff => {
                             self.diff_key(code);
                         }
+                        Screen::Search => {
+                            self.search_key(code);
+                        }
                         Screen::Query | Screen::Topology => {}
                     },
                     Focus::Line => {}
@@ -1834,6 +1865,7 @@ impl App {
                         }
                     }
                 }
+                Screen::Search => self.search_click(i),
                 Screen::Query | Screen::Topology => {}
             }
         }

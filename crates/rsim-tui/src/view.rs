@@ -1,7 +1,8 @@
 //! The drawing of the screen: the main area with the table list, the table
 //! view, the twin list, the query view, the claim catalog, the claim view,
-//! the difference view or the topology view, the row panel at the right,
-//! the key line, the status line and the command line in the last row.
+//! the difference view, the topology view or the search view, the row panel
+//! at the right, the key line, the status line and the command line in the
+//! last row.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -37,6 +38,7 @@ pub const KEY_LIST: &[(&str, &str, &str)] = &[
     ("q", "all", "quit"),
     ("Enter", "tables", "open"),
     ("f", "tables", "filter"),
+    ("/", "tables", "search"),
     ("Esc", "tables", "clear filter"),
     ("Enter", "table", "open"),
     ("Space", "table", "row"),
@@ -80,6 +82,8 @@ pub const KEY_LIST: &[(&str, &str, &str)] = &[
     (".", "map", "next replay step"),
     (",", "map", "previous replay step"),
     ("Esc", "map", "back"),
+    ("Enter", "search", "open"),
+    ("Esc", "search", "back"),
 ];
 
 /// The text of a value: a text as itself, a list as its items joined by
@@ -304,6 +308,7 @@ impl App {
             Screen::Claim => self.draw_claim(buf, left),
             Screen::Diff => self.draw_diff(buf, left),
             Screen::Topology => self.draw_topology(buf, left),
+            Screen::Search => self.draw_search(buf, left),
         }
         if with_panel {
             let right = Rect::new(main.x + main.width - panel_w, main.y, panel_w, main.height);

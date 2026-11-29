@@ -7,8 +7,9 @@ use crate::command::{PATH_FIELDS, SET_FIELDS};
 pub const HISTORY: usize = 200;
 
 /// The commands of the command line that are not a table name.
-pub const COMMANDS: [&str; 11] = [
-    "claim", "diff", "down", "path", "quit", "set", "tables", "topology", "twin", "twins", "up",
+pub const COMMANDS: [&str; 12] = [
+    "claim", "diff", "down", "path", "quit", "search", "set", "tables", "topology", "twin",
+    "twins", "up",
 ];
 
 /// The verbs of a table.
@@ -181,6 +182,9 @@ fn candidates(before: &[&str], word: &str, names: &Names) -> Vec<String> {
         } else {
             Vec::new()
         };
+    }
+    if first == Some("search") {
+        return Vec::new();
     }
     if first == Some("up") {
         return match before.len() {
