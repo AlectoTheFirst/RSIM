@@ -711,6 +711,9 @@ impl App {
             }
             Want::Topology { generation, .. } if generation != self.topo_gen => Vec::new(),
             Want::Topology { .. } if e.code() == "snapshot_replaced" => self.replaced(),
+            Want::Topology {
+                piece: Piece::Twin, ..
+            } if crate::topology::node_count(&e).is_some() => self.topology_too_many(&e),
             Want::Source { generation, span } if generation == self.generation => {
                 if matches!(e, ApiError::Unauthorized { .. }) {
                     return self.failed(e);

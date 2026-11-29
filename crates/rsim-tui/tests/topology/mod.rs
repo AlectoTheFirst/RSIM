@@ -306,6 +306,61 @@ fn a_scope_of_more_than_300_devices_does_not_draw_and_shows_the_device_field() {
     assert_eq!(rows_of(&a), [vec!["leaf1"], vec!["spine1", "spine2"]]);
 }
 
+/// The request handler of `rsim-api` with the 422 of a view of 2400 nodes
+/// for each `GET .../topology` with no parameter `around`.
+struct TooLarge {
+    local: Local,
+}
+
+impl Transport for TooLarge {
+    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
+        let refuse = path.ends_with("/topology")
+            && !path.contains("/queries/")
+            && !query.iter().any(|(k, _)| k == "around");
+        if !refuse {
+            return self.local.get(path, query);
+        }
+        let body = json!({
+            "type": "about:blank",
+            "title": "Invalid filter",
+            "status": 422,
+            "code": "invalid_filter",
+            "detail": "the view has 2400 nodes, more than 2000; use the level device, the filter devices or around"
+        });
+        Ok(Reply {
+            status: 422,
+            content_type: Some("application/problem+json".into()),
+            retry_after: None,
+            body: Box::new(std::io::Cursor::new(serde_json::to_vec(&body).unwrap())),
+        })
+    }
+}
+
+#[test]
+fn a_scope_above_the_node_limit_of_the_server_shows_the_device_field() {
+    let api = Api::new(Arc::new(TooLarge {
+        local: Local::new(),
+    }));
+    let mut a = app(false);
+    let jobs = a.start();
+    run(&mut a, &api, jobs);
+    let jobs = a.command("topology");
+    run(&mut a, &api, jobs);
+    assert_eq!(a.error, None);
+    let v = a.topology.as_ref().unwrap();
+    assert_eq!(v.too_many, Some(2400));
+    assert!(v.layout.is_none());
+    assert_eq!(a.focus, Focus::Line);
+    assert_eq!(a.line.as_ref().unwrap().0, LineKind::Device);
+    for c in "leaf1".chars() {
+        press_run(&mut a, &api, KeyCode::Char(c));
+    }
+    press_run(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.error, None);
+    assert_eq!(a.topology.as_ref().unwrap().too_many, None);
+    assert_eq!(rows_of(&a), [vec!["leaf1"], vec!["spine1", "spine2"]]);
+}
+
 #[test]
 fn a_click_selects_a_device_a_drag_moves_the_view_and_enter_opens_the_device() {
     let (mut a, api) = after(false, "topology");
