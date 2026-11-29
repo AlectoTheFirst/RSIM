@@ -506,7 +506,12 @@ pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Com
             address: address.ok_or("lpm needs an address")?,
             column,
         },
-        "diff" => return Ok(Command::TableDiff { table: name, sel }),
+        "diff" => {
+            if !sel.filters.is_empty() || sel.sort.is_some() {
+                return Err("diff takes only --columns and --limit".into());
+            }
+            return Ok(Command::TableDiff { table: name, sel });
+        }
         _ => {
             return Ok(Command::Export {
                 table: name,

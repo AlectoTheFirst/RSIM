@@ -1,0 +1,77 @@
+╭ path-mtu ────────────────────────────────────────────────────────────────╮╭ leaf1/out/eth1 to spine1/in/eth1 ────────────────────────────╮
+│ claim run path-mtu                                                       ││ subject   leaf1/out/eth1 to spine1/in/eth1                   │
+│ ╎unknown╎  scope twin  0 confirmed  0 refuted  16 unknown                ││ result    unknown                                            │
+│ Subject                           Result     Expected                 Ob ││ expected  {"min":null,"mtu":null}                            │
+│ leaf1/out/eth1 to spine1/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {" ││ observed  {"mtu":null}                                       │
+│ leaf1/out/eth2 to spine2/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {" ││ reason    not_collected                                      │
+│ leaf2/out/eth1 to spine1/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {" ││ detail    the MTU of an end is not collected                 │
+│ leaf2/out/eth2 to spine2/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {" ││ Source lines                                                 │
+│ leaf3/out/eth1 to spine1/in/eth3  ╎unknown╎  {"min":null,"mtu":null}  {" ││ topology/links.yaml:51-51                                    │
+│ leaf3/out/eth2 to spine2/in/eth3  ╎unknown╎  {"min":null,"mtu":null}  {" ││ ╱╱╱ the twin builtin.leaf-spine has no source text           │
+│ leaf4/out/eth1 to spine1/in/eth4  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ leaf4/out/eth2 to spine2/in/eth4  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine1/out/eth1 to leaf1/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine1/out/eth2 to leaf2/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine1/out/eth3 to leaf3/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine1/out/eth4 to leaf4/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine2/out/eth1 to leaf1/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine2/out/eth2 to leaf2/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine2/out/eth3 to leaf3/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│ spine2/out/eth4 to leaf4/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {" ││                                                              │
+│                                                                          ││                                                              │
+│                                                                          ││                                                              │
+│                                                                          ││                                                              │
+│                                                                          ││                                                              │
+│                                                                          ││                                                              │
+│                                                                          ││                                                              │
+╰──────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
+ Enter open   Esc close   : command   ? keys   q quit                                                                                       
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccc
+adeeeeeeeeeeeeeeeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddacfggggggggggfffffffffffffffffffffffffffffffffffffffffffffffffffc
+adhhhhhhhhhddiiiiiiiiiiddiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiddddddddddddddddacdiiiiiiiiiidddddddddddddddddddddddddddddddddddddddddddddddddddc
+adbbbbbbbdddddddddddddddddddddddddddbbbbbbdddddbbbbbbbbdddddddddddddddddbbdacdiiiiiiiiiidddddddddddddddddddddddddddddddddddddddddddddddddddc
+afffffffffffffffffffffffffffffffffffgggggggggfffffffffffffffffffffffffffffdacdiiiiiiiiiidddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacdiiiiiiiiiidddddddddddddddddddddddddddddddddddddddddddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacdiiiiiiiiiidddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacdbbbbbbbbbbbbdddddddddddddddddddddddddddddddddddddddddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacdiiiiiiiiiiiiiiiiiiiiiiiiiddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacdlllllllllllllllllllllllllllllllllllllllllllllllllldddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+adddddddddddddddddddddddddddddddddddiiiiiiiiiddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddc
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+mnnnnnmoooommmnnnmooooommmnmooooooommmnmoooommmnmoooommmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+--
+a fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+g fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+l fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+n fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+o fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

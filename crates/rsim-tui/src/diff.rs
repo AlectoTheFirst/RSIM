@@ -272,9 +272,13 @@ impl App {
                     return Vec::new();
                 };
                 let sel = if v.form == Form::Show {
-                    v.sel.clone()
+                    Sel {
+                        columns: v.sel.columns.clone(),
+                        limit: v.sel.limit,
+                        ..Sel::default()
+                    }
                 } else {
-                    Sel::filtered(v.sel.filters.clone())
+                    Sel::default()
                 };
                 DiffOf::Table {
                     table: v.table.clone(),
