@@ -9,7 +9,7 @@ use rsim_contract::diff::{ClaimDiffOut, QueryDiffOut};
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::schema;
 use rsim_contract::source::SourceLinesOut;
-use rsim_contract::table::{SummarizeOut, TableDiffOut, TableOut, TablesOut, UniqueOut};
+use rsim_contract::table::{SearchOut, SummarizeOut, TableDiffOut, TableOut, TablesOut, UniqueOut};
 use rsim_contract::topology::TopologyOut;
 
 use crate::handler::contract_version;
@@ -41,7 +41,7 @@ const SELECTION: &[(&str, &str)] = &[
 
 /// The first segments after `/v1/twins/{twin}/` of the routes that take
 /// the parameter `down`.
-const LAYERED: [&str; 3] = ["queries", "tables", "claims"];
+const LAYERED: [&str; 4] = ["queries", "tables", "claims", "search"];
 
 /// True if the route of the segments after `/v1/twins/{twin}` takes the
 /// parameter `down`.
@@ -180,6 +180,15 @@ pub const ROUTES: &[Route] = &[
         ],
         body: &[],
         ok: (200, &[schema::<TableDiffOut>]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/twins/{twin}/search",
+        id: "searchTwin",
+        summary: "Search",
+        query: &[("q", "Search text")],
+        body: &[],
+        ok: (200, &[schema::<SearchOut>]),
     },
     Route {
         method: "get",

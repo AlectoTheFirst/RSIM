@@ -82,7 +82,7 @@ fn config(dev: &Dev) -> String {
         s.push_str(" !\n!\n");
         let _ = writeln!(
             s,
-            "router bgp {}\n bgp router-id {}\n default-information originate\n address-family ipv4 unicast\n  redistribute connected\n  redistribute ospf CORE\n !",
+            "router bgp {}\n bgp router-id {}\n default-information originate\n address-family ipv4 unicast\n  redistribute connected\n  redistribute ospf CORE match internal\n  redistribute static\n !",
             bgp.asn, bgp.router_id
         );
         for n in &bgp.neighbors {
@@ -343,7 +343,6 @@ fn inventory(dev: &Dev) -> String {
 /// prefixes of its accepted table.
 fn bgp_summary(e: &Estate, t: &Tables, d: usize) -> String {
     let dev = &e.devs[d];
-    let owners = super::bgp::owners(e);
     let Some(bgp) = &dev.bgp else {
         return format!("{TIME}% BGP instance 'default' not active\n");
     };
@@ -352,7 +351,7 @@ fn bgp_summary(e: &Estate, t: &Tables, d: usize) -> String {
         bgp.router_id, bgp.asn
     );
     for n in &bgp.neighbors {
-        let count = super::bgp::tables(e, t, &owners, d, n).accepted.len();
+        let count = super::bgp::tables(e, t, d, n).accepted.len();
         let _ = writeln!(
             s,
             "{:<15}   0 {:>5}   58211   58190      214    0    0 5w6d {count:>14}",

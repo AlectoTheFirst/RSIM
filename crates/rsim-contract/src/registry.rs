@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::args::{
-    LayerArgs, PathQueryArgs, SetQueryArgs, StepArgs, TableQueryArgs, TopologyArgs,
+    LayerArgs, PathQueryArgs, SearchArgs, SetQueryArgs, StepArgs, TableQueryArgs, TopologyArgs,
     TopologyViewArgs,
 };
 use crate::claim::{ClaimArgs, ClaimOut, ClaimsOut};
@@ -13,7 +13,7 @@ use crate::json::{
     TopologiesOut,
 };
 use crate::schema;
-use crate::table::{SummarizeOut, TableOut, TablesOut, UniqueOut};
+use crate::table::{SearchOut, SummarizeOut, TableOut, TablesOut, UniqueOut};
 use crate::topology::TopologyOut;
 
 /// What an operation changes.
@@ -138,6 +138,17 @@ pub const OPERATIONS: &[Operation] = &[
             schema::<UniqueOut>,
             schema::<SummarizeOut>,
         ],
+    },
+    Operation {
+        id: "searchTwin",
+        description: "Search",
+        effect: Effect::Read,
+        tool: Some("search"),
+        command: Some("<twin> search"),
+        http: Some((Method::Get, "/v1/twins/{twin}/search")),
+        input: Some(schema::<SearchArgs>),
+        layers: true,
+        outputs: &[schema::<SearchOut>],
     },
     Operation {
         id: "listClaims",

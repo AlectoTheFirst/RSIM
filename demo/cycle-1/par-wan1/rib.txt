@@ -32,7 +32,7 @@ Codes: C - connected, S - static, R - RIP, B - BGP, (>) - Diversion path
 
 Gateway of last resort is 10.26.0.1 to network 0.0.0.0
 
-O*E2 0.0.0.0/0 [110/1] via 10.26.0.1, 5w6d, TenGigE0/0/0/4
+S*   0.0.0.0/0 [1/0] via 10.26.0.1, 5w6d
 B    10.11.10.0/24 [20/0] via 10.250.0.0, 5w6d
 B    10.11.20.0/24 [20/0] via 10.250.0.0, 5w6d
 B    10.11.30.0/24 [20/0] via 10.250.0.0, 5w6d
