@@ -467,6 +467,26 @@ fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_view_before() {
 }
 
 #[test]
+fn esc_on_the_paths_closes_an_open_step_panel_first() {
+    let (mut a, api) = opened("mini-enterprise", false);
+    key(&mut a, &api, KeyCode::Enter);
+    key(&mut a, &api, KeyCode::Enter);
+    assert!(a.query.as_ref().unwrap().step.is_some());
+    for _ in 0..3 {
+        if a.query.as_ref().unwrap().region == Region::Paths {
+            break;
+        }
+        key(&mut a, &api, KeyCode::Tab);
+    }
+    assert_eq!(a.query.as_ref().unwrap().region, Region::Paths);
+    key(&mut a, &api, KeyCode::Esc);
+    assert!(a.query.as_ref().unwrap().step.is_none());
+    assert_eq!(a.screen, Screen::Query);
+    key(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Tables);
+}
+
+#[test]
 fn tab_completes_the_flags_of_a_path_query() {
     let (mut a, api) = started(false);
     key(&mut a, &api, KeyCode::Char(':'));
