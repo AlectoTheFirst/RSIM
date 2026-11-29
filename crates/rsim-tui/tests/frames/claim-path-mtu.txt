@@ -1,0 +1,75 @@
+╭ path-mtu ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ claim run path-mtu                                                                                                                       │
+│ ╎unknown╎  scope twin  0 confirmed  0 refuted  16 unknown                                                                                │
+│ Subject                           Result     Expected                 Observed      Reason         Detail                                │
+│ leaf1/out/eth1 to spine1/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf1/out/eth2 to spine2/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf2/out/eth1 to spine1/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf2/out/eth2 to spine2/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf3/out/eth1 to spine1/in/eth3  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf3/out/eth2 to spine2/in/eth3  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf4/out/eth1 to spine1/in/eth4  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ leaf4/out/eth2 to spine2/in/eth4  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine1/out/eth1 to leaf1/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine1/out/eth2 to leaf2/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine1/out/eth3 to leaf3/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine1/out/eth4 to leaf4/in/eth1  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine2/out/eth1 to leaf1/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine2/out/eth2 to leaf2/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine2/out/eth3 to leaf3/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│ spine2/out/eth4 to leaf4/in/eth2  ╎unknown╎  {"min":null,"mtu":null}  {"mtu":null}  not_collected  the MTU of an end is not collected    │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Space row   d diff   Esc back   : command   ? keys   q quit                                                                                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
+                                                                                                                                            
+--
+abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acddddddddddddddddddccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aceeeeeeeeeccffffffffffccffffffffffffffffffffffffffffffffffcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acbbbbbbbcccccccccccccccccccccccccccbbbbbbcccccbbbbbbbbcccccccccccccccccbbbbbbbbccccccbbbbbbcccccccccbbbbbbcccccccccccccccccccccccccccccccca
+aggggggggggggggggggggggggggggggggggghhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhgggca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccfffffffffccccccccccccccccccccccccccccccccccccccccccccccccccccccccffffffffffffffffffffffffffffffffffcccca
+aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiica
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+klllllkmmmkkklkmmmmkkklllkmmmmkkklkmmmmmmmkkklkmmmmkkklkmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+h fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+k fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+l fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+m fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

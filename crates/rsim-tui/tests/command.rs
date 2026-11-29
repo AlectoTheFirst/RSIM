@@ -224,20 +224,31 @@ fn the_claim_commands_give_the_claim_its_parameters_and_its_query() {
 fn diff_down_and_up_are_commands() {
     let cat = catalog();
     assert_eq!(parse("diff", &cat, Some("fib")).unwrap(), Command::Diff);
+    let sel = Sel {
+        columns: Some(vec!["device".into(), "prefix".into()]),
+        limit: Some(10),
+        ..Sel::default()
+    };
     assert_eq!(
-        parse("fib diff --device leaf1", &cat, None).unwrap(),
+        parse("fib diff --columns device,prefix --limit 10", &cat, None).unwrap(),
         Command::TableDiff {
             table: "fib".into(),
-            sel: Sel::filtered(pairs(&[("device", "leaf1")])),
+            sel: sel.clone(),
         }
     );
     assert_eq!(
-        parse("diff --device leaf1", &cat, Some("fib")).unwrap(),
+        parse("diff --columns device,prefix --limit 10", &cat, Some("fib")).unwrap(),
         Command::TableDiff {
             table: "fib".into(),
-            sel: Sel::filtered(pairs(&[("device", "leaf1")])),
+            sel,
         }
     );
+    for text in ["fib diff --device leaf1", "fib diff --sort prefix"] {
+        assert_eq!(
+            parse(text, &cat, None).unwrap_err(),
+            "diff takes only --columns and --limit"
+        );
+    }
     assert_eq!(
         parse("down r1:Ethernet1/1", &cat, None).unwrap(),
         Command::Down("r1:Ethernet1/1".into())
