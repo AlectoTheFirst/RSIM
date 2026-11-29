@@ -232,7 +232,7 @@ Section 18 of the brief defines layer 2.
 - Lowering changes vendor structures directly into function instances. There is no vendor-neutral config model between them (section 9).
 - The structural parsers contain no vendor knowledge. Classify each stanza as handled, known-irrelevant or unhandled. Do not drop a stanza silently.
 - A new handled path needs a handler that reads it.
-- Routing convergence gives one of 3 results: `Converged`, `MultipleStableOutcomes` or `NoConvergence`. Detect the last 2. Do not hide them behind an iteration limit.
+- Routing convergence gives one of 3 results: `Converged`, `MultipleStableOutcomes` or `NoConvergence`. Detect the last 2. Do not hide them behind an iteration limit. In the base twin, a component whose stable state the collected selection of the routers confirms is `Converged` with the note "another stable state is possible".
 - The compiled twin is immutable for each version and is not persisted. The source snapshots are persisted: the writer adds files, and only the prune of the history deletes them. Rebuild the twin from the sources.
 - The engine does not read the inventory database. A twin is built from the snapshot store only.
 - `rsim-contract` has no engine dependency. `links.rs` of `rsim-ingest` knows no vendor.
