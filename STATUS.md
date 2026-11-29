@@ -66,5 +66,6 @@ Complete:
 - the second VLAN tag with the TPIDs
 - the container images, the compose file, the Helm chart and the CI image build
 - part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
+- part T2a of `rsim-tui`: the route `GET /v1/twins/{twin}/search`, `tables::search`, the MCP tool `search` and the command `rsim <twin> search <text>`
 
 The Cargo workspace has 17 crates. The other crates of section 3 of the brief come with their steps.
