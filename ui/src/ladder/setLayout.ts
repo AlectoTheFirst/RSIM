@@ -49,15 +49,25 @@ function encapsulated(ps: PacketSet): boolean {
   return ps.members.some((m) => encapOf(m.current).length > 0);
 }
 
+/** The largest number of encapsulation headers of a member. */
+function depth(ps: PacketSet): number {
+  return Math.max(0, ...ps.members.map((m) => encapOf(m.current).length));
+}
+
 /**
  * The tunnel of the outer packet at the end of a branch: the encapsulation
- * kind and the name of the function that encapsulates, or the VNI of a
- * VXLAN header. Null for a branch that ends with no encapsulation.
+ * kind and the name of the function of the last step that adds a header,
+ * or the VNI of a VXLAN header. Null for a branch that ends with no
+ * encapsulation.
  */
 export function tunnelOf(b: Branch): string | null {
   const last = b.steps[b.steps.length - 1];
   if (!last || !encapsulated(last.output.members.length ? last.output : last.input)) return null;
-  const at = b.steps.find((s: TraceStep) => encapsulated(s.output) && !encapsulated(s.input));
+  let at: TraceStep | undefined;
+  for (let i = b.steps.length - 1; i >= 0 && !at; i--) {
+    const s = b.steps[i]!;
+    if (depth(s.output) > depth(s.input)) at = s;
+  }
   if (!at) return null;
   const e = at.output.members.map((m) => encapOf(m.current)[0]).find((x) => x !== undefined)!;
   const kind = ENCAP_NAMES[e.kind] ?? e.kind;
