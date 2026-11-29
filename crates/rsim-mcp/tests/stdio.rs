@@ -334,6 +334,7 @@ fn check_tools_list(r: &Value) {
             "explain_step",
             "list_tables",
             "table_query",
+            "search",
             "list_claims",
             "run_claim",
             "get_topology"
@@ -771,6 +772,7 @@ fn the_argument_down_gives_the_scenario_answer_and_its_layers() {
             "set_query",
             "explain_step",
             "table_query",
+            "search",
             "run_claim",
         ]
         .contains(&t["name"].as_str().unwrap());

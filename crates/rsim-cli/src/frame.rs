@@ -695,10 +695,12 @@ fn parse_prefix(s: &str) -> Option<(u128, u32, u32)> {
     Some((a, len, bits))
 }
 
-/// True if `addr`, an address or an `<address>/<length>`, is inside the
-/// parsed prefix `(network, length, width)`: a prefix is inside when its
-/// length is at least the length of the prefix and its network is in it.
+/// True if `addr`, an address, an `<address>/<length>` or a next hop
+/// `<address>@<interface>`, is inside the parsed prefix `(network, length,
+/// width)`: a prefix is inside when its length is at least the length of
+/// the prefix and its network is in it.
 fn inside(addr: &str, (n, len, bits): (u128, u32, u32)) -> bool {
+    let addr = addr.split_once('@').map_or(addr, |(a, _)| a);
     let Some((a, alen, abits)) = parse_prefix(addr) else {
         return false;
     };
@@ -1323,17 +1325,15 @@ pub fn show(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Page, Stri
     Ok(page_of(frame, proj, &rows[start..], total, end))
 }
 
-/// The page of the matching rows whose column `column`, of type prefix,
-/// holds the longest prefix that contains `address`. An error names a
-/// column that is not a prefix column or an address that is not valid.
-pub fn lpm(
+/// The matching rows of `plan` whose column `column`, of type prefix, holds
+/// the longest prefix that contains `address`, in key order.
+fn longest(
     def: &TableDef,
     frame: &Frame,
-    sel: &Selection,
+    plan: &mut Plan,
     column: &str,
     address: &str,
-) -> Result<Page, String> {
-    let mut plan = plan(def, frame, sel)?;
+) -> Result<Vec<u32>, String> {
     let i = def
         .columns
         .iter()
@@ -1342,7 +1342,6 @@ pub fn lpm(
     let addr = address
         .parse::<IpAddr>()
         .map_err(|_| format!("{address} is not an address"))?;
-    let proj = projection(def, sel)?;
     let col = &frame.columns[i];
     // The length of the prefix of each slot that contains the address.
     let hit = col.containing(addr);
@@ -1355,17 +1354,59 @@ pub fn lpm(
         .filter_map(|r| hit.get(&col.slot(*r as usize)))
         .max()
         .copied();
-    let mut rows: Vec<u32> = match best {
+    Ok(match best {
         Some(b) => rows
             .into_iter()
             .filter(|r| hit.get(&col.slot(*r as usize)) == Some(&b))
             .collect(),
         None => Vec::new(),
-    };
+    })
+}
+
+/// The page of the matching rows whose column `column`, of type prefix,
+/// holds the longest prefix that contains `address`. An error names a
+/// column that is not a prefix column or an address that is not valid.
+pub fn lpm(
+    def: &TableDef,
+    frame: &Frame,
+    sel: &Selection,
+    column: &str,
+    address: &str,
+) -> Result<Page, String> {
+    let mut plan = plan(def, frame, sel)?;
+    let mut rows = longest(def, frame, &mut plan, column, address)?;
+    let proj = projection(def, sel)?;
     let total = rows.len();
     let (start, end) = bounds(sel, total)?;
     plan.order(frame, &mut rows, end);
     Ok(page_of(frame, proj, &rows[start..], total, end))
+}
+
+/// The numbers of the rows that match the filters of `sel`, in key order.
+pub fn matching(def: &TableDef, frame: &Frame, sel: &Selection) -> Result<Vec<u32>, String> {
+    Ok(plan(def, frame, sel)?.rows(frame))
+}
+
+/// The numbers of the rows of the verb `lpm` with no filter, in key order.
+pub fn lpm_matching(
+    def: &TableDef,
+    frame: &Frame,
+    column: &str,
+    address: &str,
+) -> Result<Vec<u32>, String> {
+    let mut plan = plan(def, frame, &Selection::default())?;
+    longest(def, frame, &mut plan, column, address)
+}
+
+/// The rows of the row numbers `rows`, with each column of the table.
+pub fn rows_json(frame: &Frame, rows: &[u32]) -> Vec<Vec<Value>> {
+    rows.iter()
+        .map(|r| {
+            (0..frame.columns.len())
+                .map(|i| frame.value(*r as usize, i))
+                .collect()
+        })
+        .collect()
 }
 
 /// The entries of a count, the most frequent first, then in the order of

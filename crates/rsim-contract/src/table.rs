@@ -873,3 +873,64 @@ pub struct TablesOut {
     pub kind: String,
     pub tables: &'static [TableDef],
 }
+
+/// The number of rows of a search group.
+pub const SEARCH_ROWS: usize = 20;
+
+/// Kind of the search text
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchKind {
+    Address,
+    Prefix,
+    Mac,
+    Device,
+    Text,
+}
+
+/// Filter operation
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchOp {
+    Eq,
+    Contains,
+    InPrefix,
+    Lpm,
+}
+
+/// Search filter
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchFilter {
+    pub column: String,
+    pub op: SearchOp,
+    pub value: String,
+    /// Matching rows
+    pub rows: usize,
+}
+
+/// Search group
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchGroup {
+    pub table: String,
+    /// Filters with a match
+    pub filters: Vec<SearchFilter>,
+    /// Matching rows
+    pub total: usize,
+    pub columns: Vec<String>,
+    /// First rows in key order
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// Search answer
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchOut {
+    pub rsim_json: u32,
+    pub kind: String,
+    pub topology: String,
+    pub twin: TwinJson,
+    /// Search text
+    pub q: String,
+    /// Kind of the text
+    pub text_kind: SearchKind,
+    pub groups: Vec<SearchGroup>,
+}
