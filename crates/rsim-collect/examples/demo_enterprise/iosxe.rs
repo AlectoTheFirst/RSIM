@@ -717,7 +717,6 @@ fn vlans(dev: &Dev) -> String {
 /// prefixes of its accepted table.
 fn bgp_summary(e: &Estate, t: &Tables, d: usize) -> String {
     let dev = &e.devs[d];
-    let owners = super::bgp::owners(e);
     let Some(bgp) = &dev.bgp else {
         return "% BGP not active\n".to_string();
     };
@@ -727,7 +726,7 @@ fn bgp_summary(e: &Estate, t: &Tables, d: usize) -> String {
     );
     for n in &bgp.neighbors {
         if n.up {
-            let count = super::bgp::tables(e, t, &owners, d, n).accepted.len();
+            let count = super::bgp::tables(e, t, d, n).accepted.len();
             let _ = writeln!(
                 s,
                 "{:<15} 4 {:>12}   58211   58190       14    0    0 5w6d {count:>12}",

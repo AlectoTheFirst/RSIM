@@ -71,6 +71,11 @@ router static
    0.0.0.0/0 10.255.2.1
   !
  !
+ vrf default
+  address-family ipv4 unicast
+   0.0.0.0/0 10.26.0.3
+  !
+ !
 !
 router ospf CORE
  router-id 10.27.0.2
@@ -109,7 +114,8 @@ router bgp 65020
  default-information originate
  address-family ipv4 unicast
   redistribute connected
-  redistribute ospf CORE
+  redistribute ospf CORE match internal
+  redistribute static
  !
  neighbor 10.27.0.1
   remote-as 65020

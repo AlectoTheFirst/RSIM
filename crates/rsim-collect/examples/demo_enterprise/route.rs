@@ -1,6 +1,7 @@
 //! The state of the demo estate that the devices learn: the route tables
-//! from the shortest paths over the routing adjacencies and the tunnels of
-//! the fabrics, the ARP tables, the MAC tables and the spanning tree.
+//! from the connected and static routes, the OSPF calculation and the BGP
+//! calculation of `bgpsim.rs`, the ARP tables, the MAC tables and the
+//! spanning tree.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::Ipv4Addr;
@@ -26,7 +27,7 @@ pub struct Path {
     pub vxlan: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
     pub vrf: String,
     pub prefix: (Ipv4Addr, u8),
@@ -68,102 +69,7 @@ pub struct Tables {
     pub macs: Vec<Vec<MacEntry>>,
     pub stp: Vec<BTreeMap<u16, Vec<StpPort>>>,
     pub redistributed: super::ospf::Redistributed,
-}
-
-type Node = (usize, String);
-
-struct Edge {
-    to: Node,
-    cost: u32,
-    kind: Kind,
-    path: Path,
-}
-
-fn kind(p: Proto) -> Kind {
-    match p {
-        Proto::Ospf => Kind::Ospf,
-        Proto::Ebgp => Kind::Ebgp,
-    }
-}
-
-/// The routing adjacencies: the interfaces with a routing cost in one
-/// subnet, and the tunnels between the leaf pairs of a fabric in the
-/// tenant VRF.
-fn edges(e: &Estate) -> BTreeMap<Node, Vec<Edge>> {
-    let mut out: BTreeMap<Node, Vec<Edge>> = BTreeMap::new();
-    let mut segments: BTreeMap<(Ipv4Addr, u8), Vec<(usize, &Iface)>> = BTreeMap::new();
-    for (d, dev) in e.devs.iter().enumerate() {
-        for i in &dev.ifaces {
-            if let (Some((a, l)), Some(_)) = (i.addr, i.routing) {
-                segments.entry((network(a, l), l)).or_default().push((d, i));
-            }
-        }
-    }
-    for members in segments.values() {
-        for (a, ia) in members {
-            for (b, ib) in members {
-                if a == b {
-                    continue;
-                }
-                let (cost, proto) = ia.routing.expect("a routing interface");
-                out.entry((*a, ia.vrf.clone())).or_default().push(Edge {
-                    to: (*b, ib.vrf.clone()),
-                    cost,
-                    kind: kind(proto),
-                    path: Path {
-                        next_hop: ib.addr.map(|x| x.0),
-                        iface: Some(ia.name.clone()),
-                        vxlan: None,
-                    },
-                });
-            }
-        }
-    }
-    for (a, da) in e.devs.iter().enumerate() {
-        let Some((vrf, vni, _)) = &da.l3vni else {
-            continue;
-        };
-        for (b, db) in e.devs.iter().enumerate() {
-            if db.site != da.site || db.l3vni.is_none() || db.vtep == da.vtep {
-                continue;
-            }
-            out.entry((a, vrf.clone())).or_default().push(Edge {
-                to: (b, vrf.clone()),
-                cost: 10,
-                kind: Kind::Ibgp,
-                path: Path {
-                    next_hop: db.vtep,
-                    iface: None,
-                    vxlan: Some(*vni),
-                },
-            });
-        }
-    }
-    out
-}
-
-/// The prefixes that each node gives to the others: its connected subnets
-/// and, on the internet edge, the default route.
-fn owned(e: &Estate) -> BTreeMap<(Ipv4Addr, u8), BTreeSet<Node>> {
-    let mut out: BTreeMap<(Ipv4Addr, u8), BTreeSet<Node>> = BTreeMap::new();
-    for (d, dev) in e.devs.iter().enumerate() {
-        for i in &dev.ifaces {
-            if i.mode == Mode::Mgmt {
-                continue;
-            }
-            for (a, l) in i.addr.iter().chain(i.secondary.iter()) {
-                out.entry((network(*a, *l), *l))
-                    .or_default()
-                    .insert((d, i.vrf.clone()));
-            }
-        }
-        if dev.role == Role::Inet {
-            out.entry((ip(0, 0, 0, 0), 0))
-                .or_default()
-                .insert((d, "default".to_string()));
-        }
-    }
-    out
+    pub bgp: super::bgpsim::Bgp,
 }
 
 /// The connected and local routes of a device, and its static routes.
@@ -241,104 +147,58 @@ fn distance(k: Kind) -> u8 {
     }
 }
 
-/// The route tables of all devices from the shortest paths over the routing
-/// adjacencies, with the kind of the first edge of each path.
-fn shortest(e: &Estate) -> Vec<Vec<Route>> {
-    let edges = edges(e);
-    let owned = owned(e);
-    let mut reverse: BTreeMap<Node, Vec<(Node, u32)>> = BTreeMap::new();
-    for (from, list) in &edges {
-        for x in list {
-            reverse
-                .entry(x.to.clone())
-                .or_default()
-                .push((from.clone(), x.cost));
-        }
+/// The routes of `own`, `ospf` and `bgp` that a route table installs: the
+/// routes of the lowest distance of each prefix.
+fn install(own: &[Route], ospf: &[Route], bgp: &[Route]) -> Vec<Route> {
+    let all: Vec<&Route> = own.iter().chain(ospf).chain(bgp).collect();
+    let mut low: BTreeMap<(&str, (Ipv4Addr, u8)), u8> = BTreeMap::new();
+    for r in &all {
+        let k = (r.vrf.as_str(), r.prefix);
+        let d = distance(r.kind);
+        low.entry(k).and_modify(|x| *x = (*x).min(d)).or_insert(d);
     }
-    let mut out: Vec<Vec<Route>> = (0..e.devs.len()).map(|d| own_routes(e, d)).collect();
-    for (prefix, owners) in &owned {
-        // The distance of each node to the nearest owner.
-        let mut dist: BTreeMap<Node, u32> = owners.iter().map(|o| (o.clone(), 0)).collect();
-        let mut queue: BTreeSet<(u32, Node)> = owners.iter().map(|o| (0, o.clone())).collect();
-        while let Some((c, n)) = queue.pop_first() {
-            if dist.get(&n).is_some_and(|x| *x < c) {
-                continue;
-            }
-            for (m, w) in reverse.get(&n).into_iter().flatten() {
-                let nc = c + w;
-                if dist.get(m).is_none_or(|x| nc < *x) {
-                    dist.insert(m.clone(), nc);
-                    queue.insert((nc, m.clone()));
-                }
-            }
-        }
-        for (n, c) in &dist {
-            if *c == 0 {
-                continue;
-            }
-            let mut paths: Vec<(Kind, Path)> = edges
-                .get(n)
-                .into_iter()
-                .flatten()
-                .filter(|x| dist.get(&x.to).is_some_and(|m| m + x.cost == *c))
-                .map(|x| (x.kind, x.path.clone()))
-                .collect();
-            paths.sort();
-            paths.dedup();
-            let Some(k) = paths.first().map(|p| p.0) else {
-                continue;
-            };
-            out[n.0].push(Route {
-                vrf: n.1.clone(),
-                prefix: *prefix,
-                kind: k,
-                external: false,
-                metric: *c,
-                paths: paths
-                    .into_iter()
-                    .filter(|p| p.0 == k)
-                    .map(|p| p.1)
-                    .collect(),
-            });
-        }
-    }
+    let mut out: Vec<Route> = all
+        .into_iter()
+        .filter(|r| low[&(r.vrf.as_str(), r.prefix)] == distance(r.kind))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        (&a.vrf, a.prefix.0, a.prefix.1, a.kind).cmp(&(&b.vrf, b.prefix.0, b.prefix.1, b.kind))
+    });
     out
 }
 
-/// The route tables of all devices, and the prefixes that each router
-/// redistributes from BGP into OSPF.
-fn ribs(e: &Estate) -> (Vec<Vec<Route>>, super::ospf::Redistributed) {
-    let mut out = shortest(e);
-    let redistributed = super::ospf::redistributed(e, &out);
-    // A route of the OSPF calculation over the database of an OSPF router
-    // replaces the routes of its prefix, unless a route has a lower distance.
-    // An OSPF route of the default VRF to a prefix that the calculation does
-    // not give is left out.
-    for (d, rib) in out.iter_mut().enumerate() {
-        let Some(computed) = super::ospf::routes(e, d, e.devs[d].os, &redistributed) else {
-            continue;
-        };
-        let given: BTreeSet<(Ipv4Addr, u8)> = computed.iter().map(|c| c.prefix).collect();
-        rib.retain(|r| !(r.vrf == "default" && r.kind == Kind::Ospf && !given.contains(&r.prefix)));
-        for c in computed {
-            let held = rib
-                .iter()
-                .filter(|r| r.vrf == "default" && r.prefix == c.prefix)
-                .map(|r| distance(r.kind))
-                .min();
-            if held.is_some_and(|h| h < distance(Kind::Ospf)) {
-                continue;
-            }
-            rib.retain(|r| !(r.vrf == "default" && r.prefix == c.prefix));
-            rib.push(c);
+/// The route tables of all devices, the prefixes that each router
+/// redistributes from BGP into OSPF, and the BGP state. Each round runs the
+/// OSPF calculation with the BGP routes of the round before and the BGP
+/// calculation with the installed routes of the round before, until the
+/// route tables do not change.
+fn ribs(
+    e: &Estate,
+) -> (
+    Vec<Vec<Route>>,
+    super::ospf::Redistributed,
+    super::bgpsim::Bgp,
+) {
+    let n = e.devs.len();
+    let own: Vec<Vec<Route>> = (0..n).map(|d| own_routes(e, d)).collect();
+    let mut rib = own.clone();
+    for _ in 0..20 {
+        let redistributed = super::ospf::redistributed(e, &rib);
+        let ospf: Vec<Vec<Route>> = (0..n)
+            .map(|d| super::ospf::routes(e, d, e.devs[d].os, &redistributed).unwrap_or_default())
+            .collect();
+        let igp: Vec<Vec<Route>> = (0..n).map(|d| install(&own[d], &ospf[d], &[])).collect();
+        let bgp = super::bgpsim::run(e, &igp, &rib);
+        let next: Vec<Vec<Route>> = (0..n)
+            .map(|d| install(&own[d], &ospf[d], &bgp.routes(e, d)))
+            .collect();
+        if next == rib {
+            return (next, redistributed, bgp);
         }
+        rib = next;
     }
-    for r in &mut out {
-        r.sort_by(|a, b| {
-            (&a.vrf, a.prefix.0, a.prefix.1, a.kind).cmp(&(&b.vrf, b.prefix.0, b.prefix.1, b.kind))
-        });
-    }
-    (out, redistributed)
+    panic!("the route tables of the demo do not converge");
 }
 
 /// The layer 2 port of a port: the port channel of a member.
@@ -655,10 +515,11 @@ fn arp(e: &Estate) -> Vec<Vec<Arp>> {
 }
 
 pub fn tables(e: &Estate) -> Tables {
-    let (ribs, redistributed) = ribs(e);
+    let (ribs, redistributed, bgp) = ribs(e);
     Tables {
         ribs,
         redistributed,
+        bgp,
         arp: arp(e),
         macs: macs(e),
         stp: stp(e),
@@ -678,18 +539,6 @@ mod tests {
             .and_then(|i| i.addr)
             .unwrap_or_else(|| panic!("{name}: no Loopback0"))
             .0
-    }
-
-    /// The default-VRF prefixes of each device.
-    fn prefixes(ribs: &[Vec<Route>]) -> Vec<BTreeSet<(Ipv4Addr, u8)>> {
-        ribs.iter()
-            .map(|rib| {
-                rib.iter()
-                    .filter(|r| r.vrf == "default")
-                    .map(|r| r.prefix)
-                    .collect()
-            })
-            .collect()
     }
 
     #[test]
@@ -725,19 +574,6 @@ mod tests {
                     e.devs[d].name,
                     r.prefix
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn the_ospf_calculation_leaves_no_prefix_of_the_default_vrf_out() {
-        for cycle in 1..=super::super::CYCLES {
-            let e = super::super::build::estate(cycle);
-            let before = prefixes(&shortest(&e));
-            let after = prefixes(&ribs(&e).0);
-            for (d, (b, a)) in before.iter().zip(&after).enumerate() {
-                let lost: Vec<_> = b.difference(a).collect();
-                assert!(lost.is_empty(), "{}: {lost:?}", e.devs[d].name);
             }
         }
     }
