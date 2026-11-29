@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 
 use bgp_common::*;
 use rsim_routing::Platform;
-use rsim_routing::bgp::converge::{NOT_CHECKED, NOT_SAFE};
-use rsim_routing::bgp::{Asn, BgpResult, Convergence, Event, Reason, RouteState};
+use rsim_routing::bgp::converge::{NOT_CHECKED, NOT_SAFE, compute_with_limit};
+use rsim_routing::bgp::{Asn, BgpResult, Convergence, Event, Method, Reason, RouteState};
 
 fn spp(perm: &[&[&[usize]]]) -> Spp {
     let mut p = vec![Vec::new()];
@@ -619,6 +619,49 @@ fn a_med_cycle_with_no_deterministic_med_has_one_outcome_for_each_order_winner()
     assert!(matches!(
         state(&r, "r1", SPP_PREFIX),
         Some(RouteState::Unknown(u)) if u.reason == Reason::MultipleStableOutcomes
+    ));
+    assert!(r.affected.contains(&key(SPP_PREFIX)));
+}
+
+#[test]
+fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
+    let lab = med_cycle(None);
+    let full = lab.run();
+    assert!(
+        full.groups[0]
+            .parts
+            .iter()
+            .any(|p| p.method == Method::CompleteSearch && p.steps > 1),
+        "{:?}",
+        full.groups[0].parts
+    );
+
+    let r = compute_with_limit(&lab.input, &lab.igp, 1).unwrap();
+    let Convergence::Unknown { reason } = only_group(&r) else {
+        panic!("{:?}", r.groups[0].convergence);
+    };
+    let limited: Vec<_> = r.groups[0]
+        .parts
+        .iter()
+        .filter(|p| p.method == Method::StepLimit)
+        .collect();
+    assert_eq!(limited.len(), 1, "{:?}", r.groups[0].parts);
+    let part = limited[0];
+    assert_eq!(part.steps, 1);
+    let text = format!(
+        "the search of the component of {} variables with the prefixes {SPP_PREFIX} ends at the \
+         limit of 1 steps after 1 steps, the uniqueness check stops at r1 in vrf default for \
+         {SPP_PREFIX}: the igp cost decides between the paths with the next hops 198.51.100.1 \
+         and 198.51.100.2, the check of the collected state stops: r1 in vrf default for \
+         {SPP_PREFIX}: a tie with no collected selection",
+        part.variables
+    );
+    assert_eq!(reason.reason, Reason::ConvergenceNotDetermined);
+    assert_eq!(reason.details, BTreeSet::from([text.clone()]));
+    assert!(matches!(
+        state(&r, "r1", SPP_PREFIX),
+        Some(RouteState::Unknown(u))
+            if u.reason == Reason::ConvergenceNotDetermined && u.details.contains(&text)
     ));
     assert!(r.affected.contains(&key(SPP_PREFIX)));
 }

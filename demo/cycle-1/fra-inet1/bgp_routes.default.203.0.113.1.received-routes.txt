@@ -7,7 +7,7 @@ Origin codes: i - IGP, e - EGP, ? - incomplete
 RPKI validation codes: V valid, I invalid, N Not found
 
      Network          Next Hop            Metric LocPrf Weight Path
- *   0.0.0.0          203.0.113.1              0             0 64496 i
- *   192.0.2.0        203.0.113.1              0             0 64496 i
+ *   0.0.0.0          203.0.113.1                            0 64496 i
+ *   192.0.2.0        203.0.113.1                            0 64496 i
 
 Total number of prefixes 2 

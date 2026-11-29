@@ -11,7 +11,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, RecordBatch};
 use rsim_contract::table::{
-    self, Selection, SummarizeOut, TableDef, TableDiffOut, TableOut, TablesOut, UniqueOut,
+    self, ColumnType, SEARCH_ROWS, SearchFilter, SearchGroup, SearchKind, SearchOp, SearchOut,
+    Selection, SummarizeOut, TableDef, TableDiffOut, TableOut, TablesOut, UniqueOut,
 };
 use rsim_core::{FunctionId, SourceSpan};
 use rsim_functions::{
@@ -1020,6 +1021,205 @@ pub fn summarize(
         table: d.name.to_string(),
         total,
         columns,
+    })
+}
+
+/// The semantic types of the columns that a search of text compares.
+const TEXT_SEMANTICS: &[&str] = &[
+    "device",
+    "name",
+    "function",
+    "endpoint",
+    "host",
+    "interface",
+    "vrf",
+    "policy",
+    "serial",
+];
+
+/// The prefixes of a search text that set its kind.
+const SEARCH_PREFIXES: &[(&str, SearchKind)] = &[
+    ("ip:", SearchKind::Address),
+    ("prefix:", SearchKind::Prefix),
+    ("mac:", SearchKind::Mac),
+    ("device:", SearchKind::Device),
+    ("text:", SearchKind::Text),
+];
+
+/// The kind of a search text and the value of its filters: the canonical
+/// address, the prefix `<address>/<length>`, the MAC address in lower case
+/// with colons, or the text. A prefix of [`SEARCH_PREFIXES`] sets the kind.
+fn search_kind(q: &str) -> Result<(SearchKind, String), QueryError> {
+    let invalid = |d: String| QueryError::new(ErrorCode::InvalidQuery, d);
+    let address = |s: &str| s.parse::<IpAddr>().ok().map(|a| a.to_string());
+    let prefix = |s: &str| {
+        let (a, l) = s.split_once('/')?;
+        let a = a.parse::<IpAddr>().ok()?;
+        let width = if a.is_ipv4() { 32 } else { 128 };
+        let l = l.parse::<u8>().ok().filter(|l| *l <= width)?;
+        Some(format!("{a}/{l}"))
+    };
+    let mac = |s: &str| crate::query::parse_mac(s).ok().map(|m| format!("{m:?}"));
+    let q = q.trim();
+    let forced = SEARCH_PREFIXES
+        .iter()
+        .find_map(|(p, k)| q.strip_prefix(p).map(|rest| (*k, rest.trim())));
+    let text = forced.map_or(q, |(_, rest)| rest);
+    if text.is_empty() {
+        return Err(invalid("the search text is empty".into()));
+    }
+    match forced.map(|(k, _)| k) {
+        Some(SearchKind::Address) => address(text)
+            .map(|v| (SearchKind::Address, v))
+            .ok_or_else(|| invalid(format!("{text} is not an address"))),
+        Some(SearchKind::Prefix) => prefix(text)
+            .map(|v| (SearchKind::Prefix, v))
+            .ok_or_else(|| invalid(format!("{text} is not a prefix <address>/<length>"))),
+        Some(SearchKind::Mac) => mac(text)
+            .map(|v| (SearchKind::Mac, v))
+            .ok_or_else(|| invalid(format!("{text} is not a MAC address"))),
+        Some(k) => Ok((k, text.to_string())),
+        None => Ok(address(text)
+            .map(|v| (SearchKind::Address, v))
+            .or_else(|| prefix(text).map(|v| (SearchKind::Prefix, v)))
+            .or_else(|| mac(text).map(|v| (SearchKind::Mac, v)))
+            .unwrap_or_else(|| (SearchKind::Text, text.to_string()))),
+    }
+}
+
+/// The filters of a search on the columns of a table: the column, the op
+/// and the value. A next hop of an address is `in_prefix` of the address
+/// with its full length. A text compares with `contains` when `contains`
+/// is true, else with the equal value.
+fn search_filters(
+    def: &TableDef,
+    kind: SearchKind,
+    value: &str,
+    contains: bool,
+) -> Vec<(&'static str, SearchOp, String)> {
+    let text_op = if contains {
+        SearchOp::Contains
+    } else {
+        SearchOp::Eq
+    };
+    let mut out = Vec::new();
+    for c in def.columns {
+        let s = c.semantic;
+        let filter = match kind {
+            SearchKind::Address => match s {
+                "address" => Some((SearchOp::Eq, value.to_string())),
+                "next_hop" => {
+                    let width = if value.contains(':') { 128 } else { 32 };
+                    Some((SearchOp::InPrefix, format!("{value}/{width}")))
+                }
+                "prefix"
+                    if c.kind == ColumnType::Prefix && ["fib", "routes"].contains(&def.name) =>
+                {
+                    Some((SearchOp::Lpm, value.to_string()))
+                }
+                _ => None,
+            },
+            SearchKind::Prefix => ["address", "next_hop", "prefix"]
+                .contains(&s)
+                .then(|| (SearchOp::InPrefix, value.to_string())),
+            SearchKind::Mac => (s == "mac").then(|| (SearchOp::Eq, value.to_string())),
+            SearchKind::Device => (s == "device").then(|| (text_op, value.to_string())),
+            SearchKind::Text => TEXT_SEMANTICS
+                .contains(&s)
+                .then(|| (text_op, value.to_string())),
+        };
+        if let Some((op, v)) = filter {
+            out.push((c.name, op, v));
+        }
+    }
+    out
+}
+
+/// The groups of a search: one for each table with a matching row, in the
+/// order of the catalog, with the filters that match and the first
+/// [`SEARCH_ROWS`] rows in key order.
+fn search_groups(
+    t: &Loaded,
+    kind: SearchKind,
+    value: &str,
+    contains: bool,
+) -> Result<Vec<SearchGroup>, QueryError> {
+    let mut groups = Vec::new();
+    for d in table::TABLES {
+        let filters = search_filters(d, kind, value, contains);
+        if filters.is_empty() {
+            continue;
+        }
+        let f = frame(t, d)?;
+        if f.is_empty() {
+            continue;
+        }
+        let mut all: Vec<u32> = Vec::new();
+        let mut matched = Vec::new();
+        for (column, op, v) in filters {
+            let rows = if op == SearchOp::Lpm {
+                frame::lpm_matching(d, f, column, &v)
+            } else {
+                let mut sel = Selection::default();
+                match op {
+                    SearchOp::Eq => {
+                        sel.filters.insert(column.to_string(), vec![v.clone()]);
+                    }
+                    SearchOp::Contains => {
+                        sel.typed.insert(format!("{column}.contains"), v.clone());
+                    }
+                    _ => {
+                        sel.typed.insert(format!("{column}.in_prefix"), v.clone());
+                    }
+                }
+                frame::matching(d, f, &sel)
+            }
+            .map_err(|e| QueryError::new(ErrorCode::Internal, e))?;
+            if rows.is_empty() {
+                continue;
+            }
+            matched.push(SearchFilter {
+                column: column.to_string(),
+                op,
+                value: v,
+                rows: rows.len(),
+            });
+            all.extend(rows);
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        all.sort_unstable();
+        all.dedup();
+        groups.push(SearchGroup {
+            table: d.name.to_string(),
+            filters: matched,
+            total: all.len(),
+            columns: d.columns.iter().map(|c| c.name.to_string()).collect(),
+            rows: frame::rows_json(f, &all[..all.len().min(SEARCH_ROWS)]),
+        });
+    }
+    Ok(groups)
+}
+
+/// The search of all tables of a twin. The kind of the text decides the
+/// columns and the filters. A text of the kind `device` or `text` compares
+/// with the equal value, and with `contains` when no table has an equal
+/// value.
+pub fn search(topology: &str, t: &Loaded, q: &str) -> Result<SearchOut, QueryError> {
+    let (kind, value) = search_kind(q)?;
+    let mut groups = search_groups(t, kind, &value, false)?;
+    if groups.is_empty() && matches!(kind, SearchKind::Device | SearchKind::Text) {
+        groups = search_groups(t, kind, &value, true)?;
+    }
+    Ok(SearchOut {
+        rsim_json: VERSION,
+        kind: "search".into(),
+        topology: topology.to_string(),
+        twin: t.identity.clone(),
+        q: q.trim().to_string(),
+        text_kind: kind,
+        groups,
     })
 }
 

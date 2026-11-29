@@ -2,6 +2,7 @@
 //! each cycle, in the layout that `rsim_collect::demo` reads.
 
 pub mod bgp;
+pub mod bgpsim;
 pub mod build;
 pub mod iosxe;
 pub mod iosxr;
@@ -94,20 +95,19 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
         files.insert(f, text.into_bytes());
     }
     if let Some(b) = &dev.bgp {
-        let owners = bgp::owners(e);
         for n in &b.neighbors {
-            let tables = bgp::tables(e, t, &owners, d, n);
+            let tables = bgp::tables(e, t, d, n);
             for (i, paths) in tables.all().into_iter().enumerate() {
                 let dir = rsim_collect::bgp::DIRECTIONS[i];
                 let (command, text, ext) = match dev.os {
                     Os::Nxos => (
                         rsim_collect::nxos::bgp_route_command(&n.vrf, n.addr, i),
-                        bgp::nxos(&n.vrf, i, paths),
+                        bgp::nxos(&n.vrf, paths),
                         "json",
                     ),
                     Os::Iosxe => (
                         rsim_collect::iosxe::bgp_route_command(&n.vrf, n.addr, i),
-                        bgp::iosxe(dev, i, paths),
+                        bgp::iosxe(dev, paths),
                         "txt",
                     ),
                     Os::Iosxr => (
