@@ -265,7 +265,19 @@ impl App {
                     } else {
                         Style::new().fg(t.ink)
                     };
-                    cells.push(value_cell(v, reason, style, &t));
+                    let result = d.results.is_some() && d.columns[i] == "Result";
+                    match serde_json::from_value::<ClaimResult>(v.clone()) {
+                        Ok(r) if result => {
+                            let (text, own) = result_cell(r, &t);
+                            let style = if l.change.is_none() {
+                                muted
+                            } else {
+                                own.add_modifier(style.add_modifier)
+                            };
+                            cells.push((text, style));
+                        }
+                        _ => cells.push(value_cell(v, reason, style, &t)),
+                    }
                 }
                 Row::Cells(cells)
             })
