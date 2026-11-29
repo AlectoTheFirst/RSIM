@@ -1,0 +1,132 @@
+//! The table catalog of `GET /v1/tables` and the twin list of
+//! `GET /v1/twins`, read into owned types.
+
+use rsim_contract::table::ColumnType;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The answer of `GET /v1/tables`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Catalog {
+    pub tables: Vec<TableEntry>,
+}
+
+/// One table of the catalog.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TableEntry {
+    pub name: String,
+    pub description: String,
+    pub key: Vec<String>,
+    pub columns: Vec<ColumnEntry>,
+    pub verbs: Vec<String>,
+    pub needs: String,
+}
+
+/// One column of a table.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ColumnEntry {
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "type")]
+    pub kind: ColumnType,
+    pub semantic: String,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub refers_to: Option<(String, String)>,
+}
+
+impl Catalog {
+    pub fn table(&self, name: &str) -> Option<&TableEntry> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+
+    /// The tables with a column `device` of the semantic type `device`,
+    /// other than `devices`, in the order of the catalog.
+    pub fn device_tables(&self) -> Vec<&TableEntry> {
+        self.tables
+            .iter()
+            .filter(|t| t.name != "devices")
+            .filter(|t| {
+                t.columns
+                    .iter()
+                    .any(|c| c.name == "device" && c.semantic == "device")
+            })
+            .collect()
+    }
+}
+
+impl TableEntry {
+    pub fn column(&self, name: &str) -> Option<&ColumnEntry> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+}
+
+/// The answer of `GET /v1/twins`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TwinList {
+    pub twins: Vec<TwinEntry>,
+}
+
+/// One twin of the list. The entry `store` has the snapshot names of the
+/// store.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TwinEntry {
+    pub id: String,
+    #[serde(default)]
+    pub held: Option<String>,
+    #[serde(default)]
+    pub previous: Option<String>,
+    #[serde(default)]
+    pub newest: Option<String>,
+    #[serde(default)]
+    pub loading: Option<String>,
+    #[serde(default)]
+    pub reload_error: Option<Value>,
+}
+
+impl TwinList {
+    pub fn entry(&self, id: &str) -> Option<&TwinEntry> {
+        self.twins.iter().find(|t| t.id == id)
+    }
+
+    /// The twin that a view pins for the name `id`: the snapshot name of
+    /// `held` for `store`, else `id`. `None` if the store has no held
+    /// snapshot.
+    pub fn pin(&self, id: &str) -> Option<String> {
+        if id != "store" {
+            return Some(id.to_string());
+        }
+        self.entry("store").and_then(|s| s.held.clone())
+    }
+
+    /// The held snapshot of the store if it is newer than the snapshot
+    /// `pinned`. Snapshot names compare as text.
+    pub fn newer_than(&self, pinned: &str) -> Option<String> {
+        if !pinned.starts_with("snapshot-") {
+            return None;
+        }
+        self.entry("store")
+            .and_then(|s| s.held.clone())
+            .filter(|h| h.as_str() > pinned)
+    }
+
+    /// The twin of the start: `store` if the list has it, else the first
+    /// twin.
+    pub fn first(&self) -> Option<String> {
+        self.entry("store")
+            .map(|t| t.id.clone())
+            .or_else(|| self.twins.first().map(|t| t.id.clone()))
+    }
+
+    /// The detail of the reload error of the store.
+    pub fn reload_error(&self) -> Option<String> {
+        let e = self.entry("store")?.reload_error.as_ref()?;
+        Some(
+            e.get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("reload error")
+                .to_string(),
+        )
+    }
+}

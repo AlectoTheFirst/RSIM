@@ -1,0 +1,421 @@
+//! The commands of the command line in the syntax of the `rsim` CLI with no
+//! twin argument: `tables`, `twins`, `twin <id>`, `quit`, and
+//! `[<table>] <verb> [flags]` with the verbs `show`, `summarize`, `unique`,
+//! `top`, `lpm`, `describe` and `export`.
+
+use crate::catalog::{Catalog, TableEntry};
+
+/// The selection of a table request: the filters in their order, the
+/// columns, the sort order and the page size.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sel {
+    /// `(<column>, <values>)` and `(<column>.<op>, <value>)`.
+    pub filters: Vec<(String, String)>,
+    pub columns: Option<Vec<String>>,
+    pub sort: Option<Vec<String>>,
+    pub limit: Option<usize>,
+}
+
+impl Sel {
+    /// The selection with only filters.
+    pub fn filtered(filters: Vec<(String, String)>) -> Sel {
+        Sel {
+            filters,
+            ..Sel::default()
+        }
+    }
+
+    /// The query parameters of the filters.
+    pub fn filter_query(&self) -> Vec<(String, String)> {
+        self.filters.clone()
+    }
+
+    /// The query parameters of the route `rows`: the filters, `columns`,
+    /// `sort` and `limit`.
+    pub fn query(&self) -> Vec<(String, String)> {
+        let mut q = self.filter_query();
+        if let Some(c) = &self.columns {
+            q.push(("columns".into(), c.join(",")));
+        }
+        if let Some(s) = &self.sort {
+            q.push(("sort".into(), s.join(",")));
+        }
+        if let Some(l) = self.limit {
+            q.push(("limit".into(), l.to_string()));
+        }
+        q
+    }
+
+    /// The flags of the selection in the syntax of the command line.
+    pub fn flags(&self) -> String {
+        let mut out: Vec<String> = self
+            .filters
+            .iter()
+            .map(|(k, v)| format!("--{k} {}", quoted(v)))
+            .collect();
+        if let Some(c) = &self.columns {
+            out.push(format!("--columns {}", c.join(",")));
+        }
+        if let Some(s) = &self.sort {
+            out.push(format!("--sort {}", s.join(",")));
+        }
+        if let Some(l) = self.limit {
+            out.push(format!("--limit {l}"));
+        }
+        out.join(" ")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Sel::default()
+    }
+}
+
+fn quoted(v: &str) -> String {
+    if v.is_empty() || v.contains(char::is_whitespace) {
+        format!("\"{v}\"")
+    } else {
+        v.to_string()
+    }
+}
+
+/// The form of a table view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Form {
+    Show,
+    Summarize,
+    Unique {
+        columns: Vec<String>,
+    },
+    Top {
+        column: String,
+        count: Option<usize>,
+        ascending: bool,
+    },
+    Lpm {
+        address: String,
+        column: Option<String>,
+    },
+    Describe,
+}
+
+impl Form {
+    /// The verb of the form in the CLI.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Form::Show => "show",
+            Form::Summarize => "summarize",
+            Form::Unique { .. } => "unique",
+            Form::Top { .. } => "top",
+            Form::Lpm { .. } => "lpm",
+            Form::Describe => "describe",
+        }
+    }
+
+    /// The route of the form under `.../tables/{table}/`, or `None` for
+    /// `describe`, which the catalog gives.
+    pub fn route(&self) -> Option<&'static str> {
+        match self {
+            Form::Show => Some("rows"),
+            Form::Summarize => Some("summary"),
+            Form::Unique { .. } => Some("unique"),
+            Form::Top { .. } => Some("top"),
+            Form::Lpm { .. } => Some("lpm"),
+            Form::Describe => None,
+        }
+    }
+
+    /// The query parameters of the form, with the selection `sel`.
+    pub fn query(&self, sel: &Sel) -> Vec<(String, String)> {
+        let mut q = sel.filter_query();
+        match self {
+            Form::Show => q = sel.query(),
+            Form::Summarize | Form::Describe => {}
+            Form::Unique { columns } => q.push(("columns".into(), columns.join(","))),
+            Form::Top {
+                column,
+                count,
+                ascending,
+            } => {
+                q.push(("column".into(), column.clone()));
+                if let Some(c) = count {
+                    q.push(("count".into(), c.to_string()));
+                }
+                if *ascending {
+                    q.push(("ascending".into(), "true".into()));
+                }
+            }
+            Form::Lpm { address, column } => {
+                q.push(("address".into(), address.clone()));
+                if let Some(c) = column {
+                    q.push(("column".into(), c.clone()));
+                }
+            }
+        }
+        q
+    }
+
+    /// The command text of the form and a selection.
+    pub fn text(&self, sel: &Sel) -> String {
+        let mut words = vec![self.verb().to_string()];
+        match self {
+            Form::Unique { columns } => words.push(format!("--columns {}", columns.join(","))),
+            Form::Top {
+                column,
+                count,
+                ascending,
+            } => {
+                words.push(format!("--column {column}"));
+                if let Some(c) = count {
+                    words.push(format!("--count {c}"));
+                }
+                if *ascending {
+                    words.push("--ascending".into());
+                }
+            }
+            Form::Lpm { address, column } => {
+                words.push(address.clone());
+                if let Some(c) = column {
+                    words.push(format!("--column {c}"));
+                }
+            }
+            _ => {}
+        }
+        let flags = match self {
+            Form::Show => sel.flags(),
+            _ => Sel::filtered(sel.filters.clone()).flags(),
+        };
+        if !flags.is_empty() {
+            words.push(flags);
+        }
+        words.join(" ")
+    }
+}
+
+/// The file format of an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Csv,
+    Parquet,
+}
+
+impl Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Format::Csv => "csv",
+            Format::Parquet => "parquet",
+        }
+    }
+}
+
+/// A command of the command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Tables,
+    Twins,
+    Twin(String),
+    Quit,
+    /// A form of a table.
+    View {
+        table: String,
+        form: Form,
+        sel: Sel,
+    },
+    /// An export of a table.
+    Export {
+        table: String,
+        sel: Sel,
+        format: Format,
+        to: String,
+    },
+}
+
+/// The words of a text. A pair of `"` holds a word with spaces.
+pub fn words(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    for ch in text.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if quoted {
+        return Err("a \" has no closing \"".into());
+    }
+    if in_word {
+        out.push(word);
+    }
+    Ok(out)
+}
+
+fn list(v: &str) -> Vec<String> {
+    v.split(',').map(str::to_string).collect()
+}
+
+fn check_columns(t: &TableEntry, names: &[String]) -> Result<(), String> {
+    for n in names {
+        let n = n.strip_prefix('-').unwrap_or(n);
+        if t.column(n).is_none() {
+            return Err(format!("{} has no column {n}", t.name));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a command. A command with no table name applies to the table
+/// `current`.
+pub fn parse(text: &str, catalog: &Catalog, current: Option<&str>) -> Result<Command, String> {
+    let w = words(text)?;
+    let Some(first) = w.first() else {
+        return Err("the command is empty".into());
+    };
+    match (first.as_str(), w.len()) {
+        ("tables", 1) => return Ok(Command::Tables),
+        ("twins", 1) => return Ok(Command::Twins),
+        ("quit", 1) => return Ok(Command::Quit),
+        ("twin", 2) => return Ok(Command::Twin(w[1].clone())),
+        _ => {}
+    }
+    let (table, rest) = match catalog.table(first) {
+        Some(t) => (t, &w[1..]),
+        None => {
+            let name = current.ok_or_else(|| format!("{first} is not a command or a table"))?;
+            let t = catalog
+                .table(name)
+                .ok_or_else(|| format!("{name} is not a table"))?;
+            (t, &w[..])
+        }
+    };
+    let (verb, args) = match rest.split_first() {
+        Some((v, a)) => (v.as_str(), a),
+        None => ("show", rest),
+    };
+    let verbs = [
+        "show",
+        "summarize",
+        "unique",
+        "top",
+        "lpm",
+        "describe",
+        "export",
+    ];
+    if !verbs.contains(&verb) {
+        return Err(format!("{verb} is not a verb of a table"));
+    }
+    let mut sel = Sel::default();
+    let mut unique: Option<Vec<String>> = None;
+    let mut column: Option<String> = None;
+    let mut count: Option<usize> = None;
+    let mut ascending = false;
+    let mut format = Format::Csv;
+    let mut to: Option<String> = None;
+    let mut address: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let Some(flag) = a.strip_prefix("--") else {
+            if verb == "lpm" && address.is_none() {
+                address = Some(a.clone());
+                i += 1;
+                continue;
+            }
+            return Err(format!("{a} is not a flag"));
+        };
+        if flag == "ascending" && verb == "top" {
+            ascending = true;
+            i += 1;
+            continue;
+        }
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| format!("--{flag} has no value"))?
+            .clone();
+        i += 2;
+        match flag {
+            "columns" if verb == "unique" => unique = Some(list(&value)),
+            "columns" => sel.columns = Some(list(&value)),
+            "sort" => sel.sort = Some(list(&value)),
+            "limit" => {
+                sel.limit = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--limit {value} is not a number"))?,
+                )
+            }
+            "column" if verb == "top" || verb == "lpm" => column = Some(value),
+            "count" if verb == "top" => {
+                count = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--count {value} is not a number"))?,
+                )
+            }
+            "as" if verb == "export" => {
+                format = match value.as_str() {
+                    "csv" => Format::Csv,
+                    "parquet" => Format::Parquet,
+                    _ => return Err(format!("--as {value} is not csv or parquet")),
+                }
+            }
+            "to" if verb == "export" => to = Some(value),
+            f => {
+                let name = f.split_once('.').map_or(f, |(c, _)| c);
+                if table.column(name).is_none() {
+                    return Err(format!("{} has no column {name}", table.name));
+                }
+                sel.filters.push((f.to_string(), value));
+            }
+        }
+    }
+    for names in [&sel.columns, &sel.sort, &unique].into_iter().flatten() {
+        check_columns(table, names)?;
+    }
+    if let Some(c) = &column {
+        check_columns(table, std::slice::from_ref(c))?;
+    }
+    let name = table.name.clone();
+    let form = match verb {
+        "show" => Form::Show,
+        "summarize" => Form::Summarize,
+        "describe" => Form::Describe,
+        "unique" => Form::Unique {
+            columns: unique.ok_or("unique needs --columns")?,
+        },
+        "top" => Form::Top {
+            column: column.ok_or("top needs --column")?,
+            count,
+            ascending,
+        },
+        "lpm" => Form::Lpm {
+            address: address.ok_or("lpm needs an address")?,
+            column,
+        },
+        _ => {
+            return Ok(Command::Export {
+                table: name,
+                sel,
+                format,
+                to: to.ok_or("export needs --to")?,
+            });
+        }
+    };
+    Ok(Command::View {
+        table: name,
+        form,
+        sel,
+    })
+}

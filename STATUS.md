@@ -65,5 +65,6 @@ Complete:
 - the browser UI in `ui/`
 - the second VLAN tag with the TPIDs
 - the container images, the compose file, the Helm chart and the CI image build
+- part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
 
-The Cargo workspace has 16 crates. The other crates of section 3 of the brief come with their steps.
+The Cargo workspace has 17 crates. The other crates of section 3 of the brief come with their steps.
