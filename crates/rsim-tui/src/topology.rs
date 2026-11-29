@@ -1,0 +1,748 @@
+//! The topology view (`Screen::Topology`): the topology of a scope of the
+//! twin, or the drawing of the paths of the query of the query view, with
+//! the links that are down in the link-down layers, the selection of a
+//! device, the move of the view and the packet replay on the map.
+
+use std::collections::BTreeSet;
+
+use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use rsim_contract::table::UniqueOut;
+use rsim_contract::topology::{TopoEdge, TopologyOut};
+use serde_json::Value;
+
+use crate::app::{App, Focus, Job, LineKind, Screen, TableView, Want, step};
+use crate::client::ApiError;
+use crate::command::{Form, Scope, Sel};
+use crate::layout::{CARD_H, Layout, LinkKind, NodeIn, layout};
+
+/// The largest number of devices that the view draws, the limit
+/// `MAX_DRAWN` of the browser UI.
+pub const MAX_DRAWN: usize = 300;
+
+/// The rows that a turn of the wheel moves the view.
+pub const WHEEL_ROWS: i32 = 3;
+
+/// The columns that a sideways turn of the wheel moves the view.
+pub const WHEEL_COLUMNS: i32 = 6;
+
+/// What the view draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The topology of a scope of the twin.
+    Twin(Scope),
+    /// The paths of the query of the query view.
+    Query,
+}
+
+/// A request of the topology view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// `GET .../queries/{qid}/topology`
+    Drawing,
+    /// `GET .../topology`
+    Twin,
+    /// The link pairs of the table `links` with the link-down layers.
+    Links,
+}
+
+/// The nodes of an answer and its links as pairs of node ids.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Graph {
+    pub nodes: Vec<NodeIn>,
+    pub links: Vec<(String, String)>,
+}
+
+/// The state of the topology view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopologyView {
+    pub source: Source,
+    /// The paths of the query: the nodes and the links of the drawing.
+    pub paths: Option<Graph>,
+    /// The roots of the layout: the nodes of the drawing with no link into
+    /// them.
+    pub roots: Vec<String>,
+    /// The physical links of the twin.
+    pub twin: Option<Graph>,
+    /// The link-down layers of the requests.
+    pub layers: Vec<String>,
+    /// The pairs `(device, peer_device)` of the table `links` with the
+    /// link-down layers.
+    pub up: BTreeSet<(String, String)>,
+    /// The requests of `links` that have no answer yet.
+    pub links_left: usize,
+    pub layout: Option<Layout>,
+    /// The number of devices of a scope above `MAX_DRAWN`.
+    pub too_many: Option<usize>,
+    /// The selected card, by its index in `Layout::cards`.
+    pub selected: Option<usize>,
+    /// The cell of the layout at the top left corner of the map, or `None`
+    /// for the layout in the centre.
+    pub pan: Option<(i32, i32)>,
+    /// The cell of the last mouse event of a drag.
+    pub drag: Option<(u16, u16)>,
+    /// The map area of the last frame.
+    pub area: Rect,
+    /// The view that `Esc` goes back to.
+    pub back: Screen,
+}
+
+impl TopologyView {
+    pub fn new(source: Source, back: Screen, layers: Vec<String>) -> TopologyView {
+        TopologyView {
+            source,
+            paths: None,
+            roots: Vec::new(),
+            twin: None,
+            layers,
+            up: BTreeSet::new(),
+            links_left: 0,
+            layout: None,
+            too_many: None,
+            selected: None,
+            pan: None,
+            drag: None,
+            area: Rect::default(),
+            back,
+        }
+    }
+
+    /// The cell of the layout at the top left corner of `area`.
+    pub fn pan_in(&self, area: Rect) -> (i32, i32) {
+        if let Some(p) = self.pan {
+            return p;
+        }
+        let Some(l) = &self.layout else {
+            return (0, 0);
+        };
+        (
+            (l.width - i32::from(area.width)) / 2,
+            (l.height - i32::from(area.height)) / 2,
+        )
+    }
+
+    /// The card at a cell of the screen.
+    pub fn card_at(&self, column: u16, row: u16) -> Option<usize> {
+        let l = self.layout.as_ref()?;
+        let a = self.area;
+        if !(a.x..a.right()).contains(&column) || !(a.y..a.bottom()).contains(&row) {
+            return None;
+        }
+        let (px, py) = self.pan_in(a);
+        let x = i32::from(column - a.x) + px;
+        let y = i32::from(row - a.y) + py;
+        l.cards.iter().position(|c| c.contains(x, y))
+    }
+
+    /// Moves the view so that the selected card is in the map area.
+    fn show_selected(&mut self) {
+        let (Some(l), Some(i)) = (&self.layout, self.selected) else {
+            return;
+        };
+        let Some(c) = l.cards.get(i) else {
+            return;
+        };
+        let a = self.area;
+        if a.width == 0 || a.height == 0 {
+            return;
+        }
+        let (mut px, mut py) = self.pan_in(a);
+        let (w, h) = (i32::from(a.width), i32::from(a.height));
+        if c.x < px {
+            px = c.x - 1;
+        } else if c.x + c.w > px + w {
+            px = c.x + c.w + 1 - w;
+        }
+        if c.y < py {
+            py = c.y - 1;
+        } else if c.y + CARD_H > py + h {
+            py = c.y + CARD_H + 1 - h;
+        }
+        self.pan = Some((px, py));
+    }
+
+    /// Moves the view by a number of cells.
+    fn move_by(&mut self, dx: i32, dy: i32) {
+        let (px, py) = self.pan_in(self.area);
+        self.pan = Some((px + dx, py + dy));
+    }
+
+    /// The devices of the link-down layers.
+    fn layer_devices(&self) -> BTreeSet<String> {
+        self.layers
+            .iter()
+            .filter_map(|l| l.split_once(':').map(|(d, _)| d.to_string()))
+            .collect()
+    }
+
+    /// True if no link of the pair `(a, b)` is in the table `links` with
+    /// the layers and an end is a device of a layer.
+    fn is_down(&self, a: &str, b: &str, devices: &BTreeSet<String>) -> bool {
+        (devices.contains(a) || devices.contains(b))
+            && !self.up.contains(&(a.to_string(), b.to_string()))
+            && !self.up.contains(&(b.to_string(), a.to_string()))
+    }
+
+    /// Makes the layout when each answer arrived.
+    fn build(&mut self) {
+        let Some(twin) = &self.twin else {
+            return;
+        };
+        if self.links_left > 0 || (self.source == Source::Query && self.paths.is_none()) {
+            return;
+        }
+        let devices = self.layer_devices();
+        let mut nodes = twin.nodes.clone();
+        let mut links: Vec<(String, String, LinkKind)> = twin
+            .links
+            .iter()
+            .map(|(a, b)| {
+                let kind = if self.is_down(a, b, &devices) {
+                    LinkKind::Down
+                } else {
+                    LinkKind::Plain
+                };
+                (a.clone(), b.clone(), kind)
+            })
+            .collect();
+        let mut roots = Vec::new();
+        if let Some(p) = &self.paths {
+            nodes.extend(p.nodes.iter().cloned());
+            links.extend(
+                p.links
+                    .iter()
+                    .map(|(a, b)| (a.clone(), b.clone(), LinkKind::Path)),
+            );
+            roots.clone_from(&self.roots);
+        } else if let Source::Twin(s) = &self.source
+            && let Some(c) = &s.around
+        {
+            roots.push(c.clone());
+        }
+        let count = nodes
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        if count > MAX_DRAWN {
+            self.too_many = Some(count);
+            self.layout = None;
+            return;
+        }
+        self.too_many = None;
+        let l = layout(&nodes, &links, &roots);
+        self.selected = self.selected.filter(|&i| i < l.cards.len());
+        self.layout = Some(l);
+    }
+}
+
+/// The node count of the 422 of `GET .../topology` for a view of more than
+/// 2000 nodes, whose detail starts with "the view has <n> nodes".
+pub(crate) fn node_count(e: &ApiError) -> Option<usize> {
+    let ApiError::Problem {
+        status: 422,
+        detail,
+        ..
+    } = e
+    else {
+        return None;
+    };
+    let rest = detail.strip_prefix("the view has ")?;
+    let (n, rest) = rest.split_once(' ')?;
+    if !rest.starts_with("nodes") {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// The nodes of a topology answer.
+fn nodes_of(t: &TopologyOut) -> Vec<NodeIn> {
+    t.nodes
+        .iter()
+        .map(|n| NodeIn {
+            id: n.id.clone(),
+            label: n.label.clone(),
+            device: n.device.clone(),
+        })
+        .collect()
+}
+
+fn pair(e: &TopoEdge) -> (String, String) {
+    (e.from.clone(), e.to.clone())
+}
+
+/// The links of a path drawing: the `physical` and `underlay` edges, and
+/// an `overlay` edge with an end that no other edge has. The roots are the
+/// nodes that no edge goes to.
+fn drawing_graph(t: &TopologyOut) -> (Graph, Vec<String>) {
+    let mut links: Vec<(String, String)> = t
+        .edges
+        .iter()
+        .filter(|e| e.layer != "overlay")
+        .map(pair)
+        .collect();
+    let joined: BTreeSet<&str> = links
+        .iter()
+        .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+        .collect();
+    let overlay: Vec<(String, String)> = t
+        .edges
+        .iter()
+        .filter(|e| {
+            e.layer == "overlay"
+                && (!joined.contains(e.from.as_str()) || !joined.contains(e.to.as_str()))
+        })
+        .map(pair)
+        .collect();
+    links.extend(overlay);
+    let into: BTreeSet<&str> = links.iter().map(|(_, b)| b.as_str()).collect();
+    let roots = t
+        .nodes
+        .iter()
+        .filter(|n| !into.contains(n.id.as_str()))
+        .map(|n| n.id.clone())
+        .collect();
+    (
+        Graph {
+            nodes: nodes_of(t),
+            links,
+        },
+        roots,
+    )
+}
+
+impl App {
+    /// The command `topology`: the drawing of the paths of the query in the
+    /// query view and in its map with no flag, else the topology of the
+    /// scope.
+    pub(crate) fn topology_command(&mut self, scope: Scope) -> Vec<Job> {
+        let on_query = self.screen == Screen::Query
+            || (self.screen == Screen::Topology
+                && self
+                    .topology
+                    .as_ref()
+                    .is_some_and(|v| v.source == Source::Query));
+        if scope.is_empty() && on_query {
+            return self.open_query_map();
+        }
+        self.open_topology(Source::Twin(scope))
+    }
+
+    /// The view that `Esc` of a new topology view goes back to.
+    fn topology_back(&self) -> Screen {
+        match (self.screen, &self.topology) {
+            (Screen::Topology, Some(v)) => v.back,
+            (s, _) => s,
+        }
+    }
+
+    /// Opens the topology view of a scope of the twin.
+    pub(crate) fn open_topology(&mut self, source: Source) -> Vec<Job> {
+        if self.pinned.is_none() {
+            self.error = Some("no twin is selected".into());
+            return Vec::new();
+        }
+        let back = self.topology_back();
+        if let Some(q) = &mut self.query {
+            q.map = false;
+        }
+        self.topology = Some(TopologyView::new(source, back, self.layers.clone()));
+        self.show_topology();
+        self.topology_requests()
+    }
+
+    /// Opens the drawing of the paths of the query of the query view.
+    fn open_query_map(&mut self) -> Vec<Job> {
+        let Some(qid) = self.query.as_ref().and_then(|q| q.qid.clone()) else {
+            self.error = Some("the query has no answer".into());
+            return Vec::new();
+        };
+        if let Some(q) = &mut self.query {
+            q.map = true;
+        }
+        self.topology = Some(TopologyView::new(
+            Source::Query,
+            Screen::Query,
+            self.layers.clone(),
+        ));
+        self.show_topology();
+        self.map_jobs(&qid)
+    }
+
+    fn show_topology(&mut self) {
+        self.screen = Screen::Topology;
+        self.panel = None;
+        self.focus = Focus::Main;
+        self.slide = None;
+        self.error = None;
+    }
+
+    /// The requests of the drawing of the paths of the query `qid`, with
+    /// the selection and the place of the view kept.
+    pub(crate) fn map_jobs(&mut self, qid: &str) -> Vec<Job> {
+        let layers = self.layers.clone();
+        if let Some(v) = &mut self.topology {
+            let mut fresh = TopologyView::new(Source::Query, v.back, layers);
+            fresh.selected = v.selected;
+            fresh.pan = v.pan;
+            fresh.area = v.area;
+            *v = fresh;
+        }
+        self.topology_requests_of(Some(qid))
+    }
+
+    /// Requests the topology view again, with the selection and the place
+    /// of the view kept.
+    pub(crate) fn rerun_topology(&mut self) -> Vec<Job> {
+        let Some(v) = &self.topology else {
+            return Vec::new();
+        };
+        match v.source.clone() {
+            Source::Query => self.rerun_query(),
+            Source::Twin(scope) => {
+                let layers = self.layers.clone();
+                if let Some(v) = &mut self.topology {
+                    let mut fresh = TopologyView::new(Source::Twin(scope), v.back, layers);
+                    fresh.selected = v.selected;
+                    fresh.pan = v.pan;
+                    fresh.area = v.area;
+                    *v = fresh;
+                }
+                self.topology_requests()
+            }
+        }
+    }
+
+    fn topology_requests(&mut self) -> Vec<Job> {
+        self.topology_requests_of(None)
+    }
+
+    /// The first requests of the view: the drawing of the query `qid` or
+    /// the topology of the scope, and the pairs of `links` with the layers.
+    fn topology_requests_of(&mut self, qid: Option<&str>) -> Vec<Job> {
+        self.topo_gen += 1;
+        let generation = self.topo_gen;
+        let Some(twin) = self.pinned.clone() else {
+            return Vec::new();
+        };
+        let down = self.down();
+        let mut jobs = Vec::new();
+        match (qid, self.topology.as_ref().map(|v| v.source.clone())) {
+            (Some(qid), _) => {
+                jobs.push(self.json(
+                    Want::Topology {
+                        generation,
+                        piece: Piece::Drawing,
+                    },
+                    format!("/v1/twins/{twin}/queries/{qid}/topology"),
+                    down.clone(),
+                ));
+            }
+            (None, Some(Source::Twin(scope))) => {
+                let mut query = scope.query();
+                query.push(("layer".into(), "physical".into()));
+                jobs.push(self.json(
+                    Want::Topology {
+                        generation,
+                        piece: Piece::Twin,
+                    },
+                    format!("/v1/twins/{twin}/topology"),
+                    query,
+                ));
+            }
+            _ => return Vec::new(),
+        }
+        let devices: Vec<String> = self
+            .topology
+            .as_ref()
+            .map(|v| v.layer_devices().into_iter().collect())
+            .unwrap_or_default();
+        if !devices.is_empty() {
+            for column in ["device", "peer_device"] {
+                let mut query = vec![
+                    ("columns".to_string(), "device,peer_device".to_string()),
+                    (column.to_string(), devices.join(",")),
+                ];
+                query.extend(down.iter().cloned());
+                jobs.push(self.json(
+                    Want::Topology {
+                        generation,
+                        piece: Piece::Links,
+                    },
+                    format!("/v1/twins/{twin}/tables/links/unique"),
+                    query,
+                ));
+            }
+            if let Some(v) = &mut self.topology {
+                v.links_left = 2;
+            }
+        }
+        jobs
+    }
+
+    /// The answer of a request of the topology view.
+    pub(crate) fn topology_done(
+        &mut self,
+        generation: u64,
+        piece: Piece,
+        value: Value,
+    ) -> Vec<Job> {
+        if generation != self.topo_gen {
+            return Vec::new();
+        }
+        let Some(twin) = self.pinned.clone() else {
+            return Vec::new();
+        };
+        let unreadable = |e: serde_json::Error| format!("the answer is not readable: {e}");
+        let mut jobs = Vec::new();
+        match piece {
+            Piece::Drawing => {
+                let out = match serde_json::from_value::<TopologyOut>(value) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.error = Some(unreadable(e));
+                        return Vec::new();
+                    }
+                };
+                let (graph, roots) = drawing_graph(&out);
+                let ids: Vec<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
+                let Some(v) = &mut self.topology else {
+                    return Vec::new();
+                };
+                v.paths = Some(graph);
+                v.roots = roots;
+                if ids.len() > MAX_DRAWN {
+                    v.twin = Some(Graph::default());
+                } else {
+                    let query = vec![
+                        ("device".to_string(), ids.join(",")),
+                        ("layer".to_string(), "physical".to_string()),
+                    ];
+                    jobs.push(self.json(
+                        Want::Topology {
+                            generation,
+                            piece: Piece::Twin,
+                        },
+                        format!("/v1/twins/{twin}/topology"),
+                        query,
+                    ));
+                }
+            }
+            Piece::Twin => {
+                let out = match serde_json::from_value::<TopologyOut>(value) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.error = Some(unreadable(e));
+                        return Vec::new();
+                    }
+                };
+                if let Some(v) = &mut self.topology {
+                    v.twin = Some(Graph {
+                        nodes: nodes_of(&out),
+                        links: out
+                            .edges
+                            .iter()
+                            .filter(|e| e.layer == "physical")
+                            .map(pair)
+                            .collect(),
+                    });
+                }
+            }
+            Piece::Links => {
+                let out = match serde_json::from_value::<UniqueOut>(value) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        self.error = Some(unreadable(e));
+                        return Vec::new();
+                    }
+                };
+                let at = |name: &str| out.columns.iter().position(|c| c == name);
+                let (Some(d), Some(p)) = (at("device"), at("peer_device")) else {
+                    self.error = Some("the links answer has no device or peer_device".into());
+                    return Vec::new();
+                };
+                if let Some(v) = &mut self.topology {
+                    for row in &out.rows {
+                        if let (Some(a), Some(b)) = (
+                            row.get(d).and_then(Value::as_str),
+                            row.get(p).and_then(Value::as_str),
+                        ) {
+                            v.up.insert((a.to_string(), b.to_string()));
+                        }
+                    }
+                    v.links_left = v.links_left.saturating_sub(1);
+                }
+            }
+        }
+        let Some(v) = &mut self.topology else {
+            return jobs;
+        };
+        let had = v.too_many.is_some();
+        v.build();
+        let field = !had
+            && v.too_many.is_some()
+            && matches!(v.source, Source::Twin(_))
+            && self.screen == Screen::Topology
+            && self.focus != Focus::Line;
+        if field {
+            self.edit(LineKind::Device, "");
+        }
+        jobs
+    }
+
+    /// The device field for the 422 of a scope above the node limit of the
+    /// server.
+    pub(crate) fn topology_too_many(&mut self, e: &ApiError) -> Vec<Job> {
+        let Some(v) = &mut self.topology else {
+            return Vec::new();
+        };
+        v.too_many = node_count(e);
+        v.layout = None;
+        if self.screen == Screen::Topology && self.focus != Focus::Line {
+            self.edit(LineKind::Device, "");
+        }
+        Vec::new()
+    }
+
+    /// The topology view of the scope around a device of the device field,
+    /// with the hops of the current scope.
+    pub(crate) fn topology_device(&mut self, text: &str) -> Vec<Job> {
+        let device = text.trim();
+        if device.is_empty() {
+            return Vec::new();
+        }
+        let hops = match self.topology.as_ref().map(|v| &v.source) {
+            Some(Source::Twin(s)) => s.hops,
+            _ => None,
+        };
+        self.open_topology(Source::Twin(Scope {
+            devices: Vec::new(),
+            around: Some(device.to_string()),
+            hops,
+        }))
+    }
+
+    /// The keys of the topology view.
+    pub(crate) fn topology_keys(&self) -> Vec<(&'static str, &'static str)> {
+        let Some(v) = &self.topology else {
+            return vec![("Esc", "back")];
+        };
+        if v.too_many.is_some() {
+            return vec![("Enter", "device"), ("Esc", "back")];
+        }
+        let mut k = vec![("Enter", "open")];
+        if v.source == Source::Query {
+            let playing = self
+                .query
+                .as_ref()
+                .and_then(|q| q.replay.as_ref())
+                .is_some_and(|r| r.playing);
+            k.extend([
+                ("p", if playing { "pause" } else { "replay" }),
+                (".", "next"),
+                (",", "previous"),
+            ]);
+        }
+        k.push(("Esc", "back"));
+        k
+    }
+
+    /// A key of the topology view.
+    pub(crate) fn topology_key(&mut self, code: KeyCode) -> Vec<Job> {
+        let Some(v) = &mut self.topology else {
+            self.screen = Screen::Tables;
+            return Vec::new();
+        };
+        match code {
+            KeyCode::Esc => {
+                self.screen = v.back;
+                self.focus = Focus::Main;
+                if v.source == Source::Query
+                    && let Some(q) = &mut self.query
+                {
+                    q.map = false;
+                }
+                Vec::new()
+            }
+            KeyCode::Char('p') | KeyCode::Char('.') | KeyCode::Char(',')
+                if v.source == Source::Query =>
+            {
+                self.replay_key(code)
+            }
+            KeyCode::Enter if v.too_many.is_some() => {
+                self.edit(LineKind::Device, "");
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let device = v
+                    .layout
+                    .as_ref()
+                    .zip(v.selected)
+                    .and_then(|(l, i)| l.cards.get(i))
+                    .and_then(|c| c.device.clone());
+                let Some(d) = device else {
+                    return Vec::new();
+                };
+                let mut view = TableView::new(
+                    "devices",
+                    Form::Show,
+                    Sel::filtered(vec![("device".into(), d)]),
+                );
+                view.open_row = true;
+                self.open_table(view)
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
+                let n = v.layout.as_ref().map_or(0, |l| l.cards.len());
+                if n == 0 {
+                    return Vec::new();
+                }
+                v.selected = Some(match v.selected {
+                    None if matches!(code, KeyCode::End) => n - 1,
+                    None => 0,
+                    Some(at) => step(at, n, code, 10),
+                });
+                v.show_selected();
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A mouse event in the topology view: a click selects a device, a drag
+    /// moves the view and the wheel moves it up, down, left and right.
+    pub(crate) fn topology_mouse(&mut self, m: MouseEvent) -> Vec<Job> {
+        let Some(v) = &mut self.topology else {
+            return Vec::new();
+        };
+        let a = v.area;
+        let inside = (a.x..a.right()).contains(&m.column) && (a.y..a.bottom()).contains(&m.row);
+        match m.kind {
+            MouseEventKind::ScrollUp => v.move_by(0, -WHEEL_ROWS),
+            MouseEventKind::ScrollDown => v.move_by(0, WHEEL_ROWS),
+            MouseEventKind::ScrollLeft => v.move_by(-WHEEL_COLUMNS, 0),
+            MouseEventKind::ScrollRight => v.move_by(WHEEL_COLUMNS, 0),
+            MouseEventKind::Down(MouseButton::Left) if inside => {
+                v.drag = Some((m.column, m.row));
+                if let Some(i) = v.card_at(m.column, m.row) {
+                    v.selected = Some(i);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((c, r)) = v.drag {
+                    let dx = i32::from(m.column) - i32::from(c);
+                    let dy = i32::from(m.row) - i32::from(r);
+                    v.move_by(-dx, -dy);
+                    v.drag = Some((m.column, m.row));
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => v.drag = None,
+            _ => {}
+        }
+        Vec::new()
+    }
+}

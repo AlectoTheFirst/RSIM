@@ -24,6 +24,7 @@ use crate::diff::DiffView;
 use crate::line::{self, History, Names};
 use crate::query::{QueryView, Stage};
 use crate::theme::Theme;
+use crate::topology::{Piece, TopologyView};
 
 /// The time between 2 reads of `GET /v1/twins`.
 pub const POLL: Duration = Duration::from_secs(60);
@@ -114,6 +115,7 @@ pub(crate) enum Want {
     Query { generation: u64, stage: Stage },
     Claim { generation: u64, stage: ClaimStage },
     Diff { generation: u64 },
+    Topology { generation: u64, piece: Piece },
 }
 
 /// The view of the main area.
@@ -129,6 +131,8 @@ pub enum Screen {
     Claim,
     /// The difference of a table, a query or a claim.
     Diff,
+    /// The topology of a scope or the drawing of the paths of a query.
+    Topology,
 }
 
 /// The region with the keys.
@@ -144,6 +148,8 @@ pub enum Focus {
 pub enum LineKind {
     Command,
     Filter,
+    /// The device field of a topology scope with too many devices.
+    Device,
 }
 
 /// The text of the command line with its cursor, as a char index.
@@ -367,6 +373,8 @@ pub struct App {
     pub(crate) claim_gen: u64,
     pub diff: Option<DiffView>,
     pub(crate) diff_gen: u64,
+    pub topology: Option<TopologyView>,
+    pub(crate) topo_gen: u64,
     /// The link-down layers `<device>:<interface>` of the session, in
     /// order.
     pub layers: Vec<String>,
@@ -436,6 +444,8 @@ impl App {
             claim_gen: 0,
             diff: None,
             diff_gen: 0,
+            topology: None,
+            topo_gen: 0,
             layers: Vec::new(),
             scenario: None,
             screen: Screen::Tables,
@@ -620,6 +630,7 @@ impl App {
             Want::Query { generation, .. } => *generation == self.query_gen,
             Want::Claim { generation, .. } => *generation == self.claim_gen,
             Want::Diff { generation } => *generation == self.diff_gen,
+            Want::Topology { generation, .. } => *generation == self.topo_gen,
             _ => false,
         };
         if current
@@ -650,6 +661,7 @@ impl App {
             Want::Query { generation, stage } => self.query_done(generation, stage, value),
             Want::Claim { generation, stage } => self.claim_done(generation, stage, value),
             Want::Diff { generation } => self.diff_done(generation, value),
+            Want::Topology { generation, piece } => self.topology_done(generation, piece, value),
             Want::Page { generation } if generation == self.generation => self.got_page(value),
             Want::Source { generation, span } if generation == self.generation => {
                 let lines = match serde_json::from_value::<SourceLinesOut>(value) {
@@ -697,6 +709,11 @@ impl App {
             Want::Claim { .. } | Want::Diff { .. } if e.code() == "snapshot_replaced" => {
                 self.replaced()
             }
+            Want::Topology { generation, .. } if generation != self.topo_gen => Vec::new(),
+            Want::Topology { .. } if e.code() == "snapshot_replaced" => self.replaced(),
+            Want::Topology {
+                piece: Piece::Twin, ..
+            } if crate::topology::node_count(&e).is_some() => self.topology_too_many(&e),
             Want::Source { generation, span } if generation == self.generation => {
                 if matches!(e, ApiError::Unauthorized { .. }) {
                     return self.failed(e);
@@ -945,6 +962,7 @@ impl App {
             Screen::Query => self.rerun_query(),
             Screen::Claim => self.rerun_claim(),
             Screen::Diff => self.rerun_diff(),
+            Screen::Topology => self.rerun_topology(),
             _ => Vec::new(),
         }
     }
@@ -974,6 +992,13 @@ impl App {
         self.scenario = None;
         self.generation += 1;
         self.reload()
+    }
+
+    /// Opens a table view with no moves before it and requests its first
+    /// page.
+    pub(crate) fn open_table(&mut self, view: TableView) -> Vec<Job> {
+        self.moves.clear();
+        self.open_view(view)
     }
 
     /// Opens a table view and requests its first page.
@@ -1224,6 +1249,7 @@ impl App {
                 k.extend([("Space", "row"), ("d", "diff"), ("Esc", "back")])
             }
             (Focus::Main, Screen::Diff) => k.extend(self.diff_keys()),
+            (Focus::Main, Screen::Topology) => k.extend(self.topology_keys()),
         }
         if self.newer.is_some() {
             k.push(("L", "load newest"));
@@ -1286,6 +1312,7 @@ impl App {
         }
         match (self.focus, self.screen) {
             (_, Screen::Query) => self.query_key(k.code),
+            (_, Screen::Topology) => self.topology_key(k.code),
             (Focus::Panel, _) => self.panel_key(k.code),
             (_, Screen::Tables) => self.list_key(k.code),
             (_, Screen::Table) => self.table_key(k.code),
@@ -1335,6 +1362,7 @@ impl App {
                 self.end_edit();
                 match kind {
                     LineKind::Filter => Vec::new(),
+                    LineKind::Device => self.topology_device(&text),
                     LineKind::Command => {
                         self.history.push(&text);
                         self.command(&text)
@@ -1463,6 +1491,7 @@ impl App {
                 self.layers.remove(i);
                 self.layers_changed()
             }
+            Command::Topology(scope) => self.topology_command(scope),
         }
     }
 
@@ -1719,6 +1748,9 @@ impl App {
         if self.screen == Screen::Query && self.focus == Focus::Main {
             return self.query_mouse(m);
         }
+        if self.screen == Screen::Topology && self.focus == Focus::Main {
+            return self.topology_mouse(m);
+        }
         if let Some(code) = code {
             for _ in 0..3 {
                 match self.focus {
@@ -1744,7 +1776,7 @@ impl App {
                         Screen::Diff => {
                             self.diff_key(code);
                         }
-                        Screen::Query => {}
+                        Screen::Query | Screen::Topology => {}
                     },
                     Focus::Line => {}
                 }
@@ -1806,7 +1838,7 @@ impl App {
                         }
                     }
                 }
-                Screen::Query => {}
+                Screen::Query | Screen::Topology => {}
             }
         }
         Vec::new()

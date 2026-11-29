@@ -21,8 +21,8 @@
 │                       │ s                table    sort                 ┃│                        │
 │                       │ n                table    next page            ┃│                        │
 │                       │ N                table    previous page        ┃│                        │
-│                       │ e                table    export               ┃│                        │
-│                       │ Esc              table    back                 ┃│                        │
+│                       │ e                table    export               ││                        │
+│                       │ Esc              table    back                 ││                        │
 │                       │ Enter            row      open                 ││                        │
 │                       │ Esc              row      close                ││                        │
 │                       │ Enter            twins    select               ││                        │
@@ -62,8 +62,8 @@ aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeee
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
+aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea

@@ -1,0 +1,60 @@
+╭ Topology ────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                  │
+│                                                                                                  │
+│                                           ╭───────╮                                              │
+│                                           │ leaf1 │                                              │
+│                                           ╰───────╯                                              │
+│                                             ⢀⠇  ⠈⢆                                               │
+│                                             ⡎     ⠣⡀                                             │
+│                                            ⡜       ⠑⡄                                            │
+│                                     ╭────────╮   ╭────────╮                                      │
+│                                     │◉spine1 │   │◉spine2 │                                      │
+│                                     ╰────────╯   ╰────────╯                                      │
+│                                           ⠈⢆       ⢀⠎                                            │
+│                                            ⠈⡆     ⡠⠃                                             │
+│                                             ⠘⡄   ⡔⠁                                              │
+│                                           ╭───────╮                                              │
+│                                           │ leaf2 │                                              │
+│                                           ╰───────╯                                              │
+│                                                                                                  │
+│                                                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Enter open   p pause   . next   , previous   Esc back   : command   ? keys   q quit                
+ http://127.0.0.1:8787  builtin.leaf-spine                                                          
+                                                                                                    
+--
+abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccdddddddddcccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccdcccccccdcccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccdddddddddcccccccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccccccceecceeccccccccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccccccceccccceeccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccceccccccceecccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccaaaaaaaaaacccaaaaaaaaaacccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccafcccccccacccafcccccccacccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccaaaaaaaaaacccaaaaaaaaaacccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccccceeccccccceecccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccceeccccceeccccccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccccccceeccceecccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccdddddddddcccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccdcccccccdcccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccdddddddddcccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhgiiiiggghgiiiiiggghgiiiiggghgiiiiiiiiggghhhgiiiiggghgiiiiiiiggghgiiiiggghgiiiigggggggggggggggg
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+--
+a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+d fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+g fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+h fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+i fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE

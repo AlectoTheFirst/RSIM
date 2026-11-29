@@ -1,0 +1,408 @@
+//! The topology view on the fixture `leaf-spine`, on the paths of a query,
+//! on a link-down layer of the OSPF triangle of `fixture_store.rs` and on a
+//! scope of more than 300 devices.
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use rsim_tui::app::{App, Focus, Job, LineKind, Screen};
+use rsim_tui::client::{Api, Reply, Transport};
+use rsim_tui::layout::LinkKind;
+use rsim_tui::topology::{MAX_DRAWN, Source};
+use serde_json::{Value, json};
+
+use crate::common::*;
+
+/// The path query of the stored answer `leaf-spine`: 2 paths, through
+/// `spine1` and through `spine2`.
+const PATH: &str = "path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22";
+
+/// The path query from the LAN of r1 to the LAN of r2 on the OSPF triangle.
+const TRIANGLE: &str = "path --ingress r1/Ethernet1/3 --source.ip 203.0.113.10 --destination.ip 203.0.113.74 --network.transport tcp --source.port 40000 --destination.port 22 --no-reply";
+
+/// The card ids of each row of the layout, from the top.
+fn rows_of(a: &App) -> Vec<Vec<String>> {
+    let l = a.topology.as_ref().unwrap().layout.as_ref().unwrap();
+    let mut out: Vec<(i32, Vec<String>)> = Vec::new();
+    for c in &l.cards {
+        match out.last_mut() {
+            Some((y, ids)) if *y == c.y => ids.push(c.id.clone()),
+            _ => out.push((c.y, vec![c.id.clone()])),
+        }
+    }
+    out.into_iter().map(|(_, ids)| ids).collect()
+}
+
+/// The links of the layout, each as its 2 card ids in order and its kind.
+fn links_of(a: &App) -> Vec<(String, String, LinkKind)> {
+    let l = a.topology.as_ref().unwrap().layout.as_ref().unwrap();
+    let mut out: Vec<(String, String, LinkKind)> = l
+        .links
+        .iter()
+        .map(|k| {
+            let (x, y) = (&l.cards[k.a].id, &l.cards[k.b].id);
+            let (x, y) = if x <= y { (x, y) } else { (y, x) };
+            (x.clone(), y.clone(), k.kind)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn link(a: &str, b: &str, kind: LinkKind) -> (String, String, LinkKind) {
+    (a.to_string(), b.to_string(), kind)
+}
+
+/// The cell of the first cell of a text in a frame.
+fn find(buf: &Buffer, text: &str) -> (u16, u16) {
+    let a = buf.area;
+    let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+    for y in a.y..a.bottom() {
+        let row: Vec<&str> = (a.x..a.right())
+            .map(|x| buf.cell((x, y)).unwrap().symbol())
+            .collect();
+        for x in 0..row.len().saturating_sub(chars.len()) {
+            if chars.iter().enumerate().all(|(i, c)| row[x + i] == c) {
+                return (a.x + x as u16, y);
+            }
+        }
+    }
+    panic!("{text} is not in the frame");
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn the_topology_of_leaf_spine_has_the_spines_above_the_leaves() {
+    let (mut a, _) = after(false, "topology");
+    assert_eq!(a.screen, Screen::Topology);
+    assert_eq!(
+        rows_of(&a),
+        [
+            vec!["spine1", "spine2"],
+            vec!["leaf1", "leaf2", "leaf3", "leaf4"]
+        ]
+    );
+    let links = links_of(&a);
+    assert_eq!(links.len(), 8);
+    assert!(links.iter().all(|(_, _, k)| *k == LinkKind::Plain));
+    check("topology-leaf-spine", &draw(&mut a, 100, 20));
+}
+
+#[test]
+fn the_layout_is_the_same_in_2_runs() {
+    let (a, _) = after(false, "topology");
+    let (b, _) = after(false, "topology");
+    let layout = |x: &App| x.topology.as_ref().unwrap().layout.clone().unwrap();
+    assert_eq!(layout(&a), layout(&b));
+}
+
+#[test]
+fn around_and_hops_are_the_parameters_of_the_route() {
+    let (mut a, api) = started(false);
+    let jobs = a.command("topology --around leaf1 --hops 1");
+    let Some(Job::Json { path, query, .. }) = jobs.first() else {
+        panic!("{jobs:?}");
+    };
+    assert_eq!(path, &format!("/v1/twins/{TWIN}/topology"));
+    let want: Vec<(String, String)> = [("around", "leaf1"), ("hops", "1"), ("layer", "physical")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    assert_eq!(query, &want);
+    run(&mut a, &api, jobs);
+    assert_eq!(a.error, None);
+    assert_eq!(rows_of(&a), [vec!["leaf1"], vec!["spine1", "spine2"]]);
+    check("topology-around", &draw(&mut a, 100, 20));
+}
+
+#[test]
+fn the_topology_command_refuses_hops_with_no_device_around() {
+    let (mut a, _) = started(false);
+    let jobs = a.command("topology --hops 2");
+    assert!(jobs.is_empty());
+    assert_eq!(a.error.as_deref(), Some("--hops needs --around"));
+}
+
+#[test]
+fn the_map_of_a_query_draws_its_paths_in_forward() {
+    let (mut a, api) = after(false, PATH);
+    command(&mut a, &api, "topology");
+    assert_eq!(a.screen, Screen::Topology);
+    assert_eq!(a.topology.as_ref().unwrap().source, Source::Query);
+    assert_eq!(
+        rows_of(&a),
+        [vec!["leaf1"], vec!["spine1", "spine2"], vec!["leaf2"]]
+    );
+    assert_eq!(
+        links_of(&a),
+        [
+            link("leaf1", "spine1", LinkKind::Path),
+            link("leaf1", "spine2", LinkKind::Path),
+            link("leaf2", "spine1", LinkKind::Path),
+            link("leaf2", "spine2", LinkKind::Path),
+        ]
+    );
+    check("topology-query", &draw(&mut a, 100, 24));
+    press_run(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Query);
+    assert!(!a.query.as_ref().unwrap().map);
+}
+
+#[test]
+fn the_replay_on_the_map_puts_the_mark_on_each_alternative() {
+    let (mut a, api) = after(true, PATH);
+    command(&mut a, &api, "topology");
+    let marks = |a: &App| -> Vec<String> {
+        a.query
+            .as_ref()
+            .unwrap()
+            .replay_devices()
+            .into_iter()
+            .collect()
+    };
+    press_run(&mut a, &api, KeyCode::Char('p'));
+    assert!(a.animating());
+    assert_eq!(marks(&a), ["leaf1"]);
+    let mut frames = vec![("topology-replay-0".to_string(), draw(&mut a, 100, 24))];
+    a.tick(Duration::from_millis(2100));
+    assert_eq!(marks(&a), ["spine1", "spine2"]);
+    frames.push(("topology-replay-2100".to_string(), draw(&mut a, 100, 24)));
+    press_run(&mut a, &api, KeyCode::Char('.'));
+    assert!(!a.animating());
+    check_all(&frames);
+}
+
+#[test]
+fn a_link_down_in_a_layer_is_a_dashed_line_in_drop() {
+    let dir = folder("topology-layer");
+    fixture_store::write_triangle(&dir);
+    let (mut a, api) = started_on(Local::with_store(&dir), false);
+    command(&mut a, &api, "down r1:Ethernet1/1");
+    let jobs = a.command("topology");
+    for j in &jobs {
+        if let Job::Json { path, query, .. } = j
+            && path.ends_with("/topology")
+        {
+            assert!(query.iter().all(|(k, _)| k != "down"), "{query:?}");
+        }
+    }
+    run(&mut a, &api, jobs);
+    assert_eq!(a.error, None);
+    assert!(a.scenario.is_some());
+    let links = links_of(&a);
+    assert!(
+        links.contains(&link("r1", "r2", LinkKind::Down)),
+        "{links:?}"
+    );
+    assert!(
+        links.contains(&link("r1", "r3", LinkKind::Plain)),
+        "{links:?}"
+    );
+    assert!(
+        links.contains(&link("r2", "r3", LinkKind::Plain)),
+        "{links:?}"
+    );
+    let mut frames = vec![("topology-layer".to_string(), draw(&mut a, 100, 20))];
+    command(&mut a, &api, TRIANGLE);
+    command(&mut a, &api, "topology");
+    let links = links_of(&a);
+    for l in [
+        link("r1", "r2", LinkKind::Down),
+        link("r1", "r3", LinkKind::Path),
+        link("r2", "r3", LinkKind::Path),
+    ] {
+        assert!(links.contains(&l), "{links:?}");
+    }
+    frames.push(("topology-layer-query".to_string(), draw(&mut a, 100, 20)));
+    command(&mut a, &api, "up r1:Ethernet1/1");
+    assert_eq!(a.screen, Screen::Topology);
+    let links = links_of(&a);
+    assert!(
+        links.iter().all(|(_, _, k)| *k != LinkKind::Down),
+        "{links:?}"
+    );
+    assert!(
+        links.contains(&link("r1", "r2", LinkKind::Path)),
+        "{links:?}"
+    );
+    check_all(&frames);
+}
+
+/// The request handler of `rsim-api` with `MAX_DRAWN` more nodes in each
+/// answer of `GET .../topology` with no parameter `around`.
+struct Many {
+    local: Local,
+}
+
+impl Transport for Many {
+    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
+        let mut r = self.local.get(path, query)?;
+        let pad = path.ends_with("/topology")
+            && !path.contains("/queries/")
+            && !query.iter().any(|(k, _)| k == "around");
+        if !pad {
+            return Ok(r);
+        }
+        let mut body = Vec::new();
+        r.body.read_to_end(&mut body).map_err(|e| e.to_string())?;
+        let mut v: Value = serde_json::from_slice(&body).unwrap();
+        let nodes = v["nodes"].as_array_mut().unwrap();
+        for i in 0..MAX_DRAWN {
+            let id = format!("extra{i:03}");
+            nodes.push(json!({
+                "id": id,
+                "kind": "device",
+                "label": id,
+                "device": id,
+                "functions": 1
+            }));
+        }
+        Ok(Reply {
+            status: 200,
+            content_type: Some("application/json".into()),
+            retry_after: None,
+            body: Box::new(std::io::Cursor::new(serde_json::to_vec(&v).unwrap())),
+        })
+    }
+
+    fn post(&self, path: &str, query: &[(String, String)], body: &[u8]) -> Result<Reply, String> {
+        self.local.post(path, query, body)
+    }
+}
+
+#[test]
+fn a_scope_of_more_than_300_devices_does_not_draw_and_shows_the_device_field() {
+    let api = Api::new(Arc::new(Many {
+        local: Local::new(),
+    }));
+    let mut a = app(false);
+    let jobs = a.start();
+    run(&mut a, &api, jobs);
+    let jobs = a.command("topology");
+    run(&mut a, &api, jobs);
+    let v = a.topology.as_ref().unwrap();
+    assert_eq!(v.too_many, Some(6 + MAX_DRAWN));
+    assert!(v.layout.is_none());
+    assert_eq!(a.focus, Focus::Line);
+    assert_eq!(a.line.as_ref().unwrap().0, LineKind::Device);
+    check("topology-too-many", &draw(&mut a, 100, 12));
+    for c in "leaf1".chars() {
+        press_run(&mut a, &api, KeyCode::Char(c));
+    }
+    press_run(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.error, None);
+    assert_eq!(a.topology.as_ref().unwrap().too_many, None);
+    assert_eq!(rows_of(&a), [vec!["leaf1"], vec!["spine1", "spine2"]]);
+}
+
+/// The request handler of `rsim-api` with the 422 of a view of 2400 nodes
+/// for each `GET .../topology` with no parameter `around`.
+struct TooLarge {
+    local: Local,
+}
+
+impl Transport for TooLarge {
+    fn get(&self, path: &str, query: &[(String, String)]) -> Result<Reply, String> {
+        let refuse = path.ends_with("/topology")
+            && !path.contains("/queries/")
+            && !query.iter().any(|(k, _)| k == "around");
+        if !refuse {
+            return self.local.get(path, query);
+        }
+        let body = json!({
+            "type": "about:blank",
+            "title": "Invalid filter",
+            "status": 422,
+            "code": "invalid_filter",
+            "detail": "the view has 2400 nodes, more than 2000; use the level device, the filter devices or around"
+        });
+        Ok(Reply {
+            status: 422,
+            content_type: Some("application/problem+json".into()),
+            retry_after: None,
+            body: Box::new(std::io::Cursor::new(serde_json::to_vec(&body).unwrap())),
+        })
+    }
+}
+
+#[test]
+fn a_scope_above_the_node_limit_of_the_server_shows_the_device_field() {
+    let api = Api::new(Arc::new(TooLarge {
+        local: Local::new(),
+    }));
+    let mut a = app(false);
+    let jobs = a.start();
+    run(&mut a, &api, jobs);
+    let jobs = a.command("topology");
+    run(&mut a, &api, jobs);
+    assert_eq!(a.error, None);
+    let v = a.topology.as_ref().unwrap();
+    assert_eq!(v.too_many, Some(2400));
+    assert!(v.layout.is_none());
+    assert_eq!(a.focus, Focus::Line);
+    assert_eq!(a.line.as_ref().unwrap().0, LineKind::Device);
+    for c in "leaf1".chars() {
+        press_run(&mut a, &api, KeyCode::Char(c));
+    }
+    press_run(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.error, None);
+    assert_eq!(a.topology.as_ref().unwrap().too_many, None);
+    assert_eq!(rows_of(&a), [vec!["leaf1"], vec!["spine1", "spine2"]]);
+}
+
+#[test]
+fn a_click_selects_a_device_a_drag_moves_the_view_and_enter_opens_the_device() {
+    let (mut a, api) = after(false, "topology");
+    let buf = draw(&mut a, 100, 20);
+    let (x, y) = find(&buf, "spine1");
+    a.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    let v = a.topology.as_ref().unwrap();
+    let l = v.layout.as_ref().unwrap();
+    assert_eq!(l.cards[v.selected.unwrap()].id, "spine1");
+    let before = v.pan_in(v.area);
+    a.mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x - 6, y + 2));
+    a.mouse(mouse(MouseEventKind::Up(MouseButton::Left), x - 6, y + 2));
+    let v = a.topology.as_ref().unwrap();
+    assert_eq!(v.pan, Some((before.0 + 6, before.1 - 2)));
+    assert_eq!(v.drag, None);
+    check("topology-drag", &draw(&mut a, 100, 20));
+    press_run(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.screen, Screen::Table);
+    let view = a.view.as_ref().unwrap();
+    assert_eq!(view.table, "devices");
+    assert_eq!(
+        view.sel.filters,
+        [("device".to_string(), "spine1".to_string())]
+    );
+}
+
+#[test]
+fn down_selects_the_cards_in_the_order_of_the_rows() {
+    let (mut a, api) = after(false, "topology");
+    let selected = |a: &App| {
+        let v = a.topology.as_ref().unwrap();
+        v.selected
+            .map(|i| v.layout.as_ref().unwrap().cards[i].id.clone())
+    };
+    assert_eq!(selected(&a), None);
+    press_run(&mut a, &api, KeyCode::Down);
+    assert_eq!(selected(&a).as_deref(), Some("spine1"));
+    press_run(&mut a, &api, KeyCode::Down);
+    press_run(&mut a, &api, KeyCode::Down);
+    assert_eq!(selected(&a).as_deref(), Some("leaf1"));
+    press_run(&mut a, &api, KeyCode::End);
+    assert_eq!(selected(&a).as_deref(), Some("leaf4"));
+    press_run(&mut a, &api, KeyCode::Esc);
+    assert_eq!(a.screen, Screen::Tables);
+}

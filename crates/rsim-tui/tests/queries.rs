@@ -138,6 +138,10 @@ fn the_completion_gives_the_tables_the_verbs_the_columns_and_the_claims() {
     assert_eq!(c.text, "claim run bgp-peers-up --device ");
     let c = complete("up r", 4, &names);
     assert_eq!(c.text, "up r1:Ethernet1/1 ");
+    let c = complete("topo", 4, &names);
+    assert_eq!(c.text, "topology ");
+    let c = complete("topology --ar", 13, &names);
+    assert_eq!(c.text, "topology --around ");
     let c = complete("fib di", 6, &names);
     assert_eq!(c.text, "fib diff ");
     let c = complete("do", 2, &names);
