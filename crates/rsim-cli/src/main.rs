@@ -70,7 +70,7 @@ impl Cli {
 enum Command {
     /// The catalog of the tables: their columns and verbs.
     Tables,
-    /// A table of a twin: `rsim <twin> <table> [show|summarize|unique|top|lpm|describe] [--<column> <values>] [--<column>.<op> <value>] [--columns a,b] [--sort a,-b] [--limit n] [--cursor c] [--down <device>:<interface>]`.
+    /// A table of a twin: `rsim <twin> <table> [show|summarize|unique|top|lpm|describe] [--<column> <values>] [--<column>.<op> <value>] [--columns a,b] [--sort a,-b] [--limit n] [--cursor c] [--down <device>:<interface>]`, or a search of its tables: `rsim <twin> search <text> [--down <device>:<interface>]`.
     #[command(external_subcommand)]
     Table(Vec<String>),
     /// The devices, the functions and the endpoints of a topology.
@@ -548,6 +548,9 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
     if args.get(1).map(String::as_str) == Some("claim") {
         return claim_command(cli, args);
     }
+    if args.get(1).map(String::as_str) == Some("search") {
+        return search_command(cli, args);
+    }
     if args.get(1).map(String::as_str) == Some("topology") {
         return topology_command(cli, args);
     }
@@ -705,6 +708,62 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
 fn usage_error(detail: &str) -> ExitCode {
     let _ = writeln!(std::io::stderr().lock(), "error: {detail}");
     ExitCode::from(2)
+}
+
+/// `rsim <twin> search <text> [--down <device>:<interface>]`. The words of
+/// the text join with a space.
+fn search_command(cli: &Cli, args: &[String]) -> ExitCode {
+    use rsim_contract::table::SearchOp;
+    let twin = args[0]
+        .strip_prefix("builtin.")
+        .unwrap_or(&args[0])
+        .to_string();
+    let mut words = Vec::new();
+    let mut down = Vec::new();
+    let mut rest = args[2..].iter();
+    while let Some(a) = rest.next() {
+        if a == "--down" {
+            match rest.next() {
+                Some(v) => down.push(v.clone()),
+                None => return usage_error("--down needs a value"),
+            }
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    if words.is_empty() {
+        return usage_error("a search text is needed");
+    }
+    let q = words.join(" ");
+    let r = commands::load_with(&twin, &down).and_then(|t| tables::search(&twin, &t, &q));
+    emit(cli, r, |o| {
+        let mut out = String::new();
+        for g in &o.groups {
+            let filters: Vec<String> = g
+                .filters
+                .iter()
+                .map(|f| {
+                    let op = match f.op {
+                        SearchOp::Eq => "=",
+                        SearchOp::Contains => "contains",
+                        SearchOp::InPrefix => "in_prefix",
+                        SearchOp::Lpm => "lpm",
+                    };
+                    format!("{} {op} {}", f.column, f.value)
+                })
+                .collect();
+            out.push_str(&format!(
+                "{}: {} {}, {}\n",
+                g.table,
+                g.total,
+                if g.total == 1 { "row" } else { "rows" },
+                filters.join(", ")
+            ));
+            out.push_str(&rows_text(&g.columns, &g.rows));
+            out.push('\n');
+        }
+        out
+    })
 }
 
 /// `rsim <twin> claim list` and `rsim <twin> claim run <claim> [--device

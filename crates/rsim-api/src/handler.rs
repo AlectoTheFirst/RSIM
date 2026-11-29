@@ -853,6 +853,11 @@ fn twin_route(
             });
             Ok(json_response(&body))
         }
+        ["search"] => {
+            method(req, "GET")?;
+            let q = p.get("q").copied().unwrap_or_default();
+            Ok(json_response(&tables::search(top, l, q).map_err(err)?))
+        }
         ["coverage"] => {
             method(req, "GET")?;
             Ok(json_response(&coverage_report(top, l, req)?))

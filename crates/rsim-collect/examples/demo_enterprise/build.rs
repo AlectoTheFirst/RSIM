@@ -692,13 +692,18 @@ pub fn estate(cycle: usize) -> Estate {
         for (k, &w) in wans[site].iter().enumerate() {
             let wn = b.e.devs[w].name.clone();
             let inn = b.e.devs[inet].name.clone();
-            b.routed(
+            let (_, ia) = b.routed(
                 [10, s * 10 + 6, 0],
                 (w, "TenGigE0/0/0/4", "default", &inn),
                 (inet, &format!("TenGigabitEthernet0/1/{k}"), "default", &wn),
                 (10, Proto::Ospf, Proto::Ospf),
                 true,
             );
+            b.e.devs[w].statics.push(Static {
+                vrf: "default".into(),
+                prefix: (ip(0, 0, 0, 0), 0),
+                next_hop: ia,
+            });
         }
         let (net, isp) = if site == 0 {
             (ip(203, 0, 113, 0), ip(203, 0, 113, 1))

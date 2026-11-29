@@ -87,7 +87,35 @@ function wireguardBranch(): Branch {
   return { ...base, steps, verdict: { kind: "exit", destination: null, reason: { code: "exited", detail: "core1 pppoe0" } } };
 }
 
+/**
+ * A branch whose packets go into the WireGuard tunnel wg44 at step 1, come
+ * out of it at step 2, and go into the VXLAN tunnel of VNI 5001 at step 3.
+ */
+function reencapsulatedBranch(): Branch {
+  const base = a.branches[1]!;
+  const wg = { kind: "wireguard", src: { known: "198.51.100.1" }, dst: { known: "203.0.113.9" }, vni: null, label: null };
+  const vx = { kind: "vxlan", src: { known: "192.0.2.1" }, dst: { known: "192.0.2.2" }, vni: { known: 5001 }, label: null };
+  const withEncap = (ps: TraceStep["input"], encap: unknown[]) => ({
+    members: ps.members.map((m) => ({ ...m, current: { ...m.current, encap } as unknown as Header })),
+  });
+  const encapAt = (i: number): unknown[] => (i === 1 ? [wg] : i >= 3 ? [vx] : []);
+  const steps = base.steps.slice(0, 5).map((s, i) => ({
+    ...s,
+    device: "core1",
+    function: ["core1/acl", "core1/wireguard/wg44", "core1/wireguard/wg44-in", "core1/vxlan/nve1", "core1/egress"][i]!,
+    input: withEncap(s.input, i === 0 ? [] : encapAt(i - 1)),
+    output: withEncap(s.output, encapAt(i)),
+  }));
+  return { ...base, steps, verdict: { kind: "exit", destination: null, reason: { code: "exited", detail: "core1 eth1" } } };
+}
+
 describe("tunnel of an outer packet", () => {
+  it("is the tunnel of the last encapsulation after a decapsulation", () => {
+    const b = reencapsulatedBranch();
+    expect(b.steps).toHaveLength(5);
+    expect(tunnelOf(b)).toBe("VXLAN 5001");
+  });
+
   it("names the encapsulation kind and the function that encapsulates", () => {
     const b = wireguardBranch();
     expect(tunnelOf(b)).toBe("WireGuard wg44");
