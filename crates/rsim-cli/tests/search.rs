@@ -45,7 +45,13 @@ fn check_cases(cases: Vec<Case>) {
     let mut wrong = Vec::new();
     for (twin, q, kind, want) in cases {
         let t = commands::load(twin).unwrap();
-        let o = tables::search(twin, &t, q).unwrap_or_else(|e| panic!("{twin} {q}: {e:?}"));
+        let o = match tables::search(twin, &t, q) {
+            Ok(o) => o,
+            Err(e) => {
+                wrong.push(format!("{twin} {q:?}: {e:?}"));
+                continue;
+            }
+        };
         for g in &o.groups {
             assert_eq!(
                 g.rows.len(),
@@ -183,7 +189,7 @@ fn a_search_gives_a_group_for_each_table_with_a_match() {
                 group("fib", &[("prefix", InPrefix, 3)], 3),
             ],
         ),
-        (me, "mac:02-00-00-00-00-10", K::Mac, vec![]),
+        (me, "mac:02:00:00:00:00:10", K::Mac, vec![]),
         (
             me,
             "device:fra01-core-01",
