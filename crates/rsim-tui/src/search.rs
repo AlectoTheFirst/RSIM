@@ -81,6 +81,15 @@ impl SearchView {
     }
 }
 
+/// The count of rows: "1 row" or "<n> rows".
+fn rows_text(n: usize) -> String {
+    if n == 1 {
+        "1 row".into()
+    } else {
+        format!("{n} rows")
+    }
+}
+
 /// The text of the op of a filter.
 pub fn op_text(op: SearchOp) -> &'static str {
     match op {
@@ -353,7 +362,7 @@ impl App {
                         x + GAP,
                         y,
                         right,
-                        &format!("{} rows", g.total),
+                        &rows_text(g.total),
                         st.fg(t.ink_muted),
                     );
                 }
@@ -367,7 +376,7 @@ impl App {
                         x + GAP,
                         y,
                         right,
-                        &format!("{} rows", f.rows),
+                        &rows_text(f.rows),
                         st.fg(t.ink_muted),
                     );
                 }

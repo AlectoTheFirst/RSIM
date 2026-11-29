@@ -25,7 +25,7 @@
 │                                                                                                  │
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   f filter   w twins   : command   ? keys   q quit                                      
+ Enter open   f filter   / search   w twins   : command   ? keys   q quit                           
  http://127.0.0.1:8787  builtin.leaf-spine                                                          
                                                                                                     
 --
@@ -56,7 +56,7 @@ aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
 aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ijjjjjikkkkiiijikkkkkkiiijikkkkkiiijikkkkkkkiiijikkkkiiijikkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ijjjjjikkkkiiijikkkkkkiiijikkkkkkiiijikkkkkiiijikkkkkkkiiijikkkkiiijikkkkiiiiiiiiiiiiiiiiiiiiiiiiiii
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 --
