@@ -8,14 +8,14 @@ use std::collections::BTreeSet;
 use bgp_common::*;
 use rsim_functions::{RouteKind, RouteProtocol};
 use rsim_routing::Platform;
-use rsim_routing::bgp::converge::NOT_CHECKED;
+use rsim_routing::bgp::converge::{NOT_CHECKED, OTHER_STATE};
 use rsim_routing::bgp::{
     AdminValue, Aggregate, AsPath, Asn, Clause, Community, Convergence, Event, ExtCommunity,
     Family, MatchTerm, Network, NextHopSelf, Offer, PolicyBody, Reason, RouteDistinguisher,
     RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind, SessionStage, SetAction,
     compute, export, install_candidates, receive,
 };
-use rsim_routing::bgp::{Note, RouteAt, RoutingStage};
+use rsim_routing::bgp::{ConvergenceKind, Method, Note, Observed, RouteAt, RoutingStage};
 
 const P: &str = "203.0.113.0/24";
 
@@ -408,6 +408,139 @@ fn a_tie_with_one_installed_path_gives_one_outcome_for_each_tied_path() {
         panic!("{:?}", r.groups[0].convergence);
     };
     assert_eq!(outcomes.len(), 2);
+}
+
+fn observe(lab: &mut Lab, device: &str, next_hops: &[&str]) {
+    lab.input.observed.push(Observed {
+        device: device.to_string(),
+        vrf: "default".to_string(),
+        key: key(P),
+        next_hops: next_hops.iter().map(|h| ip(h)).collect(),
+        peers: BTreeSet::new(),
+    });
+}
+
+#[test]
+fn a_tie_with_a_collected_best_flag_of_1_tied_path_gives_that_path() {
+    let mut lab = dual_homed(Some(1));
+    observe(&mut lab, "r1", &["192.0.2.1", "192.0.2.5"]);
+    lab.input.observed[0].peers.insert(ip("192.0.2.1"));
+    let r = lab.run();
+    assert_eq!(r.groups[0].convergence.kind(), ConvergenceKind::Converged);
+    assert_eq!(
+        best(&r, "r1", P).unwrap().best.next_hop,
+        Some(ip("192.0.2.1"))
+    );
+}
+
+#[test]
+fn a_tie_with_a_collected_next_hop_of_1_tied_path_gives_that_path() {
+    let mut lab = dual_homed(Some(1));
+    observe(&mut lab, "r1", &["192.0.2.5"]);
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    let r = lab.run();
+    assert_eq!(r.groups[0].convergence.kind(), ConvergenceKind::Converged);
+    assert_eq!(
+        best(&r, "r1", P).unwrap().best.next_hop,
+        Some(ip("192.0.2.5"))
+    );
+    assert_eq!(as_path_of(&r, "r2", P), Some(vec![65001, 64500]));
+    let at = RouteAt {
+        device: "r1".to_string(),
+        vrf: "default".to_string(),
+        key: key(P),
+    };
+    assert_eq!(r.groups[0].parts[0].observed, BTreeSet::from([at]));
+}
+
+#[test]
+fn a_tie_with_no_collected_next_hop_of_a_tied_path_keeps_each_outcome() {
+    let mut lab = dual_homed(Some(1));
+    observe(&mut lab, "r1", &["198.51.100.9"]);
+    let r = lab.run();
+    assert_eq!(
+        r.groups[0].convergence.kind(),
+        ConvergenceKind::MultipleStableOutcomes
+    );
+    assert!(r.groups[0].parts[0].observed.is_empty());
+}
+
+#[test]
+fn a_tie_with_the_collected_next_hops_of_2_tied_paths_keeps_each_outcome() {
+    let mut lab = dual_homed(Some(1));
+    observe(&mut lab, "r1", &["192.0.2.1", "192.0.2.5"]);
+    let r = lab.run();
+    assert_eq!(
+        r.groups[0].convergence.kind(),
+        ConvergenceKind::MultipleStableOutcomes
+    );
+}
+
+/// 2 seeds that tie and a third seed with a shorter AS path.
+fn dual_homed_with_a_preferred_path() -> Lab {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500, 64510], None);
+    lab.seed("r1", "192.0.2.5", 64500, P, &[64500, 64511], None);
+    lab.seed("r1", "192.0.2.9", 64501, P, &[64501], None);
+    lab
+}
+
+#[test]
+fn a_fixed_point_that_the_collected_selection_confirms_gives_the_collected_state() {
+    let mut lab = dual_homed_with_a_preferred_path();
+    observe(&mut lab, "r1", &[]);
+    lab.input.observed[0].peers.insert(ip("192.0.2.9"));
+    let r = lab.run();
+    assert_eq!(r.groups[0].parts[0].method, Method::CollectedState);
+    assert_eq!(
+        r.groups[0].convergence,
+        Convergence::Converged {
+            note: Some(Note {
+                text: OTHER_STATE,
+                wheel: Vec::new(),
+            })
+        }
+    );
+    assert_eq!(
+        best(&r, "r1", P).unwrap().best.next_hop,
+        Some(ip("192.0.2.9"))
+    );
+}
+
+#[test]
+fn a_fixed_point_that_the_collected_selection_does_not_mark_gives_no_collected_state() {
+    let mut lab = dual_homed_with_a_preferred_path();
+    observe(&mut lab, "r1", &[]);
+    lab.input.observed[0].peers.insert(ip("192.0.2.1"));
+    let r = lab.run();
+    assert_ne!(r.groups[0].parts[0].method, Method::CollectedState);
+}
+
+#[test]
+fn a_med_pair_of_candidates_of_1_neighbour_as_gives_the_uniqueness_check() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], Some(20));
+    lab.seed("r1", "192.0.2.5", 64500, P, &[64500], Some(10));
+    let r = lab.run();
+    assert_eq!(r.groups[0].parts[0].method, Method::UniquenessCheck);
+    assert_eq!(
+        best(&r, "r1", P).unwrap().best.next_hop,
+        Some(ip("192.0.2.5"))
+    );
+}
+
+#[test]
+fn a_med_pair_of_candidates_of_2_neighbour_ases_gives_no_uniqueness_check() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], Some(20));
+    lab.seed("r1", "192.0.2.5", 64500, P, &[64500], Some(10));
+    lab.seed("r1", "192.0.2.9", 64501, P, &[64501], None);
+    let r = lab.run();
+    assert_ne!(r.groups[0].parts[0].method, Method::UniquenessCheck);
 }
 
 #[test]
