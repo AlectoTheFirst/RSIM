@@ -88,6 +88,36 @@ pub struct BgpInput {
     /// The installed routes other than BGP routes that the `redistribute`
     /// statements read. A route of a VRF with no process is not read.
     pub igp_routes: Vec<IgpRoute>,
+    /// The collected selection of a key at a process. A tie of the
+    /// selection gives the tied path that [`Observed`] marks, when it marks
+    /// exactly 1 tied path.
+    pub observed: Vec<Observed>,
+}
+
+/// The collected selection of `key` at the process of `device` and `vrf`.
+/// A path is marked when its neighbour address is in `peers`, or, with no
+/// peer, when its next hop is in `next_hops`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Observed {
+    pub device: String,
+    pub vrf: String,
+    pub key: RouteKey,
+    /// The neighbours whose collected table marks the path of the key as
+    /// the best path.
+    pub peers: BTreeSet<IpAddr>,
+    /// The next hops of the installed BGP route of the key.
+    pub next_hops: BTreeSet<IpAddr>,
+}
+
+impl Observed {
+    /// True if the collected selection marks `p`.
+    pub fn marks(&self, p: &BgpPath) -> bool {
+        if self.peers.is_empty() {
+            p.next_hop.is_some_and(|h| self.next_hops.contains(&h))
+        } else {
+            p.peer.address.is_some_and(|a| self.peers.contains(&a))
+        }
+    }
 }
 
 /// An input that the calculation cannot read.
@@ -442,6 +472,9 @@ pub(crate) struct Net<'a> {
     pub rd_component: BTreeMap<RouteDistinguisher, usize>,
     /// True for a process that holds the unicast keys.
     pub unicast: Vec<bool>,
+    /// The collected selection of each process and key of
+    /// [`BgpInput::observed`].
+    pub observed: BTreeMap<(usize, RouteKey), &'a Observed>,
     pub igp: &'a dyn IgpView,
 }
 
@@ -597,6 +630,12 @@ impl<'a> Net<'a> {
                         .any(|l| l.to == i && l.kind != LeakKind::EvpnExport)
             })
             .collect();
+        let mut observed = BTreeMap::new();
+        for o in &input.observed {
+            if let Some(i) = index_of(&o.device, &o.vrf) {
+                observed.insert((i, o.key), o);
+            }
+        }
         Ok(Net {
             procs,
             links,
@@ -606,6 +645,7 @@ impl<'a> Net<'a> {
             evpn,
             rd_component,
             unicast,
+            observed,
             igp,
         })
     }
@@ -1158,8 +1198,39 @@ impl<'n, 'a> Group<'n, 'a> {
         Some(out)
     }
 
-    /// The selection of `v` from `cands`.
+    /// The selection of `v` from `cands`, with a tie that the collected
+    /// selection of `v` decides as [`Group::observe`] gives it.
     pub fn choose(&self, v: usize, cands: &[Cand]) -> Choice {
+        match self.choose_unobserved(v, cands) {
+            Choice::Tie(t) => self.observe(v, t),
+            c => c,
+        }
+    }
+
+    /// The tied path of `tied` that the collected selection of `v` marks,
+    /// when it marks exactly 1 tied path, else the tie.
+    pub fn observe(&self, v: usize, tied: Vec<(Source, Selection)>) -> Choice {
+        if let Some(o) = self.net.observed.get(&self.vars[v]) {
+            let mut hit = tied.iter().filter(|(_, s)| o.marks(&s.best));
+            if let (Some((src, sel)), None) = (hit.next(), hit.next()) {
+                return Choice::Best(*src, Box::new(sel.clone()));
+            }
+        }
+        Choice::Tie(tied)
+    }
+
+    /// True if the collected selection of `v` marks exactly 1 of the paths
+    /// `a` and `b`.
+    pub fn observed_between(&self, v: usize, a: &BgpPath, b: &BgpPath) -> bool {
+        self.net
+            .observed
+            .get(&self.vars[v])
+            .is_some_and(|o| o.marks(a) != o.marks(b))
+    }
+
+    /// The selection of `v` from `cands` with no use of the collected
+    /// selection.
+    pub fn choose_unobserved(&self, v: usize, cands: &[Cand]) -> Choice {
         if cands.is_empty() {
             return Choice::None;
         }

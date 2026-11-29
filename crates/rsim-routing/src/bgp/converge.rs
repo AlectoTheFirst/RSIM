@@ -5,6 +5,10 @@
 //! with the keys inside it, and each key whose prefix holds a possible next
 //! hop with all keys. Each group runs alone, in the order of its first key.
 //!
+//! A tie of a selection gives the tied path whose next hop is a collected
+//! next hop of [`BgpInput::observed`], when exactly 1 tied path has one.
+//! The result of a component lists these routes.
+//!
 //! 1. The forward pass runs synchronous rounds from the state with no best
 //!    path. Each round computes the best path of each variable from the
 //!    best paths of the round before. Brent's algorithm finds the fixed
@@ -12,14 +16,27 @@
 //! 2. The uniqueness check builds the possible candidates of each variable
 //!    by a closure over the sessions. It runs on each component of the
 //!    variables over the dependencies of their candidates, and it applies to
-//!    a component when no candidate is unknown and no pair of candidates of a variable is decided by the MED
-//!    with no always-compare-med, by the IGP cost, or by a tie. A pair that
+//!    a component when no candidate is unknown and no pair of candidates
+//!    of a variable from 2 sources is decided by the MED with no
+//!    always-compare-med, by the IGP cost, or by a tie that the collected
+//!    next hops do not decide. A pair that
 //!    the cluster list, the originator ID or the neighbour address decides
 //!    has a strict order, also at a route reflector. The greedy
 //!    construction of Griffin, Shepherd and Wilfong then fixes a variable
 //!    when its selection from the fixed variables does not change by any
 //!    possible candidate from a variable that is not fixed. A fixed point
 //!    with each variable fixed to its value is `Converged`.
+//!    A component where the check does not apply takes the state of the
+//!    rounds with the collected selection, with no search, when the
+//!    collected selection confirms it. In these rounds, a variable with a
+//!    collected selection takes the candidate that it marks, when it marks
+//!    exactly 1. The state is confirmed when a variable of the component has
+//!    a collected selection, the selection of each variable from the state
+//!    is its best path and no tie, and the collected selection of each
+//!    variable marks its best path. Its method is the check of the
+//!    collected state, and the group gets the note "another stable state is
+//!    possible" when the forward pass reaches a fixed point. Else the detail
+//!    of the component holds the reason why the check stops.
 //! 3. Else the search assigns each variable that is not fixed a source:
 //!    no path, an unknown path, the `network` path, the aggregate path, a
 //!    seed, a session or a leak. The path of a variable follows from its
@@ -44,7 +61,8 @@
 //!    the reason "convergence not determined" and the text of each unknown
 //!    route of the outcome as its details, and each variable with a
 //!    possible candidate is unknown. More give `MultipleStableOutcomes`,
-//!    and the routes of the group are unknown.
+//!    and the routes of the component are unknown. The routes of the other
+//!    components keep their result.
 //!    0 outcomes with a fixed point of the forward pass give the result
 //!    `Unknown` with the reason "internal error".
 //! 5. A component whose search stops at the limit gives the result
@@ -65,7 +83,7 @@ use super::propagate::{
     BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source, inside,
 };
 use super::session::Offer;
-use super::{BgpPath, Family, LocalOrigin, Reason, RouteKey, SessionKind, Unknown};
+use super::{BgpPath, Family, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown};
 use crate::install::Candidate;
 use crate::platform::{Origin, Platform};
 
@@ -76,6 +94,10 @@ pub const NOT_SAFE: &str = "not safe under all timings";
 /// The note of a group with one stable outcome of the search, a fixed point
 /// of the forward pass and no dispute wheel.
 pub const NOT_CHECKED: &str = "safety under all timings not checked";
+
+/// The note of a group with a component whose state the collected
+/// selection confirms.
+pub const OTHER_STATE: &str = "another stable state is possible";
 
 /// The steps of the search of one component in [`compute`].
 pub const SEARCH_STEP_LIMIT: usize = 1_000_000;
@@ -196,6 +218,10 @@ pub enum Method {
     /// Each variable has 1 possible value, so the component has exactly 1
     /// stable outcome.
     OneValue,
+    /// The stable state of the rounds with the collected selection is the
+    /// state that the collected selection confirms. Another stable state is
+    /// possible.
+    CollectedState,
 }
 
 impl Method {
@@ -205,6 +231,7 @@ impl Method {
             Method::CompleteSearch => "complete search",
             Method::StepLimit => "search to the step limit",
             Method::OneValue => "one possible value of each variable",
+            Method::CollectedState => "check of the collected state",
         }
     }
 }
@@ -221,6 +248,8 @@ pub struct PartResult {
     /// The count of distinct stable outcomes that the search finds.
     pub outcomes: usize,
     pub convergence: ConvergenceKind,
+    /// The routes of the result whose tie the collected next hops decide.
+    pub observed: BTreeSet<RouteAt>,
 }
 
 /// An event of the calculation for the 3D view.
@@ -245,8 +274,8 @@ pub enum Event {
 /// The result of the BGP calculation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BgpResult {
-    /// The state of each route with a path. The routes of a group with a
-    /// result other than `Converged` are unknown.
+    /// The state of each route with a path. The routes of a component with
+    /// a result other than `Converged` are unknown.
     pub routes: BTreeMap<RouteAt, RouteState>,
     pub groups: Vec<GroupResult>,
     pub events: Vec<Event>,
@@ -578,45 +607,172 @@ fn domains(g: &Group<'_, '_>) -> Vec<BTreeSet<BestPath>> {
     }
 }
 
-/// True if the uniqueness check applies to the variables `part` of the
-/// group with the domains `dom`.
-fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> bool {
+/// `Ok` if the uniqueness check applies to the variables `part` of the
+/// group with the domains `dom`: no possible candidate is unknown, and each
+/// pair of possible candidates from different sources has a best path that
+/// no IGP cost decides, and no MED with no always-compare-med unless each
+/// possible candidate of the variable has the same neighbour AS. A tie that
+/// the observed next hops decide applies. 2 candidates from one source never
+/// compete, because a source sends 1 path at a time. `Err` holds the first
+/// variable and pair where the check does not apply.
+fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Result<(), String> {
+    let none = vec![None; g.vars.len()];
     for &v in part {
-        let d = &dom[v];
-        if d.iter().any(|b| matches!(b, BestPath::Unknown(_))) {
-            return false;
+        let (p, k) = g.at(v);
+        let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
+        let cands = possible(g, v, dom, &none);
+        let mut held: Vec<(Source, &BgpPath)> = Vec::with_capacity(cands.len());
+        for (_, c) in &cands {
+            match &c.offer {
+                Ok(x) => held.push((c.source, x)),
+                Err(u) => return Err(format!("{at}: a candidate is unknown: {u}")),
+            }
         }
-        let held: Vec<&BgpPath> = d
-            .iter()
-            .filter_map(|b| match b {
-                BestPath::Path(x) => Some(x),
-                _ => None,
-            })
-            .collect();
         if held.is_empty() {
             continue;
         }
-        let (p, _) = g.at(v);
         let Some(profile) = p.profile() else {
-            return false;
+            return Err(format!("{at}: no bgp profile"));
         };
+        let first = held[0].1.as_path.neighbour_as();
+        let one_as = first != NeighbourAs::Set
+            && held.iter().all(|(_, x)| x.as_path.neighbour_as() == first);
+        let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {
-                let pair = [held[i].clone(), held[j].clone()];
-                match decide(&pair, &p.options, Some(&profile)) {
-                    Decision::Best { step, .. } => {
-                        if step == Some(DecisionStep::IgpCost)
-                            || (step == Some(DecisionStep::Med) && !p.options.always_compare_med)
-                        {
-                            return false;
+                if held[i].0 == held[j].0 {
+                    continue;
+                }
+                let (a, b) = (held[i].1, held[j].1);
+                let pair = [a.clone(), b.clone()];
+                let what = match decide(&pair, &p.options, Some(&profile)) {
+                    Decision::Tie { .. } if g.observed_between(v, a, b) => continue,
+                    Decision::Best { step, .. } => match step {
+                        Some(DecisionStep::IgpCost) => "the igp cost decides",
+                        Some(DecisionStep::Med) if !p.options.always_compare_med && !one_as => {
+                            "the med decides and the candidates have more than 1 neighbour as"
                         }
+                        _ => continue,
+                    },
+                    Decision::Tie { .. } => "a tie with no observed next hop of 1 of the paths",
+                    _ => "the decision is not known",
+                };
+                return Err(format!(
+                    "{at}: {what} between the paths with the next hops {} and {}",
+                    hop(a),
+                    hop(b)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rounds of the forward pass in which a variable with a collected
+/// selection takes the candidate that it marks, when it marks exactly 1
+/// candidate. The fixed point, or `Err` after `4 * n + 16` rounds for `n`
+/// variables with no fixed point.
+fn collected_pass(g: &Group<'_, '_>) -> Result<Vec<BestPath>, String> {
+    let n = g.vars.len();
+    let mut state = vec![BestPath::None; n];
+    for _ in 0..4 * n + 16 {
+        let get = |w: usize| Some(state[w].clone());
+        let next: Vec<BestPath> = (0..n)
+            .map(|v| {
+                let cands = g
+                    .candidates(v, &get)
+                    .expect("a full state gives each variable");
+                if let Some(o) = g.net.observed.get(&g.vars[v]) {
+                    let mut hit = cands
+                        .iter()
+                        .filter_map(|c| c.offer.as_ref().ok())
+                        .filter(|x| o.marks(x));
+                    if let (Some(x), None) = (hit.next(), hit.next()) {
+                        return BestPath::Path(x.clone());
                     }
-                    _ => return false,
+                }
+                g.choose(v, &cands).pick()
+            })
+            .collect();
+        if next == state {
+            return Ok(state);
+        }
+        state = next;
+    }
+    let get = |w: usize| Some(state[w].clone());
+    let mut by: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (v, now) in state.iter().enumerate() {
+        let cands = g
+            .candidates(v, &get)
+            .expect("a full state gives each variable");
+        if g.choose(v, &cands).pick() != *now {
+            let at = route_at(g, v);
+            by.entry((at.device, at.vrf))
+                .or_default()
+                .insert(at.key.prefix.to_string());
+        }
+    }
+    let list: Vec<String> = by
+        .into_iter()
+        .map(|((d, vrf), p)| {
+            format!(
+                "{d} in vrf {vrf} for {}",
+                p.into_iter().collect::<Vec<_>>().join(" ")
+            )
+        })
+        .collect();
+    Err(format!(
+        "the rounds with the collected selection reach no fixed point, and the routes that change \
+         are {}",
+        list.join(", ")
+    ))
+}
+
+/// `Ok` if `state` is a stable state that the collected selection confirms
+/// for the variables `part`: a variable of `part` has a collected
+/// selection, the selection of each variable from `state` is its best path
+/// and no tie, and the collected selection of each variable marks its best
+/// path or its best path is unknown. `Err` holds the first variable where
+/// the check stops.
+fn confirmed(g: &Group<'_, '_>, part: &[usize], state: &[BestPath]) -> Result<(), String> {
+    let get = |w: usize| Some(state[w].clone());
+    let mut any = false;
+    for &v in part {
+        let (p, k) = g.at(v);
+        let at = format!("{} in vrf {} for {}", p.device, p.vrf, k.prefix);
+        let Some(cands) = g.candidates(v, &get) else {
+            return Err(format!("{at}: the candidates are not known"));
+        };
+        let choice = g.choose(v, &cands);
+        if matches!(choice, Choice::Tie(_)) {
+            return Err(format!("{at}: a tie with no collected selection"));
+        }
+        if choice.pick() != state[v] {
+            return Err(format!("{at}: the state is not stable"));
+        }
+        if let Some(o) = g.net.observed.get(&g.vars[v]) {
+            any = true;
+            match &state[v] {
+                BestPath::Path(b) if o.marks(b) => {}
+                BestPath::Unknown(_) => {}
+                BestPath::Path(b) => {
+                    return Err(format!(
+                        "{at}: the collected selection does not mark the best path with the next \
+                         hop {}",
+                        b.next_hop.map_or("none".to_string(), |h| h.to_string())
+                    ));
+                }
+                BestPath::None => {
+                    return Err(format!("{at}: a collected selection and no best path"));
                 }
             }
         }
     }
-    true
+    if any {
+        Ok(())
+    } else {
+        Err("no variable has a collected selection".to_string())
+    }
 }
 
 /// The greedy construction: the fixed value of each variable that it
@@ -1226,12 +1382,17 @@ fn search(
 
 /// The method, the steps, the count of distinct outcomes and the stop at
 /// the step limit of the search of one component of a group.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Searching {
     method: Method,
     steps: usize,
     outcomes: usize,
     limited: bool,
+    /// The first variable and pair where the uniqueness check does not
+    /// apply.
+    blocked: Option<String>,
+    /// The reason why the check of the collected state does not apply.
+    unconfirmed: Option<String>,
 }
 
 fn run_group(
@@ -1252,8 +1413,10 @@ fn run_group(
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
     let mut wheel = None;
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
+    let mut collected: Option<Result<Vec<BestPath>, String>> = None;
     for part in &parts {
-        let checked = strict(&g, &dom, part);
+        let check = strict(&g, &dom, part);
+        let checked = check.is_ok();
         searched.push(Searching {
             method: if checked {
                 Method::UniquenessCheck
@@ -1263,8 +1426,25 @@ fn run_group(
             steps: 0,
             outcomes: 1,
             limited: false,
+            blocked: check.err(),
+            unconfirmed: None,
         });
         if !checked {
+            let e = searched.last_mut().expect("just pushed");
+            let check = collected
+                .get_or_insert_with(|| collected_pass(&g))
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|state| confirmed(&g, part, state).map(|()| state.clone()));
+            match check {
+                Ok(state) => {
+                    for &v in part {
+                        fixed[v] = Some(state[v].clone());
+                    }
+                    e.method = Method::CollectedState;
+                }
+                Err(why) => e.unconfirmed = Some(why),
+            }
             continue;
         }
         let mut active = vec![false; n];
@@ -1343,6 +1523,8 @@ fn run_group(
             steps,
             outcomes,
             limited,
+            ref blocked,
+            ref unconfirmed,
         } = searched[pi];
         let unknown: BTreeSet<String> = part
             .iter()
@@ -1357,12 +1539,18 @@ fn run_group(
                     .iter()
                     .map(|&v| g.vars[v].1.prefix.to_string())
                     .collect();
-                let text = format!(
+                let mut text = format!(
                     "the search of the component of {} variables with the prefixes {} ends at \
                      the limit of {limit} steps after {steps} steps",
                     part.len(),
                     prefixes.into_iter().collect::<Vec<_>>().join(" ")
                 );
+                if let Some(b) = blocked {
+                    text.push_str(&format!(", the uniqueness check stops at {b}"));
+                }
+                if let Some(c) = unconfirmed {
+                    text.push_str(&format!(", the check of the collected state stops: {c}"));
+                }
                 not_determined.insert(text.clone());
                 (
                     ConvergenceKind::Unknown,
@@ -1421,6 +1609,20 @@ fn run_group(
                 }
             }
         }
+        let observed = if kind == ConvergenceKind::Converged {
+            part.iter()
+                .filter(|&&v| {
+                    let get = |w: usize| Some(picks[w].clone());
+                    g.candidates(v, &get).is_some_and(|c| {
+                        matches!(g.choose_unobserved(v, &c), Choice::Tie(_))
+                            && matches!(g.choose(v, &c), Choice::Best(..))
+                    })
+                })
+                .map(|&v| route_at(&g, v))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         results.push(PartResult {
             keys: part.iter().map(|&v| g.vars[v].1).collect(),
             variables: part.len(),
@@ -1428,6 +1630,7 @@ fn run_group(
             steps,
             outcomes,
             convergence: kind,
+            observed,
         });
     }
     let worst = results
@@ -1438,9 +1641,14 @@ fn run_group(
     let searched_any = results
         .iter()
         .any(|r| matches!(r.method, Method::CompleteSearch | Method::StepLimit));
+    let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
             note: match (wheel, &fwd, searched_any) {
+                (None, Forward::Fixed, _) if by_collected => Some(Note {
+                    text: OTHER_STATE,
+                    wheel: Vec::new(),
+                }),
                 (_, Forward::Fixed, false) => None,
                 (Some(w), _, _) => Some(Note {
                     text: NOT_SAFE,

@@ -365,6 +365,29 @@ fn the_tunnel_end_of_an_imported_route_resolves_in_the_default_vrf() {
 }
 
 #[test]
+fn a_vrf_does_not_import_a_path_with_its_own_tunnel_end_as_the_next_hop() {
+    let mut input = fabric();
+    for p in input
+        .processes
+        .iter_mut()
+        .filter(|p| p.device == "l2" && p.vrf == "A")
+    {
+        p.targets.evpn_next_hop = Some(ip("192.0.2.11"));
+    }
+    let r = compute(&input, &View::default()).unwrap();
+    assert!(
+        r.groups
+            .iter()
+            .all(|g| g.convergence.kind() == ConvergenceKind::Converged),
+        "{:?}",
+        r.groups
+    );
+    assert!(!r.routes.contains_key(&at("l2", "A", "10.1.1.0/24")));
+    assert!(!r.routes.contains_key(&at("l1", "A", "10.1.2.0/24")));
+    assert!(selected(&r, "l1", "A", "10.1.1.0/24").is_some());
+}
+
+#[test]
 fn a_vrf_that_imports_one_prefix_from_2_leaves_through_the_reflector_converges() {
     let mut input = fabric();
     input

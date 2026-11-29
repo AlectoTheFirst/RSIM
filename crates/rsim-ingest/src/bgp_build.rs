@@ -30,8 +30,14 @@
 //! and a collected BGP route under a gap is not computed, unless it is
 //! seeded. A collected BGP route is seeded when the computed best path and
 //! each multipath path of its device and VRF come from a peer outside the
-//! twin and their next hops are the collected next hops. A collected BGP route of a key of a group whose
-//! convergence is unknown is not computed with the reason of the group.
+//! twin and their next hops are the collected next hops. A collected BGP
+//! route whose computed route is unknown is not computed with the reason of
+//! the computed route.
+//!
+//! The collected selection of a key at a process decides a tie of the
+//! selection: the neighbours of the read received and accepted tables of
+//! the section `bgp_routes` that mark a path of the key best, and the next
+//! hops of its collected BGP route.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -41,9 +47,9 @@ use rsim_functions::{Fib, Route, RouteKind, RouteProtocol};
 use rsim_guard::Class;
 use rsim_routing::bgp::{
     AsPath, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence, DEFAULT_VRF as ROUTING_DEFAULT,
-    Event, Family, IgpRoute, IgpSource, IgpView, LocalOrigin, OverlayCandidate, Peer, Resolution,
-    RouteAt, RouteKey, RouteState, Seed, Session, SessionEnd, SessionKind, install_candidates,
-    overlay_candidates,
+    Event, Family, IgpRoute, IgpSource, IgpView, LocalOrigin, Observed, OverlayCandidate, Peer,
+    Resolution, RouteAt, RouteKey, RouteState, Seed, Session, SessionEnd, SessionKind,
+    install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -597,6 +603,25 @@ fn installed(
     out
 }
 
+/// The collected selection of `prefix` at the process of `device` and
+/// `vrf` in `observed`.
+fn observed_at<'a>(
+    observed: &'a mut BTreeMap<(String, String, Prefix), Observed>,
+    device: &str,
+    vrf: &str,
+    prefix: Prefix,
+) -> &'a mut Observed {
+    observed
+        .entry((device.to_string(), vrf.to_string(), prefix))
+        .or_insert_with(|| Observed {
+            device: device.to_string(),
+            vrf: vrf.to_string(),
+            key: RouteKey::unicast(prefix),
+            peers: BTreeSet::new(),
+            next_hops: BTreeSet::new(),
+        })
+}
+
 /// The BGP calculation of the lowered devices with the BGP peer facts of
 /// the link join. `before` holds the installed BGP routes of the round
 /// before, empty for the first round.
@@ -966,26 +991,41 @@ pub fn build(
             });
         }
     }
+    // The collected selection of each key: the neighbours of the read
+    // received and accepted tables that mark a path best, and the next hops
+    // of the collected BGP route.
+    let mut observed: BTreeMap<(String, String, Prefix), Observed> = BTreeMap::new();
+    for (d, x) in devices {
+        for t in x.tables.iter().filter(|t| {
+            t.complete()
+                && matches!(
+                    t.direction,
+                    crate::bgp_routes::Direction::Received | crate::bgp_routes::Direction::Accepted
+                )
+        }) {
+            for row in t.rows.iter().filter(|r| r.best) {
+                observed_at(&mut observed, d, &t.vrf, row.prefix)
+                    .peers
+                    .insert(t.peer);
+            }
+        }
+        for c in &x.collected {
+            observed_at(&mut observed, d, &c.vrf, c.prefix)
+                .next_hops
+                .extend(c.next_hops.iter().copied());
+        }
+    }
+    let observed = observed.into_values().collect();
     let input = BgpInput {
         processes,
         sessions: sessions.into_iter().collect(),
         seeds,
         igp_routes,
+        observed,
     };
     let result = (!input.processes.is_empty()).then(|| {
         rsim_routing::bgp::compute(&input, &Igp { tables: &igp }).map_err(|e| e.to_string())
     });
-    // The reason of each key of a group whose convergence is unknown.
-    let mut unknown_keys: BTreeMap<RouteKey, String> = BTreeMap::new();
-    if let Some(Ok(r)) = &result {
-        for g in &r.groups {
-            if let Convergence::Unknown { reason } = &g.convergence {
-                for k in &g.keys {
-                    unknown_keys.insert(*k, reason.to_string());
-                }
-            }
-        }
-    }
     let mut vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>> = BTreeMap::new();
     if let Some(Ok(r)) = &result {
         for ((d, v), cands) in overlay_candidates(r, &input.processes) {
@@ -1065,9 +1105,8 @@ pub fn build(
                 Class::NotComputed("no bgp process of the vrf".to_string())
             } else {
                 match &result {
-                    Some(Ok(r)) => match (r.routes.get(&at), unknown_keys.get(&at.key)) {
-                        (Some(RouteState::Unknown(u)), _) => Class::NotComputed(u.to_string()),
-                        (_, Some(why)) => Class::NotComputed(why.clone()),
+                    Some(Ok(r)) => match r.routes.get(&at) {
+                        Some(RouteState::Unknown(u)) => Class::NotComputed(u.to_string()),
                         _ => Class::Compared,
                     },
                     Some(Err(e)) => Class::NotComputed(format!("bgp calculation not run: {e}")),
@@ -1132,6 +1171,17 @@ pub fn build(
             for ((d, g), (n, changed)) in rounds {
                 notes.entry(d).or_default().push(format!(
                     "bgp group {g}: {n} rounds with a change, {changed} route changes"
+                ));
+            }
+            for at in r
+                .groups
+                .iter()
+                .flat_map(|g| g.parts.iter())
+                .flat_map(|p| &p.observed)
+            {
+                notes.entry(at.device.clone()).or_default().push(format!(
+                    "bgp route {} in vrf {}: the collected selection decides the tie",
+                    at.key.prefix, at.vrf
                 ));
             }
             // The method that decides each component of each group.

@@ -8,7 +8,10 @@
 //!   A selection from an EVPN import or a VRF leak is not advertised.
 //! - A VRF imports an EVPN IP prefix route of the process of the default VRF
 //!   whose route targets hold an EVPN import route target of the VRF. A
-//!   local path of the default VRF is not imported. The imported path keeps
+//!   local path of the default VRF and a path whose next hop is the tunnel
+//!   end of the VRF, as from the other switch of a vPC pair with a shared
+//!   tunnel end, are not imported (RFC 4271 section 5.1.3). The imported
+//!   path keeps
 //!   its attributes, and its next hop resolves in the default VRF.
 //! - A VRF imports the unicast selection of another VRF of the device when
 //!   an export route target of that VRF is an import route target of the
@@ -67,7 +70,10 @@ pub fn evpn_export(vrf: &BgpProcess, default: &BgpProcess, best: &BgpPath) -> Of
 /// The path that the process `vrf` imports for the best path `best` of an
 /// EVPN IP prefix route of the process of the default VRF of its device.
 pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath) -> Offer {
-    if vrf.vrf == DEFAULT_VRF || matches!(best.peer.kind, SessionKind::Local(_)) {
+    if vrf.vrf == DEFAULT_VRF
+        || matches!(best.peer.kind, SessionKind::Local(_))
+        || (best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop)
+    {
         return Offer::None;
     }
     if !best

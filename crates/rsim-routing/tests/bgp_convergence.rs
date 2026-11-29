@@ -650,7 +650,10 @@ fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
     assert_eq!(part.steps, 1);
     let text = format!(
         "the search of the component of {} variables with the prefixes {SPP_PREFIX} ends at the \
-         limit of 1 steps after 1 steps",
+         limit of 1 steps after 1 steps, the uniqueness check stops at r1 in vrf default for \
+         {SPP_PREFIX}: the igp cost decides between the paths with the next hops 198.51.100.1 \
+         and 198.51.100.2, the check of the collected state stops: r1 in vrf default for \
+         {SPP_PREFIX}: a tie with no collected selection",
         part.variables
     );
     assert_eq!(reason.reason, Reason::ConvergenceNotDetermined);

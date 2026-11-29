@@ -48,8 +48,8 @@ pub use process::{
 };
 pub use profile::{BgpProfile, DECISION_ORDER, MatchReads, RedistributeDefaults, UndefinedPolicy};
 pub use propagate::{
-    BestPath, BgpInput, IgpView, InputError, OriginateInput, OriginateStage, Resolution, Seed,
-    Selection, aggregate_as_path, aggregate_offer, network_offer,
+    BestPath, BgpInput, IgpView, InputError, Observed, OriginateInput, OriginateStage, Resolution,
+    Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
 };
 pub use redistribute::{IgpRoute, IgpSource, RedistributeStage, redistribute_offer};
 pub use session::{Offer, Session, SessionEnd, SessionStage, export, receive};
