@@ -247,8 +247,11 @@ async fn the_api_sections_read_the_nodes_the_guests_and_the_firewall() {
     assert_eq!(config["201"]["config"]["hostname"], "ct1");
     assert!(config["201"]["config"].get("rootfs").is_none());
     let bytes = String::from_utf8(by_name(&s, "guest_config").clone().unwrap()).unwrap();
-    for secret in ["fake-hash", "fake-key", "uuid=fake"] {
-        assert!(!bytes.contains(secret), "{secret} is in the section");
+    for removed in ["fake-hash", "fake-key", "uuid=fake"] {
+        assert!(
+            !bytes.contains(removed),
+            "a removed value is in the section"
+        );
     }
 
     let interfaces = json_of(by_name(&s, "guest_interfaces"));
