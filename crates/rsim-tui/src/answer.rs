@@ -76,6 +76,23 @@ impl Path {
         }
         out
     }
+
+    /// The label of the end of a path outside its devices: the endpoint of
+    /// a delivery to an endpoint, or `exit <interface>` of an exit. A
+    /// delivery to a device of the path and a drop have none.
+    pub fn end(&self) -> Option<String> {
+        let place = self.place.as_deref()?;
+        match self.verdict.as_str() {
+            "deliver" if self.devices().last().map(String::as_str) != Some(place) => {
+                Some(place.to_string())
+            }
+            "exit" => Some(format!(
+                "exit {}",
+                place.rsplit(' ').next().unwrap_or(place)
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// The reply of a forward path.

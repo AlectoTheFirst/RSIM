@@ -728,6 +728,10 @@ impl App {
             Want::Topology {
                 piece: Piece::Twin, ..
             } if crate::topology::node_count(&e).is_some() => self.topology_too_many(&e),
+            Want::Topology {
+                piece: Piece::Around,
+                ..
+            } if crate::topology::node_count(&e).is_some() => self.around_refused(),
             Want::Search { generation } if generation != self.search_gen => Vec::new(),
             Want::Search { .. } if e.code() == "snapshot_replaced" => self.replaced(),
             Want::Source { generation, span } if generation == self.generation => {

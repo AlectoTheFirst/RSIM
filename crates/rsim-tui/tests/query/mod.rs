@@ -11,11 +11,12 @@ use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKin
 use rsim_contract::args::Form;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::source::{SourceLineJson, SourceTextJson, StepSourceJson};
-use rsim_tui::answer::step_entries;
+use rsim_tui::answer::{Answer, Hop, Path as AnswerPath, step_entries};
 use rsim_tui::app::{self, App, Job, Options, Screen};
 use rsim_tui::client::{Api, Reply, Transport};
 use rsim_tui::command::{PATH_FIELDS, SET_FIELDS};
-use rsim_tui::query::{HopRow, Region};
+use rsim_tui::ladder::{Rung, ladder};
+use rsim_tui::query::{HopRow, QueryView, Region};
 use rsim_tui::theme::{Depth, Scheme, Theme};
 use serde_json::{Value, json};
 
@@ -542,4 +543,84 @@ fn the_key_list_scrolls_to_its_last_row() {
     key(&mut a, &api, KeyCode::Char('?'));
     key(&mut a, &api, KeyCode::End);
     check("keys-end", &draw(&mut a, 100, 40));
+}
+
+fn core_hop(index: usize, function: &str, outcome: &str) -> Hop {
+    Hop {
+        index,
+        function: function.into(),
+        device: Some("core1".into()),
+        outcome: outcome.into(),
+        code: "passed".into(),
+        reason: String::new(),
+        kind: None,
+        choice: None,
+        copy: None,
+    }
+}
+
+/// A path query with 1 device that exits on `pppoe0`.
+fn exit_view() -> QueryView {
+    let mut body = serde_json::Map::new();
+    body.insert("source.ip".into(), json!("192.0.2.59"));
+    body.insert("destination.ip".into(), json!("198.51.100.1"));
+    let mut q = QueryView::new(
+        false,
+        body,
+        "--source.ip 192.0.2.59 --destination.ip 198.51.100.1".into(),
+    );
+    q.answer = Some(Answer {
+        set: false,
+        full: true,
+        paths: vec![AnswerPath {
+            index: 0,
+            verdict: "exit".into(),
+            place: Some("core1 pppoe0".into()),
+            reason: None,
+            hops: vec![
+                core_hop(0, "core1/in/eth0.10", "forward"),
+                core_hop(1, "core1/route", "forward"),
+                core_hop(2, "core1/out/pppoe0", "exit"),
+            ],
+        }],
+        replies: Vec::new(),
+        parts: Vec::new(),
+    });
+    q
+}
+
+#[test]
+fn the_ladder_of_an_exit_has_a_lane_for_the_source_the_device_and_the_exit() {
+    let q = exit_view();
+    let l = ladder(&q).unwrap();
+    let labels: Vec<&str> = l.lanes.iter().map(|x| x.label.as_str()).collect();
+    assert_eq!(labels, ["192.0.2.59", "core1", "exit pppoe0"]);
+    let rung = |from, to| Some(Rung { lane: 1, from, to });
+    assert_eq!(
+        l.rungs,
+        [rung(Some(0), None), rung(None, None), rung(None, Some(2))]
+    );
+    let (mut a, _) = opened("leaf-spine", false);
+    a.query = Some(q);
+    check("query-exit", &draw(&mut a, 140, 20));
+}
+
+#[test]
+fn the_ladder_of_a_reply_goes_back_to_the_lane_of_the_source() {
+    let (a, _) = opened("leaf-spine", false);
+    let q = a.query.as_ref().unwrap();
+    let l = ladder(q).unwrap();
+    assert_eq!(l.lanes[0].label, q.body["source.ip"].as_str().unwrap());
+    let rows = q.hop_rows();
+    let last = rows
+        .iter()
+        .rposition(|r| matches!(r, HopRow::Reply(_)))
+        .unwrap();
+    let r = l.rungs[last].as_ref().unwrap();
+    assert_eq!(r.to, Some(0));
+    let first = rows
+        .iter()
+        .position(|r| matches!(r, HopRow::Reply(_)))
+        .unwrap();
+    assert!(l.rungs[first].as_ref().unwrap().from.is_some());
 }

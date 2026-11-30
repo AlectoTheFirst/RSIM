@@ -9,6 +9,7 @@ use ratatui::widgets::Widget;
 
 use crate::answer::{Answer, Entry, FieldText, PathRef};
 use crate::app::App;
+use crate::ladder::{Ladder, Rung, ladder};
 use crate::query::{HopRow, QueryHits, QueryView, Region, StepPanel};
 use crate::theme::Theme;
 use crate::view::{GAP, HATCH, put, scrollbar, scrolled, width, wrap};
@@ -28,13 +29,18 @@ pub const FORK: &str = "╮";
 /// The branch of the line at the copy of a flood.
 pub const COPY: &str = "┤";
 
+/// The mark of the source and of the end of a path in the ladder.
+pub const END: char = '◆';
+
 /// A cell of a row: its text and its style.
 pub(crate) type Cell = (String, Style);
 
-/// A row of a list: cells in the columns, or one text over the row.
+/// A row of a list: cells in the columns, one text over the row, or the
+/// spans of the first column and the cells of the other columns.
 pub(crate) enum Row {
     Cells(Vec<Cell>),
     Span(Cell),
+    Lead(Vec<Cell>, Vec<Cell>),
 }
 
 /// The text and the style of an outcome. `unknown` has a dashed outline.
@@ -65,11 +71,19 @@ pub(crate) fn draw_list(
     }
     let mut widths: Vec<usize> = head.iter().map(|h| width(h)).collect();
     for r in rows {
-        if let Row::Cells(cells) = r {
-            for (i, (text, _)) in cells.iter().enumerate() {
-                if let Some(w) = widths.get_mut(i) {
-                    *w = (*w).max(width(text));
-                }
+        let (lead, cells, first) = match r {
+            Row::Cells(cells) => (0, cells, 0),
+            Row::Lead(lead, cells) => (lead.iter().map(|(t, _)| width(t)).sum(), cells, 1),
+            Row::Span(_) => continue,
+        };
+        if first == 1
+            && let Some(w) = widths.first_mut()
+        {
+            *w = (*w).max(lead);
+        }
+        for (i, (text, _)) in cells.iter().enumerate() {
+            if let Some(w) = widths.get_mut(i + first) {
+                *w = (*w).max(width(text));
             }
         }
     }
@@ -102,6 +116,17 @@ pub(crate) fn draw_list(
             }
             Row::Span((text, style)) => {
                 put(buf, area.x + 1, y, right, text, style.bg(bg));
+            }
+            Row::Lead(lead, cells) => {
+                let mut x = area.x + 1;
+                for (text, style) in lead {
+                    x = put(buf, x, y, right, text, style.bg(bg));
+                }
+                let mut x = (area.x + 1).saturating_add(widths[0] as u16 + GAP);
+                for ((text, style), w) in cells.iter().zip(&widths[1..]) {
+                    put(buf, x, y, right, text, style.bg(bg));
+                    x = x.saturating_add(*w as u16 + GAP);
+                }
             }
         }
     }
@@ -176,11 +201,99 @@ fn part_rows(q: &QueryView, a: &Answer, t: &Theme) -> Vec<Row> {
         .collect()
 }
 
-/// The rows of the hop list and true if a hop has a text in the column
-/// `Kind`.
-fn hop_rows(q: &QueryView, t: &Theme) -> (Vec<Row>, bool) {
+/// The head of the ladder: the label of each lane at the first column of
+/// the lane.
+fn lane_head(l: &Ladder) -> String {
+    let mut out = String::new();
+    for lane in &l.lanes {
+        let pad = lane.x.saturating_sub(width(&out));
+        out.push_str(&" ".repeat(pad));
+        out.push_str(&lane.label);
+    }
+    out
+}
+
+/// The spans of the rung of a row: the line from the lane of the step
+/// before, the mark of the step with the fork or the branch, and the line
+/// to the end after the last step of a leg.
+fn rung_spans(
+    l: &Ladder,
+    r: &Rung,
+    (fork, verdict): (&str, &str),
+    (leg, replay): (Style, bool),
+    t: &Theme,
+) -> Vec<Cell> {
+    let mut cells: Vec<(char, Style)> = vec![(' ', Style::new()); l.width];
+    let mut set = |x: usize, c: char, s: Style| {
+        if let Some(cell) = cells.get_mut(x) {
+            *cell = (c, s);
+        }
+    };
+    let x = |lane: usize| l.lanes[lane].x;
+    let at = x(r.lane);
+    if let Some(f) = r.from {
+        let from = x(f);
+        let corner = if l.is_end(f) {
+            END
+        } else if f < r.lane {
+            '╰'
+        } else {
+            '╯'
+        };
+        set(from, corner, leg);
+        if from < at {
+            for c in from + 1..at.saturating_sub(1) {
+                set(c, '─', leg);
+            }
+            set(at - 1, '▶', leg);
+        } else {
+            for c in at + 2..from {
+                set(c, '─', leg);
+            }
+            set(at + 1, '◀', leg);
+        }
+    }
+    if let Some(e) = r.to {
+        let end = x(e);
+        let (_, ends) = outcome(verdict, t);
+        if end > at {
+            for c in at + 1..end.saturating_sub(1) {
+                set(c, '─', leg);
+            }
+            set(end - 1, '▶', leg);
+        } else {
+            for c in end + 2..at {
+                set(c, '─', leg);
+            }
+            set(end + 1, '◀', leg);
+        }
+        set(end, END, ends);
+    }
+    if replay {
+        let s = Style::new().fg(t.action_ink).add_modifier(Modifier::BOLD);
+        set(at, REPLAY_MARK.chars().next().unwrap_or('◉'), s);
+    } else {
+        set(at, MARK.chars().next().unwrap_or('●'), leg);
+    }
+    if let Some(c) = fork.chars().next().filter(|c| *c != ' ') {
+        set(at + 1, c, leg);
+    }
+    let mut out: Vec<Cell> = Vec::new();
+    for (c, s) in cells {
+        match out.last_mut() {
+            Some((text, style)) if *style == s => text.push(c),
+            _ => out.push((c.to_string(), s)),
+        }
+    }
+    out
+}
+
+/// The rows of the hop list, true if a hop has a text in the column
+/// `Kind`, and the head of the ladder.
+fn hop_rows(q: &QueryView, t: &Theme) -> (Vec<Row>, bool, Option<String>) {
     let rows = q.hop_rows();
     let replay = q.replay_row();
+    let lad = ladder(q);
     let kinds =
         (0..rows.len()).any(|i| q.hop_at(i).is_some_and(|(h, _)| !h.kind_text().is_empty()));
     let out = rows
@@ -212,8 +325,11 @@ fn hop_rows(q: &QueryView, t: &Theme) -> (Vec<Row>, bool) {
                 } else {
                     (format!("{MARK}{branch}"), Style::new().fg(leg))
                 };
+                let rung = lad
+                    .as_ref()
+                    .and_then(|l| Some((l, l.rungs.get(i)?.as_ref()?)));
+                let verdict = q.leg_verdict(reply);
                 let mut cells = vec![
-                    line,
                     (h.index.to_string(), Style::new().fg(t.ink_muted)),
                     (h.device.clone().unwrap_or_default(), Style::new().fg(t.ink)),
                     (h.function.clone(), Style::new().fg(t.ink)),
@@ -223,11 +339,26 @@ fn hop_rows(q: &QueryView, t: &Theme) -> (Vec<Row>, bool) {
                 }
                 cells.push(outcome(&h.outcome, t));
                 cells.push((h.reason.clone(), Style::new().fg(t.ink)));
-                Row::Cells(cells)
+                match rung {
+                    Some((l, r)) => {
+                        let spans = rung_spans(
+                            l,
+                            r,
+                            (branch, &verdict),
+                            (Style::new().fg(leg), replay == Some(i)),
+                            t,
+                        );
+                        Row::Lead(spans, cells)
+                    }
+                    None => {
+                        cells.insert(0, line);
+                        Row::Cells(cells)
+                    }
+                }
             }
         })
         .collect();
-    (out, kinds)
+    (out, kinds, lad.as_ref().map(lane_head))
 }
 
 /// The lines of the step panel: the spans of each line.
@@ -390,13 +521,14 @@ impl App {
         block.render(hop_area, buf);
         let mut hop_top = q.hop_top;
         if inner.height >= 2 && inner.width >= 4 && q.answer.is_some() {
-            let (rows, kinds) = hop_rows(&q, &t);
+            let (rows, kinds, lanes) = hop_rows(&q, &t);
+            let lanes = lanes.unwrap_or_default();
             let head: Vec<&str> = if kinds {
                 vec![
-                    "", "Step", "Device", "Function", "Kind", "Outcome", "Reason",
+                    &lanes, "Step", "Device", "Function", "Kind", "Outcome", "Reason",
                 ]
             } else {
-                vec!["", "Step", "Device", "Function", "Outcome", "Reason"]
+                vec![&lanes, "Step", "Device", "Function", "Outcome", "Reason"]
             };
             let selected = (!rows.is_empty()).then_some(q.hop);
             hop_top = draw_list(buf, inner, &head, &rows, selected, q.hop_top, &t);
