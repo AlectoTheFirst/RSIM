@@ -8,17 +8,17 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device  Function           Kind           Outcome  Reason                                                                      │
-│ ●   0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9                                                         │
-│ ●   1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant                                                │
-│ ●   2     leaf1   leaf1/route                       forward  10.4.0.0/24 in VRF tenant via 192.0.2.4 on nve1                             │
-│ ●   3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.4, VRF tenant                     │
-│ ●╮  4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.4/32 in VRF default via 172.16.1.2 on eth1                          │
-│ ●   5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1                                                  │
-│ ●   6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1                                             │
-│ ●   7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1                                                        │
-│ ●   8     spine1  spine1/vrf                        forward  interface eth1 in VRF default                                               │
-│ ●   9     spine1  spine1/route                      drop     no route in VRF default                                                     │
+│ 10.1.0.10  leaf1  spine1    Step  Device  Function           Kind           Outcome  Reason                                              │
+│ ◆─────────▶●                0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9                                 │
+│            ●                1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant                        │
+│            ●                2     leaf1   leaf1/route                       forward  10.4.0.0/24 in VRF tenant via 192.0.2.4 on nve1     │
+│            ●                3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.4, VRF te │
+│            ●╮               4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.4/32 in VRF default via 172.16.1.2 on eth1  │
+│            ●                5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1                          │
+│            ●                6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1                     │
+│            ╰─────▶●         7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1                                │
+│                   ●         8     spine1  spine1/vrf                        forward  interface eth1 in VRF default                       │
+│                   ●         9     spine1  spine1/route                      drop     no route in VRF default                             │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -49,17 +49,17 @@ ahhhmmmhhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 nbbbbbbbbnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-ncccccbbbbccbbbbbbccbbbbbbbbcccccccccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
-neffeeoeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeoooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeecn
-nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
-ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
-nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
-ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
-nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
-ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
-nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
-ncqqccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
-nhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhsssshhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+ncbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccbbbbbbbbcccccccccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccn
+neffffffffffffeeeeeeeeeeeeeeeeoeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeoooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeecn
+nhhhhhhhhhhhhihhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+nccccccccccccqccccccccccccccccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhhhhhhhhhhhhihhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+nccccccccccccqqcccccccccccccccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhhhhhhhhhhhhihhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+nccccccccccccqccccccccccccccccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhhhhhhhhhhhhiiiiiiiihhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
+ncccccccccccccccccccqcccccccccrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccn
+nhhhhhhhhhhhhhhhhhhhihhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhsssshhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcn
 nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
 nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
 nccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn

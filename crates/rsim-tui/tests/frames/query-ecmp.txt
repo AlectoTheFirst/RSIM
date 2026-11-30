@@ -7,27 +7,27 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device  Function     Kind           Outcome  Reason                                                                            │
-│ ●   0     r1      r1/in/eth0                  forward  enter r1 on eth0                                                                  │
-│ ●   1     r1      r1/vrf                      forward  interface eth0 in VRF default                                                     │
-│ ●╮  2     r1      r1/route     choice 1 of 2  forward  10.4.0.0/24 in VRF default via 10.12.0.2 on eth1                                  │
-│ ●   3     r1      r1/nexthop                  forward  10.12.0.2, r2 on eth1                                                             │
-│ ●   4     r1      r1/out/eth1                 forward  leave on eth1 to r2/in/eth0                                                       │
-│ ●   5     r2      r2/in/eth0                  forward  enter r2 on eth0                                                                  │
-│ ●   6     r2      r2/vrf                      forward  interface eth0 in VRF default                                                     │
-│ ●   7     r2      r2/acl                      forward  permitted, ACL acl-in rule permit-any, line 6                                     │
-│ ●   8     r2      r2/route                    forward  10.4.0.0/24 in VRF default via 10.4.255.4 on eth1                                 │
-│ ●   9     r2      r2/nexthop                  forward  10.4.255.4, r4 on eth1                                                            │
-│ ●   10    r2      r2/out/eth1                 forward  leave on eth1 to r4/in/eth0                                                       │
-│ ●   11    r4      r4/in/eth0                  forward  enter r4 on eth0                                                                  │
-│ ●   12    r4      r4/vrf                      forward  interface eth0 in VRF default                                                     │
-│ ●   13    r4      r4/route                    forward  10.4.0.0/24 in VRF default connected on eth9                                      │
-│ ●   14    r4      r4/nexthop                  forward  10.4.0.10, server on eth9                                                         │
-│ ●   15    r4      r4/out/eth9                 deliver  deliver to server on eth9                                                         │
+│ 10.1.0.10  r1   r2   r4   server    Step  Device  Function     Kind           Outcome  Reason                                            │
+│ ◆─────────▶●                        0     r1      r1/in/eth0                  forward  enter r1 on eth0                                  │
+│            ●                        1     r1      r1/vrf                      forward  interface eth0 in VRF default                     │
+│            ●╮                       2     r1      r1/route     choice 1 of 2  forward  10.4.0.0/24 in VRF default via 10.12.0.2 on eth1  │
+│            ●                        3     r1      r1/nexthop                  forward  10.12.0.2, r2 on eth1                             │
+│            ●                        4     r1      r1/out/eth1                 forward  leave on eth1 to r2/in/eth0                       │
+│            ╰───▶●                   5     r2      r2/in/eth0                  forward  enter r2 on eth0                                  │
+│                 ●                   6     r2      r2/vrf                      forward  interface eth0 in VRF default                     │
+│                 ●                   7     r2      r2/acl                      forward  permitted, ACL acl-in rule permit-any, line 6     │
+│                 ●                   8     r2      r2/route                    forward  10.4.0.0/24 in VRF default via 10.4.255.4 on eth1 │
+│                 ●                   9     r2      r2/nexthop                  forward  10.4.255.4, r4 on eth1                            │
+│                 ●                   10    r2      r2/out/eth1                 forward  leave on eth1 to r4/in/eth0                       │
+│                 ╰───▶●              11    r4      r4/in/eth0                  forward  enter r4 on eth0                                  │
+│                      ●              12    r4      r4/vrf                      forward  interface eth0 in VRF default                     │
+│                      ●              13    r4      r4/route                    forward  10.4.0.0/24 in VRF default connected on eth9      │
+│                      ●              14    r4      r4/nexthop                  forward  10.4.0.10, server on eth9                         │
+│                      ●───▶◆         15    r4      r4/out/eth9                 deliver  deliver to server on eth9                         │
 │ Reply 1.1                                                                                                                                │
-│ ●   0     r4      r4/in/eth9                  forward  enter r4 on eth9                                                                  │
-│ ●   1     r4      r4/vrf                      forward  interface eth9 in VRF default                                                     │
-│ ●   2     r4      r4/route                    drop     no route in VRF default                                                           │
+│                      ●◀───◆         0     r4      r4/in/eth9                  forward  enter r4 on eth9                                  │
+│                      ●              1     r4      r4/vrf                      forward  interface eth9 in VRF default                     │
+│                      ●              2     r4      r4/route                    drop     no route in VRF default                           │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -48,27 +48,27 @@ accckcccccllllcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 mbbbbbbbbmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
-mcccccbbbbccbbbbbbccbbbbbbbbcccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-meffeeneeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeennnnnnneeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeecm
-mhoohhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mckkccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhoohhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccbbbbbbbbcccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccm
+meffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeneeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeennnnnnneeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeecm
+mhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mcccccccccccckkcccccccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mcccccccccccckccccccccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhoooooohhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mccccccccccccccccckcccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mccccccccccccccccckcccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mccccccccccccccccckcccccccccccccccccccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhhhhhhoooooohhhhhhhhhhhhhhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mcccccccccccccccccccccckccccccccccccccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mcccccccccccccccccccccckccccccccccccccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhhhhhhhhhhhooooorhhhhhhhhhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
 mcsssssssssccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcttccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhiihhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mhhhhhhhhhhhhhhhhhhhhhhiiiiiihhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
+mcccccccccccccccccccccctccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
+mhhhhhhhhhhhhhhhhhhhhhhihhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
 mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
 mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
 mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm

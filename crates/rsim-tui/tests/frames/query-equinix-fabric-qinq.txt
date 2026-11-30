@@ -6,28 +6,28 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device        Function                         Outcome  Reason                                                                 │
-│ ●   0     sw-a          sw-a/host/port/3                 forward  from 00:00:5e:00:53:23 to the host 00:00:5e:00:53:24                   │
-│ ●   1     sw-a          sw-a/port/3/in                   forward  port port/3 untagged, bridge domain sw-a/vlan200                       │
-│ ●   2     sw-a          sw-a/mac                         forward  00:00:5e:00:53:24 on port port/1, bridge domain sw-a/vlan200           │
-│ ●   3     sw-a          sw-a/port/1/out                  forward  leave port port/1 VLAN 200 to equinix-acct/port/fp-a/in                │
-│ ●   4     equinix-acct  equinix-acct/port/fp-a/in        forward  permitted, ACL equinix-acct:port/fp-a rule evpl-qinq, line 11          │
-│ ●   5     equinix-acct  equinix-acct/port/fp-a/circuit   forward  circuit evpl-qinq from port port/fp-a VLAN 200 to port port/fp-b2 VLAN │
-│ ●   6     equinix-acct  equinix-acct/port/fp-b2/pop      forward  pop VLAN 300 TPID 0x88a8 on port port/fp-b2                            │
-│ ●   7     sw-b          sw-b/port/2/in                   forward  port port/2 VLAN 200, bridge domain sw-b/vlan200                       │
-│ ●   8     sw-b          sw-b/mac                         forward  00:00:5e:00:53:24 on port port/4, bridge domain sw-b/vlan200           │
-│ ●   9     sw-b          sw-b/port/4/out                  deliver  deliver to hb2 on port port/4 untagged                                 │
+│ 198.51.100.10  sw-a  equinix-acct  sw-b  hb2    Step  Device        Function                         Outcome  Reason                     │
+│ ◆─────────────▶●                                0     sw-a          sw-a/host/port/3                 forward  from 00:00:5e:00:53:23 to  │
+│                ●                                1     sw-a          sw-a/port/3/in                   forward  port port/3 untagged, brid │
+│                ●                                2     sw-a          sw-a/mac                         forward  00:00:5e:00:53:24 on port  │
+│                ●                                3     sw-a          sw-a/port/1/out                  forward  leave port port/1 VLAN 200 │
+│                ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in        forward  permitted, ACL equinix-acc │
+│                      ●                          5     equinix-acct  equinix-acct/port/fp-a/circuit   forward  circuit evpl-qinq from por │
+│                      ●                          6     equinix-acct  equinix-acct/port/fp-b2/pop      forward  pop VLAN 300 TPID 0x88a8 o │
+│                      ╰────────────▶●            7     sw-b          sw-b/port/2/in                   forward  port port/2 VLAN 200, brid │
+│                                    ●            8     sw-b          sw-b/mac                         forward  00:00:5e:00:53:24 on port  │
+│                                    ●────▶◆      9     sw-b          sw-b/port/4/out                  deliver  deliver to hb2 on port por │
 │ Reply 1.1                                                                                                                                │
-│ ●   0     sw-b          sw-b/host/port/4                 forward  from 00:00:5e:00:53:24 to the host 00:00:5e:00:53:23                   │
-│ ●   1     sw-b          sw-b/port/4/in                   forward  port port/4 untagged, bridge domain sw-b/vlan200                       │
-│ ●   2     sw-b          sw-b/mac                         forward  00:00:5e:00:53:23 on port port/2, bridge domain sw-b/vlan200           │
-│ ●   3     sw-b          sw-b/port/2/out                  forward  leave port port/2 VLAN 200 to equinix-acct/port/fp-b2/push             │
-│ ●   4     equinix-acct  equinix-acct/port/fp-b2/push     forward  push VLAN 300 TPID 0x88a8 on port port/fp-b2                           │
-│ ●   5     equinix-acct  equinix-acct/port/fp-b2/in       forward  permitted, ACL equinix-acct:port/fp-b2 rule evpl-qinq, line 11         │
-│ ●   6     equinix-acct  equinix-acct/port/fp-b2/circuit  forward  circuit evpl-qinq from port port/fp-b2 VLAN 300 TPID 0x88a8, inner VLA │
-│ ●   7     sw-a          sw-a/port/1/in                   forward  port port/1 VLAN 200, bridge domain sw-a/vlan200                       │
-│ ●   8     sw-a          sw-a/mac                         forward  00:00:5e:00:53:23 on port port/3, bridge domain sw-a/vlan200           │
-│ ●   9     sw-a          sw-a/port/3/out                  deliver  deliver to ha2 on port port/3 untagged                                 │
+│                                    ●◀────◆      0     sw-b          sw-b/host/port/4                 forward  from 00:00:5e:00:53:24 to  │
+│                                    ●            1     sw-b          sw-b/port/4/in                   forward  port port/4 untagged, brid │
+│                                    ●            2     sw-b          sw-b/mac                         forward  00:00:5e:00:53:23 on port  │
+│                                    ●            3     sw-b          sw-b/port/2/out                  forward  leave port port/2 VLAN 200 │
+│                      ●◀────────────╯            4     equinix-acct  equinix-acct/port/fp-b2/push     forward  push VLAN 300 TPID 0x88a8  │
+│                      ●                          5     equinix-acct  equinix-acct/port/fp-b2/in       forward  permitted, ACL equinix-acc │
+│                      ●                          6     equinix-acct  equinix-acct/port/fp-b2/circuit  forward  circuit evpl-qinq from por │
+│                ●◀────╯                          7     sw-a          sw-a/port/1/in                   forward  port port/1 VLAN 200, brid │
+│                ●                                8     sw-a          sw-a/mac                         forward  00:00:5e:00:53:23 on port  │
+│ ◆◀─────────────●                                9     sw-a          sw-a/port/3/out                  deliver  deliver to ha2 on port por │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -47,28 +47,28 @@ ahhhiiihhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 kbbbbbbbbkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kcccccbbbbccbbbbbbccccccccbbbbbbbbcccccccccccccccccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-keffeeleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeellllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeck
-khmmhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcooccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khmmhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcooccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khmmhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcooccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khmmhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcooccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khmmhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccccccccbbbbbbbbcccccccccccccccccccccccccbbbbbbbccbbbbbbccccccccccccccccccccck
+keffffffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeellllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeck
+khhhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccoccccccccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccoooooooccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccccccccoccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhmmmmmmmmmmmmmmmhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccccccccccccccccccccccoccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhmmmmmmjhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
 kcqqqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khiihhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcrrccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khiihhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcrrccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khiihhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcrrccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khiihhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcrrccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khiihhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcrrccpccccccccccccccccccccccccccccccccccccccccccccccccccccsssssssccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiihhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccccccccccccccccccccccrccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhihhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccccccccccccccccccccccrccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiihhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccccccccrccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhhhhhhhihhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kccccccccccccccccrrrrrrrccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccpppppppccccccccccccccccccccccccccccck
+khhhhhhhhhhhhhhhhihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
+kcsrrrrrrrrrrrrrrrccccccccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccsssssssccccccccccccccccccccccccccccck
 kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
 kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
 kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck

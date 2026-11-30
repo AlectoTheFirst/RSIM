@@ -6,34 +6,34 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device  Function     Outcome  Reason                                                                                           │
-│ ●   0     r0      r0/in/west   forward  enter r0 on west                                                                                ┃│
-│ ●   1     r0      r0/vrf       forward  interface west in VRF default                                                                   ┃│
-│ ●   2     r0      r0/acl       forward  permitted, ACL acl-in rule permit-any, line 99                                                  ┃│
-│ ●   3     r0      r0/route     forward  10.255.0.0/24 in VRF default via 10.250.0.2 on east                                             ┃│
-│ ●   4     r0      r0/nexthop   forward  10.250.0.2, east neighbour on east                                                              ┃│
-│ ●   5     r0      r0/out/east  forward  leave on east to r1/in/west                                                                     ┃│
-│ ●   6     r1      r1/in/west   forward  enter r1 on west                                                                                ││
-│ ●   7     r1      r1/vrf       forward  interface west in VRF default                                                                   ││
-│ ●   8     r1      r1/acl       forward  permitted, ACL acl-in rule permit-any, line 99                                                  ││
-│ ●   9     r1      r1/route     forward  10.255.0.0/24 in VRF default via 10.250.1.2 on east                                             ││
-│ ●   10    r1      r1/nexthop   forward  10.250.1.2, east neighbour on east                                                              ││
-│ ●   11    r1      r1/out/east  forward  leave on east to r2/in/west                                                                     ││
-│ ●   12    r2      r2/in/west   forward  enter r2 on west                                                                                ││
-│ ●   13    r2      r2/vrf       forward  interface west in VRF default                                                                   ││
-│ ●   14    r2      r2/acl       forward  permitted, ACL acl-in rule permit-any, line 99                                                  ││
-│ ●   15    r2      r2/route     forward  10.255.0.0/24 in VRF default via 10.250.2.2 on east                                             ││
-│ ●   16    r2      r2/nexthop   forward  10.250.2.2, east neighbour on east                                                              ││
-│ ●   17    r2      r2/out/east  forward  leave on east to r3/in/west                                                                     ││
-│ ●   18    r3      r3/in/west   forward  enter r3 on west                                                                                ││
-│ ●   19    r3      r3/vrf       forward  interface west in VRF default                                                                   ││
-│ ●   20    r3      r3/acl       forward  permitted, ACL acl-in rule permit-any, line 99                                                  ││
-│ ●   21    r3      r3/route     forward  10.255.0.0/24 in VRF default via 10.250.3.2 on east                                             ││
-│ ●   22    r3      r3/nexthop   forward  10.250.3.2, east neighbour on east                                                              ││
-│ ●   23    r3      r3/out/east  forward  leave on east to r4/in/west                                                                     ││
-│ ●   24    r4      r4/in/west   forward  enter r4 on west                                                                                ││
-│ ●   25    r4      r4/vrf       forward  interface west in VRF default                                                                   ││
-│ ●   26    r4      r4/acl       forward  permitted, ACL acl-in rule permit-any, line 99                                                  ││
+│ 10.254.0.10  r0   r1   r2   r3   r4   r5   r6   r7   r8   r9   server    Step  Device  Function     Outcome  Reason                      │
+│ ◆───────────▶●                                                           0     r0      r0/in/west   forward  enter r0 on west           ┃│
+│              ●                                                           1     r0      r0/vrf       forward  interface west in VRF defau┃│
+│              ●                                                           2     r0      r0/acl       forward  permitted, ACL acl-in rule ┃│
+│              ●                                                           3     r0      r0/route     forward  10.255.0.0/24 in VRF defaul┃│
+│              ●                                                           4     r0      r0/nexthop   forward  10.250.0.2, east neighbour ┃│
+│              ●                                                           5     r0      r0/out/east  forward  leave on east to r1/in/west┃│
+│              ╰───▶●                                                      6     r1      r1/in/west   forward  enter r1 on west           ││
+│                   ●                                                      7     r1      r1/vrf       forward  interface west in VRF defau││
+│                   ●                                                      8     r1      r1/acl       forward  permitted, ACL acl-in rule ││
+│                   ●                                                      9     r1      r1/route     forward  10.255.0.0/24 in VRF defaul││
+│                   ●                                                      10    r1      r1/nexthop   forward  10.250.1.2, east neighbour ││
+│                   ●                                                      11    r1      r1/out/east  forward  leave on east to r2/in/west││
+│                   ╰───▶●                                                 12    r2      r2/in/west   forward  enter r2 on west           ││
+│                        ●                                                 13    r2      r2/vrf       forward  interface west in VRF defau││
+│                        ●                                                 14    r2      r2/acl       forward  permitted, ACL acl-in rule ││
+│                        ●                                                 15    r2      r2/route     forward  10.255.0.0/24 in VRF defaul││
+│                        ●                                                 16    r2      r2/nexthop   forward  10.250.2.2, east neighbour ││
+│                        ●                                                 17    r2      r2/out/east  forward  leave on east to r3/in/west││
+│                        ╰───▶●                                            18    r3      r3/in/west   forward  enter r3 on west           ││
+│                             ●                                            19    r3      r3/vrf       forward  interface west in VRF defau││
+│                             ●                                            20    r3      r3/acl       forward  permitted, ACL acl-in rule ││
+│                             ●                                            21    r3      r3/route     forward  10.255.0.0/24 in VRF defaul││
+│                             ●                                            22    r3      r3/nexthop   forward  10.250.3.2, east neighbour ││
+│                             ●                                            23    r3      r3/out/east  forward  leave on east to r4/in/west││
+│                             ╰───▶●                                       24    r4      r4/in/west   forward  enter r4 on west           ││
+│                                  ●                                       25    r4      r4/vrf       forward  interface west in VRF defau││
+│                                  ●                                       26    r4      r4/acl       forward  permitted, ACL acl-in rule ││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
  http://127.0.0.1:8787  builtin.chain                                                                                                       
@@ -47,34 +47,34 @@ ahhhiiihhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 kbbbbbbbbkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kcccccbbbbccbbbbbbccbbbbbbbbcccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-keffeeleeeeeeeeeeeeeeeeeeeeeeeeeellllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeemk
-khnnhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
-kcppccqccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccmk
-khnnhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
-kcppccqccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccmk
-khnnhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
-kcppccqccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
-khnnhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcppccqqcccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccckk
+kcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccbbbbbbbbcccccbbbbbbbccbbbbbbcccccccccccccccccccccck
+keffffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeleeeeeeeeeeeeeeeeeeeeeeeeeellllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeemk
+khhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
+kccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccmk
+khhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
+kccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccmk
+khhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
+kccccccccccccccppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kcccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kcccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kcccccccccccccccccccppppppcccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kccccccccccccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kccccccccccccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kccccccccccccccccccccccccppppppccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kcccccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kcccccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kcccccccccccccccccccccccccccccppppppcccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
+khhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
+kccccccccccccccccccccccccccccccccccpcccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
 kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 rsssssrttttrrrsssrttttttrrrsrttttttrrrsssrttttrrrsrtttttttrrrsrttttrrrsrttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh

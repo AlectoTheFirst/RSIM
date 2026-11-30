@@ -7,21 +7,21 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Part 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device        Function                     Outcome  Reason                                                                     │
-│ ●   0     fra01-fgt-01  fra01-fgt-01/in/port2        forward  enter fra01-fgt-01 on port2                                                │
-│ ●   1     fra01-fgt-01  fra01-fgt-01/vrf             forward  interface port2 in VRF root                                                │
-│ ●   2     fra01-fgt-01  fra01-fgt-01/zone-src        forward  interface port2 in zone guest                                              │
-│ ●   3     fra01-fgt-01  fra01-fgt-01/session-lookup  forward  no session, new                                                            │
-│ ●   4     fra01-fgt-01  fra01-fgt-01/dnat            forward  not translated, destination NAT fgt:root:vip default action                │
-│ ●   5     fra01-fgt-01  fra01-fgt-01/route           forward  10.20.0.0/24 in VRF root connected on port1                                │
-│ ●   6     fra01-fgt-01  fra01-fgt-01/zone-dst        forward  interface port1 in zone corp                                               │
-│ ●   7     fra01-fgt-01  fra01-fgt-01/policy          forward  permitted, policy fgt:root:policy rule guest-to-dns, line 100              │
-│ ●   8     fra01-fgt-01  fra01-fgt-01/snat            forward  translated to 10.20.0.254, source NAT fgt:root:ippool:guest-snat rule gues │
-│ ●   9     fra01-fgt-01  fra01-fgt-01/session-commit  forward  session 0 created                                                          │
-│ ●   10    fra01-fgt-01  fra01-fgt-01/nexthop         forward  10.20.0.53, fra01-dns behind fra01-ips-01 on port1                         │
-│ ●   11    fra01-fgt-01  fra01-fgt-01/out/port1       forward  leave on port1 to fra01-ips-01/in/1b                                       │
-│ ●   12    fra01-ips-01  fra01-ips-01/in/1b           forward  enter fra01-ips-01 on 1b                                                   │
-│ ●   13    fra01-ips-01  fra01-ips-01/filter-1b-1a    drop     denied, ACL tp:fra01-inline rule 1b-block-low-source-port, line 13         │
+│ 172.31.10.20/32  fra01-fgt-01  fra01-ips-01    Step  Device        Function                     Outcome  Reason                          │
+│ ◆───────────────▶●                             0     fra01-fgt-01  fra01-fgt-01/in/port2        forward  enter fra01-fgt-01 on port2     │
+│                  ●                             1     fra01-fgt-01  fra01-fgt-01/vrf             forward  interface port2 in VRF root     │
+│                  ●                             2     fra01-fgt-01  fra01-fgt-01/zone-src        forward  interface port2 in zone guest   │
+│                  ●                             3     fra01-fgt-01  fra01-fgt-01/session-lookup  forward  no session, new                 │
+│                  ●                             4     fra01-fgt-01  fra01-fgt-01/dnat            forward  not translated, destination NAT │
+│                  ●                             5     fra01-fgt-01  fra01-fgt-01/route           forward  10.20.0.0/24 in VRF root connec │
+│                  ●                             6     fra01-fgt-01  fra01-fgt-01/zone-dst        forward  interface port1 in zone corp    │
+│                  ●                             7     fra01-fgt-01  fra01-fgt-01/policy          forward  permitted, policy fgt:root:poli │
+│                  ●                             8     fra01-fgt-01  fra01-fgt-01/snat            forward  translated to 10.20.0.254, sour │
+│                  ●                             9     fra01-fgt-01  fra01-fgt-01/session-commit  forward  session 0 created               │
+│                  ●                             10    fra01-fgt-01  fra01-fgt-01/nexthop         forward  10.20.0.53, fra01-dns behind fr │
+│                  ●                             11    fra01-fgt-01  fra01-fgt-01/out/port1       forward  leave on port1 to fra01-ips-01/ │
+│                  ╰────────────▶●               12    fra01-ips-01  fra01-ips-01/in/1b           forward  enter fra01-ips-01 on 1b        │
+│                                ●               13    fra01-ips-01  fra01-ips-01/filter-1b-1a    drop     denied, ACL tp:fra01-inline rul │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -48,21 +48,21 @@ acccmcccccdddddddddddddddddddccccccccccccccccccccccccccnnnnccccccccccccccccccccc
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 obbbbbbbbooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
-occcccbbbbccbbbbbbccccccccbbbbbbbbcccccccccccccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oeffeepeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeepppppppeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeco
-oijjiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
-ocmmccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oijjiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
-ocmmccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oijjiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
-ocmmccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oijjiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
-ocmmccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oijjiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
-ocmmccrrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oijjiiqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
-ocmmccrrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
-oijjiiqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+ocbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccccccccbbbbbbbbcccccccccccccccccccccbbbbbbbccbbbbbbcccccccccccccccccccccccccco
+oeffffffffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeeeeeepeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeepppppppeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeco
+oiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+occccccccccccccccccmcccccccccccccccccccccccccccccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrcccccccccccccccccccccccccccccccccco
+oiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+occccccccccccccccccmcccccccccccccccccccccccccccccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrcccccccccccccccccccccccccccccccccco
+oiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+occccccccccccccccccmcccccccccccccccccccccccccccccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrcccccccccccccccccccccccccccccccccco
+oiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+occccccccccccccccccmcccccccccccccccccccccccccccccrccccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrcccccccccccccccccccccccccccccccccco
+oiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+occccccccccccccccccmcccccccccccccccccccccccccccccrrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrcccccccccccccccccccccccccccccccccco
+oiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
+occccccccccccccccccmmmmmmmmmmmmmmmcccccccccccccccrrcccccccccccccccccccccccccccccccccccccccccccccccrrrrrrrcccccccccccccccccccccccccccccccccco
+oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiico
 occcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
 occcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco
 occcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccco

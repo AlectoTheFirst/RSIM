@@ -10,35 +10,35 @@
 │                                                                                              ││ destination.mac    00:00:00:00:00:00-ff:ff:ff:ff:ff:ff to no┃│
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯│                    t known                                  ┃│
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────╮│ source.ip          10.1.0.10 to 192.0.2.1                   ┃│
-│     Step  Device  Function           Kind           Outcome  Reason                          ││ destination.ip     10.2.0.10 to 192.0.2.2                   ┃│
-│ ●   0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9            ┃││ network.transport  tcp to udp                               ┃│
-│ ●   1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant   ┃││ dscp               0-63 to not known                        ┃│
-│ ●   2     leaf1   leaf1/route                       forward  10.2.0.0/24 in VRF tenant via 1┃││ ecn                0-3 to not known                         ┃│
-│ ●   3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 ┃││ source.port        40000 to not known                       ┃│
-│ ●╮  4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.2/32 in VRF default via┃││ destination.port   22 to 4789                               ┃│
-│ ●   5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1     ┃││ encap              absent to vxlan src 192.0.2.1 dst 192.0.2┃│
-│ ●   6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1┃││                    .2 vni 50001                             ┃│
-│ ●   7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1           ┃││ network.vlan.id    absent or 0-4095 to absent               ┃│
-│ ●   8     spine1  spine1/vrf                        forward  interface eth1 in VRF default  ┃││ l2_priority        absent or 0-7 to absent                  ┃│
-│ ●   9     spine1  spine1/route                      forward  192.0.2.2/32 in VRF default via┃││ tcp_flags          0-255 to absent                          ┃│
-│ ●   10    spine1  spine1/nexthop                    forward  172.16.1.5, leaf2 on eth2      ┃││ Packet set                                                  ┃│
-│ ●   11    spine1  spine1/out/eth2                   forward  leave on eth2 to leaf2/in/eth1 ┃││ source.mac         ╱╱╱ not known                            ┃│
-│ ●   12    leaf2   leaf2/in/eth1                     forward  enter leaf2 on eth1            ┃││ destination.mac    ╱╱╱ not known                            ┃│
-│ ●   13    leaf2   leaf2/vrf                         forward  interface eth1 in VRF default  ┃││ source.ip          192.0.2.1                                ┃│
-│ ●   14    leaf2   leaf2/route                       forward  192.0.2.2/32, address of leaf2 ┃││ destination.ip     192.0.2.2                                ┃│
-│ ●   15    leaf2   leaf2/vxlan-decap  decapsulation  forward  VXLAN VNI 50001, VRF tenant    ┃││ network.transport  udp                                      ┃│
-│ ●   16    leaf2   leaf2/route                       forward  10.2.0.0/24 in VRF tenant conne┃││ dscp               ╱╱╱ not known                            ┃│
-│ ●   17    leaf2   leaf2/nexthop                     forward  10.2.0.10, host2 on eth9       ┃││ ecn                ╱╱╱ not known                            ┃│
-│ ●   18    leaf2   leaf2/out/eth9                    deliver  deliver to host2 on eth9       ┃││ fragment           unfragmented                             ┃│
+│ 10.1.0.10  leaf1  spine1  leaf2  host2    Step  Device  Function           Kind           Ou ││ destination.ip     10.2.0.10 to 192.0.2.2                   ┃│
+│ ◆─────────▶●                              0     leaf1   leaf1/in/eth9                     fo┃││ network.transport  tcp to udp                               ┃│
+│            ●                              1     leaf1   leaf1/vrf                         fo┃││ dscp               0-63 to not known                        ┃│
+│            ●                              2     leaf1   leaf1/route                       fo┃││ ecn                0-3 to not known                         ┃│
+│            ●                              3     leaf1   leaf1/vxlan-encap  encapsulation  fo┃││ source.port        40000 to not known                       ┃│
+│            ●╮                             4     leaf1   leaf1/route        choice 1 of 2  fo┃││ destination.port   22 to 4789                               ┃│
+│            ●                              5     leaf1   leaf1/nexthop                     fo┃││ encap              absent to vxlan src 192.0.2.1 dst 192.0.2┃│
+│            ●                              6     leaf1   leaf1/out/eth1                    fo┃││                    .2 vni 50001                             ┃│
+│            ╰─────▶●                       7     spine1  spine1/in/eth1                    fo┃││ network.vlan.id    absent or 0-4095 to absent               ┃│
+│                   ●                       8     spine1  spine1/vrf                        fo┃││ l2_priority        absent or 0-7 to absent                  ┃│
+│                   ●                       9     spine1  spine1/route                      fo┃││ tcp_flags          0-255 to absent                          ┃│
+│                   ●                       10    spine1  spine1/nexthop                    fo┃││ Packet set                                                  ┃│
+│                   ●                       11    spine1  spine1/out/eth2                   fo┃││ source.mac         ╱╱╱ not known                            ┃│
+│                   ╰──────▶●               12    leaf2   leaf2/in/eth1                     fo┃││ destination.mac    ╱╱╱ not known                            ┃│
+│                           ●               13    leaf2   leaf2/vrf                         fo┃││ source.ip          192.0.2.1                                ┃│
+│                           ●               14    leaf2   leaf2/route                       fo┃││ destination.ip     192.0.2.2                                ┃│
+│                           ●               15    leaf2   leaf2/vxlan-decap  decapsulation  fo┃││ network.transport  udp                                      ┃│
+│                           ●               16    leaf2   leaf2/route                       fo┃││ dscp               ╱╱╱ not known                            ┃│
+│                           ●               17    leaf2   leaf2/nexthop                     fo┃││ ecn                ╱╱╱ not known                            ┃│
+│                           ●─────▶◆        18    leaf2   leaf2/out/eth9                    de┃││ fragment           unfragmented                             ┃│
 │ Reply 1.1                                                                                   ┃││ source.port        ╱╱╱ not known                            ┃│
-│ ●   0     leaf2   leaf2/in/eth9                     forward  enter leaf2 on eth9            │││ destination.port   4789                                     ┃│
-│ ●   1     leaf2   leaf2/vrf                         forward  interface eth9 in VRF tenant   │││ encap              vxlan src 192.0.2.1 dst 192.0.2.2 vni 500┃│
-│ ●   2     leaf2   leaf2/route                       forward  10.1.0.0/24 in VRF tenant via 1│││                    01                                       ┃│
-│ ●   3     leaf2   leaf2/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.2 │││ Source lines                                                ┃│
-│ ●╮  4     leaf2   leaf2/route        choice 1 of 2  forward  192.0.2.1/32 in VRF default via│││ leaf1.conf:60-62                                            ┃│
-│ ●   5     leaf2   leaf2/nexthop                     forward  172.16.1.4, spine1 on eth1     │││    60 interface nve1                                        ┃│
-│ ●   6     leaf2   leaf2/out/eth1                    forward  leave on eth1 to spine1/in/eth2│││    61   source-interface loopback0                          ┃│
-│ ●   7     spine1  spine1/in/eth2                    forward  enter spine1 on eth2           │││    62   member vni 50001 associate-vrf                      ┃│
+│                           ●◀─────◆        0     leaf2   leaf2/in/eth9                     fo│││ destination.port   4789                                     ┃│
+│                           ●               1     leaf2   leaf2/vrf                         fo│││ encap              vxlan src 192.0.2.1 dst 192.0.2.2 vni 500┃│
+│                           ●               2     leaf2   leaf2/route                       fo│││                    01                                       ┃│
+│                           ●               3     leaf2   leaf2/vxlan-encap  encapsulation  fo│││ Source lines                                                ┃│
+│                           ●╮              4     leaf2   leaf2/route        choice 1 of 2  fo│││ leaf1.conf:60-62                                            ┃│
+│                           ●               5     leaf2   leaf2/nexthop                     fo│││    60 interface nve1                                        ┃│
+│                           ●               6     leaf2   leaf2/out/eth1                    fo│││    61   source-interface loopback0                          ┃│
+│                   ●◀──────╯               7     spine1  spine1/in/eth2                    fo│││    62   member vni 50001 associate-vrf                      ┃│
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Up Down scroll   Tab region   Esc close   : command   ? keys   q quit                                                                                          
  http://127.0.0.1:8787  builtin.leaf-spine                                                                                                                      
@@ -56,35 +56,35 @@ ajjjkkkjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 addddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
 abbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adddddbbbbddbbbbbbddbbbbbbbbdddddddddddbbbbdddddddddddbbbbbbbddbbbbbbddddddddddddddddddddddddddacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajppjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-aghhggsgggggggggggggggggggggggggggggggggggggggggggggggsssssssgggggggggggggggggggggggggggggggggmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajppjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajppjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajppjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddffddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdbbbbbbbbbbddddddddddddddddddddddddddddddddddddddddddddddddddmc
-ajppjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
-adqqddffddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
-ajppjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddffddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajppjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adqqddffddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
-ajppjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
-adqqddffddddddddddddddddddddddddddddddddddddddddddddddooooooodddddddddddddddddddddddddddddddddmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbddddbbbbddbbbbbbddbbbbbbbbdddddddddddbbbbdddddddddddbbdacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adqqqqqqqqqqqqddddddddddddddddddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjpjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+addddddddddddqddddddddddddddddddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+agggggggggggghggggggggggggggggggggggggggggggsgggggggggggggggggggggggggggggggggggggggggggggggssmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+addddddddddddqqdddddddddddddddddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjpjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+addddddddddddqddddddddddddddddddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjppppppppjjjjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddqdddddddddddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjpjjjjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddqdddddddddddddddddddddddffddddddddddddddddddddddddddddddddddddddddddddddffmacdbbbbbbbbbbddddddddddddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjpjjjjjjjjjjjjjjjjjjjjjjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
+adddddddddddddddddddqqqqqqqqqdddddddddddddddffddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjpjjjjjjjjjjjjjjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddqdddddddddddddddffddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjpjjjjjjjjjjjjjjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddqdddddddddddddddffddddddddddddddddddddddddddddddddddddddddddddddffmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjpjjjjjjjjjjjjjjjrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddqqqqqqqoddddddddffddddddddddddddddddddddddddddddddddddddddddddddoomacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
 ajtttttttttjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmacdfffffffffffffffffffmmmffffffffffddddddddddddddddddddddddddddmc
-adnnddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-adnnddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
-ajkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjaacdbbbbbbbbbbbbddddddddddddddddddddddddddddddddddddddddddddddddmc
-adnnddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddaacdffffffffffffffffddddddddddddddddddddddddddddddddddddddddddddmc
-ajkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjaacdffffffddddddddddddddddddddddddddddddddddddddddddddddddddddddmc
-adnnddfdddddddddddddddddddddddddddddddddddddddddddddddfffffffdddddddddddddddddddddddddddddddddaacdffffffddddddddddddddddddddddddddddddddddddddddddddddddddddddmc
-ajkkjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjaacdffffffddddddddddddddddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddnnnnnnnnddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrraacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddndddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffaacdfffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrraacdbbbbbbbbbbbbddddddddddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddnnddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffaacdffffffffffffffffddddddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrraacdffffffddddddddddddddddddddddddddddddddddddddddddddddddddddddmc
+adddddddddddddddddddddddddddndddddddddddddddfdddddddddddddddddddddddddddddddddddddddddddddddffaacdffffffddddddddddddddddddddddddddddddddddddddddddddddddddddddmc
+ajjjjjjjjjjjjjjjjjjjkkkkkkkkkjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjrraacdffffffddddddddddddddddddddddddddddddddddddddddddddddddddddddmc
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 uvvvvvvvuwwwwwwuuuvvvuwwwwwwuuuvvvuwwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
 jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj

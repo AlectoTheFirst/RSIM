@@ -5,14 +5,14 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device        Function                            Outcome    Reason                                                            │
-│ ●   0     sw-a          sw-a/host/port/5                    forward    from 00:00:5e:00:53:27 to the host 00:00:5e:00:53:28              │
-│ ●   1     sw-a          sw-a/port/5/in                      forward    port port/5 untagged, bridge domain sw-a/vlan400                  │
-│ ●   2     sw-a          sw-a/mac                            forward    00:00:5e:00:53:28 on port port/1, bridge domain sw-a/vlan400      │
-│ ●   3     sw-a          sw-a/port/1/out                     forward    leave port port/1 VLAN 400 to equinix-acct/port/fp-a/in           │
-│ ●   4     equinix-acct  equinix-acct/port/fp-a/in           forward    permitted, ACL equinix-acct:port/fp-a rule sp-cloud, line 21      │
-│ ●   5     equinix-acct  equinix-acct/port/fp-a/circuit      forward    circuit sp-cloud from port port/fp-a VLAN 400 to equinix-acct/cir │
-│ ●   6     equinix-acct  equinix-acct/circuit/sp-cloud/sink  ╎unknown╎  config not supported, ACL equinix-acct:circuit/sp-cloud rule the  │
+│ 203.0.113.10  sw-a  equinix-acct    Step  Device        Function                            Outcome    Reason                            │
+│ ◆────────────▶●                     0     sw-a          sw-a/host/port/5                    forward    from 00:00:5e:00:53:27 to the hos │
+│               ●                     1     sw-a          sw-a/port/5/in                      forward    port port/5 untagged, bridge doma │
+│               ●                     2     sw-a          sw-a/mac                            forward    00:00:5e:00:53:28 on port port/1, │
+│               ●                     3     sw-a          sw-a/port/1/out                     forward    leave port port/1 VLAN 400 to equ │
+│               ╰────▶●               4     equinix-acct  equinix-acct/port/fp-a/in           forward    permitted, ACL equinix-acct:port/ │
+│                     ●               5     equinix-acct  equinix-acct/port/fp-a/circuit      forward    circuit sp-cloud from port port/f │
+│                     ●               6     equinix-acct  equinix-acct/circuit/sp-cloud/sink  ╎unknown╎  config not supported, ACL equinix │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -46,14 +46,14 @@ aeeefeeeeegggggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 hbbbbbbbbhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-hcccccbbbbccbbbbbbccccccccbbbbbbbbccccccccccccccccccccccccccccbbbbbbbccccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-heffeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
-hijjiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
-hcllccmcccccccccccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hijjiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
-hcllccmcccccccccccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hijjiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
-hcllccmcccccccccccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmmmcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccccccccbbbbbbbbccccccccccccccccccccccccccccbbbbbbbccccbbbbbbcccccccccccccccccccccccccccch
+hefffffffffffffffeeeeeeeeeeeeeeeeeeeeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
+hiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
+hccccccccccccccclcccccccccccccccccccccmcccccccccccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmcccccccccccccccccccccccccccccccccccccch
+hiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
+hccccccccccccccclllllllcccccccccccccccmcccccccccccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmcccccccccccccccccccccccccccccccccccccch
+hiiiiiiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
+hccccccccccccccccccccclcccccccccccccccmcccccccccccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmmmcccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch

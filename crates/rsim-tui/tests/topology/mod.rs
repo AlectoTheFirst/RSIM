@@ -142,17 +142,32 @@ fn the_map_of_a_query_draws_its_paths_in_forward() {
     assert_eq!(a.topology.as_ref().unwrap().source, Source::Query);
     assert_eq!(
         rows_of(&a),
-        [vec!["leaf1"], vec!["spine1", "spine2"], vec!["leaf2"]]
-    );
-    assert_eq!(
-        links_of(&a),
         [
+            vec!["source:10.1.0.10"],
+            vec!["leaf1"],
+            vec!["spine1", "spine2"],
+            vec!["leaf2", "leaf3", "leaf4"],
+            vec!["end:host2"],
+        ]
+    );
+    let paths: Vec<_> = links_of(&a)
+        .into_iter()
+        .filter(|(_, _, k)| *k == LinkKind::Path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            link("end:host2", "leaf2", LinkKind::Path),
+            link("leaf1", "source:10.1.0.10", LinkKind::Path),
             link("leaf1", "spine1", LinkKind::Path),
             link("leaf1", "spine2", LinkKind::Path),
             link("leaf2", "spine1", LinkKind::Path),
             link("leaf2", "spine2", LinkKind::Path),
         ]
     );
+    assert!(links_of(&a).iter().any(|(x, y, k)| (x, y)
+        == (&"leaf3".to_string(), &"spine1".to_string())
+        && *k == LinkKind::Plain));
     check("topology-query", &draw(&mut a, 100, 24));
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Query);

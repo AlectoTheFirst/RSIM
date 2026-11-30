@@ -1,40 +1,40 @@
 ╭ Topology ────────────────────────────────────────────────────────────────────────────────────────╮
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
+│                                        ╭──────────────╮                                          │
+│                                        │ 203.0.113.10 │                                          │
+│                                        ╰──────────────╯                                          │
+│                                                ⢸                                                 │
+│                                                ⢸                                                 │
+│                                                ⢸                                                 │
 │                                             ╭────╮                                               │
 │                                             │ r1 │                                               │
 │                                             ╰────╯                                               │
-│                                               ⡄  ⢇                                               │
-│                                              ⠐⠁  ⠈⡆                                              │
-│                                             ⢀⠄    ⠘⡄                                             │
-│                                         ╭────╮   ╭────╮                                          │
-│                                         │ r2 │⠤⠤⠤│ r3 │                                          │
-│                                         ╰────╯   ╰────╯                                          │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
+│                                             ⡠     ⠑⢄                                             │
+│                                            ⠘       ⠈⠢⡀                                           │
+│                                          ⡠           ⠈⢆                                          │
+│                                    ╭────╮             ╭────╮                                     │
+│                                    │ r2 │⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤│ r3 │                                     │
+│                                    ╰────╯             ╰────╯                                     │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   p replay   . next   , previous   Esc back   : command   ? keys   q quit               
  http://127.0.0.1:8787  store  snapshot-2026-11-22-140512  snapshot-2026-11-22-140512~~5a31311a94bc 
                                                                                                     
 --
 abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccddddddddddddddddcccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccdccccccccccccccdcccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccddddddddddddddddcccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccceccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccceccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccccceccccccccccccccccccccccccccccccccccccccccccccccccca
 acccccccccccccccccccccccccccccccccccccccccccccddddddccccccccccccccccccccccccccccccccccccccccccccccca
 acccccccccccccccccccccccccccccccccccccccccccccdccccdccccccccccccccccccccccccccccccccccccccccccccccca
 acccccccccccccccccccccccccccccccccccccccccccccddddddccccccccccccccccccccccccccccccccccccccccccccccca
-accccccccccccccccccccccccccccccccccccccccccccccceccfccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccceeccffcccccccccccccccccccccccccccccccccccccccccccccca
-accccccccccccccccccccccccccccccccccccccccccccceeccccffccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccddddddcccddddddcccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccdccccdfffdccccdcccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccddddddcccddddddcccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
+acccccccccccccccccccccccccccccccccccccccccccccfccccceeccccccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccccccfccccccceeeccccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccccccccfccccccccccceecccccccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccddddddcccccccccccccddddddccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccdccccdeeeeeeeeeeeeedccccdccccccccccccccccccccccccccccccccccccca
+accccccccccccccccccccccccccccccccccccddddddcccccccccccccddddddccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhgiiiiggghgiiiiiiggghgiiiiggghgiiiiiiiiggghhhgiiiiggghgiiiiiiiggghgiiiiggghgiiiiggggggggggggggg
 jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkkkkkkkkkkkkkkkkkkjjllllllllllllllllllllllllllllllllllllllllj
@@ -44,8 +44,8 @@ a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
 b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
 c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
 d fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
-f fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+e fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+f fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
 g fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
 h fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
 i fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

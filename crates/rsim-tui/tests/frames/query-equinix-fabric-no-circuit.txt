@@ -5,12 +5,12 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device        Function                   Outcome    Reason                                                                     │
-│ ●   0     sw-a          sw-a/host/port/4           forward    from 00:00:5e:00:53:25 to the host 00:00:5e:00:53:26                       │
-│ ●   1     sw-a          sw-a/port/4/in             forward    port port/4 untagged, bridge domain sw-a/vlan150                           │
-│ ●   2     sw-a          sw-a/mac                   forward    00:00:5e:00:53:26 on port port/1, bridge domain sw-a/vlan150               │
-│ ●   3     sw-a          sw-a/port/1/out            forward    leave port port/1 VLAN 150 to equinix-acct/port/fp-a/in                    │
-│ ●   4     equinix-acct  equinix-acct/port/fp-a/in  ╎unknown╎  config not supported, ACL equinix-acct:port/fp-a rule no circuit for the f │
+│ 198.51.100.70  sw-a  equinix-acct    Step  Device        Function                   Outcome    Reason                                    │
+│ ◆─────────────▶●                     0     sw-a          sw-a/host/port/4           forward    from 00:00:5e:00:53:25 to the host 00:00: │
+│                ●                     1     sw-a          sw-a/port/4/in             forward    port port/4 untagged, bridge domain sw-a/ │
+│                ●                     2     sw-a          sw-a/mac                   forward    00:00:5e:00:53:26 on port port/1, bridge  │
+│                ●                     3     sw-a          sw-a/port/1/out            forward    leave port port/1 VLAN 150 to equinix-acc │
+│                ╰────▶●               4     equinix-acct  equinix-acct/port/fp-a/in  ╎unknown╎  config not supported, ACL equinix-acct:po │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -46,12 +46,12 @@ aeeefeeeeegggggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 hbbbbbbbbhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-hcccccbbbbccbbbbbbccccccccbbbbbbbbcccccccccccccccccccbbbbbbbccccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-heffeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
-hijjiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
-hcllccmccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hijjiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
-hcllccmccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmmmccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccccccccbbbbbbbbcccccccccccccccccccbbbbbbbccccbbbbbbcccccccccccccccccccccccccccccccccccch
+heffffffffffffffffeeeeeeeeeeeeeeeeeeeeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
+hiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
+hcccccccccccccccclcccccccccccccccccccccmccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmcccccccccccccccccccccccccccccccccccccccccccccch
+hiiiiiiiiiiiiiiiijiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiich
+hcccccccccccccccclllllllcccccccccccccccmccccccccccccccccccccccccccccccccccccccccccccccmmmmmmmmmcccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
