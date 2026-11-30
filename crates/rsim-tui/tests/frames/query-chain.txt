@@ -1,3 +1,4 @@
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                             http://127.0.0.1:8787  builtin.chain   
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ path --source.ip 10.254.0.10 --destination.ip 10.255.0.10 --network.transport tcp --source.port 40000 --destination.port 443             │
 │   Path  Outcome  Devices                        Place   Reason                                                                           │
@@ -36,67 +37,69 @@
 │                                  ●                                       26    r4      r4/acl       forward  permitted, ACL acl-in rule ││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
- http://127.0.0.1:8787  builtin.chain                                                                                                       
                                                                                                                                             
 --
-abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddccccccccccccca
-acccbbbbccbbbbbbbccbbbbbbbccccccccccccccccccccccccbbbbbcccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aeeefeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeca
-ahhhiiihhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-kbbbbbbbbkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccbbbbbbbbcccccbbbbbbbccbbbbbbcccccccccccccccccccccck
-keffffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeleeeeeeeeeeeeeeeeeeeeeeeeeellllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeemk
-khhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
-kccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccmk
-khhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
-kccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccmk
-khhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhmk
-kccccccccccccccppppppccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccccqccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcccccccccccccccccccppppppcccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kccccccccccccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kccccccccccccccccccccccccpcccccccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kccccccccccccccccccccccccppppppccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcccccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcccccccccccccccccccccccccccccpccccccccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kcccccccccccccccccccccccccccccppppppcccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-khhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhoohhhhhhhhhhhhhhhhhhhhhhhhhooooooohhhhhhhhhhhhhhhhhhhhhhhhhhhhhkk
-kccccccccccccccccccccccccccccccccccpcccccccccccccccccccccccccccccccccccccccqqcccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccckk
-kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-rsssssrttttrrrsssrttttttrrrsrttttttrrrsssrttttrrrsrtttttttrrrsrttttrrrsrttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiig
+giiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiihhhhhiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gbbbkbbbbblllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbig
+gaaammmaaannnnnnnaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ohhhhhhhhooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+oihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiihhhhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiio
+obkkkkkkkkkkkkkkbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbpbbbbbbbbbbbbbbbbbbbbbbbbbbpppppppbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqo
+oaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaqo
+oiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqo
+oaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaqo
+oiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqo
+oaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaqo
+oiiiiiiiiiiiiiissssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiissssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiissssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaoo
+oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiioo
+oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+uvvvvvuwwwwuuuvvvuwwwwwwuuuvuwwwwwwuuuvvvuwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-f fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-i fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
-j fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
-k fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-m fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-o fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-p fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-q fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-r fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-s fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-t fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+l fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+n fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+p fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+q fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+s fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+t fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+u fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+v fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+w fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

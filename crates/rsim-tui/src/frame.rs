@@ -74,7 +74,7 @@ impl App {
 
     /// Shows the last screen of a tab. The first visit of Topology opens
     /// the topology of the twin.
-    pub(crate) fn select_tab(&mut self, tab: Tab) -> Vec<Job> {
+    pub fn select_tab(&mut self, tab: Tab) -> Vec<Job> {
         let here = tab_of(self.screen);
         self.tab_screens[tab_index(here)] = Some(self.screen);
         if here == tab {
@@ -103,7 +103,8 @@ impl App {
 
     /// Draws the tab row: the tabs at the left, and the instance, the twin,
     /// the snapshot, the scenario twin, a newer snapshot and a reload error
-    /// at the right.
+    /// at the right. A row with no room for all of them leaves out the
+    /// instance.
     pub(crate) fn draw_top(&mut self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
         buf.set_style(area, Style::new().bg(t.raise).fg(t.ink));
@@ -147,8 +148,14 @@ impl App {
         if self.twins.as_ref().and_then(|l| l.reload_error()).is_some() {
             parts.push((format!("{HATCH} reload error"), s.fg(t.control)));
         }
-        let total: usize =
-            parts.iter().map(|(p, _)| width(p)).sum::<usize>() + usize::from(GAP) * parts.len();
+        let total = |parts: &[(String, Style)]| {
+            parts.iter().map(|(p, _)| width(p)).sum::<usize>() + usize::from(GAP) * parts.len()
+        };
+        let room = usize::from(right.saturating_sub(x.saturating_add(GAP + 1)));
+        if total(&parts) > room && parts.len() > 1 {
+            parts.remove(0);
+        }
+        let total = total(&parts);
         let start = right
             .saturating_sub(total as u16 + 1)
             .max(x.saturating_add(GAP));

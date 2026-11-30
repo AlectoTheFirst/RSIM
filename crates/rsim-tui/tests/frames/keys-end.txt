@@ -1,3 +1,4 @@
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes    http://127.0.0.1:8787  builtin.leaf-spin
 ╭ Tables ───────────────╭ Keys ───────────────────────────────────────────╮────────────────────────╮
 │ devices             De│ Key              View     Action                │                        │
 │ functions           Ne│ Esc              table    back                 ││                        │
@@ -14,7 +15,7 @@
 │ sdwan-paths         SD│ Esc              query    back                 ││                        │
 │ interfaces          In│ Enter            hops     step                 ││                        │
 │ routes              Co│ Up Down          step     scroll               ││                        │
-│ mac                 MA│ Esc              step     close                ┃│                        │
+│ mac                 MA│ Esc              step     close                ││                        │
 │ arp                 AR│ Enter            command  run                  ┃│                        │
 │ links               Li│ Tab              command  complete             ┃│                        │
 │                       │ Up Down          command  history              ┃│                        │
@@ -36,61 +37,63 @@
 │                       │ Esc              search   back                 ┃│                        │
 ╰───────────────────────╰─────────────────────────────────────────────────╯────────────────────────╯
  Up Down scroll   Esc close                                                                         
- http://127.0.0.1:8787  builtin.leaf-spine                                                          
                                                                                                     
 --
-abbbbbbbbaaaaaaaaaaaaaaaabbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acccccccccccccccccccccddaebbbeeeeeeeeeeeeeebbbbeeeeebbbbbbeeeeeeeeeeeeeeeeacccccccccccccccccccccccea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhhhhhheeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhhhheeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeejafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhhhheeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeejaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeiiaehhhhheeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-afffffffffffffffffffffggaehhheeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekafffffffffffffffffffffffea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhhhheeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiieeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiieeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaeheeeeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiieeeeeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhhhheeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aeeeeeeeeeeeeeeeeeeeeeeeaehhheeeeeeeeeeeeeeiiiiiieeeeeeeeeeeeeeeeeeeeeeeekaeeeeeeeeeeeeeeeeeeeeeeeea
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-lmmmmmmmlnnnnnnlllmmmlnnnnnlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
-llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhhgggggggggggggggghhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gdddddddddddddddddddddiigjhhhjjjjjjjjjjjjjjhhhhjjjjjhhhhhhjjjjjjjjjjjjjjjjgdddddddddddddddddddddddjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkkkkkjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkkkjjjjjjjjjjjjlllljjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkkkjjjjjjjjjjlllljjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjlllljjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjngaaaaaaaaaaaaaaaaaaaaaaajg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkkkjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjlllljjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjlllljjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjlllljjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+opppppppoqqqqqqooopppoqqqqqooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-d fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-f fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-g fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-h fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
-i fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-j fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+l fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

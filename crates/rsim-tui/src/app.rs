@@ -107,17 +107,44 @@ pub fn run(api: &Api, job: Job) -> Done {
 /// What a running request is for.
 #[derive(Clone, Debug)]
 pub(crate) enum Want {
-    Twins { repin: bool },
+    Twins {
+        repin: bool,
+    },
     Catalog,
     Claims,
-    Page { generation: u64 },
-    Source { generation: u64, span: String },
-    Export { to: PathBuf },
-    Query { generation: u64, stage: Stage },
-    Claim { generation: u64, stage: ClaimStage },
-    Diff { generation: u64 },
-    Topology { generation: u64, piece: Piece },
-    Search { generation: u64 },
+    Page {
+        generation: u64,
+    },
+    Source {
+        generation: u64,
+        span: String,
+    },
+    Export {
+        to: PathBuf,
+    },
+    Query {
+        generation: u64,
+        stage: Stage,
+    },
+    Claim {
+        generation: u64,
+        stage: ClaimStage,
+    },
+    Diff {
+        generation: u64,
+    },
+    Topology {
+        generation: u64,
+        piece: Piece,
+    },
+    Search {
+        generation: u64,
+    },
+    /// The completion of a field of the query form.
+    Complete {
+        generation: u64,
+        field: usize,
+    },
 }
 
 /// The view of the main area.
@@ -414,6 +441,10 @@ pub struct App {
     pub query: Option<QueryView>,
     /// The view that `Esc` of the query view goes back to.
     pub query_back: Screen,
+    /// The query form of the Trace tab.
+    pub form: crate::form::QueryForm,
+    /// The queries of the session, the newest first.
+    pub recent: Vec<crate::form::Recent>,
     pub(crate) query_gen: u64,
     pub note: Option<String>,
     pub error: Option<String>,
@@ -465,7 +496,7 @@ impl App {
             table_back: Screen::Tables,
             layers: Vec::new(),
             scenario: None,
-            screen: Screen::Tables,
+            screen: Screen::Query,
             focus: Focus::Main,
             line: None,
             history: History::default(),
@@ -481,6 +512,8 @@ impl App {
             moves: Vec::new(),
             query: None,
             query_back: Screen::Tables,
+            form: crate::form::QueryForm::default(),
+            recent: Vec::new(),
             query_gen: 0,
             note: None,
             error: None,
@@ -586,6 +619,7 @@ impl App {
             }
         }
         self.query_tick(dt);
+        let mut jobs = self.form_tick(dt);
         self.since_poll += dt;
         let polling = self
             .pending
@@ -593,9 +627,9 @@ impl App {
             .any(|w| matches!(w, Want::Twins { .. }));
         if self.since_poll >= POLL && !polling {
             self.since_poll = Duration::ZERO;
-            return vec![self.json(Want::Twins { repin: false }, "/v1/twins".into(), Vec::new())];
+            jobs.push(self.json(Want::Twins { repin: false }, "/v1/twins".into(), Vec::new()));
         }
-        Vec::new()
+        jobs
     }
 
     /// The table entry of the open table view.
@@ -681,6 +715,7 @@ impl App {
             Want::Diff { generation } => self.diff_done(generation, value),
             Want::Topology { generation, piece } => self.topology_done(generation, piece, value),
             Want::Search { generation } => self.search_done(generation, value),
+            Want::Complete { generation, field } => self.complete_done(generation, field, value),
             Want::Page { generation } if generation == self.generation => self.got_page(value),
             Want::Source { generation, span } if generation == self.generation => {
                 let lines = match serde_json::from_value::<SourceLinesOut>(value) {
@@ -738,6 +773,7 @@ impl App {
                 ..
             } if crate::topology::node_count(&e).is_some() => self.around_refused(),
             Want::Search { generation } if generation != self.search_gen => Vec::new(),
+            Want::Complete { .. } => Vec::new(),
             Want::Search { .. } if e.code() == "snapshot_replaced" => self.replaced(),
             Want::Source { generation, span } if generation == self.generation => {
                 if matches!(e, ApiError::Unauthorized { .. }) {
@@ -1278,6 +1314,9 @@ impl App {
                 ("Esc", "back"),
             ]),
             (Focus::Main, Screen::Twins) => k.extend([("Enter", "select"), ("Esc", "back")]),
+            (Focus::Main, Screen::Query) if self.form.active && self.form.open => {
+                return self.form_keys();
+            }
             (Focus::Main, Screen::Query) => k.extend(self.query_keys()),
             (Focus::Main, Screen::Claims) => k.extend([("Enter", "run"), ("Esc", "back")]),
             (Focus::Main, Screen::Claim) => {
@@ -1304,6 +1343,15 @@ impl App {
         }
         if self.focus == Focus::Line {
             return self.line_key(k.code);
+        }
+        if self.screen == Screen::Query
+            && self.focus == Focus::Main
+            && self.form.active
+            && self.form.open
+            && !self.keys_open
+            && let Some(jobs) = self.form_key(k.code)
+        {
+            return jobs;
         }
         if self.keys_open {
             match k.code {
@@ -1785,6 +1833,22 @@ impl App {
             && let Some(i) = self.hits.tabs.iter().position(|&r| inside(r))
         {
             return self.select_tab(crate::frame::TABS[i].0);
+        }
+        if self.screen == Screen::Query
+            && self.form.open
+            && matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(item) = self
+                .form
+                .rows
+                .iter()
+                .find(|(_, r)| inside(*r))
+                .map(|(i, _)| *i)
+        {
+            self.form.active = true;
+            self.form.item = item;
+            self.form.popup = None;
+            self.focus = Focus::Main;
+            return Vec::new();
         }
         let code = match m.kind {
             MouseEventKind::ScrollUp => Some(KeyCode::Up),

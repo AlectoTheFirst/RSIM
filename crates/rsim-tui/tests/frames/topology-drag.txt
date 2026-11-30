@@ -1,3 +1,4 @@
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes    http://127.0.0.1:8787  builtin.leaf-spin
 ╭ Topology ────────────────────────────────────────────────────────────────────────────────────────╮
 │                                                                                                  │
 │                                                                                                  │
@@ -16,38 +17,41 @@
 │                                                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Esc back   : command   ? keys   q quit                                                
- http://127.0.0.1:8787  builtin.leaf-spine                                                          
                                                                                                     
 --
-abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccddddddddddccceeeeeeeeeecccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccdffffffffdccceccccccccecccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccddddddddddgggeeeeeeeeeecccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccgggccgccggggggggccgccgggccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccggcccgggggccgggccgggggcccgggccccccccccccccccccccccccccccccccccccccccca
-accccccccccccccccccccccccccgggcgggggcgccgggcgggcccgcggggcgggccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccceeeeeeeeegggceeeeeeeeecccceeeeeeeeeccggeeeeeeeeecccccccccccccccccccccccccccccccca
-acccccccccccccccccceccccccceccccecccccccecccceccccccceccccecccccccecccccccccccccccccccccccccccccccca
-acccccccccccccccccceeeeeeeeecccceeeeeeeeecccceeeeeeeeecccceeeeeeeeecccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-hiiiiihjjjjhhhiiihjjjjhhhihjjjjjjjhhhihjjjjhhhihjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+aabacccccaadedffffffffdaabaccccccaaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjiiikkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijddddddddjiiikiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjlllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiillliiliilllllllliiliillliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiilliiillllliillliillllliiillliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiilllillllliliilllillliiilillllillliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiikkkkkkkkklllikkkkkkkkkiiiikkkkkkkkkiillkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiikiiiiiiikiiiikiiiiiiikiiiikiiiiiiikiiiikiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiikkkkkkkkkiiiikkkkkkkkkiiiikkkkkkkkkiiiikkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+mnnnnnmoooommmnnnmoooommmnmooooooommmnmoooommmnmoooommmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(42, 50, 61) bg=Rgb(30, 43, 74) modifier=NONE
-e fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-h fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-i fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-j fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
-k fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(42, 50, 61) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+n fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+o fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

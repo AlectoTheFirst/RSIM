@@ -322,7 +322,10 @@ impl App {
         if self.keys_open {
             self.draw_key_list(buf, main);
         }
-        self.draw_palette(buf, main)
+        let form = (self.screen == Screen::Query && self.form.active && self.form.open)
+            .then_some(self.form.cursor_at)
+            .flatten();
+        self.draw_palette(buf, main).or(form)
     }
 
     fn draw_list(&mut self, buf: &mut Buffer, area: Rect) {

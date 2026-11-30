@@ -136,7 +136,7 @@ fn event_loop(
     let mut last = Instant::now();
     loop {
         terminal.draw(|f| app.draw(f))?;
-        let wait = if app.loading() || app.animating() {
+        let wait = if app.loading() || app.animating() || app.form.pending.is_some() {
             FRAME
         } else {
             app.until_poll()

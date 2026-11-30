@@ -20,6 +20,7 @@ use ratatui::style::{Color, Modifier};
 use rsim_api::handler::{Request, Settings, State};
 use rsim_tui::app::{self, App, Job, Options};
 use rsim_tui::client::{Api, Reply, Transport};
+use rsim_tui::frame::Tab;
 use rsim_tui::theme::{Depth, Scheme, Theme};
 
 pub const TWIN: &str = "builtin.leaf-spine";
@@ -169,6 +170,7 @@ pub fn started_arc(local: Arc<Local>, motion: bool) -> (App, Api) {
     });
     let jobs = a.start();
     run(&mut a, &api, jobs);
+    a.select_tab(Tab::Tables);
     (a, api)
 }
 
@@ -199,8 +201,16 @@ pub fn run(app: &mut App, api: &Api, jobs: Vec<Job>) {
     }
 }
 
-/// The app after the twin list and the catalog arrived.
+/// The app after the twin list and the catalog arrived, on the Tables tab.
 pub fn started(motion: bool) -> (App, Api) {
+    let (mut a, api) = started_trace(motion);
+    a.select_tab(Tab::Tables);
+    (a, api)
+}
+
+/// The app after the twin list and the catalog arrived, on the Trace tab
+/// of the start.
+pub fn started_trace(motion: bool) -> (App, Api) {
     let api = local();
     let mut a = app(motion);
     let jobs = a.start();

@@ -556,6 +556,8 @@ fn core_hop(index: usize, function: &str, outcome: &str) -> Hop {
         kind: None,
         choice: None,
         copy: None,
+        packet: Vec::new(),
+        rewritten: Vec::new(),
     }
 }
 

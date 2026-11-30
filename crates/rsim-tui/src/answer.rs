@@ -29,6 +29,11 @@ pub struct Hop {
     pub choice: Option<(u32, u32)>,
     /// The index and the count of the copies of a flood.
     pub copy: Option<(u32, u32)>,
+    /// The current header after the step, or before it for a step with no
+    /// output, from the full form.
+    pub packet: Vec<(String, FieldText)>,
+    /// The fields of `packet` that the step changed.
+    pub rewritten: Vec<String>,
 }
 
 impl Hop {
@@ -168,6 +173,8 @@ fn brief_path(b: &BranchBriefJson) -> Path {
                 kind: None,
                 choice: None,
                 copy: None,
+                packet: Vec::new(),
+                rewritten: Vec::new(),
             })
             .collect(),
     }
@@ -183,20 +190,25 @@ fn full_path(b: &BranchJson) -> Path {
         hops: b
             .steps
             .iter()
-            .map(|s| Hop {
-                index: s.index,
-                function: s.function.clone(),
-                device: s.device.clone(),
-                outcome: s.outcome.kind.clone(),
-                code: s.reason.code.clone(),
-                reason: s.reason.detail.clone(),
-                kind: Some(s.kind.clone()),
-                choice: s
-                    .alternative
-                    .as_ref()
-                    .filter(|a| a.count > 1)
-                    .map(|a| (a.index, a.count)),
-                copy: s.flood_copy.as_ref().map(|c| (c.index, c.count)),
+            .map(|s| {
+                let (packet, rewritten) = step_packet(&s.input, &s.output);
+                Hop {
+                    index: s.index,
+                    function: s.function.clone(),
+                    device: s.device.clone(),
+                    outcome: s.outcome.kind.clone(),
+                    code: s.reason.code.clone(),
+                    reason: s.reason.detail.clone(),
+                    kind: Some(s.kind.clone()),
+                    choice: s
+                        .alternative
+                        .as_ref()
+                        .filter(|a| a.count > 1)
+                        .map(|a| (a.index, a.count)),
+                    copy: s.flood_copy.as_ref().map(|c| (c.index, c.count)),
+                    packet,
+                    rewritten,
+                }
             })
             .collect(),
     }
@@ -398,6 +410,26 @@ impl FieldText {
             FieldText::NotKnown => "not known",
         }
     }
+}
+
+/// The current header of a step, the output or the input of a step with no
+/// output, and the fields whose value differs between the input and the
+/// output.
+fn step_packet(
+    input: &PacketSetJson,
+    output: &PacketSetJson,
+) -> (Vec<(String, FieldText)>, Vec<String>) {
+    let before = current_values(input);
+    if output.members.is_empty() {
+        return (before, Vec::new());
+    }
+    let after = current_values(output);
+    let changed = after
+        .iter()
+        .filter(|(k, v)| before.iter().find(|(b, _)| b == k).map(|(_, bv)| bv) != Some(v))
+        .map(|(k, _)| k.clone())
+        .collect();
+    (after, changed)
 }
 
 /// The field name of the views: the protocol number shows as the

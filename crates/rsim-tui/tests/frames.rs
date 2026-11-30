@@ -4,6 +4,7 @@
 mod claim;
 mod common;
 mod diff;
+mod form;
 mod layer;
 mod query;
 mod search;
