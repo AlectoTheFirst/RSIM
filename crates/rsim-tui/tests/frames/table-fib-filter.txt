@@ -1,42 +1,48 @@
-╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1-3 of 8 ╮
-│ show  summarize  unique  top                                                                                                             │
-│ --device leaf1 --sort -prefix --limit 3                                                                                                  │
-│ device  vrf      prefix        kind    function     next_hops                         provenance                                         │
-│ leaf1   default  192.0.2.4/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18-18                                   │
-│ leaf1   default  192.0.2.3/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16-16                                   │
-│ leaf1   default  192.0.2.2/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:14-14                                   │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
+╭ Tables ──────────────────────────╮╭ fib ─────────────────────────────────────────────────────────────────────────────────────── 1-3 of 8 ╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                                                         │
+│             endpoints           ┃││ --device leaf1 --sort -prefix --limit 3                                                              │
+│             attachments         ┃││ device  vrf      prefix        kind    function     next_hops                         provenance     │
+│             edge-interfaces     ┃││ leaf1   default  192.0.2.4/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18- │
+│             neighbours          │││ leaf1   default  192.0.2.3/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16- │
+│             fabric-connections  │││ leaf1   default  192.0.2.2/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:14- │
+│             interfaces          │││                                                                                                      │
+│ Forwarding  functions           │││                                                                                                      │
+│             fib                 │││                                                                                                      │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
- http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
                                                                                                                                             
 --
-abbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccca
-adeeeeddcccccccccddccccccddcccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adfffffffffffffffffffffffffffffffffffffffdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adbbbbbbddbbbddddddbbbbbbddddddddbbbbddddbbbbbbbbdddddbbbbbbbbbdddddddddddddddddddddddddbbbbbbbbbbddddddddddddddddddddddddddddddddddddddddda
-aghhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggda
-aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiida
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-jkkkkkjlllljjjkkkkkjllljjjkkkjlllljjjkjlllllljjjkjlllljjjkjllllllllljjjkjllllllllllllljjjkjlllllljjjkkkjlllljjjkjllllllljjjkjlllljjjkjlllljj
-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjji
+gdkkkkkkkkkdddddddddddddddddddddddlgimnnnnmmjjjjjjjjjmmjjjjjjmmjjjmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimooooooooooooooooooooooooooooooooooooooommmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimhhhhhhmmhhhmmmmmmhhhhhhmmmmmmmmhhhhmmmmhhhhhhhhmmmmmhhhhhhhhhmmmmmmmmmmmmmmmmmmmmmmmmmhhhhhhhhhhmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgideeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaami
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+pqqqqqprrrrpppqqqqqprrrpppqqqprrrrpppqprrrrrrpppqprrrrpppqprrrrrrrrrpppqprrrrrrrrrrrrrpppqprrrrrrpppqqqprrrrpppqprrrrrrrpppqprrrrpppqprrrrpp
+pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
-f fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
-i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-j fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-k fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-l fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+l fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+o fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+p fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+q fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+r fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

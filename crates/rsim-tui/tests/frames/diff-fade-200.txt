@@ -1,10 +1,11 @@
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                             http://127.0.0.1:8787  store  snapshot-2026-11-22-140513   
 ╭ devices ───────────────────────────────────────────────────────────────────────────────────────────────────────────────── against snapshot-2026-11-22-140512 ╮
 │ devices diff --columns device,vendor,platform,os_version,serial,management_address,collected_at,store_device                                                 │
 │ 0 added  3 removed  0 changed                                                                                                                                │
-│ Change   device  vendor  platform           os_version         serial             management_address  collected_at          store_device                     │
-│ removed  ap1     unifi   U6-FAKE            6.6.77.15402       ╱╱╱ not available  198.51.100.12       1970-01-01T00:00:00Z  site1                            │
-│ removed  gw1     unifi   ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available   1970-01-01T00:00:00Z  site1                            │
-│ removed  sw1     unifi   USW-FAKE-8         7.1.26.15869       FAKESW0001         198.51.100.11       1970-01-01T00:00:00Z  site1                            │
+│ Change  device  vendor  platform           os_version         serial             management_address  collected_at          store_device                      │
+│ -       ap1     unifi   U6-FAKE            6.6.77.15402       ╱╱╱ not available  198.51.100.12       1970-01-01T00:00:00Z  site1                             │
+│ -       gw1     unifi   ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available   1970-01-01T00:00:00Z  site1                             │
+│ -       sw1     unifi   USW-FAKE-8         7.1.26.15869       FAKESW0001         198.51.100.11       1970-01-01T00:00:00Z  site1                             │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
@@ -16,45 +17,47 @@
 │                                                                                                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Esc back   : command   ? keys   q quit                                                                                                                         
- http://127.0.0.1:8787  store  snapshot-2026-11-22-140513                                                                                                       
                                                                                                                                                                 
 --
-abbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccccccccccccccccccca
-adeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeddddddddddddddddddddddddddddddddddddddddddddddddda
-adcccccccccccccccccccccccccccccdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adbbbbbbdddbbbbbbddbbbbbbddbbbbbbbbdddddddddddbbbbbbbbbbdddddddddbbbbbbdddddddddddddbbbbbbbbbbbbbbbbbbddbbbbbbbbbbbbddddddddddbbbbbbbbbbbbddddddddddddddddddddda
-afgggggggffffffffffffffffffffffffffffffffffffffffffffffffffffffffhhhhhhhhhhhhhhhhhffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffda
-aijjjjjjjiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkiikkkkkkkkkkkkkkkkkiikkkkkkkkkkkkkkkkkiikkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiida
-almmmmmmmlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-adddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddda
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-nooonppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqrrrrrrrrrrrrrrrrrrrrrrrrrrqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
-nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+aabacccccaaabaccccccccaaabaccccccaaabaccccccaadedfffffffdaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccccccccaaa
+ghhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjhhhhhhjjhhhhhhjjhhhhhhjjhhhhhhhhjjjjjjjjjjjhhhhhhhhhhjjjjjjjjjhhhhhhjjjjjjjjjjjjjhhhhhhhhhhhhhhhhhhjjhhhhhhhhhhhhjjjjjjjjjjhhhhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjg
+gdldddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddmmmmmmmmmmmmmmmmmdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddjg
+gnonnnnnnnnnnnnnnnnnnnnnnnpppppppppppppppppnnpppppppppppppppppnnpppppppppppppppppnnpppppppppppppppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnjg
+gqrqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+stttsuuuussstsuuuuuuussstsuuuussstsuuuusssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(110, 121, 135) bg=Rgb(30, 43, 74) modifier=NONE
-i fg=Rgb(232, 236, 240) bg=Rgb(29, 37, 52) modifier=NONE
-j fg=Rgb(255, 141, 117) bg=Rgb(29, 37, 52) modifier=NONE
-k fg=Rgb(110, 121, 135) bg=Rgb(29, 37, 52) modifier=NONE
-l fg=Rgb(232, 236, 240) bg=Rgb(24, 31, 44) modifier=NONE
-m fg=Rgb(255, 141, 117) bg=Rgb(24, 31, 44) modifier=NONE
-n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
-q fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-r fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(110, 121, 135) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(232, 236, 240) bg=Rgb(29, 37, 52) modifier=NONE
+o fg=Rgb(255, 141, 117) bg=Rgb(29, 37, 52) modifier=NONE
+p fg=Rgb(110, 121, 135) bg=Rgb(29, 37, 52) modifier=NONE
+q fg=Rgb(232, 236, 240) bg=Rgb(24, 31, 44) modifier=NONE
+r fg=Rgb(255, 141, 117) bg=Rgb(24, 31, 44) modifier=NONE
+s fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+t fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+u fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

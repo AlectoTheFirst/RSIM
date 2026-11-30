@@ -8,6 +8,7 @@ import {
   BASE_FIELDS,
   FIELD_CHARS,
   QUERY_FIELDS,
+  checkRequired,
   checkValue,
   filterValues,
   firstError,
@@ -325,7 +326,7 @@ export function QueryBar(props: {
   const ofMode = QUERY_FIELDS.filter((k) => k !== "unstated");
   const shown = ofMode.filter((k) => BASE_FIELDS.has(k) || value(k) !== "" || added.has(k));
   const hidden = ofMode.filter((k) => !shown.includes(k));
-  const errorOf = (k: QueryField) => (checked.has(k) ? checkValue(k, value(k)) : null);
+  const errorOf = (k: QueryField) => (checked.has(k) ? (checkValue(k, value(k)) ?? checkRequired(k, value(k))) : null);
   const mark = (k: QueryField) => setChecked((c) => (c.has(k) ? c : new Set(c).add(k)));
   // A value with a wrong form stops the run: its field gets the focus and
   // its message shows below it.

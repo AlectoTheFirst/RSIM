@@ -1,8 +1,8 @@
-//! The drawing of the screen: the main area with the table list, the table
-//! view, the twin list, the query view, the claim catalog, the claim view,
-//! the difference view, the topology view or the search view, the row panel
-//! at the right, the key line, the status line and the command line in the
-//! last row.
+//! The drawing of the screen: the tab row, the main area with the table
+//! list, the table view, the twin list, the query view, the claim catalog,
+//! the claim view, the difference view, the topology view or the search
+//! view, the row panel at the right, the key line, the gauge row and the
+//! command palette.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use serde_json::Value;
 use tachyonfx::ColorSpace;
 
-use crate::app::{self, App, Focus, Hits, Item, LineKind, Lines, Screen};
+use crate::app::{self, App, Focus, Hits, Item, Lines, Screen};
 use crate::theme::{Depth, nearest};
 
 /// The hatch of a value that is not known or not available.
@@ -25,11 +25,15 @@ pub const BAR: usize = 20;
 /// The gap between 2 columns.
 pub(crate) const GAP: u16 = 2;
 
+/// The width of the sidebar of the table groups.
+pub const SIDEBAR_W: u16 = 36;
+
 /// The keys of all views: the key, the view and the action name.
 pub const KEY_LIST: &[(&str, &str, &str)] = &[
     ("Up Down", "all", "move"),
     ("PageUp PageDown", "all", "move by 10"),
     ("Home End", "all", "first and last"),
+    ("1 to 5", "all", "tabs"),
     ("T", "all", "tables"),
     ("w", "all", "twins"),
     ("L", "all", "load newest"),
@@ -286,21 +290,51 @@ impl App {
         if area.height < 5 || area.width < 24 {
             return None;
         }
-        let main = Rect::new(area.x, area.y, area.width, area.height - 3);
-        let row = |i: u16| Rect::new(area.x, area.y + area.height - 3 + i, area.width, 1);
+        let top = Rect::new(area.x, area.y, area.width, 1);
+        let main = Rect::new(area.x, area.y + 1, area.width, area.height - 3);
+        let row = |i: u16| Rect::new(area.x, area.y + area.height - 2 + i, area.width, 1);
+        let tables = matches!(self.screen, Screen::Tables | Screen::Table) && main.width >= 80;
+        let side_w = if tables {
+            SIDEBAR_W.min(main.width / 2)
+        } else {
+            0
+        };
+        let side = Rect::new(main.x, main.y, side_w, main.height);
+        let main_all = main;
+        let main = Rect::new(main.x + side_w, main.y, main.width - side_w, main.height);
         let panel_w = (main.width / 2)
             .clamp(32, 64)
             .min(main.width.saturating_sub(24));
+        let below = self.screen == Screen::Table && main.height >= 30;
         let with_panel = self.panel.is_some()
             && matches!(self.screen, Screen::Table | Screen::Claim)
-            && panel_w >= 16;
-        let left = if with_panel {
-            Rect::new(main.x, main.y, main.width - panel_w, main.height)
-        } else {
-            main
+            && (below || panel_w >= 16);
+        let panel_h = main.height * 2 / 5;
+        let left = match (with_panel, below) {
+            (true, true) => Rect::new(main.x, main.y, main.width, main.height - panel_h),
+            (true, false) => Rect::new(main.x, main.y, main.width - panel_w, main.height),
+            _ => main,
         };
         match self.screen {
-            Screen::Tables => self.draw_list(buf, left),
+            Screen::Tables if tables => {
+                let focus = self.focus;
+                self.focus = Focus::Panel;
+                if self.view.is_some() {
+                    self.draw_table(buf, left);
+                } else {
+                    self.draw_empty(buf, left, "Table", "no table");
+                }
+                self.focus = focus;
+                self.draw_list(buf, side, true);
+            }
+            Screen::Table if tables => {
+                let focus = self.focus;
+                self.focus = Focus::Panel;
+                self.draw_list(buf, side, true);
+                self.focus = focus;
+                self.draw_table(buf, left);
+            }
+            Screen::Tables => self.draw_list(buf, left, false),
             Screen::Table => self.draw_table(buf, left),
             Screen::Twins => self.draw_twins(buf, left),
             Screen::Query => self.draw_query(buf, left),
@@ -310,20 +344,29 @@ impl App {
             Screen::Topology => self.draw_topology(buf, left),
             Screen::Search => self.draw_search(buf, left),
         }
-        if with_panel {
+        if with_panel && below {
+            let r = Rect::new(main.x, main.bottom() - panel_h, main.width, panel_h);
+            self.draw_sliding_panel(buf, r);
+        } else if with_panel {
             let right = Rect::new(main.x + main.width - panel_w, main.y, panel_w, main.height);
             self.draw_sliding_panel(buf, right);
         }
+        let main = main_all;
+        self.draw_top(buf, top);
         self.draw_keys(buf, row(0));
-        self.draw_status(buf, row(1));
-        let cursor = self.draw_line(buf, row(2));
+        self.draw_gauge(buf, row(1));
         if self.keys_open {
             self.draw_key_list(buf, main);
         }
-        cursor
+        let form = (self.screen == Screen::Query && self.form.active && self.form.open)
+            .then_some(self.form.cursor_at)
+            .flatten();
+        self.draw_palette(buf, main).or(form)
     }
 
-    fn draw_list(&mut self, buf: &mut Buffer, area: Rect) {
+    /// Draws the table list: in the sidebar the group of the first table of
+    /// each group and the names, else the names and the descriptions.
+    fn draw_list(&mut self, buf: &mut Buffer, area: Rect, sidebar: bool) {
         let t = self.theme;
         let mut block = self.block("Tables", self.focus == Focus::Main);
         if !self.list_filter.is_empty() {
@@ -341,6 +384,24 @@ impl App {
             .listed()
             .iter()
             .map(|e| (e.name.clone(), e.description.clone()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .scan(None, |last: &mut Option<&'static str>, (name, desc)| {
+                if !sidebar {
+                    return Some((name, desc));
+                }
+                let (_, group) = crate::catalog::table_group(&name);
+                let first = *last != Some(group);
+                *last = Some(group);
+                Some((
+                    if first {
+                        group.to_string()
+                    } else {
+                        String::new()
+                    },
+                    name,
+                ))
+            })
             .collect();
         if inner.height == 0 || inner.width < 2 {
             return;
@@ -375,9 +436,14 @@ impl App {
                 Style::new().bg(bg),
             );
             let s = Style::new().bg(bg);
-            let x = put(buf, inner.x + 1, y, right, name, s.fg(t.ink));
+            let (first, second) = if sidebar {
+                (t.ink_muted, t.ink)
+            } else {
+                (t.ink, t.ink_muted)
+            };
+            let x = put(buf, inner.x + 1, y, right, name, s.fg(first));
             let x = x.max(inner.x + 1 + name_w) + GAP;
-            put(buf, x, y, right, desc, s.fg(t.ink_muted));
+            put(buf, x, y, right, desc, s.fg(second));
         }
         scrollbar(
             buf,
@@ -845,12 +911,6 @@ impl App {
         let t = self.theme;
         let right = area.right();
         let mut x = area.x + 1;
-        if self.focus == Focus::Line && !self.completions.is_empty() {
-            for c in &self.completions {
-                x = put(buf, x, area.y, right, c, Style::new().fg(t.ink_muted)) + GAP;
-            }
-            return;
-        }
         for (k, a) in self.keys() {
             x = put(
                 buf,
@@ -866,46 +926,10 @@ impl App {
         }
     }
 
-    fn draw_status(&self, buf: &mut Buffer, area: Rect) {
-        let t = self.theme;
-        buf.set_style(area, Style::new().bg(t.raise).fg(t.ink));
-        let right = area.right();
-        let s = Style::new().bg(t.raise);
-        let mut x = put(buf, area.x + 1, area.y, right, &self.instance, s.fg(t.ink));
-        if let Some(c) = &self.chosen {
-            x = put(buf, x + GAP, area.y, right, c, s.fg(t.ink));
-        }
-        if let Some(p) = &self.pinned
-            && Some(p) != self.chosen.as_ref()
-        {
-            x = put(buf, x + GAP, area.y, right, p, s.fg(t.ink_muted));
-        }
-        if let Some(id) = self.scenario.as_ref().filter(|_| !self.layers.is_empty()) {
-            x = put(buf, x + GAP, area.y, right, id, s.fg(t.parameter));
-        }
-        if let Some(n) = &self.newer {
-            x = put(
-                buf,
-                x + GAP,
-                area.y,
-                right,
-                &format!("newer {n}"),
-                s.fg(t.action_ink),
-            );
-        }
-        if self.twins.as_ref().and_then(|l| l.reload_error()).is_some() {
-            x = put(buf, x + GAP, area.y, right, HATCH, s.fg(t.control));
-            put(buf, x + 1, area.y, right, "reload error", s.fg(t.ink_muted));
-        }
-        if self.loading() && area.width > 12 {
-            self.draw_load_mark(buf, Rect::new(area.right() - 11, area.y, 10, 1));
-        }
-    }
-
     /// The load mark: a segment of 3 cells that moves along a track of 10
     /// cells, one cell each 60 ms. With no motion, the segment stays at the
     /// start.
-    fn draw_load_mark(&self, buf: &mut Buffer, area: Rect) {
+    pub(crate) fn draw_load_mark(&self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
         let track = usize::from(area.width);
         let seg = 3;
@@ -925,46 +949,9 @@ impl App {
                 area.x + i as u16,
                 area.y,
                 sym,
-                Style::new().fg(fg).bg(t.raise),
+                Style::new().fg(fg).bg(t.ground),
             );
         }
-    }
-
-    fn draw_line(&self, buf: &mut Buffer, area: Rect) -> Option<(u16, u16)> {
-        let t = self.theme;
-        let right = area.right();
-        if let (Focus::Line, Some((kind, edit))) = (self.focus, &self.line) {
-            let prompt = match kind {
-                LineKind::Command => ":",
-                LineKind::Filter => "filter ",
-                LineKind::Device => "device ",
-            };
-            let x = put(
-                buf,
-                area.x,
-                area.y,
-                right,
-                prompt,
-                Style::new().fg(t.action_ink),
-            );
-            put(buf, x, area.y, right, &edit.text, Style::new().fg(t.ink));
-            let before: String = edit.text.chars().take(edit.cursor).collect();
-            let cx = (x + width(&before) as u16).min(right.saturating_sub(1));
-            return Some((cx, area.y));
-        }
-        if let Some(e) = &self.error {
-            put(buf, area.x + 1, area.y, right, e, Style::new().fg(t.drop));
-        } else if let Some(n) = &self.note {
-            put(
-                buf,
-                area.x + 1,
-                area.y,
-                right,
-                n,
-                Style::new().fg(t.ink_muted),
-            );
-        }
-        None
     }
 
     fn draw_key_list(&self, buf: &mut Buffer, area: Rect) {

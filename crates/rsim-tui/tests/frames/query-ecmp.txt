@@ -1,105 +1,109 @@
-╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                              http://127.0.0.1:8787  builtin.ecmp   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ path --source.ip 10.1.0.10 --destination.ip 10.4.0.10 --network.transport tcp --source.port 40000 --destination.port 22                  │
-│   Path  Outcome  Devices   Place   Reason                                                                                                │
-│   1     deliver  r1 r2 r4  server                                                                                                        │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│   Path  Outcome  Devices   Place   Reason                                                                   deliver ████████████ 1       │
+│   1     deliver  r1 r2 r4  server                                                                           drop    ████████████ 1       │
 │   1.1   drop     r4                no route in VRF default                                                                               │
 │   2     drop     r1 r3             denied, ACL acl-in rule deny-ssh, line 5                                                              │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 10.1.0.10  r1   r2   r4   server    Step  Device  Function     Kind           Outcome  Reason                                            │
-│ ◆─────────▶●                        0     r1      r1/in/eth0                  forward  enter r1 on eth0                                  │
-│            ●                        1     r1      r1/vrf                      forward  interface eth0 in VRF default                     │
-│            ●╮                       2     r1      r1/route     choice 1 of 2  forward  10.4.0.0/24 in VRF default via 10.12.0.2 on eth1  │
-│            ●                        3     r1      r1/nexthop                  forward  10.12.0.2, r2 on eth1                             │
-│            ●                        4     r1      r1/out/eth1                 forward  leave on eth1 to r2/in/eth0                       │
-│            ╰───▶●                   5     r2      r2/in/eth0                  forward  enter r2 on eth0                                  │
-│                 ●                   6     r2      r2/vrf                      forward  interface eth0 in VRF default                     │
-│                 ●                   7     r2      r2/acl                      forward  permitted, ACL acl-in rule permit-any, line 6     │
-│                 ●                   8     r2      r2/route                    forward  10.4.0.0/24 in VRF default via 10.4.255.4 on eth1 │
-│                 ●                   9     r2      r2/nexthop                  forward  10.4.255.4, r4 on eth1                            │
-│                 ●                   10    r2      r2/out/eth1                 forward  leave on eth1 to r4/in/eth0                       │
-│                 ╰───▶●              11    r4      r4/in/eth0                  forward  enter r4 on eth0                                  │
-│                      ●              12    r4      r4/vrf                      forward  interface eth0 in VRF default                     │
-│                      ●              13    r4      r4/route                    forward  10.4.0.0/24 in VRF default connected on eth9      │
-│                      ●              14    r4      r4/nexthop                  forward  10.4.0.10, server on eth9                         │
-│                      ●───▶◆         15    r4      r4/out/eth9                 deliver  deliver to server on eth9                         │
-│ Reply 1.1                                                                                                                                │
-│                      ●◀───◆         0     r4      r4/in/eth9                  forward  enter r4 on eth9                                  │
-│                      ●              1     r4      r4/vrf                      forward  interface eth9 in VRF default                     │
-│                      ●              2     r4      r4/route                    drop     no route in VRF default                           │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
- http://127.0.0.1:8787  builtin.ecmp                                                                                                        
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 10.1.0.10  r1   r2   r4   server    Step  Device  Function     Kind           Outcome  Reason    ││ source.mac         00:00:00:00:00:00 │
+│ ◆─────────▶●                        0     r1      r1/in/eth0                  forward  enter r1  ││ destination.mac    00:00:00:00:00:00 │
+│            ●                        1     r1      r1/vrf                      forward  interface ││ network.vlan.id    absent or 0-4095  │
+│            ●╮                       2     r1      r1/route     choice 1 of 2  forward  10.4.0.0/ ││ l2_priority        absent or 0-7     │
+│            ●                        3     r1      r1/nexthop                  forward  10.12.0.2 ││ source.ip          10.1.0.10         │
+│            ●                        4     r1      r1/out/eth1                 forward  leave on  ││ destination.ip     10.4.0.10         │
+│            ╰───▶●                   5     r2      r2/in/eth0                  forward  enter r2  ││ network.transport  tcp               │
+│                 ●                   6     r2      r2/vrf                      forward  interface ││ dscp               0-63              │
+│                 ●                   7     r2      r2/acl                      forward  permitted ││ ecn                0-3               │
+│                 ●                   8     r2      r2/route                    forward  10.4.0.0/ ││ fragment           unfragmented      │
+│                 ●                   9     r2      r2/nexthop                  forward  10.4.255. ││ source.port        40000             │
+│                 ●                   10    r2      r2/out/eth1                 forward  leave on  ││ destination.port   22                │
+│                 ╰───▶●              11    r4      r4/in/eth0                  forward  enter r4  ││ tcp_flags          0-255             │
+│                      ●              12    r4      r4/vrf                      forward  interface ││                                      │
+│                      ●              13    r4      r4/route                    forward  10.4.0.0/ ││                                      │
+│                      ●              14    r4      r4/nexthop                  forward  10.4.0.10 ││                                      │
+│                      ●───▶◆         15    r4      r4/out/eth9                 deliver  deliver t ││                                      │
+│ Reply 1.1                                                                                        ││                                      │
+│                      ●◀───◆         0     r4      r4/in/eth9                  forward  enter r4  ││                                      │
+│                      ●              1     r4      r4/vrf                      forward  interface ││                                      │
+│                      ●              2     r4      r4/route                    drop     no route  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+ Enter open   Tab region   p replay   e edit query   r run again   o outcome   Esc form   : command   ? keys   q quit                       
                                                                                                                                             
 --
-abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddcccccccccccccccccca
-acccbbbbccbbbbbbbccbbbbbbbcccbbbbbcccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aeeefeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeca
-ahhhiiihhhjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
-accckcccccllllccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-mbbbbbbbbmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
-mcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccbbbbbbbbcccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccm
-meffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeneeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeennnnnnneeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeecm
-mhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcccccccccccckkcccccccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcccccccccccckccccccccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhoooooohhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mccccccccccccccccckcccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mccccccccccccccccckcccccccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mccccccccccccccccckcccccccccccccccccccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhoooooohhhhhhhhhhhhhhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcccccccccccccccccccccckccccccccccccccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhhhhhhohhhhhhhhhhhhhhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcccccccccccccccccccccckccccccccccccccqqccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhhhhhhooooorhhhhhhhhhpphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcsssssssssccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhhhhhhiiiiiihhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhppppppphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mcccccccccccccccccccccctccccccccccccccqcccccccccccccccccccccccccccccccccccccccccqqqqqqqccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mhhhhhhhhhhhhhhhhhhhhhhihhhhhhhhhhhhhhphhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhcm
-mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccm
-mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
-uvvvvvuwwwwuuuvvvuwwwwwwuuuvuwwwwwwuuuvvvuwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+kiiihhhhiihhhhhhhiihhhhhhhiiihhhhhiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllilllllllllllliiiiiiiiik
+kbbbmbbbbbnnnnnnnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbiiooooiiiiooooooooooooiiiiiiiiik
+kaaapppaaaqqqqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kiiiriiiiiooooiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
+gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiihhhhiiiiiiiiiiihhhhhhhiihhhhhhiiiiggissssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gbmmmmmmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbtbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbtttttttbbbbbbbbbbbiggisssssssssssssssiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggisssssssssssssssiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggisssssssssssiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggissssssssssssssiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaauuuuuuaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggisssssssssssssssssiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggissssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggisssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggissssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggisssssssssssiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiissiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggissssssssssssssssiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaauuuuuuaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiriiiiiiiiiiiiiissiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiriiiiiiiiiiiiiissiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaauuuuuvaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaavvvvvvvaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giwwwwwwwwwiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaappppppaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiixiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaapaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaqqqqaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+yzzzzzyAAAAyyyzzzyAAAAAAyyyzyAAAAAAyyyzyAAAAAAAAAAyyyzyAAAAAAAAAyyyzyAAAAAAAyyyzzzyAAAAyyyzyAAAAAAAyyyzyAAAAyyyzyAAAAyyyyyyyyyyyyyyyyyyyyyyy
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-f fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-i fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
-j fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
-k fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
-m fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-o fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-p fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-q fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-r fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
-s fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=BOLD
-t fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-u fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-v fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-w fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+o fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
+p fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+q fg=Rgb(255, 141, 117) bg=Rgb(29, 36, 45) modifier=NONE
+r fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+s fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+t fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+u fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+v fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+w fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=BOLD
+x fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+y fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+z fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+A fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

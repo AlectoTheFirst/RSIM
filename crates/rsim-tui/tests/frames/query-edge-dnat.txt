@@ -1,104 +1,107 @@
-╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                         http://127.0.0.1:8787  builtin.edge-dnat   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ path --source.ip 198.51.100.7 --destination.ip 203.0.113.10 --network.transport tcp --source.port 51000 --destination.port 443 --tcp_fla │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │   Path  Outcome  Devices  Place   Reason                                                                                                 │
 │   1     deliver  edge-01  server                                                                                                         │
 │   1.1   deliver  edge-01  client                                                                                                         │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 198.51.100.7  edge-01  server    Step  Device   Function                Outcome  Reason                                                  │
-│ ◆────────────▶●                  0     edge-01  edge-01/in/eth0         forward  enter edge-01 on eth0                                   │
-│               ●                  1     edge-01  edge-01/vrf             forward  interface eth0 in VRF default                           │
-│               ●                  2     edge-01  edge-01/session-lookup  forward  no session, new                                         │
-│               ●                  3     edge-01  edge-01/dnat            forward  translated to 10.20.0.11, destination NAT nat:destinati │
-│               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL firewall:forward rule allow-web, line 41 │
-│               ●                  5     edge-01  edge-01/route           forward  10.20.0.0/24 in VRF default connected on eth1           │
-│               ●                  6     edge-01  edge-01/session-commit  forward  session 0 created                                       │
-│               ●                  7     edge-01  edge-01/nexthop         forward  10.20.0.11, server on eth1                              │
-│               ●───────▶◆         8     edge-01  edge-01/out/eth1        deliver  deliver to server on eth1                               │
-│ Reply 1.1                                                                                                                                │
-│               ●◀───────◆         0     edge-01  edge-01/in/eth1         forward  enter edge-01 on eth1                                   │
-│               ●                  1     edge-01  edge-01/vrf             forward  interface eth1 in VRF default                           │
-│               ●                  2     edge-01  edge-01/session-lookup  forward  session 0, reply, translated                            │
-│               ●                  3     edge-01  edge-01/dnat            forward  translated by session, destination NAT nat:destination  │
-│               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL firewall:forward rule allow-web-replies, │
-│               ●                  5     edge-01  edge-01/route           forward  198.51.100.0/24 in VRF default connected on eth0        │
-│               ●                  6     edge-01  edge-01/session-commit  forward  existing session                                        │
-│               ●                  7     edge-01  edge-01/nexthop         forward  198.51.100.7, client on eth0                            │
-│ ◆◀────────────●                  8     edge-01  edge-01/out/eth0        deliver  deliver to client on eth0                               │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
- http://127.0.0.1:8787  builtin.edge-dnat                                                                                                   
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 198.51.100.7  edge-01  server    Step  Device   Function                Outcome  Reason          ││ source.mac         00:00:00:00:00:00 │
+│ ◆────────────▶●                  0     edge-01  edge-01/in/eth0         forward  enter edge-01 o ││ destination.mac    00:00:00:00:00:00 │
+│               ●                  1     edge-01  edge-01/vrf             forward  interface eth0  ││ network.vlan.id    absent or 0-4095  │
+│               ●                  2     edge-01  edge-01/session-lookup  forward  no session, new ││ l2_priority        absent or 0-7     │
+│               ●                  3     edge-01  edge-01/dnat            forward  translated to 1 ││ source.ip          198.51.100.7      │
+│               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL  ││ destination.ip     203.0.113.10      │
+│               ●                  5     edge-01  edge-01/route           forward  10.20.0.0/24 in ││ network.transport  tcp               │
+│               ●                  6     edge-01  edge-01/session-commit  forward  session 0 creat ││ dscp               0-63              │
+│               ●                  7     edge-01  edge-01/nexthop         forward  10.20.0.11, ser ││ ecn                0-3               │
+│               ●───────▶◆         8     edge-01  edge-01/out/eth1        deliver  deliver to serv ││ fragment           unfragmented      │
+│ Reply 1.1                                                                                        ││ source.port        51000             │
+│               ●◀───────◆         0     edge-01  edge-01/in/eth1         forward  enter edge-01 o ││ destination.port   443               │
+│               ●                  1     edge-01  edge-01/vrf             forward  interface eth1  ││ tcp_flags          2                 │
+│               ●                  2     edge-01  edge-01/session-lookup  forward  session 0, repl ││                                      │
+│               ●                  3     edge-01  edge-01/dnat            forward  translated by s ││                                      │
+│               ●                  4     edge-01  edge-01/acl             forward  permitted, ACL  ││                                      │
+│               ●                  5     edge-01  edge-01/route           forward  198.51.100.0/24 ││                                      │
+│               ●                  6     edge-01  edge-01/session-commit  forward  existing sessio ││                                      │
+│               ●                  7     edge-01  edge-01/nexthop         forward  198.51.100.7, c ││                                      │
+│ ◆◀────────────●                  8     edge-01  edge-01/out/eth0        deliver  deliver to clie ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+ Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
 --
-abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddca
-acccbbbbccbbbbbbbccbbbbbbbccbbbbbcccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aeeefeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeca
-ahhhiiihhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-kbbbbbbbbkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbcccbbbbbbbbccccccccccccccccbbbbbbbccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccck
-kefffffffffffffffeeeeeeeeeeeeeeeeeeleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeellllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeck
-khhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccoccccccccccccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccoccccccccccccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccoccccccccccccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccoooooooooqcccccccccpccccccccccccccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khrrrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccsssssssssscccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhihhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccsccccccccccccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhihhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccsccccccccccccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhihhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcccccccccccccccsccccccccccccccccccpccccccccccccccccccccccccccccccccccccccpppppppcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-khhhhhhhhhhhhhhhihhhhhhhhhhhhhhhhhhnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhck
-kcqssssssssssssssccccccccccccccccccpccccccccccccccccccccccccccccccccccccccqqqqqqqcccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
-kcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccck
+abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+kiiihhhhiihhhhhhhiihhhhhhhiihhhhhiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
+kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
+kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-tuuuuutvvvvtttuuutvvvvvvtttutvvvvvvtttuuutvvvvtttutvvvvvvvtttutvvvvtttutvvvvtttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt
-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt
+ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
+gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiiihhhhhhhhiiiiiiiiiiiiiiiihhhhhhhiihhhhhhiiiiiiiiiiggippppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gblllllllllllllllbbbbbbbbbbbbbbbbbbqbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqqqqqqqbbbbbbbbbbbbbbbbbiggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppppppppppppiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppppppppppiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiissssssssstiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiggippppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gauuuuuuuuuaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiivvvvvvvvvviiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gitvvvvvvvvvvvvvviiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+wxxxxxwyyyywwwxxxwyyyyyywwwxwyyyyyywwwxwyyyyyyyyyywwwxwyyyyyyyyywwwxxxwyyyywwwxwyyyyyyywwwxwyyyywwwxwyyyywwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-f fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-i fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
-j fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
-k fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-m fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-n fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-o fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
 p fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-q fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
-r fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
-s fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-t fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-u fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-v fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+q fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+r fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+s fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+t fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+u fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
+v fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+w fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+x fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+y fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

@@ -1,100 +1,103 @@
-╭ devices ─────────────────────────────────────────────────────── 1-6 of 6 ╮╭ leaf1 ───────────────────────────────────────────────────────╮
-│ show  summarize  unique  top                                             ││ device              leaf1                                    │
-│ device  vendor             platform           os_version         serial  ││ vendor              ╱╱╱ not_collected                        │
-│ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not ││ platform            ╱╱╱ not_collected                        │
-│ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not ││ os_version          ╱╱╱ not_collected                        │
-│ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not ││ serial              ╱╱╱ not_collected                        │
-│ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not ││ management_address  ╱╱╱ not_collected                        │
-│ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not ││ collected_at        ╱╱╱ not_collected                        │
-│ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not ││ store_device        ╱╱╱ not available                        │
-│                                                                          ││ provenance                                                   │
-│                                                                          ││ Tables                                                       │
-│                                                                          ││ functions                                                    │
-│                                                                          ││ attachments                                                  │
-│                                                                          ││ edge-interfaces                                              │
-│                                                                          ││ fib                                                          │
-│                                                                          ││ rib-guard                                                    │
-│                                                                          ││ ospf-guard                                                   │
-│                                                                          ││ coverage                                                     │
-│                                                                          ││ neighbours                                                   │
-│                                                                          ││ fabric-connections                                           │
-│                                                                          ││ bgp-sessions                                                 │
-│                                                                          ││ sdwan-paths                                                  │
-│                                                                          ││ interfaces                                                   │
-│                                                                          ││ routes                                                       │
-│                                                                          ││ mac                                                          │
-│                                                                          ││ arp                                                          │
-│                                                                          ││ links                                                        │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-│                                                                          ││                                                              │
-╰──────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
+╭ Tables ──────────────────────────╮╭ devices ─────────────────────────────────────────────────────────────────────────────────── 1-6 of 6 ╮
+│ Inventory   devices              ││ show  summarize  unique  top                                                                         │
+│             endpoints            ││ device  vendor             platform           os_version         serial             management_addre │
+│             attachments          ││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             edge-interfaces      ││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             neighbours           ││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             fabric-connections   ││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             interfaces           ││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│ Forwarding  functions            ││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             fib                  ││                                                                                                      │
+│             routes               ││                                                                                                      │
+│             links                ││                                                                                                      │
+│ Layer 2     mac                  ││                                                                                                      │
+│             arp                  ││                                                                                                      │
+│ Routing     rib-guard            ││                                                                                                      │
+│             ospf-guard           ││                                                                                                      │
+│             bgp-sessions         ││                                                                                                      │
+│             sdwan-paths          ││                                                                                                      │
+│ Coverage    coverage             ││                                                                                                      │
+│                                  ││                                                                                                      │
+│                                  ││                                                                                                      │
+│                                  ││                                                                                                      │
+│                                  │╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
+│                                  │╭ leaf1 ───────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                  ││ device              leaf1                                                                           ┃│
+│                                  ││ vendor              ╱╱╱ not_collected                                                               ┃│
+│                                  ││ platform            ╱╱╱ not_collected                                                               ┃│
+│                                  ││ os_version          ╱╱╱ not_collected                                                               ┃│
+│                                  ││ serial              ╱╱╱ not_collected                                                               ┃│
+│                                  ││ management_address  ╱╱╱ not_collected                                                               ││
+│                                  ││ collected_at        ╱╱╱ not_collected                                                               ││
+│                                  ││ store_device        ╱╱╱ not available                                                               ││
+│                                  ││ provenance                                                                                          ││
+│                                  ││ Tables                                                                                              ││
+│                                  ││ functions                                                                                           ││
+│                                  ││ attachments                                                                                         ││
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Esc close   : command   ? keys   q quit                                                                                       
- http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
                                                                                                                                             
 --
-abbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccccccccadbbbbbbbdddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-aeffffeeccccccccceecccccceeccceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadghhhhhhhhhhhhhhhhhhhhiiiiiggggggggggggggggggggggggggggggggggggd
-aebbbbbbeebbbbbbeeeeeeeeeeeeebbbbbbbbeeeeeeeeeeebbbbbbbbbbeeeeeeeeebbbbbbeeadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-agggggggggkkkghhhhhhhhhhhhhggkkkghhhhhhhhhhhhhggkkkghhhhhhhhhhhhhggkkkghhheadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-alllllllllmmmlnnnnnnnnnnnnnllmmmlnnnnnnnnnnnnnllmmmlnnnnnnnnnnnnnllmmmlnnneadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeejjjeccccccccccccceejjjeccccccccccccceejjjeccccccccccccceejjjeccceadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-alllllllllmmmlnnnnnnnnnnnnnllmmmlnnnnnnnnnnnnnllmmmlnnnnnnnnnnnnnllmmmlnnneadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeejjjeccccccccccccceejjjeccccccccccccceejjjeccccccccccccceejjjeccceadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-alllllllllmmmlnnnnnnnnnnnnnllmmmlnnnnnnnnnnnnnllmmmlnnnnnnnnnnnnnllmmmlnnneadeccccccccccccccccccccjjjjjjjjjjjjjjjjjeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadecccccccccccccccccccceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadebbbbbbeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooooooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooooooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeooooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeoooooeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeadeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeed
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaadddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-pqqqqqprrrrpppqqqprrrrrpppqprrrrrrrpppqprrrrpppqprrrrppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
-llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
-pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiig
+gdjjjjjjjjjdddddddddddddddddddddddkggkllllkkiiiiiiiiikkiiiiiikkiiikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkhhhhhhkkhhhhhhkkkkkkkkkkkkkhhhhhhhhkkkkkkkkkkkhhhhhhhhhhkkkkkkkkkhhhhhhkkkkkkkkkkkkkhhhhhhhhhhhhhhhhkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggdddddddddmmmdjjjjjjjjjjjjjddmmmdjjjjjjjjjjjjjddmmmdjjjjjjjjjjjjjddmmmdjjjjjjjjjjjjjddmmmdjjjjjjjjjjjjkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccckg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiikg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccckg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiikg
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccckg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaccccccccaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgphhhhhhhpppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpdjjjjjjjjjjjjjjjjjjjjqqqqqdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddmp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkop
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkop
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkop
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkop
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiioooooooooooooooookkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkrrrrrrrrrkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgpkrrrrrrrrrrrkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgp
+ggggggggggggggggggggggggggggggggggggpppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+stttttsuuuussstttsuuuuussstsuuuuuuussstsuuuussstsuuuusssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 --
-a fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-f fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
-g fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-i fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=NONE
-j fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(110, 121, 135) bg=Rgb(30, 43, 74) modifier=NONE
-l fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-m fg=Rgb(110, 121, 135) bg=Rgb(29, 36, 45) modifier=NONE
-n fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-o fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
-p fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-q fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-r fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+m fg=Rgb(110, 121, 135) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(110, 121, 135) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+p fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+q fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=NONE
+r fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+s fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+t fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+u fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
