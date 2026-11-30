@@ -1,14 +1,15 @@
-// The top bar: the snapshot selector, the age of the last cycle, the
-// preferences and the account menu.
+// The top bar: the wordmark, the snapshot selector, the views, the age of
+// the last cycle, the preferences and the account menu.
 import { useEffect, useState } from "preact/hooks";
 import type { TwinRef } from "../api/client";
 import type { Me, Twin } from "../api/types";
 import { initials } from "../auth/model";
 import { type ColourPref, type Prefs, ROW_HEIGHTS, type RowHeight, SIZE, THEMES, type ThemePref } from "../theme";
-import { ageText, lastCycle, ofStore, runOptions, runState, runTime, utcText } from "./frame";
+import { ageText, lastCycle, ofStore, runOptions, runState, runTime, utcText, type View } from "./frame";
 import { HatchMark } from "./Hatch";
 import { Icon } from "./Icon";
 import { MenuButton } from "./Menu";
+import { Nav } from "./Nav";
 import { Pill } from "./Pill";
 import { Segmented } from "./Segmented";
 import { reloadMark } from "./url";
@@ -99,15 +100,12 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
     <MenuButton
       kind="menu"
       label="Account"
+      buttonLabel={`Account of ${u.name}`}
       buttonClass="account"
       button={
         <>
           <span class="account-mark" aria-hidden="true">
             {initials(u.name)}
-          </span>
-          <span class="account-name">
-            <span class="strong">{u.name}</span>
-            <span class="t-label">{u.role}</span>
           </span>
           <Icon name="menu" size={SIZE.iconSmall} />
         </>
@@ -115,6 +113,10 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
     >
       {(close) => (
         <>
+          <span class="account-name">
+            <span class="strong">{u.name}</span>
+            <span class="t-label">{u.role}</span>
+          </span>
           <button
             type="button"
             class="menu-item"
@@ -139,6 +141,10 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
 }
 
 export function TopBar(props: {
+  view: View;
+  /** The URL of a view. */
+  href: (v: View) => string;
+  onView: (v: View) => void;
   twins: TwinRef[];
   twin: string;
   info: Twin | null;
@@ -161,7 +167,9 @@ export function TopBar(props: {
   const layers = props.info?.id === props.twin ? props.info.layers.length : 0;
   return (
     <header class="topbar">
+      <span class="topbar-mark t-wordmark">RSIM</span>
       <SnapshotSelector twins={props.twins} twin={props.twin} info={props.info} onTwin={props.onTwin} />
+      <Nav view={props.view} href={props.href} onView={props.onView} />
       {props.latest ? (
         <button type="button" title={props.latest} onClick={() => props.onLatest(props.latest!)}>
           Load newest snapshot

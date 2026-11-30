@@ -1,18 +1,17 @@
-// The frame of the page: the views of the rail, the run of the top bar,
+// The frame of the page: the views of the top bar, the run of the top bar,
 // the toast and the window of the virtual rows.
 import { afterEach, describe, expect, it } from "vitest";
 import type { TwinRef } from "../src/api/client";
-import { RAIL_BOTTOM, RAIL_TOP, ageText, lastCycle, menuMove, ofStore, runOptions, runState, runTime, snapshotTime, utcText } from "../src/page/frame";
+import { NAV, ageText, lastCycle, menuMove, ofStore, runOptions, runState, runTime, snapshotTime, utcText } from "../src/page/frame";
 import { dismiss, subscribe, toast, type ToastNote } from "../src/page/notes";
 import { functionsSearch, queryOf, topologySearch, viewOf, viewSearch } from "../src/page/url";
 import { indexAt, measuredWindow, moveCurrent, offsetsOf, rowWindow, scrollForOffsets } from "../src/page/virtual";
 
 const store = (over: Partial<TwinRef> = {}): TwinRef => ({ id: "store", href: "/v1/twins/store", ...over });
 
-describe("the views of the rail", () => {
-  it("lists Trace, Topology, Tables and Coverage at the top and Inventory at the bottom", () => {
-    expect(RAIL_TOP).toEqual(["Trace", "Topology", "Tables", "Coverage"]);
-    expect(RAIL_BOTTOM).toEqual(["Inventory"]);
+describe("the views of the top bar", () => {
+  it("lists Trace, Topology, Tables, Coverage and Inventory", () => {
+    expect(NAV).toEqual(["Trace", "Topology", "Tables", "Coverage", "Inventory"]);
   });
 
   it("keeps the query for the view Trace only", () => {

@@ -1,4 +1,4 @@
-// The frame of the page as data: the views of the rail, the time and the
+// The frame of the page as data: the views of the top bar, the time and the
 // state of the run of the top bar, and the age of the last cycle.
 import type { TwinRef } from "../api/client";
 import { isSnapshot, newerRun } from "./url";
@@ -6,11 +6,8 @@ import { isSnapshot, newerRun } from "./url";
 export const VIEWS = ["Trace", "Topology", "Tables", "Coverage", "Inventory", "Tokens"] as const;
 export type View = (typeof VIEWS)[number];
 
-/** The views at the top of the rail, in order. */
-export const RAIL_TOP: readonly View[] = ["Trace", "Topology", "Tables", "Coverage"];
-
-/** The views at the bottom of the rail. The view Tokens opens from the account menu. */
-export const RAIL_BOTTOM: readonly View[] = ["Inventory"];
+/** The views of the top bar, in order. The view Tokens opens from the account menu. */
+export const NAV: readonly View[] = ["Trace", "Topology", "Tables", "Coverage", "Inventory"];
 
 /** The time of a snapshot name `snapshot-YYYY-MM-DD-HHMMSS` in ms since the epoch, or null. */
 export function snapshotTime(name: string | null | undefined): number | null {

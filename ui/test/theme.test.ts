@@ -47,10 +47,9 @@ describe.each(SCHEMES)("the colours of the scheme %s", (name: Scheme) => {
     expect(contrast(c.control, c.surface)).toBeGreaterThanOrEqual(3);
   });
 
-  it("the text of the primary button and of the rail has 4.5:1", () => {
+  it("the text of the primary button and of a toast has 4.5:1", () => {
     expect(contrast(c["on-action"], c.action)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(c["rail-ink"], c.rail)).toBeGreaterThanOrEqual(4.5);
-    expect(contrast(c["rail-muted"], c.rail)).toBeGreaterThanOrEqual(4.5);
   });
 });
 

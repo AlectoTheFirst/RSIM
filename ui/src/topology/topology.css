@@ -300,23 +300,16 @@
 }
 
 .map-row.map-endpoint {
-  grid-template-columns: minmax(0, 1fr) max-content max-content;
-  grid-template-areas:
-    "host host host"
-    "address . interface";
-  row-gap: 0;
+  grid-template-columns: minmax(0, 1fr) max-content;
 }
 
-.map-row.map-endpoint > :nth-child(1) {
-  grid-area: host;
+.map-row.map-endpoint-group {
+  grid-template-columns: max-content minmax(0, 1fr);
+  background: var(--raise);
 }
 
-.map-row.map-endpoint > :nth-child(2) {
-  grid-area: address;
-}
-
-.map-row.map-endpoint > :nth-child(3) {
-  grid-area: interface;
+.map-endpoints > .vrow + .vrow {
+  border-top: var(--hairline) solid var(--rule);
 }
 
 .map-row.head {

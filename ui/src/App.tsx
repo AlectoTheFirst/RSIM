@@ -1,4 +1,4 @@
-// The page: the frame with the rail and the top bar, and the views. The
+// The page: the frame with the top bar, and the views. The
 // page holds the query of the Trace view and its answer.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiProblem, type ServerTiming, type TwinRef, createQuery, getCatalog, getQuery, getSourceLines, getTwin, listTwins, onReplaced } from "./api/client";
@@ -8,7 +8,6 @@ import { CoverageView } from "./coverage/CoverageView";
 import { InventoryView } from "./inventory/InventoryView";
 import { TraceView } from "./ladder/Trace";
 import type { View } from "./page/frame";
-import { Rail } from "./page/Rail";
 import { ToastHost } from "./page/Toast";
 import { toast } from "./page/notes";
 import { TopBar } from "./page/TopBar";
@@ -339,33 +338,29 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
 
   return (
     <div class="frame">
-      <Rail
+      <TopBar
         view={view}
         href={(v) => viewSearch(v, twin, search, result?.qid ?? null) || "/"}
         onView={(v) => navigate(viewSearch(v, twin, search, result?.qid ?? null))}
+        twins={twins}
+        twin={twin}
+        info={info}
+        latest={newerRun(twins, twin)}
+        onLatest={loadLatest}
+        onTwin={onTwin}
+        prefs={prefs}
+        onPrefs={(p) => {
+          savePrefs(p);
+          setPrefs(p);
+        }}
+        user={user}
+        onTokens={() => navigate(viewSearch("Tokens", twin, search))}
+        onSignOut={props.onSignOut}
+        state={stateText}
       />
-      <div class="frame-main">
-        <TopBar
-          twins={twins}
-          twin={twin}
-          info={info}
-          latest={newerRun(twins, twin)}
-          onLatest={loadLatest}
-          onTwin={onTwin}
-          prefs={prefs}
-          onPrefs={(p) => {
-            savePrefs(p);
-            setPrefs(p);
-          }}
-          user={user}
-          onTokens={() => navigate(viewSearch("Tokens", twin, search))}
-          onSignOut={props.onSignOut}
-          state={stateText}
-        />
-        <main class="content" id="content">
-          {content}
-        </main>
-      </div>
+      <main class="content" id="content">
+        {content}
+      </main>
       <ToastHost />
     </div>
   );
