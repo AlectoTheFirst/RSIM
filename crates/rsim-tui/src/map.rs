@@ -345,17 +345,14 @@ impl App {
         let muted = Style::new().fg(t.ink_muted);
         let head = Style::new().fg(t.ink).add_modifier(Modifier::BOLD);
         let mut lines: Vec<Vec<(String, Style)>> = Vec::new();
-        match &card.facts {
-            Some(facts) => {
-                let w = facts.iter().map(|(k, _)| width(k)).max().unwrap_or(0);
-                for (k, v) in facts {
-                    lines.push(vec![
-                        (format!("{k:<w$}  "), muted),
-                        (v.clone(), Style::new().fg(t.ink)),
-                    ]);
-                }
+        if let Some(facts) = &card.facts {
+            let w = facts.iter().map(|(k, _)| width(k)).max().unwrap_or(0);
+            for (k, v) in facts {
+                lines.push(vec![
+                    (format!("{k:<w$}  "), muted),
+                    (v.clone(), Style::new().fg(t.ink)),
+                ]);
             }
-            None => {}
         }
         if let Some(ifs) = card.interfaces.as_ref().filter(|i| !i.is_empty()) {
             let w = ifs.iter().map(|i| width(&i[0])).max().unwrap_or(0);
