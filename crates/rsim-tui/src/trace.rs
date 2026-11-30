@@ -32,6 +32,49 @@ pub const COPY: &str = "┤";
 /// The mark of the source and of the end of a path in the ladder.
 pub const END: char = '◆';
 
+/// The width of the outcome bars in the Paths block.
+pub const BARS_W: u16 = 30;
+
+/// The cells of the longest outcome bar.
+pub const BAR_CELLS: usize = 12;
+
+/// The width of the Packet panel.
+pub const PACKET_W: u16 = 40;
+
+/// Draws a bar for each verdict with its count, the verdict of the filter
+/// in bold on `selected`.
+fn draw_bars(
+    buf: &mut Buffer,
+    area: Rect,
+    outcomes: &[(String, usize)],
+    filter: Option<&str>,
+    t: &Theme,
+) {
+    let most = outcomes.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1);
+    let label_w = outcomes.iter().map(|(v, _)| width(v)).max().unwrap_or(0) as u16 + 1;
+    let right = area.right();
+    for (k, (verdict, n)) in outcomes.iter().enumerate().take(usize::from(area.height)) {
+        let y = area.y + k as u16;
+        let (text, style) = outcome(verdict, t);
+        let style = if filter == Some(verdict.as_str()) {
+            style.bg(t.selected).add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+        put(buf, area.x + 1, y, right, &text, style);
+        let cells = (n * BAR_CELLS).div_ceil(most).max(1);
+        let x = put(
+            buf,
+            area.x + 1 + label_w,
+            y,
+            right,
+            &"█".repeat(cells),
+            Style::new().fg(style.fg.unwrap_or(t.ink)),
+        );
+        put(buf, x + 1, y, right, &n.to_string(), Style::new().fg(t.ink));
+    }
+}
+
 /// A cell of a row: its text and its style.
 pub(crate) type Cell = (String, Style);
 
@@ -434,10 +477,41 @@ fn step_lines(p: &StepPanel, w: usize, t: &Theme) -> Vec<Vec<Cell>> {
 impl App {
     /// Draws the query view in `area`.
     pub(crate) fn draw_query(&mut self, buf: &mut Buffer, area: Rect) {
+        let open = self.form.open || self.query.is_none();
+        let form_h = if open {
+            self.form_height().min(area.height)
+        } else {
+            3.min(area.height)
+        };
+        let form_area = Rect::new(area.x, area.y, area.width, form_h);
+        let rest = Rect::new(
+            area.x,
+            area.y + form_h,
+            area.width,
+            area.height.saturating_sub(form_h),
+        );
+        if open {
+            self.draw_form(buf, form_area);
+        } else {
+            self.draw_form_row(buf, form_area);
+        }
+        if rest.height >= 5 && self.query.is_some() {
+            self.draw_answer(buf, rest);
+        }
+        if self.form.active && open {
+            self.draw_form_popup(buf, area);
+        }
+    }
+
+    /// Draws the answer of the query: the path list or the part table with
+    /// the outcome bars, the hop list with the Packet panel, and the step
+    /// panel.
+    fn draw_answer(&mut self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
         let Some(q) = self.query.clone() else {
             return;
         };
+        let here = !(self.form.active && self.form.open);
         let panel_w = (area.width / 2)
             .clamp(32, 64)
             .min(area.width.saturating_sub(24));
@@ -448,7 +522,7 @@ impl App {
             area
         };
         let n = q.path_rows().len();
-        let list_h = (n.min(usize::from(PATH_ROWS)) as u16 + 5)
+        let list_h = (n.min(usize::from(PATH_ROWS)) as u16 + 4)
             .min(left.height / 2)
             .max(5_u16.min(left.height));
         let top_area = Rect::new(left.x, left.y, left.width, list_h);
@@ -462,20 +536,22 @@ impl App {
 
         // The path list or the part table.
         let title = if q.set { "Parts" } else { "Paths" };
-        let block = self.block(title, q.region == Region::Paths);
+        let block = self.block(title, here && q.region == Region::Paths);
         let inner = block.inner(top_area);
         block.render(top_area, buf);
         let mut list_top = q.list_top;
-        if inner.height >= 3 && inner.width >= 4 {
-            put(
-                buf,
-                inner.x + 1,
-                inner.y,
-                inner.right() - 1,
-                &q.command(),
-                Style::new().fg(t.parameter),
-            );
-            let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+        if inner.height >= 2 && inner.width >= 4 {
+            let outcomes = q.outcomes();
+            let bars_w = if outcomes.len() > 1 && inner.width >= 80 {
+                BARS_W
+            } else {
+                0
+            };
+            let body = Rect::new(inner.x, inner.y, inner.width - bars_w, inner.height);
+            if bars_w > 0 {
+                let bars = Rect::new(inner.right() - bars_w, body.y, bars_w, body.height);
+                draw_bars(buf, bars, &outcomes, q.outcome.as_deref(), &t);
+            }
             if let Some(a) = &q.answer {
                 let (head, rows) = if q.set {
                     (
@@ -510,13 +586,28 @@ impl App {
             }
         }
 
+        // The Packet panel at the right of the hop list.
+        let packet = q
+            .hop_at(q.hop)
+            .map(|(h, _)| (h.index, h.packet.clone(), h.rewritten.clone()))
+            .filter(|(_, p, _)| !p.is_empty());
+        let hop_area = match packet {
+            Some((index, fields, changed)) if !with_panel && hop_area.width >= 100 => {
+                let w = PACKET_W;
+                let r = Rect::new(hop_area.right() - w, hop_area.y, w, hop_area.height);
+                self.draw_packet(buf, r, index, &fields, &changed);
+                Rect::new(hop_area.x, hop_area.y, hop_area.width - w, hop_area.height)
+            }
+            _ => hop_area,
+        };
+
         // The hop list of the selected path with its reply.
         let title = match q.selected_path() {
             Some(at) if q.set => format!("Part {}", at.forward + 1),
             Some(at) => format!("Path {}", at.forward + 1),
             None => "Steps".to_string(),
         };
-        let block = self.block(&title, q.region == Region::Hops);
+        let block = self.block(&title, here && q.region == Region::Hops);
         let inner = block.inner(hop_area);
         block.render(hop_area, buf);
         let mut hop_top = q.hop_top;
@@ -545,7 +636,7 @@ impl App {
         let mut step_top = None;
         if let (true, Some(p)) = (with_panel, &q.step) {
             let right = Rect::new(area.x + area.width - panel_w, area.y, panel_w, area.height);
-            step_top = Some(self.draw_step(buf, right, p, q.region == Region::Step));
+            step_top = Some(self.draw_step(buf, right, p, here && q.region == Region::Step));
         }
         if let Some(view) = &mut self.query {
             view.list_top = list_top;
@@ -553,6 +644,59 @@ impl App {
             view.hits = hits;
             if let (Some(top), Some(p)) = (step_top, &mut view.step) {
                 p.top = top;
+            }
+        }
+    }
+
+    /// Draws the Packet panel: the current header after the step, with the
+    /// fields of the rewrite of the step in `action`.
+    fn draw_packet(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        index: usize,
+        fields: &[(String, FieldText)],
+        changed: &[String],
+    ) {
+        let t = self.theme;
+        let block = self.block(&format!("Packet at step {index}"), false);
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.height == 0 || inner.width < 8 {
+            return;
+        }
+        let label_w = fields.iter().map(|(k, _)| width(k)).max().unwrap_or(0) as u16;
+        let right = inner.right() - 1;
+        for (k, (name, value)) in fields.iter().enumerate().take(usize::from(inner.height)) {
+            let y = inner.y + k as u16;
+            let new = changed.contains(name);
+            let label = if new {
+                Style::new().fg(t.action_ink).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(t.ink_muted)
+            };
+            put(buf, inner.x + 1, y, right, name, label);
+            let x = inner.x + 1 + label_w + GAP;
+            match value {
+                FieldText::NotKnown => {
+                    let x = put(buf, x, y, right, HATCH, Style::new().fg(t.control));
+                    put(
+                        buf,
+                        x + 1,
+                        y,
+                        right,
+                        "not known",
+                        Style::new().fg(t.ink_muted),
+                    );
+                }
+                FieldText::Text(v) => {
+                    let style = if new {
+                        Style::new().fg(t.action_ink)
+                    } else {
+                        Style::new().fg(t.ink)
+                    };
+                    put(buf, x, y, right, v, style);
+                }
             }
         }
     }

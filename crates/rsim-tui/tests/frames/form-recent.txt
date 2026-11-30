@@ -1,0 +1,108 @@
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
+╭ Query ───────────────────────────────────────────────────────────────────╮╭ Recent ──────────────────────────────────────────────────────╮
+│  path   set                                                              ││ Source     Destination  Transport  Outcome                   │
+│ Source            10.1.0.10                                              ││ 10.1.0.10  10.2.0.10    tcp 22     deliver                   │
+│ Destination       10.2.0.10                                              ││                                                              │
+│ Transport         tcp                                                    ││                                                              │
+│ Source port       any                                                    ││                                                              │
+│ Destination port  22                                                     ││                                                              │
+│ Ingress           auto                                                   ││                                                              │
+│ Reply             on                                                     ││                                                              │
+│ ▸ More fields                                                            ││                                                              │
+│                    Run    Clear                                          ││                                                              │
+╰──────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
+╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│   Path  Outcome  Devices             Place  Reason                                                                                       │
+│   1     deliver  leaf1 spine1 leaf2  host2                                                                                               │
+│   1.1   deliver  leaf2 spine1 leaf1  host1                                                                                               │
+│   1.2   deliver  leaf2 spine2 leaf1  host1                                                                                               │
+│   2     deliver  leaf1 spine2 leaf2  host2                                                                                               │
+│   2.1   deliver  leaf2 spine1 leaf1  host1                                                                                               │
+│   2.2   deliver  leaf2 spine2 leaf1  host1                                                                                               │
+│                                                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 10.1.0.10  leaf1  spine1  leaf2  host2    Step  Device  Function           Kind           Outcom ││ source.mac         00:00:00:00:00:00 │
+│ ◆─────────▶●                              0     leaf1   leaf1/in/eth9                     forwar┃││ destination.mac    00:00:00:00:00:00 │
+│            ●                              1     leaf1   leaf1/vrf                         forwar┃││ network.vlan.id    absent or 0-4095  │
+│            ●                              2     leaf1   leaf1/route                       forwar┃││ l2_priority        absent or 0-7     │
+│            ●                              3     leaf1   leaf1/vxlan-encap  encapsulation  forwar│││ source.ip          10.1.0.10         │
+│            ●╮                             4     leaf1   leaf1/route        choice 1 of 2  forwar│││ destination.ip     10.2.0.10         │
+│            ●                              5     leaf1   leaf1/nexthop                     forwar│││ network.transport  tcp               │
+│            ●                              6     leaf1   leaf1/out/eth1                    forwar│││ dscp               0-63              │
+│            ╰─────▶●                       7     spine1  spine1/in/eth1                    forwar│││ ecn                0-3               │
+│                   ●                       8     spine1  spine1/vrf                        forwar│││ fragment           unfragmented      │
+│                   ●                       9     spine1  spine1/route                      forwar│││ source.port        0-65535           │
+│                   ●                       10    spine1  spine1/nexthop                    forwar│││ destination.port   22                │
+│                   ●                       11    spine1  spine1/out/eth2                   forwar│││ tcp_flags          0-255             │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+ Tab next field   Enter run   Esc leave form                                                                                                
+                                                                                                                                            
+--
+abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gjddddddjkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijhhhhhhjjjjjhhhhhhhhhhhjjhhhhhhhhhjjhhhhhhhjjjjjjjjjjjjjjjjjjji
+gjkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkjjjjjllllllljjjjjjjjjjjjjjjjjjji
+gjkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjkkkkkkkkkkkjjjjjjjkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjmmmmmmmmmmmmmmmmjjaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaajjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjkkkkkkkjjjjjjjjjjjkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjnnnnnjjaaaaaaajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ijjjhhhhjjhhhhhhhjjhhhhhhhjjjjjjjjjjjjjhhhhhjjhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+ibbbobbbbbpppppppbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbji
+iaaaqqqaaarrrrrrraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaji
+ijjjsssjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iaaataaaaarrrrrrraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaji
+ijjjsssjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iaaaqqqaaarrrrrrraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaji
+ijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiii
+ijhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhjjjjhhhhjjhhhhhhjjhhhhhhhhjjjjjjjjjjjhhhhjjjjjjjjjjjhhhhhhjiijkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iboooooooooooobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbubbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbuuuuuuviijkkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjji
+iaaaaaaaaaaaataaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffviijkkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjji
+ijjjjjjjjjjjjwjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkviijkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjji
+iaaaaaaaaaaaataaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffiiijkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+ijjjjjjjjjjjjwwjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkiiijkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjji
+iaaaaaaaaaaaataaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffiiijkkkkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjji
+ijjjjjjjjjjjjwjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkiiijkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iaaaaaaaaaaaattttttttaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffiiijkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+ijjjjjjjjjjjjjjjjjjjwjjjjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkiiijkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iaaaaaaaaaaaaaaaaaaataaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffiiijkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjji
+ijjjjjjjjjjjjjjjjjjjwjjjjjjjjjjjjjjjjjjjjjjjkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkiiijkkkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjji
+iaaaaaaaaaaaaaaaaaaataaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffiiijkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+xyyyxzzzzzzzzzzxxxyyyyyxzzzxxxyyyxzzzzzzzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+--
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+n fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+p fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+q fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+r fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+s fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+t fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+u fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+v fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+w fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+x fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+y fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+z fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

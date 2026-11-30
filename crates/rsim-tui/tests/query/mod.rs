@@ -454,7 +454,7 @@ fn a_flood_copy_is_a_branch_of_the_line() {
 }
 
 #[test]
-fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_view_before() {
+fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_form() {
     let (mut a, api) = opened("mini-enterprise", false);
     key(&mut a, &api, KeyCode::Enter);
     key(&mut a, &api, KeyCode::Enter);
@@ -464,7 +464,8 @@ fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_view_before() {
     key(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.query.as_ref().unwrap().region, Region::Paths);
     key(&mut a, &api, KeyCode::Esc);
-    assert_eq!(a.screen, Screen::Tables);
+    assert_eq!(a.screen, Screen::Query);
+    assert!(a.form.open && a.form.active);
 }
 
 #[test]
@@ -484,7 +485,7 @@ fn esc_on_the_paths_closes_an_open_step_panel_first() {
     assert!(a.query.as_ref().unwrap().step.is_none());
     assert_eq!(a.screen, Screen::Query);
     key(&mut a, &api, KeyCode::Esc);
-    assert_eq!(a.screen, Screen::Tables);
+    assert!(a.form.open && a.form.active);
 }
 
 #[test]
@@ -556,6 +557,8 @@ fn core_hop(index: usize, function: &str, outcome: &str) -> Hop {
         kind: None,
         choice: None,
         copy: None,
+        packet: Vec::new(),
+        rewritten: Vec::new(),
     }
 }
 

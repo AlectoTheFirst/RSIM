@@ -105,6 +105,8 @@ pub struct QueryView {
     pub hits: QueryHits,
     /// True while the topology view draws the paths of the query.
     pub map: bool,
+    /// The verdict that the path list shows, or all verdicts.
+    pub outcome: Option<String>,
 }
 
 impl QueryView {
@@ -124,6 +126,7 @@ impl QueryView {
             replay: None,
             hits: QueryHits::default(),
             map: false,
+            outcome: None,
         }
     }
 
@@ -137,12 +140,33 @@ impl QueryView {
         }
     }
 
-    /// The rows of the path list.
+    /// The rows of the path list: the paths whose forward path has the
+    /// verdict of `outcome`, or all paths.
     pub fn path_rows(&self) -> Vec<PathRef> {
-        self.answer
-            .as_ref()
-            .map(Answer::path_rows)
-            .unwrap_or_default()
+        let Some(a) = &self.answer else {
+            return Vec::new();
+        };
+        a.path_rows()
+            .into_iter()
+            .filter(|at| {
+                self.outcome
+                    .as_ref()
+                    .is_none_or(|o| a.paths.get(at.forward).is_some_and(|p| p.verdict == *o))
+            })
+            .collect()
+    }
+
+    /// The verdicts of the forward paths with their counts, in the order of
+    /// their first path.
+    pub fn outcomes(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for p in self.answer.iter().flat_map(|a| a.paths.iter()) {
+            match out.iter_mut().find(|(v, _)| *v == p.verdict) {
+                Some((_, n)) => *n += 1,
+                None => out.push((p.verdict.clone(), 1)),
+            }
+        }
+        out
     }
 
     /// The selected row of the path list.
@@ -336,6 +360,24 @@ impl App {
             self.query_back = self.screen;
         }
         self.query_gen += 1;
+        self.form.fill(set, &body);
+        self.form.open = false;
+        self.form.active = false;
+        self.form.popup = None;
+        self.form.pending = None;
+        self.recent.retain(|r| r.set != set || r.flags != flags);
+        self.recent.insert(
+            0,
+            crate::form::Recent {
+                set,
+                body: body.clone(),
+                flags: flags.clone(),
+                generation: self.query_gen,
+                outcome: None,
+            },
+        );
+        self.recent.truncate(crate::form::RECENT);
+        self.form.recent_at = 0;
         self.query = Some(QueryView::new(set, body.clone(), flags));
         self.screen = Screen::Query;
         self.panel = None;
@@ -423,7 +465,22 @@ impl App {
                         .map(|o| Answer::from_brief(&o.answer))
                 };
                 match a {
-                    Ok(a) => q.take(a),
+                    Ok(a) => {
+                        let verdicts: Vec<String> = {
+                            let mut v: Vec<String> = Vec::new();
+                            for p in &a.paths {
+                                if !v.contains(&p.verdict) {
+                                    v.push(p.verdict.clone());
+                                }
+                            }
+                            v
+                        };
+                        if let Some(r) = self.recent.iter_mut().find(|r| r.generation == generation)
+                        {
+                            r.outcome = Some(verdicts.join(" "));
+                        }
+                        q.take(a)
+                    }
                     Err(e) => {
                         self.error = Some(unreadable(e));
                         return Vec::new();
@@ -450,7 +507,22 @@ impl App {
                         .map(|o| Answer::from_full(&o.answer))
                 };
                 match a {
-                    Ok(a) => q.take(a),
+                    Ok(a) => {
+                        let verdicts: Vec<String> = {
+                            let mut v: Vec<String> = Vec::new();
+                            for p in &a.paths {
+                                if !v.contains(&p.verdict) {
+                                    v.push(p.verdict.clone());
+                                }
+                            }
+                            v
+                        };
+                        if let Some(r) = self.recent.iter_mut().find(|r| r.generation == generation)
+                        {
+                            r.outcome = Some(verdicts.join(" "));
+                        }
+                        q.take(a)
+                    }
                     Err(e) => self.error = Some(unreadable(e)),
                 }
                 Vec::new()
@@ -535,20 +607,24 @@ impl App {
     /// The keys of the query view.
     pub(crate) fn query_keys(&self) -> Vec<(&'static str, &'static str)> {
         let Some(q) = &self.query else {
-            return vec![("Esc", "back")];
+            return Vec::new();
         };
         let replay = if q.replay.as_ref().is_some_and(|r| r.playing) {
             "pause"
         } else {
             "replay"
         };
+        let mut more = vec![("e", "edit query"), ("r", "run again")];
+        if q.outcomes().len() > 1 {
+            more.push(("o", "outcome"));
+        }
         match q.region {
-            Region::Paths => vec![
-                ("Enter", "open"),
-                ("Tab", "region"),
-                ("p", replay),
-                ("Esc", "back"),
-            ],
+            Region::Paths => [
+                vec![("Enter", "open"), ("Tab", "region"), ("p", replay)],
+                more,
+                vec![("Esc", "form")],
+            ]
+            .concat(),
             Region::Hops => vec![
                 ("Enter", "step"),
                 ("Tab", "region"),
@@ -563,11 +639,36 @@ impl App {
 
     /// A key of the query view.
     pub(crate) fn query_key(&mut self, code: KeyCode) -> Vec<Job> {
+        if code == KeyCode::Char('e') || (self.query.is_none() && code == KeyCode::Enter) {
+            self.form.open = true;
+            self.form.active = true;
+            return Vec::new();
+        }
+        if code == KeyCode::Char('r') && self.query.is_some() {
+            return self.rerun_query();
+        }
         let Some(q) = &mut self.query else {
-            self.screen = self.query_back;
             return Vec::new();
         };
         match code {
+            KeyCode::Char('o') if q.outcomes().len() > 1 => {
+                let list = q.outcomes();
+                let at = q
+                    .outcome
+                    .as_ref()
+                    .and_then(|o| list.iter().position(|(v, _)| v == o));
+                q.outcome = match at {
+                    None => list.first().map(|(v, _)| v.clone()),
+                    Some(i) => list.get(i + 1).map(|(v, _)| v.clone()),
+                };
+                q.selected = 0;
+                q.list_top = 0;
+                q.hop = 0;
+                q.hop_top = 0;
+                q.step = None;
+                q.replay = None;
+                Vec::new()
+            }
             KeyCode::Esc => {
                 match q.region {
                     Region::Step => {
@@ -585,8 +686,8 @@ impl App {
                         self.slide = None;
                     }
                     Region::Paths => {
-                        self.screen = self.query_back;
-                        self.focus = Focus::Main;
+                        self.form.open = true;
+                        self.form.active = true;
                     }
                 }
                 Vec::new()

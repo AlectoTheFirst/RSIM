@@ -1,42 +1,47 @@
-╭ coverage ────────────────────────────────────────────────────────────────────────────────────────╮
-│ show  summarize  unique  top                                                                     │
-│ device  path         stanzas  lines                                                              │
-│ leaf1   policy-map   4        ████████████████████ 40                                            │
-│ leaf2   class-map    2        ██████████           20                                            │
-│ spine1  snmp-server  1        ███                  5                                             │
-│ spine2  ntp          1                             ╱╱╱ not available                             │
-│                                                                                                  │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
+╭ Tables ──────────────────────────╮╭ coverage ────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                 │
+│             endpoints           ┃││ device  path         stanzas  lines                          │
+│             attachments         │││ leaf1   policy-map   4        ████████████████████ 40        │
+│             edge-interfaces     │││ leaf2   class-map    2        ██████████           20        │
+│             neighbours          │││ spine1  snmp-server  1        ███                  5         │
+│             fabric-connections  │││ spine2  ntp          1                             ╱╱╱ not a │
+│             interfaces          │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
- http://127.0.0.1:8787  builtin.leaf-spine                                                          
                                                                                                     
 --
-abbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acddddccdddddddddccddddddcceeeccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-acbbbbbbccbbbbcccccccccbbbbbbbccbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-afgggggfffffffffffffffffffffffffhhhhhhhhhhhhhhhhhhhhffffffffffffffffffffffffffffffffffffffffffffffca
-aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiica
-accccccccccccccccccccccccccccccckkkcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllimmmmmmmmmmmmmiiiiiiiiiiiiiiiiiiiiiiiiiiiica
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-nooooonppppnnnooooonpppnnnooonppppnnnonppppppnnnonppppnnnonpppppppppnnnonpppppppppppppnnnonppppppnnn
-iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllnnnllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhlllllllllhhhhhhhllhhhhhlllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggideeeeedddddddddddddddddddddddddooooooooooooooooooooddddddddddli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaappppppppppaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllqqqlllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaarrracccccli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+stttttsuuuussstttttsuuussstttsuuuussstsuuuuuussstsuuuussstsuuuuuuuuussstsuuuuuuuuuuuuussstsuuuuuusss
+ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
-f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
-h fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-i fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-j fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-k fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(110, 121, 135) bg=Rgb(29, 36, 45) modifier=NONE
-m fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+o fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+p fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+q fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(110, 121, 135) bg=Rgb(29, 36, 45) modifier=NONE
+s fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+t fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+u fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

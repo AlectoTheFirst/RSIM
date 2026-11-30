@@ -690,7 +690,10 @@ fn query(set: bool, args: &[String]) -> Result<Command, String> {
 }
 
 /// The body of a query and the flags of the command.
-fn query_body(set: bool, args: &[String]) -> Result<(Map<String, Value>, String), String> {
+pub(crate) fn query_body(
+    set: bool,
+    args: &[String],
+) -> Result<(Map<String, Value>, String), String> {
     let (verb, fields): (&str, &[&str]) = if set {
         ("set", &SET_FIELDS[..])
     } else {

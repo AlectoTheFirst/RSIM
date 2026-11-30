@@ -1,99 +1,102 @@
-╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                      http://127.0.0.1:8787  builtin.routing-loop   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ path --source.ip 10.1.0.10 --destination.ip 10.9.0.1 --network.transport tcp --source.port 40000 --destination.port 80                   │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │   Path  Outcome  Devices      Place  Reason                                                                                              │
 │   1     drop     r1 r2 r1 r2         loop at r2/vrf                                                                                      │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 10.1.0.10  r1   r2     Step  Device  Function     Outcome  Reason                                                                        │
-│ ◆─────────▶●           0     r1      r1/in/eth0   forward  enter r1 on eth0                                                              │
-│            ●           1     r1      r1/vrf       forward  interface eth0 in VRF default                                                 │
-│            ●           2     r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.12.2 on eth1                              │
-│            ●           3     r1      r1/nexthop   forward  10.0.12.2, peer on eth1                                                       │
-│            ●           4     r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1                                                   │
-│            ╰───▶●      5     r2      r2/in/eth1   forward  enter r2 on eth1                                                              │
-│                 ●      6     r2      r2/vrf       forward  interface eth1 in VRF default                                                 │
-│                 ●      7     r2      r2/route     forward  10.9.0.0/16 in VRF default via 10.0.12.1 on eth1                              │
-│                 ●      8     r2      r2/nexthop   forward  10.0.12.1, peer on eth1                                                       │
-│                 ●      9     r2      r2/out/eth1  forward  leave on eth1 to r1/in/eth1                                                   │
-│            ●◀───╯      10    r1      r1/in/eth1   forward  enter r1 on eth1                                                              │
-│            ●           11    r1      r1/vrf       forward  interface eth1 in VRF default                                                 │
-│            ●           12    r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.12.2 on eth1                              │
-│            ●           13    r1      r1/nexthop   forward  10.0.12.2, peer on eth1                                                       │
-│            ●           14    r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1                                                   │
-│            ╰───▶●      15    r2      r2/in/eth1   forward  enter r2 on eth1                                                              │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
- http://127.0.0.1:8787  builtin.routing-loop                                                                                                
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 10.1.0.10  r1   r2     Step  Device  Function     Outcome  Reason                                ││ source.mac         00:00:00:00:00:00 │
+│ ◆─────────▶●           0     r1      r1/in/eth0   forward  enter r1 on eth0                      ││ destination.mac    00:00:00:00:00:00 │
+│            ●           1     r1      r1/vrf       forward  interface eth0 in VRF default         ││ network.vlan.id    absent or 0-4095  │
+│            ●           2     r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││ l2_priority        absent or 0-7     │
+│            ●           3     r1      r1/nexthop   forward  10.0.12.2, peer on eth1               ││ source.ip          10.1.0.10         │
+│            ●           4     r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1           ││ destination.ip     10.9.0.1          │
+│            ╰───▶●      5     r2      r2/in/eth1   forward  enter r2 on eth1                      ││ network.transport  tcp               │
+│                 ●      6     r2      r2/vrf       forward  interface eth1 in VRF default         ││ dscp               0-63              │
+│                 ●      7     r2      r2/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││ ecn                0-3               │
+│                 ●      8     r2      r2/nexthop   forward  10.0.12.1, peer on eth1               ││ fragment           unfragmented      │
+│                 ●      9     r2      r2/out/eth1  forward  leave on eth1 to r1/in/eth1           ││ source.port        40000             │
+│            ●◀───╯      10    r1      r1/in/eth1   forward  enter r1 on eth1                      ││ destination.port   80                │
+│            ●           11    r1      r1/vrf       forward  interface eth1 in VRF default         ││ tcp_flags          0-255             │
+│            ●           12    r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.1 ││                                      │
+│            ●           13    r1      r1/nexthop   forward  10.0.12.2, peer on eth1               ││                                      │
+│            ●           14    r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1           ││                                      │
+│            ╰───▶●      15    r2      r2/in/eth1   forward  enter r2 on eth1                      ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+ Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
 --
-abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddccccccccccccccccccca
-acccbbbbccbbbbbbbccbbbbbbbccccccbbbbbccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aeeefeeeeeggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-hbbbbbbbbhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-hcbbbbbbbbbbbbbbbbbbcccccbbbbccbbbbbbccbbbbbbbbcccccbbbbbbbccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-heffffffffffffeeeeeeeeeeeieeeeeeeeeeeeeeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
-hjjjjjjjjjjjjkjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hccccccccccccmcccccccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjkjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hccccccccccccmcccccccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjkkkkkkjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcccccccccccccccccmccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjjjjjjkjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcccccccccccccccccmccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjjjjjjkjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hccccccccccccmmmmmmccccccnncccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hccccccccccccmcccccccccccnncccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hccccccccccccmcccccccccccnncccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjjjjjjjjjjjjkkkkkkjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-opppppoqqqqooopppoqqqqqqooopoqqqqqqooopppoqqqqooopoqqqqqqqooopoqqqqooopoqqqqoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
-jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+kiiihhhhiihhhhhhhiihhhhhhhiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kbbblbbbbbmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
+kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
+gihhhhhhhhhhhhhhhhhhiiiiihhhhiihhhhhhiihhhhhhhhiiiiihhhhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiig
+gbllllllllllllbbbbbbbbbbbobbbbbbbbbbbbbbbbbbbbbbbbbbooooooobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbigginnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaapaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqiiiiiiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaapaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqiiiiiiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaappppppaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiqiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaapaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiqiiiiiiniiiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaapaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqqqqqqiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigginnnnnnnnnnnnnnnniiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaapaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigginnnnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqiiiiiiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaapaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiqiiiiiiiiiiinniiiiiiiiiiiiiiiiiiiiiiiiinnnnnnniiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaappppppaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+rsssssrttttrrrsssrttttttrrrsrttttttrrrsrttttttttttrrrsrtttttttttrrrsssrttttrrrsrtttttttrrrsrttttrrrsrttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
+rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-f fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
-h fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-k fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-l fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-m fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(255, 141, 117) bg=Rgb(30, 43, 74) modifier=NONE
 n fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+o fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+p fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+q fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+s fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+t fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

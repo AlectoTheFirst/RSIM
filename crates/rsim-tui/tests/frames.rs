@@ -4,9 +4,11 @@
 mod claim;
 mod common;
 mod diff;
+mod form;
 mod layer;
 mod query;
 mod search;
+mod tabs;
 mod topology;
 
 use std::time::Duration;
