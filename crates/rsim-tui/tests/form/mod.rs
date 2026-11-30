@@ -93,10 +93,52 @@ fn the_source_completes_from_the_attachments() {
     run(&mut a, &api, jobs);
     let p = a.form.popup.clone().unwrap();
     assert!(p.items.iter().all(|(v, _)| v.contains("10.1.0")), "{p:?}");
+    assert_eq!(p.selected, None);
     check("form-completion", &draw(&mut a, 120, 24));
+    press_run(&mut a, &api, KeyCode::Down);
     press_run(&mut a, &api, KeyCode::Enter);
     assert_eq!(a.form.values[0], p.items[0].0);
     assert!(a.form.popup.is_none());
+}
+
+#[test]
+fn tab_with_an_open_completion_goes_to_the_next_field_with_the_typed_text() {
+    let (mut a, api) = started_trace(false);
+    typed(&mut a, &api, "10.1.0");
+    let jobs = a.tick(Duration::from_millis(250));
+    run(&mut a, &api, jobs);
+    assert!(a.form.popup.is_some());
+    press_run(&mut a, &api, KeyCode::Tab);
+    assert_eq!(a.form.item, Item::Field(1));
+    assert_eq!(a.form.values[0], "10.1.0");
+    assert!(a.form.popup.is_none());
+}
+
+#[test]
+fn enter_with_an_open_completion_and_no_selected_line_runs_the_query() {
+    let (mut a, api) = started_trace(false);
+    typed(&mut a, &api, "10.1.0.10");
+    press_run(&mut a, &api, KeyCode::Tab);
+    typed(&mut a, &api, "10.2.0.10");
+    let jobs = a.tick(Duration::from_millis(250));
+    run(&mut a, &api, jobs);
+    assert!(a.form.popup.is_some());
+    press_run(&mut a, &api, KeyCode::Enter);
+    assert_eq!(
+        a.query.as_ref().unwrap().body["destination.ip"],
+        "10.2.0.10"
+    );
+}
+
+#[test]
+fn tab_after_esc_with_no_query_gives_the_keys_back_to_the_form() {
+    let (mut a, api) = started_trace(false);
+    press_run(&mut a, &api, KeyCode::Esc);
+    assert!(!a.form.active);
+    press_run(&mut a, &api, KeyCode::Tab);
+    assert!(a.form.active && a.form.open);
+    typed(&mut a, &api, "10.1.0.10");
+    assert_eq!(a.form.values[0], "10.1.0.10");
 }
 
 #[test]

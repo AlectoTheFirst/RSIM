@@ -341,14 +341,24 @@ export function queryMode(fields: Partial<Record<QueryField, string>>): Mode {
   return QUERY_FIELDS.some((k) => takes("set", k) && setOnly(k, fields[k] ?? "")) ? "set" : "path";
 }
 
+/** The fields that a query needs before it runs. */
+export const REQUIRED_FIELDS: ReadonlySet<QueryField> = new Set(["source.ip", "destination.ip"]);
+
+/** The message of an empty field of `REQUIRED_FIELDS`, else null. */
+export function checkRequired(k: QueryField, value: string): string | null {
+  return REQUIRED_FIELDS.has(k) && value.trim() === "" ? "required" : null;
+}
+
 /**
- * The first stated field whose value has a wrong form, with its message:
- * a value that neither query type takes, then a value that the query type
- * of the fields does not take, such as an ICMP name in a set query.
+ * The first field that stops the run, with its message: a value that
+ * neither query type takes or an empty field of `REQUIRED_FIELDS`, then a
+ * value that the query type of the fields does not take, such as an ICMP
+ * name in a set query.
  */
 export function firstError(fields: Partial<Record<QueryField, string>>): { field: QueryField; message: string } | null {
   for (const k of QUERY_FIELDS) {
-    const message = checkValue(k, fields[k] ?? "");
+    const value = fields[k] ?? "";
+    const message = checkValue(k, value) ?? checkRequired(k, value);
     if (message) return { field: k, message };
   }
   const mode = queryMode(fields);

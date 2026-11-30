@@ -639,7 +639,10 @@ impl App {
 
     /// A key of the query view.
     pub(crate) fn query_key(&mut self, code: KeyCode) -> Vec<Job> {
-        if code == KeyCode::Char('e') || (self.query.is_none() && code == KeyCode::Enter) {
+        if code == KeyCode::Char('e')
+            || (self.query.is_none()
+                && matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab))
+        {
             self.form.open = true;
             self.form.active = true;
             return Vec::new();

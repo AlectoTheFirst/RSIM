@@ -172,12 +172,27 @@ describe("form check", () => {
   });
 
   it("names the first stated field with a wrong form", () => {
-    expect(firstError({ "source.ip": "192.0.2.10", "destination.port": "99999", dscp: "70" })).toEqual({
+    expect(firstError({ "source.ip": "192.0.2.10", "destination.ip": "198.51.100.7", "destination.port": "99999", dscp: "70" })).toEqual({
       field: "destination.port",
       message: "not 0 to 65535 or a range a-b: 99999",
     });
-    expect(firstError({ "source.ip": "192.0.2.10", "destination.ip": "", dscp: "46" })).toBeNull();
-    expect(firstError({ "source.ip": "192.0.2.0/24", "destination.port": "1-1000" })).toBeNull();
+    expect(firstError({ "source.ip": "192.0.2.10", "destination.ip": "198.51.100.7", dscp: "46" })).toBeNull();
+    expect(firstError({ "source.ip": "192.0.2.0/24", "destination.ip": "198.51.100.7", "destination.port": "1-1000" })).toBeNull();
+  });
+
+  it("stops the run with an empty source or destination", () => {
+    expect(firstError({ "source.ip": "192.0.2.10", "destination.ip": "", dscp: "46" })).toEqual({
+      field: "destination.ip",
+      message: "required",
+    });
+    expect(firstError({ "destination.ip": "198.51.100.7", ingress: "r1/eth0" })).toEqual({
+      field: "source.ip",
+      message: "required",
+    });
+    expect(firstError({ "source.ip": "192.0.2.0/24", "destination.ip": "  " })).toEqual({
+      field: "destination.ip",
+      message: "required",
+    });
   });
 
   it("takes a value of either query type in one field", () => {
@@ -195,11 +210,11 @@ describe("form check", () => {
   });
 
   it("refuses an ICMP name when another field makes a set query", () => {
-    expect(firstError({ "source.ip": "192.0.2.0/24", icmp_type: "echo-request" })).toEqual({
+    expect(firstError({ "source.ip": "192.0.2.0/24", "destination.ip": "198.51.100.7", icmp_type: "echo-request" })).toEqual({
       field: "icmp_type",
       message: "not 0 to 255 or a range a-b: echo-request",
     });
-    expect(firstError({ "source.ip": "192.0.2.1", icmp_type: "echo-request" })).toBeNull();
+    expect(firstError({ "source.ip": "192.0.2.1", "destination.ip": "198.51.100.7", icmp_type: "echo-request" })).toBeNull();
   });
 });
 
@@ -362,7 +377,7 @@ describe("unstated setting", () => {
     expect(requestBody(defaults)).toEqual(requestBody({ ...base, "source.ip": "172.31.10.0/24" }));
     expect(rsimCommand("set", "snapshot-2026-11-22-140504", { ...base, unstated: "defaults" })).toBe(rsimCommand("set", "snapshot-2026-11-22-140504", base));
     expect(mcpCall("set", "snapshot-2026-11-22-140504", { ...base, unstated: "defaults" })).toBe(mcpCall("set", "snapshot-2026-11-22-140504", base));
-    expect(firstError({ "source.ip": "172.31.10.0/24", unstated: "defaults" })).toBeNull();
+    expect(firstError({ "source.ip": "172.31.10.0/24", "destination.ip": "198.51.100.7", unstated: "defaults" })).toBeNull();
   });
 
   it("comes back from the echo of a path query", () => {
