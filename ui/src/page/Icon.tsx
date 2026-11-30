@@ -4,11 +4,6 @@ import { SIZE } from "../theme";
 
 /** The drawing of each icon: path data, and circles as centre x, centre y and radius. */
 const DRAWINGS = {
-  trace: { d: "M6.5 5H12a3.5 3.5 0 0 1 3.5 3.5V13", c: [[4.5, 5, 2], [15.5, 15, 2]] },
-  topology: { d: "M7.5 2.5h5v4h-5zM2.5 13.5h5v4h-5zM12.5 13.5h5v4h-5zM10 6.5V10M5 13.5V10h10v3.5" },
-  tables: { d: "M4 3.5h12a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 15V5A1.5 1.5 0 0 1 4 3.5zM2.5 8h15M2.5 12h15M8 8v8.5" },
-  coverage: { d: "M10 3v7l5 5", c: [[10, 10, 7]] },
-  inventory: { d: "M4.5 3.5h11a1.5 1.5 0 0 1 0 5h-11a1.5 1.5 0 0 1 0-5zM4.5 11.5h11a1.5 1.5 0 0 1 0 5h-11a1.5 1.5 0 0 1 0-5zM6 6h.01M6 14h.01" },
   deliver: { d: "m5 10.5 3.5 3.5L15 7" },
   drop: { d: "m6 6 8 8M14 6l-8 8" },
   exit: { d: "M4 10h11M11 6l4 4-4 4" },

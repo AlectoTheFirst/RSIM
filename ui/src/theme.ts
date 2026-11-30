@@ -35,7 +35,6 @@ export const COLOURS = {
     "action-ink": "#2A52D6",
     rail: "#101828",
     "rail-ink": "#FFFFFF",
-    "rail-muted": "#A7B0C0",
   },
   dark: {
     ground: "#0F1318",
@@ -58,7 +57,6 @@ export const COLOURS = {
     "action-ink": "#8FB4FF",
     rail: "#0A0E13",
     "rail-ink": "#FFFFFF",
-    "rail-muted": "#9AA4B0",
   },
   darcula: {
     ground: "#2B2B2B",
@@ -81,7 +79,6 @@ export const COLOURS = {
     "action-ink": "#92BFEC",
     rail: "#232425",
     "rail-ink": "#FFFFFF",
-    "rail-muted": "#A9ADB2",
   },
   mono: {
     ground: "#F5F5F5",
@@ -104,7 +101,6 @@ export const COLOURS = {
     "action-ink": "#111111",
     rail: "#111111",
     "rail-ink": "#FFFFFF",
-    "rail-muted": "#B8B8B8",
   },
 } as const;
 
@@ -134,9 +130,6 @@ export type TypeStyle = keyof typeof TYPE;
 /** The sizes in px. */
 export const SIZE = {
   // Frame and controls
-  railWidth: 72,
-  railItemPad: 10,
-  railIcon: 20,
   topBar: 48,
   topBarDivider: 20,
   margin: 16,
@@ -283,9 +276,6 @@ export const TOAST_TIME = 4_000;
 /** The share of `ink` in the ground of the primary button under the pointer. */
 export const HOVER_SHARE = "14%";
 
-/** The share of `rail-ink` in the ground of the current view of the rail. */
-export const RAIL_CURRENT_SHARE = "8%";
-
 /** The colours that have a tint. */
 const TINTED: readonly ColourToken[] = ["forward", "reply", "parameter", "deliver", "drop", "action", "ink"];
 
@@ -364,7 +354,6 @@ export function properties(s: Scheme, p: Prefs): Record<string, string> {
   for (const k of TINTED) out[`--${k}-tint`] = `color-mix(in srgb, var(--${k}) ${TINT_SHARE}, var(--surface))`;
   for (const [k, v] of Object.entries(WEIGHT)) out[`--weight-${k}`] = String(v);
   out["--action-hover"] = `color-mix(in srgb, var(--ink) ${HOVER_SHARE}, var(--action))`;
-  out["--rail-current"] = `color-mix(in srgb, var(--rail-ink) ${RAIL_CURRENT_SHARE}, var(--rail))`;
   out["--danger-line"] = `color-mix(in srgb, var(--drop) ${DANGER_LINE_SHARE}, var(--surface))`;
   for (const [k, v] of Object.entries(SHADOWS)) out[`--shadow-${k}`] = v;
   out["--motion"] = MOTION;
