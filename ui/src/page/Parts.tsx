@@ -23,6 +23,7 @@ import { Icon } from "./Icon";
 import { OptionList, useAsk, useEndpoints, useEntryList } from "./Picker";
 import { PICKER_CLOSED, type PickerState, ingressStage, pickerKey } from "./pick";
 import { type Fields, type QueryField, swapped } from "./query";
+import { NO_FILL } from "./nofill";
 
 /** The fields whose value the endpoint picker proposes. */
 const PICKED = new Set<QueryField>(["source.ip", "destination.ip"]);
@@ -170,7 +171,7 @@ function QueryValue(props: {
       <span class={box}>
         {unstated ? <Hatch w={SIZE.hatchSquare} h={SIZE.hatchSquare} /> : null}
         <span class="autosize t-query" data-value={props.value || (unstated ? "not stated" : "")} style={{ "--chars": String(FIELD_CHARS[props.name] ?? 8) }}>
-          <input
+          <input {...NO_FILL}
             ref={props.inputRef}
             id={inputId(props.name)}
             class="t-query"

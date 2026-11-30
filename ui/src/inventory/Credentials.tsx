@@ -19,6 +19,7 @@ import {
 import { Card, Empty } from "../page/Card";
 import { HatchMark } from "../page/Hatch";
 import { DeleteButton, Names, type Refuse, type Write, type WriteNew, addKeys } from "./parts";
+import { NO_FILL } from "../page/nofill";
 
 const SOURCES: readonly [Credential["source"], string][] = [
   ["managed", "managed"],
@@ -205,7 +206,7 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
         {props.adding ? (
           <div class="inv-t cred" role="row" aria-label="New credential">
             <span class="edit">
-              <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
+              <input {...NO_FILL} class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
             </span>
             <CredentialEdit f={f} keyPresent={keyPresent} onChange={(x) => setF({ ...f, ...x })} keys={keys} />
             <span />

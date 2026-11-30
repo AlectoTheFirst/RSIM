@@ -5,6 +5,7 @@ import { putCollection } from "../api/client";
 import { Card } from "../page/Card";
 import { type Inventory, collectionChecked } from "./model";
 import { type Refuse, type Write, addKeys } from "./parts";
+import { NO_FILL } from "../page/nofill";
 
 export function CollectionSettings(props: { inv: Inventory; write: Write; refuse: Refuse }) {
   const stored = String(props.inv.collection.history_days);
@@ -22,7 +23,7 @@ export function CollectionSettings(props: { inv: Inventory; write: Write; refuse
       <label class="inv-field inv-collection" for="collection-history_days">
         <span class="t-label muted">history</span>
         <span class="inv-control">
-          <input
+          <input {...NO_FILL}
             id="collection-history_days"
             class={`t-value inv-number${text.trim() !== stored ? " param" : ""}`}
             value={text}

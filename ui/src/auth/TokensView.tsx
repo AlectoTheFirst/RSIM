@@ -11,6 +11,7 @@ import { useVirtualRows } from "../page/VirtualRows";
 import { toast } from "../page/notes";
 import { SIZE } from "../theme";
 import { chosenScopes, daysValue, isoSeconds, problemText, timeText, tokenState } from "./model";
+import { NO_FILL } from "../page/nofill";
 
 type FormProblem = { at: "days" | "scopes" | "form"; text: string } | null;
 
@@ -61,7 +62,7 @@ function NewTokenForm(props: { user: Me; onMade: (t: NewToken) => void; onCancel
           <label class="t-label" for="token-name">
             name
           </label>
-          <input
+          <input {...NO_FILL}
             id="token-name"
             type="text"
             class="t-query"
@@ -97,7 +98,7 @@ function NewTokenForm(props: { user: Me; onMade: (t: NewToken) => void; onCancel
             expiry
           </label>
           <span class="group">
-            <input
+            <input {...NO_FILL}
               id="token-days"
               type="text"
               inputMode="numeric"

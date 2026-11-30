@@ -64,6 +64,7 @@ import {
   withoutFilter,
   writeState,
 } from "./model";
+import { NO_FILL } from "../page/nofill";
 
 type Body =
   | { verb: "show" | "top" | "lpm"; out: TableOut }
@@ -105,7 +106,7 @@ function TableList(props: { catalog: TableDef[] | null; current: string; onSelec
     <Card label="Tables" class="table-list">
       <label class="table-search">
         <Icon name="search" />
-        <input
+        <input {...NO_FILL}
           type="search"
           aria-label="Find a table"
           placeholder="Find a table"
@@ -169,7 +170,7 @@ function FilterEditor(props: {
           <option value={c}>{c}</option>
         ))}
       </select>
-      <input
+      <input {...NO_FILL}
         ref={input}
         class="t-value"
         aria-label="Filter values"
@@ -492,7 +493,7 @@ export function TablesView(props: {
         {st.verb === "unique" || st.verb === "top" ? (
           <label class="field">
             <span class="t-label">{st.verb === "unique" ? "columns" : "column"}</span>
-            <input
+            <input {...NO_FILL}
               class="t-query"
               value={draft.by}
               placeholder={defaultBy(def, st.verb).join(",")}
@@ -506,7 +507,7 @@ export function TablesView(props: {
           <>
             <label class="field">
               <span class="t-label">count</span>
-              <input class="t-query short" value={draft.count} spellcheck={false} onInput={(e) => setDraft({ ...draft, count: e.currentTarget.value })} />
+              <input {...NO_FILL} class="t-query short" value={draft.count} spellcheck={false} onInput={(e) => setDraft({ ...draft, count: e.currentTarget.value })} />
             </label>
             <button type="button" aria-pressed={st.ascending} onClick={() => go({ ascending: !st.ascending })}>
               smallest first
@@ -517,7 +518,7 @@ export function TablesView(props: {
           <>
             <label class="field">
               <span class="t-label">address</span>
-              <input
+              <input {...NO_FILL}
                 class="t-query"
                 value={draft.address}
                 spellcheck={false}

@@ -53,6 +53,7 @@ import { problemOf } from "./parts";
 import { type DeviceFields, DevicePanel, type GroupFields, GroupPanel, NewDevicePanel, NewGroupPanel, VENDOR_LIST } from "./Records";
 import { JumpHosts, Routes } from "./Routes";
 import "./inventory.css";
+import { NO_FILL } from "../page/nofill";
 
 type Part = "devices" | "credentials" | "routes" | "collection";
 
@@ -531,7 +532,7 @@ export function InventoryView(props: { twin: string; row: number }) {
           <>
             <label class="inv-filter">
               <Icon name="search" />
-              <input type="search" aria-label="Filter" placeholder="Filter" value={filter} spellcheck={false} autoComplete="off" onInput={(e) => setFilter(e.currentTarget.value)} />
+              <input {...NO_FILL} type="search" aria-label="Filter" placeholder="Filter" value={filter} spellcheck={false} autoComplete="off" onInput={(e) => setFilter(e.currentTarget.value)} />
             </label>
             <span class="inv-grow" />
             {inv.devices.length ? (

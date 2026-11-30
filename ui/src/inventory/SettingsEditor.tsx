@@ -5,6 +5,7 @@ import { useEffect, useRef } from "preact/hooks";
 import { Pill } from "../page/Pill";
 import type { Inventory, Origin, SettingDefaults, SettingField, SettingKey, Settings, Vendors } from "./model";
 import { type Draft, SETTING_FIELDS, draftOrigin, inherited, usedSetting } from "./model";
+import { NO_FILL } from "../page/nofill";
 
 /** The handlers of the fields of an edit: a text change, a choice and the keys of each field. */
 export interface FieldHandlers {
@@ -32,7 +33,7 @@ export function TextField(props: {
   return (
     <label class="inv-field" for={`${id}-${k}`}>
       <span class="t-label muted">{props.label}</span>
-      <input
+      <input {...NO_FILL}
         ref={input}
         id={`${id}-${k}`}
         class={props.mono === false ? "" : "t-value"}
@@ -111,7 +112,7 @@ export function SettingsEditor(props: {
             <OriginPill origin={origin} own={props.own} />
             {f.kind === "number" || f.kind === "text" ? (
               <span class="inv-control">
-                <input
+                <input {...NO_FILL}
                   id={fid}
                   class={`t-value${f.kind === "number" ? " inv-number" : ""}${set ? " param" : ""}`}
                   value={value}

@@ -7,6 +7,7 @@ import { PICKER_CLOSED, PICKER_MAX, type PickerState, hasMore, pickerKey, picker
 import { SIZE } from "../theme";
 import { devicePickParams, devicePicks } from "./draw";
 import { siteOptions } from "./scope";
+import { NO_FILL } from "../page/nofill";
 
 /** The wait after the last key before the field asks the API, in ms. */
 const WAIT_MS = 150;
@@ -54,7 +55,7 @@ function PickField(props: {
     <label class={`map-field ${props.class}`}>
       <span class="t-label">{props.label}</span>
       <span class="map-device-box">
-        <input
+        <input {...NO_FILL}
           class="t-value"
           value={props.text}
           autoFocus={props.autoFocus}
