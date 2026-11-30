@@ -28,6 +28,7 @@ Complete:
 - the collection and the ingestion of VyOS, UniFi, NX-OS, IOS-XR and IOS-XE, with one link join for all vendors
 - the collection and the ingestion of VeloCloud SD-WAN
 - the collection and the ingestion of the Equinix Fabric ports, circuits and Network Edge devices, with the bindings in the link join
+- the collection of Proxmox VE: the API sections and the SSH sections of the nodes
 - EVPN, VXLAN and the anycast gateway on NX-OS
 - the Rust TextFSM engine `rsim-textfsm`
 - the BGP sessions, the BGP neighbour config and the claims `bgp-peers-up` and `bgp-peers-agree`

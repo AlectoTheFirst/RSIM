@@ -124,6 +124,8 @@ function resolved(name: string, group: string, vendor: string, s: Partial<Resolv
     network_edge: r("off", "default"),
     page_size: r(100, "default"),
     collection: r("auto", "default"),
+    node_credential: r(null, "default"),
+    node_hosts: r(null, "default"),
   };
   return { name, group, vendor, address: "192.0.2.99", site: site ?? null, settings: { ...base, ...s } };
 }

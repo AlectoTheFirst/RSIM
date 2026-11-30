@@ -728,6 +728,93 @@ impl Builder<'_> {
     }
 }
 
+impl Builder<'_> {
+    /// The Proxmox VE devices: one group and one device `pve-<name>` for each
+    /// `PVE_<NAME>_URL`, with the credential `pve-<name>` of `PVE_<NAME>`,
+    /// which reads `PVE_<NAME>_TOKEN`. With `PVE_<NAME>_NODE_USER`, the
+    /// credential `pve-<name>-nodes` of `PVE_<NAME>_NODE` is the SSH
+    /// credential of the nodes.
+    fn pve(&mut self) -> Result<(), String> {
+        let env = self.env;
+        for (key, url) in env {
+            let Some(name) = key
+                .strip_prefix("PVE_")
+                .and_then(|k| k.strip_suffix("_URL"))
+            else {
+                continue;
+            };
+            check_section_name(env, "PVE", name)?;
+            let prefix = format!("PVE_{name}");
+            let key = |k: &str| format!("{prefix}_{k}");
+            let get = |k: &str| env.get(&key(k));
+            if get("TOKEN").is_none() {
+                return Err(format!("{} is not set", key("TOKEN")));
+            }
+            let id = id_of(name);
+            let group = format!("pve-{id}");
+            let tls_trust = match get("TLS") {
+                None => None,
+                Some(t) => Some(
+                    TlsTrust::parse(t)
+                        .filter(|t| *t != TlsTrust::Public)
+                        .ok_or_else(|| format!("{} {t} is not pin, ca or none", key("TLS")))?,
+                ),
+            };
+            let tls_ca_file = if tls_trust == Some(TlsTrust::Ca) {
+                Some(
+                    get("CA_FILE")
+                        .ok_or_else(|| format!("{}=ca needs {}", key("TLS"), key("CA_FILE")))?
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            let node_credential = match get("NODE_USER") {
+                Some(_) => {
+                    let node_prefix = key("NODE");
+                    check_secret(env, &node_prefix)?;
+                    let c = format!("{group}-nodes");
+                    self.credential(&c, CredentialSource::Env, &node_prefix);
+                    Some(c)
+                }
+                None => None,
+            };
+            let mut g = Settings {
+                credential: Some(group.clone()),
+                tls_trust,
+                tls_ca_file,
+                timeout_seconds: seconds(env, &key("TIMEOUT"))?,
+                section_timeout_seconds: seconds(env, &key("SECTION_TIMEOUT"))?,
+                request_timeout_seconds: seconds(env, &key("REQUEST_TIMEOUT"))?,
+                node_credential,
+                node_hosts: get("NODE_HOSTS").cloned(),
+                ..Settings::default()
+            };
+            if self.has_route_keys("PVE", Some(name)) || self.has_route_keys("PVE", None) {
+                self.route(&group, "PVE", Some(name))?;
+                g.route = Some(group.clone());
+            }
+            self.credential(&group, CredentialSource::Env, &prefix);
+            self.out.groups.push(Group {
+                name: group.clone(),
+                vendor: "pve".into(),
+                description: None,
+                settings: g,
+            });
+            self.out.devices.push(Device {
+                name: group.clone(),
+                group,
+                address: url.trim_end_matches('/').to_string(),
+                site: None,
+                location: None,
+                console_site: None,
+                settings: Settings::default(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// The Network Edge setting and the page size of the Equinix account
 /// `<NAME>`: `EQUINIX_<NAME>_NETWORK_EDGE`, else `EQUINIX_NETWORK_EDGE`,
 /// with `on` or `off`, and `EQUINIX_<NAME>_PAGE_SIZE`, else
@@ -800,6 +887,7 @@ pub fn import(env: &BTreeMap<String, String>) -> Result<Records, String> {
     b.unifi()?;
     b.velocloud()?;
     b.equinix()?;
+    b.pve()?;
     let mut seen: BTreeMap<&str, &Device> = BTreeMap::new();
     for d in &b.out.devices {
         if let Some(first) = seen.insert(&d.name, d) {
@@ -984,6 +1072,42 @@ mod tests {
         );
         let devices = inventory(r).resolve().unwrap();
         assert_eq!(devices[0].settings.tls_trust.value, TlsTrust::Public);
+    }
+
+    #[test]
+    fn a_pve_device_has_its_token_and_its_node_credential() {
+        let env = parse_env(
+            "PVE_LAB_URL=https://192.0.2.20:8006/\nPVE_LAB_TOKEN=ro@pve!collect=fake\n\
+             PVE_LAB_NODE_USER=root\nPVE_LAB_NODE_AGENT=default\n\
+             PVE_LAB_NODE_HOSTS=pve1=192.0.2.21\n",
+        );
+        let r = import(&env).unwrap();
+        let token = r.credentials.iter().find(|c| c.name == "pve-lab").unwrap();
+        assert_eq!(token.key.as_deref(), Some("PVE_LAB"));
+        let nodes = r
+            .credentials
+            .iter()
+            .find(|c| c.name == "pve-lab-nodes")
+            .unwrap();
+        assert_eq!(nodes.key.as_deref(), Some("PVE_LAB_NODE"));
+        let devices = inventory(r).resolve().unwrap();
+        assert_eq!(devices[0].name, "pve-lab");
+        assert_eq!(devices[0].vendor, "pve");
+        assert_eq!(devices[0].address, "https://192.0.2.20:8006");
+        let st = &devices[0].settings;
+        assert_eq!(st.tls_trust.value, TlsTrust::Pin);
+        assert_eq!(st.node_credential.value.as_deref(), Some("pve-lab-nodes"));
+        assert_eq!(st.node_hosts.value.as_deref(), Some("pve1=192.0.2.21"));
+        let no_token = parse_env("PVE_LAB_URL=https://192.0.2.20:8006\n");
+        assert!(import(&no_token).unwrap_err().contains("PVE_LAB_TOKEN"));
+        let no_secret = parse_env(
+            "PVE_LAB_URL=https://192.0.2.20:8006\nPVE_LAB_TOKEN=t\nPVE_LAB_NODE_USER=root\n",
+        );
+        assert!(
+            import(&no_secret)
+                .unwrap_err()
+                .contains("PVE_LAB_NODE_PASS")
+        );
     }
 
     #[test]

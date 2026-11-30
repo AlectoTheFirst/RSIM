@@ -1997,6 +1997,10 @@ export interface components {
             ha: components["schemas"]["Resolved8"];
             interval_seconds: components["schemas"]["Resolved4"];
             network_edge: components["schemas"]["Resolved9"];
+            /** @description Node credential */
+            node_credential: components["schemas"]["Resolved"];
+            /** @description Node hosts */
+            node_hosts: components["schemas"]["Resolved"];
             nxos_json: components["schemas"]["Resolved5"];
             orchestrator_release: components["schemas"]["Resolved"];
             page_size: components["schemas"]["Resolved4"];
@@ -2241,6 +2245,10 @@ export interface components {
              */
             interval_seconds?: number | null;
             network_edge?: components["schemas"]["NetworkEdge"] | null;
+            /** @description Node credential */
+            node_credential?: string | null;
+            /** @description Node hosts */
+            node_hosts?: string | null;
             nxos_json?: components["schemas"]["NxosJson"] | null;
             /** @description Orchestrator release */
             orchestrator_release?: string | null;
