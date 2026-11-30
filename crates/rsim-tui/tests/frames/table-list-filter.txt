@@ -1,34 +1,34 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ──────────────── guard ╮╭ Table ──────────────────────────────────────────────────────────╮
-│ Routing  rib-guard            ││ no table                                                        │
-│          ospf-guard           ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-│                               ││                                                                 │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+╭ Tables ─────────────────── guard ╮╭ Table ───────────────────────────────────────────────────────╮
+│ Routing  rib-guard               ││ no table                                                     │
+│          ospf-guard              ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+│                                  ││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   f filter   / search   w twins   : command   ? keys   q quit                           
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggiiiiiiigjhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gdkkkkkkkddddddddddddddddddddddlgjlmmmmmmmmllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-glllllllllllllllllllllllllllllllgjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
-gggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+ghhhhhhhhgggggggggggggggggggiiiiiiigjhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gdkkkkkkkdddddddddddddddddddddddddlgjlmmmmmmmmlllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+gllllllllllllllllllllllllllllllllllgjllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllj
+ggggggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 nooooonppppnnnonppppppnnnonppppppnnnonpppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnn
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 --

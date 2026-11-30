@@ -1,7 +1,7 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
 ╭ Topology ────────────────────────────────────────────────────────────────────────────────────────╮╭ spine1 ──────────────────────────────╮
+│                                                                                                  ││ ╱╱╱ not available                    │
 │                                                                                                  ││                                      │
-│                                                                                                  ││ Interfaces                           │
 │                                                                                                  ││                                      │
 │                                                                                                  ││                                      │
 │                                                                                                  ││                                      │
@@ -41,9 +41,7 @@
 --
 aabacccccaadedffffffffdaabaccccccaaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijhhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjji
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijkkklllllllllllllljjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
@@ -54,9 +52,11 @@ gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkkjjjiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkddddddddkjjjijjjjjjjjijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkkllliiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmmmmmmmmmmjjjiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmddddddddmjjjijjjjjjjjijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmmmmmmmmmmllliiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllljjljjlllllllljjljjllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjlljjjllllljjllljjllllljjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllljllllljljjllljllljjjljlllljllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
@@ -77,8 +77,8 @@ gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjji
 ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-mnnnnnmoooommmnnnmoooommmnmooooooommmnmoooommmnmoooommmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
-mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+nooooonppppnnnooonppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
@@ -90,8 +90,9 @@ g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
 i fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(42, 50, 61) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
 l fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-m fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-n fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-o fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(42, 50, 61) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

@@ -1,22 +1,22 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ fib ────────────────────────────────────────────────────────────╮
-│ Inventory   devices          ┃││ show  summarize  unique  top                                    │
-│             endpoints        │││                                                                 │
-│             attachments      │││                                                                 │
-│             edge-interfaces  │││                                                                 │
-│             neighbours       │││                                                                 │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ fib ─────────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                 │
+│             endpoints           │││                                                              │
+│             attachments         │││                                                              │
+│             edge-interfaces     │││                                                              │
+│             neighbours          │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                          ────────── 
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjddddddddddddddddddddkgilmmmmllnnnnnnnnnllnnnnnnllnnnlllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllnnnnnnnnnllnnnnnnllnnnllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 opppppoqqqqooopppppoqqqooopppoqqqqooopoqqqqqqooopoqqqqooopoqqqqqqqqqooopoqqqqqqqqqqqqqooopoqqqqqqooo
 ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooorrrrrrrrrro
 --

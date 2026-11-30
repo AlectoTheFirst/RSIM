@@ -1,25 +1,25 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ Table ──────────────────────────────────────────────────────────╮
+╭ Tables ──────────────────────────╮╭ Table ───────────────────────────────────────────────────────╮
 │ ╭ Command ─────────────────────────────────────────────────────────────────────────────────────╮ │
 │ │ :search leaf1                                                                                │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-│             edge-interfaces  │││                                                                 │
-│             neighbours       │││                                                                 │
-│             fabric-connection│││                                                                 │
-│             interfaces       │││                                                                 │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+│             edge-interfaces     │││                                                              │
+│             neighbours          │││                                                              │
+│             fabric-connections  │││                                                              │
+│             interfaces          │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                            
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggghhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gdihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijg
 gaijkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjijg
 gjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 lmmmmmlnnnlllmmmlnnnnnnnnlllmmmmmmmlnnnnnnnlllmmmlnnnnnnllllllllllllllllllllllllllllllllllllllllllll
 llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll

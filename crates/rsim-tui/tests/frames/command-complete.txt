@@ -1,5 +1,5 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ Table ──────────────────────────────────────────────────────────╮
+╭ Tables ──────────────────────────╮╭ Table ───────────────────────────────────────────────────────╮
 │ ╭ Command ─────────────────────────────────────────────────────────────────────────────────────╮ │
 │ │ :path --source.ip 10.1.0.10 --destination.                                                   │ │
 │ │──────────────────────────────────────────────────────────────────────────────────────────────│ │
@@ -7,12 +7,12 @@
 │ │ --destination.mac                                                                            │ │
 │ │ --destination.port                                                                           │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                            
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggghhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gdihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijg
 gaijkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjijg
 gjiggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggijg

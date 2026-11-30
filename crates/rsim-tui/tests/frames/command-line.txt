@@ -1,25 +1,25 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ fib ──────────────────────────────────────────────── 1-39 of 39 ╮
+╭ Tables ──────────────────────────╮╭ fib ───────────────────────────────────────────── 1-39 of 39 ╮
 │ ╭ Command ─────────────────────────────────────────────────────────────────────────────────────╮ │
 │ │ :show                                                                                        │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯┃│
-│             edge-interfaces  │││ leaf1   default  192.0.2.2/32  static     leaf1/route   172.16.││
-│             neighbours       │││ leaf1   default  192.0.2.3/32  static     leaf1/route   172.16.││
-│             fabric-connection│││ leaf1   default  192.0.2.4/32  static     leaf1/route   172.16.││
-│             interfaces       │││ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9   ││
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+│             edge-interfaces     │││ leaf1   default  192.0.2.2/32  static     leaf1/route   172.││
+│             neighbours          │││ leaf1   default  192.0.2.3/32  static     leaf1/route   172.││
+│             fabric-connections  │││ leaf1   default  192.0.2.4/32  static     leaf1/route   172.││
+│             interfaces          │││ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9││
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                            
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggghhhhhggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiig
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhgggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiig
 gdjhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkg
 gajklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkg
 gkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjmg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 nooooonpppnnnooonppppppppnnnooooooonpppppppnnnooonppppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn

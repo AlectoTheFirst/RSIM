@@ -1,26 +1,26 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ mac ────────────────────────────────────────────────────────────╮
-│ Inventory   devices          ┃││ show  summarize  unique  top                                    │
-│             endpoints        ┃││ device  vlan  mac  port  kind  host  ip  peer_device  peer_inte │
-│             attachments      │││ no rows                                                         │
-│             edge-interfaces  │││                                                                 │
-│             neighbours       │││                                                                 │
-│             fabric-connection│││                                                                 │
-│             interfaces       │││                                                                 │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ mac ─────────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                 │
+│             endpoints           ┃││ device  vlan  mac  port  kind  host  ip  peer_device  peer_i │
+│             attachments         │││ no rows                                                      │
+│             edge-interfaces     │││                                                              │
+│             neighbours          │││                                                              │
+│             fabric-connections  │││                                                              │
+│             interfaces          │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjddddddddddddddddddddkgilmmmmllnnnnnnnnnllnnnnnnllnnnlllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhllhhhllhhhhllhhhhllhhhhllhhllhhhhhhhhhhhllhhhhhhhhhli
-gllllllllllllllllllllllllllllllggilnnnnnnnllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllnnnnnnnnnllnnnnnnllnnnllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhllhhhllhhhhllhhhhllhhhhllhhllhhhhhhhhhhhllhhhhhhli
+glllllllllllllllllllllllllllllllllggilnnnnnnnlllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 opppppoqqqqooopppppoqqqooopppoqqqqooopoqqqqqqooopoqqqqooopoqqqqqqqqqooopoqqqqqqqqqqqqqooopoqqqqqqooo
 oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 --

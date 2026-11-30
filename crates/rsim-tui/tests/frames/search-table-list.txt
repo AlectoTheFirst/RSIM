@@ -1,26 +1,26 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ Table ──────────────────────────────────────────────────────────╮
-│ Inventory   devices          ┃││ no table                                                        │
-│             endpoints        ┃││                                                                 │
-│             attachments      │││                                                                 │
-│             edge-interfaces  │││                                                                 │
-│             neighbours       │││                                                                 │
-│             fabric-connection│││                                                                 │
-│             interfaces       │││                                                                 │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ Table ───────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ no table                                                     │
+│             endpoints           ┃││                                                              │
+│             attachments         │││                                                              │
+│             edge-interfaces     │││                                                              │
+│             neighbours          │││                                                              │
+│             fabric-connections  │││                                                              │
+│             interfaces          │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   f filter   / search   w twins   : command   ? keys   q quit                           
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjddddddddddddddddddddkgilmmmmmmmmlllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllligillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllligillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllligillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmmmmmllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gllllllllllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gllllllllllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gllllllllllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 nooooonppppnnnonppppppnnnonppppppnnnonpppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnn
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 --

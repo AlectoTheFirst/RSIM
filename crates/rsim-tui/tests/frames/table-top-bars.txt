@@ -1,26 +1,26 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ───────────────────────╮╭ coverage ───────────────────────────────────────────────────────╮
-│ Inventory   devices          ┃││ show  summarize  unique  top                                    │
-│             endpoints        ┃││ device  path         stanzas  lines                             │
-│             attachments      │││ leaf1   policy-map   4        ████████████████████ 40           │
-│             edge-interfaces  │││ leaf2   class-map    2        ██████████           20           │
-│             neighbours       │││ spine1  snmp-server  1        ███                  5            │
-│             fabric-connection│││ spine2  ntp          1                             ╱╱╱ not avai │
-│             interfaces       │││                                                                 │
-╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ coverage ────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                 │
+│             endpoints           ┃││ device  path         stanzas  lines                          │
+│             attachments         │││ leaf1   policy-map   4        ████████████████████ 40        │
+│             edge-interfaces     │││ leaf2   class-map    2        ██████████           20        │
+│             neighbours          │││ spine1  snmp-server  1        ███                  5         │
+│             fabric-connections  │││ spine2  ntp          1                             ╱╱╱ not a │
+│             interfaces          │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggihhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllnnnlllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhlllllllllhhhhhhhllhhhhhllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllggideeeeedddddddddddddddddddddddddoooooooooooooooooooodddddddddddddli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaappppppppppaaaaaaaaaaaaaaaaaaaaaaali
-gllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllqqqllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaarrraccccccccli
-gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllnnnllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhlllllllllhhhhhhhllhhhhhlllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggideeeeedddddddddddddddddddddddddooooooooooooooooooooddddddddddli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaappppppppppaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllqqqlllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaarrracccccli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 stttttsuuuussstttttsuuussstttsuuuussstsuuuuuussstsuuuussstsuuuuuuuuussstsuuuuuuuuuuuuussstsuuuuuusss
 ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 --

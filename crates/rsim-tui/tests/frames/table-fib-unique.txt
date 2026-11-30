@@ -1,36 +1,36 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ show  summarize  unique  top                                                                     │
-│ device  count                                                                                    │
-│ leaf1   8                                                                                        │
-│ leaf2   8                                                                                        │
-│ leaf3   8                                                                                        │
-│ leaf4   8                                                                                        │
-│ spine2  4                                                                                        │
-│ spine1  3                                                                                        │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ fib ─────────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                 │
+│             endpoints           ┃││ device  count                                                │
+│             attachments         ┃││ leaf1   ████████████████████ 8                               │
+│             edge-interfaces     ┃││ leaf2   ████████████████████ 8                               │
+│             neighbours          ┃││ leaf3   ████████████████████ 8                               │
+│             fabric-connections  ┃││ leaf4   ████████████████████ 8                               │
+│             interfaces          │││ spine2  ██████████           4                               │
+│ Forwarding  functions           │││ spine1  ████████             3                               │
+│             fib                 │││                                                              │
+│             routes              │││                                                              │
+│             links               │││                                                              │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gijjjjiijjjjjjjjjiikkkkkkiijjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gihhhhhhiihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gdeeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddig
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-lmmmmmlnnnnlllmmmmmlnnnlllmmmlnnnnlllmlnnnnnnlllmlnnnnlllmlnnnnnnnnnlllmlnnnnnnnnnnnnnlllmlnnnnnnlll
-llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllmmmmmmmmmllnnnnnnllmmmllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhhlllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllkgideeeeedddooooooooooooooooooooddddddddddddddddddddddddddddddddli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaappppppppppppppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllkgilllllllllqqqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaappppppppppppppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllqqqqqqqqqqllllllllllllllllllllllllllllllllllllllllllli
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaappppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+rsssssrttttrrrsssssrtttrrrsssrttttrrrsrttttttrrrsrttttrrrsrtttttttttrrrsrtttttttttttttrrrsrttttttrrr
+rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
@@ -38,11 +38,17 @@ c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
 d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
 e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
 f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
-g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-j fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
-l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+i fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+o fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+p fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+q fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+s fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+t fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
