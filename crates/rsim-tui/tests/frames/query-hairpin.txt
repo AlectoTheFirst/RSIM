@@ -3,7 +3,6 @@
 │ path --source.ip 10.1.0.10 --destination.ip 10.9.0.10 --network.transport tcp --source.port 40000 --destination.port 80                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ path --source.ip 10.1.0.10 --destination.ip 10.9.0.10 --network.transport tcp --source.port 40000 --destination.port 80                  │
 │   Path  Outcome  Devices   Place   Reason                                                                                                │
 │   1     deliver  r1 r2 r1  server                                                                                                        │
 │   1.1   drop     r1                no neighbour 10.1.0.10 on eth0                                                                        │
@@ -35,6 +34,7 @@
 │            ●                   2     r1      r1/route           forward  10.1.0.0/24 in VRF defa ││                                      │
 │            ●                   3     r1      r1/nexthop         drop     no neighbour 10.1.0.10  ││                                      │
 │                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
@@ -44,7 +44,6 @@ ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiik
 kiiihhhhiihhhhhhhiihhhhhhhiiihhhhhiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
 kaaannnaaaooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
@@ -75,6 +74,7 @@ gaaaaaaaaaaaannnnnnnnnnnaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaa
 giiiiiiiiiiiiviiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipppppppiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaanaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiviiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwwwwiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzzzzzzzxxxyxzzzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx

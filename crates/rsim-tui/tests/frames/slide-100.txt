@@ -1,42 +1,42 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                    http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ devices ────────────────────── 1-6 of 6 ╮     ╭ leaf1 ──────────────────────────────
-│ Inventory   devices           ┃││ show  summarize  unique  top            │     │ device         leaf1                
-│             endpoints         ┃││ device  vendor             platform     │     │ vendor         ╱╱╱ not_collected    
-│             attachments       ┃││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_coll │     │ platform       ╱╱╱ not_collected    
-│             edge-interfaces   ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_coll │     │ os_version     ╱╱╱ not_collected    
-│             neighbours        ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_coll │     │ serial         ╱╱╱ not_collected    
-│             fabric-connections┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_coll │     │ management_address  ╱╱╱ not_collecte
-│             interfaces        ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_coll │     │ collected_at   ╱╱╱ not_collected    
-│ Forwarding  functions         ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_coll │     │ store_device   ╱╱╱ not available    
-│             fib               ┃││                                         │     │ provenance                          
-│             routes            ┃││                                         │     │ Tables                              
-│             links             ┃││                                         │     │ functions                           
-│ Layer 2     mac               ┃││                                         │     │ attachments                         
-│             arp               │││                                         │     │ edge-interfaces                     
-│ Routing     rib-guard         │││                                         │     │ fib                                 
-│             ospf-guard        │││                                         │     │ rib-guard                           
-╰────────────────────────────────╯╰─────────────────────────────────────────╯     ╰─────────────────────────────────────
+╭ Tables ──────────────────────────╮╭ devices ───────────────────── 1-6 of 6 ╮     ╭ leaf1 ─────────────────────────────
+│ Inventory   devices             ┃││ show  summarize  unique  top           │     │ device         leaf1               
+│             endpoints           ┃││ device  vendor             platform    │     │ vendor         ╱╱╱ not_collected   
+│             attachments         ┃││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_col │     │ platform       ╱╱╱ not_collected   
+│             edge-interfaces     ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_col │     │ os_version     ╱╱╱ not_collected   
+│             neighbours          ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_col │     │ serial         ╱╱╱ not_collected   
+│             fabric-connections  ┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_col │     │ management_address  ╱╱╱ not_collect
+│             interfaces          ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_col │     │ collected_at   ╱╱╱ not_collected   
+│ Forwarding  functions           ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_col │     │ store_device   ╱╱╱ not available   
+│             fib                 ┃││                                        │     │ provenance                         
+│             routes              ┃││                                        │     │ Tables                             
+│             links               ┃││                                        │     │ functions                          
+│ Layer 2     mac                 ┃││                                        │     │ attachments                        
+│             arp                 │││                                        │     │ edge-interfaces                    
+│ Routing     rib-guard           │││                                        │     │ fib                                
+│             ospf-guard          │││                                        │     │ rib-guard                          
+╰──────────────────────────────────╯╰────────────────────────────────────────╯     ╰────────────────────────────────────
  Enter open   Esc close   : command   ? keys   q quit                                                                   
                                                                                                                         
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggghhhhhhhhhggggggggggggggggggggggiiiiiiiiiigjjjjjkhhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-gdllllllllldddddddddddddddddddddmggnoooonniiiiiiiiinniiiiiinniiinnnnnnnnnnnngjjjjjkdlllllllllllllllpppppdddddddddddddddd
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggnhhhhhhnnhhhhhhnnnnnnnnnnnnnhhhhhhhhnnnnngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggdddddddddqqqdlllllllllllllddqqqdllllllllngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnnn
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrraccccccccngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnmmmniiiiiiiiiiiiinnmmmniiiiiiiingjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnnn
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrraccccccccngjjjjjkniiiiiiiiiiiiiiiiiiiimmmmmmmmmmmmmmmm
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnmmmniiiiiiiiiiiiinnmmmniiiiiiiingjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnnn
-gaccccccccccaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrraccccccccngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjkniiiiiiiiiiiiiiinnnnnnnnnnnnnnnnnnnnn
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknhhhhhhnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssnnnnnnnnnnnnnnnnnnnnnnnnnnn
-gacccccccaaaaaaaaaaaaaaaaaaaaaaamggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssssnnnnnnnnnnnnnnnnnnnnnnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssssssssnnnnnnnnnnnnnnnnnnnnn
-gacccccccaaaaaaaaaaaaaaaaaaaaaaagggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssnnnnnnnnnnnnnnnnnnnnnnnnnnn
-gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhhhhhgggggggggggggggggggggiiiiiiiiiigjjjjjkhhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+gdllllllllldddddddddddddddddddddddmggnoooonniiiiiiiiinniiiiiinniiinnnnnnnnnnngjjjjjkdlllllllllllllllpppppddddddddddddddd
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggnhhhhhhnnhhhhhhnnnnnnnnnnnnnhhhhhhhhnnnngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnn
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggdddddddddqqqdlllllllllllllddqqqdlllllllngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnn
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnn
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnmmmniiiiiiiiiiiiinnmmmniiiiiiingjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnn
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjjjjjkniiiiiiiiiiiiiiiiiiiimmmmmmmmmmmmmmm
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnmmmniiiiiiiiiiiiinnmmmniiiiiiingjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnn
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjjjjjkniiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmnnn
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjkniiiiiiiiiiiiiiinnnnnnnnnnnnnnnnnnnn
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknhhhhhhnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssnnnnnnnnnnnnnnnnnnnnnnnnnn
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaamggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssssnnnnnnnnnnnnnnnnnnnnnnnn
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssssssssnnnnnnnnnnnnnnnnnnnn
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaagggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjknsssssssssnnnnnnnnnnnnnnnnnnnnnnnnnn
+ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 jtttttjuuuujjjtttjuuuuujjjtjuuuuuuujjjtjuuuujjjtjuuuujjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 --

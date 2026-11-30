@@ -295,7 +295,7 @@ impl App {
         let row = |i: u16| Rect::new(area.x, area.y + area.height - 2 + i, area.width, 1);
         let tables = matches!(self.screen, Screen::Tables | Screen::Table) && main.width >= 80;
         let side_w = if tables {
-            SIDEBAR_W.min(main.width / 3)
+            SIDEBAR_W.min(main.width / 2)
         } else {
             0
         };

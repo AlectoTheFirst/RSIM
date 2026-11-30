@@ -355,11 +355,13 @@ impl App {
                     ]);
                 }
             }
-            None => lines.push(vec![(HATCH.to_string(), Style::new().fg(t.control))]),
+            None => {}
         }
-        if let Some(ifs) = &card.interfaces {
+        if let Some(ifs) = card.interfaces.as_ref().filter(|i| !i.is_empty()) {
             let w = ifs.iter().map(|i| width(&i[0])).max().unwrap_or(0);
-            lines.push(Vec::new());
+            if !lines.is_empty() {
+                lines.push(Vec::new());
+            }
             lines.push(vec![("Interfaces".to_string(), head)]);
             for i in ifs {
                 let state = if i[1].is_empty() {
@@ -393,6 +395,12 @@ impl App {
                     ]);
                 }
             }
+        }
+        if lines.is_empty() && card.facts.is_some() && card.interfaces.is_some() {
+            lines.push(vec![
+                (HATCH.to_string(), Style::new().fg(t.control)),
+                (" not available".to_string(), muted),
+            ]);
         }
         for (k, spans) in lines.iter().take(usize::from(inner.height)).enumerate() {
             let y = inner.y + k as u16;

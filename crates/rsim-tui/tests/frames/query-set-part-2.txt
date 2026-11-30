@@ -3,7 +3,6 @@
 │ set --source.ip 172.31.10.20/32 --destination.ip 10.20.0.53/32 --network.transport udp --destination.port 53,80                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ set --source.ip 172.31.10.20/32 --destination.ip 10.20.0.53/32 --network.transport udp --destination.port 53,80                          │
 │   Part  Fields                                       Outcome  Place      Reason                             drop    ████████████ 2       │
 │   1     source.port 0-1023, destination.port 53      drop                denied, ACL tp:fra01-inline rule   deliver ██████ 1             │
 │   2     source.port 1024-65535, destination.port 53  deliver  fra01-dns                                                                  │
@@ -24,7 +23,7 @@
 │                  ●                                                       9     fra01-fgt-01   fr┃││ source.port        0-65535           │
 │                  ●                                                       10    fra01-fgt-01   fr┃││ destination.port   53, 80            │
 │                  ●                                                       11    fra01-fgt-01   fr┃││                                      │
-│                  ╰────────────▶●                                         12    fra01-ips-01   fr│││                                      │
+│                  ╰────────────▶●                                         12    fra01-ips-01   fr┃││                                      │
 │                                ●                                         13    fra01-ips-01   fr│││                                      │
 │                                ●                                         14    fra01-ips-01   fr│││                                      │
 │                                ╰────────────▶●                           15    fra01-core-01  fr│││                                      │
@@ -35,6 +34,7 @@
 │                                              ●─────────────▶◆            20    fra01-core-01  fr│││                                      │
 │ Reply 2.1                                                                                       │││                                      │
 │                                              ●◀─────────────◆            0     fra01-core-01  fr│││                                      │
+│                                              ●                           1     fra01-core-01  fr│││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter step   Tab region   p replay   . next   , previous   Esc back   : command   ? keys   q quit                                          
                                                                                                                                             
@@ -44,7 +44,6 @@ ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiihhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhiihhhhhiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkiiiikkkkkkkkkkkkiiiiiiiiig
 giiiliiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiikkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmmmmmimmmmmmiiiiiiiiiiiiiiig
 gbbbnbbbbbooooooooooooooooooooooooooooooooooooooooooobbpppppppbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
@@ -65,7 +64,7 @@ qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiriiii
 qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaatqgirrrrrrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiig
 qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiitqgirrrrrrrrrrrrrrrriiiiiiiiiiiiiiiiiiiiig
 qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaatqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-qiiiiiiiiiiiiiiiiiillllllllllllllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiillllllllllllllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiitqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
@@ -76,9 +75,10 @@ qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaa
 qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllllllllllmiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 qavvvvvvvvvaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwwwwwwwwwwwwwwwwiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgggggggggggggggggggggggggggggggggggggggg
-xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzxxxyxzzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+yzzzzzyAAAAyyyzzzyAAAAAAyyyzyAAAAAAyyyzyAAAAyyyzyAAAAAAAAyyyzzzyAAAAyyyzyAAAAAAAyyyzyAAAAyyyzyAAAAyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
@@ -103,6 +103,7 @@ t fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
 u fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
 v fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
 w fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-x fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-y fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-z fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+x fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+y fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+z fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+A fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

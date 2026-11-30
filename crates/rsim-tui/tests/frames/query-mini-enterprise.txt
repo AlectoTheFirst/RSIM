@@ -3,7 +3,6 @@
 │ path --source.ip 172.31.10.20 --destination.ip 10.20.0.53 --network.transport udp --source.port 40000 --destination.port 53              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ path --source.ip 172.31.10.20 --destination.ip 10.20.0.53 --network.transport udp --source.port 40000 --destination.port 53              │
 │   Path  Outcome  Devices                                  Place         Reason                                                           │
 │   1     deliver  fra01-fgt-01 fra01-ips-01 fra01-core-01  fra01-dns                                                                      │
 │   1.1   deliver  fra01-core-01 fra01-ips-01 fra01-fgt-01  guest-client                                                                   │
@@ -24,7 +23,7 @@
 │               ●                                                       10    fra01-fgt-01   fra01┃││ destination.port   53                │
 │               ●                                                       11    fra01-fgt-01   fra01┃││                                      │
 │               ╰────────────▶●                                         12    fra01-ips-01   fra01┃││                                      │
-│                             ●                                         13    fra01-ips-01   fra01│││                                      │
+│                             ●                                         13    fra01-ips-01   fra01┃││                                      │
 │                             ●                                         14    fra01-ips-01   fra01│││                                      │
 │                             ╰────────────▶●                           15    fra01-core-01  fra01│││                                      │
 │                                           ●                           16    fra01-core-01  fra01│││                                      │
@@ -35,6 +34,7 @@
 │ Reply 1.1                                                                                       │││                                      │
 │                                           ●◀─────────────◆            0     fra01-core-01  fra01│││                                      │
 │                                           ●                           1     fra01-core-01  fra01│││                                      │
+│                                           ●                           2     fra01-core-01  fra01│││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
@@ -44,7 +44,6 @@ ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiik
 kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhiiiiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
 kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
@@ -65,7 +64,7 @@ gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaa
 giiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiirggippppppppppppppppiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaarggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiitttttttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiirggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaarggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaasssssssssssssssaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
@@ -76,6 +75,7 @@ giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttttttttttuiiiiiiiiiiiippiiiiii
 gavvvvvvvvvaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwwwwwwwwwwwwwwwwiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzzzzzzzxxxyxzzzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx

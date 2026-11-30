@@ -1,34 +1,34 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ fib ───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ Inventory   devices           ┃││ show  summarize  unique  top                                                                           │
-│             endpoints         ┃││ column      distinct                 nulls  top                                                        │
-│             attachments       ┃││ device      ███                  6   0      leaf1 (8), leaf2 (8), leaf3 (8), leaf4 (8), spine2 (4)     │
-│             edge-interfaces   ┃││ vrf         █                    2   0      default (23), tenant (16)                                  │
-│             neighbours        ┃││ prefix      ████                 8   0      192.0.2.1/32 (6), 192.0.2.2/32 (6), 192.0.2.3/32 (6), 192. │
-│             fabric-connections┃││ kind        ██                   3   0      static (31), connected (4), local (4)                      │
-│             interfaces        │││ function    ███                  6   0      leaf1/route (8), leaf2/route (8), leaf3/route (8), leaf4/r │
-│ Forwarding  functions         │││ next_hops   ██████████           20  0      eth9 (4), 172.16.1.2@eth1 (3), 172.16.1.4@eth1 (3), 172.16 │
-│             fib               │││ provenance  ████████████████████ 39  0      leaf1.conf:11-11 (1), leaf1.conf:12-12 (1), leaf1.conf:13- │
-│             routes            │││                                                                                                        │
-│             links             │││                                                                                                        │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                                                         │
+│             endpoints           ┃││ column      distinct                 nulls  top                                                      │
+│             attachments         ┃││ device      ███                  6   0      leaf1 (8), leaf2 (8), leaf3 (8), leaf4 (8), spine2 (4)   │
+│             edge-interfaces     ┃││ vrf         █                    2   0      default (23), tenant (16)                                │
+│             neighbours          ┃││ prefix      ████                 8   0      192.0.2.1/32 (6), 192.0.2.2/32 (6), 192.0.2.3/32 (6), 19 │
+│             fabric-connections  ┃││ kind        ██                   3   0      static (31), connected (4), local (4)                    │
+│             interfaces          │││ function    ███                  6   0      leaf1/route (8), leaf2/route (8), leaf3/route (8), leaf4 │
+│ Forwarding  functions           │││ next_hops   ██████████           20  0      eth9 (4), 172.16.1.2@eth1 (3), 172.16.1.4@eth1 (3), 172. │
+│             fib                 │││ provenance  ████████████████████ 39  0      leaf1.conf:11-11 (1), leaf1.conf:12-12 (1), leaf1.conf:1 │
+│             routes              │││                                                                                                      │
+│             links               │││                                                                                                      │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjdddddddddddddddddddddkgilmmmmllnnnnnnnnnllmmmmmmllmmmllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllllllhhhhhhhhlllllllllllllllllhhhhhllhhhlllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllkgideeeeeeddddddooodddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaapaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllkgilllllllllllllqqqqllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaappaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllggilllllllllllllqqqlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaappppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllggilllllllllllllqqqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-ggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllnnnnnnnnnllmmmmmmllmmmllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllllllhhhhhhhhlllllllllllllllllhhhhhllhhhlllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllkgideeeeeeddddddooodddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaapaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllkgilllllllllllllqqqqllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaappaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllqqqlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaappppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllqqqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 rsssssrttttrrrsssssrtttrrrsssrttttrrrsrttttttrrrsrttttrrrsrtttttttttrrrsrtttttttttttttrrrsrttttttrrrsssrttttrrrsrtttttttrrrsrttttrrrsrttttrr
 rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
 --

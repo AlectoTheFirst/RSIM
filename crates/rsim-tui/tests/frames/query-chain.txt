@@ -3,7 +3,6 @@
 │ path --source.ip 10.254.0.10 --destination.ip 10.255.0.10 --network.transport tcp --source.port 40000 --destination.port 443             │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ path --source.ip 10.254.0.10 --destination.ip 10.255.0.10 --network.transport tcp --source.port 40000 --destination.port 443             │
 │   Path  Outcome  Devices                        Place   Reason                                                                           │
 │   1     deliver  r0 r1 r2 r3 r4 r5 r6 r7 r8 r9  server                                                                                   │
 │   1.1   deliver  r9 r8 r7 r6 r5 r4 r3 r2 r1 r0  client                                                                                   │
@@ -15,7 +14,7 @@
 │              ●                                                           1     r0      r0/vrf   ┃││ network.vlan.id    absent or 0-4095  │
 │              ●                                                           2     r0      r0/acl   ┃││ l2_priority        absent or 0-7     │
 │              ●                                                           3     r0      r0/route ┃││ source.ip          10.254.0.10       │
-│              ●                                                           4     r0      r0/nextho│││ destination.ip     10.255.0.10       │
+│              ●                                                           4     r0      r0/nextho┃││ destination.ip     10.255.0.10       │
 │              ●                                                           5     r0      r0/out/ea│││ network.transport  tcp               │
 │              ╰───▶●                                                      6     r1      r1/in/wes│││ dscp               0-63              │
 │                   ●                                                      7     r1      r1/vrf   │││ ecn                0-3               │
@@ -35,6 +34,7 @@
 │                             ●                                            21    r3      r3/route │││                                      │
 │                             ●                                            22    r3      r3/nextho│││                                      │
 │                             ●                                            23    r3      r3/out/ea│││                                      │
+│                             ╰───▶●                                       24    r4      r4/in/wes│││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
@@ -44,7 +44,6 @@ ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiik
 kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiihhhhhiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
 kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
@@ -56,7 +55,7 @@ gbllllllllllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqbbbb
 gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaarggipppppppppppppppiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiirggipppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaarggipppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiigggippppppppppppppiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiirggippppppppppppppiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppppppppppppppppiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiittttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiipiiiiiiiiiiiiiiiiiiiiiigggippppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaagggipppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
@@ -76,6 +75,7 @@ giiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiii
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiittttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiippiiiiiiiiiiiiiiiiiiiiigggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 uvvvvvuwwwwuuuvvvuwwwwwwuuuvuwwwwwwuuuvuwwwwwwwwwwuuuvuwwwwwwwwwuuuvvvuwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
 uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu

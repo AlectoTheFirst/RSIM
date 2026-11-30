@@ -3,7 +3,6 @@
 │ path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22                  │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22                  │
 │   Path  Outcome  Devices             Place  Reason                                                                                       │
 │   1     deliver  leaf1 spine1 leaf2  host2                                                                                               │
 │   1.1   deliver  leaf2 spine1 leaf1  host1                                                                                               │
@@ -25,7 +24,7 @@
 │            ╰─────▶●                       7     spine1  spine1/in/eth1     forward  enter spine1 on eth1                                ┃│
 │                   ●                       8     spine1  spine1/vrf         forward  interface eth1 in VRF default                       ┃│
 │                   ●                       9     spine1  spine1/route       forward  192.0.2.2/32 in VRF default via 172.16.1.5 on eth2  ┃│
-│                   ●                       10    spine1  spine1/nexthop     forward  172.16.1.5, leaf2 on eth2                           ││
+│                   ●                       10    spine1  spine1/nexthop     forward  172.16.1.5, leaf2 on eth2                           ┃│
 │                   ●                       11    spine1  spine1/out/eth2    forward  leave on eth2 to leaf2/in/eth1                      ││
 │                   ╰──────▶●               12    leaf2   leaf2/in/eth1      forward  enter leaf2 on eth1                                 ││
 │                           ●               13    leaf2   leaf2/vrf          forward  interface eth1 in VRF default                       ││
@@ -35,6 +34,7 @@
 │                           ●               17    leaf2   leaf2/nexthop      forward  10.2.0.10, host2 on eth9                            ││
 │                           ●─────▶◆        18    leaf2   leaf2/out/eth9     deliver  deliver to host2 on eth9                            ││
 │ Reply 1.1                                                                                                                               ││
+│                           ●◀─────◆        0     leaf2   leaf2/in/eth9      forward  enter leaf2 on eth9                                 ││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                  ━━━─────── 
@@ -44,7 +44,6 @@ ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiik
 kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
 kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
@@ -66,7 +65,7 @@ giiiiiiiiiiiiuiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvv
 gaaaaaaaaaaaarrrrrrrraaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaatg
 giiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitg
 gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaatg
-giiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiiiiiiiiiivviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
+giiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiiiiiiiiiivviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitg
 gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
 giiiiiiiiiiiiiiiiiiiuuuuuuuuuiiiiiiiiiiiiiiivviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
@@ -76,6 +75,7 @@ giiiiiiiiiiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiivviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvv
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
 giiiiiiiiiiiiiiiiiiiiiiiiiiiuuuuuuuqiiiiiiiivviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
 gawwwwwwwwwaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
+giiiiiiiiiiiiiiiiiiiiiiiiiiippppppppiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzzzzzzzxxxyxzzzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAAABBBBBBBx

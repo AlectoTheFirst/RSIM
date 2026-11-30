@@ -3,7 +3,6 @@
 │ path --ingress r1/Ethernet1/3 --source.ip 203.0.113.10 --destination.ip 203.0.113.74 --network.transport tcp --source.port 40000 --desti │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ path --ingress r1/Ethernet1/3 --source.ip 203.0.113.10 --destination.ip 203.0.113.74 --network.transport tcp --source.port 40000 --desti │
 │   Path  Outcome    Devices   Place  Reason                                                                                               │
 │   1     ╎unknown╎  r1 r3 r2         no link on interface Ethernet1/3                                                                     │
 │                                                                                                                                          │
@@ -17,7 +16,7 @@
 │               ●                4     r1      r1/route                forward    203.0.113.64/26 ┃││ destination.ip     203.0.113.74      │
 │               ●                5     r1      r1/snat                 forward    not translated, ┃││ network.transport  tcp               │
 │               ●                6     r1      r1/session-commit       forward    not translated, ┃││ dscp               0-63              │
-│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00│││ ecn                0-3               │
+│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00┃││ ecn                0-3               │
 │               ●                8     r1      r1/out/Ethernet1/2      forward    leave on Etherne│││ fragment           unfragmented      │
 │               ╰───▶●           9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/i│││ source.port        40000             │
 │                    ●           10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethe│││ destination.port   22                │
@@ -25,6 +24,7 @@
 │                    ●           12    r3      r3/session-lookup       forward    no session, new │││                                      │
 │                    ●           13    r3      r3/dnat                 forward    not translated, │││                                      │
 │                    ●           14    r3      r3/route                forward    203.0.113.64/26 │││                                      │
+│                    ●           15    r3      r3/snat                 forward    not translated, │││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
@@ -34,7 +34,6 @@ hiiiiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 hjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjh
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 liiiiiiillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
-ljkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjl
 ljjjiiiijjiiiiiiijjjjiiiiiiijjjiiiiijjiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjl
 lbbbmbbbbbnnnnnnnnnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbjl
 ljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjl
@@ -48,7 +47,7 @@ haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaa
 hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooooooooooooojjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooooooooooojjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
-haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaqqqqqqaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooooooooooojjjjjjjjjjjjjjjjjjjjjh
@@ -56,6 +55,7 @@ haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaa
 hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 stttttsuuuussstttsuuuuuussstsuuuuuussstsuuuuuuuuuussstsuuuuuuuuussstttsuuuussstsuuuuuuussstsuuuussstsuuuusssssssssssssssssssssssssssssssssss
 ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss

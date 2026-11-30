@@ -1,33 +1,33 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                    http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ Table ─────────────────────────────────────────────────────────────────────────────╮
+╭ Tables ──────────────────────────╮╭ Table ───────────────────────────────────────────────────────────────────────────╮
 │ Inventor╭ Command ─────────────────────────────────────────────────────────────────────────────────────────╮         │
 │         │ :path --source.ip 2001:db8::1 --destination.ip 1.1.1.1 q 12345?                                  │         │
 │         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
-│             edge-interfaces   ┃││                                                                                    │
-│             neighbours        ┃││                                                                                    │
-│             fabric-connections┃││                                                                                    │
-│             interfaces        │││                                                                                    │
-│ Forwarding  functions         │││                                                                                    │
-│             fib               │││                                                                                    │
-│             routes            │││                                                                                    │
-│             links             │││                                                                                    │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+│             edge-interfaces     ┃││                                                                                  │
+│             neighbours          ┃││                                                                                  │
+│             fabric-connections  ┃││                                                                                  │
+│             interfaces          │││                                                                                  │
+│ Forwarding  functions           │││                                                                                  │
+│             fib                 │││                                                                                  │
+│             routes              │││                                                                                  │
+│             links               │││                                                                                  │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                                                
                                                                                                                         
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gdiiiiiiiijhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkg
 gaaaaaaaaajklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
 gkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkmggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gaccccccccccaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkmggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 nooooonpppnnnooonppppppppnnnooooooonpppppppnnnooonppppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn

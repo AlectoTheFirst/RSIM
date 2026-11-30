@@ -1,42 +1,42 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                                            http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ devices ───────────────────────────────────────────────────────────────────────────────────────────────────────── 1-6 of 6 ╮
-│ Inventory   devices           ┃││ show  summarize  unique  top                                                                                               │
-│             endpoints         ┃││ device  vendor             platform           os_version         serial             management_address  collected_at       │
-│             attachments       ┃││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  │
-│             edge-interfaces   ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  │
-│             neighbours        ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  │
-│             fabric-connections┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  │
-│             interfaces        ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  │
-│ Forwarding  functions         ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collected  │
-│             fib               ┃││                                                                                                                            │
-│             routes            ┃││                                                                                                                            │
-│             links             ┃││                                                                                                                            │
-│ Layer 2     mac               ┃││                                                                                                                            │
-│             arp               │││                                                                                                                            │
-│ Routing     rib-guard         │││                                                                                                                            │
-│             ospf-guard        │││                                                                                                                            │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ devices ─────────────────────────────────────────────────────────────────────────────────────────────────────── 1-6 of 6 ╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                                                                             │
+│             endpoints           ┃││ device  vendor             platform           os_version         serial             management_address  collected_at     │
+│             attachments         ┃││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             edge-interfaces     ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             neighbours          ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             fabric-connections  ┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             interfaces          ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│ Forwarding  functions           ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             fib                 ┃││                                                                                                                          │
+│             routes              ┃││                                                                                                                          │
+│             links               ┃││                                                                                                                          │
+│ Layer 2     mac                 ┃││                                                                                                                          │
+│             arp                 │││                                                                                                                          │
+│ Routing     rib-guard           │││                                                                                                                          │
+│             ospf-guard          │││                                                                                                                          │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit                      
                                                                                                                                                                 
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjji
-gdkkkkkkkkkdddddddddddddddddddddlgimnnnnmmjjjjjjjjjmmjjjjjjmmjjjmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimhhhhhhmmhhhhhhmmmmmmmmmmmmmhhhhhhhhmmmmmmmmmmmhhhhhhhhhhmmmmmmmmmhhhhhhmmmmmmmmmmmmmhhhhhhhhhhhhhhhhhhmmhhhhhhhhhhhhmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgideeeeedddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkdddooodkkkkkkkkkkkkkdmi
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppacccccccccccccami
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmmlllmjjjjjjjjjjjjjmmi
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppacccccccccccccami
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmmlllmjjjjjjjjjjjjjmmi
-gaccccccccccaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppacccccccccccccami
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gacccccccaaaaaaaaaaaaaaaaaaaaaaalgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-ggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjji
+gdkkkkkkkkkdddddddddddddddddddddddlgimnnnnmmjjjjjjjjjmmjjjjjjmmjjjmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimhhhhhhmmhhhhhhmmmmmmmmmmmmmhhhhhhhhmmmmmmmmmmmhhhhhhhhhhmmmmmmmmmhhhhhhmmmmmmmmmmmmmhhhhhhhhhhhhhhhhhhmmhhhhhhhhhhhhmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgideeeeedddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkddooodkkkkkkkkkkkkkdddooodkkkkkkkkkkkkmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppaccccccccccccmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmmlllmjjjjjjjjjjjjmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppaccccccccccccmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmmlllmjjjjjjjjjjjjmi
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppaccccccccccccmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaalgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 qrrrrrqssssqqqrrrrrqsssqqqrrrqssssqqqrqssssssqqqrqssssqqqrqsssssssssqqqrqsssssssssssssqqqrqssssssqqqrrrqssssqqqrqsssssssqqqrqssssqqqrqssssqqqqqqqqqqqqqqqqqqqqqq
 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 --

@@ -1,26 +1,26 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ fib ──────────────────────────────────────────────────────────────────────────────────────── 3-4 of 39 ╮
-│ Inventory   devices           ┃││ show  summarize  unique  top                                                                           │
-│             endpoints         ┃││ --limit 2                                                                                              │
-│             attachments       │││ device  vrf      prefix        kind    function     next_hops                         provenance       │
-│             edge-interfaces   │││ leaf1   default  192.0.2.3/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16-16 │
-│             neighbours        │││ leaf1   default  192.0.2.4/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18-18 │
-│             fabric-connections│││                                                                                                        │
-│             interfaces        │││                                                                                                        │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ fib ────────────────────────────────────────────────────────────────────────────────────── 3-4 of 39 ╮
+│ Inventory   devices             ┃││ show  summarize  unique  top                                                                         │
+│             endpoints           ┃││ --limit 2                                                                                            │
+│             attachments         │││ device  vrf      prefix        kind    function     next_hops                         provenance     │
+│             edge-interfaces     │││ leaf1   default  192.0.2.3/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16- │
+│             neighbours          │││ leaf1   default  192.0.2.4/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18- │
+│             fabric-connections  │││                                                                                                      │
+│             interfaces          │││                                                                                                      │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjji
-gdkkkkkkkkkdddddddddddddddddddddlgimnnnnmmjjjjjjjjjmmjjjjjjmmjjjmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimooooooooommmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimhhhhhhmmhhhmmmmmmhhhhhhmmmmmmmmhhhhmmmmhhhhhhhhmmmmmhhhhhhhhhmmmmmmmmmmmmmmmmmmmmmmmmmhhhhhhhhhhmmmmmmmi
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggideeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaami
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-ggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjji
+gdkkkkkkkkkdddddddddddddddddddddddlgimnnnnmmjjjjjjjjjmmjjjjjjmmjjjmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimooooooooommmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimhhhhhhmmhhhmmmmmmhhhhhhmmmmmmmmhhhhmmmmhhhhhhhhmmmmmhhhhhhhhhmmmmmmmmmmmmmmmmmmmmmmmmmhhhhhhhhhhmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggideeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaami
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 pqqqqqprrrrpppqqqqqprrrpppqqqprrrrpppqprrrrrrpppqprrrrpppqprrrrrrrrrpppqprrrrrrrrrrrrrpppqprrrrrrpppqqqprrrrpppqprrrrrrrpppqprrrrpppqprrrrpp
 pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
 --

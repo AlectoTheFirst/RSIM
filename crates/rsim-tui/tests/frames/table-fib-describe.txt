@@ -1,34 +1,34 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ fib ───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ Inventory   devices           ┃││ show  summarize  unique  top  describe                                                                 │
-│             endpoints         ┃││ column      type    semantic     unit               refers_to           description                    │
-│             attachments       ┃││ device      text    device       ╱╱╱ not available  devices.device      Device                         │
-│             edge-interfaces   ┃││ vrf         text    vrf          ╱╱╱ not available  ╱╱╱ not available   VRF                            │
-│             neighbours        ┃││ prefix      prefix  prefix       ╱╱╱ not available  ╱╱╱ not available   Prefix                         │
-│             fabric-connections┃││ kind        text    route_kind   ╱╱╱ not available  ╱╱╱ not available   Route kind                     │
-│             interfaces        │││ function    text    function     ╱╱╱ not available  functions.function  Route lookup function          │
-│ Forwarding  functions         │││ next_hops   list    next_hop     ╱╱╱ not available  ╱╱╱ not available   Next hops                      │
-│             fib               │││ provenance  list    source_span  ╱╱╱ not available  ╱╱╱ not available   Source spans                   │
-│             routes            │││                                                                                                        │
-│             links             │││                                                                                                        │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top  describe                                                               │
+│             endpoints           ┃││ column      type    semantic     unit               refers_to           description                  │
+│             attachments         ┃││ device      text    device       ╱╱╱ not available  devices.device      Device                       │
+│             edge-interfaces     ┃││ vrf         text    vrf          ╱╱╱ not available  ╱╱╱ not available   VRF                          │
+│             neighbours          ┃││ prefix      prefix  prefix       ╱╱╱ not available  ╱╱╱ not available   Prefix                       │
+│             fabric-connections  ┃││ kind        text    route_kind   ╱╱╱ not available  ╱╱╱ not available   Route kind                   │
+│             interfaces          │││ function    text    function     ╱╱╱ not available  functions.function  Route lookup function        │
+│ Forwarding  functions           │││ next_hops   list    next_hop     ╱╱╱ not available  ╱╱╱ not available   Next hops                    │
+│             fib                 │││ provenance  list    source_span  ╱╱╱ not available  ╱╱╱ not available   Source spans                 │
+│             routes              │││                                                                                                      │
+│             links               │││                                                                                                      │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjdddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllmmmllnnnnnnnnllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllllllhhhhllllhhhhhhhhlllllhhhhlllllllllllllllhhhhhhhhhlllllllllllhhhhhhhhhhhlllllllllllllllllllli
-glllllllllllllllllllllllllllllllkgideeeeeedddddddddddddddddddddddddddooodjjjjjjjjjjjjjddddddddddddddddddddddddddddddddddddddddddddddddddddli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllkgillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-ggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllmmmllnnnnnnnnllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllllllhhhhllllhhhhhhhhlllllhhhhlllllllllllllllhhhhhhhhhlllllllllllhhhhhhhhhhhlllllllllllllllllli
+glllllllllllllllllllllllllllllllllkgideeeeeedddddddddddddddddddddddddddooodjjjjjjjjjjjjjddddddddddddddddddddddddddddddddddddddddddddddddddli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllkgillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 qrrrrrqssssqqqrrrrrqsssqqqrrrqssssqqqrqssssssqqqrqssssqqqrqsssssssssqqqrqsssssssssssssqqqrqssssssqqqrrrqssssqqqrqsssssssqqqrqssssqqqrqssssqq
 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 --

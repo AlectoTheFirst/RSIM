@@ -1,30 +1,30 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ fib ───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ Inventory   devices           ┃││ show  summarize  unique  top  lpm                                                                      │
-│             endpoints         ┃││ device  vrf     prefix       kind       function     next_hops       provenance                        │
-│             attachments       ┃││ leaf1   tenant  10.1.0.0/24  connected  leaf1/route  eth9            leaf1.conf:11-11                  │
-│             edge-interfaces   ┃││ leaf2   tenant  10.1.0.0/24  static     leaf2/route  192.0.2.1@nve1  leaf2.conf:13-13                  │
-│             neighbours        │││ leaf3   tenant  10.1.0.0/24  static     leaf3/route  192.0.2.1@nve1  leaf3.conf:13-13                  │
-│             fabric-connections│││ leaf4   tenant  10.1.0.0/24  static     leaf4/route  192.0.2.1@nve1  leaf4.conf:13-13                  │
-│             interfaces        │││                                                                                                        │
-│ Forwarding  functions         │││                                                                                                        │
-│             fib               │││                                                                                                        │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ──────────────────────────╮╭ fib ─────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Inventory   devices             ┃││ show  summarize  unique  top  lpm                                                                    │
+│             endpoints           ┃││ device  vrf     prefix       kind       function     next_hops       provenance                      │
+│             attachments         ┃││ leaf1   tenant  10.1.0.0/24  connected  leaf1/route  eth9            leaf1.conf:11-11                │
+│             edge-interfaces     ┃││ leaf2   tenant  10.1.0.0/24  static     leaf2/route  192.0.2.1@nve1  leaf2.conf:13-13                │
+│             neighbours          │││ leaf3   tenant  10.1.0.0/24  static     leaf3/route  192.0.2.1@nve1  leaf3.conf:13-13                │
+│             fabric-connections  │││ leaf4   tenant  10.1.0.0/24  static     leaf4/route  192.0.2.1@nve1  leaf4.conf:13-13                │
+│             interfaces          │││                                                                                                      │
+│ Forwarding  functions           │││                                                                                                      │
+│             fib                 │││                                                                                                      │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
-gdjjjjjjjjjdddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllmmmllnnnlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhlllllhhhhhhlllllllhhhhlllllllhhhhhhhhlllllhhhhhhhhhlllllllhhhhhhhhhhlllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllkgideeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-ggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+ghhhhhhhhgggggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddddddddddddkgilmmmmllmmmmmmmmmllmmmmmmllmmmllnnnlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhlllllhhhhhhlllllllhhhhlllllllhhhhhhhhlllllhhhhhhhhhlllllllhhhhhhhhhhlllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllkgideeeeedddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 opppppoqqqqooopppppoqqqooopppoqqqqooopoqqqqqqooopoqqqqooopoqqqqqqqqqooopoqqqqqqqqqqqqqooopoqqqqqqooopppoqqqqooopoqqqqqqqooopoqqqqooopoqqqqoo
 oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 --

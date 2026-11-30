@@ -1,5 +1,5 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                    http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ────────────────────────╮╭ Table ─────────────────────────────────────────────────────────────────────────────╮
+╭ Tables ──────────────────────────╮╭ Table ───────────────────────────────────────────────────────────────────────────╮
 │ Inventor╭ Command ─────────────────────────────────────────────────────────────────────────────────────────╮         │
 │         │ :s                                                                                               │         │
 │         │──────────────────────────────────────────────────────────────────────────────────────────────────│         │
@@ -7,20 +7,20 @@
 │         │ search                                                                                           │         │
 │         │ set                                                                                              │         │
 │         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
-│ Forwarding  functions         ┃││                                                                                    │
-│             fib               ┃││                                                                                    │
-│             routes            ┃││                                                                                    │
-│             links             ┃││                                                                                    │
-│ Layer 2     mac               ┃││                                                                                    │
-│             arp               │││                                                                                    │
-│ Routing     rib-guard         │││                                                                                    │
-│             ospf-guard        │││                                                                                    │
-╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
+│ Forwarding  functions           ┃││                                                                                  │
+│             fib                 ┃││                                                                                  │
+│             routes              ┃││                                                                                  │
+│             links               ┃││                                                                                  │
+│ Layer 2     mac                 ┃││                                                                                  │
+│             arp                 │││                                                                                  │
+│ Routing     rib-guard           │││                                                                                  │
+│             ospf-guard          │││                                                                                  │
+╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                                                
                                                                                                                         
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhhgggggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gdiiiiiiiijhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkg
 gaaaaaaaaajklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
 gkkkkkkkkkjggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjkkkkkkkkkg
@@ -28,14 +28,14 @@ gaaaaaaaaajkmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 gkkkkkkkkkjkmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
 gaaaaaaaaajkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
 gkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkg
-gaccccccccccaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkknggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkknggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gacccccccaaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gacccccccaaaaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaccccccccccaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkknggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkknggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gacccccccaaaaaaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 opppppoqqqooopppoqqqqqqqqooopppppppoqqqqqqqooopppoqqqqqqoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
