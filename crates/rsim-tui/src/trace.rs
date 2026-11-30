@@ -522,7 +522,7 @@ impl App {
             area
         };
         let n = q.path_rows().len();
-        let list_h = (n.min(usize::from(PATH_ROWS)) as u16 + 5)
+        let list_h = (n.min(usize::from(PATH_ROWS)) as u16 + 4)
             .min(left.height / 2)
             .max(5_u16.min(left.height));
         let top_area = Rect::new(left.x, left.y, left.width, list_h);
@@ -540,22 +540,14 @@ impl App {
         let inner = block.inner(top_area);
         block.render(top_area, buf);
         let mut list_top = q.list_top;
-        if inner.height >= 3 && inner.width >= 4 {
-            put(
-                buf,
-                inner.x + 1,
-                inner.y,
-                inner.right() - 1,
-                &q.command(),
-                Style::new().fg(t.parameter),
-            );
+        if inner.height >= 2 && inner.width >= 4 {
             let outcomes = q.outcomes();
             let bars_w = if outcomes.len() > 1 && inner.width >= 80 {
                 BARS_W
             } else {
                 0
             };
-            let body = Rect::new(inner.x, inner.y + 1, inner.width - bars_w, inner.height - 1);
+            let body = Rect::new(inner.x, inner.y, inner.width - bars_w, inner.height);
             if bars_w > 0 {
                 let bars = Rect::new(inner.right() - bars_w, body.y, bars_w, body.height);
                 draw_bars(buf, bars, &outcomes, q.outcome.as_deref(), &t);

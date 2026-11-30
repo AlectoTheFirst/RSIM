@@ -10,17 +10,17 @@
 │                                           ⡔⠁        ⠑⡄                                           │
 │                                   ╭────────╮      ╭────────╮                                     │
 │                                   │◉spine1 │      │◉spine2 │                                     │
-│                                   ╰────────╯⢄⡀    ╰────────╯                                     │
-│                                     ⢀⠎   ⠈⢆  ⠈⣑⠦⢖⡉  ⢀⠎   ⠈⢆                                      │
-│                                    ⡠⠃     ⣀⠧⡒⠉   ⠈⠑⡢⢇⡀     ⠣⡀                                    │
-│                                   ⡔⠁  ⣀⠤⠒⠉  ⠑⡄    ⡔⠁ ⠈⠑⠢⢄⡀  ⠑⡄                                   │
-│                            ╭───────╮⠒⠉     ╭───────╮     ⠈⠑╭───────╮                             │
-│                            │ leaf2 │       │ leaf3 │       │ leaf4 │                             │
-│                            ╰───────╯       ╰───────╯       ╰───────╯                             │
-│                                    ⠈⠢⢄                                                           │
-│                                       ⠑⠢⡀                                                        │
+│                                   ╰────────╯⢄⡀    ╰────────╯           ╭────────────────────────╮│
+│                                     ⢀⠎   ⠈⢆  ⠈⣑⠦⢖⡉  ⢀⠎   ⠈⢆            │        ████████        ││
+│                                    ⡠⠃     ⣀⠧⡒⠉   ⠈⠑⡢⢇⡀     ⠣⡀          │▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀││
+│                                   ⡔⠁  ⣀⠤⠒⠉  ⠑⡄    ⡔⠁ ⠈⠑⠢⢄⡀  ⠑⡄         │         ▀▀▀▀▀▀         ││
+│                            ╭───────╮⠒⠉     ╭───────╮     ⠈⠑╭───────╮   │     ██████  ██████     ││
+│                            │ leaf2 │       │ leaf3 │       │ leaf4 │   │ ▄▄▄▄▄▄  ▄▄▄▄▄▄  ▄▄▄▄▄▄ ││
+│                            ╰───────╯       ╰───────╯       ╰───────╯   │▄▀▀▀▀▀▀▄▄▀▀▀▀▀▀▄▄▀▀▀▀▀▀▄││
+│                                    ⠈⠢⢄                                 │         ██████         ││
+│                                       ⠑⠢⡀                              ╰────────────────────────╯│
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   p pause   . next   , previous   Esc back   : command   ? keys   q quit                
+ Enter open   n neighbours   p pause   . next   , previous   Esc back   : command   ? keys   q quit 
                                                                      8 of 38 ────────────────────── 
 --
 aabacccccaadedffffffffdaabaccccccaaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -35,18 +35,18 @@ giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiiiiiijjiiiiiiiiiiiiiiiiiiiiiiiii
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiiiiiiiijjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggggggggggiiiiiiggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigliiiiiiigiiiiiigliiiiiiigiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggggggggggmmiiiiggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiiimmiimjjjjiimmiiimmiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiiiiijjjjiiimmmmmiiiiimmiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiijjjjiimmiiiimmimmmmmiimmiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkjjiiiiikkkkkkkkkiiiiimmkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiikiiiiiiikiiiiiiikimmmmmikiiiiiiikimmmmmikiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkiiiiiiikkkkkkkkkiiiiiiikkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggggggggggmmiiiiggggggggggiiiiiiiiiiikkkkkkkkkkkkkkkkkkkkkkkkkkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiiimmiimjjjjiimmiiimmiiiiiiiiiiiiknnnnnnnnoooooooonnnnnnnnkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiiiiijjjjiiimmmmmiiiiimmiiiiiiiiiikgggggggggppppppgggggggggkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjiijjjjiimmiiiimmimmmmmiimmiiiiiiiiiknnnnnnnnnmmmmmmnnnnnnnnnkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkjjiiiiikkkkkkkkkiiiiimmkkkkkkkkkiiiknnnnnoooooonnoooooonnnnnkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiikiiiiiiikiiiiiiikimmmmmikiiiiiiikimmmmmikiiiknmmmmmmnnmmmmmmnnmmmmmmnkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkiiiiiiikkkkkkkkkiiiiiiikkkkkkkkkiiikgqqqqqqggqqqqqqggqqqqqqgkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiknnnnnnnnnoooooonnnnnnnnnkg
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkkkkkkkkkkg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-nooooonppppnnnonpppppnnnonppppnnnonppppppppnnnooonppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnn
-nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnppppppppqqqqrrrrrrrrrrrrrrrrrrn
+rsssssrttttrrrsrttttttttttrrrsrtttttrrrsrttttrrrsrttttttttrrrsssrttttrrrsrtttttttrrrsrttttrrrsrttttr
+rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrttttttttuuuuvvvvvvvvvvvvvvvvvvr
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
@@ -61,8 +61,12 @@ j fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
 k fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 l fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
 m fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
-q fg=Rgb(53, 101, 224) bg=Rgb(15, 19, 24) modifier=NONE
-r fg=Rgb(42, 50, 61) bg=Rgb(15, 19, 24) modifier=NONE
+n fg=Reset bg=Rgb(22, 27, 34) modifier=NONE
+o fg=Rgb(154, 164, 176) bg=Rgb(154, 164, 176) modifier=NONE
+p fg=Rgb(53, 101, 224) bg=Rgb(154, 164, 176) modifier=NONE
+q fg=Rgb(154, 164, 176) bg=Rgb(53, 101, 224) modifier=NONE
+r fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+s fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+t fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+u fg=Rgb(53, 101, 224) bg=Rgb(15, 19, 24) modifier=NONE
+v fg=Rgb(42, 50, 61) bg=Rgb(15, 19, 24) modifier=NONE

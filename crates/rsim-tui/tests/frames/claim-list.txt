@@ -1,12 +1,12 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                    http://127.0.0.1:8787  builtin.leaf-spine   
 ╭ Claims ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ Claim              Description                                       Scopes                                          │
-│ link-speed-duplex  Same speed and duplex on both link ends           twin, devices, query                            │
-│ path-mtu           Same MTU on both link ends, at least the minimum  twin, devices, query                            │
-│ no-unknown         No Unknown branch                                 query                                           │
-│ bgp-peers-up       BGP neighbours established                        twin, devices, query                            │
-│ bgp-peers-agree    BGP peerings agree                                twin, devices, query                            │
-│ rib-fib-agree      Computed routes agree with the collected routes   twin, devices                                   │
+│ Claim              Result  Description                                       Scopes                                  │
+│ link-speed-duplex          Same speed and duplex on both link ends           twin, devices, query                    │
+│ path-mtu                   Same MTU on both link ends, at least the minimum  twin, devices, query                    │
+│ no-unknown                 No Unknown branch                                 query                                   │
+│ bgp-peers-up               BGP neighbours established                        twin, devices, query                    │
+│ bgp-peers-agree            BGP peerings agree                                twin, devices, query                    │
+│ rib-fib-agree              Computed routes agree with the collected routes   twin, devices                           │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
@@ -17,13 +17,13 @@
 --
 aabacccccaaabaccccccccaaabaccccccaadedffffffdaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gihhhhhiiiiiiiiiiiiiihhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gddddddddddddddddddddjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdddddddddddjjjjjjjjjjjjjjjjjjjjdddddddddddddddddddddddddddig
-gaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccccccccccccccccccccccccccccccaaccccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaig
-giiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaig
-giiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaacccccccccccccccccccccccccccccccccccccccccccccccaaacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaig
+gihhhhhiiiiiiiiiiiiiihhhhhhiihhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gddddddddddddddddddddddddddddjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjdddddddddddjjjjjjjjjjjjjjjjjjjjdddddddddddddddddddig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccccccccccccccccccccccccccccccaaccccccccccccccccccccaaaaaaaaaaaaaaaaaaaig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccaaaaaaaaaaaaaaaaaaaig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccccccccccccccccccccccccccccccaaacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig

@@ -1,23 +1,23 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
 ╭ Tables ───────────────╭ Keys ───────────────────────────────────────────╮────────────────────────╮
-│ devices             De│ Key              View     Action                │                        │
-│ functions           Ne│ Up Down          all      move                 ┃│                        │
-│ endpoints           En│ PageUp PageDown  all      move by 10           ┃│                        │
-│ attachments         At│ Home End         all      first and last       ┃│                        │
-│ edge-interfaces     Ed│ 1 to 5           all      tabs                 ┃│                        │
-│ fib                 Fo│ T                all      tables               ┃│                        │
-│ rib-guard           RI│ w                all      twins                ┃│                        │
-│ ospf-guard          OS│ L                all      load newest          ┃│                        │
-│ coverage            Un│ :                all      command              ┃│                        │
-│ neighbours          Ex│ ?                all      keys                 ┃│                        │
-│ fabric-connections  Fa│ q                all      quit                 ┃│                        │
-│ bgp-sessions        BG│ Enter            tables   open                 ┃│                        │
-│ sdwan-paths         SD│ f                tables   filter               ┃│                        │
-│ interfaces          In│ /                tables   search               ┃│                        │
-│ routes              Co│ Esc              tables   clear filter         ┃│                        │
-│ mac                 MA│ Enter            table    open                 ┃│                        │
-│ arp                 AR│ Space            table    row                  ┃│                        │
-│ links               Li│ Tab              table    next form            ┃│                        │
+│ Inventory   devices   │ Key              View     Action                │                        │
+│             endpoints │ Up Down          all      move                 ┃│                        │
+│             attachment│ PageUp PageDown  all      move by 10           ┃│                        │
+│             edge-inter│ Home End         all      first and last       ┃│                        │
+│             neighbours│ 1 to 5           all      tabs                 ┃│                        │
+│             fabric-con│ T                all      tables               ┃│                        │
+│             interfaces│ w                all      twins                ┃│                        │
+│ Forwarding  functions │ L                all      load newest          ┃│                        │
+│             fib       │ :                all      command              ┃│                        │
+│             routes    │ ?                all      keys                 ┃│                        │
+│             links     │ q                all      quit                 ┃│                        │
+│ Layer 2     mac       │ Enter            tables   open                 ┃│                        │
+│             arp       │ f                tables   filter               ┃│                        │
+│ Routing     rib-guard │ /                tables   search               ┃│                        │
+│             ospf-guard│ Esc              tables   clear filter         ┃│                        │
+│             bgp-sessio│ Enter            table    open                 ┃│                        │
+│             sdwan-path│ Space            table    row                  ┃│                        │
+│ Coverage    coverage  │ Tab              table    next form            ┃│                        │
 │                       │ Shift Tab        table    previous form        ┃│                        │
 │                       │ Left Right       table    column               ┃│                        │
 │                       │ f                table    filter               ││                        │
@@ -40,43 +40,43 @@
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhgggggggggggggggghhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gdddddddddddddddddddddiigjhhhjjjjjjjjjjjjjjhhhhjjjjjhhhhhhjjjjjjjjjjjjjjjjgdddddddddddddddddddddddjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkkkkkkkjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkkkkkkkkkkkjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkkkkkkkkjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkkjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkjjjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkkkkkjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkjjjjjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkjjjjjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkkkjjjjjjjjjjjjjjlllllljjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjllgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gaaaaaaaaaaaaaaaaaaaaaccgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgaaaaaaaaaaaaaaaaaaaaaaajg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkkkkkjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkkkkkkjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjmgjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllljjjjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkkkkkkkkkjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gjjjjjjjjjjjjjjjjjjjjjjjgjkjjjjjjjjjjjjjjjjllllljjjjjjjjjjjjjjjjjjjjjjjjjngjjjjjjjjjjjjjjjjjjjjjjjjg
-gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhhgggggggggggggggghhhhhhggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjdddddddddddddgkhhhkkkkkkkkkkkkkkhhhhkkkkkhhhhhhkkkkkkkkkkkkkkkkgkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaagklllllllkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllllllllllllkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaagkllllllllkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgkllllllkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaagklkkkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gaccccccccccaaaaaaaaaaaagklkkkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaagklkkkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gacccccccaaaaaaaaaaaaaaagklllllkkkkkkkkkkkkmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gacccccccaaaaaaaaaaaaaaagklkkkkkkkkkkkkkkkkmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllkkkkkkkkkkkkkkmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaagklllllkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gaccccccccaaaaaaaaaaaaaagklllkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllllllkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgkllllllllllkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkngkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllkkkkkkkkkkkkkkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklllllllllkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gkkkkkkkkkkkkkkkkkkkkkkkgklkkkkkkkkkkkkkkkkmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkigkkkkkkkkkkkkkkkkkkkkkkkki
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiii
 opppppppoqqqqqqooopppoqqqqqooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 --
@@ -88,12 +88,12 @@ e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
 f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
 g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
-l fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-m fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+i fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+m fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
 o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
 p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
 q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

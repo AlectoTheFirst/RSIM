@@ -26,7 +26,7 @@ pub const BAR: usize = 20;
 pub(crate) const GAP: u16 = 2;
 
 /// The width of the sidebar of the table groups.
-pub const SIDEBAR_W: u16 = 34;
+pub const SIDEBAR_W: u16 = 36;
 
 /// The keys of all views: the key, the view and the action name.
 pub const KEY_LIST: &[(&str, &str, &str)] = &[

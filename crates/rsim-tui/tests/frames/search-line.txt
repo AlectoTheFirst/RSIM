@@ -1,28 +1,28 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ Tables ──────────────────────────────────────────────────────────────────────────────────────────╮
-│ ╭ Command ─────────────────────────────────────────────────────────────────────────────────────╮┃│
-│ │ :search leaf1                                                                                │┃│
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯││
-│ attachments         Attachment records                                                          ││
-│ edge-interfaces     Edge interfaces                                                             ││
-│ fib                 Forwarding table                                                            ││
-│ rib-guard           RIB guard                                                                   ││
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ───────────────────────╮╭ Table ──────────────────────────────────────────────────────────╮
+│ ╭ Command ─────────────────────────────────────────────────────────────────────────────────────╮ │
+│ │ :search leaf1                                                                                │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│             edge-interfaces  │││                                                                 │
+│             neighbours       │││                                                                 │
+│             fabric-connection│││                                                                 │
+│             interfaces       │││                                                                 │
+╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                            
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhhggggggggggggggggggggggggghhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gdihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijg
-gaiklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkijg
-gkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
-gaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
-gkkkkkkkkkkkkkkkkkkkkkmmmmmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
-gaaaaaaaaaaaaaaaaaaaaaccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
-gkkkkkkkkkkkkkkkkkkkkkmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
+gaijkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjijg
+gjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiijg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjgggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-nooooonpppnnnooonppppppppnnnooooooonpppppppnnnooonppppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+lmmmmmlnnnlllmmmlnnnnnnnnlllmmmmmmmlnnnnnnnlllmmmlnnnnnnllllllllllllllllllllllllllllllllllllllllllll
+llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
@@ -33,10 +33,8 @@ f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
 g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
 i fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-j fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
-m fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

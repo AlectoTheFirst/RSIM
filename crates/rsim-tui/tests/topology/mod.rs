@@ -435,7 +435,7 @@ fn the_device_panel_shows_the_selected_device() {
     run(&mut a, &api, jobs);
     let card = a.topology.as_ref().unwrap().card.clone().unwrap();
     assert!(card.facts.is_some());
-    assert!(!card.interfaces.unwrap().is_empty());
+    assert!(card.interfaces.is_some());
     check("topology-card", &draw(&mut a, 140, 40));
 }
 

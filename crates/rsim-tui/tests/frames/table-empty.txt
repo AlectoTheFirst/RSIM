@@ -1,28 +1,28 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
-╭ mac ─────────────────────────────────────────────────────────────────────────────────────────────╮
-│ show  summarize  unique  top                                                                     │
-│ device  vlan  mac  port  kind  host  ip  peer_device  peer_interface  bridge_domain  provenance  │
-│ no rows                                                                                          │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ───────────────────────╮╭ mac ────────────────────────────────────────────────────────────╮
+│ Inventory   devices          ┃││ show  summarize  unique  top                                    │
+│             endpoints        ┃││ device  vlan  mac  port  kind  host  ip  peer_device  peer_inte │
+│             attachments      │││ no rows                                                         │
+│             edge-interfaces  │││                                                                 │
+│             neighbours       │││                                                                 │
+│             fabric-connection│││                                                                 │
+│             interfaces       │││                                                                 │
+╰───────────────────────────────╯╰─────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gijjjjiikkkkkkkkkiikkkkkkiikkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gihhhhhhiihhhhiihhhiihhhhiihhhhiihhhhiihhiihhhhhhhhhhhiihhhhhhhhhhhhhhiihhhhhhhhhhhhhiihhhhhhhhhhiig
-gikkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-lmmmmmlnnnnlllmmmmmlnnnlllmmmlnnnnlllmlnnnnnnlllmlnnnnlllmlnnnnnnnnnlllmlnnnnnnnnnnnnnlllmlnnnnnnlll
-llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ghhhhhhhhggggggggggggggggggggggggihhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+gdjjjjjjjjjddddddddddddddddddddkgilmmmmllnnnnnnnnnllnnnnnnllnnnlllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilhhhhhhllhhhhllhhhllhhhhllhhhhllhhhhllhhllhhhhhhhhhhhllhhhhhhhhhli
+gllllllllllllllllllllllllllllllggilnnnnnnnllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
+opppppoqqqqooopppppoqqqooopppoqqqqooopoqqqqqqooopoqqqqooopoqqqqqqqqqooopoqqqqqqqqqqqqqooopoqqqqqqooo
+oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
@@ -30,11 +30,14 @@ c fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
 d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
 e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
 f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
-g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-j fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
-k fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-m fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-n fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+i fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+j fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+k fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD | UNDERLINED
+n fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

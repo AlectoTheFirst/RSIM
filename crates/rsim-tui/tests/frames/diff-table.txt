@@ -2,10 +2,10 @@
 ╭ devices ───────────────────────────────────────────────────────────────────────────────────────────────────────────────── against snapshot-2026-11-22-140512 ╮
 │ devices diff --columns device,vendor,platform,os_version,serial,management_address,collected_at,store_device                                                 │
 │ 0 added  3 removed  0 changed                                                                                                                                │
-│ Change   device  vendor  platform           os_version         serial             management_address  collected_at          store_device                     │
-│ removed  ap1     unifi   U6-FAKE            6.6.77.15402       ╱╱╱ not available  198.51.100.12       1970-01-01T00:00:00Z  site1                            │
-│ removed  gw1     unifi   ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available   1970-01-01T00:00:00Z  site1                            │
-│ removed  sw1     unifi   USW-FAKE-8         7.1.26.15869       FAKESW0001         198.51.100.11       1970-01-01T00:00:00Z  site1                            │
+│ Change  device  vendor  platform           os_version         serial             management_address  collected_at          store_device                      │
+│ -       ap1     unifi   U6-FAKE            6.6.77.15402       ╱╱╱ not available  198.51.100.12       1970-01-01T00:00:00Z  site1                             │
+│ -       gw1     unifi   ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not available   1970-01-01T00:00:00Z  site1                             │
+│ -       sw1     unifi   USW-FAKE-8         7.1.26.15869       FAKESW0001         198.51.100.11       1970-01-01T00:00:00Z  site1                             │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
 │                                                                                                                                                              │
@@ -23,10 +23,10 @@ aabacccccaaabaccccccccaaabaccccccaaabaccccccaadedfffffffdaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
 gjiiiiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
-gjhhhhhhjjjhhhhhhjjhhhhhhjjhhhhhhhhjjjjjjjjjjjhhhhhhhhhhjjjjjjjjjhhhhhhjjjjjjjjjjjjjhhhhhhhhhhhhhhhhhhjjhhhhhhhhhhhhjjjjjjjjjjhhhhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjg
-gdlllllllddddddddddddddddddddddddddddddddddddddddddddddddddddddddmmmmmmmmmmmmmmmmmddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddjg
-gannnnnnnaaaaaaaaaaaaaaaaaaoooooooooooooooooaaoooooooooooooooooaaoooooooooooooooooaaoooooooooooooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaajg
-gjpppppppjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
+gjhhhhhhjjhhhhhhjjhhhhhhjjhhhhhhhhjjjjjjjjjjjhhhhhhhhhhjjjjjjjjjhhhhhhjjjjjjjjjjjjjhhhhhhhhhhhhhhhhhhjjhhhhhhhhhhhhjjjjjjjjjjhhhhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjg
+gdldddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddmmmmmmmmmmmmmmmmmdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddjg
+ganaaaaaaaaaaaaaaaaaaaaaaaoooooooooooooooooaaoooooooooooooooooaaoooooooooooooooooaaoooooooooooooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaajg
+gjpjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg
 gjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjg

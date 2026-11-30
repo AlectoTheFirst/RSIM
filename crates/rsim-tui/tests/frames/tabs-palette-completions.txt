@@ -1,44 +1,44 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                    http://127.0.0.1:8787  builtin.leaf-spine   
-╭ Tables ──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ devices ╭ Command ─────────────────────────────────────────────────────────────────────────────────────────╮        ┃│
-│ function│ :s                                                                                               │        ┃│
-│ endpoint│──────────────────────────────────────────────────────────────────────────────────────────────────│        ┃│
-│ attachme│ sdwan-paths                                                                                      │        ┃│
-│ edge-int│ search                                                                                           │        ┃│
-│ fib     │ set                                                                                              │        ┃│
-│ rib-guar╰──────────────────────────────────────────────────────────────────────────────────────────────────╯        ┃│
-│ ospf-guard          OSPF database guard                                                                             ┃│
-│ coverage            Unhandled config stanzas                                                                        ┃│
-│ neighbours          External neighbours                                                                             ┃│
-│ fabric-connections  Fabric connections                                                                              ┃│
-│ bgp-sessions        BGP peers                                                                                       ┃│
-│ sdwan-paths         SD-WAN paths                                                                                    ││
-│ interfaces          Interfaces                                                                                      ││
-│ routes              Collected routes                                                                                ││
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Tables ────────────────────────╮╭ Table ─────────────────────────────────────────────────────────────────────────────╮
+│ Inventor╭ Command ─────────────────────────────────────────────────────────────────────────────────────────╮         │
+│         │ :s                                                                                               │         │
+│         │──────────────────────────────────────────────────────────────────────────────────────────────────│         │
+│         │ sdwan-paths                                                                                      │         │
+│         │ search                                                                                           │         │
+│         │ set                                                                                              │         │
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│ Forwarding  functions         ┃││                                                                                    │
+│             fib               ┃││                                                                                    │
+│             routes            ┃││                                                                                    │
+│             links             ┃││                                                                                    │
+│ Layer 2     mac               ┃││                                                                                    │
+│             arp               │││                                                                                    │
+│ Routing     rib-guard         │││                                                                                    │
+│             ospf-guard        │││                                                                                    │
+╰────────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                                                
                                                                                                                         
 --
 aabacccccaaabaccccccccaadedffffffdaabaccccccaaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-ghhhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gdddddddddihhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiddddddddjg
-gaaaaaaaaaiklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkiaaaaaaaajg
-gkkkkkkkkkiggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggikkkkkkkkjg
-gaaaaaaaaaikmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkiaaaaaaaajg
-gkkkkkkkkkikmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkikkkkkkkkjg
-gaaaaaaaaaikmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkiaaaaaaaajg
-gkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkjg
-gaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaajg
-gkkkkkkkkkkkkkkkkkkkkkmmmmmmmmmmmmmmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjg
-gaaaaaaaaaaaaaaaaaaaaacccccccccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaajg
-gkkkkkkkkkkkkkkkkkkkkkmmmmmmmmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjg
-gaaaaaaaaaaaaaaaaaaaaacccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaajg
-gkkkkkkkkkkkkkkkkkkkkkmmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
-gaaaaaaaaaaaaaaaaaaaaaccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagg
-gkkkkkkkkkkkkkkkkkkkkkmmmmmmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgg
+ghhhhhhhhgggggggggggggggggggggggggghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gdiiiiiiiijhhhhhhhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkg
+gaaaaaaaaajklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
+gkkkkkkkkkjggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjkkkkkkkkkg
+gaaaaaaaaajkmmmmmmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
+gkkkkkkkkkjkmmmmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
+gaaaaaaaaajkmmmkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjkkkkkkkkkg
+gkkkkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkkkkg
+gaccccccccccaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkknggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkknggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gacccccccaaaaaaaaaaaaaaaaaaaaaaanggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gacccccccaaaaaaaaaaaaaaaaaaaaaaagggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-nooooonpppnnnooonppppppppnnnooooooonpppppppnnnooonppppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+opppppoqqqooopppoqqqqqqqqooopppppppoqqqqqqqooopppoqqqqqqoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
@@ -48,11 +48,12 @@ e fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
 f fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
 g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-i fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-j fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+i fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+j fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
 k fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
 l fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
 m fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-o fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-p fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+n fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

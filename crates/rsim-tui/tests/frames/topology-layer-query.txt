@@ -16,7 +16,7 @@
 │                                    │ r2 │⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤│ r3 │                                     │
 │                                    ╰────╯             ╰────╯                                     │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   p replay   . next   , previous   Esc back   : command   ? keys   q quit               
+ Enter open   n neighbours   p replay   . next   , previous   Esc back   : command   ? keys   q quit
                                                                                                     
 --
 aabacccccaadedffffffffdaabaccccccaaabaccccccaaabacccccccaaaaaaaaaaaccccccccccccccccccccccccccaaggggg
@@ -37,7 +37,7 @@ hjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkjjjjjjjjjjjjjkkkkkkjjjjjjjjjjjjjjjjjj
 hjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkjjjjklllllllllllllkjjjjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkkkjjjjjjjjjjjjjkkkkkkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-nooooonppppnnnonppppppnnnonppppnnnonppppppppnnnooonppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnn
+nooooonppppnnnonppppppppppnnnonppppppnnnonppppnnnonppppppppnnnooonppppnnnonpppppppnnnonppppnnnonpppp
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE

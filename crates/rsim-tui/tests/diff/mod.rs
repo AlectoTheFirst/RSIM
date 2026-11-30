@@ -10,6 +10,7 @@ use rsim_contract::table::RowChange;
 use rsim_tui::app::{FADE_MS, POLL, Screen};
 use rsim_tui::client::Transport;
 use rsim_tui::diff::DiffOf;
+use rsim_tui::frame::Tab;
 
 use crate::common::*;
 
@@ -118,6 +119,7 @@ fn the_difference_of_a_query_and_of_a_claim_against_the_previous_snapshot() {
     assert_eq!(a.screen, Screen::Query);
     press_run(&mut a, &api, KeyCode::Esc);
     assert!(a.form.open);
+    a.select_tab(Tab::Tables);
 
     command(&mut a, &api, "claim run path-mtu");
     press_run(&mut a, &api, KeyCode::Char('d'));
