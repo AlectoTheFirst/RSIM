@@ -122,11 +122,12 @@ pub enum Item {
     Recent,
 }
 
-/// The popup list of a field: the value and the text of each line.
+/// The popup list of a field: the value and the text of each line, and the
+/// selected line. A completion list opens with no selected line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Popup {
     pub items: Vec<(String, String)>,
-    pub selected: usize,
+    pub selected: Option<usize>,
 }
 
 /// A query of the session.
@@ -457,15 +458,19 @@ impl App {
         if let Some(p) = &mut f.popup {
             match code {
                 KeyCode::Up => {
-                    p.selected = p.selected.saturating_sub(1);
+                    p.selected = p.selected.and_then(|k| k.checked_sub(1));
                     return Some(Vec::new());
                 }
                 KeyCode::Down => {
-                    p.selected = (p.selected + 1).min(p.items.len().saturating_sub(1));
+                    let last = p.items.len().saturating_sub(1);
+                    p.selected = Some(p.selected.map_or(0, |k| (k + 1).min(last)));
                     return Some(Vec::new());
                 }
-                KeyCode::Enter | KeyCode::Tab => {
-                    let value = p.items.get(p.selected).map(|(v, _)| v.clone());
+                KeyCode::Enter if p.selected.is_some() => {
+                    let value = p
+                        .selected
+                        .and_then(|k| p.items.get(k))
+                        .map(|(v, _)| v.clone());
                     f.popup = None;
                     if let (Item::Field(i), Some(v)) = (f.item, value) {
                         f.cursors[i] = v.chars().count();
@@ -477,6 +482,7 @@ impl App {
                     f.popup = None;
                     return Some(Vec::new());
                 }
+                KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => f.popup = None,
                 _ => {}
             }
         }
@@ -514,7 +520,7 @@ impl App {
                         .iter()
                         .map(|o| (o.to_string(), o.to_string()))
                         .collect(),
-                    selected,
+                    selected: Some(selected),
                 });
                 Some(Vec::new())
             }
@@ -707,7 +713,10 @@ impl App {
                 }
             })
             .collect();
-        self.form.popup = (!items.is_empty()).then_some(Popup { items, selected: 0 });
+        self.form.popup = (!items.is_empty()).then_some(Popup {
+            items,
+            selected: None,
+        });
         Vec::new()
     }
 
@@ -715,7 +724,7 @@ impl App {
     pub(crate) fn form_keys(&self) -> Vec<(&'static str, &'static str)> {
         let f = &self.form;
         let mut k = vec![("Tab", "next field")];
-        if f.popup.is_some() {
+        if f.popup.as_ref().is_some_and(|p| p.selected.is_some()) {
             k.push(("Enter", "take"));
         } else {
             match f.item {
@@ -1026,6 +1035,7 @@ impl App {
         block.render(r, buf);
         let top = p
             .selected
+            .unwrap_or(0)
             .saturating_sub(usize::from(inner.height).saturating_sub(1));
         for (k, (_, label)) in p
             .items
@@ -1035,7 +1045,7 @@ impl App {
             .take(usize::from(inner.height))
         {
             let yy = inner.y + (k - top) as u16;
-            let style = if k == p.selected {
+            let style = if Some(k) == p.selected {
                 Style::new().bg(t.selected).fg(t.ink)
             } else {
                 Style::new().bg(t.surface).fg(t.ink)
