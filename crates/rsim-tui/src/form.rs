@@ -746,7 +746,7 @@ impl App {
     /// Draws the open form in `area` and the Recent panel at its right.
     pub(crate) fn draw_form(&mut self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
-        let recent_w = if area.width >= 110 {
+        let recent_w = if area.width >= 110 && !self.recent.is_empty() {
             area.width - 76
         } else {
             0
@@ -810,7 +810,7 @@ impl App {
                     put(buf, inner.x + 1, y, right, FIELDS[i].label, label_style(on));
                     let vx = inner.x + 1 + LABEL_W;
                     let (text, empty) = self.form.shown(i);
-                    let bad = self.form.invalid(i);
+                    let bad = self.form.invalid(i).filter(|_| !on || self.form.tried);
                     let fg = if empty { t.ink_muted } else { t.ink };
                     let bg = if on { t.raise } else { t.surface };
                     let vw = VALUE_W.min(right.saturating_sub(vx));
@@ -1018,7 +1018,10 @@ impl App {
         }
         let r = Rect::new(x, y, w, h);
         Clear.render(r, buf);
-        let block = self.block("", true);
+        let block = ratatui::widgets::Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::new().fg(t.action))
+            .style(Style::new().bg(t.surface).fg(t.ink));
         let inner = block.inner(r);
         block.render(r, buf);
         let top = p
