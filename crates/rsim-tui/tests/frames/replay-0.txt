@@ -10,20 +10,20 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device  Function           Kind           Outcome  Reason                                                                      │
-│ ◉   0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9                                                        ┃│
-│ ●   1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant                                               ┃│
-│ ●   2     leaf1   leaf1/route                       forward  10.2.0.0/24 in VRF tenant via 192.0.2.2 on nve1                            ┃│
-│ ●   3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2, VRF tenant                    ┃│
-│ ●╮  4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.2/32 in VRF default via 172.16.1.2 on eth1                         ││
-│ ●   5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1                                                 ││
-│ ●   6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1                                            ││
-│ ●   7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1                                                       ││
-│ ●   8     spine1  spine1/vrf                        forward  interface eth1 in VRF default                                              ││
-│ ●   9     spine1  spine1/route                      forward  192.0.2.2/32 in VRF default via 172.16.1.5 on eth2                         ││
-│ ●   10    spine1  spine1/nexthop                    forward  172.16.1.5, leaf2 on eth2                                                  ││
-│ ●   11    spine1  spine1/out/eth2                   forward  leave on eth2 to leaf2/in/eth1                                             ││
-│ ●   12    leaf2   leaf2/in/eth1                     forward  enter leaf2 on eth1                                                        ││
+│ 10.1.0.10  leaf1  spine1  leaf2  host2    Step  Device  Function           Kind           Outcome  Reason                                │
+│ ◆─────────▶◉                              0     leaf1   leaf1/in/eth9                     forward  enter leaf1 on eth9                  ┃│
+│            ●                              1     leaf1   leaf1/vrf                         forward  interface eth9 in VRF tenant         ┃│
+│            ●                              2     leaf1   leaf1/route                       forward  10.2.0.0/24 in VRF tenant via 192.0.2┃│
+│            ●                              3     leaf1   leaf1/vxlan-encap  encapsulation  forward  VXLAN VNI 50001 from 192.0.2.1 to 192┃│
+│            ●╮                             4     leaf1   leaf1/route        choice 1 of 2  forward  192.0.2.2/32 in VRF default via 172.1││
+│            ●                              5     leaf1   leaf1/nexthop                     forward  172.16.1.2, spine1 on eth1           ││
+│            ●                              6     leaf1   leaf1/out/eth1                    forward  leave on eth1 to spine1/in/eth1      ││
+│            ╰─────▶●                       7     spine1  spine1/in/eth1                    forward  enter spine1 on eth1                 ││
+│                   ●                       8     spine1  spine1/vrf                        forward  interface eth1 in VRF default        ││
+│                   ●                       9     spine1  spine1/route                      forward  192.0.2.2/32 in VRF default via 172.1││
+│                   ●                       10    spine1  spine1/nexthop                    forward  172.16.1.5, leaf2 on eth2            ││
+│                   ●                       11    spine1  spine1/out/eth2                   forward  leave on eth2 to leaf2/in/eth1       ││
+│                   ╰──────▶●               12    leaf2   leaf2/in/eth1                     forward  enter leaf2 on eth1                  ││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter step   Tab region   p pause   . next   , previous   Esc back   : command   ? keys   q quit                                           
  http://127.0.0.1:8787  builtin.leaf-spine                                                                                                  
@@ -41,20 +41,20 @@ ahhhhiiihhhjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 nbbbbbbbbnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
-ncccccbbbbccbbbbbbccbbbbbbbbcccccccccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccn
-neooeepeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeepppppppeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeqn
-nhmmhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhqn
-ncsscctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccqn
-nhmmhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhqn
-ncsscctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccan
-nhmmhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
-ncsscctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccan
-nhmmhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
-ncsscctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccan
-nhmmhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
-ncssccttcccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccan
-nhmmhhrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
-ncssccttcccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccan
+ncbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccbbbbccbbbbbbccbbbbbbbbcccccccccccbbbbcccccccccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccn
+nefffffffffffoeeeeeeeeeeeeeeeeeeeeeeeeeeeeeepeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeepppppppeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeqn
+nhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhqn
+nccccccccccccscccccccccccccccccccccccccccccctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccqn
+nhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhqn
+nccccccccccccssccccccccccccccccccccccccccccctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccan
+nhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
+nccccccccccccscccccccccccccccccccccccccccccctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccan
+nhhhhhhhhhhhhmmmmmmmmhhhhhhhhhhhhhhhhhhhhhhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
+ncccccccccccccccccccsccccccccccccccccccccccctccccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccan
+nhhhhhhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
+ncccccccccccccccccccscccccccccccccccccccccccttcccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccan
+nhhhhhhhhhhhhhhhhhhhmhhhhhhhhhhhhhhhhhhhhhhhrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhrrrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhan
+ncccccccccccccccccccssssssssscccccccccccccccttcccccccccccccccccccccccccccccccccccccccccccccctttttttcccccccccccccccccccccccccccccccccccccccan
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 uvvvvvuwwwwuuuvvvuwwwwwwuuuvuwwwwwuuuvuwwwwuuuvuwwwwwwwwuuuvvvuwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh

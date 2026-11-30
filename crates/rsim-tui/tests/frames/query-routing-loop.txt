@@ -5,23 +5,23 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device  Function     Outcome  Reason                                                                                           │
-│ ●   0     r1      r1/in/eth0   forward  enter r1 on eth0                                                                                 │
-│ ●   1     r1      r1/vrf       forward  interface eth0 in VRF default                                                                    │
-│ ●   2     r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.12.2 on eth1                                                 │
-│ ●   3     r1      r1/nexthop   forward  10.0.12.2, peer on eth1                                                                          │
-│ ●   4     r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1                                                                      │
-│ ●   5     r2      r2/in/eth1   forward  enter r2 on eth1                                                                                 │
-│ ●   6     r2      r2/vrf       forward  interface eth1 in VRF default                                                                    │
-│ ●   7     r2      r2/route     forward  10.9.0.0/16 in VRF default via 10.0.12.1 on eth1                                                 │
-│ ●   8     r2      r2/nexthop   forward  10.0.12.1, peer on eth1                                                                          │
-│ ●   9     r2      r2/out/eth1  forward  leave on eth1 to r1/in/eth1                                                                      │
-│ ●   10    r1      r1/in/eth1   forward  enter r1 on eth1                                                                                 │
-│ ●   11    r1      r1/vrf       forward  interface eth1 in VRF default                                                                    │
-│ ●   12    r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.12.2 on eth1                                                 │
-│ ●   13    r1      r1/nexthop   forward  10.0.12.2, peer on eth1                                                                          │
-│ ●   14    r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1                                                                      │
-│ ●   15    r2      r2/in/eth1   forward  enter r2 on eth1                                                                                 │
+│ 10.1.0.10  r1   r2     Step  Device  Function     Outcome  Reason                                                                        │
+│ ◆─────────▶●           0     r1      r1/in/eth0   forward  enter r1 on eth0                                                              │
+│            ●           1     r1      r1/vrf       forward  interface eth0 in VRF default                                                 │
+│            ●           2     r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.12.2 on eth1                              │
+│            ●           3     r1      r1/nexthop   forward  10.0.12.2, peer on eth1                                                       │
+│            ●           4     r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1                                                   │
+│            ╰───▶●      5     r2      r2/in/eth1   forward  enter r2 on eth1                                                              │
+│                 ●      6     r2      r2/vrf       forward  interface eth1 in VRF default                                                 │
+│                 ●      7     r2      r2/route     forward  10.9.0.0/16 in VRF default via 10.0.12.1 on eth1                              │
+│                 ●      8     r2      r2/nexthop   forward  10.0.12.1, peer on eth1                                                       │
+│                 ●      9     r2      r2/out/eth1  forward  leave on eth1 to r1/in/eth1                                                   │
+│            ●◀───╯      10    r1      r1/in/eth1   forward  enter r1 on eth1                                                              │
+│            ●           11    r1      r1/vrf       forward  interface eth1 in VRF default                                                 │
+│            ●           12    r1      r1/route     forward  10.9.0.0/16 in VRF default via 10.0.12.2 on eth1                              │
+│            ●           13    r1      r1/nexthop   forward  10.0.12.2, peer on eth1                                                       │
+│            ●           14    r1      r1/out/eth1  forward  leave on eth1 to r2/in/eth1                                                   │
+│            ╰───▶●      15    r2      r2/in/eth1   forward  enter r2 on eth1                                                              │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -46,23 +46,23 @@ aeeefeeeeeggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 hbbbbbbbbhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-hcccccbbbbccbbbbbbccbbbbbbbbcccccbbbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-heffeeieeeeeeeeeeeeeeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnncccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnncccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
-hcmmccnncccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hcbbbbbbbbbbbbbbbbbbcccccbbbbccbbbbbbccbbbbbbbbcccccbbbbbbbccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+heffffffffffffeeeeeeeeeeeieeeeeeeeeeeeeeeeeeeeeeeeeeiiiiiiieeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeech
+hjjjjjjjjjjjjkjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hccccccccccccmcccccccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjkjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hccccccccccccmcccccccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjkkkkkkjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hcccccccccccccccccmccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjjjjjjkjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hcccccccccccccccccmccccccnccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjjjjjjkjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hccccccccccccmmmmmmccccccnncccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hccccccccccccmcccccccccccnncccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
+hccccccccccccmcccccccccccnncccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
+hjjjjjjjjjjjjkkkkkkjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
 hcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch

@@ -194,6 +194,15 @@ impl QueryView {
         Some((fwd, reply))
     }
 
+    /// The verdict of the forward path or of the reply path of the
+    /// selected row.
+    pub fn leg_verdict(&self, reply: bool) -> String {
+        self.legs()
+            .and_then(|(f, r)| if reply { r } else { Some(f) })
+            .map(|p| p.verdict.clone())
+            .unwrap_or_default()
+    }
+
     /// The hop of a row of the hop list, with true for a step of the reply.
     pub fn hop_at(&self, row: usize) -> Option<(&Hop, bool)> {
         let (fwd, reply) = self.legs()?;

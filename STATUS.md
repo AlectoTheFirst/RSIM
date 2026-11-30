@@ -69,9 +69,9 @@ Complete:
 - the container images, the compose file, the Helm chart and the CI image build
 - part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations
 - part T2a of `rsim-tui`: the route `GET /v1/twins/{twin}/search`, `tables::search`, the MCP tool `search` and the command `rsim <twin> search <text>`
-- part T3 of `rsim-tui`: the history and the completion of the command line, the commands `path` and `set`, the path list, the hop list with the reply, the step panel with the source lines, the packet replay on the hop list, and the part table of a set query
+- part T3 of `rsim-tui`: the history and the completion of the command line, the commands `path` and `set`, the path list, the hop list with the ladder and the reply, the step panel with the source lines, the packet replay on the hop list, and the part table of a set query
 - part T4 of `rsim-tui`: the claim catalog and the claim view on the twin, the devices and a query, the difference of a table, a query and a claim against the previous snapshot with the fade of the changed rows, and the link-down layers `down` and `up`
-- part T5 of `rsim-tui`: the topology view of a scope and of the paths of a query, with the Braille lines on the canvas, the device cards, the links that are down in the link-down layers, the limit of 300 devices with the device field, the packet replay on the map and the move of the view with the mouse
+- part T5 of `rsim-tui`: the topology view of a scope and of the paths of a query with their source, their ends and the neighbours of their devices, with the Braille lines on the canvas, the device cards, the links that are down in the link-down layers, the limit of 300 devices with the device field, the packet replay on the map and the move of the view with the mouse
 - part T2b of `rsim-tui`: the search view with `/` in the table list and the command `search <text>`, the table of a filter of a group, and the row of a group in its table
 
 The Cargo workspace has 17 crates. The other crates of section 3 of the brief come with their steps.

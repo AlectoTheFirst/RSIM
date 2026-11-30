@@ -14,6 +14,7 @@ pub mod command;
 pub mod diff;
 pub mod env;
 pub mod export;
+pub mod ladder;
 pub mod layout;
 pub mod line;
 pub mod map;

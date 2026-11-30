@@ -5,25 +5,25 @@
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│     Step  Device  Function                Outcome    Reason                                                                              │
-│ ●   0     r1      r1/in/Ethernet1/3       forward    enter r1 on Ethernet1/3                                                            ┃│
-│ ●   1     r1      r1/vrf                  forward    interface Ethernet1/3 in VRF default                                               ┃│
-│ ●   2     r1      r1/session-lookup       forward    no session, new                                                                    ┃│
-│ ●   3     r1      r1/dnat                 forward    not translated, destination NAT r1:nat:outside default action                      ┃│
-│ ●   4     r1      r1/route                forward    203.0.113.64/26 (ospf) in VRF default via 198.51.100.6 on Ethernet1/2              ┃│
-│ ●   5     r1      r1/snat                 forward    not translated, source NAT r1:nat:inside default action                            ┃│
-│ ●   6     r1      r1/session-commit       forward    not translated, no session                                                         ┃│
-│ ●   7     r1      r1/nexthop              forward    198.51.100.6, 00:00:5e:00:53:31 on Ethernet1/2                                     ┃│
-│ ●   8     r1      r1/out/Ethernet1/2      forward    leave on Ethernet1/2 to r3/handoff/Ethernet1/1, link speed not known               ┃│
-│ ●   9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/in/Ethernet1/1                                                      ┃│
-│ ●   10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethernet1/1                                                            ┃│
-│ ●   11    r3      r3/vrf                  forward    interface Ethernet1/1 in VRF default                                               ││
-│ ●   12    r3      r3/session-lookup       forward    no session, new                                                                    ││
-│ ●   13    r3      r3/dnat                 forward    not translated, destination NAT r3:nat:outside default action                      ││
-│ ●   14    r3      r3/route                forward    203.0.113.64/26 (ospf) in VRF default via 198.51.100.9 on Ethernet1/2              ││
-│ ●   15    r3      r3/snat                 forward    not translated, source NAT r3:nat:inside default action                            ││
-│ ●   16    r3      r3/session-commit       forward    not translated, no session                                                         ││
-│ ●   17    r3      r3/nexthop              forward    198.51.100.9, 00:00:5e:00:53:22 on Ethernet1/2                                     ││
+│ 203.0.113.10  r1   r3   r2     Step  Device  Function                Outcome    Reason                                                   │
+│ ◆────────────▶●                0     r1      r1/in/Ethernet1/3       forward    enter r1 on Ethernet1/3                                 ┃│
+│               ●                1     r1      r1/vrf                  forward    interface Ethernet1/3 in VRF default                    ┃│
+│               ●                2     r1      r1/session-lookup       forward    no session, new                                         ┃│
+│               ●                3     r1      r1/dnat                 forward    not translated, destination NAT r1:nat:outside default a┃│
+│               ●                4     r1      r1/route                forward    203.0.113.64/26 (ospf) in VRF default via 198.51.100.6 o┃│
+│               ●                5     r1      r1/snat                 forward    not translated, source NAT r1:nat:inside default action ┃│
+│               ●                6     r1      r1/session-commit       forward    not translated, no session                              ┃│
+│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00:00:5e:00:53:31 on Ethernet1/2          ┃│
+│               ●                8     r1      r1/out/Ethernet1/2      forward    leave on Ethernet1/2 to r3/handoff/Ethernet1/1, link spe┃│
+│               ╰───▶●           9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/in/Ethernet1/1                           ┃│
+│                    ●           10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethernet1/1                                 ┃│
+│                    ●           11    r3      r3/vrf                  forward    interface Ethernet1/1 in VRF default                    ││
+│                    ●           12    r3      r3/session-lookup       forward    no session, new                                         ││
+│                    ●           13    r3      r3/dnat                 forward    not translated, destination NAT r3:nat:outside default a││
+│                    ●           14    r3      r3/route                forward    203.0.113.64/26 (ospf) in VRF default via 198.51.100.9 o││
+│                    ●           15    r3      r3/snat                 forward    not translated, source NAT r3:nat:inside default action ││
+│                    ●           16    r3      r3/session-commit       forward    not translated, no session                              ││
+│                    ●           17    r3      r3/nexthop              forward    198.51.100.9, 00:00:5e:00:53:22 on Ethernet1/2          ││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
  http://127.0.0.1:8787  store  snapshot-2026-11-22-140512  snapshot-2026-11-22-140512~~5a31311a94bc                                         
@@ -36,25 +36,25 @@ aeeefeeeeegggggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 hbbbbbbbbhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-hcccccbbbbccbbbbbbccbbbbbbbbccccccccccccccccbbbbbbbccccbbbbbbcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccch
-heffeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeih
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcmmccncccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcmmccncccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcmmccncccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcmmccncccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjkkjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcmmccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
-hcmmccnnccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
-hcmmccnnccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
-hcmmccnnccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
-hjkkjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
+hcbbbbbbbbbbbbbbbbbbbbbbbbbbcccccbbbbccbbbbbbccbbbbbbbbccccccccccccccccbbbbbbbccccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccch
+hefffffffffffffffeeeeeeeeeeeeeeeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeih
+hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
+hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
+hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
+hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
+hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
+hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
+hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
+hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
+hjjjjjjjjjjjjjjjkkkkkkjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
+hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
+hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
+hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
+hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
+hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
+hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
+hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
+hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
 opppppoqqqqooopppoqqqqqqooopoqqqqqqooopppoqqqqooopoqqqqqqqooopoqqqqooopoqqqqoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
 jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjlllllllllllllllllllllllllljjrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj

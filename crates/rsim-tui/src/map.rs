@@ -116,13 +116,13 @@ fn link_style(kind: LinkKind, t: &Theme) -> (Color, bool) {
 }
 
 /// Draws a card at the cell `(x, y)` of the screen, with the cells outside
-/// `clip_to` left out.
+/// `clip_to` left out. The label of a `muted` card is `ink-muted`.
 fn draw_card(
     buf: &mut Buffer,
     clip_to: Rect,
     (x, y): (i32, i32),
     c: &Card,
-    (selected, marked): (bool, bool),
+    (selected, marked, muted): (bool, bool, bool),
     t: &Theme,
 ) {
     let (Ok(w), Ok(h)) = (u16::try_from(c.w), u16::try_from(CARD_H)) else {
@@ -148,7 +148,8 @@ fn draw_card(
             s.fg(t.action_ink).add_modifier(Modifier::BOLD),
         );
     }
-    put(&mut tmp, 2, 1, w - 1, &c.label, s.fg(t.ink));
+    let ink = if muted { t.ink_muted } else { t.ink };
+    put(&mut tmp, 2, 1, w - 1, &c.label, s.fg(ink));
     for dy in 0..h {
         for dx in 0..w {
             let sx = x + i32::from(dx);
@@ -239,11 +240,25 @@ impl App {
             (Source::Query, Some(q)) => q.replay_devices(),
             _ => BTreeSet::new(),
         };
+        let on_paths: Option<BTreeSet<&str>> = v
+            .paths
+            .as_ref()
+            .map(|g| g.nodes.iter().map(|n| n.id.as_str()).collect());
         let focused = self.focus == Focus::Main;
         for (i, c) in l.cards.iter().enumerate() {
             let at = (i32::from(inner.x) + c.x - px, i32::from(inner.y) + c.y - py);
             let selected = focused && v.selected == Some(i);
-            draw_card(buf, inner, at, c, (selected, marks.contains(&c.id)), &t);
+            let muted = on_paths
+                .as_ref()
+                .is_some_and(|p| !p.contains(c.id.as_str()));
+            draw_card(
+                buf,
+                inner,
+                at,
+                c,
+                (selected, marks.contains(&c.id), muted),
+                &t,
+            );
         }
     }
 }
