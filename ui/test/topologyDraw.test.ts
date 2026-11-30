@@ -9,6 +9,7 @@ import {
   countBox,
   devicePickParams,
   devicePicks,
+  endpointItems,
   endpointRowsOf,
   exportParams,
   openView,
@@ -163,6 +164,20 @@ describe("the requests", () => {
       { host: "host-a", address: "192.0.2.10", interface: "Ethernet1/1" },
       { host: null, address: "192.0.2.11", interface: null },
     ]);
+  });
+
+  it("puts a head before each run of endpoints of one interface", () => {
+    const a = { host: "host-a", address: "192.0.2.10", interface: "Ethernet1/1" };
+    const b = { host: "host-b", address: "192.0.2.11", interface: "Ethernet1/1" };
+    const c = { host: "host-c", address: "192.0.2.12", interface: null };
+    expect(endpointItems([a, b, c])).toEqual([
+      { kind: "interface", interface: "Ethernet1/1" },
+      { kind: "endpoint", row: a },
+      { kind: "endpoint", row: b },
+      { kind: "interface", interface: null },
+      { kind: "endpoint", row: c },
+    ]);
+    expect(endpointItems([])).toEqual([]);
   });
 
   it("exports the scope of the map", () => {

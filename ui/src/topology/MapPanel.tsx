@@ -7,7 +7,7 @@ import { Panel } from "../page/Panel";
 import { VirtualRows } from "../page/VirtualRows";
 import { utcText } from "../page/frame";
 import { SIZE } from "../theme";
-import { type EndpointRow, FACT_LABELS, type PanelLink, endpointRowsOf, panelLinks, speedOf } from "./draw";
+import { type EndpointRow, FACT_LABELS, type PanelLink, endpointItems, endpointRowsOf, panelLinks, speedOf } from "./draw";
 import { type Layer, type MapGraph, deviceId, groupId, isTwinDevice } from "./graph";
 import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryPoint } from "./select";
 
@@ -15,9 +15,6 @@ import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryP
 const PAGE = 100;
 
 const NOT_KNOWN = "not known";
-
-/** The width in `ch` of the hatch mark and its gap before a "not known" text. */
-const HATCH_CH = 4;
 
 function Value(props: { v: string | null; title?: string | null }) {
   return props.v === null ? <HatchText title={props.title ?? undefined}>{NOT_KNOWN}</HatchText> : <span class="t-value">{props.v}</span>;
@@ -120,24 +117,13 @@ interface Page {
   busy: boolean;
 }
 
-/** The width in `ch` of each column of the endpoints: the longest value or head, with a hatched value as long as its mark and text. */
-function endpointWidths(rows: EndpointRow[]): Record<string, string> {
-  const width = (head: string, values: (string | null)[]) =>
-    `${Math.max(head.length, ...values.map((v) => (v === null ? NOT_KNOWN.length + HATCH_CH : v.length))) + 1}ch`;
-  return {
-    "--endpoint-host": width("host", rows.map((r) => r.host)),
-    "--endpoint-address": width("address", rows.map((r) => r.address)),
-    "--endpoint-interface": width("interface", rows.map((r) => r.interface)),
-  };
-}
-
 function Endpoints(props: { twin: string; device: string }) {
   const [page, setPage] = useState<Page>({ device: "", rows: [], cursor: null, busy: false });
   const [current, setCurrent] = useState<number | null>(null);
 
   const load = (device: string, cursor: string | null, rows: EndpointRow[]) => {
     setPage({ device, rows, cursor, busy: true });
-    tableRows(props.twin, "attachments", { ...endpointsParams(device, PAGE, cursor), columns: "host,address,interface", sort: "host,address" })
+    tableRows(props.twin, "attachments", { ...endpointsParams(device, PAGE, cursor), columns: "host,address,interface", sort: "interface,host,address" })
       .then((t) => setPage((p) => (p.device === device ? { device, rows: [...rows, ...endpointRowsOf(t)], cursor: t.next_cursor ?? null, busy: false } : p)))
       .catch(() => setPage((p) => (p.device === device ? { ...p, cursor: null, busy: false } : p)));
   };
@@ -148,7 +134,7 @@ function Endpoints(props: { twin: string; device: string }) {
   }, [props.twin, props.device]);
 
   const rows = page.device === props.device ? page.rows : [];
-  const widths = endpointWidths(rows);
+  const items = endpointItems(rows);
   return (
     <section class="map-section fill">
       <h3 class="t-section">Endpoints</h3>
@@ -156,7 +142,7 @@ function Endpoints(props: { twin: string; device: string }) {
         id="map-endpoints"
         label="Endpoints"
         class="map-list map-endpoints"
-        count={rows.length}
+        count={items.length}
         estimate={SIZE.button}
         current={current}
         onCurrent={setCurrent}
@@ -164,19 +150,22 @@ function Endpoints(props: { twin: string; device: string }) {
         onEnd={page.cursor && !page.busy ? () => load(page.device, page.cursor, page.rows) : undefined}
         headHeight={SIZE.button}
         head={
-          <div class="map-row map-endpoint head" style={widths}>
+          <div class="map-row map-endpoint head">
             <span class="t-label">host</span>
             <span class="t-label">address</span>
-            <span class="t-label">interface</span>
           </div>
         }
         row={(i) => {
-          const r = rows[i]!;
-          return (
-            <div class="map-row map-endpoint" style={widths}>
-              <Value v={r.host} />
-              <Value v={r.address} />
-              <Value v={r.interface} />
+          const item = items[i]!;
+          return item.kind === "interface" ? (
+            <div class="map-row map-endpoint-group">
+              <span class="t-label">interface</span>
+              <Value v={item.interface} />
+            </div>
+          ) : (
+            <div class="map-row map-endpoint">
+              <Value v={item.row.host} />
+              <Value v={item.row.address} />
             </div>
           );
         }}

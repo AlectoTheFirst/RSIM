@@ -299,21 +299,13 @@
   overflow-wrap: anywhere;
 }
 
-.map-endpoints > .vrows-head,
-.map-endpoints > .vrow {
-  width: max-content;
-  min-width: 100%;
-}
-
 .map-row.map-endpoint {
-  grid-template-columns: var(--endpoint-host) var(--endpoint-address) var(--endpoint-interface);
-  font-family: var(--value-family);
-  font-size: var(--value-size);
-  white-space: nowrap;
+  grid-template-columns: minmax(0, 1fr) max-content;
 }
 
-.map-row.map-endpoint > * {
-  overflow-wrap: normal;
+.map-row.map-endpoint-group {
+  grid-template-columns: max-content minmax(0, 1fr);
+  background: var(--raise);
 }
 
 .map-endpoints > .vrow + .vrow {

@@ -198,6 +198,19 @@ export function endpointRowsOf(t: { columns: string[]; rows: unknown[][] }): End
   return t.rows.map((r) => ({ host: h < 0 ? null : text(r[h]), address: a < 0 ? null : text(r[a]), interface: i < 0 ? null : text(r[i]) }));
 }
 
+/** One line of the endpoint list: the head of a group of one interface, or an endpoint. */
+export type EndpointItem = { kind: "interface"; interface: string | null } | { kind: "endpoint"; row: EndpointRow };
+
+/** The lines of the endpoint list from rows sorted by interface: a head before each run of rows of one interface. */
+export function endpointItems(rows: EndpointRow[]): EndpointItem[] {
+  const out: EndpointItem[] = [];
+  rows.forEach((row, i) => {
+    if (i === 0 || rows[i - 1]!.interface !== row.interface) out.push({ kind: "interface", interface: row.interface });
+    out.push({ kind: "endpoint", row });
+  });
+  return out;
+}
+
 /** The query parameters of the options of the Device field: the devices whose name starts with the text, `limit` of them. */
 export function devicePickParams(text: string, limit: number): Record<string, string> {
   const p: Record<string, string> = { columns: "device,vendor", sort: "device", limit: String(limit) };
