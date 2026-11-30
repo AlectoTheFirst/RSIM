@@ -195,6 +195,7 @@ impl App {
     pub(crate) fn draw_diff(&mut self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
         let Some(d) = self.diff.clone() else {
+            self.draw_empty(buf, area, "Changes", "no difference");
             return;
         };
         let muted = Style::new().fg(t.ink_muted);

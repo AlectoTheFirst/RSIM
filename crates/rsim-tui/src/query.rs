@@ -535,7 +535,7 @@ impl App {
     /// The keys of the query view.
     pub(crate) fn query_keys(&self) -> Vec<(&'static str, &'static str)> {
         let Some(q) = &self.query else {
-            return vec![("Esc", "back")];
+            return Vec::new();
         };
         let replay = if q.replay.as_ref().is_some_and(|r| r.playing) {
             "pause"
@@ -564,7 +564,6 @@ impl App {
     /// A key of the query view.
     pub(crate) fn query_key(&mut self, code: KeyCode) -> Vec<Job> {
         let Some(q) = &mut self.query else {
-            self.screen = self.query_back;
             return Vec::new();
         };
         match code {

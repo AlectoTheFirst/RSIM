@@ -348,6 +348,8 @@ pub struct Hits {
     pub body_first: usize,
     /// The items of the panel.
     pub panel: Rect,
+    /// The tabs of the top row, in the order of `frame::TABS`.
+    pub tabs: [Rect; 5],
 }
 
 /// The state of the client.
@@ -373,6 +375,8 @@ pub struct App {
     pub claims_top: usize,
     /// The view that `Esc` of the claim catalog goes back to.
     pub claims_back: Screen,
+    /// The last screen of each tab, in the order of `frame::TABS`.
+    pub tab_screens: [Option<Screen>; 5],
     pub claim: Option<ClaimView>,
     pub(crate) claim_gen: u64,
     pub diff: Option<DiffView>,
@@ -449,6 +453,7 @@ impl App {
             claims_selected: 0,
             claims_top: 0,
             claims_back: Screen::Tables,
+            tab_screens: [None; 5],
             claim: None,
             claim_gen: 0,
             diff: None,
@@ -1321,6 +1326,10 @@ impl App {
                 self.edit(LineKind::Command, "");
                 return Vec::new();
             }
+            KeyCode::Char(c @ '1'..='5') => {
+                let i = usize::from(c as u8 - b'1');
+                return self.select_tab(crate::frame::TABS[i].0);
+            }
             KeyCode::Char('T') => {
                 self.screen = Screen::Tables;
                 self.panel = None;
@@ -1772,6 +1781,11 @@ impl App {
             m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
         };
         let (body, first, panel) = (self.hits.body, self.hits.body_first, self.hits.panel);
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(i) = self.hits.tabs.iter().position(|&r| inside(r))
+        {
+            return self.select_tab(crate::frame::TABS[i].0);
+        }
         let code = match m.kind {
             MouseEventKind::ScrollUp => Some(KeyCode::Up),
             MouseEventKind::ScrollDown => Some(KeyCode::Down),

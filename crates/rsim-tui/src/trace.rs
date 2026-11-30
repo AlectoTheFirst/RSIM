@@ -436,6 +436,7 @@ impl App {
     pub(crate) fn draw_query(&mut self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
         let Some(q) = self.query.clone() else {
+            self.draw_empty(buf, area, "Trace", "no query");
             return;
         };
         let panel_w = (area.width / 2)

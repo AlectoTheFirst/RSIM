@@ -452,7 +452,6 @@ impl App {
     /// A key of the difference view.
     pub(crate) fn diff_key(&mut self, code: KeyCode) -> Vec<Job> {
         let Some(d) = &mut self.diff else {
-            self.screen = Screen::Tables;
             return Vec::new();
         };
         let n = d.lines.as_ref().map_or(0, Vec::len);

@@ -7,6 +7,7 @@ mod diff;
 mod layer;
 mod query;
 mod search;
+mod tabs;
 mod topology;
 
 use std::time::Duration;
