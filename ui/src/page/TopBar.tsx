@@ -100,15 +100,12 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
     <MenuButton
       kind="menu"
       label="Account"
+      buttonLabel={`Account of ${u.name}`}
       buttonClass="account"
       button={
         <>
           <span class="account-mark" aria-hidden="true">
             {initials(u.name)}
-          </span>
-          <span class="account-name">
-            <span class="strong">{u.name}</span>
-            <span class="t-label">{u.role}</span>
           </span>
           <Icon name="menu" size={SIZE.iconSmall} />
         </>
@@ -116,6 +113,10 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
     >
       {(close) => (
         <>
+          <span class="account-name">
+            <span class="strong">{u.name}</span>
+            <span class="t-label">{u.role}</span>
+          </span>
           <button
             type="button"
             class="menu-item"

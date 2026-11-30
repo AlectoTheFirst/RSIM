@@ -391,7 +391,8 @@ button.link {
 .topbar {
   flex: none;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  white-space: nowrap;
   align-items: center;
   gap: var(--group-gap) var(--top-bar-gap);
   min-height: var(--top-bar);
@@ -400,8 +401,19 @@ button.link {
   border-bottom: var(--hairline) solid var(--rule);
 }
 
+.topbar > * {
+  flex: none;
+}
+
 .topbar-mark {
   color: var(--ink);
+}
+
+.topbar > .nav {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .nav {
@@ -497,9 +509,11 @@ button.account:hover {
 }
 
 .account-name {
-  display: inline-flex;
+  display: flex;
   flex-direction: column;
   align-items: flex-start;
+  padding: var(--group-gap) var(--button-pad);
+  border-bottom: var(--hairline) solid var(--rule);
   line-height: var(--label-size);
   gap: var(--hairline);
 }
