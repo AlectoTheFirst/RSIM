@@ -1,4 +1,7 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                                            http://127.0.0.1:8787  builtin.leaf-spine   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────╮╭ leaf1/vxlan-encap ───────────────────────────────────────────╮
 │ path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port  ││ step               3                                        ┃│
 │   Path  Outcome  Devices             Place  Reason                                           ││ device             leaf1                                    ┃│
@@ -28,23 +31,23 @@
 │                           ●               13    leaf2   leaf2/vrf                         fo┃││ Packet set                                                  ┃│
 │                           ●               14    leaf2   leaf2/route                       fo┃││ source.mac         ╱╱╱ not known                            ┃│
 │                           ●               15    leaf2   leaf2/vxlan-decap  decapsulation  fo┃││ destination.mac    ╱╱╱ not known                            ┃│
-│                           ●               16    leaf2   leaf2/route                       fo┃││ source.ip          192.0.2.1                                ┃│
-│                           ●               17    leaf2   leaf2/nexthop                     fo┃││ destination.ip     192.0.2.2                                ┃│
-│                           ●─────▶◆        18    leaf2   leaf2/out/eth9                    de┃││ network.transport  udp                                      ┃│
-│ Reply 1.1                                                                                   ┃││ dscp               ╱╱╱ not known                            ┃│
+│                           ●               16    leaf2   leaf2/route                       fo│││ source.ip          192.0.2.1                                ┃│
+│                           ●               17    leaf2   leaf2/nexthop                     fo│││ destination.ip     192.0.2.2                                ┃│
+│                           ●─────▶◆        18    leaf2   leaf2/out/eth9                    de│││ network.transport  udp                                      ┃│
+│ Reply 1.1                                                                                   │││ dscp               ╱╱╱ not known                            ┃│
 │                           ●◀─────◆        0     leaf2   leaf2/in/eth9                     fo│││ ecn                ╱╱╱ not known                            ┃│
-│                           ●               1     leaf2   leaf2/vrf                         fo│││ fragment           unfragmented                             ┃│
-│                           ●               2     leaf2   leaf2/route                       fo│││ source.port        ╱╱╱ not known                            ┃│
-│                           ●               3     leaf2   leaf2/vxlan-encap  encapsulation  fo│││ destination.port   4789                                     ┃│
-│                           ●╮              4     leaf2   leaf2/route        choice 1 of 2  fo│││ encap              vxlan src 192.0.2.1 dst 192.0.2.2 vni 500┃│
-│                           ●               5     leaf2   leaf2/nexthop                     fo│││                    01                                       ┃│
-│                           ●               6     leaf2   leaf2/out/eth1                    fo│││ Source lines                                                ┃│
-│                   ●◀──────╯               7     spine1  spine1/in/eth2                    fo│││ leaf1.conf:60-62                                            ││
+│                           ●               1     leaf2   leaf2/vrf                         fo│││ fragment           unfragmented                             ││
+│                           ●               2     leaf2   leaf2/route                       fo│││ source.port        ╱╱╱ not known                            ││
+│                           ●               3     leaf2   leaf2/vxlan-encap  encapsulation  fo│││ destination.port   4789                                     ││
+│                           ●╮              4     leaf2   leaf2/route        choice 1 of 2  fo│││ encap              vxlan src 192.0.2.1 dst 192.0.2.2 vni 500││
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter step   Tab region   p replay   . next   , previous   Esc back   : command   ? keys   q quit                                                              
                                                                                                                                                                 
 --
 abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 ghhhhhhhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiggikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
 giiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
@@ -74,18 +77,15 @@ tiiiiiiiiiiiiiiiiiiiuuuuuuuuuiiiiiiiiiiiiiiikkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 taaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffltgihhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
 tiiiiiiiiiiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiikkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkltgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
 taaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffltgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-tiiiiiiiiiiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiikkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkltgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-taaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffltgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-tiiiiiiiiiiiiiiiiiiiiiiiiiiiuuuuuuuriiiiiiiikkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirrltgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-tawwwwwwwwwaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaltgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
+tiiiiiiiiiiiiiiiiiiiiiiiiiiiuiiiiiiiiiiiiiiikkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
+taaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
+tiiiiiiiiiiiiiiiiiiiiiiiiiiiuuuuuuuriiiiiiiikkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirrgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
+tawwwwwwwwwaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagtgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
 tiiiiiiiiiiiiiiiiiiiiiiiiiiiqqqqqqqqiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-taaaaaaaaaaaaaaaaaaaaaaaaaaaoaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-tiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-taaaaaaaaaaaaaaaaaaaaaaaaaaaoaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-tiiiiiiiiiiiiiiiiiiiiiiiiiiiqqiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-taaaaaaaaaaaaaaaaaaaaaaaaaaaoaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-tiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgihhhhhhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilg
-taaaaaaaaaaaaaaaaaaaoooooooooaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
+taaaaaaaaaaaaaaaaaaaaaaaaaaaoaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
+tiiiiiiiiiiiiiiiiiiiiiiiiiiiqiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgikkkkkkkkkkkkkkkkkkklllkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
+taaaaaaaaaaaaaaaaaaaaaaaaaaaoaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
+tiiiiiiiiiiiiiiiiiiiiiiiiiiiqqiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkgtgikkkkkkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiigg
 ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzxxxyxzzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx

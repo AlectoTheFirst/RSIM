@@ -57,6 +57,25 @@ impl App {
     /// Draws the claim catalog.
     pub(crate) fn draw_claims(&mut self, buf: &mut Buffer, area: Rect) {
         let t = self.theme;
+        let selected = self
+            .claim_defs
+            .get(self.claims_selected)
+            .map(|d| d.name.clone());
+        let evidence = self
+            .claim
+            .as_ref()
+            .is_some_and(|c| c.out.is_some() && Some(&c.claim) == selected.as_ref());
+        let area = if evidence && area.height >= 20 {
+            let top_h = (self.claim_defs.len() as u16 + 3).min(area.height / 2);
+            let below = Rect::new(area.x, area.y + top_h, area.width, area.height - top_h);
+            let focus = self.focus;
+            self.focus = Focus::Panel;
+            self.draw_claim(buf, below);
+            self.focus = focus;
+            Rect::new(area.x, area.y, area.width, top_h)
+        } else {
+            area
+        };
         let block = self.block("Claims", self.focus == Focus::Main);
         let inner = block.inner(area);
         block.render(area, buf);
@@ -67,8 +86,13 @@ impl App {
             .claim_defs
             .iter()
             .map(|d| {
+                let result = self
+                    .claim_results
+                    .get(&d.name)
+                    .map_or((String::new(), Style::new()), |r| result_cell(*r, &t));
                 Row::Cells(vec![
                     (d.name.clone(), Style::new().fg(t.ink)),
+                    result,
                     (d.description.clone(), Style::new().fg(t.ink_muted)),
                     (d.scopes.join(", "), Style::new().fg(t.ink_muted)),
                 ])
@@ -78,7 +102,7 @@ impl App {
         let top = draw_list(
             buf,
             inner,
-            &["Claim", "Description", "Scopes"],
+            &["Claim", "Result", "Description", "Scopes"],
             &rows,
             Some(self.claims_selected),
             self.claims_top,
@@ -244,9 +268,9 @@ impl App {
             .iter()
             .map(|l| {
                 let change: Cell = match l.change {
-                    Some(RowChange::Added) => ("added".into(), Style::new().fg(t.deliver)),
-                    Some(RowChange::Removed) => ("removed".into(), Style::new().fg(t.drop)),
-                    Some(RowChange::Changed) => ("changed".into(), Style::new().fg(t.ink)),
+                    Some(RowChange::Added) => ("+".into(), Style::new().fg(t.deliver)),
+                    Some(RowChange::Removed) => ("-".into(), Style::new().fg(t.drop)),
+                    Some(RowChange::Changed) => ("~".into(), Style::new().fg(t.action_ink)),
                     None => ("before".into(), muted),
                 };
                 let mut cells = vec![change];

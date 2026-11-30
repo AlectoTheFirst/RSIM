@@ -4,6 +4,7 @@
 //! device, the move of the view and the packet replay on the map.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use ratatui::crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -46,6 +47,10 @@ pub enum Piece {
     /// `GET .../topology` with `around` set to a device of the paths and
     /// `hops=1`.
     Around,
+    /// The row of the selected device in `devices`.
+    DeviceRow,
+    /// The rows of the selected device in `interfaces`.
+    Interfaces,
     /// The link pairs of the table `links` with the link-down layers.
     Links,
 }
@@ -55,6 +60,25 @@ pub enum Piece {
 pub struct Graph {
     pub nodes: Vec<NodeIn>,
     pub links: Vec<(String, String)>,
+}
+
+/// The time from the last change of the selection to the request of the
+/// device panel.
+pub const CARD_WAIT: Duration = Duration::from_millis(200);
+
+/// The most rows of `interfaces` of the device panel.
+pub const CARD_INTERFACES: usize = 100;
+
+/// The device panel: the device, its values of `devices` and its
+/// interfaces with the state and the peer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCard {
+    pub device: String,
+    /// The non-null values of the columns `vendor`, `platform`,
+    /// `os_version` and `management_address`.
+    pub facts: Option<Vec<(String, String)>>,
+    /// The interface, the state, the peer device and the peer interface.
+    pub interfaces: Option<Vec<[String; 4]>>,
 }
 
 /// The state of the topology view.
@@ -83,6 +107,13 @@ pub struct TopologyView {
     /// True if the devices next to the paths make more than `MAX_DRAWN`
     /// devices.
     pub crowded: bool,
+    /// True while the map of a query shows the devices next to the paths.
+    pub neighbours: bool,
+    /// The device panel of the selected device.
+    pub card: Option<DeviceCard>,
+    /// The time since the selection changed, until the request of the
+    /// device panel.
+    pub card_wait: Option<Duration>,
     pub layout: Option<Layout>,
     /// The number of devices of a scope above `MAX_DRAWN`.
     pub too_many: Option<usize>,
@@ -112,6 +143,9 @@ impl TopologyView {
             near: BTreeSet::new(),
             around_left: 0,
             crowded: false,
+            neighbours: true,
+            card: None,
+            card_wait: None,
             layout: None,
             too_many: None,
             selected: None,
@@ -233,6 +267,11 @@ impl TopologyView {
             && let Some(c) = &s.around
         {
             roots.push(c.clone());
+        }
+        if let (false, Some(p)) = (self.neighbours, &self.paths) {
+            let keep: BTreeSet<String> = p.nodes.iter().map(|n| n.id.clone()).collect();
+            nodes.retain(|n| keep.contains(&n.id));
+            links.retain(|(a, b, _)| keep.contains(a) && keep.contains(b));
         }
         let count = nodes
             .iter()
@@ -372,7 +411,126 @@ fn ends(q: &QueryView) -> Graph {
     g
 }
 
+/// The value of a cell of a row of a table answer as a text; empty for a
+/// null value.
+fn cell(columns: &[String], row: &Value, name: &str) -> String {
+    columns
+        .iter()
+        .position(|c| c == name)
+        .and_then(|k| row.get(k))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            v => v.to_string(),
+        })
+        .unwrap_or_default()
+}
+
 impl App {
+    /// Advances the time since the selection of the map changed, and gives
+    /// the requests of the device panel when it reaches `CARD_WAIT`.
+    pub(crate) fn topology_tick(&mut self, dt: Duration) -> Vec<Job> {
+        let Some(v) = &mut self.topology else {
+            return Vec::new();
+        };
+        let Some(t) = &mut v.card_wait else {
+            return Vec::new();
+        };
+        *t += dt;
+        if *t < CARD_WAIT {
+            return Vec::new();
+        }
+        v.card_wait = None;
+        let device = v
+            .layout
+            .as_ref()
+            .zip(v.selected)
+            .and_then(|(l, i)| l.cards.get(i))
+            .and_then(|c| c.device.clone());
+        let Some(device) = device else {
+            v.card = None;
+            return Vec::new();
+        };
+        if v.card.as_ref().is_some_and(|c| c.device == device) {
+            return Vec::new();
+        }
+        v.card = Some(DeviceCard {
+            device: device.clone(),
+            ..DeviceCard::default()
+        });
+        let Some(twin) = self.pinned.clone() else {
+            return Vec::new();
+        };
+        let generation = self.topo_gen;
+        let mut jobs = Vec::new();
+        for (piece, table, limit) in [
+            (Piece::DeviceRow, "devices", 1),
+            (Piece::Interfaces, "interfaces", CARD_INTERFACES),
+        ] {
+            let mut query = self.down();
+            query.push(("device".to_string(), device.clone()));
+            query.push(("limit".to_string(), limit.to_string()));
+            jobs.push(self.json(
+                Want::Topology { generation, piece },
+                format!("/v1/twins/{twin}/tables/{table}/rows"),
+                query,
+            ));
+        }
+        jobs
+    }
+
+    /// Takes the rows of a request of the device panel when the device is
+    /// still the device of the panel.
+    fn card_done(&mut self, piece: Piece, value: &Value) {
+        let Some(card) = self.topology.as_mut().and_then(|v| v.card.as_mut()) else {
+            return;
+        };
+        let columns: Vec<String> = value["columns"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rows = value["rows"].as_array().cloned().unwrap_or_default();
+        if rows
+            .first()
+            .is_some_and(|r| cell(&columns, r, "device") != card.device)
+        {
+            return;
+        }
+        match piece {
+            Piece::DeviceRow => {
+                card.facts = Some(
+                    rows.first()
+                        .map(|r| {
+                            ["vendor", "platform", "os_version", "management_address"]
+                                .iter()
+                                .map(|c| (c.replace('_', " "), cell(&columns, r, c)))
+                                .filter(|(_, v)| !v.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                );
+            }
+            _ => {
+                card.interfaces = Some(
+                    rows.iter()
+                        .map(|r| {
+                            [
+                                cell(&columns, r, "interface"),
+                                cell(&columns, r, "oper_state"),
+                                cell(&columns, r, "peer_device"),
+                                cell(&columns, r, "peer_interface"),
+                            ]
+                        })
+                        .collect(),
+                );
+            }
+        }
+    }
+
     /// The request of the devices of `ids` and their physical links.
     fn twin_job(&mut self, generation: u64, ids: &[String]) -> Job {
         let twin = self.pinned.clone().unwrap_or_default();
@@ -666,6 +824,10 @@ impl App {
                     }
                 }
             }
+            Piece::DeviceRow | Piece::Interfaces => {
+                self.card_done(piece, &value);
+                return Vec::new();
+            }
             Piece::Around => {
                 let out = match serde_json::from_value::<TopologyOut>(value) {
                     Ok(o) => o,
@@ -784,6 +946,12 @@ impl App {
         }
         let mut k = vec![("Enter", "open")];
         if v.source == Source::Query {
+            k.push(("n", "neighbours"));
+        }
+        if matches!(&v.source, Source::Twin(s) if s.around.is_some()) {
+            k.extend([("+", "more hops"), ("-", "fewer hops")]);
+        }
+        if v.source == Source::Query {
             let playing = self
                 .query
                 .as_ref()
@@ -825,6 +993,37 @@ impl App {
                 self.edit(LineKind::Device, "");
                 Vec::new()
             }
+            KeyCode::Char('n') if v.source == Source::Query => {
+                v.neighbours = !v.neighbours;
+                v.selected = None;
+                v.card = None;
+                v.build();
+                Vec::new()
+            }
+            KeyCode::Char('+') | KeyCode::Char('-') => {
+                let Source::Twin(scope) = &v.source else {
+                    return Vec::new();
+                };
+                if scope.around.is_none() {
+                    return Vec::new();
+                }
+                let mut scope = scope.clone();
+                let hops = scope.hops.unwrap_or(1);
+                scope.hops = Some(if code == KeyCode::Char('+') {
+                    hops + 1
+                } else {
+                    hops.saturating_sub(1).max(1)
+                });
+                if scope.hops == Some(hops) {
+                    return Vec::new();
+                }
+                let back = v.back;
+                let jobs = self.open_topology(Source::Twin(scope));
+                if let Some(v) = &mut self.topology {
+                    v.back = back;
+                }
+                jobs
+            }
             KeyCode::Enter => {
                 let device = v
                     .layout
@@ -859,6 +1058,7 @@ impl App {
                     Some(at) => step(at, n, code, 10),
                 });
                 v.show_selected();
+                v.card_wait = Some(Duration::ZERO);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -882,6 +1082,7 @@ impl App {
                 v.drag = Some((m.column, m.row));
                 if let Some(i) = v.card_at(m.column, m.row) {
                     v.selected = Some(i);
+                    v.card_wait = Some(Duration::ZERO);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {

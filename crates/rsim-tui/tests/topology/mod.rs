@@ -10,6 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use rsim_tui::app::{App, Focus, Job, LineKind, Screen};
 use rsim_tui::client::{Api, Reply, Transport};
+use rsim_tui::frame::Tab;
 use rsim_tui::layout::LinkKind;
 use rsim_tui::topology::{MAX_DRAWN, Source};
 use serde_json::{Value, json};
@@ -304,6 +305,7 @@ fn a_scope_of_more_than_300_devices_does_not_draw_and_shows_the_device_field() {
     let mut a = app(false);
     let jobs = a.start();
     run(&mut a, &api, jobs);
+    a.select_tab(Tab::Tables);
     let jobs = a.command("topology");
     run(&mut a, &api, jobs);
     let v = a.topology.as_ref().unwrap();
@@ -359,6 +361,7 @@ fn a_scope_above_the_node_limit_of_the_server_shows_the_device_field() {
     let mut a = app(false);
     let jobs = a.start();
     run(&mut a, &api, jobs);
+    a.select_tab(Tab::Tables);
     let jobs = a.command("topology");
     run(&mut a, &api, jobs);
     assert_eq!(a.error, None);
@@ -420,4 +423,54 @@ fn down_selects_the_cards_in_the_order_of_the_rows() {
     assert_eq!(selected(&a).as_deref(), Some("leaf4"));
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Tables);
+}
+
+#[test]
+fn the_device_panel_shows_the_selected_device() {
+    let (mut a, api) = after(false, "topology");
+    press_run(&mut a, &api, KeyCode::Down);
+    assert!(a.topology.as_ref().unwrap().card.is_none());
+    let jobs = a.tick(Duration::from_millis(250));
+    assert_eq!(jobs.len(), 2);
+    run(&mut a, &api, jobs);
+    let card = a.topology.as_ref().unwrap().card.clone().unwrap();
+    assert!(card.facts.is_some());
+    assert!(!card.interfaces.unwrap().is_empty());
+    check("topology-card", &draw(&mut a, 140, 40));
+}
+
+#[test]
+fn n_turns_the_neighbours_of_the_map_of_a_query_off_and_on() {
+    let (mut a, api) = after(false, PATH);
+    command(&mut a, &api, "topology");
+    let cards = |a: &App| {
+        a.topology
+            .as_ref()
+            .unwrap()
+            .layout
+            .as_ref()
+            .unwrap()
+            .cards
+            .len()
+    };
+    let all = cards(&a);
+    press_run(&mut a, &api, KeyCode::Char('n'));
+    assert_eq!(cards(&a), all - 2);
+    press_run(&mut a, &api, KeyCode::Char('n'));
+    assert_eq!(cards(&a), all);
+}
+
+#[test]
+fn plus_and_minus_change_the_hops_of_a_scope_around_a_device() {
+    let (mut a, api) = after(false, "topology --around leaf1 --hops 1");
+    let hops = |a: &App| match &a.topology.as_ref().unwrap().source {
+        Source::Twin(s) => s.hops,
+        Source::Query => None,
+    };
+    press_run(&mut a, &api, KeyCode::Char('+'));
+    assert_eq!(hops(&a), Some(2));
+    assert!(a.topology.as_ref().unwrap().layout.is_some());
+    press_run(&mut a, &api, KeyCode::Char('-'));
+    press_run(&mut a, &api, KeyCode::Char('-'));
+    assert_eq!(hops(&a), Some(1));
 }

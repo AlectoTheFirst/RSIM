@@ -1,80 +1,83 @@
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes      store  snapshot-2026-11-22-140512  snapshot-2026-11-22-140512~~5a31311a94bc   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ path --ingress r1/Ethernet1/3 --source.ip 203.0.113.10 --destination.ip 203.0.113.74 --network.transport tcp --source.port 40000 --desti │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ path --ingress r1/Ethernet1/3 --source.ip 203.0.113.10 --destination.ip 203.0.113.74 --network.transport tcp --source.port 40000 --desti │
 │   Path  Outcome    Devices   Place  Reason                                                                                               │
 │   1     ╎unknown╎  r1 r3 r2         no link on interface Ethernet1/3                                                                     │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 203.0.113.10  r1   r3   r2     Step  Device  Function                Outcome    Reason                                                   │
-│ ◆────────────▶●                0     r1      r1/in/Ethernet1/3       forward    enter r1 on Ethernet1/3                                 ┃│
-│               ●                1     r1      r1/vrf                  forward    interface Ethernet1/3 in VRF default                    ┃│
-│               ●                2     r1      r1/session-lookup       forward    no session, new                                         ┃│
-│               ●                3     r1      r1/dnat                 forward    not translated, destination NAT r1:nat:outside default a┃│
-│               ●                4     r1      r1/route                forward    203.0.113.64/26 (ospf) in VRF default via 198.51.100.6 o┃│
-│               ●                5     r1      r1/snat                 forward    not translated, source NAT r1:nat:inside default action ┃│
-│               ●                6     r1      r1/session-commit       forward    not translated, no session                              ┃│
-│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00:00:5e:00:53:31 on Ethernet1/2          ┃│
-│               ●                8     r1      r1/out/Ethernet1/2      forward    leave on Ethernet1/2 to r3/handoff/Ethernet1/1, link spe┃│
-│               ╰───▶●           9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/in/Ethernet1/1                           ┃│
-│                    ●           10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethernet1/1                                 ┃│
-│                    ●           11    r3      r3/vrf                  forward    interface Ethernet1/1 in VRF default                    ││
-│                    ●           12    r3      r3/session-lookup       forward    no session, new                                         ││
-│                    ●           13    r3      r3/dnat                 forward    not translated, destination NAT r3:nat:outside default a││
-│                    ●           14    r3      r3/route                forward    203.0.113.64/26 (ospf) in VRF default via 198.51.100.9 o││
-│                    ●           15    r3      r3/snat                 forward    not translated, source NAT r3:nat:inside default action ││
-│                    ●           16    r3      r3/session-commit       forward    not translated, no session                              ││
-│                    ●           17    r3      r3/nexthop              forward    198.51.100.9, 00:00:5e:00:53:22 on Ethernet1/2          ││
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
- http://127.0.0.1:8787  store  snapshot-2026-11-22-140512  snapshot-2026-11-22-140512~~5a31311a94bc                                         
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 203.0.113.10  r1   r3   r2     Step  Device  Function                Outcome    Reason           ││ source.mac         00:00:00:00:00:00 │
+│ ◆────────────▶●                0     r1      r1/in/Ethernet1/3       forward    enter r1 on Ethe┃││ destination.mac    00:00:00:00:00:00 │
+│               ●                1     r1      r1/vrf                  forward    interface Ethern┃││ network.vlan.id    absent or 0-4095  │
+│               ●                2     r1      r1/session-lookup       forward    no session, new ┃││ l2_priority        absent or 0-7     │
+│               ●                3     r1      r1/dnat                 forward    not translated, ┃││ source.ip          203.0.113.10      │
+│               ●                4     r1      r1/route                forward    203.0.113.64/26 ┃││ destination.ip     203.0.113.74      │
+│               ●                5     r1      r1/snat                 forward    not translated, ┃││ network.transport  tcp               │
+│               ●                6     r1      r1/session-commit       forward    not translated, ┃││ dscp               0-63              │
+│               ●                7     r1      r1/nexthop              forward    198.51.100.6, 00│││ ecn                0-3               │
+│               ●                8     r1      r1/out/Ethernet1/2      forward    leave on Etherne│││ fragment           unfragmented      │
+│               ╰───▶●           9     r3      r3/handoff/Ethernet1/1  forward    untagged to r3/i│││ source.port        40000             │
+│                    ●           10    r3      r3/in/Ethernet1/1       forward    enter r3 on Ethe│││ destination.port   22                │
+│                    ●           11    r3      r3/vrf                  forward    interface Ethern│││ tcp_flags          0-255             │
+│                    ●           12    r3      r3/session-lookup       forward    no session, new │││                                      │
+│                    ●           13    r3      r3/dnat                 forward    not translated, │││                                      │
+│                    ●           14    r3      r3/route                forward    203.0.113.64/26 │││                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+ Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
 --
-abbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-acddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddca
-acccbbbbccbbbbbbbccccbbbbbbbcccbbbbbccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aeeefeeeeegggggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeca
-acccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccca
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-hbbbbbbbbhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-hcbbbbbbbbbbbbbbbbbbbbbbbbbbcccccbbbbccbbbbbbccbbbbbbbbccccccccccccccccbbbbbbbccccbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccch
-hefffffffffffffffeeeeeeeeeeeeeeeegeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeih
-hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjjjjjjjjjjjjjjjkjjjjjjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hcccccccccccccccmccccccccccccccccncccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjjjjjjjjjjjjjjjkkkkkkjjjjjjjjjjjljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjih
-hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnnccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccih
-hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
-hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
-hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
-hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
-hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
-hccccccccccccccccccccmcccccccccccnnccccccccccccccccccccccccccccccccccccnnnnnnncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccchh
-hjjjjjjjjjjjjjjjjjjjjkjjjjjjjjjjjlljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjllllllljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhh
+abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaffffffffffffffffffffffffffaaggggggggggggggggggggggggggggggggggggggggaaa
+hiiiiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+hjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjh
 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
-opppppoqqqqooopppoqqqqqqooopoqqqqqqooopppoqqqqooopoqqqqqqqooopoqqqqooopoqqqqoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
-jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjlllllllllllllllllllllllllljjrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
+liiiiiiillllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+ljkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkjl
+ljjjiiiijjiiiiiiijjjjiiiiiiijjjiiiiijjiiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjl
+lbbbmbbbbbnnnnnnnnnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbjl
+ljjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjl
+llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll
+hiiiiiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiiiiiiiiiiiiiiihhhhhhhhhhhhhhhhhhhhh
+hjiiiiiiiiiiiiiiiiiiiiiiiiiijjjjjiiiijjiiiiiijjiiiiiiiijjjjjjjjjjjjjjjjiiiiiiijjjjiiiiiijjjjjjjjjjjhhjoooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hbmmmmmmmmmmmmmmmbbbbbbbbbbbbbbbbnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbnnnnnnnbbbbbbbbbbbbbbbbbbbbphhjooooooooooooooojjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooooooooojjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjooooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooooooooooooojjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaphhjooooooooooooooooojjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjphhjoooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjrjjjjjjjjjjjjjjjjojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaqqqqqqaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjoooooooooooooooojjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjooooooooojjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+haaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaahhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hjjjjjjjjjjjjjjjjjjjjrjjjjjjjjjjjoojjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjooooooojjjjjjjjjjjjjjjjjjjjhhhjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjh
+hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+stttttsuuuussstttsuuuuuussstsuuuuuussstsuuuuuuuuuussstsuuuuuuuuussstttsuuuussstsuuuuuuussstsuuuussstsuuuusssssssssssssssssssssssssssssssssss
+ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
 --
-a fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-b fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
-c fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
-d fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-e fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
-f fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-g fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
+b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
+c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
+d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
+e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
+f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
+g fg=Rgb(240, 206, 78) bg=Rgb(29, 36, 45) modifier=NONE
 h fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-i fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-j fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
-k fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-l fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-m fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-n fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-o fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-p fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-q fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
-r fg=Rgb(240, 206, 78) bg=Rgb(29, 36, 45) modifier=NONE
+i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
+j fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+o fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+p fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+q fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+r fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+s fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+t fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+u fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

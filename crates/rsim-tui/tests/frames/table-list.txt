@@ -1,4 +1,4 @@
-  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes    http://127.0.0.1:8787  builtin.leaf-spin
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                       builtin.leaf-spine   
 ╭ Tables ──────────────────────────────────────────────────────────────────────────────────────────╮
 │ devices             Devices                                                                      │
 │ functions           Network functions                                                            │

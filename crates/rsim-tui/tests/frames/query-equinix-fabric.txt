@@ -1,4 +1,7 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                    http://127.0.0.1:8787  builtin.equinix-fabric   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ path --source.ip 192.0.2.10 --destination.ip 192.0.2.20 --network.transport tcp --source.port 40000 --destination.port 443               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ path --source.ip 192.0.2.10 --destination.ip 192.0.2.20 --network.transport tcp --source.port 40000 --destination.port 443               │
 │   Path  Outcome  Devices                 Place  Reason                                                                                   │
@@ -6,79 +9,76 @@
 │   1.1   deliver  sw-b equinix-acct sw-a  ha                                                                                              │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 192.0.2.10  sw-a  equinix-acct  sw-b  hb     Step  Device        Function                         Outcome  Reason                        │
-│ ◆──────────▶●                                0     sw-a          sw-a/host/port/2                 forward  from 00:00:5e:00:53:21 to the │
-│             ●                                1     sw-a          sw-a/port/2/in                   forward  port port/2 untagged, bridge  │
-│             ●                                2     sw-a          sw-a/mac                         forward  00:00:5e:00:53:22 on port por │
-│             ●                                3     sw-a          sw-a/port/1/out                  forward  leave port port/1 VLAN 100 to │
-│             ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in        forward  permitted, ACL equinix-acct:p │
-│                   ●                          5     equinix-acct  equinix-acct/port/fp-a/circuit   forward  circuit evpl-100 from port po │
-│                   ╰────────────▶●            6     sw-b          sw-b/port/1/in                   forward  port port/1 VLAN 100, bridge  │
-│                                 ●            7     sw-b          sw-b/mac                         forward  00:00:5e:00:53:22 on port por │
-│                                 ●────▶◆      8     sw-b          sw-b/port/3/out                  deliver  deliver to hb on port port/3  │
-│ Reply 1.1                                                                                                                                │
-│                                 ●◀────◆      0     sw-b          sw-b/host/port/3                 forward  from 00:00:5e:00:53:22 to the │
-│                                 ●            1     sw-b          sw-b/port/3/in                   forward  port port/3 untagged, bridge  │
-│                                 ●            2     sw-b          sw-b/mac                         forward  00:00:5e:00:53:21 on port por │
-│                                 ●            3     sw-b          sw-b/port/1/out                  forward  leave port port/1 VLAN 100 to │
-│                   ●◀────────────╯            4     equinix-acct  equinix-acct/port/fp-b1/in       forward  permitted, ACL equinix-acct:p │
-│                   ●                          5     equinix-acct  equinix-acct/port/fp-b1/circuit  forward  circuit evpl-100 from port po │
-│             ●◀────╯                          6     sw-a          sw-a/port/1/in                   forward  port port/1 VLAN 100, bridge  │
-│             ●                                7     sw-a          sw-a/mac                         forward  00:00:5e:00:53:21 on port por │
-│ ◆◀──────────●                                8     sw-a          sw-a/port/2/out                  deliver  deliver to ha on port port/2  │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
- Enter open   Tab region   p replay   Esc back   : command   ? keys   q quit                                                                
+╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 192.0.2.10  sw-a  equinix-acct  sw-b  hb     Step  Device        Function                        ││ source.mac         00:00:5e:00:53:21 │
+│ ◆──────────▶●                                0     sw-a          sw-a/host/port/2                ││ destination.mac    00:00:5e:00:53:22 │
+│             ●                                1     sw-a          sw-a/port/2/in                  ││ source.ip          192.0.2.10        │
+│             ●                                2     sw-a          sw-a/mac                        ││ destination.ip     192.0.2.20        │
+│             ●                                3     sw-a          sw-a/port/1/out                 ││ network.transport  tcp               │
+│             ╰────▶●                          4     equinix-acct  equinix-acct/port/fp-a/in       ││ dscp               0-63              │
+│                   ●                          5     equinix-acct  equinix-acct/port/fp-a/circuit  ││ ecn                0-3               │
+│                   ╰────────────▶●            6     sw-b          sw-b/port/1/in                  ││ fragment           unfragmented      │
+│                                 ●            7     sw-b          sw-b/mac                        ││ source.port        40000             │
+│                                 ●────▶◆      8     sw-b          sw-b/port/3/out                 ││ destination.port   443               │
+│ Reply 1.1                                                                                        ││ tcp_flags          0-255             │
+│                                 ●◀────◆      0     sw-b          sw-b/host/port/3                ││                                      │
+│                                 ●            1     sw-b          sw-b/port/3/in                  ││                                      │
+│                                 ●            2     sw-b          sw-b/mac                        ││                                      │
+│                                 ●            3     sw-b          sw-b/port/1/out                 ││                                      │
+│                   ●◀────────────╯            4     equinix-acct  equinix-acct/port/fp-b1/in      ││                                      │
+│                   ●                          5     equinix-acct  equinix-acct/port/fp-b1/circuit ││                                      │
+│             ●◀────╯                          6     sw-a          sw-a/port/1/in                  ││                                      │
+│             ●                                7     sw-a          sw-a/mac                        ││                                      │
+│ ◆◀──────────●                                8     sw-a          sw-a/port/2/out                 ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
+ Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
                                                                                                                                             
 --
 abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiig
-giiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gbbbkbbbbblllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbig
-gaaammmaaannnnnnnaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaig
-giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-ohhhhhhhhooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
-oihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiihhhhiihhhhhhiiiiiiiihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiio
-obkkkkkkkkkkkkkbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbpbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbpppppppbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbio
-oaaaaaaaaaaaaaqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaaqaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiirrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiiiiiiiirrrrrrrrrrrrrrriiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaqaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirrrrrrtiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oauuuuuuuuuaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiivvvvvvviiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiviiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiiiiiiiivvvvvvvvvvvvvvviiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaaaaaaaamaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oiiiiiiiiiiiiivvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oaaaaaaaaaaaaamaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaio
-oitvvvvvvvvvvvviiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiio
-oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo
-wxxxxxwyyyywwwxxxwyyyyyywwwxwyyyyyywwwxxxwyyyywwwxwyyyyyyywwwxwyyyywwwxwyyyywwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
-wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
+khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+kijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiik
+kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
+kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
+kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
+ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
+gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiiihhhhiihhhhhhiiiiiiiihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiggippppppppppiiiiiiiiiqqqqqqqqqqqqqqqqqig
+gblllllllllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbrbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbiggipppppppppppppppiiiiqqqqqqqqqqqqqqqqqig
+gaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggitttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiuiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggittttttttttttttiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggitttttttttttttttttiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiuuuuuuuiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggittttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggitttiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiuuuuuuuuuuuuuuuiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggittttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggitttttttttttiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiuuuuuuviiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggittttttttttttttttiiiiiiiiiiiiiiiiiiiiig
+gawwwwwwwwwaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggitttttttttiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiixxxxxxxiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaanaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiixiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaanaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiixxxxxxxxxxxxxxxiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiixxxxxxxiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaaanaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+givxxxxxxxxxxxxiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+yzzzzzyAAAAyyyzzzyAAAAAAyyyzyAAAAAAyyyzyAAAAAAAAAAyyyzyAAAAAAAAAyyyzzzyAAAAyyyzyAAAAAAAyyyzyAAAAyyyzyAAAAyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
@@ -86,22 +86,24 @@ c fg=Rgb(143, 180, 255) bg=Rgb(30, 43, 74) modifier=BOLD
 d fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=BOLD
 e fg=Rgb(143, 180, 255) bg=Rgb(29, 36, 45) modifier=BOLD
 f fg=Rgb(154, 164, 176) bg=Rgb(29, 36, 45) modifier=NONE
-g fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
 i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
 j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-l fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
-m fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
-n fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
-o fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
-p fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-q fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-r fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-s fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-t fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
-u fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
-v fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-w fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-x fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-y fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+k fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+m fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+o fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
+p fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+q fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+s fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+t fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+u fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+v fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+w fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
+x fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
+y fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+z fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+A fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

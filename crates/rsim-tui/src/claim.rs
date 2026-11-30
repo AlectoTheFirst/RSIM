@@ -202,6 +202,7 @@ impl App {
                         };
                         c.row = c.row.min(o.evidence.len().saturating_sub(1));
                         let fade = !c.changed.is_empty();
+                        self.claim_results.insert(c.claim.clone(), o.result);
                         c.out = Some(o);
                         if fade {
                             self.start_fade();

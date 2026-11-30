@@ -157,3 +157,35 @@ impl TwinList {
         )
     }
 }
+
+/// The groups of the sidebar of the Tables tab with their tables, in the
+/// order of the sidebar. A table of no group is in the group `Other`.
+pub const TABLE_GROUPS: [(&str, &[&str]); 5] = [
+    (
+        "Inventory",
+        &[
+            "devices",
+            "interfaces",
+            "endpoints",
+            "attachments",
+            "edge-interfaces",
+            "neighbours",
+            "fabric-connections",
+        ],
+    ),
+    ("Forwarding", &["fib", "functions", "routes", "links"]),
+    ("Layer 2", &["mac", "arp"]),
+    (
+        "Routing",
+        &["bgp-sessions", "ospf-guard", "rib-guard", "sdwan-paths"],
+    ),
+    ("Coverage", &["coverage"]),
+];
+
+/// The position and the name of the group of a table in the sidebar.
+pub fn table_group(name: &str) -> (usize, &'static str) {
+    TABLE_GROUPS
+        .iter()
+        .position(|(_, tables)| tables.contains(&name))
+        .map_or((TABLE_GROUPS.len(), "Other"), |i| (i, TABLE_GROUPS[i].0))
+}

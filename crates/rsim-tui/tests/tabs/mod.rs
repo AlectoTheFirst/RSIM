@@ -99,3 +99,33 @@ fn the_gauge_row_shows_the_progress_of_the_replay() {
     let last = rows(&buf).pop().unwrap();
     assert!(last.contains(" of "), "{last}");
 }
+
+#[test]
+fn the_tables_tab_has_a_sidebar_of_the_groups() {
+    let (mut a, api) = started(false);
+    assert_eq!(a.listed()[0].name, "devices");
+    let buf = draw(&mut a, 140, 30);
+    let text = rows(&buf).join("\n");
+    assert!(text.contains("Inventory") && text.contains("Forwarding"));
+    check("tables-sidebar", &buf);
+    press_run(&mut a, &api, KeyCode::Enter);
+    assert_eq!(a.screen, Screen::Table);
+    check("tables-sidebar-table", &draw(&mut a, 140, 40));
+}
+
+#[test]
+fn the_claims_tab_shows_the_result_and_the_evidence_of_a_claim() {
+    let (mut a, api) = started(false);
+    let jobs = a.command("claim run bgp-peers-up");
+    run(&mut a, &api, jobs);
+    assert!(a.claim_results.contains_key("bgp-peers-up"));
+    let jobs = a.command("claim list");
+    run(&mut a, &api, jobs);
+    assert_eq!(a.screen, Screen::Claims);
+    a.claims_selected = a
+        .claim_defs
+        .iter()
+        .position(|d| d.name == "bgp-peers-up")
+        .unwrap();
+    check("claims-evidence", &draw(&mut a, 140, 40));
+}

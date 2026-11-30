@@ -399,6 +399,8 @@ pub struct App {
     /// The claims of `GET /v1/claims`.
     pub claim_defs: Vec<ClaimEntry>,
     pub claims_selected: usize,
+    /// The result of the last run of each claim.
+    pub claim_results: std::collections::BTreeMap<String, rsim_contract::claim::ClaimResult>,
     pub claims_top: usize,
     /// The view that `Esc` of the claim catalog goes back to.
     pub claims_back: Screen,
@@ -482,6 +484,7 @@ impl App {
             claims: Vec::new(),
             claim_defs: Vec::new(),
             claims_selected: 0,
+            claim_results: std::collections::BTreeMap::new(),
             claims_top: 0,
             claims_back: Screen::Tables,
             tab_screens: [None; 5],
@@ -552,6 +555,16 @@ impl App {
             && (self.loading() || self.slide.is_some() || self.fade.is_some() || self.replaying())
     }
 
+    /// True while a delayed request waits: the completion of the query
+    /// form or the device panel of the map.
+    pub fn waiting(&self) -> bool {
+        self.form.pending.is_some()
+            || self
+                .topology
+                .as_ref()
+                .is_some_and(|v| v.card_wait.is_some())
+    }
+
     /// The time until the next read of the twin list.
     pub fn until_poll(&self) -> Duration {
         POLL.saturating_sub(self.since_poll)
@@ -620,6 +633,7 @@ impl App {
         }
         self.query_tick(dt);
         let mut jobs = self.form_tick(dt);
+        jobs.extend(self.topology_tick(dt));
         self.since_poll += dt;
         let polling = self
             .pending
@@ -638,20 +652,24 @@ impl App {
         self.catalog.as_ref()?.table(&v.table)
     }
 
-    /// The tables of the list after the filter, in the order of the catalog.
+    /// The tables of the list after the filter, in the order of the groups
+    /// of the sidebar and then of the catalog.
     pub fn listed(&self) -> Vec<&TableEntry> {
         let Some(c) = &self.catalog else {
             return Vec::new();
         };
         let f = self.list_filter.to_lowercase();
-        c.tables
+        let mut out: Vec<&TableEntry> = c
+            .tables
             .iter()
             .filter(|t| {
                 f.is_empty()
                     || t.name.to_lowercase().contains(&f)
                     || t.description.to_lowercase().contains(&f)
             })
-            .collect()
+            .collect();
+        out.sort_by_key(|t| crate::catalog::table_group(&t.name).0);
+        out
     }
 
     // The answers.
@@ -878,14 +896,14 @@ impl App {
                     .collect(),
                 total: Some(s.total),
                 next: None,
-                bar: None,
+                bar: Some(1),
             }),
             Form::Unique { .. } => serde_json::from_value::<UniqueOut>(value).map(|u| Grid {
+                bar: u.columns.iter().position(|c| c == "count"),
                 columns: u.columns,
                 rows: u.rows,
                 total: None,
                 next: None,
-                bar: None,
             }),
             _ => serde_json::from_value::<TableOut>(value).map(|t| {
                 if self.pinned.as_deref() == Some("store") {

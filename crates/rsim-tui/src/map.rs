@@ -1,7 +1,8 @@
 //! The drawing of the topology view: the links on the canvas of `ratatui`
 //! with Braille lines, the links of the paths of a query in `forward`, a
 //! link that is down in a link-down layer as a dashed line in `drop`, and
-//! a card with a round border for each device.
+//! a card with a round border for each device, the device panel of the
+//! selected device and the minimap.
 
 use std::collections::BTreeSet;
 
@@ -10,15 +11,21 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::Line;
-use ratatui::widgets::canvas::{Canvas, Painter, Shape};
-use ratatui::widgets::{Block, BorderType, Widget};
+use ratatui::widgets::canvas::{Canvas, Painter, Rectangle, Shape};
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
 
 use crate::app::{App, Focus};
 use crate::layout::{CARD_H, Card, LinkKind};
 use crate::theme::Theme;
-use crate::topology::Source;
+use crate::topology::{DeviceCard, Source};
 use crate::trace::REPLAY_MARK;
-use crate::view::put;
+use crate::view::{HATCH, put, width};
+
+/// The width of the device panel.
+pub const CARD_PANEL_W: u16 = 40;
+
+/// The width and the height of the minimap.
+pub const MINIMAP: (u16, u16) = (26, 9);
 
 /// The dots of a dash and of the gap after it on a dashed line.
 pub const DASH: i64 = 4;
@@ -176,6 +183,15 @@ impl App {
         let Some(v) = self.topology.clone() else {
             return;
         };
+        let area = match &v.card {
+            Some(card) if area.width >= 90 => {
+                let w = CARD_PANEL_W;
+                let r = Rect::new(area.right() - w, area.y, w, area.height);
+                self.draw_card_panel(buf, r, card);
+                Rect::new(area.x, area.y, area.width - w, area.height)
+            }
+            _ => area,
+        };
         let scope = match &v.source {
             Source::Twin(s) => s.flags(),
             Source::Query => self.query.as_ref().map(|q| q.command()).unwrap_or_default(),
@@ -259,6 +275,131 @@ impl App {
                 (selected, marks.contains(&c.id), muted),
                 &t,
             );
+        }
+        let bigger = l.width > i32::from(inner.width) || l.height > i32::from(inner.height);
+        if bigger && inner.width >= 60 && inner.height >= 16 {
+            let (w, h) = MINIMAP;
+            let r = Rect::new(inner.right() - w, inner.bottom() - h, w, h);
+            let view = (px, py, i32::from(inner.width), i32::from(inner.height));
+            self.draw_minimap(buf, r, l, view);
+        }
+    }
+
+    /// Draws the minimap: each card and the part of the layout on the screen
+    /// on a `Canvas` with the marker `HalfBlock`.
+    fn draw_minimap(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        l: &crate::layout::Layout,
+        (px, py, vw, vh): (i32, i32, i32, i32),
+    ) {
+        let t = self.theme;
+        Clear.render(area, buf);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(t.rule))
+            .style(Style::new().bg(t.surface));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        let (lw, lh) = (f64::from(l.width.max(1)), f64::from(l.height.max(1)));
+        let flip = |y: i32, h: i32| lh - f64::from(y) - f64::from(h);
+        Canvas::default()
+            .marker(Marker::HalfBlock)
+            .background_color(t.surface)
+            .x_bounds([0.0, lw])
+            .y_bounds([0.0, lh])
+            .paint(|ctx| {
+                for c in &l.cards {
+                    ctx.draw(&Rectangle {
+                        x: f64::from(c.x),
+                        y: flip(c.y, CARD_H),
+                        width: f64::from(c.w),
+                        height: f64::from(CARD_H),
+                        color: t.ink_muted,
+                    });
+                }
+                ctx.draw(&Rectangle {
+                    x: f64::from(px),
+                    y: flip(py, vh),
+                    width: f64::from(vw),
+                    height: f64::from(vh),
+                    color: t.action,
+                });
+            })
+            .render(inner, buf);
+    }
+
+    /// Draws the device panel: the values of the device in `devices`, its
+    /// interfaces with their state, and its neighbours with the interfaces
+    /// of each link.
+    fn draw_card_panel(&self, buf: &mut Buffer, area: Rect, card: &DeviceCard) {
+        let t = self.theme;
+        let block = self.block(&card.device, false);
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.height == 0 || inner.width < 8 {
+            return;
+        }
+        let right = inner.right() - 1;
+        let muted = Style::new().fg(t.ink_muted);
+        let head = Style::new().fg(t.ink).add_modifier(Modifier::BOLD);
+        let mut lines: Vec<Vec<(String, Style)>> = Vec::new();
+        match &card.facts {
+            Some(facts) => {
+                let w = facts.iter().map(|(k, _)| width(k)).max().unwrap_or(0);
+                for (k, v) in facts {
+                    lines.push(vec![
+                        (format!("{k:<w$}  "), muted),
+                        (v.clone(), Style::new().fg(t.ink)),
+                    ]);
+                }
+            }
+            None => lines.push(vec![(HATCH.to_string(), Style::new().fg(t.control))]),
+        }
+        if let Some(ifs) = &card.interfaces {
+            let w = ifs.iter().map(|i| width(&i[0])).max().unwrap_or(0);
+            lines.push(Vec::new());
+            lines.push(vec![("Interfaces".to_string(), head)]);
+            for i in ifs {
+                let state = if i[1].is_empty() {
+                    format!("{HATCH} not known")
+                } else {
+                    i[1].clone()
+                };
+                let fg = match state.as_str() {
+                    "up" => t.deliver,
+                    "down" => t.drop,
+                    _ => t.ink_muted,
+                };
+                lines.push(vec![
+                    (format!("{:<w$}  ", i[0]), Style::new().fg(t.ink)),
+                    (state, Style::new().fg(fg)),
+                ]);
+            }
+            let peers: Vec<&[String; 4]> = ifs.iter().filter(|i| !i[2].is_empty()).collect();
+            if !peers.is_empty() {
+                lines.push(Vec::new());
+                lines.push(vec![("Neighbours".to_string(), head)]);
+                for i in peers {
+                    let far = if i[3].is_empty() {
+                        i[2].clone()
+                    } else {
+                        format!("{} {}", i[2], i[3])
+                    };
+                    lines.push(vec![
+                        (far, Style::new().fg(t.ink)),
+                        (format!("  on {}", i[0]), muted),
+                    ]);
+                }
+            }
+        }
+        for (k, spans) in lines.iter().take(usize::from(inner.height)).enumerate() {
+            let y = inner.y + k as u16;
+            let mut x = inner.x + 1;
+            for (text, style) in spans {
+                x = put(buf, x, y, right, text, *style);
+            }
         }
     }
 }

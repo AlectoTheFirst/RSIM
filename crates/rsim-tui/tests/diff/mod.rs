@@ -117,7 +117,7 @@ fn the_difference_of_a_query_and_of_a_claim_against_the_previous_snapshot() {
     press_run(&mut a, &api, KeyCode::Esc);
     assert_eq!(a.screen, Screen::Query);
     press_run(&mut a, &api, KeyCode::Esc);
-    assert_eq!(a.screen, Screen::Tables);
+    assert!(a.form.open);
 
     command(&mut a, &api, "claim run path-mtu");
     press_run(&mut a, &api, KeyCode::Char('d'));

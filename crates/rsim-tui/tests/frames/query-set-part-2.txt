@@ -1,84 +1,84 @@
   1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                   http://127.0.0.1:8787  builtin.mini-enterprise   
+╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ set --source.ip 172.31.10.20/32 --destination.ip 10.20.0.53/32 --network.transport udp --destination.port 53,80                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ set --source.ip 172.31.10.20/32 --destination.ip 10.20.0.53/32 --network.transport udp --destination.port 53,80                          │
-│   Part  Fields                                       Outcome  Place      Reason                                                          │
-│   1     source.port 0-1023, destination.port 53      drop                denied, ACL tp:fra01-inline rule 1b-block-low-source-port, line │
+│   Part  Fields                                       Outcome  Place      Reason                             drop    ████████████ 2       │
+│   1     source.port 0-1023, destination.port 53      drop                denied, ACL tp:fra01-inline rule   deliver ██████ 1             │
 │   2     source.port 1024-65535, destination.port 53  deliver  fra01-dns                                                                  │
-│   3     destination.port 80                          drop                denied, policy fgt:root:policy default action                   │
+│   3     destination.port 80                          drop                denied, policy fgt:root:policy de                               │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭ Part 2 ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 172.31.10.20/32  fra01-fgt-01  fra01-ips-01  fra01-core-01  fra01-dns    Step  Device         Function                     Outcome  Reas │
-│ ◆───────────────▶●                                                       0     fra01-fgt-01   fra01-fgt-01/in/port2        forward  ente┃│
-│                  ●                                                       1     fra01-fgt-01   fra01-fgt-01/vrf             forward  inte┃│
-│                  ●                                                       2     fra01-fgt-01   fra01-fgt-01/zone-src        forward  inte┃│
-│                  ●                                                       3     fra01-fgt-01   fra01-fgt-01/session-lookup  forward  no s┃│
-│                  ●                                                       4     fra01-fgt-01   fra01-fgt-01/dnat            forward  not ┃│
-│                  ●                                                       5     fra01-fgt-01   fra01-fgt-01/route           forward  10.2┃│
-│                  ●                                                       6     fra01-fgt-01   fra01-fgt-01/zone-dst        forward  inte┃│
-│                  ●                                                       7     fra01-fgt-01   fra01-fgt-01/policy          forward  perm┃│
-│                  ●                                                       8     fra01-fgt-01   fra01-fgt-01/snat            forward  tran┃│
-│                  ●                                                       9     fra01-fgt-01   fra01-fgt-01/session-commit  forward  sess┃│
-│                  ●                                                       10    fra01-fgt-01   fra01-fgt-01/nexthop         forward  10.2┃│
-│                  ●                                                       11    fra01-fgt-01   fra01-fgt-01/out/port1       forward  leav┃│
-│                  ╰────────────▶●                                         12    fra01-ips-01   fra01-ips-01/in/1b           forward  ente┃│
-│                                ●                                         13    fra01-ips-01   fra01-ips-01/filter-1b-1a    forward  perm┃│
-│                                ●                                         14    fra01-ips-01   fra01-ips-01/out/1a          forward  leav┃│
-│                                ╰────────────▶●                           15    fra01-core-01  fra01-core-01/in/eth1-1      forward  ente││
-│                                              ●                           16    fra01-core-01  fra01-core-01/vrf            forward  inte││
-│                                              ●                           17    fra01-core-01  fra01-core-01/acl            forward  perm││
-│                                              ●                           18    fra01-core-01  fra01-core-01/route          forward  10.2││
-│                                              ●                           19    fra01-core-01  fra01-core-01/nexthop        forward  10.2││
-│                                              ●─────────────▶◆            20    fra01-core-01  fra01-core-01/out/vlan100    deliver  deli││
-│ Reply 2.1                                                                                                                               ││
-│                                              ●◀─────────────◆            0     fra01-core-01  fra01-core-01/in/vlan100     forward  ente││
-│                                              ●                           1     fra01-core-01  fra01-core-01/vrf            forward  inte││
-│                                              ●                           2     fra01-core-01  fra01-core-01/acl            forward  perm││
-│                                              ●                           3     fra01-core-01  fra01-core-01/route          forward  10.2││
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ Part 2 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
+│ 172.31.10.20/32  fra01-fgt-01  fra01-ips-01  fra01-core-01  fra01-dns    Step  Device         Fu ││ source.mac         00:00:00:00:00:00 │
+│ ◆───────────────▶●                                                       0     fra01-fgt-01   fr┃││ destination.mac    00:00:00:00:00:00 │
+│                  ●                                                       1     fra01-fgt-01   fr┃││ network.vlan.id    absent or 0-4095  │
+│                  ●                                                       2     fra01-fgt-01   fr┃││ l2_priority        absent or 0-7     │
+│                  ●                                                       3     fra01-fgt-01   fr┃││ source.ip          172.31.10.20      │
+│                  ●                                                       4     fra01-fgt-01   fr┃││ destination.ip     10.20.0.53        │
+│                  ●                                                       5     fra01-fgt-01   fr┃││ network.transport  udp               │
+│                  ●                                                       6     fra01-fgt-01   fr┃││ dscp               0-63              │
+│                  ●                                                       7     fra01-fgt-01   fr┃││ ecn                0-3               │
+│                  ●                                                       8     fra01-fgt-01   fr┃││ fragment           unfragmented-firs │
+│                  ●                                                       9     fra01-fgt-01   fr┃││ source.port        0-65535           │
+│                  ●                                                       10    fra01-fgt-01   fr┃││ destination.port   53, 80            │
+│                  ●                                                       11    fra01-fgt-01   fr┃││                                      │
+│                  ╰────────────▶●                                         12    fra01-ips-01   fr│││                                      │
+│                                ●                                         13    fra01-ips-01   fr│││                                      │
+│                                ●                                         14    fra01-ips-01   fr│││                                      │
+│                                ╰────────────▶●                           15    fra01-core-01  fr│││                                      │
+│                                              ●                           16    fra01-core-01  fr│││                                      │
+│                                              ●                           17    fra01-core-01  fr│││                                      │
+│                                              ●                           18    fra01-core-01  fr│││                                      │
+│                                              ●                           19    fra01-core-01  fr│││                                      │
+│                                              ●─────────────▶◆            20    fra01-core-01  fr│││                                      │
+│ Reply 2.1                                                                                       │││                                      │
+│                                              ●◀─────────────◆            0     fra01-core-01  fr│││                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
  Enter step   Tab region   p replay   . next   , previous   Esc back   : command   ? keys   q quit                                          
                                                                                                                                             
 --
 abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiihhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhiihhhhhiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiikiiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiilllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gbbbmbbbbbnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnbbooooooobbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbig
-giiikiiiiijjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiilllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiihhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhiihhhhhiiiiiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkiiiikkkkkkkkkkkkiiiiiiiiig
+giiiliiiiijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiikkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiimmmmmmmimmmmmmiiiiiiiiiiiiiiig
+gbbbnbbbbbooooooooooooooooooooooooooooooooooooooooooobbpppppppbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiliiiiijjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiikkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-phhhhhhhhppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
-pihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiiiiiiiiihhhhhhhhiiiiiiiiiiiiiiiiiiiiihhhhhhhiihhhhip
-pbmmmmmmmmmmmmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbqqqqqqqbbbbbbrp
-paaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaarp
-piiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiirp
-paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaasssssssssssssssaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaagp
-piiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiigp
-paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaagp
-piiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikiiiiiiiiiiiiiiiiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiigp
-paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaasaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaagp
-piiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiikkkkkkkkkkkkkkkuiiiiiiiiiiiittiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiuuuuuuuiiiiiigp
-pavvvvvvvvvaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagp
-piiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwwwwwwwwwwwwwwwwiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiigp
-paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaagp
-piiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwiiiiiiiiiiiiiiiiiiiiiiiiiiitiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiitttttttiiiiiigp
-paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaxaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaagp
-pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
-yzzzzzyAAAAyyyzzzyAAAAAAyyyzyAAAAAAyyyzyAAAAyyyzyAAAAAAAAyyyzzzyAAAAyyyzyAAAAAAAyyyzyAAAAyyyzyAAAAyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+qhhhhhhhhqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
+qihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiiiiiiiiihhiqgirrrrrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiiig
+qbnnnnnnnnnnnnnnnnnnbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbsbbbbbbbbbbbbbbbbbbbbbbtqgirrrrrrrrrrrrrrriiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaatqgirrrrrrrrrrrrrrriiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiitqgirrrrrrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaatqgirrrrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiitqgirrrrrrrrrrrrrriiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaatqgirrrrrrrrrrrrrrrrriiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiitqgirrrriiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaatqgirrriiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiitqgirrrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaatqgirrrrrrrrrrriiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiitqgirrrrrrrrrrrrrrrriiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaatqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiillllllllllllllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiliiiiiiiiiiiiiiiiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiilllllllllllllllmiiiiiiiiiiiirriiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qavvvvvvvvvaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiwwwwwwwwwwwwwwwwiiiiiiiiiiiiriiiiiiiiiiiiiiiiiiiiiigqgiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqgggggggggggggggggggggggggggggggggggggggg
+xyyyyyxzzzzxxxyyyxzzzzzzxxxyxzzzzzzxxxyxzzzzxxxyxzzzzzzzzxxxyyyxzzzzxxxyxzzzzzzzxxxyxzzzzxxxyxzzzzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
@@ -90,20 +90,19 @@ g fg=Rgb(42, 50, 61) bg=Rgb(22, 27, 34) modifier=NONE
 h fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=BOLD
 i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
 j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
-k fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-l fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
-m fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-n fg=Rgb(240, 206, 78) bg=Rgb(30, 43, 74) modifier=NONE
-o fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
-p fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
-q fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-r fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-s fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
-t fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-u fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+k fg=Rgb(255, 141, 117) bg=Rgb(22, 27, 34) modifier=NONE
+l fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+m fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+n fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
+o fg=Rgb(240, 206, 78) bg=Rgb(30, 43, 74) modifier=NONE
+p fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
+q fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
+r fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
+s fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+t fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
+u fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
 v fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=BOLD
 w fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-x fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
-y fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-z fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-A fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+x fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+y fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+z fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
