@@ -30,6 +30,11 @@ use crate::json::{VERSION, snake};
 
 mod collected;
 
+/// A text cell, or null.
+fn text(v: Option<&str>) -> Cell<'_> {
+    v.map_or(Cell::Null, Cell::Text)
+}
+
 fn spans(s: &[SourceSpan]) -> Vec<String> {
     s.iter()
         .map(|s| format!("{}:{}-{}", s.file, s.first_line, s.last_line))
@@ -291,7 +296,6 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                     Ok((d, p)) => (Some(d.as_str()), Some(p.as_str()), None),
                     Err(r) => (None, None, Some(r.as_str())),
                 };
-                let text = |v: Option<&str>| v.map_or(Cell::Null, Cell::Text);
                 b.push(&[
                     Cell::Text(&g.device),
                     Cell::Text(&g.guest),
