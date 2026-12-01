@@ -1,15 +1,13 @@
 //! The Proxmox VE source. One device is one cluster, or one node with no
 //! cluster, with the API at the address of the device. The source reads the
-//! API sections in order, and with a node credential the SSH sections of
-//! each node.
+//! API sections in order.
 //!
 //! Each section is one JSON object. A read inside a section that gives an
-//! HTTP status, or an SSH command that fails, gives the entry
-//! `{"gap": <reason>}` in place of its answer. The guest config keeps only
+//! HTTP status gives the entry `{"gap": <reason>}` in place of its answer. The guest config keeps only
 //! the keys of [`CONFIG_KEYS`] and the network option keys, so the other
 //! keys never reach the hash or the store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -20,8 +18,8 @@ use tokio::time::Instant;
 
 use crate::redact::redact;
 use crate::{
-    BoxFuture, Device, HttpReply, Https, RawSection, SectionSpec, Source, Ssh, Timeouts,
-    TransportError, Vendor,
+    BoxFuture, Device, HttpReply, Https, RawSection, SectionSpec, Source, Timeouts, TransportError,
+    Vendor,
 };
 
 /// The base path of the API.
@@ -30,16 +28,6 @@ pub const BASE: &str = "/api2/json";
 /// The keys of a guest config that the source keeps, besides `net<N>` and
 /// `ipconfig<N>`.
 pub const CONFIG_KEYS: [&str; 5] = ["name", "hostname", "agent", "template", "tags"];
-
-/// The SSH sections of a node, each with its command.
-pub const NODE_COMMANDS: [(&str, &str); 6] = [
-    ("node_fdb", "bridge -j fdb show"),
-    ("node_vlans", "bridge -j vlan show"),
-    ("node_links", "ip -j -d link show"),
-    ("node_neigh", "ip -j neigh show"),
-    ("node_routes", "ip -j route show table all"),
-    ("node_lldp", "lldpctl -f json"),
-];
 
 const VERSION_KEEP: &[&str] = &["version", "release"];
 const STATUS_KEEP: &[&str] = &[
@@ -64,38 +52,6 @@ const RESOURCES_KEEP: &[&str] = &[
     "*/network",
     "*/network-type",
 ];
-const LLDP_VOLATILE: &[&str] = &["*/lldp/interface/*/*/age", "*/lldp/interface/*/age"];
-
-/// The settings of a cluster.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Cluster {
-    /// The SSH credential of the nodes. With none, the source reads no SSH
-    /// section.
-    pub node_credential: Option<String>,
-    /// The SSH host of each node by its name. A node with no host uses the
-    /// field `ip` of `/cluster/status`.
-    pub node_hosts: BTreeMap<String, String>,
-}
-
-/// The pairs `node=host` of a list separated by commas. An empty item is
-/// skipped. An item with no `=`, an empty name, an empty host or a node
-/// that is named twice is an error.
-pub fn parse_node_hosts(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut out = BTreeMap::new();
-    for item in text.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-        let (node, host) = item
-            .split_once('=')
-            .map(|(n, h)| (n.trim(), h.trim()))
-            .ok_or_else(|| format!("{item} is not node=host"))?;
-        if node.is_empty() || host.is_empty() {
-            return Err(format!("{item} is not node=host"));
-        }
-        if out.insert(node.to_string(), host.to_string()).is_some() {
-            return Err(format!("the node {node} has 2 hosts"));
-        }
-    }
-    Ok(out)
-}
 
 fn spec(name: &'static str, command: &str, class: Class) -> SectionSpec {
     SectionSpec {
@@ -111,8 +67,8 @@ fn spec(name: &'static str, command: &str, class: Class) -> SectionSpec {
 }
 
 /// The sections of a cluster, in the order of the reads.
-pub fn sections(cluster: &Cluster) -> Vec<SectionSpec> {
-    let mut out = vec![
+pub fn sections() -> Vec<SectionSpec> {
+    vec![
         SectionSpec {
             keep: VERSION_KEEP,
             ..spec("version", "GET /version", Class::Configuration)
@@ -148,17 +104,7 @@ pub fn sections(cluster: &Cluster) -> Vec<SectionSpec> {
             "GET /cluster/sdn/zones, vnets, subnets, controllers",
             Class::Configuration,
         ),
-    ];
-    if cluster.node_credential.is_some() {
-        for (name, command) in NODE_COMMANDS {
-            let mut s = spec(name, command, Class::Observation);
-            if name == "node_lldp" {
-                s.volatile = LLDP_VOLATILE;
-            }
-            out.push(s);
-        }
-    }
-    out
+    ]
 }
 
 /// The answer of one read.
@@ -337,69 +283,28 @@ fn guests(resources: &Value) -> Vec<Guest> {
     out
 }
 
-/// The nodes of `/cluster/status`, each with its `ip`.
-fn nodes(status: &Value) -> Vec<(String, Option<String>)> {
-    let mut out: Vec<(String, Option<String>)> = status
+/// The names of the nodes of `/cluster/status`.
+fn nodes(status: &Value) -> Vec<String> {
+    let mut out: Vec<String> = status
         .as_array()
         .into_iter()
         .flatten()
         .filter(|r| r.get("type").and_then(Value::as_str) == Some("node"))
-        .filter_map(|r| {
-            let name = r.get("name")?.as_str()?.to_string();
-            let ip = r.get("ip").and_then(Value::as_str).map(str::to_string);
-            Some((name, ip))
-        })
+        .filter_map(|r| Some(r.get("name")?.as_str()?.to_string()))
         .collect();
     out.sort();
     out.dedup();
     out
 }
 
-/// The SSH device of a node: the route of the cluster device, the node
-/// credential, and the id `<device>/node/<node>`.
-fn node_device(device: &Device, credential: &str, node: &str, host: &str) -> Device {
-    Device {
-        id: format!("{}/node/{node}", device.id),
-        vendor: Vendor::Pve,
-        address: host.to_string(),
-        credential: credential.to_string(),
-        site: None,
-        capture_bgp: Default::default(),
-        route: device.route.clone(),
-        interval: device.interval,
-    }
-}
-
 /// The Proxmox VE source.
 pub struct PveSource {
     https: Arc<dyn Https>,
-    ssh: Option<Arc<dyn Ssh>>,
-    clusters: HashMap<String, Cluster>,
 }
 
 impl PveSource {
     pub fn new(https: Arc<dyn Https>) -> PveSource {
-        PveSource {
-            https,
-            ssh: None,
-            clusters: HashMap::new(),
-        }
-    }
-
-    /// Sets the SSH transport of the node sections.
-    pub fn with_ssh(mut self, ssh: Arc<dyn Ssh>) -> PveSource {
-        self.ssh = Some(ssh);
-        self
-    }
-
-    /// Sets the settings of the cluster of a device.
-    pub fn with_cluster(mut self, device: &str, cluster: Cluster) -> PveSource {
-        self.clusters.insert(device.to_string(), cluster);
-        self
-    }
-
-    fn cluster(&self, device: &Device) -> Cluster {
-        self.clusters.get(&device.id).cloned().unwrap_or_default()
+        PveSource { https }
     }
 
     /// One GET of a path below [`BASE`]. A 401 fails the read, and each
@@ -465,14 +370,10 @@ impl PveSource {
         Ok(out)
     }
 
-    async fn network(
-        &self,
-        device: &Device,
-        nodes: &[(String, Option<String>)],
-    ) -> Result<Value, TransportError> {
+    async fn network(&self, device: &Device, nodes: &[String]) -> Result<Value, TransportError> {
         let reads = nodes
             .iter()
-            .map(|(n, _)| {
+            .map(|n| {
                 let path = format!("/nodes/{n}/network");
                 (n.clone(), async move {
                     self.mapped(device, &path, |v| sorted(v, "iface")).await
@@ -594,7 +495,7 @@ impl PveSource {
     async fn firewall(
         &self,
         device: &Device,
-        nodes: &[(String, Option<String>)],
+        nodes: &[String],
         guests: &[Guest],
         configs: &Value,
     ) -> Result<Value, TransportError> {
@@ -609,7 +510,7 @@ impl PveSource {
         cluster.insert("group_rules".into(), group_rules);
         let node_reads = nodes
             .iter()
-            .map(|(n, _)| {
+            .map(|n| {
                 let base = format!("/nodes/{n}/firewall");
                 (
                     n.clone(),
@@ -673,38 +574,6 @@ impl PveSource {
     }
 }
 
-/// The answers of one command on each node, as JSON, or a gap. A node with
-/// no host, a failed command and an answer that is not JSON give a gap.
-async fn node_section(
-    ssh: &dyn Ssh,
-    device: &Device,
-    credential: &str,
-    cluster: &Cluster,
-    nodes: &[(String, Option<String>)],
-    command: &str,
-) -> Result<Value, TransportError> {
-    let reads = nodes.iter().map(|(n, ip)| {
-        let host = cluster.node_hosts.get(n).cloned().or_else(|| ip.clone());
-        let node = host.map(|h| node_device(device, credential, n, &h));
-        async move {
-            let Some(node) = node else {
-                return gap("the node has no host");
-            };
-            match ssh.run(&node, command).await {
-                Ok(b) => serde_json::from_slice::<Value>(&b)
-                    .unwrap_or_else(|e| gap(&format!("the answer is not JSON: {e}"))),
-                Err(e) => gap(&e.to_string()),
-            }
-        }
-    });
-    let results = join_all(reads).await;
-    let mut out = Map::new();
-    for ((n, _), v) in nodes.iter().zip(results) {
-        out.insert(n.clone(), v);
-    }
-    Ok(Value::Object(out))
-}
-
 /// The reads of the command `probe`: `/version` with the version, and
 /// `/cluster/status` with the number of nodes.
 pub async fn probe(https: &dyn Https, device: &Device) -> Vec<(String, Result<String, String>)> {
@@ -752,12 +621,11 @@ impl Source for PveSource {
         Vendor::Pve
     }
 
-    fn sections(&self, device: &Device) -> Vec<SectionSpec> {
-        sections(&self.cluster(device))
+    fn sections(&self, _device: &Device) -> Vec<SectionSpec> {
+        sections()
     }
 
-    /// Reads the sections in order. `network` and the SSH sections need
-    /// `cluster_status`. The guest sections and `firewall` need
+    /// Reads the sections in order. `network` needs `cluster_status`. The guest sections and `firewall` need
     /// `resources`. A connect error fails each section that is not read
     /// yet with the same error, and the source sends nothing more.
     fn fetch<'a>(
@@ -766,12 +634,11 @@ impl Source for PveSource {
         timeouts: Timeouts,
     ) -> BoxFuture<'a, Vec<RawSection>> {
         Box::pin(async move {
-            let cluster = self.cluster(device);
-            let specs = sections(&cluster);
+            let specs = sections();
             let mut results: BTreeMap<&'static str, Result<Value, TransportError>> =
                 BTreeMap::new();
             let mut stop: Option<TransportError> = None;
-            let mut node_list: Option<Vec<(String, Option<String>)>> = None;
+            let mut node_list: Option<Vec<String>> = None;
             let mut guest_list: Option<Vec<Guest>> = None;
             let mut configs: Option<Value> = None;
             for spec in &specs {
@@ -826,26 +693,7 @@ impl Source for PveSource {
                         _ => Err(not_sent("guest_config")),
                     },
                     "sdn" => timed(timeouts, self.sdn(device)).await,
-                    name => {
-                        let command = NODE_COMMANDS
-                            .iter()
-                            .find(|(n, _)| *n == name)
-                            .map(|(_, c)| *c)
-                            .unwrap_or_default();
-                        match (&self.ssh, &cluster.node_credential, &node_list) {
-                            (Some(ssh), Some(cred), Some(n)) => {
-                                timed(
-                                    timeouts,
-                                    node_section(ssh.as_ref(), device, cred, &cluster, n, command),
-                                )
-                                .await
-                            }
-                            (None, _, _) => Err(TransportError::Command(
-                                "the collector has no SSH transport".into(),
-                            )),
-                            _ => Err(not_sent("cluster_status")),
-                        }
-                    }
+                    _ => Err(TransportError::Command("not read".into())),
                 };
                 if let Err(e @ TransportError::Connect(_)) = &result {
                     stop = Some(e.clone());
@@ -948,16 +796,6 @@ mod tests {
     }
 
     #[test]
-    fn the_node_hosts_are_pairs_of_node_and_host() {
-        let h = parse_node_hosts(" pve1=192.0.2.10, pve2 = 192.0.2.11 ,").unwrap();
-        assert_eq!(h["pve1"], "192.0.2.10");
-        assert_eq!(h["pve2"], "192.0.2.11");
-        assert!(parse_node_hosts("pve1").is_err());
-        assert!(parse_node_hosts("pve1=").is_err());
-        assert!(parse_node_hosts("pve1=a,pve1=b").is_err());
-    }
-
-    #[test]
     fn the_guests_and_the_nodes_come_in_a_fixed_order() {
         let r = json!([
             {"type": "lxc", "vmid": 104, "node": "pve1", "status": "stopped"},
@@ -977,20 +815,14 @@ mod tests {
             {"type": "cluster", "name": "lab"},
             {"type": "node", "name": "pve1", "ip": "192.0.2.10"},
         ]);
-        assert_eq!(
-            nodes(&s),
-            [
-                ("pve1".to_string(), Some("192.0.2.10".to_string())),
-                ("pve2".to_string(), Some("192.0.2.11".to_string())),
-            ]
-        );
+        assert_eq!(nodes(&s), ["pve1", "pve2"]);
     }
 
     #[test]
-    fn the_ssh_sections_need_a_node_credential() {
-        let names = |c: &Cluster| sections(c).iter().map(|s| s.name).collect::<Vec<_>>();
+    fn the_sections_are_the_8_api_sections() {
+        let names: Vec<&str> = sections().iter().map(|s| s.name).collect();
         assert_eq!(
-            names(&Cluster::default()),
+            names,
             [
                 "version",
                 "cluster_status",
@@ -1002,10 +834,5 @@ mod tests {
                 "sdn"
             ]
         );
-        let c = Cluster {
-            node_credential: Some("pve-nodes".into()),
-            ..Cluster::default()
-        };
-        assert_eq!(names(&c).len(), 8 + NODE_COMMANDS.len());
     }
 }

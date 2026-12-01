@@ -65,7 +65,6 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "manual_collection",
         include_str!("../migrations/0009_manual_collection.sql"),
     ),
-    (10, "pve", include_str!("../migrations/0010_pve.sql")),
 ];
 
 /// The schema version of this build: the last migration.
@@ -969,7 +968,7 @@ async fn collection(c: &impl GenericClient) -> Result<Collection> {
 }
 
 /// The settings columns, in the order of [`settings_params`].
-const SETTINGS: [&str; 25] = [
+const SETTINGS: [&str; 23] = [
     "credential",
     "route",
     "ssh_algorithms",
@@ -993,8 +992,6 @@ const SETTINGS: [&str; 25] = [
     "network_edge",
     "page_size",
     "collection",
-    "node_credential",
-    "node_hosts",
 ];
 
 /// The insert of a record with its settings, or the update of all its
@@ -1050,8 +1047,6 @@ fn settings_params(s: &Settings) -> Result<Vec<Box<dyn ToSql + Sync + Send>>> {
         w(s.network_edge.map(NetworkEdge::word)),
         Box::new(number("page_size", s.page_size)?),
         w(s.collection.map(CollectionMode::word)),
-        Box::new(s.node_credential.clone()),
-        Box::new(s.node_hosts.clone()),
     ])
 }
 
@@ -1092,8 +1087,6 @@ fn settings(row: &Row) -> Result<Settings> {
         network_edge: word(row, "network_edge", NetworkEdge::parse)?,
         page_size: count(row, "page_size"),
         collection: word(row, "collection", CollectionMode::parse)?,
-        node_credential: row.get("node_credential"),
-        node_hosts: row.get("node_hosts"),
     })
 }
 
@@ -1321,7 +1314,7 @@ mod tests {
         let sql = upsert("devices", &["name", "device_group"]);
         assert!(sql.starts_with("INSERT INTO devices (name, device_group, credential, route,"));
         assert!(sql.contains("VALUES ($1, $2, $3,"));
-        assert!(sql.contains("$27)"));
+        assert!(sql.contains("$25)"));
         assert!(
             sql.contains("ON CONFLICT (name) DO UPDATE SET device_group = EXCLUDED.device_group")
         );

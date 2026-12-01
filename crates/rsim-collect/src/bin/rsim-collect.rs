@@ -53,10 +53,7 @@
 //! | `PVE_<NAME>_TOKEN` | The API token `USER@REALM!TOKENID=UUID`, sent as `Authorization: PVEAPIToken=<token>` |
 //! | `PVE_<NAME>_TLS` | `pin` (the default), `ca` with `PVE_<NAME>_CA_FILE`, or `none` |
 //! | `PVE_<NAME>_TIMEOUT`, `PVE_<NAME>_SECTION_TIMEOUT`, `PVE_<NAME>_REQUEST_TIMEOUT` | The time limits of the device, of one section and of one request |
-//! | `PVE_<NAME>_VIA`, `PVE_<NAME>_PROXY` | The jump hosts and the proxy to the API and to the nodes |
-//! | `PVE_<NAME>_NODE_USER` | The SSH user of the nodes. With it, the source reads the SSH sections of each node. |
-//! | `PVE_<NAME>_NODE_PASS`, `PVE_<NAME>_NODE_KEY_FILE`, `PVE_<NAME>_NODE_KEY_PASS`, `PVE_<NAME>_NODE_AGENT` | The SSH secret of the nodes, as for VyOS |
-//! | `PVE_<NAME>_NODE_HOSTS` | The SSH host of each node as `node=host`, separated by commas. A node with no host uses its `ip` of `/cluster/status`. |
+//! | `PVE_<NAME>_VIA`, `PVE_<NAME>_PROXY` | The jump hosts and the proxy to the API |
 //! | `JUMP_<NAME>_IP` | The address of the jump host `<name>` |
 //! | `JUMP_<NAME>_USER` | The user on the jump host |
 //! | `JUMP_<NAME>_PASS`, `JUMP_<NAME>_KEY_FILE`, `JUMP_<NAME>_KEY_PASS`, `JUMP_<NAME>_AGENT` | The secret of the jump host, as for VyOS |
@@ -99,8 +96,7 @@
 //! orchestrator takes as its token. An Equinix account takes a password
 //! credential as its OAuth2 client, with the client id as the user. An env credential of a VeloCloud
 //! orchestrator and of a Proxmox VE device reads `<P>_TOKEN`. A Proxmox VE
-//! device takes an API key credential as its token, and the setting
-//! `node_credential` names the SSH credential of its nodes. The settings `orchestrator_release`,
+//! device takes an API key credential as its token. The settings `orchestrator_release`,
 //! `api_base`, `concurrency` and `refresh_seconds` of a VeloCloud device
 //! give its orchestrator; a device with no release fails before any read.
 //! The client certificate of the UniFi consoles stays in
@@ -126,7 +122,7 @@ use rsim_collect::https::{
 use rsim_collect::iosxe::{IosxeSource, SHELL_SETUP as IOSXE_SHELL_SETUP};
 use rsim_collect::iosxr::{IosxrSource, SHELL_SETUP as IOSXR_SHELL_SETUP};
 use rsim_collect::nxos::{NxosSource, SHELL_SETUP};
-use rsim_collect::pve::{self, Cluster, PveSource};
+use rsim_collect::pve::{self, PveSource};
 use rsim_collect::ssh::{Algorithms, CommandMode, SshLimits, SshProfile, SshTransport};
 use rsim_collect::unifi::UnifiSource;
 use rsim_collect::velocloud::{self, Orchestrator, VelocloudMemory, VelocloudSource};
@@ -134,7 +130,7 @@ use rsim_collect::vyos::VyosSource;
 use rsim_collect::{
     CaptureBgp, Clock, Collector, Credential, CycleReport, DEFAULT_INTERVAL, Device, Https,
     InventoryList, Jump, Limits, MemoryCredentials, PinPolicy, Proxy, ProxyLogin, Route, Schedule,
-    Secret, Source, Ssh, TimeLimits, TokioClock, TrustStore, Vendor, WAKE_LIMIT,
+    Secret, Source, TimeLimits, TokioClock, TrustStore, Vendor, WAKE_LIMIT,
 };
 use rsim_inventory::env::parse_env;
 use rsim_inventory::{CredentialKind, CredentialSource, Inventory, Sealed, SecretKey};
@@ -245,8 +241,6 @@ struct Setup {
     orchestrators: Vec<(String, Orchestrator)>,
     /// The settings of each Equinix account.
     accounts: Vec<(String, Account)>,
-    /// The settings of each Proxmox VE device.
-    clusters: Vec<(String, Cluster)>,
 }
 
 impl Setup {
@@ -264,7 +258,6 @@ impl Setup {
             api_servers: Vec::new(),
             orchestrators: Vec::new(),
             accounts: Vec::new(),
-            clusters: Vec::new(),
         }
     }
 }
@@ -546,16 +539,13 @@ struct PveDevice {
     /// The `<NAME>` of its keys.
     name: String,
     device: Device,
-    cluster: Cluster,
     profile: HttpsProfile,
     times: Option<TimeLimits>,
     request_timeout: Option<Duration>,
 }
 
 /// The Proxmox VE devices of the env file: each `PVE_<NAME>_URL` with
-/// `PVE_<NAME>_TOKEN`, the value `USER@REALM!TOKENID=UUID`. With
-/// `PVE_<NAME>_NODE_USER` and its SSH secret, the source reads the nodes over
-/// SSH, at the hosts of `PVE_<NAME>_NODE_HOSTS`.
+/// `PVE_<NAME>_TOKEN`, the value `USER@REALM!TOKENID=UUID`.
 fn pve_env(
     env: &BTreeMap<String, String>,
     credentials: &mut MemoryCredentials,
@@ -587,22 +577,6 @@ fn pve_env(
             Some("none") => TlsTrust::NoVerify,
             Some(t) => return Err(format!("{p}_TLS {t} is not pin, ca or none")),
         };
-        let node_credential = match get("NODE_USER") {
-            Some(user) => {
-                let c = format!("{id}-nodes");
-                credentials.insert(
-                    &c,
-                    Credential {
-                        user: user.clone(),
-                        secret: ssh_secret(env, &format!("{p}_NODE"))?,
-                    },
-                );
-                Some(c)
-            }
-            None => None,
-        };
-        let node_hosts = pve::parse_node_hosts(get("NODE_HOSTS").map_or("", String::as_str))
-            .map_err(|e| format!("{p}_NODE_HOSTS: {e}"))?;
         rsim_inventory::env::check_section_name(env, "PVE", name)?;
         out.push(PveDevice {
             name: name.to_string(),
@@ -615,10 +589,6 @@ fn pve_env(
                 capture_bgp: Default::default(),
                 route: route(env, "PVE", Some(name), credentials)?,
                 interval: DEFAULT_INTERVAL,
-            },
-            cluster: Cluster {
-                node_credential,
-                node_hosts,
             },
             profile: HttpsProfile {
                 trust,
@@ -999,7 +969,6 @@ fn setup(env: &BTreeMap<String, String>) -> Result<Setup, String> {
     }
     for p in pve_env(env, &mut s.credentials)? {
         let id = p.device.id.clone();
-        s.clusters.push((id.clone(), p.cluster));
         s.https_profiles.push((id.clone(), p.profile));
         if let Some(t) = p.times {
             s.times.push((id.clone(), t));
@@ -1391,27 +1360,6 @@ fn setup_from_inventory(
         references.add(&credential, secret, user)?;
         let route = inventory_route(inv, secrets, st.route.value.as_deref(), &mut references)
             .map_err(|e| format!("the device {}: {e}", d.name))?;
-        if vendor == Vendor::Pve {
-            let node_credential = st.node_credential.value.clone();
-            if let Some(c) = &node_credential {
-                let secret = reference(inv, secrets, c, Use::Ssh)
-                    .map_err(|e| format!("the device {}: {e}", d.name))?;
-                references.add(
-                    c,
-                    secret,
-                    format!("the nodes of the device {} (SSH)", d.name),
-                )?;
-            }
-            let node_hosts = pve::parse_node_hosts(st.node_hosts.value.as_deref().unwrap_or(""))
-                .map_err(|e| format!("the device {}: node_hosts: {e}", d.name))?;
-            s.clusters.push((
-                d.name.clone(),
-                Cluster {
-                    node_credential,
-                    node_hosts,
-                },
-            ));
-        }
         if vendor == Vendor::Equinix {
             s.accounts.push((
                 d.name.clone(),
@@ -1591,8 +1539,7 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
     }
     let vyos = VyosSource::new(ssh.clone());
     let iosxr = IosxrSource::new(ssh.clone());
-    let iosxe = IosxeSource::new(ssh.clone());
-    let node_ssh: Arc<dyn Ssh> = ssh;
+    let iosxe = IosxeSource::new(ssh);
     let clock: Arc<dyn Clock> = Arc::new(TokioClock::system());
     let mut https = HttpsTransport::new(credentials, trust.clone(), HttpsLimits::default())
         .with_default_profile(setup.https)
@@ -1614,10 +1561,7 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
     for (id, a) in setup.accounts {
         equinix = equinix.with_account(&id, a);
     }
-    let mut pve = PveSource::new(https.clone()).with_ssh(node_ssh);
-    for (id, c) in setup.clusters {
-        pve = pve.with_cluster(&id, c);
-    }
+    let pve = PveSource::new(https.clone());
     let mut vco = VelocloudSource::new(https.clone(), memory.clone(), clock);
     for (id, o) in setup.orchestrators {
         vco = vco.with_orchestrator(&id, o);

@@ -731,9 +731,7 @@ impl Builder<'_> {
 impl Builder<'_> {
     /// The Proxmox VE devices: one group and one device `pve-<name>` for each
     /// `PVE_<NAME>_URL`, with the credential `pve-<name>` of `PVE_<NAME>`,
-    /// which reads `PVE_<NAME>_TOKEN`. With `PVE_<NAME>_NODE_USER`, the
-    /// credential `pve-<name>-nodes` of `PVE_<NAME>_NODE` is the SSH
-    /// credential of the nodes.
+    /// which reads `PVE_<NAME>_TOKEN`.
     fn pve(&mut self) -> Result<(), String> {
         let env = self.env;
         for (key, url) in env {
@@ -769,16 +767,6 @@ impl Builder<'_> {
             } else {
                 None
             };
-            let node_credential = match get("NODE_USER") {
-                Some(_) => {
-                    let node_prefix = key("NODE");
-                    check_secret(env, &node_prefix)?;
-                    let c = format!("{group}-nodes");
-                    self.credential(&c, CredentialSource::Env, &node_prefix);
-                    Some(c)
-                }
-                None => None,
-            };
             let mut g = Settings {
                 credential: Some(group.clone()),
                 tls_trust,
@@ -786,8 +774,6 @@ impl Builder<'_> {
                 timeout_seconds: seconds(env, &key("TIMEOUT"))?,
                 section_timeout_seconds: seconds(env, &key("SECTION_TIMEOUT"))?,
                 request_timeout_seconds: seconds(env, &key("REQUEST_TIMEOUT"))?,
-                node_credential,
-                node_hosts: get("NODE_HOSTS").cloned(),
                 ..Settings::default()
             };
             if self.has_route_keys("PVE", Some(name)) || self.has_route_keys("PVE", None) {
@@ -1075,39 +1061,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pve_device_has_its_token_and_its_node_credential() {
-        let env = parse_env(
-            "PVE_LAB_URL=https://192.0.2.20:8006/\nPVE_LAB_TOKEN=ro@pve!collect=fake\n\
-             PVE_LAB_NODE_USER=root\nPVE_LAB_NODE_AGENT=default\n\
-             PVE_LAB_NODE_HOSTS=pve1=192.0.2.21\n",
-        );
+    fn a_pve_device_has_its_token() {
+        let env =
+            parse_env("PVE_LAB_URL=https://192.0.2.20:8006/\nPVE_LAB_TOKEN=ro@pve!collect=fake\n");
         let r = import(&env).unwrap();
-        let token = r.credentials.iter().find(|c| c.name == "pve-lab").unwrap();
-        assert_eq!(token.key.as_deref(), Some("PVE_LAB"));
-        let nodes = r
-            .credentials
-            .iter()
-            .find(|c| c.name == "pve-lab-nodes")
-            .unwrap();
-        assert_eq!(nodes.key.as_deref(), Some("PVE_LAB_NODE"));
+        assert_eq!(r.credentials.len(), 1);
+        assert_eq!(r.credentials[0].name, "pve-lab");
+        assert_eq!(r.credentials[0].key.as_deref(), Some("PVE_LAB"));
         let devices = inventory(r).resolve().unwrap();
         assert_eq!(devices[0].name, "pve-lab");
         assert_eq!(devices[0].vendor, "pve");
         assert_eq!(devices[0].address, "https://192.0.2.20:8006");
         let st = &devices[0].settings;
         assert_eq!(st.tls_trust.value, TlsTrust::Pin);
-        assert_eq!(st.node_credential.value.as_deref(), Some("pve-lab-nodes"));
-        assert_eq!(st.node_hosts.value.as_deref(), Some("pve1=192.0.2.21"));
         let no_token = parse_env("PVE_LAB_URL=https://192.0.2.20:8006\n");
         assert!(import(&no_token).unwrap_err().contains("PVE_LAB_TOKEN"));
-        let no_secret = parse_env(
-            "PVE_LAB_URL=https://192.0.2.20:8006\nPVE_LAB_TOKEN=t\nPVE_LAB_NODE_USER=root\n",
-        );
-        assert!(
-            import(&no_secret)
-                .unwrap_err()
-                .contains("PVE_LAB_NODE_PASS")
-        );
     }
 
     #[test]

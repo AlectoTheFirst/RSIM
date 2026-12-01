@@ -1,6 +1,6 @@
-//! The Proxmox VE source on a fake API and fake nodes: the order of the
-//! reads, the kept keys of the guest config, the gaps, the dependent reads,
-//! the SSH sections of the nodes and the change hashes of 2 cycles.
+//! The Proxmox VE source on a fake API: the order of the reads, the kept
+//! keys of the guest config, the gaps, the dependent reads and the change
+//! hashes of 2 cycles.
 
 #![cfg(feature = "pve")]
 
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsim_collect::fake::FakeTransport;
-use rsim_collect::pve::{BASE, Cluster, NODE_COMMANDS, PveSource};
+use rsim_collect::pve::{BASE, PveSource};
 use rsim_collect::*;
 use rsim_store::Store;
 use serde_json::{Value, json};
@@ -166,10 +166,8 @@ fn api(t: &FakeTransport, cpu: f64) {
     }
 }
 
-fn source(t: &Arc<FakeTransport>, cluster: Cluster) -> PveSource {
+fn source(t: &Arc<FakeTransport>) -> PveSource {
     PveSource::new(t.clone())
-        .with_ssh(t.clone())
-        .with_cluster(ID, cluster)
 }
 
 async fn fetch(src: &PveSource) -> Vec<RawSection> {
@@ -193,7 +191,7 @@ fn json_of(r: &Result<Vec<u8>, TransportError>) -> Value {
 async fn the_api_sections_read_the_nodes_the_guests_and_the_firewall() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     api(&t, 0.1);
-    let s = fetch(&source(&t, Cluster::default())).await;
+    let s = fetch(&source(&t)).await;
     let names: Vec<&str> = s.iter().map(|s| s.spec.name).collect();
     assert_eq!(
         names,
@@ -210,6 +208,10 @@ async fn the_api_sections_read_the_nodes_the_guests_and_the_firewall() {
     );
     for x in &s {
         assert!(x.result.is_ok(), "{}: {:?}", x.spec.name, x.result);
+    }
+    for (device, command) in t.log() {
+        assert_eq!(device, ID);
+        assert!(command.starts_with(BASE), "{command}");
     }
     let resources = json_of(by_name(&s, "resources"));
     let ids: Vec<&str> = resources
@@ -289,7 +291,7 @@ async fn a_failed_resources_read_is_not_followed_by_the_guest_reads() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     api(&t, 0.1);
     status(&t, "/cluster/resources", 403, "Permission check failed");
-    let s = fetch(&source(&t, Cluster::default())).await;
+    let s = fetch(&source(&t)).await;
     let TransportError::Command(e) = by_name(&s, "resources").clone().unwrap_err() else {
         panic!("a 403 of resources fails the section");
     };
@@ -310,7 +312,7 @@ async fn a_failed_resources_read_is_not_followed_by_the_guest_reads() {
 #[tokio::test]
 async fn a_connect_error_fails_each_section_and_sends_nothing_more() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
-    let s = fetch(&source(&t, Cluster::default())).await;
+    let s = fetch(&source(&t)).await;
     assert!(
         s.iter()
             .all(|x| matches!(x.result, Err(TransportError::Connect(_))))
@@ -323,51 +325,11 @@ async fn a_401_fails_the_section_as_not_authorized() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     api(&t, 0.1);
     status(&t, "/nodes/pve1/qemu/101/config", 401, "");
-    let s = fetch(&source(&t, Cluster::default())).await;
+    let s = fetch(&source(&t)).await;
     let TransportError::Command(e) = by_name(&s, "guest_config").clone().unwrap_err() else {
         panic!("a 401 fails the section");
     };
     assert!(e.ends_with("not authorized"), "{e}");
-}
-
-#[tokio::test]
-async fn the_ssh_sections_read_each_node_at_its_host() {
-    let t = Arc::new(FakeTransport::new(Duration::ZERO));
-    api(&t, 0.1);
-    let node = format!("{ID}/node/pve1");
-    for (name, command) in NODE_COMMANDS {
-        let answer = match name {
-            "node_fdb" => {
-                json!([{"mac": "00:00:5e:00:53:01", "ifname": "tap101i0", "master": "vmbr0"}])
-            }
-            "node_lldp" => {
-                t.reply(
-                    &node,
-                    command,
-                    Err(TransportError::Command("exit status 127".into())),
-                );
-                continue;
-            }
-            _ => json!([]),
-        };
-        t.reply(&node, command, Ok(answer.to_string().into_bytes()));
-    }
-    let cluster = Cluster {
-        node_credential: Some("pve-lab-nodes".into()),
-        node_hosts: [("pve1".to_string(), "192.0.2.30".to_string())].into(),
-    };
-    let s = fetch(&source(&t, cluster)).await;
-    assert_eq!(s.len(), 8 + NODE_COMMANDS.len());
-    let fdb = json_of(by_name(&s, "node_fdb"));
-    assert_eq!(fdb["pve1"][0]["ifname"], "tap101i0");
-    let lldp = json_of(by_name(&s, "node_lldp"));
-    assert!(lldp["pve1"]["gap"].as_str().unwrap().contains("127"));
-    assert!(
-        t.log()
-            .iter()
-            .any(|(d, c)| *d == node && c == "bridge -j fdb show"),
-        "the node device runs the command"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -389,7 +351,7 @@ async fn a_cycle_with_only_changed_counters_writes_no_snapshot() {
         clock.clone(),
     )
     .unwrap()
-    .with_source(Arc::new(source(&t, Cluster::default())));
+    .with_source(Arc::new(source(&t)));
     let r = c.run_cycle().await.unwrap();
     assert!(r.failed.is_empty(), "{r:?}");
     assert!(r.snapshot.is_some());

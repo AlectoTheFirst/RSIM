@@ -576,8 +576,6 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   { key: "refresh_seconds", label: "module refresh", kind: "number", min: 0, max: 86400, unit: "s", fallback: "1800", transport: "https", vendors: ["velocloud"] },
   { key: "network_edge", label: "Network Edge", kind: "choice", choices: ["off", "on"], fallback: "off", transport: "https", vendors: ["equinix"] },
   { key: "page_size", label: "page size", kind: "number", min: 1, max: 1000, fallback: "100", transport: "https", vendors: ["equinix"] },
-  { key: "node_credential", label: "node credential", kind: "credential", fallback: "none", transport: "https", vendors: ["pve"] },
-  { key: "node_hosts", label: "node hosts", kind: "text", fallback: "none", transport: "https", vendors: ["pve"] },
 ];
 
 /** The text of the default of a setting for a vendor. */

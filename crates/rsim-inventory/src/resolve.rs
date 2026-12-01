@@ -135,10 +135,6 @@ pub struct ResolvedSettings {
     pub network_edge: Resolved<NetworkEdge>,
     pub page_size: Resolved<u32>,
     pub collection: Resolved<CollectionMode>,
-    /// Node credential
-    pub node_credential: Resolved<Option<String>>,
-    /// Node hosts
-    pub node_hosts: Resolved<Option<String>>,
 }
 
 /// The settings of a device of a vendor that inherits from a group.
@@ -217,8 +213,6 @@ pub fn resolve_settings(device: &Settings, group: &Settings, vendor: &str) -> Re
         network_edge: pick(&device.network_edge, &group.network_edge, NetworkEdge::Off),
         page_size: pick(&device.page_size, &group.page_size, DEFAULT_PAGE_SIZE),
         collection: pick(&device.collection, &group.collection, CollectionMode::Auto),
-        node_credential: opt(&device.node_credential, &group.node_credential),
-        node_hosts: opt(&device.node_hosts, &group.node_hosts),
     }
 }
 

@@ -3417,14 +3417,6 @@
           "network_edge": {
             "$ref": "#/components/schemas/Resolved9"
           },
-          "node_credential": {
-            "$ref": "#/components/schemas/Resolved",
-            "description": "Node credential"
-          },
-          "node_hosts": {
-            "$ref": "#/components/schemas/Resolved",
-            "description": "Node hosts"
-          },
           "nxos_json": {
             "$ref": "#/components/schemas/Resolved5"
           },
@@ -3495,9 +3487,7 @@
           "refresh_seconds",
           "network_edge",
           "page_size",
-          "collection",
-          "node_credential",
-          "node_hosts"
+          "collection"
         ],
         "type": "object"
       },
@@ -4345,20 +4335,6 @@
               {
                 "type": "null"
               }
-            ]
-          },
-          "node_credential": {
-            "description": "Node credential",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "node_hosts": {
-            "description": "Node hosts",
-            "type": [
-              "string",
-              "null"
             ]
           },
           "nxos_json": {
