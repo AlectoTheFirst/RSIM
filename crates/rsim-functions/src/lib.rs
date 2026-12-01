@@ -1,12 +1,13 @@
 //! The network function library of rsim: ingress, VRF selection, zone lookup,
 //! ACL match, firewall policy, firewall session, source NAT, destination NAT,
 //! route lookup, next-hop resolution, egress, the tunnel ends, the overlay
-//! of an SD-WAN and the circuits of a provider.
+//! of an SD-WAN, the circuits of a provider and the host ports of a bridge.
 
 pub mod circuit;
 pub mod common;
 pub mod fib;
 pub mod forwarding;
+pub mod host_port;
 pub mod layer2;
 pub mod multicast;
 pub mod nat;
@@ -26,6 +27,7 @@ pub use forwarding::{
     DeviceDelivery, Egress, EgressMode, ExitMark, Ingress, Link, LocalInput, Tag, VrfSelection,
     ZoneLookup, ZoneRole,
 };
+pub use host_port::{HostPort, PortState};
 pub use layer2::{
     BROADCAST, Flood, HostMac, HostResolution, Layer3HandOff, LinkEnd, LinkFacts, MacEntry,
     MacLookup, PortEgress, PortIngress, PortPeer, Unplaced, WirelessAttachment,

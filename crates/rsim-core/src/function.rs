@@ -40,6 +40,8 @@ pub enum FunctionKind {
     PortEgress,
     WirelessAttachment,
     Layer3HandOff,
+    /// The state of a host port and the addresses of the host behind it.
+    HostPort,
     /// A point-to-point circuit of a provider between 2 ports.
     Circuit,
     /// A push or a pop of one VLAN tag.
