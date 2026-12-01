@@ -2,7 +2,8 @@
 //! with the VyOS router `r1`, on synthetic sections. The node `pve1` has the
 //! bridge `vmbr0` on `nic0` with the node address 192.0.2.20, the guest
 //! `vm-a` (201) with no agent, the guest `vm-b` (202) with its agent, and the
-//! stopped container `vm-c` (203). The router has a BGP host route of
+//! stopped container `vm-c` (203). The switch has `vm-a`, `vm-b` and the
+//! node as clients of port 4. The router has a BGP host route of
 //! 192.0.2.140 through both running guests and a BGP route of
 //! 192.0.2.160/27 through `vm-b`.
 
@@ -47,7 +48,11 @@ fn unifi(name: &str) -> (String, (Vec<u8>, String)) {
             }
         }
         "clients" => {
-            for (mac, cname, ip) in [(G1, "vm-a", "192.0.2.30"), (NODE, "pve1", "192.0.2.20")] {
+            for (mac, cname, ip) in [
+                (G1, "vm-a", "192.0.2.30"),
+                (G2, "vm-b", "192.0.2.31"),
+                (NODE, "pve1", "192.0.2.20"),
+            ] {
                 rows.push(
                     json!({"mac": mac, "name": cname, "ip": ip, "network_id": "n-lan",
                     "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4}),
@@ -286,7 +291,12 @@ fn a_guest_reaches_a_guest_of_its_bridge_domain_on_the_node() {
 fn a_host_behind_the_switch_reaches_a_guest_and_the_reply_comes_back() {
     let t = twin();
     let a = run(&t, "192.0.2.50", "192.0.2.31", true);
-    assert_eq!(delivered(&a), BTreeSet::from(["vm-b-202-net0".to_string()]));
+    assert_eq!(
+        delivered(&a),
+        BTreeSet::from(["vm-b-202-net0".to_string()]),
+        "{:?}",
+        path(&a, 0)
+    );
     let p = path(&a, 0);
     for want in [
         "sw1/port/4/out",
