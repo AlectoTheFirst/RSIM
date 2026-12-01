@@ -6,7 +6,7 @@
 │             edge-interfaces     │││                                                              │
 │             neighbours          │││                                                              │
 │             fabric-connections  │││                                                              │
-│             interfaces          │││                                                              │
+│             guests              │││                                                              │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   f filter   / search   w twins   : command   ? keys   q quit                           
                                                                                                     

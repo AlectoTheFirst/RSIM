@@ -6,7 +6,7 @@
 │             edge-interfaces     │││ spine1  eth1       leaf1        eth1            ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not availa │
 │             neighbours          │││ spine2  eth1       leaf1        eth2            ╱╱╱ not available  ╱╱╱ not available  ╱╱╱ not availa │
 │             fabric-connections  │││                                                                                                      │
-│             interfaces          │││                                                                                                      │
+│             guests              │││                                                                                                      │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             

@@ -6,9 +6,9 @@
 │             edge-interfaces     ┃││ leaf2   tenant  10.1.0.0/24  static     leaf2/route  192.0.2.1@nve1  leaf2.conf:13-13                │
 │             neighbours          │││ leaf3   tenant  10.1.0.0/24  static     leaf3/route  192.0.2.1@nve1  leaf3.conf:13-13                │
 │             fabric-connections  │││ leaf4   tenant  10.1.0.0/24  static     leaf4/route  192.0.2.1@nve1  leaf4.conf:13-13                │
+│             guests              │││                                                                                                      │
 │             interfaces          │││                                                                                                      │
 │ Forwarding  functions           │││                                                                                                      │
-│             fib                 │││                                                                                                      │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             
@@ -22,8 +22,8 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glmmmmmmmmmmllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 opppppoqqqqooopppppoqqqooopppoqqqqooopoqqqqqqooopoqqqqooopoqqqqqqqqqooopoqqqqqqqqqqqqqooopoqqqqqqooopppoqqqqooopoqqqqqqqooopoqqqqooopoqqqqoo
 oooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooo

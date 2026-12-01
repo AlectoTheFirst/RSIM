@@ -6,15 +6,15 @@
 │             edge-interfaces     ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_col │                   │ os_version     ╱╱╱ no
 │             neighbours          ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_col │                   │ serial         ╱╱╱ no
 │             fabric-connections  ┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_col │                   │ management_address  ╱
-│             interfaces          ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_col │                   │ collected_at   ╱╱╱ no
-│ Forwarding  functions           ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_col │                   │ store_device   ╱╱╱ no
-│             fib                 ┃││                                        │                   │ provenance           
-│             routes              ┃││                                        │                   │ Tables               
-│             links               ┃││                                        │                   │ functions            
-│ Layer 2     mac                 ┃││                                        │                   │ attachments          
-│             arp                 │││                                        │                   │ edge-interfaces      
-│ Routing     rib-guard           │││                                        │                   │ fib                  
-│             ospf-guard          │││                                        │                   │ rib-guard            
+│             guests              ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_col │                   │ collected_at   ╱╱╱ no
+│             interfaces          ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_col │                   │ store_device   ╱╱╱ no
+│ Forwarding  functions           ┃││                                        │                   │ provenance           
+│             fib                 ┃││                                        │                   │ Tables               
+│             routes              ┃││                                        │                   │ functions            
+│             links               │││                                        │                   │ attachments          
+│ Layer 2     mac                 │││                                        │                   │ edge-interfaces      
+│             arp                 │││                                        │                   │ fib                  
+│ Routing     rib-guard           │││                                        │                   │ rib-guard            
 ╰──────────────────────────────────╯╰────────────────────────────────────────╯                   ╰──────────────────────
  Enter open   Esc close   : command   ? keys   q quit                                                                   
                                                                                                                         
@@ -28,14 +28,14 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjj
 gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnmmmniiiiiiiiiiiiinnmmmniiiiiiingjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiimmmmmm
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiiiiiiim
 gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnmmmniiiiiiiiiiiiinnmmmniiiiiiingjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiimmmmmm
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiimmmmmm
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiinnnnnn
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggaaaaaaaaarrracccccccccccccaarrracccccccngjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiimmmmmm
+gniiiiiiiiiinnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjkniiiiiiiiiiiiiiinnnnnn
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaamggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknhhhhhhnnnnnnnnnnnnnnn
 gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnmggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssnnnnnnnnnnnn
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaamggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssssnnnnnnnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssssssssnnnnnn
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaagggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssnnnnnnnnnnnnnnnnnn
-gnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssnnnnnnnnnnnn
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssssnnnnnnnnnn
+gniiiiiiinnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssssssssnnnnnn
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssnnnnnnnnnnnnnnnnnn
+gniiiiiiinnnnnnnnnnnnnnnnnnnnnnnnngggnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnngjjjjjjjjjjjjjjjjjjjknsssssssssnnnnnnnnnnnn
 ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjkkkkkkkkkkkkkkkkkkkkkkk
 jtttttjuuuujjjtttjuuuuujjjtjuuuuuuujjjtjuuuujjjtjuuuujjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj

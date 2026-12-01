@@ -6,25 +6,25 @@
 │             edge-interfaces      ││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱ ││ os_version        ╱╱╱ not_collected             ┃│
 │             neighbours           ││                                                  ││ serial            ╱╱╱ not_collected             ┃│
 │             fabric-connections   ││                                                  ││ management_address  ╱╱╱ not_collected           ┃│
-│             interfaces           ││                                                  ││ collected_at      ╱╱╱ not_collected             ┃│
-│ Forwarding  functions            ││                                                  ││ store_device      ╱╱╱ not available             ┃│
-│             fib                  ││                                                  ││ provenance                                      ┃│
-│             routes               ││                                                  ││ Tables                                          ┃│
-│             links                ││                                                  ││ functions                                       ┃│
-│ Layer 2     mac                  ││                                                  ││ attachments                                     ┃│
-│             arp                  ││                                                  ││ edge-interfaces                                 ┃│
-│ Routing     rib-guard            ││                                                  ││ fib                                             ┃│
-│             ospf-guard           ││                                                  ││ rib-guard                                       ┃│
-│             bgp-sessions         ││                                                  ││ ospf-guard                                      ┃│
-│             sdwan-paths          ││                                                  ││ coverage                                        ┃│
-│ Coverage    coverage             ││                                                  ││ neighbours                                      ┃│
-│                                  ││                                                  ││ fabric-connections                              ┃│
+│             guests               ││                                                  ││ collected_at      ╱╱╱ not_collected             ┃│
+│             interfaces           ││                                                  ││ store_device      ╱╱╱ not available             ┃│
+│ Forwarding  functions            ││                                                  ││ provenance                                      ┃│
+│             fib                  ││                                                  ││ Tables                                          ┃│
+│             routes               ││                                                  ││ functions                                       ┃│
+│             links                ││                                                  ││ attachments                                     ┃│
+│ Layer 2     mac                  ││                                                  ││ edge-interfaces                                 ┃│
+│             arp                  ││                                                  ││ fib                                             ┃│
+│ Routing     rib-guard            ││                                                  ││ rib-guard                                       ┃│
+│             ospf-guard           ││                                                  ││ ospf-guard                                      ┃│
+│             bgp-sessions         ││                                                  ││ coverage                                        ┃│
+│             sdwan-paths          ││                                                  ││ neighbours                                      ┃│
+│ Coverage    coverage             ││                                                  ││ fabric-connections                              ┃│
+│                                  ││                                                  ││ guests                                          ┃│
 │                                  ││                                                  ││ bgp-sessions                                    ┃│
 │                                  ││                                                  ││ sdwan-paths                                     ┃│
 │                                  ││                                                  ││ interfaces                                      ┃│
-│                                  ││                                                  ││ routes                                          ┃│
-│                                  ││                                                  ││ mac                                             ┃│
-│                                  ││                                                  ││ arp                                             ││
+│                                  ││                                                  ││ routes                                          ││
+│                                  ││                                                  ││ mac                                             ││
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────╯╰──────────────────────────────────────────────────╯
  Enter open   Esc close   : command   ? keys   q quit                                                                                       
                                                                                                                                             
@@ -38,23 +38,23 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggdddddddddnnndkkkkkkkkkkkkkddnnndkkkkkkkkkkk
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiippppppppppppppppplllllllllllllpj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiiiippppppppppppppppplllllllllllpj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiippppppppppppppppplllllllllllllpj
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiippppppppppppppppplllllllllllllpj
-gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiillllllllllllllllllllllllllllllpj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiippppppppppppppppplllllllllllllpj
+gliiiiiiiiiilllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjliiiiiiiiiiiiiiiiiillllllllllllllllllllllllllllllpj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlhhhhhhllllllllllllllllllllllllllllllllllllllllllpj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqlllllllllllllllllllllllllllllllllllllllpj
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqlllllllllllllllllllllllllllllllllllllpj
-gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqqqqqlllllllllllllllllllllllllllllllllpj
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqlllllllllllllllllllllllllllllllllllllllllllllpj
-gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqlllllllllllllllllllllllllllllllllllllllpj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqlllllllllllllllllllllllllllllllllllllpj
+gliiiiiiillllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqqqqqlllllllllllllllllllllllllllllllllpj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqlllllllllllllllllllllllllllllllllllllllllllllpj
+gliiiiiiillllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqlllllllllllllllllllllllllllllllllllllllpj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqllllllllllllllllllllllllllllllllllllllpj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqllllllllllllllllllllllllllllllllllllllllpj
-gaccccccccaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqllllllllllllllllllllllllllllllllllllllpj
-gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllpj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqllllllllllllllllllllllllllllllllllllllpj
+gliiiiiiiilllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllpj
+gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqllllllllllllllllllllllllllllllllllllllllllpj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqqllllllllllllllllllllllllllllllllllllpj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqqlllllllllllllllllllllllllllllllllllllpj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqqqqqllllllllllllllllllllllllllllllllllllllpj
-gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqllllllllllllllllllllllllllllllllllllllllllpj
-gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqlllllllllllllllllllllllllllllllllllllllllllllpj
+gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqqqqllllllllllllllllllllllllllllllllllllllllllgj
 gllllllllllllllllllllllllllllllllllggllllllllllllllllllllllllllllllllllllllllllllllllllgjlqqqlllllllllllllllllllllllllllllllllllllllllllllgj
 ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 rsssssrttttrrrsssrtttttrrrsrtttttttrrrsrttttrrrsrttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr

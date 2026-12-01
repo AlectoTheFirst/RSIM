@@ -6,15 +6,15 @@
 │             edge-interfaces     ┃││ leaf1   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱ ││ os_version        ╱╱╱ not_collected             ┃│
 │             neighbours          ┃││                                                  ││ serial            ╱╱╱ not_collected             ┃│
 │             fabric-connections  ┃││                                                  ││ management_address  ╱╱╱ not_collected           ┃│
-│             interfaces          ┃││                                                  ││ collected_at      ╱╱╱ not_collected             ┃│
-│ Forwarding  functions           ┃││                                                  ││ store_device      ╱╱╱ not available             ┃│
-│             fib                 ┃││                                                  ││ provenance                                      ││
-│             routes              ┃││                                                  ││ Tables                                          ││
-│             links               ┃││                                                  ││ functions                                       ││
-│ Layer 2     mac                 ┃││                                                  ││ attachments                                     ││
-│             arp                 │││                                                  ││ edge-interfaces                                 ││
-│ Routing     rib-guard           │││                                                  ││ fib                                             ││
-│             ospf-guard          │││                                                  ││ rib-guard                                       ││
+│             guests              ┃││                                                  ││ collected_at      ╱╱╱ not_collected             ┃│
+│             interfaces          ┃││                                                  ││ store_device      ╱╱╱ not available             ┃│
+│ Forwarding  functions           ┃││                                                  ││ provenance                                      ││
+│             fib                 ┃││                                                  ││ Tables                                          ││
+│             routes              ┃││                                                  ││ functions                                       ││
+│             links               │││                                                  ││ attachments                                     ││
+│ Layer 2     mac                 │││                                                  ││ edge-interfaces                                 ││
+│             arp                 │││                                                  ││ fib                                             ││
+│ Routing     rib-guard           │││                                                  ││ rib-guard                                       ││
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────╯╰──────────────────────────────────────────────────╯
  Enter open   Esc close   : command   ? keys   q quit                                                                                       
                                                                                                                                             
@@ -28,14 +28,14 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggdddddddddooodkkkkkkkkkkkkkddooodkkkkkkkkkkk
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiilllllllllllllllllmmmmmmmmmmmmmlj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiiiilllllllllllllllllmmmmmmmmmmmlj
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiilllllllllllllllllmmmmmmmmmmmmmlj
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiilllllllllllllllllmmmmmmmmmmmmmlj
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiilllllllllllllllllmmmmmmmmmmmmmlj
+gmiiiiiiiiiimmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmiiiiiiiiiiiiiiiiiimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmhhhhhhmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaagggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
+gmiiiiiiimmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
+gmiiiiiiimmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjmqqqqqqqqqmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgj
 ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 rsssssrttttrrrsssrtttttrrrsrtttttttrrrsrttttrrrsrttttrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr
 rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr

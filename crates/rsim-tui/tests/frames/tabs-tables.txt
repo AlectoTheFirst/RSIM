@@ -6,15 +6,15 @@
 │             edge-interfaces     ┃││                                                                                  │
 │             neighbours          ┃││                                                                                  │
 │             fabric-connections  ┃││                                                                                  │
+│             guests              ┃││                                                                                  │
 │             interfaces          ┃││                                                                                  │
 │ Forwarding  functions           ┃││                                                                                  │
 │             fib                 ┃││                                                                                  │
 │             routes              ┃││                                                                                  │
-│             links               ┃││                                                                                  │
-│ Layer 2     mac                 ┃││                                                                                  │
+│             links               │││                                                                                  │
+│ Layer 2     mac                 │││                                                                                  │
 │             arp                 │││                                                                                  │
 │ Routing     rib-guard           │││                                                                                  │
-│             ospf-guard          │││                                                                                  │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────╯
  Enter open   f filter   / search   w twins   : command   ? keys   q quit                                               
                                                                                                                         
@@ -28,14 +28,14 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllll
 glllllllllllllllllllllllllllllllllkgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 glllllllllllllllllllllllllllllllllkgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-glllllllllllllllllllllllllllllllllkgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glmmmmmmmmmmllllllllllllllllllllllkgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 glllllllllllllllllllllllllllllllllkgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakgilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaaigilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
-gllllllllllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glmmmmmmmllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaigilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+glmmmmmmmllllllllllllllllllllllllligilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 nooooonppppnnnonppppppnnnonppppppnnnonpppppnnnonpppppppnnnonppppnnnonppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn

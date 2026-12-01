@@ -6,15 +6,15 @@
 │             edge-interfaces     ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_col │                                          
 │             neighbours          ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_col │                                          
 │             fabric-connections  ┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_col │                                          
-│             interfaces          ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_col │                                          
-│ Forwarding  functions           ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_col │                                          
+│             guests              ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_col │                                          
+│             interfaces          ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_col │                                          
+│ Forwarding  functions           ┃││                                        │                                          
 │             fib                 ┃││                                        │                                          
 │             routes              ┃││                                        │                                          
-│             links               ┃││                                        │                                          
-│ Layer 2     mac                 ┃││                                        │                                          
+│             links               │││                                        │                                          
+│ Layer 2     mac                 │││                                        │                                          
 │             arp                 │││                                        │                                          
 │ Routing     rib-guard           │││                                        │                                          
-│             ospf-guard          │││                                        │                                          
 ╰──────────────────────────────────╯╰────────────────────────────────────────╯                                          
  Enter open   Esc close   : command   ? keys   q quit                                                                   
                                                                                                                         
@@ -28,14 +28,14 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggaaaaaaaaapppacccccccccccccaapppacccccccmgjj
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmlllmiiiiiiiiiiiiimmlllmiiiiiiimgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggaaaaaaaaapppacccccccccccccaapppacccccccmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmlllmiiiiiiiiiiiiimmlllmiiiiiiimgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaalggaaaaaaaaapppacccccccccccccaapppacccccccmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggaaaaaaaaapppacccccccccccccaapppacccccccmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gmiiiiiiiiiimmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaalggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaagggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gmiiiiiiimmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+gmiiiiiiimmmmmmmmmmmmmmmmmmmmmmmmmgggmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmgjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 jqqqqqjrrrrjjjqqqjrrrrrjjjqjrrrrrrrjjjqjrrrrjjjqjrrrrjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
 jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj

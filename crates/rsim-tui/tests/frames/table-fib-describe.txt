@@ -6,11 +6,11 @@
 │             edge-interfaces     ┃││ vrf         text    vrf          ╱╱╱ not available  ╱╱╱ not available   VRF                          │
 │             neighbours          ┃││ prefix      prefix  prefix       ╱╱╱ not available  ╱╱╱ not available   Prefix                       │
 │             fabric-connections  ┃││ kind        text    route_kind   ╱╱╱ not available  ╱╱╱ not available   Route kind                   │
-│             interfaces          │││ function    text    function     ╱╱╱ not available  functions.function  Route lookup function        │
-│ Forwarding  functions           │││ next_hops   list    next_hop     ╱╱╱ not available  ╱╱╱ not available   Next hops                    │
-│             fib                 │││ provenance  list    source_span  ╱╱╱ not available  ╱╱╱ not available   Source spans                 │
+│             guests              │││ function    text    function     ╱╱╱ not available  functions.function  Route lookup function        │
+│             interfaces          │││ next_hops   list    next_hop     ╱╱╱ not available  ╱╱╱ not available   Next hops                    │
+│ Forwarding  functions           │││ provenance  list    source_span  ╱╱╱ not available  ╱╱╱ not available   Source spans                 │
+│             fib                 │││                                                                                                      │
 │             routes              │││                                                                                                      │
-│             links               │││                                                                                                      │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             
@@ -24,8 +24,8 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppaccccc
 glllllllllllllllllllllllllllllllllkgillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glllllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllllllllllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaapppacccccccccccccaapppacccccccccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glmmmmmmmmmmllllllllllllllllllllllggillllllllllllllllllllllllllllllllllkkklmmmmmmmmmmmmmllkkklmmmmmmmmmmmmmlllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii

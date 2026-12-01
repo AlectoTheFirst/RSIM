@@ -6,7 +6,7 @@
 │             edge-interfaces     │││ leaf2   class-map    2        ██████████           20        │
 │             neighbours          │││ spine1  snmp-server  1        ███                  5         │
 │             fabric-connections  │││ spine2  ntp          1                             ╱╱╱ not a │
-│             interfaces          │││                                                              │
+│             guests              │││                                                              │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     

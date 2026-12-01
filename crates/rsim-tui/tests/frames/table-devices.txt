@@ -6,15 +6,15 @@
 │             edge-interfaces     ┃││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
 │             neighbours          ┃││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
 │             fabric-connections  ┃││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
-│             interfaces          ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
-│ Forwarding  functions           ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             guests              ┃││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│             interfaces          ┃││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected   ╱╱╱ not_collecte │
+│ Forwarding  functions           ┃││                                                                                                                          │
 │             fib                 ┃││                                                                                                                          │
 │             routes              ┃││                                                                                                                          │
-│             links               ┃││                                                                                                                          │
-│ Layer 2     mac                 ┃││                                                                                                                          │
+│             links               │││                                                                                                                          │
+│ Layer 2     mac                 │││                                                                                                                          │
 │             arp                 │││                                                                                                                          │
 │ Routing     rib-guard           │││                                                                                                                          │
-│             ospf-guard          │││                                                                                                                          │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit                      
                                                                                                                                                                 
@@ -28,14 +28,14 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppaccccccccccc
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmmlllmjjjjjjjjjjjjmi
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppaccccccccccccmi
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmlllmjjjjjjjjjjjjjmmmlllmjjjjjjjjjjjjmi
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppaccccccccccccmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgiaaaaaaaaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaapppacccccccccccccaaapppaccccccccccccmi
+gmjjjjjjjjjjmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
 gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmlgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaalgimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
-gmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmjjjjjjjmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
+gmjjjjjjjmmmmmmmmmmmmmmmmmmmmmmmmmggimmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmi
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii
 qrrrrrqssssqqqrrrrrqsssqqqrrrqssssqqqrqssssssqqqrqssssqqqrqsssssssssqqqrqsssssssssssssqqqrqssssssqqqrrrqssssqqqrqsssssssqqqrqssssqqqrqssssqqqqqqqqqqqqqqqqqqqqqq
 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
