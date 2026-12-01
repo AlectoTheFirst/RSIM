@@ -20,7 +20,7 @@ use crate::ospf::inputs as ospf_inputs;
 use crate::route_tables::RouteTables;
 use crate::scenario::{BaseVrf, DeviceScenario, Layer, Pass, is_down};
 use crate::stanza::{Document, read_json};
-use crate::{equinix, iosxe, iosxr, nxos, unifi, velocloud, vyos};
+use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
 /// The twin builder of a snapshot, with the coverage, the unread handled
 /// stanzas, the lowering notes, the BGP peers and the facts of each device.
@@ -210,6 +210,11 @@ pub enum Input {
     },
     /// An Equinix Fabric account: each section with its file name.
     Equinix {
+        name: String,
+        sections: BTreeMap<String, (Vec<u8>, String)>,
+    },
+    /// A Proxmox VE cluster: each section with its file name.
+    Pve {
         name: String,
         sections: BTreeMap<String, (Vec<u8>, String)>,
     },
@@ -616,6 +621,7 @@ fn assemble_pass(
     let mut sites = Vec::new();
     let mut enterprises: Vec<(String, Sections)> = Vec::new();
     let mut accounts: Vec<(String, Sections)> = Vec::new();
+    let mut clusters: Vec<(String, Sections)> = Vec::new();
     // True for each device with a BGP stanza that can hold a neighbour and
     // that is not handled when no route rows are collected.
     let mut bgp_hidden: BTreeMap<String, bool> = BTreeMap::new();
@@ -953,6 +959,10 @@ fn assemble_pass(
             Input::Equinix { name, sections } => {
                 e.vendors.insert(name.clone(), "equinix".into());
                 accounts.push((name, sections))
+            }
+            Input::Pve { name, sections } => {
+                e.vendors.insert(name.clone(), "pve".into());
+                clusters.push((name, sections))
             }
         }
     }
@@ -1746,6 +1756,31 @@ fn assemble_pass(
         }
         for x in low.edges {
             e.builder.edge_interface(x);
+        }
+    }
+    // The Proxmox VE clusters: the coverage and the functions of each node.
+    let pve_profile = pve::profile();
+    for (device, sections) in &clusters {
+        let p = velocloud::Parsed::new(sections);
+        e.coverage
+            .insert(device.clone(), pve::coverage::classify(&p));
+        let cluster = pve::read(device, &p);
+        let low = pve::lower(&cluster, &pve_profile);
+        for d in &low.devices {
+            e.vendors.insert(d.clone(), "pve".into());
+        }
+        for (d, notes) in low.notes {
+            e.notes.entry(d).or_default().extend(notes);
+        }
+        e.mtu.extend(low.mtu);
+        for f in low.functions {
+            e.builder.add_arc(plan.function(f));
+        }
+        for x in low.endpoints {
+            e.builder.endpoint(x);
+        }
+        for a in low.attachments {
+            e.builder.attachment(a);
         }
     }
     e.bgp_routing = bgp_build;

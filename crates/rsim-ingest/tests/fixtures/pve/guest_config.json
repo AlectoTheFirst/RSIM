@@ -1,0 +1,110 @@
+{
+ "101": {
+  "config": {
+   "agent": "1",
+   "name": "web",
+   "net0": "virtio=00:00:5E:00:53:E1,bridge=vmbr0"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "102": {
+  "config": {
+   "agent": "1",
+   "name": "db",
+   "net0": "virtio=00:00:5E:00:53:E2,bridge=vmbr0"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "103": {
+  "config": {
+   "agent": "1",
+   "name": "tagged",
+   "net0": "virtio=00:00:5E:00:53:E3,bridge=vmbr0,tag=105"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "104": {
+  "config": {
+   "hostname": "off",
+   "net0": "name=eth0,bridge=vmbr0,hwaddr=00:00:5E:00:53:E4,ip=198.51.100.144/25,gw=198.51.100.129,type=veth"
+  },
+  "node": "pve1",
+  "type": "lxc"
+ },
+ "105": {
+  "config": {
+   "agent": "1",
+   "name": "linkdown",
+   "net0": "virtio=00:00:5E:00:53:E5,bridge=vmbr0",
+   "net1": "virtio=00:00:5E:00:53:E6,bridge=vmbr0,link_down=1"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "106": {
+  "config": {
+   "agent": "1",
+   "name": "trunk",
+   "net0": "virtio=00:00:5E:00:53:E7,bridge=vmbr1,trunks=10;20"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "107": {
+  "config": {
+   "agent": "1",
+   "name": "access",
+   "net0": "virtio=00:00:5E:00:53:E8,bridge=vmbr1,tag=10"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "108": {
+  "config": {
+   "agent": "1",
+   "name": "ovs",
+   "net0": "virtio=00:00:5E:00:53:E9,bridge=vmbr2"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "109": {
+  "config": {
+   "agent": "1",
+   "name": "vnet",
+   "net0": "virtio=00:00:5E:00:53:EA,bridge=vnet1"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "110": {
+  "config": {
+   "agent": "1",
+   "name": "fw",
+   "net0": "virtio=00:00:5E:00:53:EB,bridge=vmbr0,firewall=1"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "111": {
+  "config": {
+   "agent": "1",
+   "name": "fwgap",
+   "net0": "virtio=00:00:5E:00:53:EC,bridge=vmbr0,firewall=1"
+  },
+  "node": "pve1",
+  "type": "qemu"
+ },
+ "9000": {
+  "config": {
+   "name": "tmpl",
+   "net0": "virtio=00:00:5E:00:53:ED,bridge=vmbr0",
+   "template": 1
+  },
+  "node": "pve1",
+  "type": "qemu"
+ }
+}

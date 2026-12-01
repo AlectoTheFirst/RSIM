@@ -3,7 +3,7 @@
 //! manifest. A fact that is read keeps the source span of its line or row;
 //! a fact that is not known has the reason `not_collected` or `not_read`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::SourceSpan;
 use rsim_store::{Snapshot, Store, StoreError};
@@ -234,6 +234,7 @@ pub fn sections(vendor: &str) -> &'static [&'static str] {
         "unifi" => &["devices"],
         "velocloud" => &["edges", "edges_v2"],
         "equinix" => &["edge_devices", "bindings"],
+        "pve" => &["version", "cluster_status"],
         _ => &[],
     }
 }
@@ -346,9 +347,77 @@ pub fn device(
             );
             return out;
         }
+        "pve" => {
+            let nodes = pve_nodes(name, get("version"), get("cluster_status"));
+            if nodes.is_empty() {
+                Identity::all(if get("cluster_status").is_some() {
+                    Reason::NotRead
+                } else {
+                    Reason::NotCollected
+                })
+            } else {
+                return nodes
+                    .into_iter()
+                    .map(|(d, id)| (d, facts(id, Fact::Unknown(Reason::NotCollected))))
+                    .collect();
+            }
+        }
         _ => Identity::all(Reason::NotRead),
     };
     vec![(name.to_string(), facts(id, address))]
+}
+
+/// The facts of each node of a Proxmox VE cluster, by twin device: the OS
+/// version of the section `version`, and the platform and the serial
+/// `not_read`.
+fn pve_nodes(
+    name: &str,
+    version: Option<(&[u8], &str)>,
+    status: Option<(&[u8], &str)>,
+) -> Vec<(String, Identity)> {
+    let Some((b, f)) = status else {
+        return Vec::new();
+    };
+    let p = crate::velocloud::Parsed::new(&BTreeMap::from([(
+        "cluster_status".to_string(),
+        (b.to_vec(), f.to_string()),
+    )]));
+    let os = || match version {
+        None => Fact::Unknown(Reason::NotCollected),
+        Some((b, f)) => {
+            let p = crate::velocloud::Parsed::new(&BTreeMap::from([(
+                "version".to_string(),
+                (b.to_vec(), f.to_string()),
+            )]));
+            match p.root("version").and_then(|r| r.get("version")) {
+                Some(v) => Fact::named(v.v.as_str(), v.span()),
+                None => Fact::Unknown(Reason::NotRead),
+            }
+        }
+    };
+    let names: BTreeSet<String> = p
+        .root("cluster_status")
+        .map(|r| {
+            r.rows()
+                .into_iter()
+                .filter(|x| x.str("type") == Some("node"))
+                .filter_map(|x| x.str("name").map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    names
+        .into_iter()
+        .map(|n| {
+            (
+                crate::pve::device_name(name, &n),
+                Identity {
+                    platform: Fact::Unknown(Reason::NotRead),
+                    os_version: os(),
+                    serial: Fact::Unknown(Reason::NotRead),
+                },
+            )
+        })
+        .collect()
 }
 
 /// The facts of each device of a snapshot, by twin device.

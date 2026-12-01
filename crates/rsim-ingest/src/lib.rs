@@ -22,6 +22,7 @@ pub mod mask;
 pub mod mtu;
 pub mod nxos;
 pub mod ospf;
+pub mod pve;
 pub mod resolve;
 pub mod route_tables;
 pub mod scenario;

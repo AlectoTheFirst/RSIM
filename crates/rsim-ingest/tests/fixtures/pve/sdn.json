@@ -1,0 +1,18 @@
+{
+ "controllers": [],
+ "subnets": {
+  "vnet1": []
+ },
+ "vnets": [
+  {
+   "vnet": "vnet1",
+   "zone": "z1"
+  }
+ ],
+ "zones": [
+  {
+   "type": "simple",
+   "zone": "z1"
+  }
+ ]
+}
