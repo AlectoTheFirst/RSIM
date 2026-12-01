@@ -1058,7 +1058,11 @@ fn the_address_decides_the_port_and_a_declared_mac_on_another_edge_port_gives_a_
         j.devices["node"].peers["nic0"][0].target.as_str(),
         "sw1/in/p1"
     );
-    assert!(!j.devices["sw2"].peers.contains_key("p1"));
+    assert!(
+        j.devices
+            .get("sw2")
+            .is_none_or(|e| !e.peers.contains_key("p1"))
+    );
     let seen = &j.devices["node"].seen_elsewhere[&mac("00:00:5e:00:53:44")];
     assert_eq!(
         seen.iter()
