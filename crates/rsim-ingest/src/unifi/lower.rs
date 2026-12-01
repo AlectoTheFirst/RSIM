@@ -15,6 +15,7 @@ use rsim_functions::{
     PortIngress, PortPeer, Unplaced, VendorProfile, WirelessAttachment,
 };
 
+use crate::links::{External, VlanInfo};
 use crate::unifi::site::{Client, Device, DeviceKind, Forward, Network, Port, Site, Vap, Wlan};
 
 /// A router interface on the uplink of the site, found by LLDP.
@@ -48,7 +49,20 @@ pub struct Lowered {
     /// The ingress function of the UniFi port that the router port links
     /// to, with the router interface and the facts of the UniFi port.
     pub router_peer: Option<(String, FunctionId, LinkEnd)>,
+    /// The host table, the networks and the gateway of each port with a
+    /// link of the join and each VLAN on it, by device, port and tag, `None`
+    /// for the untagged frames.
+    pub segments: BTreeMap<(String, String, Option<u16>), VlanInfo>,
     pub notes: Vec<String>,
+}
+
+/// The facts of the join for the lowering of a site.
+#[derive(Clone, Copy)]
+pub struct Joins<'a> {
+    /// The facts of each device of the estate.
+    pub external: &'a BTreeMap<String, External>,
+    /// The addresses that a device has behind an uplink.
+    pub behind: &'a BTreeSet<IpAddr>,
 }
 
 /// The files of the sections, for the provenance.
@@ -173,7 +187,7 @@ impl<'a> L<'a> {
     }
 
     /// The port of `d` toward a MAC at `loc`. `None` for the router, which
-    /// is above the root.
+    /// is above the device with no uplink peer.
     fn port_toward(&self, d: &Device, loc: Option<&Location>) -> Option<String> {
         match loc {
             Some((dev, port)) if *dev == d.mac => Some(port.clone()),
@@ -186,7 +200,7 @@ impl<'a> L<'a> {
             }
             None => match (self.parent(d), self.router) {
                 (Some(_), _) => d.uplink_port.map(|p| format!("port/{p}")),
-                (None, Some(_)) => self.root_router_port(d).map(|p| format!("port/{p}")),
+                (None, Some(_)) => self.router_link_port(d).map(|p| format!("port/{p}")),
                 (None, None) => None,
             },
         }
@@ -204,7 +218,7 @@ impl<'a> L<'a> {
     }
 
     /// The port of the device on the link to the router.
-    fn root_router_port(&self, d: &Device) -> Option<u32> {
+    fn router_link_port(&self, d: &Device) -> Option<u32> {
         self.router.filter(|r| r.switch == d.mac).map(|r| r.port)
     }
 }
@@ -322,7 +336,11 @@ fn ssid_ports<'s>(site: &'s Site, vaps: &[Vap]) -> (Vec<SsidPort<'s>>, BTreeMap<
 /// device of the site in the store. A client whose address is in
 /// `next_hops`, a next hop of a route, is a router and not an endpoint: it
 /// keeps its MAC table entries, and a packet to its MAC gives `Unknown` at
-/// its port.
+/// its port. A port with a peer of the join sends its frames to the peer.
+/// A client whose MAC a device declares, whose address is behind an uplink
+/// of a device, or that is on a port with a peer of the join is no
+/// endpoint: it keeps its host and MAC table entries, and a client on such
+/// a port that no device declares has a note and an `Unplaced` ingress.
 pub fn lower(
     prefix: &str,
     site: &Site,
@@ -330,6 +348,7 @@ pub fn lower(
     files: &Files,
     router: Option<&RouterPort>,
     next_hops: &BTreeSet<IpAddr>,
+    joins: Joins<'_>,
 ) -> Lowered {
     let mut l = L {
         site,
@@ -463,6 +482,39 @@ pub fn lower(
         ));
     }
 
+    // The ports with a peer of the join, other than the router link, and
+    // the MACs that the far devices declare behind them.
+    let mut joined: BTreeMap<(String, String), &crate::links::Peer> = BTreeMap::new();
+    let mut declared: BTreeSet<Mac> = BTreeSet::new();
+    for d in &devices {
+        let Some(ext) = joins.external.get(&d.name) else {
+            continue;
+        };
+        let router_link = if l.parent(d).is_none() {
+            l.router_link_port(d).map(|p| format!("port/{p}"))
+        } else {
+            None
+        };
+        for (port, peers) in &ext.peers {
+            if Some(port) == router_link.as_ref() {
+                continue;
+            }
+            if let [p] = peers.as_slice() {
+                joined.insert((d.mac.clone(), port.clone()), p);
+            }
+        }
+        declared.extend(ext.declared.values().flatten().map(|x| x.mac));
+    }
+    // The clients that are behind a device of the twin.
+    let behind = |c: &Client, loc: &Location| {
+        mac(&c.mac).is_some_and(|m| declared.contains(&m))
+            || c.ip
+                .as_deref()
+                .and_then(|i| i.parse::<IpAddr>().ok())
+                .is_some_and(|ip| joins.behind.contains(&ip))
+            || joined.contains_key(loc)
+    };
+
     // The global host table: the client addresses and the router addresses.
     let mut hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
     for (c, _, _) in &located {
@@ -499,7 +551,7 @@ pub fn lower(
         // Ports.
         let parent = l.parent(d);
         let router_port = if parent.is_none() {
-            l.root_router_port(d)
+            l.router_link_port(d)
         } else {
             None
         };
@@ -546,6 +598,8 @@ pub fn lower(
                 let r = router.expect("a router port has a router");
                 l.out.router_peer = Some((r.interface.clone(), l.id(d, &in_id), local.clone()));
                 (Some(r.handoff.clone()), r.facts.clone())
+            } else if let Some(j) = joined.get(&(d.mac.clone(), pid.to_string())) {
+                (Some(j.target.clone()), j.remote.clone())
             } else {
                 match site.devices.iter().find(|c| {
                     c.uplink_peer.as_ref() == Some(&(d.mac.clone(), p.idx))
@@ -565,6 +619,7 @@ pub fn lower(
             let port_hosts: BTreeMap<Mac, EndpointId> = located
                 .iter()
                 .filter(|(c, _, _)| !is_router(c))
+                .filter(|(c, loc, _)| !behind(c, loc))
                 .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid.to_string())
                 .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
                 .collect();
@@ -695,6 +750,56 @@ pub fn lower(
                 }
             }
         }
+        // The MACs that a far device declares behind a port with a peer of
+        // the join, in the network of their tag on that port.
+        for (dev, port) in joined.keys() {
+            let Some(x) = site.device(dev) else {
+                continue;
+            };
+            let Some(list) = joins
+                .external
+                .get(&x.name)
+                .and_then(|e| e.declared.get(port))
+            else {
+                continue;
+            };
+            let Some(xp) = ports(x)
+                .into_iter()
+                .find(|q| format!("port/{}", q.idx) == *port)
+            else {
+                continue;
+            };
+            let (native, tagged) = l.membership(&xp);
+            let Some(toward) = l.port_toward(d, Some(&(dev.clone(), port.clone()))) else {
+                continue;
+            };
+            for x_mac in list {
+                let net = match x_mac.tag {
+                    None => native,
+                    Some(v) => tagged
+                        .iter()
+                        .copied()
+                        .chain(native)
+                        .find(|n| n.vlan == Some(v)),
+                };
+                let Some(net) = net else {
+                    if d.mac == *dev {
+                        l.out.notes.push(format!(
+                            "{} {port}: no network of the tag {:?} of the declared MAC {:?}",
+                            x.name, x_mac.tag, x_mac.mac
+                        ));
+                    }
+                    continue;
+                };
+                mac_tables.entry(l.bd(net)).or_default().insert(
+                    x_mac.mac,
+                    MacEntry {
+                        port: PortId::new(&toward),
+                        spans: vec![x_mac.span.clone(), l.dev_span(d)],
+                    },
+                );
+            }
+        }
         // An SSID port can send a frame back out to another client of the
         // SSID, unless its WLAN has client isolation. Then the frames of the
         // SSID port cannot reach the wireless clients of the WLAN on any
@@ -763,11 +868,25 @@ pub fn lower(
     // Host attachment points, endpoints and attachment records.
     let mut points: BTreeSet<(String, String)> = BTreeSet::new();
     let mut ids: BTreeSet<String> = BTreeSet::new();
+    let mut unplaced_joined: Vec<(&Client, String, String)> = Vec::new();
     for (c, loc, net) in located.iter().filter(|(c, _, _)| !is_router(c)) {
         let Some(d) = site.device(&loc.0) else {
             continue;
         };
         if d.kind == DeviceKind::Other {
+            continue;
+        }
+        if behind(c, loc) {
+            let known = mac(&c.mac).is_some_and(|m| declared.contains(&m))
+                || c.ip
+                    .as_deref()
+                    .and_then(|i| i.parse::<IpAddr>().ok())
+                    .is_some_and(|ip| joins.behind.contains(&ip));
+            if !known {
+                let why = format!("on {} with a link, and no device declares it", loc.1);
+                l.out.notes.push(format!("client {}: {why}", c.name));
+                unplaced_joined.push((c, loc.0.clone(), why));
+            }
             continue;
         }
         let Some(ip) = c.ip.as_deref().and_then(|i| i.parse::<IpAddr>().ok()) else {
@@ -799,28 +918,7 @@ pub fn lower(
                 .notes
                 .push(format!("{} {}: guest policy not lowered", d.name, loc.1));
         }
-        let local: Vec<Prefix> = match router.and_then(|r| r.vlans.get(&net.vlan)) {
-            Some(addrs) => addrs
-                .iter()
-                .filter(|(a, len)| *len < if a.is_ipv4() { 32 } else { 128 })
-                .map(|(a, len)| Prefix::new(*a, *len))
-                .collect(),
-            None => net
-                .subnet
-                .as_deref()
-                .and_then(|s| {
-                    let (a, len) = s.split_once('/')?;
-                    Some(Prefix::new(a.parse().ok()?, len.parse().ok()?))
-                })
-                .into_iter()
-                .collect(),
-        };
-        let gateway = router
-            .filter(|r| r.vlans.contains_key(&net.vlan))
-            .map(|r| HostMac {
-                mac: r.mac,
-                spans: r.provenance.clone(),
-            });
+        let (local, gateway) = network_facts(router, net);
         let next = format!("{}/in", loc.1);
         let meta = l.meta(d, &format!("host/{}", loc.1), vec![l.client_span(c)]);
         l.out.functions.push(Arc::new(HostResolution {
@@ -833,9 +931,38 @@ pub fn lower(
         }));
     }
 
+    // The facts of each VLAN of each port with a peer of the join.
+    for (dev, port) in joined.keys() {
+        let Some(x) = site.device(dev) else {
+            continue;
+        };
+        let Some(xp) = ports(x)
+            .into_iter()
+            .find(|q| format!("port/{}", q.idx) == *port)
+        else {
+            continue;
+        };
+        let (native, tagged) = l.membership(&xp);
+        for (tag, net) in native
+            .map(|n| (None, n))
+            .into_iter()
+            .chain(tagged.iter().filter_map(|n| n.vlan.map(|v| (Some(v), *n))))
+        {
+            let (local, gateway) = network_facts(router, net);
+            l.out.segments.insert(
+                (x.name.clone(), port.clone(), tag),
+                VlanInfo {
+                    hosts: hosts.clone(),
+                    local,
+                    gateway,
+                },
+            );
+        }
+    }
+
     // The clients that are not placed: each packet from one is unknown.
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    for (c, dev, why) in unplaced {
+    for (c, dev, why) in unplaced.into_iter().chain(unplaced_joined) {
         let (Some(d), Some(ip)) = (
             site.device(&dev),
             c.ip.as_deref().and_then(|i| i.parse::<IpAddr>().ok()),
@@ -869,19 +996,46 @@ pub fn lower(
     l.out
 }
 
-/// The summaries of the root devices of a site for the join of the links:
-/// a root device has no uplink peer in the site. Each port can end a link,
-/// and a frame enters it at its port ingress. The uplink record is the
-/// neighbour record of the uplink port, with the gateway MAC as the MAC of
-/// the far port. The links between the devices of the site come from the
-/// uplink topology of the controller, not from the join.
+/// The networks and the gateway of the hosts of a network: the networks of
+/// the router on the VLAN of the network, else the subnet of the network,
+/// and the router as the gateway.
+fn network_facts(router: Option<&RouterPort>, net: &Network) -> (Vec<Prefix>, Option<HostMac>) {
+    let local: Vec<Prefix> = match router.and_then(|r| r.vlans.get(&net.vlan)) {
+        Some(addrs) => addrs
+            .iter()
+            .filter(|(a, len)| *len < if a.is_ipv4() { 32 } else { 128 })
+            .map(|(a, len)| Prefix::new(*a, *len))
+            .collect(),
+        None => net
+            .subnet
+            .as_deref()
+            .and_then(|s| {
+                let (a, len) = s.split_once('/')?;
+                Some(Prefix::new(a.parse().ok()?, len.parse().ok()?))
+            })
+            .into_iter()
+            .collect(),
+    };
+    let gateway = router
+        .filter(|r| r.vlans.contains_key(&net.vlan))
+        .map(|r| HostMac {
+            mac: r.mac,
+            spans: r.provenance.clone(),
+        });
+    (local, gateway)
+}
+
+/// The summaries of the devices of a site for the join of the links. Each
+/// port can end a link, and a frame enters it at its port ingress. The
+/// device with no uplink peer in the site has the neighbour record of its
+/// uplink port, with the gateway MAC as the MAC of the far port. The links
+/// between the devices of the site come from the uplink topology of the
+/// controller, not from the join. Each wired client is a sighting on its
+/// port, an edge port when no device of the site is below the port and the
+/// port is not the uplink.
 pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links::Summary> {
     let mut out = BTreeMap::new();
-    for d in site
-        .devices
-        .iter()
-        .filter(|d| d.uplink_peer.is_none() && d.kind != DeviceKind::Other)
-    {
+    for d in site.devices.iter().filter(|d| d.kind != DeviceKind::Other) {
         let span = SourceSpan::row(
             &files.devices,
             u32::try_from(d.index + 1).unwrap_or(u32::MAX),
@@ -903,7 +1057,31 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
                 },
             );
         }
-        if let (Some(port), Some(gw)) = (d.uplink_port, d.gateway_mac.as_deref().and_then(mac)) {
+        for c in site.clients.iter().filter(|c| c.wired) {
+            let (Some((sw, p)), Some(m)) = (&c.switch, mac(&c.mac)) else {
+                continue;
+            };
+            if *sw != d.mac {
+                continue;
+            }
+            let below = site
+                .devices
+                .iter()
+                .any(|x| x.uplink_peer.as_ref() == Some(&(d.mac.clone(), *p)));
+            s.sightings.push(crate::links::Sighting {
+                port: format!("port/{p}"),
+                mac: m,
+                address: c.ip.as_deref().and_then(|i| i.parse().ok()),
+                edge: !below && Some(*p) != d.uplink_port,
+                span: SourceSpan::row(
+                    &files.clients,
+                    u32::try_from(c.index + 1).unwrap_or(u32::MAX),
+                ),
+            });
+        }
+        if d.uplink_peer.is_none()
+            && let (Some(port), Some(gw)) = (d.uplink_port, d.gateway_mac.as_deref().and_then(mac))
+        {
             s.neighbours.push(crate::links::Neighbour {
                 port: format!("port/{port}"),
                 name: None,

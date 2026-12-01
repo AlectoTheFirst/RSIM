@@ -441,7 +441,7 @@ pub fn assemble(inputs: Vec<Input>) -> Estate {
 /// Builds the twin of the inputs with the BGP session sections of each
 /// device. The first lowering of each NX-OS switch, each IOS-XR router and
 /// each IOS-XE router or switch gives its summary, and the VeloCloud edges,
-/// the VyOS routers and the root devices of the UniFi sites give theirs;
+/// the VyOS routers and the devices of the UniFi sites give theirs;
 /// each router and switch adds its BGP peer facts, its local addresses and
 /// the addresses of its ports to its summary. The link join of the
 /// summaries gives the links. Then each UniFi site, each VyOS router, each
@@ -1233,8 +1233,8 @@ fn assemble_pass(
         let site = unifi::read(&Value::Null, &Value::Null, &devices, &Value::Null);
         device_macs.extend(site.devices.iter().filter_map(|d| nxos::state::mac(&d.mac)));
     }
-    // The UniFi sites: their coverage, and the summaries of their root
-    // devices for the join.
+    // The UniFi sites: their coverage, and the summaries of their devices
+    // for the join.
     let mut parsed: Vec<(String, unifi::Site, unifi::Files)> = Vec::new();
     for (device, sections) in &sites {
         let mut cov = Coverage::default();
@@ -1496,11 +1496,21 @@ fn assemble_pass(
     }
     next_hops.extend(joined.bgp_outside.iter().copied());
 
+    // The addresses behind the uplinks of the devices, and the segment
+    // facts of the ports of the UniFi devices with a link of the join.
+    let behind: BTreeSet<std::net::IpAddr> = summaries
+        .values()
+        .flat_map(|s| s.behind.values())
+        .flat_map(|b| b.addresses.iter().map(|(a, _)| *a))
+        .collect();
+    let mut segments: BTreeMap<(String, String, Option<u16>), crate::links::VlanInfo> =
+        BTreeMap::new();
     let mut l2: BTreeMap<String, vyos::Layer2Links> = BTreeMap::new();
     let mut extra: BTreeMap<String, Vec<collected::NeighbourRow>> = BTreeMap::new();
     let profile = unifi_profile();
     for (device, site, files) in &parsed {
-        // The far end of the link of a root device, from the join.
+        // The far end of the link of the device with no uplink peer, from
+        // the join.
         let router = site
             .devices
             .iter()
@@ -1528,7 +1538,19 @@ fn assemble_pass(
                     provenance: p.provenance.clone(),
                 })
             });
-        let low = unifi::lower(device, site, &profile, files, router.as_ref(), &next_hops);
+        let low = unifi::lower(
+            device,
+            site,
+            &profile,
+            files,
+            router.as_ref(),
+            &next_hops,
+            unifi::Joins {
+                external: &joined.devices,
+                behind: &behind,
+            },
+        );
+        segments.extend(low.segments.clone());
         if let Some(r) = &router {
             // The clients of the site are neighbours of the router on the
             // interface of their VLAN.
