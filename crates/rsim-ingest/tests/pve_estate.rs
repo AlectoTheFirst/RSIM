@@ -1,11 +1,12 @@
 //! A Proxmox VE node behind port 4 of the UniFi switch `sw1` of `site1`,
 //! with the VyOS router `r1`, on synthetic sections. The node `pve1` has the
 //! bridge `vmbr0` on `nic0` with the node address 192.0.2.20, the guest
-//! `vm-a` (201) with no agent, the guest `vm-b` (202) with its agent, and the
-//! stopped container `vm-c` (203). The switch has `vm-a`, `vm-b` and the
-//! node as clients of port 4. The router has a BGP host route of
-//! 192.0.2.140 through both running guests and a BGP route of
-//! 192.0.2.160/27 through `vm-b`.
+//! `vm-a` (201) with no agent, the guest `vm-b` (202) with its agent, the
+//! stopped container `vm-c` (203), and the guest `vm-d` (204) with the tag
+//! 110 and its agent. Port 4 of the switch carries each network, and the
+//! switch has `vm-a`, `vm-b` and the node as clients of port 4. The router
+//! has a BGP host route of 192.0.2.140 through both running guests, a BGP
+//! route of 192.0.2.160/27 through `vm-b`, and a neighbour row of `vm-d`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -23,9 +24,12 @@ const N: &str = "pve-lab/node/pve1";
 const G1: &str = "00:00:5e:00:53:31";
 const G2: &str = "00:00:5e:00:53:32";
 const G3: &str = "00:00:5e:00:53:33";
+const G4: &str = "00:00:5e:00:53:34";
 const NODE: &str = "00:00:5e:00:53:20";
 
-fn unifi(name: &str) -> (String, (Vec<u8>, String)) {
+/// A UniFi section of `site1`. With `moved`, the switch has the MAC of
+/// `vm-c` as a client of port 2.
+fn unifi(name: &str, moved: bool) -> (String, (Vec<u8>, String)) {
     let path = format!(
         "{}/tests/fixtures/unifi/{name}.json",
         env!("CARGO_MANIFEST_DIR")
@@ -44,6 +48,7 @@ fn unifi(name: &str) -> (String, (Vec<u8>, String)) {
                 if p["port_idx"] == 4 {
                     p["up"] = json!(true);
                     p["stp_state"] = json!("forwarding");
+                    p["forward"] = json!("all");
                 }
             }
         }
@@ -57,6 +62,10 @@ fn unifi(name: &str) -> (String, (Vec<u8>, String)) {
                     json!({"mac": mac, "name": cname, "ip": ip, "network_id": "n-lan",
                     "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4}),
                 );
+            }
+            if moved {
+                rows.push(json!({"mac": G3, "name": "vm-c", "network_id": "n-lan",
+                    "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 2}));
             }
         }
         _ => {}
@@ -89,9 +98,9 @@ fn link(iface: &str, parent: Option<&str>) -> LinkRow {
     }
 }
 
-fn neighbour(ip: &str, mac: &str, i: u64) -> NeighbourRow {
+fn neighbour(iface: &str, ip: &str, mac: &str, i: u64) -> NeighbourRow {
     NeighbourRow {
-        interface: "eth0.10".into(),
+        interface: iface.into(),
         ip: ip.into(),
         mac: Some(mac.into()),
         state: Some("REACHABLE".into()),
@@ -116,8 +125,9 @@ fn collected() -> Collected {
             route("192.0.2.160/27", "bgp", None, Some("192.0.2.31"), 6),
         ],
         neighbours: vec![
-            neighbour("192.0.2.30", G1, 0),
-            neighbour("192.0.2.31", G2, 1),
+            neighbour("eth0.10", "192.0.2.30", G1, 0),
+            neighbour("eth0.10", "192.0.2.31", G2, 1),
+            neighbour("eth0.110", "192.0.2.80", G4, 2),
         ],
         links: vec![
             link("eth0", None),
@@ -149,6 +159,7 @@ fn pve() -> BTreeMap<String, (Vec<u8>, String)> {
                 {"type": "qemu", "id": "qemu/201", "vmid": 201, "node": "pve1", "name": "vm-a", "status": "running"},
                 {"type": "qemu", "id": "qemu/202", "vmid": 202, "node": "pve1", "name": "vm-b", "status": "running"},
                 {"type": "lxc", "id": "lxc/203", "vmid": 203, "node": "pve1", "name": "vm-c", "status": "stopped"},
+                {"type": "qemu", "id": "qemu/204", "vmid": 204, "node": "pve1", "name": "vm-d", "status": "running"},
             ]),
         ),
         (
@@ -165,6 +176,7 @@ fn pve() -> BTreeMap<String, (Vec<u8>, String)> {
                 "202": gc("qemu", json!({"name": "vm-b", "agent": "1", "net0": format!("virtio={G2},bridge=vmbr0")})),
                 "203": gc("lxc", json!({"hostname": "vm-c",
                     "net0": format!("name=eth0,bridge=vmbr0,hwaddr={G3},ip=192.0.2.33/26,type=veth")})),
+                "204": gc("qemu", json!({"name": "vm-d", "agent": "1", "net0": format!("virtio={G4},bridge=vmbr0,tag=110")})),
             }),
         ),
         (
@@ -173,6 +185,8 @@ fn pve() -> BTreeMap<String, (Vec<u8>, String)> {
                 "201": {"gap": "HTTP 500: QEMU guest agent is not running"},
                 "202": [{"name": "ens18", "hardware-address": G2,
                          "ip-addresses": [{"ip-address": "192.0.2.31", "ip-address-type": "ipv4", "prefix": 26}]}],
+                "204": [{"name": "ens18", "hardware-address": G4,
+                         "ip-addresses": [{"ip-address": "192.0.2.80", "ip-address-type": "ipv4", "prefix": 26}]}],
             }),
         ),
         (
@@ -196,10 +210,14 @@ fn pve() -> BTreeMap<String, (Vec<u8>, String)> {
 }
 
 fn estate() -> Estate {
+    estate_with(false)
+}
+
+fn estate_with(moved: bool) -> Estate {
     let sections: BTreeMap<String, (Vec<u8>, String)> =
         ["networks", "wlans", "devices", "clients", "port_profiles"]
             .into_iter()
-            .map(unifi)
+            .map(|n| unifi(n, moved))
             .collect();
     assemble(vec![
         Input::Vyos {
@@ -381,6 +399,62 @@ fn an_address_behind_a_guest_that_is_not_its_address_is_unknown_at_its_port() {
             format!("{N}/tap202i0/check"),
             VerdictKind::Unknown,
             "destination 192.0.2.170 not an address of the host on port tap202i0".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_guest_reaches_a_guest_with_another_tag_through_the_router() {
+    let t = twin();
+    let a = run(&t, "192.0.2.31", "192.0.2.80", false);
+    let p = path(&a, 0);
+    assert_eq!(
+        delivered(&a),
+        BTreeSet::from(["vm-d-204-net0".to_string()]),
+        "{p:?}"
+    );
+    assert_eq!(p.first(), Some(&format!("{N}/host/tap202i0")), "{p:?}");
+    assert!(p.iter().any(|f| f.starts_with("r1/")), "{p:?}");
+    let back = p
+        .iter()
+        .rposition(|f| f == "sw1/port/4/out")
+        .expect("a step at sw1/port/4/out");
+    for want in [
+        format!("{N}/nic0/in"),
+        format!("{N}/tap204i0/check"),
+        format!("{N}/tap204i0/out"),
+    ] {
+        assert!(
+            p[back..].contains(&want),
+            "{want} not after {back} in {p:?}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_mac_on_another_switch_port_keeps_the_link_and_its_guest_port_is_not_lowered() {
+    let e = estate_with(true);
+    assert_eq!(
+        e.links.get(&(N.to_string(), "nic0".to_string())),
+        Some(&vec![("sw1".to_string(), "port/4".to_string())]),
+        "{:?}",
+        e.notes.get(N)
+    );
+    let notes = e.notes.get(N).cloned().unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == &format!("nic0: the declared MAC {G3} is seen on sw1 port/2")),
+        "{notes:?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.31", "192.0.2.33", false);
+    assert_eq!(
+        last(&a),
+        (
+            format!("{N}/veth203i0/check"),
+            VerdictKind::Unknown,
+            format!("MAC {G3} seen on sw1 port/2")
         )
     );
 }

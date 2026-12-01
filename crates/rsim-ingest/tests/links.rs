@@ -1039,3 +1039,57 @@ fn a_declared_mac_on_no_edge_port_or_on_2_edge_ports_gives_no_link_and_a_note() 
         "{notes:?}"
     );
 }
+
+#[test]
+fn the_address_decides_the_port_and_a_declared_mac_on_another_edge_port_gives_a_note() {
+    let devices = BTreeMap::from([
+        (
+            "node".to_string(),
+            node("00:00:5e:00:53:44", Some("192.0.2.21")),
+        ),
+        (
+            "sw1".to_string(),
+            seeing("sw1", "00:00:5e:00:53:45", Some("192.0.2.21")),
+        ),
+        ("sw2".to_string(), seeing("sw2", "00:00:5e:00:53:44", None)),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(
+        j.devices["node"].peers["nic0"][0].target.as_str(),
+        "sw1/in/p1"
+    );
+    assert!(!j.devices["sw2"].peers.contains_key("p1"));
+    let seen = &j.devices["node"].seen_elsewhere[&mac("00:00:5e:00:53:44")];
+    assert_eq!(
+        seen.iter()
+            .map(|(d, p, _)| (d.as_str(), p.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("sw2", "p1")]
+    );
+    let notes: Vec<&String> = j.notes.values().flatten().collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| *n == "nic0: the declared MAC 00:00:5e:00:53:44 is seen on sw2 p1"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_declared_mac_does_not_decide_the_port_of_an_uplink_with_an_address() {
+    let devices = BTreeMap::from([
+        (
+            "node".to_string(),
+            node("00:00:5e:00:53:46", Some("192.0.2.22")),
+        ),
+        ("sw".to_string(), seeing("sw", "00:00:5e:00:53:46", None)),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert!(p.is_empty(), "{p:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("nic0: no edge port of another device sees the addresses")),
+        "{notes:?}"
+    );
+}
