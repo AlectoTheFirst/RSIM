@@ -6,9 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{
-    BridgeDomainId, Destination, FunctionId, Header, NetFunction, PROTO_TCP, Verdict, VerdictKind,
-};
+use rsim_core::{BridgeDomainId, Destination, FunctionId, Header, PROTO_TCP, Verdict, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_functions::{HostPort, PortIngress, PortState};
 use rsim_ingest::estate::{Input, assemble};
