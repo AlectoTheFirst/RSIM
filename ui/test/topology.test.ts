@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ApiProblem } from "../src/api/client";
-import { buildGraph, countsOf, deviceId, endpointId, groupId, linkCount, linksOfEdge, natural, neighboursOf, outsideId, pairKey, portOf, speedText, speedsOf, type TopologyOut } from "../src/topology/graph";
+import { buildGraph, countsOf, deviceId, egressPort, endpointId, groupId, guestsOf, linkCount, linksOfEdge, natural, neighboursOf, outsideId, pairKey, portOf, speedText, speedsOf, type TopologyOut } from "../src/topology/graph";
 import { overlayOf, pathDevices, pathGraphInput, pathMarks, pathsOf, queryText, withPeers, type PathBriefOut } from "../src/topology/paths";
 import { MAX_DRAWN, type Scope, type ScopeApi, collapseScope, expandScope, resolveScope, scopeOf, scopeSearch, siteOptions, sitesOf, tooManyNodes, withoutQuery } from "../src/topology/scope";
 import { activeLines, deviceFacts, entryPoint, linksOf } from "../src/topology/select";
@@ -159,7 +159,7 @@ describe("the paths of leaf-spine", () => {
       [1, ["leaf1", "spine2", "leaf2"], "deliver"],
     ]);
     expect(paths[0]!.source).toEqual({ label: "10.1.0.10", device: "leaf1", port: "eth9" });
-    expect(paths[0]!.destination).toEqual({ label: "host2", device: "leaf2", port: null });
+    expect(paths[0]!.destination).toEqual({ label: "host2", device: "leaf2", port: "eth9" });
     expect(pathDevices(paths)).toEqual(["leaf1", "spine1", "leaf2", "spine2"]);
   });
 
@@ -436,5 +436,37 @@ describe("the answers of the API on the map", () => {
     expect(siteOptions(sites, "", 1)).toEqual({ list: sites.slice(0, 50), more: true });
     expect(siteOptions(sites, "SITE-11", 1)).toEqual({ list: sites.slice(110, 120), more: false });
     expect(siteOptions(sites, "", 3)).toEqual({ list: sites, more: false });
+  });
+});
+
+describe("the guests of a Proxmox VE node", () => {
+  const node = "pve-lab/node/pve1";
+  const topology = {
+    nodes: [{ id: node, kind: "device", label: node, device: node, functions: null }],
+    edges: [],
+    layers: ["physical"],
+  } as unknown as TopologyOut;
+  const guests = guestsOf(
+    ["device", "endpoint", "port"],
+    [
+      [node, "web-101-net0", "tap101i0"],
+      [node, "db-102-net0", "tap102i0"],
+      [node, null, null],
+    ],
+  );
+
+  it("gives one card for each guest NIC with an endpoint, on the port of the node", () => {
+    const g = buildGraph({ topology, pathEndpoints: guests });
+    expect(g.nodes.map((n) => n.id)).toEqual([deviceId(node), endpointId(node, "db-102-net0"), endpointId(node, "web-101-net0")]);
+    const p = g.pair.get(pairKey("physical", deviceId(node), endpointId(node, "web-101-net0")))!;
+    const ports = p.links.map((l) => (p.a === deviceId(node) ? l.a.port : l.b.port));
+    expect(ports).toEqual(["tap101i0"]);
+  });
+
+  it("puts a delivered endpoint on the port of the egress of its last step", () => {
+    expect(egressPort(`${node}/tap108i0/out`, node)).toBe("tap108i0");
+    expect(egressPort("r1/out/eth0.10", "r1")).toBe("eth0.10");
+    expect(egressPort("sw1/port/2/out", "sw1")).toBe("port/2");
+    expect(egressPort(`${node}/tap108i0/check`, node)).toBeNull();
   });
 });

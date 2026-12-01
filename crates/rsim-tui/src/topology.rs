@@ -53,6 +53,8 @@ pub enum Piece {
     Interfaces,
     /// The link pairs of the table `links` with the link-down layers.
     Links,
+    /// The guest NICs of the one device of a scope in `guests`.
+    Guests,
 }
 
 /// The nodes of an answer and its links as pairs of node ids.
@@ -92,6 +94,9 @@ pub struct TopologyView {
     pub roots: Vec<String>,
     /// The physical links of the twin.
     pub twin: Option<Graph>,
+    /// The guest NICs of the one device of a scope, each a card with a
+    /// link from the device.
+    pub guests: Option<Graph>,
     /// The link-down layers of the requests.
     pub layers: Vec<String>,
     /// The pairs `(device, peer_device)` of the table `links` with the
@@ -137,6 +142,7 @@ impl TopologyView {
             paths: None,
             roots: Vec::new(),
             twin: None,
+            guests: None,
             layers,
             up: BTreeSet::new(),
             links_left: 0,
@@ -254,6 +260,14 @@ impl TopologyView {
                 (a.clone(), b.clone(), kind)
             })
             .collect();
+        if let Some(g) = &self.guests {
+            nodes.extend(g.nodes.iter().cloned());
+            links.extend(
+                g.links
+                    .iter()
+                    .map(|(a, b)| (a.clone(), b.clone(), LinkKind::Plain)),
+            );
+        }
         let mut roots = Vec::new();
         if let Some(p) = &self.paths {
             nodes.extend(p.nodes.iter().cloned());
@@ -408,6 +422,41 @@ fn ends(q: &QueryView) -> Graph {
     }
     g.links.sort();
     g.links.dedup();
+    g
+}
+
+/// The guest NICs of the rows of `guests`: a card `guest:<endpoint>` for
+/// each row with an endpoint, with a link from its device.
+fn guests_graph(value: &Value) -> Graph {
+    let columns: Vec<String> = value
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|c| {
+            c.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut g = Graph::default();
+    for row in value
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let device = cell(&columns, row, "device");
+        let endpoint = cell(&columns, row, "endpoint");
+        if device.is_empty() || endpoint.is_empty() {
+            continue;
+        }
+        let id = format!("guest:{endpoint}");
+        g.nodes.push(NodeIn {
+            id: id.clone(),
+            label: endpoint,
+            device: None,
+        });
+        g.links.push((device, id));
+    }
     g
 }
 
@@ -722,6 +771,20 @@ impl App {
                     format!("/v1/twins/{twin}/topology"),
                     query,
                 ));
+                if let ([device], None) = (scope.devices.as_slice(), &scope.around) {
+                    jobs.push(self.json(
+                        Want::Topology {
+                            generation,
+                            piece: Piece::Guests,
+                        },
+                        format!("/v1/twins/{twin}/tables/guests/rows"),
+                        vec![
+                            ("device".to_string(), device.clone()),
+                            ("columns".to_string(), "device,endpoint,port".to_string()),
+                            ("limit".to_string(), "1000".to_string()),
+                        ],
+                    ));
+                }
             }
             _ => return Vec::new(),
         }
@@ -860,6 +923,11 @@ impl App {
                             .map(pair)
                             .collect(),
                     });
+                }
+            }
+            Piece::Guests => {
+                if let Some(v) = &mut self.topology {
+                    v.guests = Some(guests_graph(&value));
                 }
             }
             Piece::Links => {

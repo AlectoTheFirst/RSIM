@@ -12,7 +12,7 @@ import { toast } from "../page/notes";
 import { saveFile } from "../page/save";
 import { DeviceField, SiteField } from "./DeviceField";
 import { EXPORTS, exportParams, vendorsOf } from "./draw";
-import { LAYERS, type Layer, type MapGraph, buildGraph } from "./graph";
+import { LAYERS, type Layer, type MapGraph, type PathEndpoint, buildGraph, guestsOf } from "./graph";
 import { type MapLayout, layoutMap } from "./layout";
 import { type CentreOn, MapCanvas } from "./MapCanvas";
 import { MapPanel } from "./MapPanel";
@@ -61,6 +61,16 @@ async function vendorsOfDevices(twin: string, devices: readonly string[]): Promi
     return vendorsOf(t);
   } catch {
     return new Map();
+  }
+}
+
+/** The guest NICs of a Proxmox VE node, from the table `guests`. */
+async function guestsOfNode(twin: string, device: string): Promise<PathEndpoint[]> {
+  try {
+    const t = await tableRows(twin, "guests", { device, columns: "device,endpoint,port", limit: "1000" });
+    return guestsOf(t.columns, t.rows);
+  } catch {
+    return [];
   }
 }
 
@@ -126,7 +136,10 @@ export function TopologyView(props: TopologyProps) {
       const r = await resolveScope(scope, api, inventory ?? null, pathList);
       if (r.state !== "draw") return r.state === "too-many" ? { state: "too-many", key: drawKey, count: r.count } : { state: "none", key: drawKey };
       const [extras, vendors] = await Promise.all([scopeExtras(api, r.devices), vendorsOfDevices(twin, r.devices)]);
-      const graph = buildGraph({ topology: r.topology, ...extras, ...(pathList ? pathGraphInput(pathList) : {}) });
+      const guests = scope.kind === "device" && vendors.get(scope.device) === "pve" ? await guestsOfNode(twin, scope.device) : [];
+      const fromPaths = pathList ? pathGraphInput(pathList) : { pathEndpoints: [], pathHops: [], pathExits: [] };
+      const pathEndpoints = [...fromPaths.pathEndpoints, ...guests];
+      const graph = buildGraph({ topology: r.topology, ...extras, ...fromPaths, pathEndpoints });
       const layout = layoutMap(graph);
       const layers = LAYERS.filter((l) => r.topology.layers.includes(l));
       return { state: "draw", key: drawKey, graph, layout, index: indexLayout(layout), layers, devices: r.devices, vendors };

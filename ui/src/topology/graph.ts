@@ -160,6 +160,29 @@ interface RawTunnel {
   vnis?: number[];
 }
 
+/** The egress port of a function id of a device: the name before `/out` or after `out/`, else null. */
+export function egressPort(fn: string, device: string): string | null {
+  const rest = fn.startsWith(`${device}/`) ? fn.slice(device.length + 1) : fn;
+  const m = /^out\/(.+)$/.exec(rest) ?? /^(.+)\/out$/.exec(rest);
+  return m ? m[1]! : null;
+}
+
+/** The guest NICs of the table `guests` with an endpoint, as endpoint cards on the port of their node. */
+export function guestsOf(columns: readonly string[], rows: readonly unknown[][]): PathEndpoint[] {
+  const at = (name: string) => columns.indexOf(name);
+  const [d, e, p] = [at("device"), at("endpoint"), at("port")];
+  if (d < 0 || e < 0 || p < 0) return [];
+  const out: PathEndpoint[] = [];
+  for (const r of rows) {
+    const device = r[d];
+    const label = r[e];
+    const port = r[p];
+    if (typeof device !== "string" || typeof label !== "string") continue;
+    out.push({ label, device, port: typeof port === "string" ? port : null });
+  }
+  return out;
+}
+
 /** The physical port of a port name: the name without a sub-interface number `.<number>`. */
 export function basePort(port: string): string {
   const m = /^(.+)\.\d+$/.exec(port);
