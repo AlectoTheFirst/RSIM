@@ -3,7 +3,7 @@
 
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, Dependency, FlowState, FunctionId, FunctionKind,
-    NetFunction, PacketSet, PortId, Prefix, ReasonCode, TriePrefixTable,
+    NetFunction, PacketSet, PortId, Prefix, PrefixTable, ReasonCode, TriePrefixTable,
 };
 
 use crate::common::{Meta, push_nonempty};
