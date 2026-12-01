@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rsim_core::{FunctionId, Mac, Prefix, PrefixTable, SourceSpan};
 use rsim_functions::HostMac;
 use rsim_ingest::links::{
-    AddressPeer, Binding, FabricPortName, Neighbour, PortAddress, PortVlans, Summary, Transit,
-    TunnelSummary, cable_ids, join, names_fabric_port,
+    AddressPeer, Behind, Binding, Declared, FabricPortName, Neighbour, PortAddress, PortVlans,
+    Sighting, Summary, Transit, TunnelSummary, cable_ids, join, names_fabric_port,
 };
 
 fn mac(s: &str) -> Mac {
@@ -928,4 +928,114 @@ fn one_segment_on_2_tunnel_ends_joins_their_host_tables() {
     assert_eq!(host_mac(&*h2, a.1), Some(mac(a.2)));
     assert_eq!(host_mac(&*h1, c.1), None);
     assert_eq!(host_mac(&*h3, a.1), None);
+}
+
+/// A node with the uplink `nic0` and the MAC `declared` and the address
+/// `address` behind it.
+fn node(declared: &str, address: Option<&str>) -> Summary {
+    let mut s = Summary::default();
+    s.entries
+        .insert("nic0".to_string(), FunctionId::new("node/nic0/in"));
+    s.behind.insert(
+        "nic0".to_string(),
+        Behind {
+            addresses: address
+                .map(|a| (a.parse().unwrap(), SourceSpan::line("node/network", 1)))
+                .into_iter()
+                .collect(),
+            macs: vec![Declared {
+                mac: mac(declared),
+                tag: None,
+                span: SourceSpan::line("node/guest_config", 1),
+            }],
+        },
+    );
+    s
+}
+
+/// A switch with the edge port `p1` and a sighting of `seen` on it.
+fn seeing(name: &str, seen: &str, address: Option<&str>) -> Summary {
+    let mut s = device(name, &[("p1", "00:00:5e:00:53:01")], &[], false);
+    s.port_macs.clear();
+    s.sightings.push(Sighting {
+        port: "p1".to_string(),
+        mac: mac(seen),
+        address: address.map(|a| a.parse().unwrap()),
+        edge: true,
+        span: SourceSpan::line(format!("{name}/clients"), 1),
+    });
+    s
+}
+
+#[test]
+fn a_declared_mac_on_1_edge_port_links_the_port_to_the_uplink_and_is_no_endpoint() {
+    let devices = BTreeMap::from([
+        ("node".to_string(), node("00:00:5e:00:53:40", None)),
+        ("sw".to_string(), arp_switch("192.0.2.40")),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let sw = &j.devices["sw"];
+    assert_eq!(sw.peers["p1"][0].target.as_str(), "node/nic0/in");
+    assert_eq!(
+        j.devices["node"].peers["nic0"][0].target.as_str(),
+        "sw/in/p1"
+    );
+    assert_eq!(sw.declared["p1"][0].mac, mac("00:00:5e:00:53:40"));
+    assert!(sw.endpoints.is_empty(), "an endpoint is placed");
+    let notes: Vec<&String> = j.notes.values().flatten().collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.ends_with("a MAC that a device declares, not an endpoint")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn an_address_behind_an_uplink_seen_on_1_edge_port_links_and_gives_the_sightings() {
+    let devices = BTreeMap::from([
+        (
+            "node".to_string(),
+            node("00:00:5e:00:53:41", Some("192.0.2.20")),
+        ),
+        (
+            "sw".to_string(),
+            seeing("sw", "00:00:5e:00:53:42", Some("192.0.2.20")),
+        ),
+        (
+            "r1".to_string(),
+            seeing("r1", "00:00:5e:00:53:41", Some("192.0.2.41")),
+        ),
+    ]);
+    let mut devices = devices;
+    devices.get_mut("r1").unwrap().sightings[0].edge = false;
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(
+        j.devices["sw"].peers["p1"][0].target.as_str(),
+        "node/nic0/in"
+    );
+    let seen = &j.devices["node"].seen_addresses[&mac("00:00:5e:00:53:41")];
+    assert_eq!(seen[0].0, "192.0.2.41".parse::<std::net::IpAddr>().unwrap());
+}
+
+#[test]
+fn a_declared_mac_on_no_edge_port_or_on_2_edge_ports_gives_no_link_and_a_note() {
+    let devices = BTreeMap::from([("node".to_string(), node("00:00:5e:00:53:43", None))]);
+    let (p, notes) = peers(&devices);
+    assert!(p.is_empty());
+    assert!(
+        notes.iter().any(|n| n.starts_with("nic0: no edge port")),
+        "{notes:?}"
+    );
+    let devices = BTreeMap::from([
+        ("node".to_string(), node("00:00:5e:00:53:43", None)),
+        ("sw1".to_string(), seeing("sw1", "00:00:5e:00:53:43", None)),
+        ("sw2".to_string(), seeing("sw2", "00:00:5e:00:53:43", None)),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert!(p.is_empty(), "{p:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("are seen on 2 edge ports")),
+        "{notes:?}"
+    );
 }
