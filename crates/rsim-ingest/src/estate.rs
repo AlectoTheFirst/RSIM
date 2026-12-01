@@ -343,6 +343,18 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
                     sections,
                 });
             }
+            "pve" => {
+                let mut sections = BTreeMap::new();
+                for name in pve::SECTIONS {
+                    if let Some(x) = section(name)? {
+                        sections.insert(name.to_string(), x);
+                    }
+                }
+                out.push(Input::Pve {
+                    name: device.clone(),
+                    sections,
+                });
+            }
             other => skipped.push(format!("{device}: vendor {other} not lowered")),
         }
     }
@@ -1281,6 +1293,18 @@ fn assemble_pass(
         summaries.extend(unifi::link_summary(site, files));
         e.mtu.extend(unifi::mtus(site, files));
     }
+    // The Proxmox VE clusters: their coverage, and the summaries of their
+    // nodes for the join.
+    let pve_profile = pve::profile();
+    let mut pve_clusters: Vec<pve::Cluster> = Vec::new();
+    for (device, sections) in &clusters {
+        let p = velocloud::Parsed::new(sections);
+        e.coverage
+            .insert(device.clone(), pve::coverage::classify(&p));
+        let cluster = pve::read(device, &p);
+        summaries.extend(pve::link_summary(&cluster, &pve_profile));
+        pve_clusters.push(cluster);
+    }
     // The BGP peers and the local addresses of each router and switch.
     let mut peers = Peers {
         sessions,
@@ -1505,6 +1529,7 @@ fn assemble_pass(
         .collect();
     let mut segments: BTreeMap<(String, String, Option<u16>), crate::links::VlanInfo> =
         BTreeMap::new();
+    let host_routes = pve_host_routes(&pve_clusters, &joined, &routers, &switches);
     let mut l2: BTreeMap<String, vyos::Layer2Links> = BTreeMap::new();
     let mut extra: BTreeMap<String, Vec<collected::NeighbourRow>> = BTreeMap::new();
     let profile = unifi_profile();
@@ -1780,14 +1805,18 @@ fn assemble_pass(
             e.builder.edge_interface(x);
         }
     }
-    // The Proxmox VE clusters: the coverage and the functions of each node.
-    let pve_profile = pve::profile();
-    for (device, sections) in &clusters {
-        let p = velocloud::Parsed::new(sections);
-        e.coverage
-            .insert(device.clone(), pve::coverage::classify(&p));
-        let cluster = pve::read(device, &p);
-        let low = pve::lower(&cluster, &pve_profile);
+    // The Proxmox VE clusters: the functions of each node, with the links
+    // of the join, the segments of the far ends and the BGP host routes.
+    for cluster in &pve_clusters {
+        let low = pve::lower_with(
+            cluster,
+            &pve_profile,
+            pve::Joins {
+                external: &joined.devices,
+                segments: &segments,
+                host_routes: &host_routes,
+            },
+        );
         for d in &low.devices {
             e.vendors.insert(d.clone(), "pve".into());
         }
@@ -1807,6 +1836,90 @@ fn assemble_pass(
     }
     e.bgp_routing = bgp_build;
     (e, missing)
+}
+
+/// The BGP host routes of the collected route tables of the VyOS routers
+/// and the NX-OS switches whose next hops are all guest addresses: a
+/// selected BGP route of length 32 or 128 whose next hops are all addresses
+/// of the agents, the LXC interfaces, the LXC configs and the sightings of
+/// the guests. The prefix of each such route is given to each of its next
+/// hops, with the span of the row of that next hop.
+#[allow(clippy::type_complexity)]
+fn pve_host_routes(
+    clusters: &[pve::Cluster],
+    joined: &crate::links::Joined,
+    routers: &BTreeMap<String, Router>,
+    switches: &BTreeMap<
+        String,
+        (
+            nxos::Config,
+            Collected,
+            String,
+            BTreeMap<String, (Vec<u8>, String)>,
+        ),
+    >,
+) -> BTreeMap<std::net::IpAddr, Vec<(std::net::IpAddr, SourceSpan)>> {
+    let mut out: BTreeMap<std::net::IpAddr, Vec<(std::net::IpAddr, SourceSpan)>> = BTreeMap::new();
+    if clusters.is_empty() {
+        return out;
+    }
+    let mut guests: BTreeSet<std::net::IpAddr> = BTreeSet::new();
+    for c in clusters {
+        guests.extend(pve::guest_addresses(c));
+        for n in &c.nodes {
+            if let Some(ext) = joined.devices.get(&pve::device_name(&c.device, &n.name)) {
+                guests.extend(ext.seen_addresses.values().flatten().map(|(a, _)| *a));
+            }
+        }
+    }
+    let rows = routers
+        .iter()
+        .flat_map(|(d, r)| {
+            r.col
+                .routes
+                .iter()
+                .filter(|x| x.protocol == "bgp")
+                .map(move |x| (d, x))
+        })
+        .chain(switches.iter().flat_map(|(d, (_, col, _, _))| {
+            col.routes
+                .iter()
+                .filter(|x| x.protocol.split('-').next() == Some("bgp"))
+                .map(move |x| (d, x))
+        }));
+    let mut groups: BTreeMap<(&String, String, String), Vec<&collected::RouteRow>> =
+        BTreeMap::new();
+    for (d, r) in rows.filter(|(_, r)| r.selected) {
+        groups
+            .entry((d, r.vrf.clone(), r.prefix.clone()))
+            .or_default()
+            .push(r);
+    }
+    for ((_, _, prefix), list) in groups {
+        let Some((a, len)) = pve::read::cidr(&prefix) else {
+            continue;
+        };
+        if len != if a.is_ipv4() { 32 } else { 128 } {
+            continue;
+        }
+        let hops: Vec<(std::net::IpAddr, &collected::RouteRow)> = list
+            .iter()
+            .filter_map(|r| Some((r.next_hop.as_deref()?.parse().ok()?, *r)))
+            .collect();
+        if hops.is_empty()
+            || hops.len() != list.len()
+            || !hops.iter().all(|(h, _)| guests.contains(h))
+        {
+            continue;
+        }
+        for (h, r) in hops {
+            let v = out.entry(h).or_default();
+            if !v.iter().any(|(x, _)| *x == a) {
+                v.push((a, r.span.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// The installed BGP routes of `state` of each VRF of `vrfs` of `device`,
