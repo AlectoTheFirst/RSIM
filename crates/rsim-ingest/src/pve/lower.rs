@@ -494,8 +494,24 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             ));
         }
     }
-    let lay = layout(l);
+    let mut lay = layout(l);
     let ext = joins.external.get(&l.dev);
+    // A guest port whose MAC an edge port of another device sees, other
+    // than the far port of its uplink, is not lowered.
+    for p in &mut lay.ports {
+        let Some((m, seen)) = p
+            .nic
+            .mac
+            .and_then(|m| Some((m, ext?.seen_elsewhere.get(&m)?)))
+        else {
+            continue;
+        };
+        if matches!(p.state, PortState::NotLowered(_)) {
+            continue;
+        }
+        let at: Vec<String> = seen.iter().map(|(d, q, _)| format!("{d} {q}")).collect();
+        p.state = PortState::NotLowered(format!("MAC {m:?} seen on {}", at.join(", ")));
+    }
 
     // The segment of each bridge domain: the facts of the far port of the
     // uplink that carries it, for its tag.
@@ -702,7 +718,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             }
         }
         let up = p.state == PortState::Up;
-        let meta = l.meta(&format!("{}/check", p.port), vec![p.nic.span.clone()]);
+        let mut spans = vec![p.nic.span.clone()];
+        if let Some(seen) = ext.and_then(|e| e.seen_elsewhere.get(&mac)) {
+            spans.extend(seen.iter().map(|(_, _, sp)| sp.clone()));
+        }
+        let meta = l.meta(&format!("{}/check", p.port), spans);
         l.push(HostPort {
             meta,
             port: pid.clone(),
