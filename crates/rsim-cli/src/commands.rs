@@ -38,6 +38,9 @@ pub struct Loaded {
     /// The circuits of each Equinix account of a store twin; empty for a
     /// hand-built topology.
     pub fabric: BTreeMap<String, Vec<rsim_ingest::equinix::CircuitRow>>,
+    /// One row for each NIC of each guest of each Proxmox VE cluster of a
+    /// store twin; empty for a hand-built topology.
+    pub guests: Vec<rsim_ingest::pve::lower::GuestRow>,
     /// The MTU of the interfaces of the IOS-XR, IOS-XE, UniFi and VeloCloud
     /// devices of a store twin; empty for a hand-built topology.
     pub mtu: rsim_ingest::mtu::Mtus,
@@ -133,6 +136,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
+        guests: Vec::new(),
         tables: Default::default(),
         source: None,
     })
@@ -202,6 +206,7 @@ pub fn load_store_at(
     let mtu = estate.mtu.clone();
     let guard = estate.guard.clone();
     let ospf_guard = estate.ospf_guard.clone();
+    let guests = estate.guests.clone();
     let twin = estate.builder.build().map_err(|errors| {
         let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
         err(format!("the twin does not build: {}", text.join("; ")))
@@ -225,6 +230,7 @@ pub fn load_store_at(
         mtu,
         guard,
         ospf_guard,
+        guests,
         tables: Default::default(),
         source: Some(crate::sources::SourceStore::new(store, snap)),
     })

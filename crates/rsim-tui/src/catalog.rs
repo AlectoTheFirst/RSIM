@@ -171,6 +171,7 @@ pub const TABLE_GROUPS: [(&str, &[&str]); 5] = [
             "edge-interfaces",
             "neighbours",
             "fabric-connections",
+            "guests",
         ],
     ),
     ("Forwarding", &["fib", "functions", "routes", "links"]),
