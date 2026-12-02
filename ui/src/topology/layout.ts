@@ -328,9 +328,9 @@ interface Plan {
   low: Card;
   /**
    * The route: a straight line between 2 cards side by side, a line into a
-   * stack card beside its upper cards, a line down the gutter at the right
-   * of the column into a card of the same column 2 or more rows lower, or a
-   * route through the channels.
+   * stack card beside its upper cards, a line from the right side of a card
+   * down the gutter at the right of the column into the right side of a card
+   * of the same column 2 or more rows lower, or a route through the channels.
    */
   kind: "side" | "stack" | "column" | "route";
 }
@@ -356,7 +356,8 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
   };
   for (const pl of plans) {
     if (pl.kind === "side") continue;
-    slot(pl.up, "bottom", pl, pl.kind === "column" ? pl.up.x + pl.up.w + GAP_X / 2 : pl.low.x + pl.low.w / 2);
+    if (pl.kind === "column") continue;
+    slot(pl.up, "bottom", pl, pl.low.x + pl.low.w / 2);
     if (pl.kind === "route") slot(pl.low, pl.low.row === pl.up.row ? "bottom" : "top", pl, pl.up.x + pl.up.w / 2);
   }
   const portX = new Map<string, number>();
@@ -366,13 +367,38 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     list.sort((x, y) => x.far - y.far || (x.plan.pair.key < y.plan.pair.key ? -1 : 1));
     list.forEach((s, i) => portX.set(`${k}\u0000${s.plan.pair.key}`, c.x + (c.w * (i + 1)) / (list.length + 1)));
   }
+  // A port on the top of a card moves by up to 4 tracks to an x that no port on the bottom of a card of another line has.
+  const bottomX = new Map<number, Set<string>>();
+  for (const [k, x] of portX) {
+    const [, side, key] = k.split("\u0000");
+    if (side === "bottom") (bottomX.get(x) ?? bottomX.set(x, new Set()).get(x)!).add(key!);
+  }
+  for (const [k, x] of portX) {
+    const [, side, key] = k.split("\u0000");
+    if (side !== "top") continue;
+    for (let t = 0; t < 9; t++) {
+      const v = x + track(t, 4);
+      const on = bottomX.get(v);
+      if (!on || (on.size === 1 && on.has(key!))) {
+        portX.set(k, v);
+        break;
+      }
+    }
+  }
   const px = (c: Card, side: "top" | "bottom", key: string) => portX.get(`${c.id}\u0000${side}\u0000${key}`)!;
   const below = (row: number) => rowBottom[row]! + GAP_Y / 2;
   const above = (row: number) => rowTop[row]! - GAP_Y / 2;
-  const lines: Line[] = [];
+  // Each run of a line in a channel or a gutter: the indexes of its 2 coordinates in `pts`, its base and its span.
+  const runs = new Map<string, { line: number; at: [number, number]; lo: number; hi: number }[]>();
+  const run = (axis: "x" | "y", base: number, line: number, at: [number, number], a: number, b: number) => {
+    const k = `${axis}${base}`;
+    (runs.get(k) ?? runs.set(k, []).get(k)!).push({ line, at, lo: Math.min(a, b), hi: Math.max(a, b) });
+  };
+  const built: { pl: Plan; pts: number[]; ends: [LineEnd, LineEnd] }[] = [];
   for (const pl of plans) {
     const { up, low, pair } = pl;
     const key = pair.key;
+    const i = built.length;
     let pts: number[];
     let ends: [LineEnd, LineEnd];
     if (pl.kind === "side") {
@@ -384,29 +410,31 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
       ];
     } else if (pl.kind === "stack") {
       const xa = px(up, "bottom", key);
-      const ch = below(up.row) + track(up.col, TRACKS_Y);
+      const ch = below(up.row);
       const xs = low.x - GAP_X / 4 - ((low.stack - 1) % Math.max(1, TRACKS_X)) * TRACK;
       const yy = low.y + low.h / 2;
       pts = [xa, up.y + up.h, xa, ch, xs, ch, xs, yy, low.x, yy];
+      run("y", ch, i, [3, 5], xa, xs);
       ends = [
         { x: xa, y: up.y + up.h, side: "bottom" },
         { x: low.x, y: yy, side: "left" },
       ];
     } else if (pl.kind === "column") {
-      const xa = px(up, "bottom", key);
-      const ch = below(up.row) + track(up.col, TRACKS_Y);
-      const gx = up.x + up.w + GAP_X / 2 + track(up.col, TRACKS_X);
+      const ya = up.y + (up.h * 3) / 4;
+      const gx = up.x + up.w + GAP_X / 2;
       const yy = low.y + low.h / 2;
-      pts = [xa, up.y + up.h, xa, ch, gx, ch, gx, yy, low.x + low.w, yy];
+      pts = [up.x + up.w, ya, gx, ya, gx, yy, low.x + low.w, yy];
+      run("x", gx, i, [2, 4], ya, yy);
       ends = [
-        { x: xa, y: up.y + up.h, side: "bottom" },
+        { x: up.x + up.w, y: ya, side: "right" },
         { x: low.x + low.w, y: yy, side: "right" },
       ];
     } else if (up.row === low.row) {
       const xa = px(up, "bottom", key);
       const xb = px(low, "bottom", key);
-      const ch = below(up.row) + track(up.col, TRACKS_Y);
+      const ch = below(up.row);
       pts = [xa, up.y + up.h, xa, ch, xb, ch, xb, low.y + low.h];
+      run("y", ch, i, [3, 5], xa, xb);
       ends = [
         { x: xa, y: up.y + up.h, side: "bottom" },
         { x: xb, y: low.y + low.h, side: "bottom" },
@@ -414,26 +442,49 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     } else {
       const xa = px(up, "bottom", key);
       const xb = px(low, "top", key);
-      const ch1 = below(up.row) + track(up.col, TRACKS_Y);
+      const ch1 = below(up.row);
       if (low.row === up.row + 1) {
         pts = [xa, up.y + up.h, xa, ch1, xb, ch1, xb, low.y];
+        run("y", ch1, i, [3, 5], xa, xb);
       } else {
-        const ch2 = above(low.row) + track(low.col, TRACKS_Y);
+        const ch2 = above(low.row);
         const gutter = Math.max(0, Math.round((xb - MARGIN + GAP_X / 2) / PITCH));
-        const gx = MARGIN + gutter * PITCH - GAP_X / 2 + track(up.col, TRACKS_X);
+        const gx = MARGIN + gutter * PITCH - GAP_X / 2;
         pts = [xa, up.y + up.h, xa, ch1, gx, ch1, gx, ch2, xb, ch2, xb, low.y];
+        run("y", ch1, i, [3, 5], xa, gx);
+        run("x", gx, i, [4, 6], ch1, ch2);
+        run("y", ch2, i, [7, 9], gx, xb);
       }
       ends = [
         { x: xa, y: up.y + up.h, side: "bottom" },
         { x: xb, y: low.y, side: "top" },
       ];
     }
-    pts = simplify(pts);
-    if (up.id !== pair.a) {
+    built.push({ pl, pts, ends });
+  }
+  // The runs of one channel or gutter take the first track that is free at their start, in the order of their start, and the track that is free first when no track is free.
+  for (const [k, list] of runs) {
+    const n = k.startsWith("x") ? TRACKS_X : TRACKS_Y;
+    const end = new Array<number>(2 * n + 1).fill(-Infinity);
+    list.sort((a, b) => a.lo - b.lo || a.hi - b.hi || (built[a.line]!.pl.pair.key < built[b.line]!.pl.pair.key ? -1 : 1));
+    for (const r of list) {
+      let t = end.findIndex((e) => e < r.lo);
+      if (t < 0) t = end.indexOf(Math.min(...end));
+      end[t] = Math.max(end[t]!, r.hi);
+      const pts = built[r.line]!.pts;
+      for (const j of r.at) pts[j] = pts[j]! + track(t, n);
+    }
+  }
+  const lines: Line[] = [];
+  for (const b of built) {
+    const pair = b.pl.pair;
+    let pts = simplify(b.pts);
+    let ends = b.ends;
+    if (b.pl.up.id !== pair.a) {
       pts = reversePts(pts);
       ends = [ends[1], ends[0]];
     }
-    lines.push({ key, layer: pair.layer, pair, pts, ends, mid: midOf(pts) });
+    lines.push({ key: pair.key, layer: pair.layer, pair, pts, ends, mid: midOf(pts) });
   }
   return lines;
 }
