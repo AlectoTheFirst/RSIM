@@ -1166,3 +1166,36 @@ fn an_arp_row_with_a_vlan_and_no_mac_table_gives_no_link_and_a_note() {
         j.notes
     );
 }
+
+#[test]
+fn a_declared_mac_on_another_edge_port_stays_out_of_the_declared_macs_of_the_far_port() {
+    let mut n = node("00:00:5e:00:53:4a", Some("192.0.2.23"));
+    n.behind.get_mut("nic0").unwrap().macs.push(Declared {
+        mac: mac("00:00:5e:00:53:4b"),
+        tag: None,
+        span: SourceSpan::line("node/guest_config", 2),
+    });
+    let devices = BTreeMap::from([
+        ("node".to_string(), n),
+        (
+            "sw1".to_string(),
+            seeing("sw1", "00:00:5e:00:53:4c", Some("192.0.2.23")),
+        ),
+        ("sw2".to_string(), seeing("sw2", "00:00:5e:00:53:4b", None)),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(
+        j.devices["node"].peers["nic0"][0].target.as_str(),
+        "sw1/in/p1"
+    );
+    let declared: Vec<Mac> = j.devices["sw1"].declared["p1"]
+        .iter()
+        .map(|x| x.mac)
+        .collect();
+    assert_eq!(declared, [mac("00:00:5e:00:53:4a")]);
+    assert!(
+        j.devices["node"]
+            .seen_elsewhere
+            .contains_key(&mac("00:00:5e:00:53:4b"))
+    );
+}

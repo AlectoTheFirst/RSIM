@@ -579,7 +579,8 @@ pub struct External {
     /// device from the BGP calculation.
     pub bgp: BTreeMap<String, crate::bgp_build::VrfBgp>,
     /// The MACs that the far device of the link of each port declares
-    /// behind that link, each with its tag on the far port.
+    /// behind that link, each with its tag on the far port, with no MAC of
+    /// `seen_elsewhere` of the far device.
     pub declared: BTreeMap<String, Vec<Declared>>,
     /// The addresses of the sightings and the ARP rows of each MAC that the
     /// device declares.
@@ -1081,13 +1082,21 @@ pub fn join(
         }
         for (End(d, p), to, t) in [(&a, &b, tb), (&b, &a, ta)] {
             if let Some(bh) = switches[&to.0].behind.get(&to.1) {
+                // A declared MAC that another edge port sees stays on that port.
+                let elsewhere = out.devices.get(&to.0).map(|e| &e.seen_elsewhere);
+                let kept: Vec<Declared> = bh
+                    .macs
+                    .iter()
+                    .filter(|x| !elsewhere.is_some_and(|s| s.contains_key(&x.mac)))
+                    .cloned()
+                    .collect();
                 out.devices
                     .entry(d.clone())
                     .or_default()
                     .declared
                     .entry(p.clone())
                     .or_default()
-                    .extend(bh.macs.iter().cloned());
+                    .extend(kept);
             }
             // The MAC of a routed far end, if no other port of the estate
             // has it.
@@ -1204,10 +1213,14 @@ pub fn join(
                 }
             }
         }
+        let elsewhere = out.devices.get(d).map(|e| &e.seen_elsewhere);
+        declared.extend(
+            macs.iter()
+                .filter(|m| !elsewhere.is_some_and(|s| s.contains_key(*m))),
+        );
         if !seen.is_empty() {
             out.devices.entry(d.clone()).or_default().seen_addresses = seen;
         }
-        declared.extend(macs);
     }
     let leave_out = Leave {
         next_hops,
@@ -1223,7 +1236,8 @@ pub fn join(
 struct Leave<'a> {
     next_hops: &'a BTreeSet<IpAddr>,
     device_macs: &'a BTreeSet<Mac>,
-    /// The MACs that a device declares behind an uplink port.
+    /// The MACs that a device declares behind an uplink port, with no MAC
+    /// of `External::seen_elsewhere`.
     declared: &'a BTreeSet<Mac>,
     /// The addresses of the devices that the join links by address.
     addresses: &'a BTreeSet<IpAddr>,
