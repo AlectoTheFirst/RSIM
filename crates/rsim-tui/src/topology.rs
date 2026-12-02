@@ -55,6 +55,8 @@ pub enum Piece {
     Links,
     /// The guest NICs of the one device of a scope in `guests`.
     Guests,
+    /// The devices of the vendor `pve` in `devices`.
+    Hosts,
 }
 
 /// The nodes of an answer and its links as pairs of node ids.
@@ -97,6 +99,9 @@ pub struct TopologyView {
     /// The guest NICs of the one device of a scope, each a card with a
     /// link from the device.
     pub guests: Option<Graph>,
+    /// The devices of the vendor `pve`, which the layout puts below their
+    /// switches.
+    pub hosts: BTreeSet<String>,
     /// The link-down layers of the requests.
     pub layers: Vec<String>,
     /// The pairs `(device, peer_device)` of the table `links` with the
@@ -143,6 +148,7 @@ impl TopologyView {
             roots: Vec::new(),
             twin: None,
             guests: None,
+            hosts: BTreeSet::new(),
             layers,
             up: BTreeSet::new(),
             links_left: 0,
@@ -298,7 +304,7 @@ impl TopologyView {
             return;
         }
         self.too_many = None;
-        let l = layout(&nodes, &links, &roots);
+        let l = layout(&nodes, &links, &roots, &self.hosts);
         self.selected = self.selected.filter(|&i| i < l.cards.len());
         self.layout = Some(l);
     }
@@ -423,6 +429,27 @@ fn ends(q: &QueryView) -> Graph {
     g.links.sort();
     g.links.dedup();
     g
+}
+
+/// The devices of the rows of `devices`.
+fn hosts_of(value: &Value) -> BTreeSet<String> {
+    let columns: Vec<String> = value
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|c| {
+            c.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    value
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|row| cell(&columns, row, "device"))
+        .filter(|d| !d.is_empty())
+        .collect()
 }
 
 /// The guest NICs of the rows of `guests`: a card `guest:<endpoint>` for
@@ -788,6 +815,18 @@ impl App {
             }
             _ => return Vec::new(),
         }
+        jobs.push(self.json(
+            Want::Topology {
+                generation,
+                piece: Piece::Hosts,
+            },
+            format!("/v1/twins/{twin}/tables/devices/rows"),
+            vec![
+                ("vendor".to_string(), "pve".to_string()),
+                ("columns".to_string(), "device".to_string()),
+                ("limit".to_string(), "1000".to_string()),
+            ],
+        ));
         let devices: Vec<String> = self
             .topology
             .as_ref()
@@ -928,6 +967,11 @@ impl App {
             Piece::Guests => {
                 if let Some(v) = &mut self.topology {
                     v.guests = Some(guests_graph(&value));
+                }
+            }
+            Piece::Hosts => {
+                if let Some(v) = &mut self.topology {
+                    v.hosts = hosts_of(&value);
                 }
             }
             Piece::Links => {

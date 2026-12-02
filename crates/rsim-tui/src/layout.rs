@@ -104,8 +104,16 @@ pub struct Layout {
 /// most links. The nodes of a rank are in the order of their ids, and a
 /// rank of more than `ROW_CARDS` nodes takes more rows. A node that a
 /// second node has the same id as is dropped, and a link to an id with no
-/// node is dropped.
-pub fn layout(nodes: &[NodeIn], links: &[(String, String, LinkKind)], roots: &[String]) -> Layout {
+/// node is dropped. A node whose device is in `hosts` and that has a link
+/// to a device that is not in `hosts` has the rank below the lowest such
+/// device, and a component with no root that only such a node leads to is
+/// below it.
+pub fn layout(
+    nodes: &[NodeIn],
+    links: &[(String, String, LinkKind)],
+    roots: &[String],
+    hosts: &BTreeSet<String>,
+) -> Layout {
     let mut by_id: BTreeMap<&str, &NodeIn> = BTreeMap::new();
     for n in nodes {
         by_id.entry(n.id.as_str()).or_insert(n);
@@ -129,10 +137,42 @@ pub fn layout(nodes: &[NodeIn], links: &[(String, String, LinkKind)], roots: &[S
         adj[a].insert(b);
         adj[b].insert(a);
     }
+    let is_host = |n: usize| {
+        by_id[ids[n]]
+            .device
+            .as_ref()
+            .is_some_and(|d| hosts.contains(d))
+    };
+    // The devices that are not hosts above each host with a link to one.
+    let mut below: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (n, near) in adj.iter().enumerate() {
+        if is_host(n) {
+            let up: Vec<usize> = near
+                .iter()
+                .copied()
+                .filter(|&m| by_id[ids[m]].device.is_some() && !is_host(m))
+                .collect();
+            if !up.is_empty() {
+                below.insert(n, up);
+            }
+        }
+    }
+    let above: BTreeSet<usize> = below.values().flatten().copied().collect();
+    let full = adj.clone();
+    for &h in below.keys() {
+        for m in std::mem::take(&mut adj[h]) {
+            adj[m].remove(&h);
+        }
+    }
     let root_set: BTreeSet<&str> = roots.iter().map(String::as_str).collect();
     let mut rank: Vec<Option<usize>> = vec![None; ids.len()];
+    // The nodes of a component that only a host leads to.
+    let mut lower: BTreeSet<usize> = BTreeSet::new();
     for start in 0..ids.len() {
-        if rank.get(start).is_some_and(Option::is_some) {
+        if below.contains_key(&start)
+            || lower.contains(&start)
+            || rank.get(start).is_some_and(Option::is_some)
+        {
             continue;
         }
         // The nodes of the component of `start`, in the order of their ids.
@@ -150,6 +190,13 @@ pub fn layout(nodes: &[NodeIn], links: &[(String, String, LinkKind)], roots: &[S
             .copied()
             .filter(|&n| root_set.contains(ids[n]))
             .collect();
+        let hangs = seen
+            .iter()
+            .any(|&n| full[n].iter().any(|m| below.contains_key(m)));
+        if sources.is_empty() && hangs && !seen.iter().any(|n| above.contains(n)) {
+            lower.extend(seen);
+            continue;
+        }
         if sources.is_empty() {
             let most = seen.iter().map(|&n| adj[n].len()).max().unwrap_or(0);
             sources = seen
@@ -170,6 +217,31 @@ pub fn layout(nodes: &[NodeIn], links: &[(String, String, LinkKind)], roots: &[S
                     rank[m] = Some(next);
                     queue.push_back(m);
                 }
+            }
+        }
+    }
+    let mut hosts_down: Vec<(usize, usize)> = below
+        .iter()
+        .map(|(&h, up)| {
+            (
+                up.iter().map(|&m| rank[m].unwrap_or(0)).max().unwrap_or(0) + 1,
+                h,
+            )
+        })
+        .collect();
+    hosts_down.sort_unstable();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for &(r, h) in &hosts_down {
+        rank[h] = Some(r);
+        queue.push_back(h);
+    }
+    // The nodes that only a host leads to, below the host.
+    while let Some(n) = queue.pop_front() {
+        let next = rank[n].unwrap_or(0) + 1;
+        for &m in &full[n] {
+            if lower.contains(&m) && rank[m].is_none() {
+                rank[m] = Some(next);
+                queue.push_back(m);
             }
         }
     }
@@ -218,5 +290,69 @@ pub fn layout(nodes: &[NodeIn], links: &[(String, String, LinkKind)], roots: &[S
         links,
         width: wide,
         height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str, device: bool) -> NodeIn {
+        NodeIn {
+            id: id.to_string(),
+            label: id.to_string(),
+            device: device.then(|| id.to_string()),
+        }
+    }
+
+    fn link(a: &str, b: &str) -> (String, String, LinkKind) {
+        (a.to_string(), b.to_string(), LinkKind::Plain)
+    }
+
+    fn ranks(l: &Layout) -> BTreeMap<String, usize> {
+        l.cards.iter().map(|c| (c.id.clone(), c.rank)).collect()
+    }
+
+    #[test]
+    fn a_host_and_its_guests_are_below_its_switch() {
+        let nodes = [
+            node("core", true),
+            node("acc1", true),
+            node("acc2", true),
+            node("hv", true),
+            node("guest:g1", false),
+            node("guest:g2", false),
+        ];
+        let links = [
+            link("core", "acc1"),
+            link("core", "acc2"),
+            link("acc1", "hv"),
+            link("hv", "guest:g1"),
+            link("hv", "guest:g2"),
+        ];
+        let hosts = BTreeSet::from(["hv".to_string()]);
+        let r = ranks(&layout(&nodes, &links, &[], &hosts));
+        assert_eq!(
+            [
+                &r["core"],
+                &r["acc1"],
+                &r["acc2"],
+                &r["hv"],
+                &r["guest:g1"],
+                &r["guest:g2"]
+            ],
+            [&0, &1, &1, &2, &3, &3]
+        );
+        let flat = ranks(&layout(&nodes, &links, &[], &BTreeSet::new()));
+        assert_eq!(flat["hv"], 0);
+    }
+
+    #[test]
+    fn a_host_as_the_root_is_below_its_switch() {
+        let nodes = [node("hv", true), node("sw", true), node("guest:g1", false)];
+        let links = [link("sw", "hv"), link("hv", "guest:g1")];
+        let hosts = BTreeSet::from(["hv".to_string()]);
+        let r = ranks(&layout(&nodes, &links, &["hv".to_string()], &hosts));
+        assert_eq!([&r["sw"], &r["hv"], &r["guest:g1"]], [&0, &1, &2]);
     }
 }
