@@ -497,4 +497,11 @@ fn a_client_with_a_declared_mac_on_another_switch_port_keeps_its_endpoint() {
     );
     let p = path(&a, 0);
     assert!(p.iter().any(|f| f == "sw1/port/4/out"), "{p:?}");
+    let a = run(&t, "192.0.2.37", "192.0.2.52", false);
+    let p = path(&a, 0);
+    assert!(
+        p.first().is_some_and(|f| f.starts_with("sw1/port/2/")),
+        "{p:?}"
+    );
+    assert!(p.iter().any(|f| f == "sw1/port/5/out"), "{p:?}");
 }
