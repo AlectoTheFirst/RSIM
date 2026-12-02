@@ -665,7 +665,7 @@ pub(crate) fn routed_summary(
         .collect();
     for a in st.arp.iter().flatten().flatten() {
         if let Some(v) = vlan_of.get(a.interface.as_str()) {
-            sum.arp.push((*v, a.ip, a.mac, a.span.clone()));
+            sum.arp.push((Some(*v), a.ip, a.mac, a.span.clone()));
         }
     }
 }

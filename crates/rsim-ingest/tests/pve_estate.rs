@@ -4,9 +4,10 @@
 //! `vm-a` (201) with no agent, the guest `vm-b` (202) with its agent, the
 //! stopped container `vm-c` (203), and the guest `vm-d` (204) with the tag
 //! 110 and its agent. Port 4 of the switch carries each network, and the
-//! switch has `vm-a`, `vm-b` and the node as clients of port 4. The router
-//! has a BGP host route of 192.0.2.140 through both running guests, a BGP
-//! route of 192.0.2.160/27 through `vm-b`, and a neighbour row of `vm-d`.
+//! switch has `vm-a`, `vm-b` and the node as clients of port 4. The client
+//! of the node has no IP. The router has a BGP host route of 192.0.2.140
+//! through both running guests, a BGP route of 192.0.2.160/27 through
+//! `vm-b`, a neighbour row of `vm-d` and a neighbour row of the node.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -54,14 +55,16 @@ fn unifi(name: &str, moved: bool) -> (String, (Vec<u8>, String)) {
         }
         "clients" => {
             for (mac, cname, ip) in [
-                (G1, "vm-a", "192.0.2.30"),
-                (G2, "vm-b", "192.0.2.31"),
-                (NODE, "pve1", "192.0.2.20"),
+                (G1, "vm-a", Some("192.0.2.30")),
+                (G2, "vm-b", Some("192.0.2.31")),
+                (NODE, "pve1", None),
             ] {
-                rows.push(
-                    json!({"mac": mac, "name": cname, "ip": ip, "network_id": "n-lan",
-                    "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4}),
-                );
+                let mut row = json!({"mac": mac, "name": cname, "network_id": "n-lan",
+                    "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4});
+                if let Some(ip) = ip {
+                    row["ip"] = json!(ip);
+                }
+                rows.push(row);
             }
             if moved {
                 rows.push(json!({"mac": G3, "name": "vm-c", "network_id": "n-lan",
@@ -128,6 +131,7 @@ fn collected() -> Collected {
             neighbour("eth0.10", "192.0.2.30", G1, 0),
             neighbour("eth0.10", "192.0.2.31", G2, 1),
             neighbour("eth0.110", "192.0.2.80", G4, 2),
+            neighbour("eth0.10", "192.0.2.20", NODE, 3),
         ],
         links: vec![
             link("eth0", None),

@@ -853,8 +853,9 @@ pub fn interface_addresses(cfg: &Config, col: &Collected) -> BTreeMap<String, Ve
 /// interface with a collected MAC can end a link, and a frame enters it at
 /// its layer 3 hand-off. The source row of an interface is the first row of
 /// the links table with its MAC. Its layer 3 addresses are the addresses of
-/// the interface and of its VLAN subinterfaces. A router has no neighbour
-/// section.
+/// the interface and of its VLAN subinterfaces. Each neighbour row with a
+/// MAC and an address is an ARP row, with the VLAN of its subinterface. A
+/// router has no neighbour section.
 pub fn link_summary(
     device: &str,
     file: &str,
@@ -898,16 +899,14 @@ pub fn link_summary(
         s.l3.insert(iface, vlans);
     }
     for n in &col.neighbours {
-        let Some(m) = n.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()) else {
+        let (Some(m), Ok(ip)) = (
+            n.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()),
+            n.ip.parse::<IpAddr>(),
+        ) else {
             continue;
         };
-        s.sightings.push(crate::links::Sighting {
-            port: physical(&n.interface).0.to_string(),
-            mac: m,
-            address: n.ip.parse().ok(),
-            edge: false,
-            span: n.span.clone(),
-        });
+        let (_, vlan) = physical(&n.interface);
+        s.arp.push((vlan, ip, m, n.span.clone()));
     }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
@@ -1981,5 +1980,37 @@ mod tests {
         assert_eq!(p(address_spec("192.0.2.9").unwrap()), ["192.0.2.9/32"]);
         assert!(address_spec("!192.0.2.9").is_err());
         assert!(address_spec("192.0.2.9-192.0.2.1").is_err());
+    }
+
+    #[test]
+    fn a_neighbour_row_is_an_arp_row_with_the_vlan_of_its_subinterface() {
+        let row = |iface: &str, ip: &str, mac: &str, i| crate::collected::NeighbourRow {
+            interface: iface.into(),
+            ip: ip.into(),
+            mac: Some(mac.into()),
+            state: Some("REACHABLE".into()),
+            span: crate::collected::row_span("r1", "neighbours", "b1", i),
+        };
+        let col = Collected {
+            neighbours: vec![
+                row("eth0", "192.0.2.20", "00:00:5e:00:53:20", 0),
+                row("eth0.10", "192.0.2.30", "00:00:5e:00:53:30", 1),
+            ],
+            ..Collected::default()
+        };
+        let s = link_summary("r1", "r1/config", &Config::default(), &col);
+        let arp: Vec<(Option<u16>, String, String)> = s
+            .arp
+            .iter()
+            .map(|(v, a, m, _)| (*v, a.to_string(), format!("{m:?}")))
+            .collect();
+        assert_eq!(
+            arp,
+            [
+                (None, "192.0.2.20".into(), "00:00:5e:00:53:20".into()),
+                (Some(10), "192.0.2.30".into(), "00:00:5e:00:53:30".into()),
+            ]
+        );
+        assert!(s.sightings.is_empty());
     }
 }

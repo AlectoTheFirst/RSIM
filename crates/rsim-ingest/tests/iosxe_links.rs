@@ -773,7 +773,7 @@ fn the_summary_of_the_switch() {
     let arp: Vec<(u16, String)> = sum
         .arp
         .iter()
-        .map(|(v, a, _, _)| (*v, a.to_string()))
+        .map(|(v, a, _, _)| (v.expect("VLAN"), a.to_string()))
         .collect();
     assert_eq!(
         arp,

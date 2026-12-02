@@ -1845,9 +1845,9 @@ fn assemble_pass(
 /// The BGP host routes of the collected route tables of the VyOS routers
 /// and the NX-OS switches whose next hops are all guest addresses: a
 /// selected BGP route of length 32 or 128 whose next hops are all addresses
-/// of the agents, the LXC interfaces, the LXC configs and the sightings of
-/// the guests. The prefix of each such route is given to each of its next
-/// hops, with the span of the row of that next hop.
+/// of the agents, the LXC interfaces, the LXC configs and the sightings and
+/// the ARP rows of the guests. The prefix of each such route is given to
+/// each of its next hops, with the span of the row of that next hop.
 #[allow(clippy::type_complexity)]
 fn pve_host_routes(
     clusters: &[pve::Cluster],

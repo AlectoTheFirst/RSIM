@@ -575,8 +575,8 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
     }
 
     // The addresses of each guest port: its own addresses, the addresses of
-    // the sightings of its MAC, and the prefixes of the BGP host routes
-    // through them.
+    // the sightings and the ARP rows of its MAC, and the prefixes of the BGP
+    // host routes through them.
     let mut sources: Vec<Vec<&'static str>> = Vec::new();
     let addresses: Vec<Vec<(IpAddr, u8, Vec<SourceSpan>)>> = lay
         .ports

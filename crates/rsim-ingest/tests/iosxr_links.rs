@@ -420,7 +420,7 @@ fn the_summary_of_the_router() {
     let arp: BTreeSet<(u16, String)> = sum
         .arp
         .iter()
-        .map(|(v, a, _, _)| (*v, a.to_string()))
+        .map(|(v, a, _, _)| (v.expect("VLAN"), a.to_string()))
         .collect();
     assert!(arp.contains(&(100, "192.0.2.10".into())));
     assert!(arp.contains(&(200, "192.0.2.130".into())));
