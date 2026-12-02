@@ -28,6 +28,8 @@ pub mod nxos;
 pub mod ospf;
 mod path;
 mod pipeline;
+#[cfg(feature = "pve")]
+pub mod pve;
 #[cfg(feature = "https")]
 pub mod redact;
 mod schedule;

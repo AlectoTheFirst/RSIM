@@ -166,6 +166,7 @@ pub const COLLECTOR_VENDORS: &[(&str, CollectorTransport)] = &[
     ("iosxe", CollectorTransport::Ssh),
     ("iosxr", CollectorTransport::Ssh),
     ("nxos", CollectorTransport::Ssh),
+    ("pve", CollectorTransport::Https),
     ("unifi", CollectorTransport::Https),
     ("velocloud", CollectorTransport::Https),
     ("vyos", CollectorTransport::Ssh),
