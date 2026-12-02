@@ -926,7 +926,10 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
                     .map(|i| i.span.clone()),
             );
         }
-        for (a, _, extra) in addrs {
+        // A MAC that an edge port of another device sees has its attachment
+        // records on that port only.
+        let elsewhere = ext.is_some_and(|e| e.seen_elsewhere.contains_key(&mac));
+        for (a, _, extra) in addrs.iter().filter(|_| !elsewhere) {
             let mut provenance = spans.clone();
             provenance.extend(extra.iter().filter(|s| !spans.contains(s)).cloned());
             l.out.attachments.push(AttachmentRecord {
