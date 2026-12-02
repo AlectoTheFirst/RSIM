@@ -630,6 +630,7 @@ button.account:hover {
 /* The content and the panel at its right */
 
 .with-panel {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--card-gap);
@@ -637,7 +638,37 @@ button.account:hover {
 }
 
 .with-panel.open {
-  grid-template-columns: minmax(0, 1fr) var(--panel);
+  grid-template-columns: minmax(0, 1fr) min(var(--panel-w), calc(100% - var(--panel) - var(--card-gap)));
+}
+
+/* The handle in the gap at the left of the panel */
+.panel-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: min(var(--panel-w), calc(100% - var(--panel) - var(--card-gap)));
+  width: var(--card-gap);
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 1;
+}
+
+.panel-grip::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(50% - var(--selected-bar) / 2);
+  width: var(--selected-bar);
+}
+
+.panel-grip:hover::after,
+.panel-grip:focus-visible::after {
+  background: var(--action-ink);
+}
+
+.panel-grip:focus-visible {
+  outline: none;
 }
 
 .with-panel.fill {

@@ -300,7 +300,7 @@
 }
 
 .map-row.map-endpoint {
-  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-template-columns: minmax(0, 1fr) fit-content(50%);
 }
 
 .map-row.map-endpoint-group {
