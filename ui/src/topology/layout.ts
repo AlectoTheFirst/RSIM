@@ -235,16 +235,45 @@ export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): 
   const widest = Math.min(ROW_MAX, Math.max(1, ...order.map((r) => r.length)));
   const cards: Card[] = [];
   const card = new Map<string, Card>();
+  const isHost = (id: string) => {
+    const n = g.node.get(id)!;
+    return n.kind === "device" && n.device !== null && hosts.has(n.device);
+  };
+  const hostRow = (ids: string[]) => ids.length > 0 && ids.every(isHost);
+  // The column of each card of a row of hosts: the mean column of its
+  // neighbours in the rows above, moved right past the card before it and
+  // left inside the width of the map.
+  const underUp = (ids: string[]): Map<string, number> => {
+    const centre = Math.floor((widest - ids.length) / 2);
+    const want = ids.map((id, i) => {
+      const above: number[] = [];
+      for (const p of g.pairs) {
+        if (!places(p) || (p.a !== id && p.b !== id)) continue;
+        const c = card.get(p.a === id ? p.b : p.a);
+        if (c !== undefined && c.node.kind === "device") above.push(c.col);
+      }
+      const col = above.length === 0 ? centre + i : Math.round(above.reduce((a, b) => a + b, 0) / above.length);
+      return { id, col };
+    });
+    want.sort((x, y) => x.col - y.col);
+    for (let i = 1; i < want.length; i++) want[i]!.col = Math.max(want[i]!.col, want[i - 1]!.col + 1);
+    for (let i = want.length - 1; i >= 0; i--) {
+      const max = i === want.length - 1 ? widest - 1 : want[i + 1]!.col - 1;
+      want[i]!.col = Math.max(0, Math.min(want[i]!.col, max));
+    }
+    return new Map(want.map((w) => [w.id, w.col]));
+  };
   let y = MARGIN;
   let row = 0;
   for (let r = 0; r < ranks; r++) {
     const ids = order[r]!;
     for (let start = 0; start < ids.length; start += ROW_MAX) {
       const chunk = ids.slice(start, start + ROW_MAX);
+      const cols = hostRow(chunk) ? underUp(chunk) : null;
       const offset = Math.floor((widest - chunk.length) / 2);
       let deepest = 0;
       chunk.forEach((id, i) => {
-        const col = offset + i;
+        const col = cols?.get(id) ?? offset + i;
         const c: Card = { id, node: g.node.get(id)!, x: MARGIN + col * PITCH, y, w: W, h: H, rank: r, row, col, stack: 0 };
         cards.push(c);
         card.set(id, c);
