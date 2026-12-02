@@ -832,6 +832,9 @@ impl HttpsTransport {
                 vec![(header::HeaderName::from_static("x-api-key"), key.clone())]
             }
             Secret::Token(token) => vec![(header::AUTHORIZATION, format!("Token {token}"))],
+            Secret::PveToken(token) => {
+                vec![(header::AUTHORIZATION, format!("PVEAPIToken={token}"))]
+            }
             Secret::Password(password) => {
                 let body = serde_json::json!({
                     "username": console.credential.user,
