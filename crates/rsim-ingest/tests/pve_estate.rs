@@ -4,9 +4,10 @@
 //! `vm-a` (201) with no agent, the guest `vm-b` (202) with its agent, the
 //! stopped container `vm-c` (203), and the guest `vm-d` (204) with the tag
 //! 110 and its agent. Port 4 of the switch carries each network, and the
-//! switch has `vm-a`, `vm-b` and the node as clients of port 4. The router
-//! has a BGP host route of 192.0.2.140 through both running guests, a BGP
-//! route of 192.0.2.160/27 through `vm-b`, and a neighbour row of `vm-d`.
+//! switch has `vm-a`, `vm-b` and the node as clients of port 4. The client
+//! of the node has no IP. The router has a BGP host route of 192.0.2.140
+//! through both running guests, a BGP route of 192.0.2.160/27 through
+//! `vm-b`, a neighbour row of `vm-d` and a neighbour row of the node.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -28,7 +29,8 @@ const G4: &str = "00:00:5e:00:53:34";
 const NODE: &str = "00:00:5e:00:53:20";
 
 /// A UniFi section of `site1`. With `moved`, the switch has the MAC of
-/// `vm-c` as a client of port 2.
+/// `vm-c` with the address 192.0.2.37 as a client of port 2, and the host
+/// `h2` with the address 192.0.2.52 on port 5.
 fn unifi(name: &str, moved: bool) -> (String, (Vec<u8>, String)) {
     let path = format!(
         "{}/tests/fixtures/unifi/{name}.json",
@@ -51,21 +53,35 @@ fn unifi(name: &str, moved: bool) -> (String, (Vec<u8>, String)) {
                     p["forward"] = json!("all");
                 }
             }
+            if moved {
+                sw["port_table"].as_array_mut().unwrap().push(json!({
+                    "port_idx": 5, "up": true, "enable": true, "forward": "native",
+                    "native_networkconf_id": "n-lan", "stp_state": "forwarding",
+                    "speed": 1000, "full_duplex": true, "media": "GE"}));
+            }
         }
         "clients" => {
             for (mac, cname, ip) in [
-                (G1, "vm-a", "192.0.2.30"),
-                (G2, "vm-b", "192.0.2.31"),
-                (NODE, "pve1", "192.0.2.20"),
+                (G1, "vm-a", Some("192.0.2.30")),
+                (G2, "vm-b", Some("192.0.2.31")),
+                (NODE, "pve1", None),
             ] {
-                rows.push(
-                    json!({"mac": mac, "name": cname, "ip": ip, "network_id": "n-lan",
-                    "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4}),
-                );
+                let mut row = json!({"mac": mac, "name": cname, "network_id": "n-lan",
+                    "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 4});
+                if let Some(ip) = ip {
+                    row["ip"] = json!(ip);
+                }
+                rows.push(row);
             }
             if moved {
-                rows.push(json!({"mac": G3, "name": "vm-c", "network_id": "n-lan",
-                    "is_wired": true, "sw_mac": "00:00:5e:00:53:a1", "sw_port": 2}));
+                rows.push(json!({"mac": G3, "name": "vm-c", "ip": "192.0.2.37",
+                    "network_id": "n-lan", "is_wired": true,
+                    "sw_mac": "00:00:5e:00:53:a1", "sw_port": 2}));
+                rows.push(
+                    json!({"mac": "00:00:5e:00:53:55", "name": "h2", "ip": "192.0.2.52",
+                    "network_id": "n-lan", "is_wired": true,
+                    "sw_mac": "00:00:5e:00:53:a1", "sw_port": 5}),
+                );
             }
         }
         _ => {}
@@ -128,6 +144,7 @@ fn collected() -> Collected {
             neighbour("eth0.10", "192.0.2.30", G1, 0),
             neighbour("eth0.10", "192.0.2.31", G2, 1),
             neighbour("eth0.110", "192.0.2.80", G4, 2),
+            neighbour("eth0.10", "192.0.2.20", NODE, 3),
         ],
         links: vec![
             link("eth0", None),
@@ -457,4 +474,27 @@ fn a_declared_mac_on_another_switch_port_keeps_the_link_and_its_guest_port_is_no
             format!("MAC {G3} seen on sw1 port/2")
         )
     );
+}
+
+#[test]
+fn a_client_with_a_declared_mac_on_another_switch_port_keeps_its_endpoint() {
+    let t = estate_with(true).builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.52", "192.0.2.37", false);
+    assert_eq!(
+        delivered(&a),
+        BTreeSet::from(["vm-c-005333".to_string()]),
+        "{:?}",
+        path(&a, 0)
+    );
+    let p = path(&a, 0);
+    assert!(p.iter().any(|f| f == "sw1/port/2/out"), "{p:?}");
+    let a = run(&t, "192.0.2.52", "192.0.2.31", false);
+    assert_eq!(
+        delivered(&a),
+        BTreeSet::from(["vm-b-202-net0".to_string()]),
+        "{:?}",
+        path(&a, 0)
+    );
+    let p = path(&a, 0);
+    assert!(p.iter().any(|f| f == "sw1/port/4/out"), "{p:?}");
 }

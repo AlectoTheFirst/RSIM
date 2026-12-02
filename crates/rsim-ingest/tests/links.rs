@@ -383,8 +383,12 @@ fn arp_switch(addr: &str) -> Summary {
         }),
     );
     let m = mac("00:00:5e:00:53:40");
-    s.arp
-        .push((10, addr.parse().unwrap(), m, SourceSpan::line("sw/arp", 1)));
+    s.arp.push((
+        Some(10),
+        addr.parse().unwrap(),
+        m,
+        SourceSpan::line("sw/arp", 1),
+    ));
     s.macs
         .insert((10, m), ("p1".to_string(), SourceSpan::line("sw/macs", 1)));
     s
@@ -861,7 +865,8 @@ fn host_on(s: &mut Summary, port: &str, vlan: u16, addr: &str, m: &str) {
     let m = mac(m);
     let row = u32::try_from(s.arp.len() + 1).unwrap();
     let ip = addr.parse().unwrap();
-    s.arp.push((vlan, ip, m, SourceSpan::line("arp", row)));
+    s.arp
+        .push((Some(vlan), ip, m, SourceSpan::line("arp", row)));
     let at = (port.to_string(), SourceSpan::line("macs", row));
     s.macs.insert((vlan, m), at);
 }
@@ -1095,5 +1100,102 @@ fn a_declared_mac_does_not_decide_the_port_of_an_uplink_with_an_address() {
             .iter()
             .any(|n| n.starts_with("nic0: no edge port of another device sees the addresses")),
         "{notes:?}"
+    );
+}
+
+#[test]
+fn an_untagged_arp_row_gives_the_mac_of_the_uplink_address_and_the_address_of_a_declared_mac() {
+    let a = "192.0.2.20".parse().unwrap();
+    let b: std::net::IpAddr = "192.0.2.36".parse().unwrap();
+    let d = mac("00:00:5e:00:53:47");
+    let m = "00:00:5e:00:53:48";
+    let mut r1 = Summary::default();
+    r1.arp
+        .push((None, a, mac(m), SourceSpan::line("r1/neighbours", 1)));
+    r1.arp
+        .push((None, b, d, SourceSpan::line("r1/neighbours", 2)));
+    let devices = BTreeMap::from([
+        (
+            "node".to_string(),
+            node("00:00:5e:00:53:47", Some("192.0.2.20")),
+        ),
+        ("r1".to_string(), r1),
+        ("sw".to_string(), seeing("sw", m, None)),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(
+        j.devices["sw"].peers["p1"][0].target.as_str(),
+        "node/nic0/in",
+        "{:?}",
+        j.notes
+    );
+    assert_eq!(
+        j.devices["node"].peers["nic0"][0].target.as_str(),
+        "sw/in/p1"
+    );
+    let seen = &j.devices["node"].seen_addresses[&d];
+    assert!(seen.iter().any(|(x, _)| *x == b), "{seen:?}");
+}
+
+#[test]
+fn an_arp_row_with_a_vlan_and_no_mac_table_gives_no_link_and_a_note() {
+    let mut r1 = Summary::default();
+    r1.arp.push((
+        Some(10),
+        "192.0.2.40".parse().unwrap(),
+        mac("00:00:5e:00:53:49"),
+        SourceSpan::line("r1/neighbours", 1),
+    ));
+    let devices = BTreeMap::from([
+        (
+            "edge".to_string(),
+            by_address("edge", "lan", "192.0.2.40", None),
+        ),
+        ("r1".to_string(), r1),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert!(
+        j.devices.values().all(|e| e.peers.is_empty()),
+        "{:?}",
+        j.devices
+    );
+    assert!(
+        j.notes["r1"].iter().any(|n| n
+            == "ARP row 192.0.2.40: no switch port of VLAN 10 in the MAC table, no link"),
+        "{:?}",
+        j.notes
+    );
+}
+
+#[test]
+fn a_declared_mac_on_another_edge_port_stays_out_of_the_declared_macs_of_the_far_port() {
+    let mut n = node("00:00:5e:00:53:4a", Some("192.0.2.23"));
+    n.behind.get_mut("nic0").unwrap().macs.push(Declared {
+        mac: mac("00:00:5e:00:53:4b"),
+        tag: None,
+        span: SourceSpan::line("node/guest_config", 2),
+    });
+    let devices = BTreeMap::from([
+        ("node".to_string(), n),
+        (
+            "sw1".to_string(),
+            seeing("sw1", "00:00:5e:00:53:4c", Some("192.0.2.23")),
+        ),
+        ("sw2".to_string(), seeing("sw2", "00:00:5e:00:53:4b", None)),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(
+        j.devices["node"].peers["nic0"][0].target.as_str(),
+        "sw1/in/p1"
+    );
+    let declared: Vec<Mac> = j.devices["sw1"].declared["p1"]
+        .iter()
+        .map(|x| x.mac)
+        .collect();
+    assert_eq!(declared, [mac("00:00:5e:00:53:4a")]);
+    assert!(
+        j.devices["node"]
+            .seen_elsewhere
+            .contains_key(&mac("00:00:5e:00:53:4b"))
     );
 }

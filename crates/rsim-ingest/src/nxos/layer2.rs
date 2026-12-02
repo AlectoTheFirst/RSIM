@@ -487,7 +487,7 @@ impl L<'_> {
                 n.ip.parse::<IpAddr>(),
                 n.mac.as_deref().and_then(state::mac),
             ) {
-                sum.arp.push((v, ip, m, n.span.clone()));
+                sum.arp.push((Some(v), ip, m, n.span.clone()));
             }
         }
         for i in active {

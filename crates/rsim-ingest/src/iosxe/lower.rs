@@ -242,7 +242,7 @@ pub fn lower(
         if let Some(v) = nxos::layer2::svi_vlan(&a.interface)
             && svi_links.contains_key(&a.interface)
         {
-            sum.arp.push((v, a.ip, a.mac, a.span.clone()));
+            sum.arp.push((Some(v), a.ip, a.mac, a.span.clone()));
         }
     }
     for i in &cfg.interfaces {
