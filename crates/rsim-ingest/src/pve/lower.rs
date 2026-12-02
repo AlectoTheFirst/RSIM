@@ -1,5 +1,6 @@
 //! The lowering of each node of a cluster into layer 2 functions, with the
-//! guest NICs as endpoints on their guest ports.
+//! guest NICs as endpoints on their guest ports, and the summary of each
+//! node for the join of the links.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -11,12 +12,13 @@ use rsim_core::{
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
-    Flood, HostMac, HostPort, HostResolution, MacEntry, MacLookup, Meta, PortEgress, PortIngress,
-    PortState, Unplaced, VendorProfile,
+    Flood, HostMac, HostPort, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta,
+    PortEgress, PortIngress, PortPeer, PortState, Unplaced, VendorProfile,
 };
 
+use crate::links::{Behind, Declared, External, Summary, VlanInfo};
 use crate::mtu::{InterfaceMtu, Mtus};
-use crate::pve::coverage::port_reason;
+use crate::pve::coverage::{HANDLED_TYPES, port_reason};
 use crate::pve::device_name;
 use crate::pve::profile;
 use crate::pve::read::{Cluster, Guest, Iface, Nic, Node};
@@ -36,6 +38,19 @@ pub struct Lowered {
     pub notes: BTreeMap<String, Vec<String>>,
 }
 
+/// The facts of the estate for the lowering of a cluster.
+#[derive(Clone, Copy)]
+pub struct Joins<'a> {
+    /// The facts of the join of each node device.
+    pub external: &'a BTreeMap<String, External>,
+    /// The host table, the networks and the gateway of each port of
+    /// another device and each tag on it, by device, port and tag.
+    pub segments: &'a BTreeMap<(String, String, Option<u16>), VlanInfo>,
+    /// The prefixes of the BGP host routes whose next hops are all guest
+    /// addresses, by next hop, each with the span of its route.
+    pub host_routes: &'a BTreeMap<IpAddr, Vec<(IpAddr, SourceSpan)>>,
+}
+
 /// The bridge domains of a port: the domain of an untagged frame and the
 /// domain of each tag.
 #[derive(Clone, Debug, Default)]
@@ -48,6 +63,18 @@ impl Membership {
     fn domains(&self) -> impl Iterator<Item = &BridgeDomainId> {
         self.native.iter().chain(self.tagged.values())
     }
+
+    /// The tag of a bridge domain on the port, `None` for the untagged
+    /// frames.
+    fn tag_of(&self, d: &BridgeDomainId) -> Option<Option<u16>> {
+        if self.native.as_ref() == Some(d) {
+            return Some(None);
+        }
+        self.tagged
+            .iter()
+            .find(|(_, x)| *x == d)
+            .map(|(v, _)| Some(*v))
+    }
 }
 
 /// A guest NIC on its port.
@@ -59,7 +86,17 @@ struct GuestPort<'a> {
     /// The bridge domains, when the bridge is a Linux bridge of the node.
     membership: Option<Membership>,
     state: PortState,
-    addresses: Vec<(IpAddr, u8)>,
+    /// The addresses of the agent, of the LXC interfaces or of the LXC
+    /// config, each with its length.
+    own: Vec<(IpAddr, u8)>,
+}
+
+/// The ports of a node: the uplink ports of its bridges and the guest
+/// ports.
+struct Layout<'a> {
+    bridges: Vec<&'a Iface>,
+    uplinks: BTreeMap<String, (Membership, SourceSpan)>,
+    ports: Vec<GuestPort<'a>>,
 }
 
 /// The endpoint name of a guest NIC: `<guest name>-<vmid>-net<N>`.
@@ -126,8 +163,24 @@ impl L<'_> {
     }
 }
 
-/// Lowers each node of a cluster.
+/// Lowers each node of a cluster with no facts of the estate.
 pub fn lower(c: &Cluster, profile: &VendorProfile) -> Lowered {
+    let external = BTreeMap::new();
+    let segments = BTreeMap::new();
+    let host_routes = BTreeMap::new();
+    lower_with(
+        c,
+        profile,
+        Joins {
+            external: &external,
+            segments: &segments,
+            host_routes: &host_routes,
+        },
+    )
+}
+
+/// Lowers each node of a cluster with the facts of the estate.
+pub fn lower_with(c: &Cluster, profile: &VendorProfile, joins: Joins<'_>) -> Lowered {
     let mut out = Lowered::default();
     out.notes
         .entry(c.device.clone())
@@ -143,7 +196,7 @@ pub fn lower(c: &Cluster, profile: &VendorProfile) -> Lowered {
             profile,
             out: &mut out,
         };
-        lower_node(&mut l);
+        lower_node(&mut l, joins);
     }
     for g in c.guests.iter().filter(|g| c.node(&g.node).is_none()) {
         out.notes
@@ -154,10 +207,95 @@ pub fn lower(c: &Cluster, profile: &VendorProfile) -> Lowered {
     out
 }
 
+/// The summary of each node for the join of the links: the uplink ports
+/// with their entry functions and facts, and behind each uplink the node
+/// addresses of its bridges and the MAC of each guest NIC of a bridge
+/// domain that it carries, with its tag on the uplink.
+pub fn link_summary(c: &Cluster, profile: &VendorProfile) -> BTreeMap<String, Summary> {
+    let mut out = BTreeMap::new();
+    let mut scratch = Lowered::default();
+    for node in c.nodes.iter().filter(|n| n.interfaces.is_ok()) {
+        let dev = device_name(&c.device, &node.name);
+        let mut l = L {
+            cluster: c,
+            node,
+            dev: dev.clone(),
+            profile,
+            out: &mut scratch,
+        };
+        let lay = layout(&mut l);
+        let mut s = Summary::default();
+        for (name, (m, span)) in &lay.uplinks {
+            s.entries
+                .insert(name.clone(), FunctionId::new(format!("{dev}/{name}/in")));
+            s.facts.insert(
+                name.clone(),
+                LinkEnd {
+                    spans: vec![span.clone()],
+                    ..LinkEnd::default()
+                },
+            );
+            s.port_spans.insert(name.clone(), span.clone());
+            let mut b = Behind::default();
+            for br in &lay.bridges {
+                let carried = br.ports.iter().any(|p| {
+                    p == name
+                        || node
+                            .iface(p)
+                            .and_then(|i| i.vlan.as_ref())
+                            .is_some_and(|(_, raw)| raw == name)
+                });
+                if carried {
+                    b.addresses
+                        .extend(br.addresses.iter().map(|(a, _)| (*a, br.span.clone())));
+                }
+            }
+            for p in &lay.ports {
+                let (Some(mac), Some(pm)) = (p.nic.mac, &p.membership) else {
+                    continue;
+                };
+                let Some(bd) = &pm.native else {
+                    continue;
+                };
+                if let Some(tag) = m.tag_of(bd) {
+                    b.macs.push(Declared {
+                        mac,
+                        tag,
+                        span: p.nic.span.clone(),
+                    });
+                }
+            }
+            s.behind.insert(name.clone(), b);
+        }
+        out.insert(dev, s);
+    }
+    out
+}
+
+/// The addresses of the agent, of the LXC interfaces and of the LXC config
+/// of each guest NIC of a cluster, with no address of a template.
+pub fn guest_addresses(c: &Cluster) -> BTreeSet<IpAddr> {
+    let mut notes = Vec::new();
+    c.guests
+        .iter()
+        .filter(|g| !g.template)
+        .flat_map(|g| {
+            g.nics
+                .as_ref()
+                .map(|n| n.iter().collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |n| (g, n))
+        })
+        .flat_map(|(g, n)| own_addresses(g, n, &mut notes))
+        .map(|(a, _)| a)
+        .collect()
+}
+
 /// The addresses of a guest NIC: the addresses of the guest interface with
 /// the MAC of the NIC, else the LXC `ip` of the config. A config address
 /// that the guest does not report gives a note.
-fn addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
+fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, u8)> {
     let observed: Vec<(IpAddr, u8)> = match (&g.interfaces, nic.mac) {
         (Some(Ok(list)), Some(m)) => list
             .iter()
@@ -184,34 +322,21 @@ fn host_len(a: IpAddr) -> u8 {
     if a.is_ipv4() { 32 } else { 128 }
 }
 
-fn lower_node(l: &mut L<'_>) {
+/// A loopback or a link-local address.
+fn local_only(a: IpAddr) -> bool {
+    match a {
+        IpAddr::V4(v) => v.is_loopback() || v.is_link_local(),
+        IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// The bridges, the uplink ports and the guest ports of the node of `l`.
+fn layout<'a>(l: &mut L<'a>) -> Layout<'a> {
     let node = l.node;
     let c = l.cluster;
-    let empty = Vec::new();
-    let ifaces: &Vec<Iface> = node.interfaces.as_ref().unwrap_or(&empty);
-    if let Err(e) = &node.interfaces {
-        l.note(format!("network not collected: {e}"));
-    }
-    for i in ifaces {
-        if let Some(bytes) = i.mtu {
-            l.out.mtu.insert(
-                (l.dev.clone(), i.name.clone()),
-                InterfaceMtu {
-                    bytes,
-                    span: i.span.clone(),
-                },
-            );
-        }
-        if !crate::pve::coverage::HANDLED_TYPES.contains(&i.kind.as_str()) {
-            l.note(format!(
-                "interface {} of type {} not lowered",
-                i.name, i.kind
-            ));
-        }
-    }
+    let ifaces: &[Iface] = node.interfaces.as_deref().unwrap_or(&[]);
     let bridges: Vec<&Iface> = ifaces.iter().filter(|i| i.kind == "bridge").collect();
 
-    // The guest ports of the node.
     let mut gnotes = Vec::new();
     let mut ports: Vec<GuestPort> = Vec::new();
     for g in c.guests.iter().filter(|g| g.node == node.name) {
@@ -265,7 +390,7 @@ fn lower_node(l: &mut L<'_>) {
                 }
                 None => PortState::Up,
             };
-            let addresses = addresses(g, nic, &mut gnotes);
+            let own = own_addresses(g, nic, &mut gnotes);
             ports.push(GuestPort {
                 guest: g,
                 nic,
@@ -273,7 +398,7 @@ fn lower_node(l: &mut L<'_>) {
                 endpoint: endpoint_id(g, nic),
                 membership,
                 state,
-                addresses,
+                own,
             });
         }
     }
@@ -281,7 +406,6 @@ fn lower_node(l: &mut L<'_>) {
         l.note(n);
     }
 
-    // The uplink ports of each bridge.
     let mut uplinks: BTreeMap<String, (Membership, SourceSpan)> = BTreeMap::new();
     for b in &bridges {
         let guest_tags: BTreeSet<u16> = ports
@@ -297,14 +421,15 @@ fn lower_node(l: &mut L<'_>) {
                     (raw, m)
                 }
                 None => {
-                    let mut m = Membership::default();
+                    let mut m = Membership {
+                        native: Some(l.bd(b, None)),
+                        ..Membership::default()
+                    };
                     if b.vlan_aware {
-                        m.native = Some(l.bd(b, None));
                         for v in L::vids(b) {
                             m.tagged.insert(v, l.bd(b, Some(v)));
                         }
                     } else {
-                        m.native = Some(l.bd(b, None));
                         for t in &guest_tags {
                             m.tagged.insert(*t, l.bd(b, Some(*t)));
                         }
@@ -314,7 +439,7 @@ fn lower_node(l: &mut L<'_>) {
             };
             if node
                 .iface(&phys)
-                .is_some_and(|i| !crate::pve::coverage::HANDLED_TYPES.contains(&i.kind.as_str()))
+                .is_some_and(|i| !HANDLED_TYPES.contains(&i.kind.as_str()))
             {
                 continue;
             }
@@ -340,12 +465,111 @@ fn lower_node(l: &mut L<'_>) {
             }
         }
     }
+    Layout {
+        bridges,
+        uplinks,
+        ports,
+    }
+}
+
+fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
+    let node = l.node;
+    if let Err(e) = &node.interfaces {
+        l.note(format!("network not collected: {e}"));
+    }
+    for i in node.interfaces.as_deref().unwrap_or(&[]) {
+        if let Some(bytes) = i.mtu {
+            l.out.mtu.insert(
+                (l.dev.clone(), i.name.clone()),
+                InterfaceMtu {
+                    bytes,
+                    span: i.span.clone(),
+                },
+            );
+        }
+        if !HANDLED_TYPES.contains(&i.kind.as_str()) {
+            l.note(format!(
+                "interface {} of type {} not lowered",
+                i.name, i.kind
+            ));
+        }
+    }
+    let mut lay = layout(l);
+    let ext = joins.external.get(&l.dev);
+    // A guest port whose MAC an edge port of another device sees, other
+    // than the far port of its uplink, is not lowered.
+    for p in &mut lay.ports {
+        let Some((m, seen)) = p
+            .nic
+            .mac
+            .and_then(|m| Some((m, ext?.seen_elsewhere.get(&m)?)))
+        else {
+            continue;
+        };
+        if matches!(p.state, PortState::NotLowered(_)) {
+            continue;
+        }
+        let at: Vec<String> = seen.iter().map(|(d, q, _)| format!("{d} {q}")).collect();
+        p.state = PortState::NotLowered(format!("MAC {m:?} seen on {}", at.join(", ")));
+    }
+
+    // The segment of each bridge domain: the facts of the far port of the
+    // uplink that carries it, for its tag.
+    let mut segment: BTreeMap<BridgeDomainId, (&VlanInfo, String)> = BTreeMap::new();
+    for (name, (m, _)) in &lay.uplinks {
+        let Some(peer) = ext.and_then(|e| e.peers.get(name)).and_then(|p| p.first()) else {
+            continue;
+        };
+        for d in m.domains() {
+            let tag = m.tag_of(d).flatten();
+            if let Some(seg) = joins
+                .segments
+                .get(&(peer.far.0.clone(), peer.far.1.clone(), tag))
+            {
+                segment.insert(d.clone(), (seg, name.clone()));
+            }
+        }
+    }
+
+    // The addresses of each guest port: its own addresses, the addresses of
+    // the sightings of its MAC, and the prefixes of the BGP host routes
+    // through them.
+    let addresses: Vec<Vec<(IpAddr, u8, Vec<SourceSpan>)>> = lay
+        .ports
+        .iter()
+        .map(|p| {
+            let mut v: Vec<(IpAddr, u8, Vec<SourceSpan>)> = p
+                .own
+                .iter()
+                .map(|(a, len)| (*a, *len, vec![p.nic.span.clone()]))
+                .collect();
+            let seen = p
+                .nic
+                .mac
+                .and_then(|m| ext.and_then(|e| e.seen_addresses.get(&m)));
+            for (a, span) in seen.into_iter().flatten() {
+                if !local_only(*a) && !v.iter().any(|(x, _, _)| x == a) {
+                    v.push((*a, host_len(*a), vec![span.clone()]));
+                }
+            }
+            let through: Vec<IpAddr> = v.iter().map(|(a, _, _)| *a).collect();
+            for hop in through {
+                for (a, span) in joins.host_routes.get(&hop).into_iter().flatten() {
+                    if !v.iter().any(|(x, _, _)| x == a) {
+                        v.push((*a, host_len(*a), vec![span.clone()]));
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+    let guest_macs: BTreeSet<Mac> = lay.ports.iter().filter_map(|p| p.nic.mac).collect();
 
     let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
     let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
     let mut tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
 
-    for (name, (m, span)) in &uplinks {
+    for (name, (m, span)) in &lay.uplinks {
         let pid = PortId::new(name);
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
         l.push(PortIngress {
@@ -355,6 +579,21 @@ fn lower_node(l: &mut L<'_>) {
             tagged: m.tagged.clone(),
             next: l.id("mac"),
         });
+        let peers: Vec<PortPeer> = ext
+            .and_then(|e| e.peers.get(name))
+            .into_iter()
+            .flatten()
+            .map(|p| PortPeer {
+                target: p.target.clone(),
+                link: Some(LinkFacts {
+                    local: LinkEnd {
+                        spans: p.provenance.clone(),
+                        ..LinkEnd::default()
+                    },
+                    remote: p.remote.clone(),
+                }),
+            })
+            .collect();
         let out_id = l.id(&format!("{name}/out"));
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
@@ -362,7 +601,7 @@ fn lower_node(l: &mut L<'_>) {
             port: pid.clone(),
             native: m.native.clone(),
             tagged: m.tagged.iter().map(|(v, d)| (d.clone(), *v)).collect(),
-            peers: Vec::new(),
+            peers,
             hosts: BTreeMap::new(),
         });
         egress.insert(pid.clone(), out_id.clone());
@@ -374,9 +613,32 @@ fn lower_node(l: &mut L<'_>) {
         }
     }
 
+    // The MAC rows of the segment of each bridge domain: each host of the
+    // networks of the segment and the gateway, toward the uplink.
+    for (d, (seg, uplink)) in &segment {
+        let row = tables.entry(d.clone()).or_default();
+        let in_local = |a: IpAddr| seg.local.iter().any(|p| p.contains(a));
+        let mut add = |mac: Mac, spans: &[SourceSpan]| {
+            if !guest_macs.contains(&mac) {
+                row.entry(mac).or_insert_with(|| MacEntry {
+                    port: PortId::new(uplink),
+                    spans: spans.to_vec(),
+                });
+            }
+        };
+        for (p, h) in seg.hosts.entries() {
+            if p.len() == host_len(p.addr()) && in_local(p.addr()) {
+                add(h.mac, &h.spans);
+            }
+        }
+        if let Some(g) = &seg.gateway {
+            add(g.mac, &g.spans);
+        }
+    }
+
     // The node addresses of each bridge.
     let layer3 = format!("layer 3 of node {} not lowered", node.name);
-    for b in bridges.iter().filter(|b| !b.addresses.is_empty()) {
+    for b in lay.bridges.iter().filter(|b| !b.addresses.is_empty()) {
         let meta = l.meta(&format!("host/{}", b.name), vec![b.span.clone()]);
         l.push(Unplaced {
             meta,
@@ -403,10 +665,28 @@ fn lower_node(l: &mut L<'_>) {
             next: None,
         });
         egress.insert(PortId::new(&b.name), check);
+        // The MAC of a node address from the host table of the segment of
+        // the untagged bridge domain.
+        let d = l.bd(b, None);
+        if let Some((seg, _)) = segment.get(&d) {
+            for (a, _) in &b.addresses {
+                if let Some((p, h)) = seg.hosts.longest_match(*a)
+                    && p.len() == host_len(*a)
+                {
+                    tables.entry(d.clone()).or_default().insert(
+                        h.mac,
+                        MacEntry {
+                            port: PortId::new(&b.name),
+                            spans: h.spans.clone(),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     // The MAC rows, the endpoints and the functions of the guest ports.
-    for p in &ports {
+    for (p, addrs) in lay.ports.iter().zip(&addresses) {
         let mac = p.nic.mac.expect("a guest port has a MAC");
         let pid = PortId::new(&p.port);
         let check = l.id(&format!("{}/check", p.port));
@@ -438,14 +718,16 @@ fn lower_node(l: &mut L<'_>) {
             }
         }
         let up = p.state == PortState::Up;
-        let host_addresses: Vec<Prefix> =
-            p.addresses.iter().map(|(a, _)| Prefix::host(*a)).collect();
-        let meta = l.meta(&format!("{}/check", p.port), vec![p.nic.span.clone()]);
+        let mut spans = vec![p.nic.span.clone()];
+        if let Some(seen) = ext.and_then(|e| e.seen_elsewhere.get(&mac)) {
+            spans.extend(seen.iter().map(|(_, _, sp)| sp.clone()));
+        }
+        let meta = l.meta(&format!("{}/check", p.port), spans);
         l.push(HostPort {
             meta,
             port: pid.clone(),
             state: p.state.clone(),
-            addresses: host_addresses,
+            addresses: addrs.iter().map(|(a, _, _)| Prefix::host(*a)).collect(),
             next: up.then(|| l.id(&format!("{}/out", p.port))),
         });
         if up && let Some(m) = &p.membership {
@@ -494,9 +776,9 @@ fn lower_node(l: &mut L<'_>) {
         // The endpoint, its attachment records and its host resolution.
         l.out.endpoints.push(Endpoint {
             id: EndpointId::new(&p.endpoint),
-            addresses: p.addresses.iter().map(|(a, _)| *a).collect(),
+            addresses: addrs.iter().map(|(a, _, _)| *a).collect(),
         });
-        if p.addresses.is_empty() {
+        if addrs.is_empty() {
             continue;
         }
         let mut spans = vec![p.nic.span.clone()];
@@ -507,25 +789,34 @@ fn lower_node(l: &mut L<'_>) {
                     .map(|i| i.span.clone()),
             );
         }
-        for (a, _) in &p.addresses {
+        for (a, _, extra) in addrs {
+            let mut provenance = spans.clone();
+            provenance.extend(extra.iter().filter(|s| !spans.contains(s)).cloned());
             l.out.attachments.push(AttachmentRecord {
                 address: *a,
                 device: l.dev.as_str().into(),
                 interface: InterfaceId::new(&p.port),
                 kind: AttachmentKind::Client,
                 host: p.endpoint.clone(),
-                provenance: spans.clone(),
+                provenance,
             });
         }
-        let mut hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
         let native = p.membership.as_ref().and_then(|m| m.native.clone());
-        for o in ports.iter().filter(|o| o.port != p.port) {
-            let same =
-                native.is_some() && o.membership.as_ref().and_then(|m| m.native.clone()) == native;
+        let seg = native.as_ref().and_then(|d| segment.get(d)).map(|s| s.0);
+        let mut hosts: TriePrefixTable<HostMac> = TriePrefixTable::new();
+        if let Some(s) = seg {
+            for (pfx, h) in s.hosts.entries() {
+                hosts.insert(pfx, h.clone());
+            }
+        }
+        for (o, oaddrs) in lay.ports.iter().zip(&addresses) {
+            let same = o.port != p.port
+                && native.is_some()
+                && o.membership.as_ref().and_then(|m| m.native.clone()) == native;
             if !same {
                 continue;
             }
-            for (a, _) in &o.addresses {
+            for (a, _, _) in oaddrs {
                 hosts.insert(
                     Prefix::host(*a),
                     HostMac {
@@ -535,7 +826,7 @@ fn lower_node(l: &mut L<'_>) {
                 );
             }
         }
-        for (a, _) in &p.addresses {
+        for (a, _, _) in addrs {
             hosts.insert(
                 Prefix::host(*a),
                 HostMac {
@@ -544,18 +835,24 @@ fn lower_node(l: &mut L<'_>) {
                 },
             );
         }
-        let local: Vec<Prefix> = p
-            .addresses
+        let own_local: Vec<Prefix> = addrs
             .iter()
-            .filter(|(a, len)| *len < host_len(*a))
-            .map(|(a, len)| Prefix::new(*a, *len))
+            .filter(|(a, len, _)| *len < host_len(*a))
+            .map(|(a, len, _)| Prefix::new(*a, *len))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let gateway = p.nic.gw.iter().find_map(|g| {
-            let (pfx, h) = hosts.longest_match(*g)?;
-            (pfx.len() == host_len(*g)).then(|| h.clone())
-        });
+        let local = match (own_local.is_empty(), seg) {
+            (true, Some(s)) => s.local.clone(),
+            _ => own_local,
+        };
+        let gateway = match seg {
+            Some(s) => s.gateway.clone(),
+            None => p.nic.gw.iter().find_map(|g| {
+                let (pfx, h) = hosts.longest_match(*g)?;
+                (pfx.len() == host_len(*g)).then(|| h.clone())
+            }),
+        };
         let next = if up && p.membership.is_some() {
             l.id(&format!("{}/in", p.port))
         } else {
@@ -572,7 +869,7 @@ fn lower_node(l: &mut L<'_>) {
         });
     }
 
-    if !bridges.is_empty() {
+    if !lay.bridges.is_empty() {
         let meta = l.meta("mac", vec![]);
         l.push(MacLookup {
             meta,

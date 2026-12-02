@@ -128,6 +128,35 @@ pub struct Transit {
 /// The layer 3 addresses of a port by VLAN, with their prefix lengths.
 pub type VlanAddrs = BTreeMap<Option<u16>, Vec<(IpAddr, u8)>>;
 
+/// A MAC that a device declares behind an uplink port, with its tag on the
+/// uplink, `None` for an untagged frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub mac: Mac,
+    pub tag: Option<u16>,
+    pub span: SourceSpan,
+}
+
+/// The addresses and the MACs of a device behind one of its uplink ports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Behind {
+    pub addresses: Vec<(IpAddr, SourceSpan)>,
+    pub macs: Vec<Declared>,
+}
+
+/// A MAC that a device sees on a port, with its address when the row has
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sighting {
+    pub port: String,
+    pub mac: Mac,
+    pub address: Option<IpAddr>,
+    /// The port is an edge port: no device of the twin is below it and it
+    /// has no router link.
+    pub edge: bool,
+    pub span: SourceSpan,
+}
+
 /// The VLANs of a switch port.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortVlans {
@@ -223,6 +252,10 @@ pub struct Summary {
     pub descriptions: BTreeMap<String, (String, SourceSpan)>,
     /// The Fabric ports of a provider device.
     pub fabric_ports: Vec<FabricPortName>,
+    /// The addresses and the declared MACs behind each uplink port.
+    pub behind: BTreeMap<String, Behind>,
+    /// The MACs that the device sees on its ports.
+    pub sightings: Vec<Sighting>,
 }
 
 /// A layer 3 address of a port.
@@ -544,6 +577,15 @@ pub struct External {
     /// The BGP routes of each VRF of an NX-OS switch or an IOS-XR or IOS-XE
     /// device from the BGP calculation.
     pub bgp: BTreeMap<String, crate::bgp_build::VrfBgp>,
+    /// The MACs that the far device of the link of each port declares
+    /// behind that link, each with its tag on the far port.
+    pub declared: BTreeMap<String, Vec<Declared>>,
+    /// The addresses of the sightings of each MAC that the device declares.
+    pub seen_addresses: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>>,
+    /// The edge ports of other devices, other than the far port of the
+    /// link, where a MAC that the device declares is seen, each with the
+    /// span of its row.
+    pub seen_elsewhere: BTreeMap<Mac, Vec<(String, String, SourceSpan)>>,
 }
 
 /// One end of a link: a device and a port.
@@ -871,6 +913,11 @@ pub fn join(
     let vpc_members: BTreeSet<&End> = vpc_links.iter().flat_map(|(_, e, _)| e.iter()).collect();
     links.retain(|(a, b, _)| !vpc_members.contains(a) && !vpc_members.contains(b));
     links.extend(address_links(switches, &named, &mut out.notes));
+    let (behind, elsewhere) = behind_links(switches, &mut out.notes);
+    links.extend(behind);
+    for (d, seen) in elsewhere {
+        out.devices.entry(d).or_default().seen_elsewhere = seen;
+    }
 
     // The bindings: a link from each binding to a lowered port of a device
     // of the twin. A binding removes each other link of its 2 ends.
@@ -1031,6 +1078,15 @@ pub fn join(
             l2_far.insert((b.0.clone(), b.1.clone()), (a.0.clone(), a.1.clone()));
         }
         for (End(d, p), to, t) in [(&a, &b, tb), (&b, &a, ta)] {
+            if let Some(bh) = switches[&to.0].behind.get(&to.1) {
+                out.devices
+                    .entry(d.clone())
+                    .or_default()
+                    .declared
+                    .entry(p.clone())
+                    .or_default()
+                    .extend(bh.macs.iter().cloned());
+            }
             // The MAC of a routed far end, if no other port of the estate
             // has it.
             let far = &switches[&to.0];
@@ -1121,9 +1177,37 @@ pub fn join(
                 .chain(s.shared_addresses.iter().copied())
         })
         .collect();
+    let mut linked_by_address = linked_by_address;
+    let mut declared: BTreeSet<Mac> = BTreeSet::new();
+    for (d, s) in switches {
+        let macs: BTreeSet<Mac> = s
+            .behind
+            .values()
+            .flat_map(|b| b.macs.iter().map(|x| x.mac))
+            .collect();
+        for b in s.behind.values() {
+            linked_by_address.extend(b.addresses.iter().map(|(a, _)| *a));
+        }
+        let mut seen: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>> = BTreeMap::new();
+        for x in switches.values() {
+            for sg in x.sightings.iter().filter(|sg| macs.contains(&sg.mac)) {
+                if let Some(a) = sg.address {
+                    let list = seen.entry(sg.mac).or_default();
+                    if !list.iter().any(|(y, _)| *y == a) {
+                        list.push((a, sg.span.clone()));
+                    }
+                }
+            }
+        }
+        if !seen.is_empty() {
+            out.devices.entry(d.clone()).or_default().seen_addresses = seen;
+        }
+        declared.extend(macs);
+    }
     let leave_out = Leave {
         next_hops,
         device_macs,
+        declared: &declared,
         addresses: &linked_by_address,
     };
     place(switches, &mut out, &l2_far, &transit, &leave_out);
@@ -1134,6 +1218,8 @@ pub fn join(
 struct Leave<'a> {
     next_hops: &'a BTreeSet<IpAddr>,
     device_macs: &'a BTreeSet<Mac>,
+    /// The MACs that a device declares behind an uplink port.
+    declared: &'a BTreeSet<Mac>,
     /// The addresses of the devices that the join links by address.
     addresses: &'a BTreeSet<IpAddr>,
 }
@@ -1174,6 +1260,164 @@ fn holder<'a>(
         [] => Err("is in another VRF".to_string()),
         _ => Err("is on more than one port".to_string()),
     }
+}
+
+/// The edge ports of other devices where a declared MAC is seen, by device
+/// and MAC, each with the span of its row.
+type SeenElsewhere = BTreeMap<String, BTreeMap<Mac, Vec<(String, String, SourceSpan)>>>;
+
+/// The links of the uplinks of the devices with addresses or MACs behind
+/// them. For an uplink with addresses, the edge ports of the other devices
+/// where an address is seen decide the port: a sighting of the address, or
+/// a sighting or a MAC table row of the MAC of an ARP row of the address.
+/// For an uplink with no address, the edge ports where a declared MAC is
+/// seen decide the port. Exactly 1 port gives a link from that port to the
+/// uplink. 0 ports or 2 or more ports give no link and a note. A declared
+/// MAC of a linked uplink that another edge port sees gives a note and an
+/// entry of the second value.
+fn behind_links(
+    switches: &BTreeMap<String, Summary>,
+    notes: &mut BTreeMap<String, Vec<String>>,
+) -> (Vec<(End, End, Vec<SourceSpan>)>, SeenElsewhere) {
+    let mut out = Vec::new();
+    let mut elsewhere: SeenElsewhere = BTreeMap::new();
+    for (d, s) in switches {
+        for (uplink, b) in &s.behind {
+            let declared: BTreeSet<Mac> = b.macs.iter().map(|x| x.mac).collect();
+            let addrs: BTreeSet<IpAddr> = b.addresses.iter().map(|(a, _)| *a).collect();
+            let macs: BTreeSet<Mac> = if addrs.is_empty() {
+                declared.clone()
+            } else {
+                switches
+                    .iter()
+                    .filter(|(x, _)| *x != d)
+                    .flat_map(|(_, xs)| {
+                        xs.arp
+                            .iter()
+                            .filter(|(_, ip, _, _)| addrs.contains(ip))
+                            .map(|(_, _, m, _)| *m)
+                    })
+                    .collect()
+            };
+            let found = edge_ports(switches, d, |m, a| {
+                macs.contains(&m) || a.is_some_and(|a| addrs.contains(&a))
+            });
+            match found.len() {
+                1 => {
+                    let (far, mut spans) = found.into_iter().next().expect("1 port");
+                    for e in [&far, &End(d.clone(), uplink.clone())] {
+                        if let Some(sp) = switches[&e.0].port_spans.get(&e.1) {
+                            spans.push(sp.clone());
+                        }
+                    }
+                    let seen = edge_rows(switches, d, |m| declared.contains(&m));
+                    for (m, end, span) in seen.into_iter().filter(|(_, e, _)| *e != far) {
+                        let End(x, p) = end;
+                        add_note(
+                            notes,
+                            d,
+                            format!("{uplink}: the declared MAC {m:?} is seen on {x} {p}"),
+                        );
+                        let list = elsewhere
+                            .entry(d.clone())
+                            .or_default()
+                            .entry(m)
+                            .or_default();
+                        if !list.iter().any(|(y, q, _)| *y == x && *q == p) {
+                            list.push((x, p, span));
+                        }
+                    }
+                    out.push((far, End(d.clone(), uplink.clone()), spans));
+                }
+                0 => add_note(
+                    notes,
+                    d,
+                    if addrs.is_empty() {
+                        format!(
+                            "{uplink}: no edge port of another device sees the MACs behind it, no link"
+                        )
+                    } else {
+                        format!(
+                            "{uplink}: no edge port of another device sees the addresses behind it, no link"
+                        )
+                    },
+                ),
+                _ => {
+                    let ports: Vec<String> =
+                        found.keys().map(|End(x, p)| format!("{x} {p}")).collect();
+                    let what = if addrs.is_empty() {
+                        "the MACs"
+                    } else {
+                        "the addresses"
+                    };
+                    add_note(
+                        notes,
+                        d,
+                        format!(
+                            "{uplink}: {what} behind it are seen on {} edge ports ({}), no link",
+                            ports.len(),
+                            ports.join(", ")
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    (out, elsewhere)
+}
+
+/// The edge ports of the devices other than `near` with a sighting or a
+/// MAC table row that `hit` accepts, with the spans of the rows. `hit`
+/// takes the MAC and the address of a sighting, and the MAC of a MAC table
+/// row with no address.
+fn edge_ports(
+    switches: &BTreeMap<String, Summary>,
+    near: &str,
+    hit: impl Fn(Mac, Option<IpAddr>) -> bool,
+) -> BTreeMap<End, Vec<SourceSpan>> {
+    let mut found: BTreeMap<End, Vec<SourceSpan>> = BTreeMap::new();
+    for (x, xs) in switches.iter().filter(|(x, _)| *x != near) {
+        for sg in xs.sightings.iter().filter(|sg| sg.edge) {
+            if hit(sg.mac, sg.address) {
+                found
+                    .entry(End(x.clone(), xs.port(&sg.port)))
+                    .or_default()
+                    .push(sg.span.clone());
+            }
+        }
+        for ((_, m), (port, span)) in &xs.macs {
+            let edge = matches!(xs.ports.get(port), Some(Some(pv)) if pv.edge);
+            if edge && hit(*m, None) {
+                found
+                    .entry(End(x.clone(), port.clone()))
+                    .or_default()
+                    .push(span.clone());
+            }
+        }
+    }
+    found
+}
+
+/// Each sighting and MAC table row on an edge port of a device other than
+/// `near` whose MAC `hit` accepts, with its MAC, its port and its span.
+fn edge_rows(
+    switches: &BTreeMap<String, Summary>,
+    near: &str,
+    hit: impl Fn(Mac) -> bool,
+) -> Vec<(Mac, End, SourceSpan)> {
+    let mut rows = Vec::new();
+    for (x, xs) in switches.iter().filter(|(x, _)| *x != near) {
+        for sg in xs.sightings.iter().filter(|sg| sg.edge && hit(sg.mac)) {
+            rows.push((sg.mac, End(x.clone(), xs.port(&sg.port)), sg.span.clone()));
+        }
+        for ((_, m), (port, span)) in &xs.macs {
+            let edge = matches!(xs.ports.get(port), Some(Some(pv)) if pv.edge);
+            if edge && hit(*m) {
+                rows.push((*m, End(x.clone(), port.clone()), span.clone()));
+            }
+        }
+    }
+    rows
 }
 
 /// Adds a note to a device once.
@@ -1716,6 +1960,8 @@ fn place(
         let id = format!("{dev}/vlan{}/{m:?}", a.vlan);
         let why = if leave.device_macs.contains(&m) {
             Some("a MAC of a collected device")
+        } else if leave.declared.contains(&m) {
+            Some("a MAC that a device declares")
         } else if a.addrs.iter().any(|(ip, _)| leave.addresses.contains(ip)) {
             Some("an address of a device of the twin")
         } else if a.addrs.iter().any(|(ip, _)| leave.next_hops.contains(ip)) {

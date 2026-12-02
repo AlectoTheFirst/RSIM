@@ -897,6 +897,18 @@ pub fn link_summary(
         }
         s.l3.insert(iface, vlans);
     }
+    for n in &col.neighbours {
+        let Some(m) = n.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()) else {
+            continue;
+        };
+        s.sightings.push(crate::links::Sighting {
+            port: physical(&n.interface).0.to_string(),
+            mac: m,
+            address: n.ip.parse().ok(),
+            edge: false,
+            span: n.span.clone(),
+        });
+    }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
             && s.entries.contains_key(&i.name)

@@ -7,7 +7,7 @@ pub mod mask;
 pub mod profile;
 pub mod read;
 
-pub use lower::{Lowered, lower};
+pub use lower::{Joins, Lowered, guest_addresses, link_summary, lower, lower_with};
 pub use mask::MASK;
 pub use profile::profile;
 pub use read::{Cluster, read};
