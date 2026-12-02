@@ -1,7 +1,7 @@
 // The paths of a query answer on the map: the devices, hops and endpoints
 // of each branch, and the marks of all paths or of the selected path.
 import type { components } from "../api/schema";
-import { type Layer, type MapGraph, type PathEndpoint, type PathExit, apiNodeId, deviceId, endpointId, pairKey, peerId, portOf } from "./graph";
+import { type Layer, type MapGraph, type PathEndpoint, type PathExit, apiNodeId, deviceId, egressPort, endpointId, pairKey, peerId, portOf } from "./graph";
 
 export type PathBriefOut = components["schemas"]["PathBriefOut"];
 export type SetBriefOut = components["schemas"]["SetBriefOut"];
@@ -55,8 +55,8 @@ export function pathsOf(out: PathBriefOut | SetBriefOut): MapPath[] {
     const outcome = outcomeOf(b.verdict.kind);
     const dest = b.verdict.destination;
     const label = outcome === "deliver" && dest && !dest.device ? (dest.endpoint ?? destinationLabel) : null;
-    const destination = label !== null && last !== null ? { label, device: last, port: null } : null;
     const end = b.steps[b.steps.length - 1];
+    const destination = label !== null && last !== null ? { label, device: last, port: end ? egressPort(end.function, last) : null } : null;
     const exit = outcome === "exit" && last !== null && end ? { device: last, port: portOf(end.function, last), peer: null } : null;
     return { index: b.index, devices, hops, outcome, source, destination, exit };
   });
