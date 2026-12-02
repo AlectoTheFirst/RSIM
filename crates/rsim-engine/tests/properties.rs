@@ -9,7 +9,7 @@ use rsim_core::{
     SourceSpan, Uniform, ValueCond,
 };
 use rsim_engine::{Executor, Query, Twin, check_partition};
-use rsim_functions::{AclMatch, Meta, Rule, RuleAction, RuleBody};
+use rsim_functions::{AclMatch, HostPort, Meta, PortState, Rule, RuleAction, RuleBody};
 use rsim_topologies::*;
 
 const ADDRS: [&str; 13] = [
@@ -274,5 +274,41 @@ proptest! {
             let w = b.packets.witness().unwrap();
             prop_assert_eq!(action(&b.outcome), oracle(&rules, default, &w.current), "{:?}", w.current);
         }
+    }
+}
+
+fn port_state() -> impl Strategy<Value = PortState> {
+    prop_oneof![
+        3 => Just(PortState::Up),
+        1 => Just(PortState::Down("guest 110 stopped".into())),
+        1 => Just(PortState::NotLowered("not lowered".into())),
+    ]
+}
+
+proptest! {
+    /// A host port partitions its input and is deterministic.
+    #[test]
+    fn a_host_port_partitions_its_input(
+        state in port_state(),
+        addresses in prop::collection::btree_set(0..ADDRS.len(), 0..3),
+        mut h in header(),
+        tagged in prop::bool::weighted(0.2),
+    ) {
+        if tagged {
+            h.vlan = FieldValue::Known(10);
+            h.inner_vlan = FieldValue::Known(20);
+        }
+        let f = HostPort {
+            meta: Meta::new("n1/tap101i0/check", "n1", &tippingpoint()),
+            port: "tap101i0".into(),
+            state,
+            addresses: addresses.iter().map(|i| format!("{}/32", ADDRS[*i]).parse().unwrap()).collect(),
+            next: Some(fid("n1/tap101i0/out")),
+        };
+        let arena = SetArena::standalone();
+        let input = PacketSet::single(&arena, &h);
+        let out = f.apply(&input, &Context::default(), &FlowState::new());
+        prop_assert!(check_partition(&input, &out).is_ok(), "{:?}", check_partition(&input, &out));
+        prop_assert_eq!(&out, &f.apply(&input, &Context::default(), &FlowState::new()));
     }
 }

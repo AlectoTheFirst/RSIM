@@ -461,7 +461,7 @@ fn group_guard(g: &GroupRoutes<'_>) -> RibGuardFlag {
 
 /// The destination address of a set whose members all have the same known
 /// destination address.
-fn single_destination(set: &PacketSet) -> Option<IpAddr> {
+pub(crate) fn single_destination(set: &PacketSet) -> Option<IpAddr> {
     let FieldValue::Known(addr) = set.witness()?.current.dst_ip else {
         return None;
     };

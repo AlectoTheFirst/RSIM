@@ -115,7 +115,7 @@ fn dst_mac_is(m: Mac) -> RulePredicate {
 
 /// The branches of a layer 2 function: the function runs on the frames
 /// with no inner VLAN tag, and a frame with an inner tag is unknown.
-fn with_inner_tag(
+pub(crate) fn with_inner_tag(
     meta: &Meta,
     input: &PacketSet,
     ctx: &Context,
