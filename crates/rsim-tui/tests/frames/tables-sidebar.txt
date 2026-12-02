@@ -6,6 +6,7 @@
 │             edge-interfaces      ││                                                                                                      │
 │             neighbours           ││                                                                                                      │
 │             fabric-connections   ││                                                                                                      │
+│             guests               ││                                                                                                      │
 │             interfaces           ││                                                                                                      │
 │ Forwarding  functions            ││                                                                                                      │
 │             fib                  ││                                                                                                      │
@@ -18,7 +19,6 @@
 │             bgp-sessions         ││                                                                                                      │
 │             sdwan-paths          ││                                                                                                      │
 │ Coverage    coverage             ││                                                                                                      │
-│                                  ││                                                                                                      │
 │                                  ││                                                                                                      │
 │                                  ││                                                                                                      │
 │                                  ││                                                                                                      │
@@ -38,18 +38,18 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gkllllllllllkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gklllllllkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gklllllllkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gaccccccccaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
+gkllllllllkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkgikkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkki

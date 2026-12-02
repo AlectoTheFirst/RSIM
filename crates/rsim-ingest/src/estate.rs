@@ -40,6 +40,8 @@ pub struct Estate {
     pub seen: Vec<crate::links::SeenNeighbour>,
     /// The circuits of each Equinix account, lowered or not.
     pub fabric: BTreeMap<String, Vec<equinix::CircuitRow>>,
+    /// One row for each NIC of each guest of each Proxmox VE cluster.
+    pub guests: Vec<pve::lower::GuestRow>,
     /// The MTU of the interfaces of the IOS-XR, IOS-XE, UniFi and VeloCloud
     /// devices.
     pub mtu: crate::mtu::Mtus,
@@ -609,6 +611,7 @@ fn assemble_pass(
         facts: BTreeMap::new(),
         seen: Vec::new(),
         fabric: BTreeMap::new(),
+        guests: Vec::new(),
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
@@ -1824,6 +1827,7 @@ fn assemble_pass(
             e.notes.entry(d).or_default().extend(notes);
         }
         e.mtu.extend(low.mtu);
+        e.guests.extend(low.guests);
         for f in low.functions {
             e.builder.add_arc(plan.function(f));
         }

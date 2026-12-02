@@ -6,7 +6,7 @@
 │             edge-interfaces     │││                                                              │
 │             neighbours          │││                                                              │
 │             fabric-connections  │││                                                              │
-│             interfaces          │││                                                              │
+│             guests              │││                                                              │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                            
                                                                                                     

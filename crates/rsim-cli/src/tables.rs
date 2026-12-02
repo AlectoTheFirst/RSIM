@@ -30,6 +30,11 @@ use crate::json::{VERSION, snake};
 
 mod collected;
 
+/// A text cell, or null.
+fn text(v: Option<&str>) -> Cell<'_> {
+    v.map_or(Cell::Null, Cell::Text)
+}
+
 fn spans(s: &[SourceSpan]) -> Vec<String> {
     s.iter()
         .map(|s| format!("{}:{}-{}", s.file, s.first_line, s.last_line))
@@ -283,6 +288,41 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                         Cell::List(&spans(&c.spans)),
                     ]);
                 }
+            }
+        }
+        "guests" => {
+            for g in &t.guests {
+                let (switch_device, switch_port, switch_reason) = match &g.switch {
+                    Ok((d, p)) => (Some(d.as_str()), Some(p.as_str()), None),
+                    Err(r) => (None, None, Some(r.as_str())),
+                };
+                b.push(&[
+                    Cell::Text(&g.device),
+                    Cell::Text(&g.guest),
+                    Cell::Text(&g.name),
+                    Cell::Text(g.kind),
+                    Cell::Text(&g.nic),
+                    text(g.port.as_deref()),
+                    text(g.mac.as_deref()),
+                    text(g.bridge_domain.as_deref()),
+                    g.vlan.map_or(Cell::Null, |v| Cell::Integer(u64::from(v))),
+                    Cell::Text(g.state),
+                    Cell::Text(g.link),
+                    Cell::Boolean(g.firewall),
+                    Cell::List(&g.addresses),
+                    Cell::List(&g.address_sources),
+                    text(g.endpoint.as_deref()),
+                    text(switch_device),
+                    text(switch_port),
+                    text(switch_reason),
+                    Cell::Text(if g.unknown.is_some() {
+                        "unknown"
+                    } else {
+                        "lowered"
+                    }),
+                    text(g.unknown.as_deref()),
+                    Cell::List(&spans(&g.provenance)),
+                ]);
             }
         }
         "bgp-sessions" => {
@@ -1246,6 +1286,7 @@ mod tests {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             ospf_guard: BTreeMap::new(),
+            guests: Vec::new(),
             tables: Default::default(),
             source: None,
         }

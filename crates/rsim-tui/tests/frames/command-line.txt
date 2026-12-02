@@ -6,7 +6,7 @@
 │             edge-interfaces     │││ leaf1   default  192.0.2.2/32  static     leaf1/route   172.││
 │             neighbours          │││ leaf1   default  192.0.2.3/32  static     leaf1/route   172.││
 │             fabric-connections  │││ leaf1   default  192.0.2.4/32  static     leaf1/route   172.││
-│             interfaces          │││ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9││
+│             guests              │││ leaf1   tenant   10.1.0.0/24   connected  leaf1/route   eth9││
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter run   Tab complete   Up Down history   Esc cancel                                            
                                                                                                     

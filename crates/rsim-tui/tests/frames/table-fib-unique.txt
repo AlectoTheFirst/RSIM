@@ -6,11 +6,11 @@
 │             edge-interfaces     ┃││ leaf2   ████████████████████ 8                               │
 │             neighbours          ┃││ leaf3   ████████████████████ 8                               │
 │             fabric-connections  ┃││ leaf4   ████████████████████ 8                               │
-│             interfaces          │││ spine2  ██████████           4                               │
-│ Forwarding  functions           │││ spine1  ████████             3                               │
+│             guests              │││ spine2  ██████████           4                               │
+│             interfaces          │││ spine1  ████████             3                               │
+│ Forwarding  functions           │││                                                              │
 │             fib                 │││                                                              │
 │             routes              │││                                                              │
-│             links               │││                                                              │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     
@@ -24,8 +24,8 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaappppppppppppppppppppaaaaaaaaaaaaaa
 glllllllllllllllllllllllllllllllllkgilllllllllqqqqqqqqqqqqqqqqqqqqllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakgiaaaaaaaaappppppppppppppppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
 glllllllllllllllllllllllllllllllllggilllllllllqqqqqqqqqqllllllllllllllllllllllllllllllllllllllllllli
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaappppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
-glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggiaaaaaaaaappppppppaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaali
+glmmmmmmmmmmllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 glllllllllllllllllllllllllllllllllggilllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllli
 ggggggggggggggggggggggggggggggggggggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii

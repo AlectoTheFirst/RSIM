@@ -840,6 +840,7 @@ mod tests {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             ospf_guard: BTreeMap::new(),
+            guests: Vec::new(),
             tables: Default::default(),
             source: None,
         }
@@ -886,6 +887,7 @@ mod tests {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             ospf_guard: BTreeMap::new(),
+            guests: Vec::new(),
             tables: Default::default(),
             source: None,
         }

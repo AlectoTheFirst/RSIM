@@ -6,7 +6,7 @@
 │             edge-interfaces     │││ leaf1   default  192.0.2.3/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:16- │
 │             neighbours          │││ leaf1   default  192.0.2.4/32  static  leaf1/route  172.16.1.2@eth1, 172.16.2.2@eth2  leaf1.conf:18- │
 │             fabric-connections  │││                                                                                                      │
-│             interfaces          │││                                                                                                      │
+│             guests              │││                                                                                                      │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   Esc back   : command   ? keys   q quit  
                                                                                                                                             

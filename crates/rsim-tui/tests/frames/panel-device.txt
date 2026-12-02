@@ -6,8 +6,9 @@
 │             edge-interfaces      ││ leaf2   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
 │             neighbours           ││ leaf3   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
 │             fabric-connections   ││ leaf4   ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
-│             interfaces           ││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
-│ Forwarding  functions            ││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             guests               ││ spine1  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│             interfaces           ││ spine2  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collected  ╱╱╱ not_collecte │
+│ Forwarding  functions            ││                                                                                                      │
 │             fib                  ││                                                                                                      │
 │             routes               ││                                                                                                      │
 │             links                ││                                                                                                      │
@@ -18,7 +19,6 @@
 │             bgp-sessions         ││                                                                                                      │
 │             sdwan-paths          ││                                                                                                      │
 │ Coverage    coverage             ││                                                                                                      │
-│                                  ││                                                                                                      │
 │                                  ││                                                                                                      │
 │                                  ││                                                                                                      │
 │                                  │╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯
@@ -48,18 +48,18 @@ gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnaccccccccccc
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiikg
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccckg
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiiikkoookiiiiiiiiiiiikg
-gaccccccccccaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccckg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggaaaaaaaaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccccaannnacccccccccccckg
+gkiiiiiiiiiikkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gacccccccaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkiiiiiiikkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkiiiiiiikkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gaccccccccaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
-gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaakggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
+gkiiiiiiiikkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkg
 gkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg

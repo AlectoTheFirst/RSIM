@@ -36,6 +36,42 @@ pub struct Lowered {
     pub devices: Vec<String>,
     /// The notes of each twin device.
     pub notes: BTreeMap<String, Vec<String>>,
+    /// One row for each NIC of each guest.
+    pub guests: Vec<GuestRow>,
+}
+
+/// A NIC of a guest with its port, its addresses and the result of its
+/// lowering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestRow {
+    /// The twin device of the node.
+    pub device: String,
+    pub guest: String,
+    pub name: String,
+    /// `qemu` or `lxc`.
+    pub kind: &'static str,
+    /// `net<N>`.
+    pub nic: String,
+    pub port: Option<String>,
+    pub mac: Option<String>,
+    pub bridge_domain: Option<String>,
+    pub vlan: Option<u16>,
+    /// `running`, `stopped` or `template`.
+    pub state: &'static str,
+    /// `up` or `down`.
+    pub link: &'static str,
+    pub firewall: bool,
+    pub addresses: Vec<String>,
+    /// The source of each address: `agent`, `lxc_interfaces`, `config`,
+    /// `sighting` or `bgp_route`.
+    pub address_sources: Vec<String>,
+    pub endpoint: Option<String>,
+    /// The device and the port at the far end of the uplink of the bridge
+    /// domain, or the reason why it is not known.
+    pub switch: Result<(String, String), String>,
+    /// The reason why the port is not lowered.
+    pub unknown: Option<String>,
+    pub provenance: Vec<SourceSpan>,
 }
 
 /// The facts of the estate for the lowering of a cluster.
@@ -318,6 +354,13 @@ fn own_addresses(g: &Guest, nic: &Nic, notes: &mut Vec<String>) -> Vec<(IpAddr, 
     observed
 }
 
+fn kind_name(k: crate::pve::read::GuestKind) -> &'static str {
+    match k {
+        crate::pve::read::GuestKind::Qemu => "qemu",
+        crate::pve::read::GuestKind::Lxc => "lxc",
+    }
+}
+
 fn host_len(a: IpAddr) -> u8 {
     if a.is_ipv4() { 32 } else { 128 }
 }
@@ -534,10 +577,19 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
     // The addresses of each guest port: its own addresses, the addresses of
     // the sightings of its MAC, and the prefixes of the BGP host routes
     // through them.
+    let mut sources: Vec<Vec<&'static str>> = Vec::new();
     let addresses: Vec<Vec<(IpAddr, u8, Vec<SourceSpan>)>> = lay
         .ports
         .iter()
         .map(|p| {
+            let observed = matches!(&p.guest.interfaces, Some(Ok(list))
+                if list.iter().any(|i| i.mac == p.nic.mac && !i.addresses.is_empty()));
+            let own_source = match (observed, p.guest.kind) {
+                (true, crate::pve::read::GuestKind::Qemu) => "agent",
+                (true, crate::pve::read::GuestKind::Lxc) => "lxc_interfaces",
+                (false, _) => "config",
+            };
+            let mut src: Vec<&'static str> = vec![own_source; p.own.len()];
             let mut v: Vec<(IpAddr, u8, Vec<SourceSpan>)> = p
                 .own
                 .iter()
@@ -550,6 +602,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             for (a, span) in seen.into_iter().flatten() {
                 if !local_only(*a) && !v.iter().any(|(x, _, _)| x == a) {
                     v.push((*a, host_len(*a), vec![span.clone()]));
+                    src.push("sighting");
                 }
             }
             let through: Vec<IpAddr> = v.iter().map(|(a, _, _)| *a).collect();
@@ -557,12 +610,96 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
                 for (a, span) in joins.host_routes.get(&hop).into_iter().flatten() {
                     if !v.iter().any(|(x, _, _)| x == a) {
                         v.push((*a, host_len(*a), vec![span.clone()]));
+                        src.push("bgp_route");
                     }
                 }
             }
+            sources.push(src);
             v
         })
         .collect();
+    // The uplink of each bridge domain.
+    let mut bd_uplink: BTreeMap<BridgeDomainId, String> = BTreeMap::new();
+    for (name, (m, _)) in &lay.uplinks {
+        for d in m.domains() {
+            bd_uplink.entry(d.clone()).or_insert_with(|| name.clone());
+        }
+    }
+    for (i, p) in lay.ports.iter().enumerate() {
+        let native = p.membership.as_ref().and_then(|m| m.native.clone());
+        let switch = match native.as_ref().and_then(|d| bd_uplink.get(d)) {
+            None => Err("no uplink of the bridge domain".to_string()),
+            Some(u) => match ext.and_then(|e| e.peers.get(u)).and_then(|x| x.first()) {
+                Some(peer) => Ok(peer.far.clone()),
+                None => Err(format!("no link of the uplink {u}")),
+            },
+        };
+        let vlan = p.nic.tag.or_else(|| {
+            p.nic
+                .bridge
+                .as_deref()
+                .and_then(|b| node.iface(b))
+                .filter(|b| b.vlan_aware)
+                .map(|_| profile::VLAN_AWARE_PVID)
+        });
+        l.out.guests.push(GuestRow {
+            device: l.dev.clone(),
+            guest: p.guest.vmid.clone(),
+            name: p.guest.name.clone(),
+            kind: kind_name(p.guest.kind),
+            nic: format!("net{}", p.nic.index),
+            port: Some(p.port.clone()),
+            mac: p.nic.mac.map(|m| format!("{m:?}")),
+            bridge_domain: native.map(|d| d.to_string()),
+            vlan,
+            state: if p.guest.running {
+                "running"
+            } else {
+                "stopped"
+            },
+            link: if p.nic.link_down { "down" } else { "up" },
+            firewall: p.nic.firewall,
+            addresses: addresses[i].iter().map(|(a, _, _)| a.to_string()).collect(),
+            address_sources: sources[i].iter().map(|x| (*x).to_string()).collect(),
+            endpoint: Some(p.endpoint.clone()),
+            switch,
+            unknown: match &p.state {
+                PortState::NotLowered(r) => Some(r.clone()),
+                _ => None,
+            },
+            provenance: vec![p.guest.span.clone(), p.nic.span.clone()],
+        });
+    }
+    // The NICs of the templates have no port.
+    let cluster = l.cluster;
+    for g in cluster
+        .guests
+        .iter()
+        .filter(|g| g.node == node.name && g.template)
+    {
+        for nic in g.nics.as_deref().unwrap_or(&[]) {
+            l.out.guests.push(GuestRow {
+                device: l.dev.clone(),
+                guest: g.vmid.clone(),
+                name: g.name.clone(),
+                kind: kind_name(g.kind),
+                nic: format!("net{}", nic.index),
+                port: None,
+                mac: nic.mac.map(|m| format!("{m:?}")),
+                bridge_domain: None,
+                vlan: nic.tag,
+                state: "template",
+                link: if nic.link_down { "down" } else { "up" },
+                firewall: nic.firewall,
+                addresses: Vec::new(),
+                address_sources: Vec::new(),
+                endpoint: None,
+                switch: Err("template".to_string()),
+                unknown: None,
+                provenance: vec![g.span.clone(), nic.span.clone()],
+            });
+        }
+    }
     let guest_macs: BTreeSet<Mac> = lay.ports.iter().filter_map(|p| p.nic.mac).collect();
 
     let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();

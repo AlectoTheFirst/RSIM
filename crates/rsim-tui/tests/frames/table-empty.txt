@@ -6,7 +6,7 @@
 │             edge-interfaces     │││                                                              │
 │             neighbours          │││                                                              │
 │             fabric-connections  │││                                                              │
-│             interfaces          │││                                                              │
+│             guests              │││                                                              │
 ╰──────────────────────────────────╯╰──────────────────────────────────────────────────────────────╯
  Enter open   Space row   Tab form   f filter   s sort   n next page   N previous page   e export   
                                                                                                     
