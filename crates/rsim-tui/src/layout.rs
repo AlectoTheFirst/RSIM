@@ -107,7 +107,8 @@ pub struct Layout {
 /// node is dropped. A node whose device is in `hosts` and that has a link
 /// to a device that is not in `hosts` has the rank below the lowest such
 /// device, and a component with no root that only such a node leads to is
-/// below it.
+/// below it. A row of such nodes has each node under the mean place of its
+/// neighbours in the rows above.
 pub fn layout(
     nodes: &[NodeIn],
     links: &[(String, String, LinkKind)],
@@ -259,18 +260,55 @@ pub fn layout(
     let wide = rows.iter().map(|(_, c)| row_w(c.len())).max().unwrap_or(0);
     let mut cards: Vec<Card> = Vec::with_capacity(ids.len());
     let mut place: Vec<usize> = vec![0; ids.len()];
+    // The left edge of the slot of each placed node.
+    let mut slot: Vec<Option<i32>> = vec![None; ids.len()];
     for (k, (r, row)) in rows.iter().enumerate() {
         let left = (wide - row_w(row.len())) / 2;
+        let mut xs: Vec<i32> = (0..row.len()).map(|j| left + j as i32 * pitch).collect();
+        // A row of hosts and of the nodes below them: each slot under the
+        // mean slot of the placed neighbours, one pitch right of the slot
+        // before it, and inside the width of the layout.
+        if row
+            .iter()
+            .all(|n| below.contains_key(n) || lower.contains(n))
+        {
+            let mut want: Vec<(i32, usize)> = row
+                .iter()
+                .enumerate()
+                .map(|(j, &n)| {
+                    let up: Vec<i32> = full[n].iter().filter_map(|&m| slot[m]).collect();
+                    let x = if up.is_empty() {
+                        xs[j]
+                    } else {
+                        up.iter().sum::<i32>() / up.len() as i32
+                    };
+                    (x, j)
+                })
+                .collect();
+            want.sort_unstable();
+            for i in 1..want.len() {
+                want[i].0 = want[i].0.max(want[i - 1].0 + pitch);
+            }
+            let mut max = wide - row_w(1);
+            for w in want.iter_mut().rev() {
+                w.0 = w.0.min(max).max(0);
+                max = w.0 - pitch;
+            }
+            for (x, j) in want {
+                xs[j] = x;
+            }
+        }
         for (j, &n) in row.iter().enumerate() {
             let node = by_id[ids[n]];
             let w = w_of(n);
             place[n] = cards.len();
+            slot[n] = Some(xs[j]);
             cards.push(Card {
                 id: node.id.clone(),
                 label: node.label.clone(),
                 device: node.device.clone(),
                 rank: *r,
-                x: left + j as i32 * pitch + (pitch - CARD_GAP - w) / 2,
+                x: xs[j] + (pitch - CARD_GAP - w) / 2,
                 y: k as i32 * (CARD_H + ROW_GAP),
                 w,
             });
@@ -345,6 +383,31 @@ mod tests {
         );
         let flat = ranks(&layout(&nodes, &links, &[], &BTreeSet::new()));
         assert_eq!(flat["hv"], 0);
+    }
+
+    #[test]
+    fn a_host_and_its_guests_are_in_the_column_of_its_switch() {
+        let nodes = [
+            node("core", true),
+            node("acc1", true),
+            node("acc2", true),
+            node("acc3", true),
+            node("hv", true),
+            node("guest:g1", false),
+        ];
+        let links = [
+            link("core", "acc1"),
+            link("core", "acc2"),
+            link("core", "acc3"),
+            link("acc1", "hv"),
+            link("hv", "guest:g1"),
+        ];
+        let hosts = BTreeSet::from(["hv".to_string()]);
+        let l = layout(&nodes, &links, &[], &hosts);
+        let x = |id: &str| l.cards.iter().find(|c| c.id == id).map(Card::centre);
+        let acc1 = x("acc1").expect("acc1").0;
+        assert_eq!(x("hv").expect("hv").0, acc1);
+        assert_eq!(x("guest:g1").expect("guest").0, acc1);
     }
 
     #[test]
