@@ -1,0 +1,116 @@
+[
+ {
+  "id": "lxc/104",
+  "name": "off",
+  "node": "pve1",
+  "status": "stopped",
+  "template": 0,
+  "type": "lxc",
+  "vmid": 104
+ },
+ {
+  "id": "node/pve1",
+  "node": "pve1",
+  "status": "online",
+  "type": "node"
+ },
+ {
+  "id": "qemu/101",
+  "name": "web",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 101
+ },
+ {
+  "id": "qemu/102",
+  "name": "db",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 102
+ },
+ {
+  "id": "qemu/103",
+  "name": "tagged",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 103
+ },
+ {
+  "id": "qemu/105",
+  "name": "linkdown",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 105
+ },
+ {
+  "id": "qemu/106",
+  "name": "trunk",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 106
+ },
+ {
+  "id": "qemu/107",
+  "name": "access",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 107
+ },
+ {
+  "id": "qemu/108",
+  "name": "ovs",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 108
+ },
+ {
+  "id": "qemu/109",
+  "name": "vnet",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 109
+ },
+ {
+  "id": "qemu/110",
+  "name": "fw",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 110
+ },
+ {
+  "id": "qemu/111",
+  "name": "fwgap",
+  "node": "pve1",
+  "status": "running",
+  "template": 0,
+  "type": "qemu",
+  "vmid": 111
+ },
+ {
+  "id": "qemu/9000",
+  "name": "tmpl",
+  "node": "pve1",
+  "status": "stopped",
+  "template": 1,
+  "type": "qemu",
+  "vmid": 9000
+ }
+]

@@ -1,0 +1,46 @@
+{
+ "cluster": {
+  "aliases": [],
+  "group_rules": {},
+  "groups": [],
+  "ipset": [],
+  "ipset_members": {},
+  "options": {
+   "digest": "0",
+   "enable": 1
+  },
+  "rules": []
+ },
+ "guests": {
+  "110": {
+   "aliases": [],
+   "ipset": [],
+   "ipset_members": {},
+   "options": {
+    "digest": "0",
+    "enable": 1
+   },
+   "rules": [
+    {
+     "action": "ACCEPT",
+     "dport": "22",
+     "enable": 1,
+     "pos": 0,
+     "proto": "tcp",
+     "type": "in"
+    }
+   ]
+  },
+  "111": {
+   "gap": "HTTP 403: Permission check failed"
+  }
+ },
+ "nodes": {
+  "pve1": {
+   "options": {
+    "digest": "0"
+   },
+   "rules": []
+  }
+ }
+}

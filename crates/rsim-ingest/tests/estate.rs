@@ -1070,3 +1070,42 @@ fn a_dhcpv6_route_is_seeded_and_an_ospf6_route_has_the_kind_ospf() {
     assert_eq!(o.category, rsim_guard::Category::NotComputed);
     assert_eq!(o.collected.unwrap().kind, "ospf");
 }
+
+#[test]
+fn a_pve_cluster_gives_its_node_device_and_each_other_device_keeps_its_functions() {
+    let sections: BTreeMap<String, (Vec<u8>, String)> = rsim_ingest::pve::SECTIONS
+        .iter()
+        .map(|s| {
+            let path = format!("{}/tests/fixtures/pve/{s}.json", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(&path).expect("the fixture is readable");
+            (s.to_string(), (bytes, format!("pve-lab/{s}")))
+        })
+        .collect();
+    let ids = |t: &Twin| -> Vec<String> {
+        let mut v: Vec<String> = t
+            .functions()
+            .map(|f| f.id().to_string())
+            .filter(|id| !id.starts_with("pve-lab/"))
+            .collect();
+        v.sort();
+        v
+    };
+    let with = estate_more(
+        |_, b| b,
+        Vec::new(),
+        vec![Input::Pve {
+            name: "pve-lab".into(),
+            sections,
+        }],
+    );
+    assert_eq!(
+        with.vendors.get("pve-lab/node/pve1").map(String::as_str),
+        Some("pve")
+    );
+    let t = with.builder.build().expect("the twin builds");
+    assert_eq!(ids(&t), ids(&twin()));
+    assert!(
+        t.functions()
+            .any(|f| f.id().as_str() == "pve-lab/node/pve1/mac")
+    );
+}

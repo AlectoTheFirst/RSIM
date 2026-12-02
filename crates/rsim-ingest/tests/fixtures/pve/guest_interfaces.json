@@ -1,0 +1,374 @@
+{
+ "101": [
+  {
+   "hardware-address": "00:00:5e:00:53:f1",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.240",
+     "ip-address-type": "ipv4",
+     "prefix": 29
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "br-inner"
+  },
+  {
+   "hardware-address": "00:00:5e:00:53:e1",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.141",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "102": [
+  {
+   "hardware-address": "00:00:5e:00:53:e2",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.142",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "103": [
+  {
+   "hardware-address": "00:00:5e:00:53:e3",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.201",
+     "ip-address-type": "ipv4",
+     "prefix": 29
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "105": [
+  {
+   "hardware-address": "00:00:5e:00:53:e5",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.145",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:5e:00:53:e6",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.146",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens19"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "106": [
+  {
+   "hardware-address": "00:00:5e:00:53:e7",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.147",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "107": [
+  {
+   "hardware-address": "00:00:5e:00:53:e8",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.148",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "108": [
+  {
+   "hardware-address": "00:00:5e:00:53:e9",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.149",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "109": [
+  {
+   "hardware-address": "00:00:5e:00:53:ea",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.150",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "110": [
+  {
+   "hardware-address": "00:00:5e:00:53:eb",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.151",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ],
+ "111": [
+  {
+   "hardware-address": "00:00:5e:00:53:ec",
+   "ip-addresses": [
+    {
+     "ip-address": "198.51.100.152",
+     "ip-address-type": "ipv4",
+     "prefix": 25
+    },
+    {
+     "ip-address": "fe80::200:5eff:fe00:5301",
+     "ip-address-type": "ipv6",
+     "prefix": 64
+    }
+   ],
+   "name": "ens18"
+  },
+  {
+   "hardware-address": "00:00:00:00:00:00",
+   "ip-addresses": [
+    {
+     "ip-address": "127.0.0.1",
+     "ip-address-type": "ipv4",
+     "prefix": 8
+    },
+    {
+     "ip-address": "::1",
+     "ip-address-type": "ipv6",
+     "prefix": 128
+    }
+   ],
+   "name": "lo"
+  }
+ ]
+}
