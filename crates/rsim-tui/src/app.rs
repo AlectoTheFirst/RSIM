@@ -790,6 +790,10 @@ impl App {
                 piece: Piece::Around,
                 ..
             } if crate::topology::node_count(&e).is_some() => self.around_refused(),
+            Want::Topology {
+                piece: Piece::Hosts,
+                ..
+            } => Vec::new(),
             Want::Search { generation } if generation != self.search_gen => Vec::new(),
             Want::Complete { .. } => Vec::new(),
             Want::Search { .. } if e.code() == "snapshot_replaced" => self.replaced(),
