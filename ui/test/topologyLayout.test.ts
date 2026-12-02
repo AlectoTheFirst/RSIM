@@ -152,12 +152,14 @@ describe("the layout of a site with a hypervisor", () => {
     expect(l.card.get("g:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
   });
 
-  it("draws the line of the hypervisor down the gutter at the right of the column into the right side of its card", () => {
+  it("draws the line of the hypervisor from the right side of its switch down the gutter into the right side of its card", () => {
     const hv = l.card.get("d:hv-01")!;
+    const sw = l.card.get("d:acc-01")!;
     const line = l.lines.find((x) => x.pair.a === "d:hv-01" || x.pair.b === "d:hv-01")!;
-    const end = line.pair.a === "d:hv-01" ? line.ends[0] : line.ends[1];
+    const [end, start] = line.pair.a === "d:hv-01" ? line.ends : [line.ends[1], line.ends[0]];
     expect(end).toEqual({ x: hv.x + hv.w, y: hv.y + hv.h / 2, side: "right" });
-    expect(line.pts.length).toBe(10);
+    expect(start).toEqual({ x: sw.x + sw.w, y: sw.y + (sw.h * 3) / 4, side: "right" });
+    expect(line.pts.length).toBe(8);
   });
 
   it("puts the hypervisor in the rank of the other devices with endpoints with no hosts", () => {
