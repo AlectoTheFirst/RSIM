@@ -81,8 +81,11 @@ function track(i: number, n: number): number {
   return (k % 2 === 1 ? step : -step) * TRACK;
 }
 
-/** The rank of each device and outside node: the hops from the nearest device with endpoints, with those devices at the bottom. */
-export function ranksOf(g: MapGraph): { rank: Map<string, number>; ranks: number } {
+/**
+ * The rank of each device and outside node: the hops from the nearest device with endpoints, with those devices at the bottom.
+ * A device of `hosts` with a link to a node that is not in `hosts` has the rank below the lowest such node.
+ */
+export function ranksOf(g: MapGraph, hosts: ReadonlySet<string> = new Set()): { rank: Map<string, number>; ranks: number } {
   const ranked = g.nodes.filter((n) => !isStack(n));
   const adj = new Map<string, string[]>();
   for (const n of ranked) adj.set(n.id, []);
@@ -98,14 +101,31 @@ export function ranksOf(g: MapGraph): { rank: Map<string, number>; ranks: number
       adj.get(p.b)!.push(p.a);
     }
   }
+  const isHost = (id: string) => {
+    const n = g.node.get(id)!;
+    return n.kind === "device" && n.device !== null && hosts.has(n.device);
+  };
+  const below = new Map<string, string[]>();
+  for (const n of ranked) {
+    if (!isHost(n.id)) continue;
+    const up = adj.get(n.id)!.filter((m) => !isHost(m));
+    if (up.length > 0) below.set(n.id, up);
+  }
+  for (const [h, up] of below) {
+    for (const m of adj.get(h)!) adj.set(m, adj.get(m)!.filter((x) => x !== h));
+    adj.set(h, []);
+    sources.delete(h);
+    for (const m of up) sources.add(m);
+  }
   // A device with the same neighbours as a device with endpoints is in the same rank.
+  const walked = ranked.filter((n) => !below.has(n.id));
   const neighbourKey = (id: string) => [...adj.get(id)!].sort().join("\u0000");
   const sourceKeys = new Set([...sources].map(neighbourKey).filter((k) => k !== ""));
-  for (const n of ranked) if (n.kind === "device" && !sources.has(n.id) && sourceKeys.has(neighbourKey(n.id))) sources.add(n.id);
+  for (const n of walked) if (n.kind === "device" && !sources.has(n.id) && sourceKeys.has(neighbourKey(n.id))) sources.add(n.id);
   const dist = new Map<string, number>();
   let deepest = 0;
   const seen = new Set<string>();
-  for (const start of ranked) {
+  for (const start of walked) {
     if (seen.has(start.id)) continue;
     const comp: string[] = [start.id];
     seen.add(start.id);
@@ -139,8 +159,14 @@ export function ranksOf(g: MapGraph): { rank: Map<string, number>; ranks: number
     }
   }
   const rank = new Map<string, number>();
-  for (const n of ranked) rank.set(n.id, deepest - dist.get(n.id)!);
-  return { rank, ranks: ranked.length === 0 ? 0 : deepest + 1 };
+  for (const n of walked) rank.set(n.id, deepest - dist.get(n.id)!);
+  let ranks = walked.length === 0 ? 0 : deepest + 1;
+  for (const [h, up] of below) {
+    const r = Math.max(...up.map((m) => rank.get(m)!)) + 1;
+    rank.set(h, r);
+    ranks = Math.max(ranks, r + 1);
+  }
+  return { rank, ranks };
 }
 
 /** The order of the cards of each rank: by name, then 3 sweeps by the mean place of the neighbours in the rank above or below. */
@@ -192,9 +218,9 @@ function orderRanks(g: MapGraph, rank: Map<string, number>, ranks: number): stri
   return rows;
 }
 
-/** The layout of a map graph: the cards and one line for each pair of both layers. */
-export function layoutMap(g: MapGraph): MapLayout {
-  const { rank, ranks } = ranksOf(g);
+/** The layout of a map graph: the cards and one line for each pair of both layers. `hosts` holds the hypervisor devices. */
+export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): MapLayout {
+  const { rank, ranks } = ranksOf(g, hosts);
   const order = orderRanks(g, rank, ranks);
   // The stack of each device: its endpoint cards by name, then its endpoints card.
   const stacks = new Map<string, MapNode[]>();

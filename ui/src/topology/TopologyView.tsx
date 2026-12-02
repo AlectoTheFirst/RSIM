@@ -140,7 +140,8 @@ export function TopologyView(props: TopologyProps) {
       const fromPaths = pathList ? pathGraphInput(pathList) : { pathEndpoints: [], pathHops: [], pathExits: [] };
       const pathEndpoints = [...fromPaths.pathEndpoints, ...guests];
       const graph = buildGraph({ topology: r.topology, ...extras, ...fromPaths, pathEndpoints });
-      const layout = layoutMap(graph);
+      const hosts = new Set(r.devices.filter((d) => vendors.get(d) === "pve"));
+      const layout = layoutMap(graph, hosts);
       const layers = LAYERS.filter((l) => r.topology.layers.includes(l));
       return { state: "draw", key: drawKey, graph, layout, index: indexLayout(layout), layers, devices: r.devices, vendors };
     })()

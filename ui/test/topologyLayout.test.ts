@@ -9,7 +9,7 @@ import { buildGraph, pairKey, type MapGraph, type TopologyOut } from "../src/top
 import { ROW_MAX, layoutMap, type Card, type MapLayout } from "../src/topology/layout";
 import { pathGraphInput, pathsOf, type PathBriefOut } from "../src/topology/paths";
 import { cull, fitView, hitTest, indexLayout, panBy, showsText, toScreen, windowOf, zoomAt, zoomIn, zoomOut } from "../src/topology/view";
-import { campus, fabric, site } from "./topologyEstates";
+import { campus, fabric, physical, site } from "./topologyEstates";
 
 const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as T;
 
@@ -123,6 +123,37 @@ describe("the layout of a site", () => {
   it("puts the middle of a line at half its length", () => {
     const line = l.line.get(pairKey("physical", "d:core-01", "d:core-02"))!;
     expect(line.mid.horizontal || line.mid.x === line.pts[0]).toBe(true);
+  });
+});
+
+describe("the layout of a site with a hypervisor", () => {
+  const topology = site();
+  topology.nodes.push({ id: "hv-01", kind: "device", label: "hv-01", device: "hv-01", functions: 10 });
+  topology.edges.push(physical("acc-01", "hv-01", [["Gi1/0/9", "nic0", 1000]]));
+  const g = buildGraph({
+    topology,
+    endpoints: new Map([
+      ["acc-01", 49],
+      ["acc-02", 12],
+      ["hv-01", 41],
+    ]),
+  });
+  const l = layoutMap(g, new Set(["hv-01"]));
+
+  it("puts the hypervisor in the rank below its switch", () => {
+    const rank = (id: string) => l.card.get(id)!.rank;
+    expect([rank("d:core-01"), rank("d:acc-01"), rank("d:acc-02"), rank("d:hv-01")]).toEqual([1, 2, 2, 3]);
+    expect(l.ranks).toBe(4);
+    expect(l.card.get("d:hv-01")!.y).toBeGreaterThan(l.card.get("g:acc-01")!.y);
+  });
+
+  it("puts the hypervisor in the rank of the other devices with endpoints with no hosts", () => {
+    const flat = layoutMap(g);
+    expect(flat.card.get("d:hv-01")!.rank).toBe(flat.card.get("d:acc-01")!.rank);
+  });
+
+  it("has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
+    expect(faults(g, l)).toEqual([]);
   });
 });
 
