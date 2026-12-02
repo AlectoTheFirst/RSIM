@@ -13,8 +13,11 @@ import { campus, fabric, physical, site } from "./topologyEstates";
 
 const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as T;
 
-/** The faults of a layout: overlapping cards, a segment that is not horizontal or vertical, a line that does not end at its cards, a segment through a card. */
-function faults(g: MapGraph, l: MapLayout): string[] {
+/**
+ * The faults of a layout: overlapping cards, a segment that is not horizontal or vertical, a line that does not end at its cards, a segment through a card,
+ * and with `shared` a part of a segment that 2 lines share.
+ */
+function faults(g: MapGraph, l: MapLayout, shared = true): string[] {
   const out: string[] = [];
   const byRow = new Map<number, Card[]>();
   for (const c of l.cards) (byRow.get(c.row) ?? byRow.set(c.row, []).get(c.row)!).push(c);
@@ -71,6 +74,25 @@ function faults(g: MapGraph, l: MapLayout): string[] {
     for (let i = 2; i < p.length; i += 2) {
       const c = through(p[i - 2]!, p[i - 1]!, p[i]!, p[i + 1]!);
       if (c) out.push(`through ${c.id} ${line.key}`);
+    }
+  }
+  const segs = new Map<string, { key: string; lo: number; hi: number }[]>();
+  for (const line of l.lines) {
+    const p = line.pts;
+    for (let i = 2; i < p.length; i += 2) {
+      const flat = p[i + 1] === p[i - 1];
+      const k = flat ? `y${p[i + 1]}` : `x${p[i]}`;
+      const [a, b] = flat ? [p[i - 2]!, p[i]!] : [p[i - 1]!, p[i + 1]!];
+      (segs.get(k) ?? segs.set(k, []).get(k)!).push({ key: line.key, lo: Math.min(a, b), hi: Math.max(a, b) });
+    }
+  }
+  for (const list of shared ? segs.values() : []) {
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i]!;
+        const b = list[j]!;
+        if (a.key !== b.key && Math.min(a.hi, b.hi) > Math.max(a.lo, b.lo)) out.push(`shared ${a.key} ${b.key}`);
+      }
     }
   }
   if (l.lines.length !== g.pairs.length) out.push(`lines ${l.lines.length} pairs ${g.pairs.length}`);
@@ -202,7 +224,7 @@ describe("the layout of a fabric of 16 spines and 500 leaves with 20,000 endpoin
   });
 
   it("has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
-    expect(faults(g, l)).toEqual([]);
+    expect(faults(g, l, false)).toEqual([]);
   });
 
   it("gives the same layout for the same input", () => {
@@ -238,7 +260,7 @@ describe("the time of the layout and of the cull", () => {
     console.log(`layout ${layoutMs.toFixed(1)} ms, index ${(t2 - t1).toFixed(1)} ms, cull ${cullMs.toFixed(2)} ms, cards ${l.cards.length}, lines ${l.lines.length}`);
     expect(layoutMs).toBeLessThan(500);
     expect(cullMs).toBeLessThan(5);
-    expect(faults(g, l)).toEqual([]);
+    expect(faults(g, l, false)).toEqual([]);
   });
 });
 
