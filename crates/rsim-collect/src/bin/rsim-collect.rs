@@ -49,6 +49,11 @@
 //! | `EQUINIX_NETWORK_EDGE`, `EQUINIX_<NAME>_NETWORK_EDGE` | `on` reads the Network Edge devices, their device link groups and their connections. The default is `off`. |
 //! | `EQUINIX_PAGE_SIZE`, `EQUINIX_<NAME>_PAGE_SIZE` | The items of one page, from 1 to 1000. The default is 100. |
 //! | `EQUINIX_VIA`, `EQUINIX_<NAME>_VIA`, `EQUINIX_PROXY`, `EQUINIX_<NAME>_PROXY` | The jump hosts and the proxy to the API |
+//! | `PVE_<NAME>_URL` | The API URL of the Proxmox VE cluster or node `<name>`, the device `pve-<name>`, for example `https://192.0.2.20:8006` |
+//! | `PVE_<NAME>_TOKEN` | The API token `USER@REALM!TOKENID=UUID`, sent as `Authorization: PVEAPIToken=<token>` |
+//! | `PVE_<NAME>_TLS` | `pin` (the default), `ca` with `PVE_<NAME>_CA_FILE`, or `none` |
+//! | `PVE_<NAME>_TIMEOUT`, `PVE_<NAME>_SECTION_TIMEOUT`, `PVE_<NAME>_REQUEST_TIMEOUT` | The time limits of the device, of one section and of one request |
+//! | `PVE_<NAME>_VIA`, `PVE_<NAME>_PROXY` | The jump hosts and the proxy to the API |
 //! | `JUMP_<NAME>_IP` | The address of the jump host `<name>` |
 //! | `JUMP_<NAME>_USER` | The user on the jump host |
 //! | `JUMP_<NAME>_PASS`, `JUMP_<NAME>_KEY_FILE`, `JUMP_<NAME>_KEY_PASS`, `JUMP_<NAME>_AGENT` | The secret of the jump host, as for VyOS |
@@ -67,7 +72,8 @@
 //! file and no network. The commands `discover <name>` and `probe <name>`
 //! read the VeloCloud orchestrator `<name>` of the env file: `discover`
 //! prints the logicalId and the name of each enterprise, and `probe` reads
-//! one edge of each enterprise.
+//! one edge of each enterprise. For a Proxmox VE device `<name>` of the env
+//! file, `probe` reads the version and the cluster status.
 //!
 //! A device with the setting `collection` `manual` is collected only on a
 //! request of the inventory database, which the API writes for a press of
@@ -89,7 +95,8 @@
 //! private key for SSH, and an API key for HTTPS, which a VeloCloud
 //! orchestrator takes as its token. An Equinix account takes a password
 //! credential as its OAuth2 client, with the client id as the user. An env credential of a VeloCloud
-//! orchestrator reads `<P>_TOKEN`. The settings `orchestrator_release`,
+//! orchestrator and of a Proxmox VE device reads `<P>_TOKEN`. A Proxmox VE
+//! device takes an API key credential as its token. The settings `orchestrator_release`,
 //! `api_base`, `concurrency` and `refresh_seconds` of a VeloCloud device
 //! give its orchestrator; a device with no release fails before any read.
 //! The client certificate of the UniFi consoles stays in
@@ -115,6 +122,7 @@ use rsim_collect::https::{
 use rsim_collect::iosxe::{IosxeSource, SHELL_SETUP as IOSXE_SHELL_SETUP};
 use rsim_collect::iosxr::{IosxrSource, SHELL_SETUP as IOSXR_SHELL_SETUP};
 use rsim_collect::nxos::{NxosSource, SHELL_SETUP};
+use rsim_collect::pve::{self, PveSource};
 use rsim_collect::ssh::{Algorithms, CommandMode, SshLimits, SshProfile, SshTransport};
 use rsim_collect::unifi::UnifiSource;
 use rsim_collect::velocloud::{self, Orchestrator, VelocloudMemory, VelocloudSource};
@@ -170,8 +178,9 @@ enum Command {
     Show { device: String, section: String },
     /// Prints the enterprises of a VeloCloud orchestrator of the env file.
     Discover { name: String },
-    /// Reads one edge of each enterprise of a VeloCloud orchestrator of the
-    /// env file.
+    /// Reads one edge of each enterprise of a VeloCloud orchestrator, or the
+    /// version and the cluster status of a Proxmox VE device, of the env
+    /// file.
     Probe { name: String },
     /// Seed a new store from a demo folder
     Seed {
@@ -520,6 +529,73 @@ fn equinix_env(
             },
             times,
             request_timeout: either("REQUEST_TIMEOUT")?,
+        });
+    }
+    Ok(out)
+}
+
+/// A Proxmox VE device of the env file.
+struct PveDevice {
+    /// The `<NAME>` of its keys.
+    name: String,
+    device: Device,
+    profile: HttpsProfile,
+    times: Option<TimeLimits>,
+    request_timeout: Option<Duration>,
+}
+
+/// The Proxmox VE devices of the env file: each `PVE_<NAME>_URL` with
+/// `PVE_<NAME>_TOKEN`, the value `USER@REALM!TOKENID=UUID`.
+fn pve_env(
+    env: &BTreeMap<String, String>,
+    credentials: &mut MemoryCredentials,
+) -> Result<Vec<PveDevice>, String> {
+    let mut out = Vec::new();
+    for (key, url) in env {
+        let Some(name) = key
+            .strip_prefix("PVE_")
+            .and_then(|k| k.strip_suffix("_URL"))
+        else {
+            continue;
+        };
+        let p = format!("PVE_{name}");
+        let get = |k: &str| env.get(&format!("{p}_{k}"));
+        let id = format!("pve-{}", name.to_lowercase().replace('_', "-"));
+        let token = get("TOKEN").ok_or_else(|| format!("{p}_TOKEN is not set"))?;
+        credentials.insert(
+            &id,
+            Credential {
+                user: String::new(),
+                secret: Secret::PveToken(token.clone()),
+            },
+        );
+        let trust = match get("TLS").map(String::as_str) {
+            None | Some("pin") => TlsTrust::Pin,
+            Some("ca") => TlsTrust::CaBundle(read_file(
+                get("CA_FILE").ok_or_else(|| format!("{p}_TLS=ca needs {p}_CA_FILE"))?,
+            )?),
+            Some("none") => TlsTrust::NoVerify,
+            Some(t) => return Err(format!("{p}_TLS {t} is not pin, ca or none")),
+        };
+        rsim_inventory::env::check_section_name(env, "PVE", name)?;
+        out.push(PveDevice {
+            name: name.to_string(),
+            device: Device {
+                id: id.clone(),
+                vendor: Vendor::Pve,
+                address: url.trim_end_matches('/').to_string(),
+                credential: id,
+                site: None,
+                capture_bgp: Default::default(),
+                route: route(env, "PVE", Some(name), credentials)?,
+                interval: DEFAULT_INTERVAL,
+            },
+            profile: HttpsProfile {
+                trust,
+                client: None,
+            },
+            times: time_limits(env, "PVE", Some(name))?,
+            request_timeout: seconds(env, &format!("{p}_REQUEST_TIMEOUT"))?,
         });
     }
     Ok(out)
@@ -891,11 +967,22 @@ fn setup(env: &BTreeMap<String, String>) -> Result<Setup, String> {
         }
         s.devices.push(a.device);
     }
+    for p in pve_env(env, &mut s.credentials)? {
+        let id = p.device.id.clone();
+        s.https_profiles.push((id.clone(), p.profile));
+        if let Some(t) = p.times {
+            s.times.push((id.clone(), t));
+        }
+        if let Some(t) = p.request_timeout {
+            s.request_timeouts.push((id, t));
+        }
+        s.devices.push(p.device);
+    }
     if s.devices.is_empty() {
         return Err(
             "the env file has no VYOS_<NAME>_IP, no NXOS_<NAME>_IP, no IOSXR_<NAME>_IP, \
                     no IOSXE_<NAME>_IP, no UNIFI_CONTROLLER, no VELOCLOUD_<NAME>_URL \
-                    with enterprises and no EQUINIX_<NAME>_URL"
+                    with enterprises, no EQUINIX_<NAME>_URL and no PVE_<NAME>_URL"
                 .into(),
         );
     }
@@ -949,6 +1036,8 @@ enum Use {
     Token,
     /// HTTPS with an OAuth2 client: an Equinix account.
     OAuth,
+    /// HTTPS with a Proxmox VE API token.
+    PveToken,
 }
 
 impl Use {
@@ -958,6 +1047,7 @@ impl Use {
             Vendor::Unifi => Use::Https,
             Vendor::Velocloud => Use::Token,
             Vendor::Equinix => Use::OAuth,
+            Vendor::Pve => Use::PveToken,
             Vendor::Vyos | Vendor::Nxos | Vendor::Iosxr | Vendor::Iosxe => Use::Ssh,
         }
     }
@@ -989,6 +1079,9 @@ fn managed_credential(
         (CredentialKind::Password, Use::Token) => {
             Err("a password credential is not a token of a VeloCloud orchestrator".into())
         }
+        (CredentialKind::Password, Use::PveToken) => {
+            Err("a password credential is not a token of a Proxmox VE device".into())
+        }
         (CredentialKind::Password, Use::OAuth) if user.is_empty() => {
             Err("the OAuth2 client of an Equinix account needs its client id as the user".into())
         }
@@ -1014,7 +1107,11 @@ fn managed_credential(
             user: String::new(),
             secret: Secret::Token(secret.value),
         }),
-        (CredentialKind::SshKey, Use::Https | Use::Token | Use::OAuth) => {
+        (CredentialKind::ApiKey, Use::PveToken) => Ok(Credential {
+            user: String::new(),
+            secret: Secret::PveToken(secret.value),
+        }),
+        (CredentialKind::SshKey, Use::Https | Use::Token | Use::OAuth | Use::PveToken) => {
             Err("an ssh-key credential is not a credential of HTTPS".into())
         }
         (CredentialKind::ApiKey, Use::Ssh) => {
@@ -1025,7 +1122,7 @@ fn managed_credential(
 
 /// The secret of a credential. An env credential of an HTTPS device takes
 /// `<P>_API_KEY` or `<P>_USER` with `<P>_PASS`; of a VeloCloud orchestrator
-/// `<P>_TOKEN`; of an Equinix account `<P>_CLIENT_ID` with
+/// and a Proxmox VE device `<P>_TOKEN`; of an Equinix account `<P>_CLIENT_ID` with
 /// `<P>_CLIENT_SECRET`; of an SSH device or a jump host `<P>_USER` with its SSH
 /// secret; `env-url` takes the login in the URL of its key; a managed
 /// credential opens its sealed secret.
@@ -1043,6 +1140,14 @@ fn credential_secret(
         CredentialSource::Env if used == Use::Token => Ok(Credential {
             user: String::new(),
             secret: Secret::Token(
+                env.get(&format!("{p}_TOKEN"))
+                    .ok_or_else(|| format!("{p}_TOKEN is not set"))?
+                    .clone(),
+            ),
+        }),
+        CredentialSource::Env if used == Use::PveToken => Ok(Credential {
+            user: String::new(),
+            secret: Secret::PveToken(
                 env.get(&format!("{p}_TOKEN"))
                     .ok_or_else(|| format!("{p}_TOKEN is not set"))?
                     .clone(),
@@ -1456,6 +1561,7 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
     for (id, a) in setup.accounts {
         equinix = equinix.with_account(&id, a);
     }
+    let pve = PveSource::new(https.clone());
     let mut vco = VelocloudSource::new(https.clone(), memory.clone(), clock);
     for (id, o) in setup.orchestrators {
         vco = vco.with_orchestrator(&id, o);
@@ -1468,6 +1574,7 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
         Arc::new(UnifiSource::new(https)),
         Arc::new(vco),
         Arc::new(equinix),
+        Arc::new(pve),
     ];
     Collection {
         devices: setup.devices,
@@ -1821,9 +1928,13 @@ async fn orchestrator_read(cli: &Cli, name: &str, probe: bool) -> Result<(), Str
     let path = cli
         .env
         .as_ref()
-        .ok_or("give --env with the VELOCLOUD_<NAME>_* keys of the orchestrator")?;
+        .ok_or("give --env with the VELOCLOUD_<NAME>_* or PVE_<NAME>_* keys of the device")?;
     let env =
         parse_env(&std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?);
+    let key = name.to_uppercase().replace('-', "_");
+    if probe && env.contains_key(&format!("PVE_{key}_URL")) {
+        return pve_probe(cli, &env, &key).await;
+    }
     let mut credentials = MemoryCredentials::new();
     let v = velocloud_env(&env, &mut credentials)?
         .into_iter()
@@ -1859,6 +1970,43 @@ async fn orchestrator_read(cli: &Cli, name: &str, probe: bool) -> Result<(), Str
         for (id, n) in velocloud::discover(&https, &device, base).await? {
             println!("{id}\t{}", n.unwrap_or_default());
         }
+    }
+    Ok(())
+}
+
+/// Reads the version and the cluster status of a Proxmox VE device of the
+/// env file and prints the result of each read.
+async fn pve_probe(cli: &Cli, env: &BTreeMap<String, String>, key: &str) -> Result<(), String> {
+    let mut credentials = MemoryCredentials::new();
+    let p = pve_env(env, &mut credentials)?
+        .into_iter()
+        .find(|p| p.name == key)
+        .ok_or_else(|| format!("the env file has no PVE_{key}_URL"))?;
+    let trust = match &cli.data {
+        Some(d) => TrustStore::open(&d.join("pins"), PinPolicy::Strict)?,
+        None => TrustStore::memory(PinPolicy::Strict),
+    };
+    let mut https = HttpsTransport::new(
+        Arc::new(credentials),
+        Arc::new(trust),
+        HttpsLimits::default(),
+    )
+    .with_profile(&p.device.id, p.profile.clone());
+    if let Some(t) = p.request_timeout {
+        https = https.with_request_timeout(&p.device.id, t);
+    }
+    let mut failed = 0;
+    for (path, r) in pve::probe(&https, &p.device).await {
+        match r {
+            Ok(text) => println!("{path} ok {text}"),
+            Err(e) => {
+                failed += 1;
+                println!("{path} {e}");
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} reads failed"));
     }
     Ok(())
 }
@@ -1977,7 +2125,7 @@ mod tests {
             .filter(|d| {
                 matches!(
                     d.vendor,
-                    Vendor::Unifi | Vendor::Velocloud | Vendor::Equinix
+                    Vendor::Unifi | Vendor::Velocloud | Vendor::Equinix | Vendor::Pve
                 )
             })
             .map(|d| {
