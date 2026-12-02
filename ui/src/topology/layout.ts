@@ -326,8 +326,13 @@ interface Plan {
   pair: Pair;
   up: Card;
   low: Card;
-  /** The route: a straight line between 2 cards side by side, a line into a stack card beside its upper cards, or a route through the channels. */
-  kind: "side" | "stack" | "route";
+  /**
+   * The route: a straight line between 2 cards side by side, a line into a
+   * stack card beside its upper cards, a line down the gutter at the right
+   * of the column into a card of the same column 2 or more rows lower, or a
+   * route through the channels.
+   */
+  kind: "side" | "stack" | "column" | "route";
 }
 
 function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBottom: number[]): Line[] {
@@ -340,6 +345,7 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     let kind: Plan["kind"] = "route";
     if (up.row === low.row && low.col - up.col === 1 && up.y === low.y) kind = "side";
     else if (low.stack > 0 && low.node.device !== null && up.id === `d:${low.node.device}`) kind = "stack";
+    else if (low.stack === 0 && low.col === up.col && low.row > up.row + 1) kind = "column";
     plans.push({ pair: p, up, low, kind });
   }
   // The ports on the top and the bottom of each card, ordered by the place of the far end.
@@ -350,7 +356,7 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
   };
   for (const pl of plans) {
     if (pl.kind === "side") continue;
-    slot(pl.up, "bottom", pl, pl.low.x + pl.low.w / 2);
+    slot(pl.up, "bottom", pl, pl.kind === "column" ? pl.up.x + pl.up.w + GAP_X / 2 : pl.low.x + pl.low.w / 2);
     if (pl.kind === "route") slot(pl.low, pl.low.row === pl.up.row ? "bottom" : "top", pl, pl.up.x + pl.up.w / 2);
   }
   const portX = new Map<string, number>();
@@ -385,6 +391,16 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
       ends = [
         { x: xa, y: up.y + up.h, side: "bottom" },
         { x: low.x, y: yy, side: "left" },
+      ];
+    } else if (pl.kind === "column") {
+      const xa = px(up, "bottom", key);
+      const ch = below(up.row) + track(up.col, TRACKS_Y);
+      const gx = up.x + up.w + GAP_X / 2 + track(up.col, TRACKS_X);
+      const yy = low.y + low.h / 2;
+      pts = [xa, up.y + up.h, xa, ch, gx, ch, gx, yy, low.x + low.w, yy];
+      ends = [
+        { x: xa, y: up.y + up.h, side: "bottom" },
+        { x: low.x + low.w, y: yy, side: "right" },
       ];
     } else if (up.row === low.row) {
       const xa = px(up, "bottom", key);
