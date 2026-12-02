@@ -147,6 +147,11 @@ describe("the layout of a site with a hypervisor", () => {
     expect(l.card.get("d:hv-01")!.y).toBeGreaterThan(l.card.get("g:acc-01")!.y);
   });
 
+  it("puts the hypervisor in the column of its switch", () => {
+    expect(l.card.get("d:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
+    expect(l.card.get("g:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
+  });
+
   it("puts the hypervisor in the rank of the other devices with endpoints with no hosts", () => {
     const flat = layoutMap(g);
     expect(flat.card.get("d:hv-01")!.rank).toBe(flat.card.get("d:acc-01")!.rank);
