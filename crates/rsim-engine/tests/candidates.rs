@@ -138,7 +138,10 @@ fn flood_unknown_and_deliver_capable_ecmp_outrank_exit() {
 fn combine_candidates_single_is_idempotent_and_two_depends_on_path_are_unknown() {
     let dep_unk =
         Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Unknown]));
-    assert_eq!(combine_candidates(&select(), &[dep_unk.clone()]), dep_unk);
+    assert_eq!(
+        combine_candidates(&select(), std::slice::from_ref(&dep_unk)),
+        dep_unk
+    );
 
     let dep = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
     let combined = combine_candidates(&select(), &[dep.clone(), dep]);
