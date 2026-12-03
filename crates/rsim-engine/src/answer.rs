@@ -118,12 +118,12 @@ pub enum Ingress {
 }
 
 impl Ingress {
-    /// True if the ingress comes only from a connected network.
+    /// True if the ingress is found and does not come only from a connected network.
     pub fn host_confirmed(&self) -> bool {
-        !matches!(
+        matches!(
             self,
             Ingress::Found {
-                basis: IngressBasis::ConnectedNetwork { .. },
+                basis: IngressBasis::Explicit | IngressBasis::Attachment(_) | IngressBasis::Reply,
                 ..
             }
         )
@@ -317,23 +317,18 @@ pub fn combine_paths(paths: &[Summary]) -> Summary {
     }
 }
 
-/// Combines the results of the candidates of the selection of `choice`,
-/// which is not collected: the common result, or the common kind of
-/// result. Candidates with different kinds of result, or with unknown paths
-/// mixed into `DependsOnPath`, give `Unknown`.
+/// Combines the results of the candidates of `choice`.
+/// A single candidate returns itself. Multiple candidates with one verdict
+/// return that verdict, multiple candidates with one verdict kind return that
+/// kind, and every other combination returns `Unknown(SelectionNotCollected)`.
 pub fn combine_candidates(choice: &FunctionId, paths: &[Summary]) -> Summary {
     let Some(first) = paths.first() else {
         unreachable!("a selection has at least one candidate")
     };
-    if paths.iter().all(|p| p == first) {
-        if let Summary::DependsOnPath(ks) = first
-            && ks.contains(&VerdictKind::Unknown)
-        {
-            return Summary::Same(Verdict::Unknown(Reason::new(
-                ReasonCode::SelectionNotCollected,
-                format!("the candidates of {choice} end differently"),
-            )));
-        }
+    if paths.len() == 1 {
+        return first.clone();
+    }
+    if !matches!(first, Summary::DependsOnPath(_)) && paths.iter().all(|p| p == first) {
         return first.clone();
     }
     match first.kind() {
@@ -345,52 +340,63 @@ pub fn combine_candidates(choice: &FunctionId, paths: &[Summary]) -> Summary {
     }
 }
 
-/// Combines the results of the copies of a flood:
-/// - `Deliver` if at least one copy unconditionally delivers.
-/// - Else `Unknown` if at least one copy is unconditionally `Unknown` (it
-///   could deliver and override `Exit` or `Drop`).
-/// - Else if at least one copy is `DependsOnPath`: if an unconditional `Exit`
-///   copy exists and no copy can deliver or be unknown, that `Exit` wins;
-///   otherwise `DependsOnPath` over the reachable flood verdict kinds.
-/// - Else `Exit` if at least one copy exits; else `Drop`.
+fn flood_rank(k: VerdictKind) -> u8 {
+    match k {
+        VerdictKind::Drop => 0,
+        VerdictKind::Exit => 1,
+        VerdictKind::Unknown => 2,
+        VerdictKind::Deliver => 3,
+    }
+}
+
+/// Combines the results of the copies of a flood under the precedence order
+/// `Drop < Exit < Unknown < Deliver`.
 pub fn combine_flood(copies: &[Summary]) -> Summary {
     if copies.is_empty() {
         unreachable!("a flood has at least one copy");
     }
-    if let Some(d) = copies
-        .iter()
-        .find(|c| c.kind() == Some(VerdictKind::Deliver))
-    {
-        return d.clone();
+    let mut floor = 0u8;
+    let mut all_kinds = BTreeSet::new();
+    for c in copies {
+        let ks = c.kinds();
+        if let Some(min_rank) = ks.iter().map(|&k| flood_rank(k)).min() {
+            floor = floor.max(min_rank);
+        }
+        all_kinds.extend(ks);
     }
-    if let Some(u) = copies
-        .iter()
-        .find(|c| c.kind() == Some(VerdictKind::Unknown))
-    {
-        return u.clone();
-    }
-    let has_depends = copies
-        .iter()
-        .any(|c| matches!(c, Summary::DependsOnPath(_)));
-    if has_depends {
-        let always_exit = copies.iter().find(|c| c.kind() == Some(VerdictKind::Exit));
-        let mut kinds = BTreeSet::new();
+    let reachable: BTreeSet<VerdictKind> = all_kinds
+        .into_iter()
+        .filter(|&k| flood_rank(k) >= floor)
+        .collect();
+    if reachable.len() == 1 {
+        let k = *reachable.iter().next().expect("non-empty reachable kinds");
+        let mut single_verdict: Option<&Verdict> = None;
+        let mut same_verdict = true;
         for c in copies {
-            kinds.extend(c.kinds());
-        }
-        if let Some(ex) = always_exit {
-            if !kinds.contains(&VerdictKind::Deliver) && !kinds.contains(&VerdictKind::Unknown) {
-                return ex.clone();
+            if !c.kinds().contains(&k) {
+                continue;
             }
-            kinds.remove(&VerdictKind::Drop);
-            kinds.insert(VerdictKind::Exit);
+            match c {
+                Summary::Same(v) => match single_verdict {
+                    None => single_verdict = Some(v),
+                    Some(prev) if prev == v => {}
+                    Some(_) => {
+                        same_verdict = false;
+                        break;
+                    }
+                },
+                Summary::SameKind(_) | Summary::DependsOnPath(_) => {
+                    same_verdict = false;
+                    break;
+                }
+            }
         }
-        return Summary::DependsOnPath(kinds);
+        if same_verdict && let Some(v) = single_verdict {
+            return Summary::Same(v.clone());
+        }
+        return Summary::SameKind(k);
     }
-    if let Some(ex) = copies.iter().find(|c| c.kind() == Some(VerdictKind::Exit)) {
-        return ex.clone();
-    }
-    copies[0].clone()
+    Summary::DependsOnPath(reachable)
 }
 
 /// The summary parts of the nodes of one run, from the end of each path
@@ -504,14 +510,23 @@ fn aggregate_node(node: &ExecNode, done: &mut [Option<Vec<Part>>]) -> Result<Vec
                 .ok_or_else(|| format!("the child of {} has no summary", node.function))?,
             (None, None) => return Err(format!("an edge of {} has no end", node.function)),
         };
+        if e.step.alternative.is_some() && e.step.flood_copy.is_some() {
+            return Err(format!(
+                "an edge of {} has both an alternative and a flood copy",
+                node.function
+            ));
+        }
         if let Some(a) = &e.step.alternative {
-            choices
+            let entry = choices
                 .entry((a.choice.clone(), a.key.clone()))
-                .or_insert_with(|| (a.kind, BTreeMap::new()))
-                .1
-                .entry(a.index)
-                .or_default()
-                .extend(ps);
+                .or_insert_with(|| (a.kind, BTreeMap::new()));
+            if entry.0 != a.kind {
+                return Err(format!(
+                    "choice {} key {} mixes alternative kinds",
+                    a.choice, a.key
+                ));
+            }
+            entry.1.entry(a.index).or_default().extend(ps);
         } else if let Some(fc) = &e.step.flood_copy {
             floods
                 .entry((fc.flood.clone(), fc.key.clone()))

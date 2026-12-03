@@ -1,7 +1,7 @@
 //! The compiled twin: function instances and endpoints, immutable after the
 //! build. The build validates the composition.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -64,6 +64,10 @@ pub fn ingress_of(p: &Prefix, cands: &[Candidate]) -> Ingress {
         records
     };
     match chosen.as_slice() {
+        [] => Ingress::NotFound(Reason::new(
+            ReasonCode::UnknownAttribute,
+            format!("no ingress candidate for source {p}"),
+        )),
         [one] => Ingress::Found {
             device: one.device.clone(),
             interface: one.interface.clone(),
@@ -299,77 +303,120 @@ impl TwinBuilder {
     }
 }
 
-/// A must-analysis over the function graph: the attributes that are set on
-/// every path to a function.
+/// A reachable must-analysis over the function graph using bitmasks over
+/// [`ContextAttr::ALL`]. Every entry point (no predecessor or an ingress
+/// interface) starts with no attributes set.
 fn validate_composition(
     functions: &BTreeMap<FunctionId, Arc<dyn NetFunction>>,
     successors: &BTreeMap<FunctionId, Vec<FunctionId>>,
 ) -> Vec<BuildError> {
-    let mut preds: BTreeMap<&FunctionId, Vec<&FunctionId>> = BTreeMap::new();
+    let ids: Vec<&FunctionId> = functions.keys().collect();
+    let n = ids.len();
+    let index_of: BTreeMap<&FunctionId, usize> =
+        ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (from, tos) in successors {
+        let u = index_of[from];
         for to in tos {
-            preds.entry(to).or_default().push(from);
+            let v = index_of[to];
+            succs[u].push(v);
+            preds[v].push(u);
         }
     }
-    let all: BTreeSet<ContextAttr> = ALL_ATTRS.iter().copied().collect();
-    let mut avail: BTreeMap<&FunctionId, BTreeSet<ContextAttr>> = functions
-        .keys()
-        .map(|id| {
-            let start = if preds.contains_key(id) {
-                all.clone()
-            } else {
-                BTreeSet::new()
-            };
-            (id, start)
-        })
+    let is_entry: Vec<bool> = (0..n)
+        .map(|i| preds[i].is_empty() || functions[ids[i]].ingress_interface().is_some())
         .collect();
-    let out_of = |id: &FunctionId, input: &BTreeSet<ContextAttr>| -> BTreeSet<ContextAttr> {
-        let f = &functions[id];
-        let mut o: BTreeSet<ContextAttr> = if f.enters_device() {
-            input
-                .iter()
-                .copied()
-                .filter(|a| ContextAttr::CROSS_DEVICE.contains(a))
-                .collect()
-        } else {
-            input.clone()
-        };
-        o.extend(f.provides());
-        o
-    };
-    loop {
-        let mut changed = false;
-        for id in functions.keys() {
-            let Some(ps) = preds.get(id) else { continue };
-            let mut acc: Option<BTreeSet<ContextAttr>> = None;
-            for p in ps {
-                let o = out_of(p, &avail[p]);
-                acc = Some(match acc {
-                    None => o,
-                    Some(a) => a.intersection(&o).copied().collect(),
-                });
-            }
-            let acc = acc.unwrap_or_default();
-            if acc != avail[id] {
-                avail.insert(id, acc);
-                changed = true;
+    let mut reachable = vec![false; n];
+    let mut queue = VecDeque::new();
+    for (i, &entry) in is_entry.iter().enumerate() {
+        if entry {
+            reachable[i] = true;
+            queue.push_back(i);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        for &v in &succs[u] {
+            if !reachable[v] {
+                reachable[v] = true;
+                queue.push_back(v);
             }
         }
-        if !changed {
-            break;
+    }
+    let enters: Vec<bool> = ids
+        .iter()
+        .map(|id| functions[*id].enters_device())
+        .collect();
+    let provides: Vec<u16> = ids
+        .iter()
+        .map(|id| {
+            functions[*id]
+                .provides()
+                .into_iter()
+                .fold(0u16, |m, a| m | a.bit())
+        })
+        .collect();
+    let clears: Vec<u16> = ids
+        .iter()
+        .map(|id| {
+            functions[*id]
+                .clears()
+                .into_iter()
+                .fold(0u16, |m, a| m | a.bit())
+        })
+        .collect();
+    let out_of = |i: usize, input: u16| -> u16 {
+        let mut o = if enters[i] {
+            input & ContextAttr::cross_device_mask()
+        } else {
+            input
+        };
+        o &= !clears[i];
+        o |= provides[i];
+        o
+    };
+    let all = ContextAttr::all_mask();
+    let mut avail: Vec<u16> = reachable
+        .iter()
+        .zip(&is_entry)
+        .map(|(&r, &e)| if !r || e { 0 } else { all })
+        .collect();
+    let mut in_queue = vec![false; n];
+    for (i, &r) in reachable.iter().enumerate() {
+        if r {
+            queue.push_back(i);
+            in_queue[i] = true;
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        in_queue[u] = false;
+        let out_u = out_of(u, avail[u]);
+        for &v in &succs[u] {
+            if !reachable[v] || is_entry[v] {
+                continue;
+            }
+            let next = avail[v] & out_u;
+            if next != avail[v] {
+                avail[v] = next;
+                if !in_queue[v] {
+                    in_queue[v] = true;
+                    queue.push_back(v);
+                }
+            }
         }
     }
     let mut errors = Vec::new();
-    for (id, f) in functions {
+    for (i, &id) in ids.iter().enumerate() {
+        let f = &functions[id];
         for attr in f.requires() {
-            if avail[id].contains(&attr) {
+            if avail[i] & attr.bit() != 0 {
                 continue;
             }
-            let via = preds.get(id).and_then(|ps| {
-                ps.iter()
-                    .find(|p| !out_of(p, &avail[*p]).contains(&attr))
-                    .map(|p| (*p).clone())
-            });
+            let via = preds[i]
+                .iter()
+                .copied()
+                .find(|&p| reachable[p] && out_of(p, avail[p]) & attr.bit() == 0)
+                .map(|p| ids[p].clone());
             errors.push(BuildError::MissingContext {
                 function: id.clone(),
                 attribute: attr,
@@ -379,24 +426,6 @@ fn validate_composition(
     }
     errors
 }
-
-const ALL_ATTRS: [ContextAttr; 15] = [
-    ContextAttr::Device,
-    ContextAttr::IngressInterface,
-    ContextAttr::Vrf,
-    ContextAttr::SrcZone,
-    ContextAttr::DstZone,
-    ContextAttr::Session,
-    ContextAttr::EgressInterface,
-    ContextAttr::NextHop,
-    ContextAttr::NeighbourTarget,
-    ContextAttr::Application,
-    ContextAttr::TrafficClass,
-    ContextAttr::DropPrecedence,
-    ContextAttr::Queue,
-    ContextAttr::IngressPort,
-    ContextAttr::BridgeDomain,
-];
 
 /// The compiled twin of one version. It is immutable, so queries can run in
 /// parallel on many threads.
@@ -431,7 +460,13 @@ fn ingress_table(
             .iter_mut()
             .find(|c| c.device == *device && c.interface == *interface && c.record == record)
         {
-            Some(c) => c.spans.extend(spans.iter().cloned()),
+            Some(c) => {
+                for s in spans {
+                    if !c.spans.contains(s) {
+                        c.spans.push(s.clone());
+                    }
+                }
+            }
             None => v.push(Candidate {
                 device: device.clone(),
                 interface: interface.clone(),
@@ -454,6 +489,37 @@ fn ingress_table(
     for e in edges {
         for n in &e.networks {
             add(*n, &e.device, &e.interface, false, &e.provenance);
+        }
+    }
+    // Copy connected-network candidates from each covering supernet onto each
+    // covered edge network.
+    let net_entries: Vec<(Prefix, Vec<Candidate>)> = t
+        .entries()
+        .into_iter()
+        .filter_map(|(p, cs)| {
+            let nets: Vec<Candidate> = cs.iter().filter(|c| !c.record).cloned().collect();
+            (!nets.is_empty()).then_some((p, nets))
+        })
+        .collect();
+    for (p, _) in &net_entries {
+        let mut merged = t.get(p).cloned().unwrap_or_default();
+        let mut changed = false;
+        for (anc, anc_nets) in &net_entries {
+            if anc.len() < p.len() && anc.contains(p.addr()) {
+                for c in anc_nets {
+                    if !merged
+                        .iter()
+                        .any(|m| !m.record && m.device == c.device && m.interface == c.interface)
+                    {
+                        merged.push(c.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            merged.sort_by(|a, b| (&a.device, &a.interface).cmp(&(&b.device, &b.interface)));
+            t.insert(*p, merged);
         }
     }
     t

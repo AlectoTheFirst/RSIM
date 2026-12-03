@@ -180,6 +180,16 @@ impl NetFunction for MulticastLookup {
             ));
             return out;
         };
+        if self.rpf_interface.is_none() && matches!(ctx.ingress_interface, Attr::Unknown) {
+            out.push(self.meta.unknown(
+                rest,
+                ReasonCode::UnknownAttribute,
+                "ingress interface not known",
+                ctx,
+                state,
+            ));
+            return out;
+        }
         let incoming = self
             .rpf_interface
             .as_ref()

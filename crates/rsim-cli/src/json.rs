@@ -75,6 +75,30 @@ pub fn ingress_json(packets: &PacketSet, i: &Ingress) -> IngressJson {
     j
 }
 
+fn summary_parts_json(parts: &[rsim_engine::Part]) -> Vec<PartJson> {
+    let mut merged: Vec<(rsim_core::PacketSet, SummaryResultJson)> = Vec::new();
+    let mut depends_idx: Option<usize> = None;
+    for p in parts {
+        if matches!(p.summary, Summary::DependsOnPath(_)) {
+            if let Some(i) = depends_idx {
+                merged[i].0 = merged[i].0.union(&p.packets);
+            } else {
+                depends_idx = Some(merged.len());
+                merged.push((p.packets.clone(), SummaryResultJson::new(&p.summary)));
+            }
+        } else {
+            merged.push((p.packets.clone(), SummaryResultJson::new(&p.summary)));
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(packets, result)| PartJson {
+            packets: PacketSetJson::new(&packets),
+            result,
+        })
+        .collect()
+}
+
 impl FromEngine<Answer> for AnswerJson {
     fn new(a: &Answer) -> Self {
         AnswerJson {
@@ -88,14 +112,7 @@ impl FromEngine<Answer> for AnswerJson {
                 .iter()
                 .map(|r| ingress_json(&r.input, &r.ingress))
                 .collect(),
-            summary: a
-                .summary
-                .iter()
-                .map(|p| PartJson {
-                    packets: PacketSetJson::new(&p.packets),
-                    result: SummaryResultJson::new(&p.summary),
-                })
-                .collect(),
+            summary: summary_parts_json(&a.summary),
             branches: a.branches().iter().map(BranchJson::new).collect(),
             replies: a
                 .replies
@@ -582,14 +599,7 @@ pub fn brief_json(a: &Answer, form: rsim_contract::args::Form) -> AnswerBriefJso
                 }
             })
             .collect(),
-        summary: a
-            .summary
-            .iter()
-            .map(|p| PartJson {
-                packets: PacketSetJson::new(&p.packets),
-                result: SummaryResultJson::new(&p.summary),
-            })
-            .collect(),
+        summary: summary_parts_json(&a.summary),
         branches: a
             .branches()
             .iter()

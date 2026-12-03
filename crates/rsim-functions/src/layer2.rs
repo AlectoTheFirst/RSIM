@@ -186,7 +186,30 @@ impl HostResolution {
 }
 
 impl NetFunction for HostResolution {
-    meta_methods!(FunctionKind::Ingress);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::Ingress
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        vec![
+            rsim_core::HeaderField::L2Priority,
+            rsim_core::HeaderField::InnerL2Priority,
+        ]
+    }
+    fn enters_device(&self) -> bool {
+        true
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
         for s in &self.meta.provenance {
@@ -218,10 +241,8 @@ impl NetFunction for HostResolution {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
-            let mut c = ctx.clone();
-            c.device = Attr::Known(self.meta.device.clone());
-            c.ingress_interface = Attr::Known(self.interface.clone());
+        let c = ctx.enter_device(self.meta.device.clone(), self.interface.clone());
+        with_inner_tag(&self.meta, input, &c, state, |input| {
             let mut out = Vec::new();
             let unknown = |set: PacketSet, detail: String, out: &mut Vec<Branch>| {
                 push_nonempty(
@@ -307,6 +328,9 @@ impl NetFunction for Unplaced {
     fn ingress_interface(&self) -> Option<&InterfaceId> {
         Some(&self.interface)
     }
+    fn enters_device(&self) -> bool {
+        true
+    }
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
@@ -320,9 +344,7 @@ impl NetFunction for Unplaced {
         Vec::new()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let mut c = ctx.clone();
-        c.device = Attr::Known(self.meta.device.clone());
-        c.ingress_interface = Attr::Known(self.interface.clone());
+        let c = ctx.enter_device(self.meta.device.clone(), self.interface.clone());
         let mut out = Vec::new();
         push_nonempty(
             &mut out,
@@ -354,11 +376,18 @@ pub struct PortIngress {
 impl NetFunction for PortIngress {
     meta_methods!(FunctionKind::PortIngress);
 
+    fn enters_device(&self) -> bool {
+        true
+    }
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::IngressPort, ContextAttr::BridgeDomain]
+        vec![
+            ContextAttr::Device,
+            ContextAttr::IngressPort,
+            ContextAttr::BridgeDomain,
+        ]
     }
     fn reads(&self) -> Vec<Dependency> {
         Vec::new()
@@ -367,11 +396,11 @@ impl NetFunction for PortIngress {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
+        let mut c = ctx.cross_device();
+        c.device = Attr::Known(self.meta.device.clone());
+        c.ingress_port = Attr::Known(self.port.clone());
+        with_inner_tag(&self.meta, input, &c, state, |input| {
             let mut out = Vec::new();
-            let mut c = ctx.clone();
-            c.device = Attr::Known(self.meta.device.clone());
-            c.ingress_port = Attr::Known(self.port.clone());
             let to = |set: PacketSet, bd: &BridgeDomainId, tag: String, out: &mut Vec<Branch>| {
                 let mut c = c.clone();
                 c.bridge_domain = Attr::Known(bd.clone());
@@ -388,10 +417,12 @@ impl NetFunction for PortIngress {
                 );
             };
             let mut rest = input.clone();
+            let mut unclear = input.empty();
             for (v, bd) in &self.tagged {
                 let s = rest.split(&vlan_is(*v));
                 to(s.matched, bd, format!("VLAN {v}"), &mut out);
-                rest = s.unmatched.union(&s.uncertain);
+                unclear = unclear.union(&s.uncertain);
+                rest = s.unmatched;
             }
             let s = rest.split(&any_tag());
             push_nonempty(
@@ -407,7 +438,7 @@ impl NetFunction for PortIngress {
             push_nonempty(
                 &mut out,
                 self.meta.unknown(
-                    s.uncertain,
+                    unclear.union(&s.uncertain),
                     ReasonCode::UnknownAttribute,
                     "frame tag not known",
                     &c,
@@ -445,11 +476,18 @@ pub struct WirelessAttachment {
 impl NetFunction for WirelessAttachment {
     meta_methods!(FunctionKind::WirelessAttachment);
 
+    fn enters_device(&self) -> bool {
+        true
+    }
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::IngressPort, ContextAttr::BridgeDomain]
+        vec![
+            ContextAttr::Device,
+            ContextAttr::IngressPort,
+            ContextAttr::BridgeDomain,
+        ]
     }
     fn reads(&self) -> Vec<Dependency> {
         Vec::new()
@@ -458,17 +496,17 @@ impl NetFunction for WirelessAttachment {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
-            let mut c = ctx.clone();
-            c.device = Attr::Known(self.meta.device.clone());
-            c.ingress_port = Attr::Known(self.port.clone());
-            c.bridge_domain = Attr::Known(self.bridge_domain.clone());
+        let mut c = ctx.cross_device();
+        c.device = Attr::Known(self.meta.device.clone());
+        c.ingress_port = Attr::Known(self.port.clone());
+        c.bridge_domain = Attr::Known(self.bridge_domain.clone());
+        with_inner_tag(&self.meta, input, &c, state, |input| {
             vec![self.meta.forward(
                 input.clone(),
                 &self.next,
                 ReasonCode::Classified,
                 format!("{}, bridge domain {}", self.port, self.bridge_domain),
-                c,
+                c.clone(),
                 state,
             )]
         })
@@ -562,7 +600,17 @@ impl NetFunction for MacLookup {
                     let isolated = inport
                         .and_then(|p| self.blocked.get(p))
                         .is_some_and(|m| m.contains(mac));
-                    let b = if isolated {
+                    let b = if matches!(ctx.ingress_port, Attr::Unknown)
+                        && (!self.blocked.is_empty() || !self.hairpin.contains(&e.port))
+                    {
+                        self.meta.unknown(
+                            s.matched,
+                            ReasonCode::UnknownAttribute,
+                            "ingress port not known",
+                            ctx,
+                            state,
+                        )
+                    } else if isolated {
                         self.meta.drop(
                             s.matched,
                             ReasonCode::Denied,
@@ -671,6 +719,17 @@ impl NetFunction for Flood {
                     state,
                 )];
             };
+            if matches!(ctx.ingress_port, Attr::Unknown)
+                && self.ports.get(bd).is_some_and(|v| !v.is_empty())
+            {
+                return vec![self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::UnknownAttribute,
+                    "ingress port not known",
+                    ctx,
+                    state,
+                )];
+            }
             let ports: Vec<&(PortId, FunctionId)> = self
                 .ports
                 .get(bd)
@@ -744,7 +803,27 @@ pub struct PortEgress {
 }
 
 impl NetFunction for PortEgress {
-    meta_methods!(FunctionKind::PortEgress);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::PortEgress
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        vec![
+            rsim_core::HeaderField::L2Priority,
+            rsim_core::HeaderField::InnerL2Priority,
+        ]
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
         for s in &self.meta.provenance {
@@ -766,7 +845,11 @@ impl NetFunction for PortEgress {
         vec![ContextAttr::BridgeDomain]
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        Vec::new()
+        if self.peers.is_empty() {
+            vec![ContextAttr::Device, ContextAttr::EgressInterface]
+        } else {
+            Vec::new()
+        }
     }
     fn reads(&self) -> Vec<Dependency> {
         Vec::new()
@@ -890,7 +973,30 @@ pub struct Layer3HandOff {
 }
 
 impl NetFunction for Layer3HandOff {
-    meta_methods!(FunctionKind::Layer3HandOff);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::Layer3HandOff
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        vec![
+            rsim_core::HeaderField::L2Priority,
+            rsim_core::HeaderField::InnerL2Priority,
+        ]
+    }
+    fn enters_device(&self) -> bool {
+        true
+    }
 
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
@@ -909,7 +1015,8 @@ impl NetFunction for Layer3HandOff {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
+        let fresh = ctx.cross_device();
+        with_inner_tag(&self.meta, input, &fresh, state, |input| {
             let mine = exact(Match {
                 dst_mac: MacCond::In(self.macs.clone()),
                 ..Match::any()
@@ -922,7 +1029,7 @@ impl NetFunction for Layer3HandOff {
                     s.unmatched,
                     ReasonCode::Denied,
                     "destination MAC not a MAC of the router",
-                    ctx,
+                    &fresh,
                     state,
                 ),
             );
@@ -932,15 +1039,16 @@ impl NetFunction for Layer3HandOff {
                     s.uncertain,
                     ReasonCode::UnknownAttribute,
                     "destination MAC not known",
-                    ctx,
+                    &fresh,
                     state,
                 ),
             );
             let mut rest = s.matched;
-            let fresh = ctx.cross_device();
+            let mut unclear = input.empty();
             for (v, next) in &self.tagged {
                 let t = rest.split(&vlan_is(*v));
-                rest = t.unmatched.union(&t.uncertain);
+                unclear = unclear.union(&t.uncertain);
+                rest = t.unmatched;
                 push_nonempty(
                     &mut out,
                     self.meta.forward(
@@ -960,17 +1068,17 @@ impl NetFunction for Layer3HandOff {
                     t.matched,
                     ReasonCode::Denied,
                     "no router interface for the VLAN",
-                    ctx,
+                    &fresh,
                     state,
                 ),
             );
             push_nonempty(
                 &mut out,
                 self.meta.unknown(
-                    t.uncertain,
+                    unclear.union(&t.uncertain),
                     ReasonCode::UnknownAttribute,
                     "frame tag not known",
-                    ctx,
+                    &fresh,
                     state,
                 ),
             );
@@ -982,7 +1090,7 @@ impl NetFunction for Layer3HandOff {
                         next,
                         ReasonCode::LinkHandOff,
                         format!("untagged to {next}"),
-                        fresh,
+                        fresh.clone(),
                         state,
                     ),
                 ),
@@ -992,7 +1100,7 @@ impl NetFunction for Layer3HandOff {
                         t.unmatched,
                         ReasonCode::Denied,
                         "no router interface for untagged frames",
-                        ctx,
+                        &fresh,
                         state,
                     ),
                 ),

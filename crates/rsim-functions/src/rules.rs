@@ -110,10 +110,7 @@ pub fn evaluate<A: Clone + Eq>(
             u_unmatched: PacketSet,
             action: &'a A,
         },
-        Unhandled {
-            rule: usize,
-            u_packets: PacketSet,
-        },
+        Unhandled,
     }
 
     let mut out = Vec::new();
@@ -140,11 +137,8 @@ pub fn evaluate<A: Clone + Eq>(
                         },
                     ));
                 }
-                if any_uncertain {
-                    let u_packets = reach.difference(&definite);
-                    if !u_packets.is_empty() {
-                        steps.push(Step::Unhandled { rule: i, u_packets });
-                    }
+                if any_uncertain && !reach.difference(&definite).is_empty() {
+                    steps.push(Step::Unhandled);
                 }
                 definite = input.empty();
                 reach = input.empty();
@@ -210,31 +204,17 @@ pub fn evaluate<A: Clone + Eq>(
         if set.is_empty() {
             return;
         }
-        if let Some((_, existing, rules)) = list.iter_mut().find(|(a, _, _)| a == action) {
+        if let Some((_, existing, _)) = list
+            .iter_mut()
+            .find(|(a, _, rules)| a == action && rules == by)
+        {
             *existing = existing.union(&set);
-            rules.extend(by.iter().copied());
         } else {
             list.push((action.clone(), set, by.clone()));
         }
     }
 
-    fn merge_unknown(
-        list: &mut Vec<(UnknownCause, PacketSet)>,
-        cause: UnknownCause,
-        set: PacketSet,
-    ) {
-        if set.is_empty() {
-            return;
-        }
-        if let Some((_, existing)) = list.iter_mut().find(|(c, _)| *c == cause) {
-            *existing = existing.union(&set);
-        } else {
-            list.push((cause, set));
-        }
-    }
-
     let mut by_action: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
-    let mut unknown: Vec<(UnknownCause, PacketSet)> = Vec::new();
     let u_tail = reach.difference(&definite);
     if !u_tail.is_empty() {
         by_action.push((default.clone(), u_tail, BTreeSet::from([RuleRef::Default])));
@@ -243,10 +223,8 @@ pub fn evaluate<A: Clone + Eq>(
     let mut emitted_uncertain: Vec<(PacketSet, Decision<A>)> = Vec::new();
     for step in steps.into_iter().rev() {
         match step {
-            Step::Unhandled { rule, u_packets } => {
+            Step::Unhandled => {
                 by_action.clear();
-                unknown.clear();
-                merge_unknown(&mut unknown, UnknownCause::Unhandled { rule }, u_packets);
             }
             Step::Handled {
                 rule,
@@ -256,33 +234,30 @@ pub fn evaluate<A: Clone + Eq>(
                 u_unmatched,
                 action,
             } => {
-                let same_suffix = by_action.iter().find(|(a, _, _)| a == action);
                 if !def_uncertain.is_empty() {
-                    if let Some((_, suffix_set, suffix_by)) = same_suffix {
-                        let agree = def_uncertain.intersect(suffix_set);
-                        let disagree = def_uncertain.difference(&agree);
-                        if !disagree.is_empty() {
-                            emitted_uncertain.push((
-                                disagree,
-                                Decision::Unknown {
-                                    cause: UnknownCause::Uncertain { rule },
-                                },
-                            ));
+                    let mut agreed = def_uncertain.empty();
+                    for (a, suffix_set, suffix_by) in &by_action {
+                        if a != action {
+                            continue;
                         }
-                        if !agree.is_empty() {
+                        let part = def_uncertain.intersect(suffix_set);
+                        if !part.is_empty() {
+                            agreed = agreed.union(&part);
                             let mut by = BTreeSet::from([RuleRef::Rule(rule)]);
                             by.extend(suffix_by.iter().copied());
                             emitted_uncertain.push((
-                                agree,
+                                part,
                                 Decision::Action {
                                     action: action.clone(),
                                     decided_by: by.into_iter().collect(),
                                 },
                             ));
                         }
-                    } else {
+                    }
+                    let disagree = def_uncertain.difference(&agreed);
+                    if !disagree.is_empty() {
                         emitted_uncertain.push((
-                            def_uncertain,
+                            disagree,
                             Decision::Unknown {
                                 cause: UnknownCause::Uncertain { rule },
                             },
@@ -290,35 +265,23 @@ pub fn evaluate<A: Clone + Eq>(
                     }
                 }
                 let mut next_actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
-                let mut next_unknown: Vec<(UnknownCause, PacketSet)> = Vec::new();
                 if !u_unmatched.is_empty() {
                     for (a, s, by) in &by_action {
                         let part = s.intersect(&u_unmatched);
                         merge_action(&mut next_actions, a, part, by);
                     }
-                    for (cause, s) in &unknown {
-                        let part = s.intersect(&u_unmatched);
-                        merge_unknown(&mut next_unknown, cause.clone(), part);
-                    }
                 }
                 if !u_uncertain.is_empty() {
-                    if let Some((_, suffix_set, suffix_by)) = same_suffix {
-                        let agree = u_uncertain.intersect(suffix_set);
-                        let disagree = u_uncertain.difference(&agree);
-                        let mut by = BTreeSet::from([RuleRef::Rule(rule)]);
-                        by.extend(suffix_by.iter().copied());
-                        merge_action(&mut next_actions, action, agree, &by);
-                        merge_unknown(
-                            &mut next_unknown,
-                            UnknownCause::Uncertain { rule },
-                            disagree,
-                        );
-                    } else {
-                        merge_unknown(
-                            &mut next_unknown,
-                            UnknownCause::Uncertain { rule },
-                            u_uncertain,
-                        );
+                    for (a, suffix_set, suffix_by) in &by_action {
+                        if a != action {
+                            continue;
+                        }
+                        let part = u_uncertain.intersect(suffix_set);
+                        if !part.is_empty() {
+                            let mut by = BTreeSet::from([RuleRef::Rule(rule)]);
+                            by.extend(suffix_by.iter().copied());
+                            merge_action(&mut next_actions, action, part, &by);
+                        }
                     }
                 }
                 if !u_matched.is_empty() {
@@ -326,7 +289,6 @@ pub fn evaluate<A: Clone + Eq>(
                     merge_action(&mut next_actions, action, u_matched, &by);
                 }
                 by_action = next_actions;
-                unknown = next_unknown;
             }
         }
     }
@@ -416,4 +378,93 @@ pub fn explain<A>(
         format!("{fact}, {}", describe(rules, what, RuleRef::Rule(rule))),
         rules[rule].spans.clone(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::{
+        AddrCond, FieldValue, Header, Match, PROTO_TCP, PROTO_UDP, RulePredicate, SetArena,
+        ValueCond,
+    };
+
+    #[test]
+    fn backward_pass_keeps_exact_decided_by_for_disjoint_suffix_rules() {
+        let arena = SetArena::standalone();
+        let mut h1 = Header::request(
+            "10.0.0.1".parse().unwrap(),
+            "10.0.0.10".parse().unwrap(),
+            PROTO_TCP,
+        )
+        .untagged();
+        h1.dscp = FieldValue::Unknown;
+        let mut h2 = Header::request(
+            "10.0.0.2".parse().unwrap(),
+            "10.0.0.10".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .untagged();
+        h2.dscp = FieldValue::Known(5);
+        h2.ecn = FieldValue::Unknown;
+        let p1 = PacketSet::single(&arena, &h1);
+        let p2 = PacketSet::single(&arena, &h2);
+        let input = p1.union(&p2);
+        let rules = vec![
+            Rule::new(
+                "r0",
+                RulePredicate::exact(Match {
+                    protocol: ValueCond::one(PROTO_UDP),
+                    ecn: ValueCond::one(2),
+                    ..Match::any()
+                }),
+                true,
+            ),
+            Rule::new(
+                "r1",
+                RulePredicate::exact(Match {
+                    protocol: ValueCond::one(PROTO_TCP),
+                    dscp: ValueCond::one(10),
+                    ..Match::any()
+                }),
+                true,
+            ),
+            Rule::new(
+                "r2",
+                RulePredicate::exact(Match {
+                    src_ip: AddrCond::prefixes(&["10.0.0.2/32"]),
+                    ..Match::any()
+                }),
+                true,
+            ),
+            Rule::new(
+                "r3",
+                RulePredicate::exact(Match {
+                    src_ip: AddrCond::prefixes(&["10.0.0.1/32"]),
+                    ..Match::any()
+                }),
+                true,
+            ),
+        ];
+        let parts = evaluate(&rules, &false, &input, &|_| Tri::True);
+        for (set, decision) in parts {
+            if !set.intersect(&p1).is_empty() {
+                assert_eq!(
+                    decision,
+                    Decision::Action {
+                        action: true,
+                        decided_by: vec![RuleRef::Rule(1), RuleRef::Rule(3)],
+                    }
+                );
+            }
+            if !set.intersect(&p2).is_empty() {
+                assert_eq!(
+                    decision,
+                    Decision::Action {
+                        action: true,
+                        decided_by: vec![RuleRef::Rule(0), RuleRef::Rule(2)],
+                    }
+                );
+            }
+        }
+    }
 }

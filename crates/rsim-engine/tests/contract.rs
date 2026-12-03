@@ -1,18 +1,23 @@
 //! Checks of the function contract and of edge cases of the functions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rsim_core::{
-    Alternative, AlternativeKind, Attr, Branch, Context, Delay, EndpointId, FieldValue, FlagsCond,
-    FlowState, Header, InterfaceId, Match, NetFunction, NextHop, Outcome, PROTO_ICMP, PacketSet,
-    Prefix, PrefixTable, Reason, ReasonCode, Rewrite, SetArena, SourceSpan, TriePrefixTable,
-    ValueCond, Verdict, ZoneId,
+    Alternative, AlternativeKind, Attr, Branch, BridgeDomainId, Context, ContextAttr, Delay,
+    DeviceId, Encap, EndpointId, FieldValue, FlagsCond, FlowState, FunctionId, Header, InterfaceId,
+    Match, NetFunction, NextHop, Outcome, PROTO_ICMP, PROTO_UDP, PacketSet, PortId, Prefix,
+    PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SessionMatch, SetArena, SourceSpan,
+    TriePrefixTable, ValueCond, Verdict, ZoneId,
 };
-use rsim_engine::{Executor, Query, Summary, check_contract, check_partition};
+use rsim_engine::{
+    BuildError, EdgeInterface, ExecOptions, Executor, Ingress, Query, Summary, TwinBuilder,
+    check_contract, check_partition,
+};
 use rsim_functions::{
-    AclMatch, EgressMode, Meta, Neighbour, NextHopResolution, RuleAction, UnzonedInterface,
-    ZoneLookup, ZoneRole,
+    AclMatch, Egress, EgressMode, ExitMark, FirewallPolicy, Meta, Neighbour, NextHopResolution,
+    OverlaySelect, OverlayTunnel, PortIngress, Rule, RuleAction, StateAction, Tag, TunnelState,
+    Unmatched, UnzonedInterface, VxlanDecap, ZoneLookup, ZoneRole,
 };
 use rsim_topologies::*;
 
@@ -301,4 +306,257 @@ fn a_marking_rewrite_with_no_declared_qos_write_breaks_the_contract() {
         let branches = out.apply(input, &ctx, &state);
         assert!(check_contract(&out, input, &ctx, &branches).is_err());
     }
+}
+
+#[test]
+fn port_ingress_unknown_vlan_is_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let port_in = PortIngress {
+        meta: Meta::new("sw1/p1/in", "sw1", &profile),
+        port: PortId::new("eth0"),
+        native: None,
+        tagged: BTreeMap::from([(10, BridgeDomainId::new("bd10"))]),
+        next: fid("sw1/mac"),
+    };
+    let mut h = udp("10.0.0.1", 40000, "10.0.0.2", 53);
+    h.vlan = FieldValue::Unknown;
+    h.l2_priority = FieldValue::Known(0);
+    h.vlan_tpid = FieldValue::Known(0x8100);
+    let input = single(&arena, h);
+    let branches = port_in.apply(&input, &Context::default(), &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Unknown);
+    assert!(check_contract(&port_in, &input, &Context::default(), &branches).is_ok());
+}
+
+#[test]
+fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let wan1 = BTreeSet::from(["WAN1".to_string()]);
+    let sel = OverlaySelect {
+        meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
+        far: "hub1".to_string(),
+        segment: 0,
+        tunnels: vec![
+            OverlayTunnel {
+                link: "WAN1".into(),
+                far_link: "WAN1".into(),
+                transport: "public".into(),
+                state: TunnelState::Down,
+                state_reason: None,
+                far_paths: None,
+                next: fid("edge1/t1"),
+                spans: Vec::new(),
+            },
+            OverlayTunnel {
+                link: "WAN2".into(),
+                far_link: "WAN2".into(),
+                transport: "public".into(),
+                state: TunnelState::Up,
+                state_reason: None,
+                far_paths: None,
+                next: fid("edge1/t2"),
+                spans: Vec::new(),
+            },
+        ],
+        steering: vec![
+            Rule::new(
+                "r_mand",
+                RulePredicate::exact(Match {
+                    dscp: ValueCond::one(46),
+                    ..Match::any()
+                }),
+                wan1.clone(),
+            )
+            .with_span(SourceSpan::line("edge1.cfg", 10)),
+            Rule::new("r_pref", RulePredicate::exact(Match::any()), wan1)
+                .with_span(SourceSpan::line("edge1.cfg", 20)),
+        ],
+        mandatory: BTreeSet::from(["r_mand".to_string()]),
+    };
+    let mut h = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
+    h.dscp = FieldValue::Unknown;
+    let input = single(&arena, h);
+    let branches = sel.apply(&input, &Context::default(), &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn vxlan_decap_passes_wireguard_packets_to_plain() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let decap = VxlanDecap {
+        meta: Meta::new("r1/vxlan-decap", "r1", &profile),
+        vnis: BTreeMap::new(),
+        plain: Some(fid("r1/wg-or-local")),
+        port: None,
+        unmatched: Unmatched::Drop,
+    };
+    let inner = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
+    let mut outer = Header::request(ip("198.51.100.1"), ip("198.51.100.2"), PROTO_UDP)
+        .with_src_port(51820)
+        .with_dst_port(51820)
+        .untagged();
+    outer.dscp = FieldValue::Known(0);
+    outer.ecn = FieldValue::Known(0);
+    outer.fragment = FieldValue::Known(rsim_core::Fragment::Unfragmented);
+    outer.src_mac = FieldValue::Unknown;
+    outer.dst_mac = FieldValue::Unknown;
+    outer.encap = vec![Encap::Wireguard {
+        src: ip("198.51.100.1"),
+        dst: ip("198.51.100.2"),
+    }];
+    let input = single(&arena, inner).encapsulate(&outer).done;
+    let branches = decap.apply(&input, &Context::default(), &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/wg-or-local")));
+}
+
+#[test]
+fn exit_mark_default_route_ipv6_gateway_does_not_exit_ipv4_packets() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let egress = Egress {
+        meta: Meta::new("r1/out/eth0", "r1", &profile),
+        interface: InterfaceId::new("eth0"),
+        mode: EgressMode::Transparent,
+        link: None,
+        exit: Some(ExitMark::DefaultRoute {
+            gateways: BTreeSet::from([ip("2001:db8::1")]),
+        }),
+        rewrite: Rewrite::default(),
+        tag: Tag::Keep,
+    };
+    let ctx = Context {
+        next_hop: Attr::Known(NextHop::Gateway(ip("2001:db8::1"))),
+        ..Context::default()
+    };
+    let v4 = single(
+        &arena,
+        udp("192.0.2.1", 40000, "198.51.100.2", 53).untagged(),
+    );
+    let branches = egress.apply(&v4, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn firewall_policy_honors_drop_and_unknown_established_actions() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let policy = FirewallPolicy::new(
+        Meta::new("fw1/policy", "fw1", &profile),
+        rsim_core::ObjectId::new("p1"),
+        Vec::new(),
+        RuleAction::Permit,
+        fid("fw1/next"),
+    )
+    .with_established(StateAction::Drop);
+    let ctx = Context {
+        session: Attr::Known(SessionMatch::Reply {
+            device: DeviceId::new("fw1"),
+            index: 0,
+        }),
+        ..Context::default()
+    };
+    let input = single(&arena, udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged());
+    let branches = policy.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Drop);
+}
+
+#[test]
+fn validate_composition_rejects_unprovided_attribute_on_bidirectional_cycle() {
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    let r1 = Dev::new("r1", profile.clone());
+    let r2 = Dev::new("r2", profile);
+    b.add(r1.ingress("eth0", "need-nh", 1));
+    b.add(Egress {
+        meta: Meta::new("r1/need-nh", "r1", &generic_router()),
+        interface: InterfaceId::new("eth0"),
+        mode: EgressMode::Routed,
+        link: Some(rsim_functions::Link {
+            peer: Some(fid("r2/in/eth0")),
+            delay_ns: None,
+            provenance: Vec::new(),
+            facts: None,
+        }),
+        exit: None,
+        rewrite: Rewrite::default(),
+        tag: Tag::Keep,
+    });
+    b.add(r2.ingress("eth0", "out/eth0", 1));
+    b.add(r2.egress(
+        "eth0",
+        EgressMode::Transparent,
+        Some(("r1/in/eth0", None)),
+        2,
+    ));
+    let errors = b.build().expect_err("missing NeighbourTarget must fail");
+    assert!(errors.iter().any(|e| matches!(
+        e,
+        BuildError::MissingContext {
+            function,
+            attribute: ContextAttr::NeighbourTarget,
+            ..
+        } if *function == FunctionId::new("r1/need-nh")
+    )));
+}
+
+#[test]
+fn overlapping_connected_networks_return_ambiguous_owner_and_not_confirmed() {
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    let r1 = Dev::new("r1", profile.clone());
+    let r2 = Dev::new("r2", profile);
+    b.add(r1.ingress("eth0", "deliver", 1));
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &generic_router()),
+    });
+    b.add(r2.ingress("eth0", "deliver", 1));
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r2/deliver", "r2", &generic_router()),
+    });
+    b.edge_interface(EdgeInterface {
+        device: "r1".into(),
+        interface: "eth0".into(),
+        networks: vec!["10.0.0.0/16".parse().unwrap()],
+        provenance: vec![SourceSpan::line("r1.cfg", 1)],
+    });
+    b.edge_interface(EdgeInterface {
+        device: "r2".into(),
+        interface: "eth0".into(),
+        networks: vec!["10.0.1.0/24".parse().unwrap()],
+        provenance: vec![SourceSpan::line("r2.cfg", 1)],
+    });
+    let twin = b.build().unwrap();
+    let q = Query::path(&twin, &udp("10.0.1.5", 40000, "10.0.2.5", 53).untagged());
+    let ans = Executor::new(&twin).run(&q).unwrap();
+    assert_eq!(ans.runs.len(), 1);
+    assert!(matches!(ans.runs[0].ingress, Ingress::NotFound(_)));
+    assert!(!ans.runs[0].ingress.host_confirmed());
+    assert!(matches!(
+        ans.verdict(),
+        Some(Verdict::Unknown(r)) if r.code == ReasonCode::AmbiguousOwner
+    ));
+}
+
+#[test]
+fn executor_max_steps_zero_returns_step_budget() {
+    let twin = ecmp().build().unwrap();
+    let q = Query::path(&twin, &tcp("10.1.0.10", 40000, "10.4.0.10", 80));
+    let opts = ExecOptions {
+        max_steps: 0,
+        ..ExecOptions::default()
+    };
+    let ans = Executor::with_options(&twin, opts).run(&q).unwrap();
+    assert!(matches!(
+        ans.verdict(),
+        Some(Verdict::Unknown(r)) if r.code == ReasonCode::StepBudget
+    ));
+    assert!(ans.branches()[0].steps.is_empty());
 }

@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{
-    Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, Destination, ExitPoint,
-    FlowState, FunctionId, FunctionKind, InterfaceId, NeighbourTarget, NetFunction, NextHop,
-    Outcome, PacketSet, Reason, ReasonCode, Rewrite, SourceSpan, VrfId, ZoneId,
+    AddrCond, Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, Destination,
+    ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, Match,
+    NeighbourTarget, NetFunction, NextHop, Outcome, PacketSet, Prefix, Reason, ReasonCode, Rewrite,
+    RulePredicate, SourceSpan, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -227,17 +228,26 @@ impl NetFunction for ZoneLookup {
                     )],
                 },
             },
-            _ => {
-                *slot = Attr::Unknown;
-                vec![self.meta.forward(
+            _ => match self.unzoned {
+                UnzonedInterface::Drop => vec![self.meta.unknown(
                     input.clone(),
-                    &self.next,
-                    ReasonCode::Classified,
-                    "interface not known, zone not known",
-                    c,
+                    ReasonCode::UnknownAttribute,
+                    "interface not known, unzoned interfaces drop",
+                    ctx,
                     state,
-                )]
-            }
+                )],
+                UnzonedInterface::Unknown => {
+                    *slot = Attr::Unknown;
+                    vec![self.meta.forward(
+                        input.clone(),
+                        &self.next,
+                        ReasonCode::Classified,
+                        "interface not known, zone not known",
+                        c,
+                        state,
+                    )]
+                }
+            },
         }
     }
 }
@@ -304,13 +314,16 @@ impl ExitMark {
         }
     }
 
-    /// Whether the packets with the next hop `next_hop` leave the twin.
-    fn exits(&self, next_hop: &Attr<NextHop>) -> bool {
+    /// The address family constraint for exit on `next_hop`.
+    /// `Some(None)` exits both families, `Some(Some(true))` exits IPv6 only,
+    /// `Some(Some(false))` exits IPv4 only, and `None` does not exit.
+    fn exit_family(&self, next_hop: &Attr<NextHop>) -> Option<Option<bool>> {
         match self {
-            ExitMark::AccessLink | ExitMark::Owner => true,
-            ExitMark::DefaultRoute { gateways } => {
-                matches!(next_hop, Attr::Known(NextHop::Gateway(g)) if gateways.contains(g))
-            }
+            ExitMark::AccessLink | ExitMark::Owner => Some(None),
+            ExitMark::DefaultRoute { gateways } => match next_hop {
+                Attr::Known(NextHop::Gateway(g)) if gateways.contains(g) => Some(Some(g.is_ipv6())),
+                _ => None,
+            },
         }
     }
 }
@@ -335,7 +348,10 @@ impl Egress {
         )
     }
 
-    fn to_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Branch {
+    fn to_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         match self
             .link
             .as_ref()
@@ -366,37 +382,99 @@ impl Egress {
                 if let Some(f) = &l.facts {
                     b.spans.extend(f.spans());
                 }
-                b
+                vec![b]
             }
-            None => match &self.exit {
-                Some(mark) if mark.exits(&ctx.next_hop) => {
+            None => match self
+                .exit
+                .as_ref()
+                .and_then(|mark| mark.exit_family(&ctx.next_hop).map(|fam| (mark, fam)))
+            {
+                Some((mark, None)) => {
                     let at = ExitPoint {
                         device: self.meta.device.clone(),
                         interface: self.interface.clone(),
                     };
                     let detail = format!("exit at {at}, {}", mark.text());
-                    self.meta.branch(
+                    vec![self.meta.branch(
                         input.clone(),
                         Outcome::Exit(at),
                         Reason::new(ReasonCode::Exited, detail),
                         ctx.clone(),
                         state,
-                    )
+                    )]
                 }
-                _ => self.meta.unknown(
+                Some((mark, Some(v6))) => {
+                    let prefix: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }
+                        .parse()
+                        .expect("valid default prefix");
+                    let pred = RulePredicate::exact(Match {
+                        dst_ip: AddrCond::In(vec![prefix]),
+                        ..Match::any()
+                    });
+                    let s = input.split(&pred);
+                    let at = ExitPoint {
+                        device: self.meta.device.clone(),
+                        interface: self.interface.clone(),
+                    };
+                    let detail = format!("exit at {at}, {}", mark.text());
+                    let mut out = Vec::new();
+                    push_nonempty(
+                        &mut out,
+                        self.meta.branch(
+                            s.matched,
+                            Outcome::Exit(at),
+                            Reason::new(ReasonCode::Exited, detail),
+                            ctx.clone(),
+                            state,
+                        ),
+                    );
+                    push_nonempty(
+                        &mut out,
+                        self.meta.unknown(
+                            s.unmatched.union(&s.uncertain),
+                            ReasonCode::NoLink,
+                            format!("no link on interface {}", self.interface),
+                            ctx,
+                            state,
+                        ),
+                    );
+                    out
+                }
+                None => vec![self.meta.unknown(
                     input.clone(),
                     ReasonCode::NoLink,
                     format!("no link on interface {}", self.interface),
                     ctx,
                     state,
-                ),
+                )],
             },
         }
     }
 }
 
 impl NetFunction for Egress {
-    meta_methods!(FunctionKind::Egress);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::Egress
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        if self.tag != Tag::Keep {
+            vec![HeaderField::L2Priority, HeaderField::InnerL2Priority]
+        } else {
+            Vec::new()
+        }
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
         for s in &self.meta.provenance {
@@ -413,10 +491,14 @@ impl NetFunction for Egress {
     }
 
     fn requires(&self) -> Vec<ContextAttr> {
-        match self.mode {
+        let mut req = match self.mode {
             EgressMode::Routed => vec![ContextAttr::NeighbourTarget],
             EgressMode::Transparent => Vec::new(),
+        };
+        if matches!(self.exit, Some(ExitMark::DefaultRoute { .. })) {
+            req.push(ContextAttr::NextHop);
         }
+        req
     }
     fn provides(&self) -> Vec<ContextAttr> {
         Vec::new()
@@ -431,8 +513,11 @@ impl NetFunction for Egress {
         self.link.iter().filter_map(|l| l.peer.clone()).collect()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         match self.mode {
-            EgressMode::Transparent => vec![self.to_link(input, ctx, state)],
+            EgressMode::Transparent => self.to_link(input, ctx, state),
             EgressMode::Routed => match &ctx.neighbour {
                 Attr::Known(NeighbourTarget::Endpoint(e)) => {
                     let mut b = self.meta.branch(
@@ -448,7 +533,7 @@ impl NetFunction for Egress {
                     b.delay = b.delay.add(&self.link_delay());
                     vec![b]
                 }
-                Attr::Known(NeighbourTarget::Link) => vec![self.to_link(input, ctx, state)],
+                Attr::Known(NeighbourTarget::Link) => self.to_link(input, ctx, state),
                 _ => vec![self.meta.unknown(
                     input.clone(),
                     ReasonCode::UnknownAttribute,
@@ -477,7 +562,11 @@ impl NetFunction for LocalInput {
         Vec::new()
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::DstZone]
+        if self.zone.is_some() {
+            vec![ContextAttr::DstZone]
+        } else {
+            Vec::new()
+        }
     }
     fn reads(&self) -> Vec<Dependency> {
         Vec::new()

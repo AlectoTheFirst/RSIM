@@ -210,8 +210,8 @@ impl NetFunction for RouteLookup {
             .tables
             .values()
             .flat_map(|t| {
-                t.groups()
-                    .iter()
+                t.active_groups()
+                    .into_iter()
                     .flat_map(|g| g.next_hops.iter().map(|n| n.next.clone()))
                     .collect::<Vec<_>>()
             })
@@ -332,6 +332,20 @@ impl RouteLookup {
         };
         let set = g.packets;
         let spans = g.spans;
+        if let Some((code, why)) = &g.group.unknown {
+            out.push(
+                self.meta
+                    .unknown(
+                        set,
+                        *code,
+                        format!("route {what} in VRF {vrf}, {why}"),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans),
+            );
+            return;
+        }
         match g.group.kind {
             RouteKind::Local => {
                 let detail = format!("{what}, address of {}", self.meta.device);
@@ -507,12 +521,25 @@ impl NextHopResolution {
         ctx: &Context,
         state: &FlowState,
     ) {
-        let mut owners: Vec<&Neighbour> =
+        let mut entries: Vec<&Neighbour> =
             entries.iter().filter(|n| &n.interface == iface).collect();
-        // Two entries are one owner only if the target and the owner are the
-        // same. Two owners behind one link are still two owners.
-        owners.sort_by(|a, b| (&a.target, &a.owner).cmp(&(&b.target, &b.owner)));
-        owners.dedup_by(|a, b| a.target == b.target && a.owner == b.owner);
+        entries.sort_by(|a, b| (&a.target, &a.owner, &a.mac).cmp(&(&b.target, &b.owner, &b.mac)));
+        let mut owners: Vec<Neighbour> = Vec::new();
+        for e in entries {
+            if let Some(last) = owners.last_mut()
+                && last.target == e.target
+                && last.owner == e.owner
+                && last.mac == e.mac
+            {
+                for s in &e.spans {
+                    if !last.spans.contains(s) {
+                        last.spans.push(s.clone());
+                    }
+                }
+            } else {
+                owners.push(e.clone());
+            }
+        }
         match owners.as_slice() {
             [] if self.complete => push_nonempty(
                 out,
@@ -746,7 +773,27 @@ impl PolicyRoute {
 }
 
 impl NetFunction for PolicyRoute {
-    meta_methods!(FunctionKind::RouteLookup);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::RouteLookup
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
+        crate::rules::each_rule_span(&self.meta.provenance, &self.rules, f);
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        crate::policy::qos_reads_of(&self.rules)
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
 
     fn requires(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::IngressInterface]
@@ -789,43 +836,37 @@ impl NetFunction for PolicyRoute {
             },
         };
         let mut out = Vec::new();
+        let what = format!("policy {}", self.policy);
         for (set, decision) in evaluate(&self.rules, &self.main, input, &scope) {
             let b = match decision {
                 Decision::Action { action, decided_by } => {
-                    let detail = match decided_by.first() {
-                        Some(RuleRef::Rule(i)) => format!(
-                            "policy {} rule {}, table {action}",
-                            self.policy, self.rules[*i].name
-                        ),
-                        _ => format!("policy {}, no rule, main table", self.policy),
+                    let spans = crate::rules::spans_of(&self.rules, &decided_by);
+                    let detail = if decided_by.len() == 1 && decided_by[0] == RuleRef::Default {
+                        format!("{what}, no rule, main table")
+                    } else {
+                        let by = crate::rules::describe_all(&self.rules, &what, &decided_by);
+                        format!("{by}, table {action}")
                     };
-                    self.meta.forward(
-                        set,
-                        &action,
-                        ReasonCode::Classified,
-                        detail,
-                        ctx.clone(),
-                        state,
-                    )
+                    self.meta
+                        .forward(
+                            set,
+                            &action,
+                            ReasonCode::Classified,
+                            detail,
+                            ctx.clone(),
+                            state,
+                        )
+                        .with_spans(spans)
                 }
                 Decision::Unknown { cause } => {
-                    let (code, detail) = match cause {
-                        UnknownCause::Unhandled { rule } => (
-                            ReasonCode::UnhandledStanza,
-                            format!(
-                                "policy {} rule {} not handled",
-                                self.policy, self.rules[rule].name
-                            ),
-                        ),
-                        UnknownCause::Uncertain { rule } => (
-                            ReasonCode::MatchUnknown,
-                            format!(
-                                "policy {} rule {}, match not known",
-                                self.policy, self.rules[rule].name
-                            ),
-                        ),
+                    let (text, spans) = crate::rules::explain(&self.rules, &what, &cause, &set);
+                    let code = match cause {
+                        UnknownCause::Unhandled { .. } => ReasonCode::UnhandledStanza,
+                        UnknownCause::Uncertain { .. } => ReasonCode::MatchUnknown,
                     };
-                    self.meta.unknown(set, code, detail, ctx, state)
+                    self.meta
+                        .unknown(set, code, text, ctx, state)
+                        .with_spans(spans)
                 }
             };
             push_nonempty(&mut out, b);

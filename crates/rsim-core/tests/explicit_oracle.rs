@@ -413,8 +413,8 @@ proptest! {
     }
 }
 
-/// The session lookup of `probe` in the relation of `lookup` and its
-/// rewrite by `rw`, against the relation of the explicit flows.
+/// The session lookup of `probe` in the correlated binding of `lookup` and its
+/// rewrite by `rw`, against the explicit correlated flows.
 fn check_session(lookup: Explicit, rw: Rewrite, probe: Explicit) -> Result<(), TestCaseError> {
     {
         let ar = arena();
@@ -440,34 +440,63 @@ fn check_session(lookup: Explicit, rw: Rewrite, probe: Explicit) -> Result<(), T
                 *f = None;
             }
         }
+        let strip_reply_varied = |h: &Header| -> Header {
+            let mut k = h.clone();
+            k.dscp = FieldValue::Known(0);
+            k.ecn = FieldValue::Known(0);
+            if k.tcp_flags.is_present() {
+                k.tcp_flags = FieldValue::Known(0);
+            }
+            if k.icmp_type.is_present() {
+                k.icmp_type = FieldValue::Known(0);
+                k.icmp_code = FieldValue::Known(0);
+            }
+            k
+        };
+        let swap_key = |mut k: Header| -> Header {
+            std::mem::swap(&mut k.src_ip, &mut k.dst_ip);
+            std::mem::swap(&mut k.src_port, &mut k.dst_port);
+            std::mem::swap(&mut k.src_mac, &mut k.dst_mac);
+            k
+        };
         let ea: Explicit = lookup.into_iter().filter(|p| known(&p.current)).collect();
-        let lookup = set(&ar, &ea);
-        let commit = lookup.rewrite(&rw);
-        let rel = lookup.session_relation(&commit);
-        prop_assert!(rel.has_free_levels());
-        let pairs: Vec<(Flow, Flow)> = ea
+        let lookup_set = set(&ar, &ea);
+        let commit = lookup_set.rewrite(&rw);
+        let (entry_flow, commit_flow) = lookup_set.session_binding(&commit);
+        prop_assert!(entry_flow.has_free_levels() && commit_flow.has_free_levels());
+        let pairs: Vec<(Header, Flow, Flow)> = ea
             .iter()
             .map(|p| {
                 let mut c = p.current.clone();
                 rw.apply_to(&mut c);
-                (flow(&p.current), flow(&c))
+                (strip_reply_varied(&p.original), flow(&p.current), flow(&c))
             })
             .collect();
-        prop_assert_eq!(rel.changes_flow(), pairs.iter().any(|(l, c)| l != c));
         let probe: Explicit = probe.into_iter().filter(|p| known(&p.current)).collect();
         let s = set(&ar, &probe);
         for dir in [SessionDirection::Forward, SessionDirection::Reply] {
-            let r = s.session_lookup(&rel, dir);
+            let r = s.session_lookup_binding(&entry_flow, &commit_flow, dir);
             let mut matched = Vec::new();
             let mut unmatched = Vec::new();
             let mut ambiguous = Vec::new();
             for p in &probe {
+                let pk = strip_reply_varied(&p.original);
                 let f = flow(&p.current);
+                let in_dom = pairs.iter().any(|(ok, l, c)| match dir {
+                    SessionDirection::Forward => *ok == pk && *l == f,
+                    SessionDirection::Reply => swap_key(ok.clone()) == pk && reverse(*c) == f,
+                });
+                if !in_dom {
+                    unmatched.push(p.clone());
+                    continue;
+                }
                 let mut images: Vec<Flow> = pairs
                     .iter()
-                    .filter_map(|(l, c)| match dir {
-                        SessionDirection::Forward => (*l == f).then_some(*c),
-                        SessionDirection::Reply => (reverse(*c) == f).then_some(reverse(*l)),
+                    .filter_map(|(ok, l, c)| match dir {
+                        SessionDirection::Forward => (*ok == pk).then_some(*c),
+                        SessionDirection::Reply => {
+                            (swap_key(ok.clone()) == pk).then_some(reverse(*l))
+                        }
                     })
                     .collect();
                 images.sort();
@@ -502,46 +531,87 @@ fn an_unknown_port_matches_its_own_session_and_is_uncertain_against_a_known_port
         .with_src_port(40000)
         .with_dst_port(53);
     let lookup = PacketSet::single(&ar, &h);
-    // A source NAT that selects a port makes the port unknown.
     let commit = lookup.rewrite(&Rewrite {
         src_ip: Some(FieldValue::Known(ip("10.0.0.2"))),
         src_port: Some(FieldValue::Unknown),
         ..Rewrite::default()
     });
-    let rel = lookup.session_relation(&commit);
-    // The reply of the translated packets has the unknown port: it matches.
+    let (entry_flow, commit_flow) = lookup.session_binding(&commit);
     let reply = commit.reply();
-    let r = reply.session_lookup(&rel, SessionDirection::Reply);
+    let r = reply.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(!r.matched.is_empty());
     assert!(r.uncertain.is_empty() && r.unmatched.is_empty());
     let back = r.matched.witness().unwrap().current;
     assert_eq!(back.dst_ip, FieldValue::Known(ip("10.0.0.1")));
     assert_eq!(back.dst_port, FieldValue::Known(40000));
-    // A reply to a known port can be equal to the selected port.
-    let known = Header::request(ip("192.0.2.9"), ip("10.0.0.2"), PROTO_UDP)
-        .with_src_port(53)
-        .with_dst_port(5000);
-    let r = PacketSet::single(&ar, &known).session_lookup(&rel, SessionDirection::Reply);
+    let known = reply.rewrite(&Rewrite {
+        dst_port: Some(FieldValue::Known(5000)),
+        ..Rewrite::default()
+    });
+    let r = known.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty());
     assert!(!r.uncertain.is_empty());
-    // A reply from another address does not match.
-    let other = Header::request(ip("192.0.2.1"), ip("10.0.0.2"), PROTO_UDP)
-        .with_src_port(53)
-        .with_dst_port(5000);
-    let r = PacketSet::single(&ar, &other).session_lookup(&rel, SessionDirection::Reply);
+    let other = known.rewrite(&Rewrite {
+        src_ip: Some(FieldValue::Known(ip("192.0.2.1"))),
+        ..Rewrite::default()
+    });
+    let r = other.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty() && r.uncertain.is_empty());
-    // A reply from a different known source port does not match when only the
-    // destination port is unknown.
-    let wrong_sport = Header::request(ip("192.0.2.9"), ip("10.0.0.2"), PROTO_UDP)
-        .with_src_port(80)
-        .with_dst_port(5000);
-    let r = PacketSet::single(&ar, &wrong_sport).session_lookup(&rel, SessionDirection::Reply);
+    let wrong_sport = known.rewrite(&Rewrite {
+        src_port: Some(FieldValue::Known(80)),
+        ..Rewrite::default()
+    });
+    let r = wrong_sport.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty() && r.uncertain.is_empty());
-    // A reply with an unknown source IP is uncertain, not unmatched.
-    let mut unk_ip = known;
-    unk_ip.src_ip = FieldValue::Unknown;
-    let r = PacketSet::single(&ar, &unk_ip).session_lookup(&rel, SessionDirection::Reply);
+    let unk_ip = known.rewrite(&Rewrite {
+        src_ip: Some(FieldValue::Unknown),
+        ..Rewrite::default()
+    });
+    let r = unk_ip.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty() && !r.uncertain.is_empty() && r.unmatched.is_empty());
+}
+
+#[test]
+fn cross_family_rewrite_apply_to_matches_packet_set_rewrite() {
+    let ar = arena();
+    let mut h = Header::request(ip("2001:db8::1"), ip("2001:db8::2"), PROTO_UDP)
+        .with_src_port(40000)
+        .with_dst_port(53)
+        .untagged();
+    h.dscp = FieldValue::Known(0);
+    h.ecn = FieldValue::Known(0);
+    h.src_mac = FieldValue::Known(rsim_core::Mac([0x02, 0, 0, 0, 0, 1]));
+    h.dst_mac = FieldValue::Known(rsim_core::Mac([0x02, 0, 0, 0, 0, 2]));
+    let rw = Rewrite {
+        src_ip: Some(FieldValue::Known(ip("10.0.0.1"))),
+        ..Rewrite::default()
+    };
+    let mut h_after = h.clone();
+    rw.apply_to(&mut h_after);
+    assert_eq!(h_after.src_ip, FieldValue::Unknown);
+    assert_eq!(h_after.dst_ip, FieldValue::Known(ip("2001:db8::2")));
+    let s = PacketSet::single(&ar, &h).rewrite(&rw);
+    assert_eq!(s.witness().unwrap().current.src_ip, FieldValue::Unknown);
+    assert_eq!(
+        s.witness().unwrap().current.dst_ip,
+        FieldValue::Known(ip("2001:db8::2"))
+    );
+}
+
+#[test]
+fn apply_defaults_preserves_stated_inner_vlan_and_l2_priority() {
+    let mut h = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_UDP);
+    h.inner_vlan = FieldValue::Known(100);
+    h.apply_defaults();
+    assert_eq!(h.tag_presence(), (Some(true), Some(true)));
+    assert_eq!(h.inner_vlan, FieldValue::Known(100));
+    assert_eq!(h.vlan_tpid, FieldValue::Known(0x88a8));
+
+    let mut h2 = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_UDP);
+    h2.l2_priority = FieldValue::Known(5);
+    h2.apply_defaults();
+    assert_eq!(h2.tag_presence(), (Some(true), Some(false)));
+    assert_eq!(h2.l2_priority, FieldValue::Known(5));
 }
 
 #[test]
