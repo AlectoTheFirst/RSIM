@@ -3,8 +3,8 @@
    step panel. Each colour, font and size is a custom property of the
    theme. */
 
-/* The query card: each field is its name above its input. The lists of
-   the pickers show over the cards below it. */
+/* The query card: each field is its label beside its input on one row. The
+   lists of the pickers show over the cards below it. */
 
 .query-card > .card-body {
   overflow: visible;
@@ -14,16 +14,11 @@
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--query-bar-gap);
+  gap: var(--group-gap) var(--query-bar-gap);
 }
 
 .query .grow {
   flex-grow: 1;
-}
-
-.query > button,
-.query > .qadd {
-  margin-top: calc(var(--label-line) + var(--button-gap));
 }
 
 .query > button[type="submit"],
@@ -54,6 +49,18 @@ button.icon.swap {
   max-width: 100%;
 }
 
+.qfield-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mark-gap);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.qfield-row > label {
+  white-space: nowrap;
+}
+
 .qinput {
   display: inline-flex;
   align-items: center;
@@ -77,14 +84,33 @@ button.icon.swap {
   outline-offset: var(--focus-offset);
 }
 
-/* A base field that the query does not state. */
-.qinput.unstated {
-  border-style: dashed;
-  border-color: var(--ink-muted);
-}
-
 .qinput.invalid {
   border-color: var(--drop);
+}
+
+.recent-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.recent-row {
+  display: flex;
+  align-items: center;
+  gap: var(--card-pad);
+  min-height: var(--row);
+  padding: var(--button-gap) var(--card-pad);
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.recent-row + .recent-row {
+  border-top: var(--hairline) solid var(--rule);
+}
+
+.recent-row:hover {
+  background: var(--raise);
 }
 
 .qerror {

@@ -12,7 +12,6 @@ import { activeLines } from "./select";
 import { type Box, Collider, cardLines, openView, countBox, panKey, pathData, speedBox, tagBox, textInset, wheelFactor } from "./draw";
 import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
 
-const W = SIZE.mapCard;
 const H = SIZE.mapCardHeight;
 const STRIP = hatchLines(SIZE.hatchSquare, H);
 
@@ -235,11 +234,15 @@ function MapLayers(props: {
   };
 
   const labels: preact.JSX.Element[] = [];
-  if (text && (props.ports || props.speeds)) {
+  if (text && (props.ports || props.speeds || lit.length > 0)) {
     const placed = new Collider();
     for (const c of cards) placed.add({ x: c.x, y: c.y, w: c.w, h: c.h });
-    for (const l of [...lit, ...onPath, ...plain]) labels.push(...lineLabels(l, l.pair, props.ports, props.speeds, placed));
+    for (const l of lit) labels.push(...lineLabels(l, l.pair, true, true, placed));
+    if (props.ports || props.speeds) {
+      for (const l of [...onPath, ...plain]) labels.push(...lineLabels(l, l.pair, props.ports, props.speeds, placed));
+    }
   }
+  const cardW = props.layout.cards[0]?.w ?? SIZE.mapCard;
 
   return (
     <svg class="map-svg" width={w} height={h}>
@@ -248,13 +251,25 @@ function MapLayers(props: {
           <rect width={SIZE.hatchSquare} height={H} />
         </clipPath>
         <clipPath id="map-shape-card">
-          <rect width={W} height={H} rx={SIZE.cardRadius} />
+          <rect width={cardW} height={H} rx={SIZE.cardRadius} />
         </clipPath>
         <clipPath id="map-shape-round">
-          <rect width={W} height={H} rx={H / 2} />
+          <rect width={cardW} height={H} rx={H / 2} />
         </clipPath>
       </defs>
       <g transform={`translate(${-view.x * z} ${-view.y * z}) scale(${z})`}>
+        <g class="map-bands">
+          {props.layout.bands.map((b, i) => (
+            <g key={i}>
+              <rect class="map-band" x={SIZE.cardGap} y={b.y} width={Math.max(0, props.layout.width - 2 * SIZE.cardGap)} height={b.h} rx={SIZE.cardRadius} />
+              {text ? (
+                <text class="map-band-label" x={SIZE.cardGap + SIZE.cardPad} y={b.y + b.h / 2}>
+                  {b.label}
+                </text>
+              ) : null}
+            </g>
+          ))}
+        </g>
         <g class="map-lines">
           {under.map((l) => (
             <path key={l.key} class={`map-line under${l.pair.dashed ? " dashed" : ""}`} d={pathData(l.pts)} />
@@ -328,9 +343,12 @@ function lineLabels(l: Line, p: Pair, ports: boolean, speeds: boolean, placed: C
       const b = speedBox(l, t, count);
       if (placed.place(b)) {
         out.push(
-          <text key={`${l.key}|s`} class="map-speed" x={b.x + b.w / 2} y={b.y + b.h / 2}>
-            {t}
-          </text>,
+          <g key={`${l.key}|s`} class="map-speed-pill">
+            <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={SIZE.mapTagRadius} />
+            <text class="map-speed" x={b.x + b.w / 2} y={b.y + b.h / 2}>
+              {t}
+            </text>
+          </g>,
         );
       }
     } else {
@@ -384,9 +402,9 @@ function CardEl(props: {
   ]
     .filter(Boolean)
     .join(" ");
-  const lines = props.text ? cardLines(n, props.vendor) : [];
+  const lines = props.text ? cardLines(n, props.vendor, c.w) : [];
   const centred = n.kind === "endpoint" || n.kind === "endpoints";
-  const x = centred ? W / 2 : textInset(n);
+  const x = centred ? c.w / 2 : textInset(n);
   const top = (H - lines.length * SIZE.mapCardLine) / 2;
   const ring = SIZE.mapRing;
   const off = SIZE.focusOffset;
@@ -407,9 +425,9 @@ function CardEl(props: {
       onFocus={(e) => props.onFocusCard((e.currentTarget as Element).matches(":focus-visible") ? c.id : null)}
       onBlur={() => props.onFocusCard(null)}
     >
-      {props.selected ? <rect class="map-ring" x={-ring} y={-ring} width={W + 2 * ring} height={H + 2 * ring} rx={r + ring} /> : null}
-      {props.focus ? <rect class="map-focus" x={-off} y={-off} width={W + 2 * off} height={H + 2 * off} rx={r + off} /> : null}
-      <rect class="map-box" width={W} height={H} rx={r} />
+      {props.selected ? <rect class="map-ring" x={-ring} y={-ring} width={c.w + 2 * ring} height={H + 2 * ring} rx={r + ring} /> : null}
+      {props.focus ? <rect class="map-focus" x={-off} y={-off} width={c.w + 2 * off} height={H + 2 * off} rx={r + off} /> : null}
+      <rect class="map-box" width={c.w} height={H} rx={r} />
       {n.hatch || props.end === "unknown" ? (
         <g clip-path={`url(#${roundEnds(n) ? "map-shape-round" : "map-shape-card"})`}>
           <g class="map-hatch" clip-path="url(#map-strip)">

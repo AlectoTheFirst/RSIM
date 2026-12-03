@@ -9,7 +9,7 @@ import { buildGraph, pairKey, type MapGraph, type TopologyOut } from "../src/top
 import { ROW_MAX, layoutMap, type Card, type MapLayout } from "../src/topology/layout";
 import { pathGraphInput, pathsOf, type PathBriefOut } from "../src/topology/paths";
 import { cull, fitView, hitTest, indexLayout, panBy, showsText, toScreen, windowOf, zoomAt, zoomIn, zoomOut } from "../src/topology/view";
-import { campus, fabric, physical, site } from "./topologyEstates";
+import { campus, fabric, overlay, physical, site } from "./topologyEstates";
 
 const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as T;
 
@@ -191,6 +191,47 @@ describe("the layout of a site with a hypervisor", () => {
 
   it("has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
     expect(faults(g, l)).toEqual([]);
+  });
+});
+
+describe("the layout of a distribution switch with local endpoints and overlay peers", () => {
+  const base = site();
+  const topology: TopologyOut = {
+    ...base,
+    nodes: [
+      { id: "core1", kind: "device", label: "core1", device: "core1", functions: 1 },
+      { id: "swc-01", kind: "device", label: "swc-01", device: "swc-01", functions: 1 },
+      { id: "ap-01", kind: "device", label: "ap-01", device: "ap-01", functions: 1 },
+      { id: "ap-02", kind: "device", label: "ap-02", device: "ap-02", functions: 1 },
+      { id: "vpn-peer", kind: "peer", label: "vpn-peer", device: null, functions: null },
+    ],
+    edges: [
+      physical("core1", "swc-01", [["eth0", "25", 10_000]]),
+      physical("swc-01", "ap-01", [["1", "1", 2500]]),
+      physical("swc-01", "ap-02", [["2", "1", 2500]]),
+      overlay("core1", "vpn-peer", 100),
+    ],
+  };
+  const g = buildGraph({
+    topology,
+    endpoints: new Map([
+      ["swc-01", 8],
+      ["ap-01", 7],
+      ["ap-02", 29],
+    ]),
+  });
+
+  it("ranks the distribution switch above its leaf access points and hides overlay-only peers in physical mode", () => {
+    const phys = layoutMap(g, new Set(), "physical");
+    expect(phys.card.has("p:vpn-peer")).toBe(false);
+    expect(phys.card.get("d:core1")!.rank).toBe(0);
+    expect(phys.card.get("d:swc-01")!.rank).toBe(1);
+    expect(phys.card.get("d:ap-01")!.rank).toBe(2);
+    expect(phys.card.get("d:ap-02")!.rank).toBe(2);
+    expect(phys.bands.map((b) => b.label)).toEqual(["edge", "core", "endpoints", "access", "endpoints"]);
+
+    const ov = layoutMap(g, new Set(), "overlay");
+    expect(ov.card.has("p:vpn-peer")).toBe(true);
   });
 });
 

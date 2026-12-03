@@ -39,8 +39,7 @@ interface Drawn {
   state: "draw";
   key: string;
   graph: MapGraph;
-  layout: MapLayout;
-  index: MapIndex;
+  hosts: ReadonlySet<string>;
   layers: Layer[];
   devices: string[];
   vendors: Map<string, string>;
@@ -84,8 +83,8 @@ export function TopologyView(props: TopologyProps) {
   const [layer, setLayer] = useState<Layer>("physical");
   const [selected, setSelected] = useState<string | null>(null);
   const [centre, setCentre] = useState<CentreOn | null>(null);
-  const [ports, setPorts] = useState(true);
-  const [speeds, setSpeeds] = useState(true);
+  const [ports, setPorts] = useState(false);
+  const [speeds, setSpeeds] = useState(false);
 
   const pathKey = `${twin}\u0000${qid ?? ""}`;
   const drawKey = `${pathKey}\u0000${scopeKey}`;
@@ -141,9 +140,8 @@ export function TopologyView(props: TopologyProps) {
       const pathEndpoints = [...fromPaths.pathEndpoints, ...guests];
       const graph = buildGraph({ topology: r.topology, ...extras, ...fromPaths, pathEndpoints });
       const hosts = new Set(r.devices.filter((d) => vendors.get(d) === "pve"));
-      const layout = layoutMap(graph, hosts);
       const layers = LAYERS.filter((l) => r.topology.layers.includes(l));
-      return { state: "draw", key: drawKey, graph, layout, index: indexLayout(layout), layers, devices: r.devices, vendors };
+      return { state: "draw", key: drawKey, graph, hosts, layers, devices: r.devices, vendors };
     })()
       .then((s) => {
         if (live) setShown(s);
@@ -159,6 +157,11 @@ export function TopologyView(props: TopologyProps) {
   const current = shown && shown.key === drawKey ? shown : null;
   const drawn = current?.state === "draw" ? current : null;
   const shownLayer: Layer = drawn && !drawn.layers.includes(layer) ? (drawn.layers[0] ?? "physical") : layer;
+  const placed = useMemo<{ layout: MapLayout; index: MapIndex } | null>(() => {
+    if (!drawn) return null;
+    const layout = layoutMap(drawn.graph, drawn.hosts, shownLayer);
+    return { layout, index: indexLayout(layout) };
+  }, [drawn, shownLayer]);
 
   useEffect(() => {
     if (selected !== null && drawn && !drawn.graph.node.has(selected)) setSelected(null);
@@ -261,12 +264,12 @@ export function TopologyView(props: TopologyProps) {
         <Empty problem>{current.text}</Empty>
       </div>
     );
-  } else if (marks) {
+  } else if (marks && placed) {
     body = (
       <MapCanvas
         graph={current.graph}
-        layout={current.layout}
-        index={current.index}
+        layout={placed.layout}
+        index={placed.index}
         layer={shownLayer}
         marks={marks}
         selected={selected}

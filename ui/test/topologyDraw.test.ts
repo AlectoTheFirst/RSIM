@@ -171,10 +171,10 @@ describe("the requests", () => {
     const b = { host: "host-b", address: "192.0.2.11", interface: "Ethernet1/1" };
     const c = { host: "host-c", address: "192.0.2.12", interface: null };
     expect(endpointItems([a, b, c])).toEqual([
-      { kind: "interface", interface: "Ethernet1/1" },
+      { kind: "interface", interface: "Ethernet1/1", count: 2 },
       { kind: "endpoint", row: a },
       { kind: "endpoint", row: b },
-      { kind: "interface", interface: null },
+      { kind: "interface", interface: null, count: 1 },
       { kind: "endpoint", row: c },
     ]);
     expect(endpointItems([])).toEqual([]);

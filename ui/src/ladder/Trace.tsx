@@ -38,6 +38,49 @@ import { PartList, PathList } from "./SetLadder";
 import { partAnswer, partList } from "./setLayout";
 import { StepPanel } from "./StepPanel";
 
+const RECENT_KEY = "rsim.recent.v1";
+const RECENT_MAX = 8;
+
+interface RecentQuery {
+  key: string;
+  fields: Fields;
+}
+
+function cleanFields(f: Fields): Fields {
+  const out: Fields = {};
+  for (const [k, v] of Object.entries(f)) {
+    const trimmed = v?.trim();
+    if (trimmed) out[k as keyof Fields] = trimmed;
+  }
+  return out;
+}
+
+function loadRecent(): RecentQuery[] {
+  try {
+    const raw = sessionStorage.getItem(RECENT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as RecentQuery[];
+    return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x.key === "string" && x.fields && typeof x.fields === "object") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecent(list: RecentQuery[]): void {
+  try {
+    sessionStorage.setItem(RECENT_KEY, JSON.stringify(list));
+  } catch {
+    // Session storage is unavailable.
+  }
+}
+
+function formatRecent(f: Fields): { src: string; dst: string; proto: string } {
+  const src = f["source.ip"] ? (f["source.port"] ? `${f["source.ip"]}:${f["source.port"]}` : f["source.ip"]) : "";
+  const dst = f["destination.ip"] ? (f["destination.port"] ? `${f["destination.ip"]}:${f["destination.port"]}` : f["destination.ip"]) : "";
+  const proto = f["network.transport"] ?? "";
+  return { src, dst, proto };
+}
+
 /** An answer of the view with its twin and its query id. */
 export interface TraceResult {
   twin: string;
@@ -208,6 +251,8 @@ export function TraceView(props: {
   const [selected, setSelected] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [askIngress, setAskIngress] = useState(0);
+  const [recent, setRecent] = useState<RecentQuery[]>(loadRecent);
+  const [pendingRun, setPendingRun] = useState(false);
   const firstInput = useRef<HTMLInputElement | null>(null);
   const autoOpen = useRef(false);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -216,6 +261,24 @@ export function TraceView(props: {
   const answer: Answer | null = out?.answer ?? null;
   const setMode = out?.kind === "set_answer";
   const reply = out ? asksReply(out) : true;
+
+  useEffect(() => {
+    if (!pendingRun) return;
+    setPendingRun(false);
+    props.onRun();
+  }, [pendingRun, fields]);
+
+  useEffect(() => {
+    if (!answer) return;
+    const cleaned = cleanFields(fields);
+    if (!cleaned["source.ip"] || !cleaned["destination.ip"]) return;
+    const key = JSON.stringify(Object.entries(cleaned).sort(([a], [b]) => (a < b ? -1 : 1)));
+    setRecent((prev) => {
+      const next = [{ key, fields: cleaned }, ...prev.filter((r) => r.key !== key)].slice(0, RECENT_MAX);
+      saveRecent(next);
+      return next;
+    });
+  }, [result?.qid]);
 
   useEffect(() => {
     setDir("forward");
@@ -476,57 +539,81 @@ export function TraceView(props: {
           firstInput={firstInput}
         />
       </Card>
-      <Card label="Outcome" class="outcome-card">
-        <div class="outcome" aria-live="polite">
-          <div class="outcome-main">
-            {props.busy ? (
-              <span class="muted">running</span>
-            ) : props.problem ? (
-              <span>{props.problem}</span>
-            ) : answer ? (
-              <>
-                <div class="outcome-line">
-                  {replyLine ? <span class="t-label muted outcome-dir">forward</span> : null}
-                  {headline}
-                </div>
-                {replyLine ? (
+      {props.busy || props.problem || answer ? (
+        <Card label="Outcome" class="outcome-card">
+          <div class="outcome" aria-live="polite">
+            <div class="outcome-main">
+              {props.busy ? (
+                <span class="muted">running</span>
+              ) : props.problem ? (
+                <span>{props.problem}</span>
+              ) : answer ? (
+                <>
                   <div class="outcome-line">
-                    <span class="t-label muted outcome-dir">reply</span>
-                    {replyLine}
+                    {replyLine ? <span class="t-label muted outcome-dir">forward</span> : null}
+                    {headline}
                   </div>
-                ) : null}
-                {notes.length || noIngress(answer) ? (
-                  <div class="outcome-line">
-                    {notes.map((n) => (
-                      <HatchMark title={n}>{noteLabel(n)}</HatchMark>
-                    ))}
-                    {noIngress(answer) ? (
-                      <button type="button" onClick={() => setAskIngress((n) => n + 1)}>
-                        Select entry point
-                      </button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </>
-            ) : (
-              <span class="muted">no query</span>
-            )}
-          </div>
-          {answer && !props.busy && !props.problem ? (
-            <span class="group outcome-controls">
-              {props.timing ? <span class="t-index muted">{props.timing}</span> : null}
-              {hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
-              <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} />
-              {result ? (
-                <button type="button" onClick={() => props.onTopology(result.qid)}>
-                  Show in topology
-                </button>
+                  {replyLine ? (
+                    <div class="outcome-line">
+                      <span class="t-label muted outcome-dir">reply</span>
+                      {replyLine}
+                    </div>
+                  ) : null}
+                  {notes.length || noIngress(answer) ? (
+                    <div class="outcome-line">
+                      {notes.map((n) => (
+                        <HatchMark title={n}>{noteLabel(n)}</HatchMark>
+                      ))}
+                      {noIngress(answer) ? (
+                        <button type="button" onClick={() => setAskIngress((n) => n + 1)}>
+                          Select entry point
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
               ) : null}
-            </span>
-          ) : null}
-        </div>
-        {strip && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
-      </Card>
+            </div>
+            {answer && !props.busy && !props.problem ? (
+              <span class="group outcome-controls">
+                {props.timing ? <span class="t-index muted">{props.timing}</span> : null}
+                {hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
+                <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} />
+                {result ? (
+                  <button type="button" onClick={() => props.onTopology(result.qid)}>
+                    Show in topology
+                  </button>
+                ) : null}
+              </span>
+            ) : null}
+          </div>
+          {strip && !props.busy && !props.problem ? <PathStrip strip={strip} dir={d} /> : null}
+        </Card>
+      ) : recent.length > 0 ? (
+        <Card title="Recent queries" flush>
+          <div class="recent-list">
+            {recent.map((r) => {
+              const { src, dst, proto } = formatRecent(r.fields);
+              return (
+                <button
+                  key={r.key}
+                  type="button"
+                  class="recent-row"
+                  onClick={() => {
+                    props.onFields(r.fields);
+                    setPendingRun(true);
+                  }}
+                >
+                  <span class="t-value">{src}</span>
+                  <span class="t-label">to</span>
+                  <span class="t-value">{dst}</span>
+                  {proto ? <span class="t-label">{proto}</span> : null}
+                </button>
+              );
+            })}
+          </div>
+        </Card>
+      ) : null}
       {answer && !props.busy ? (
         <PanelLayout panel={panel}>
           {setMode ? (

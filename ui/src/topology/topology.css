@@ -96,6 +96,22 @@
   border-radius: 0;
 }
 
+/* Tier bands */
+
+.map-band {
+  fill: var(--raise);
+  stroke: var(--rule);
+  stroke-width: var(--hairline);
+  vector-effect: non-scaling-stroke;
+}
+
+.map-band-label {
+  font-family: var(--label-family);
+  font-size: var(--label-size);
+  fill: var(--ink-muted);
+  dominant-baseline: central;
+}
+
 /* Lines */
 
 .map-line {
@@ -138,7 +154,7 @@
 }
 
 .map-card.hover .map-box {
-  fill: var(--raise);
+  fill: var(--selected);
 }
 
 .map-card.outside .map-box {
@@ -236,12 +252,15 @@
   font-weight: var(--weight-strong);
 }
 
+.map-speed-pill rect {
+  fill: var(--surface);
+  stroke: var(--rule);
+  stroke-width: var(--hairline);
+  vector-effect: non-scaling-stroke;
+}
+
 .map-speed {
   fill: var(--ink-muted);
-  paint-order: stroke;
-  stroke: var(--surface);
-  stroke-width: var(--map-halo);
-  stroke-linejoin: round;
 }
 
 /* The panel of a card */
@@ -304,8 +323,12 @@
 }
 
 .map-row.map-endpoint-group {
-  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
   background: var(--raise);
+}
+
+.map-endpoints-filter {
+  width: 100%;
 }
 
 .map-endpoints > .vrow + .vrow {

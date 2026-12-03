@@ -169,12 +169,12 @@ export function TopBar(props: {
     <header class="topbar">
       <span class="topbar-mark t-wordmark">RSIM</span>
       <SnapshotSelector twins={props.twins} twin={props.twin} info={props.info} onTwin={props.onTwin} />
-      <Nav view={props.view} href={props.href} onView={props.onView} />
       {props.latest ? (
         <button type="button" title={props.latest} onClick={() => props.onLatest(props.latest!)}>
           Load newest snapshot
         </button>
       ) : null}
+      <Nav view={props.view} href={props.href} onView={props.onView} />
       {layers ? <span class="muted">{layers} what-if layers</span> : null}
       {props.state ? <HatchMark title={props.state.title}>{props.state.text}</HatchMark> : null}
       {reload ? <HatchMark title={reload.title}>{reload.text}</HatchMark> : null}
