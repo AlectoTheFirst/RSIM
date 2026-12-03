@@ -88,8 +88,7 @@ fn restubbed(links: &[RouterLink], net: &Lsa) -> (Vec<RouterLink>, bool) {
 
 impl Database {
     fn router_lsas(&self, router: RouterId) -> Vec<Lsa> {
-        self.lsas
-            .values()
+        self.iter_lsas()
             .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == router)
             .cloned()
             .collect()
@@ -97,7 +96,7 @@ impl Database {
 
     fn freshest_network_lsa(&self, area: AreaId, lsid: Ipv4Addr) -> Option<&Lsa> {
         let mut best: Option<&Lsa> = None;
-        for lsa in self.lsas.values() {
+        for lsa in self.iter_lsas() {
             if lsa.lsa_type == LsaType::Network
                 && lsa.area == Some(area)
                 && lsa.lsid == lsid
@@ -200,9 +199,10 @@ impl Database {
             return (self.clone(), false);
         }
         let mut new = self.clone();
+        new.materialize_lsas();
         let mut changed = false;
-        for lsa in self.router_lsas(router) {
-            let prefix = self.interface_prefix(&lsa, address);
+        for lsa in new.router_lsas(router) {
+            let prefix = new.interface_prefix(&lsa, address);
             if !links(&lsa)
                 .iter()
                 .any(|l| link_of_interface(l, address, prefix))
@@ -242,15 +242,16 @@ impl Database {
             return (self.clone(), false);
         }
         let mut new = self.clone();
+        new.materialize_lsas();
         let mut changed = false;
-        for area in self.areas() {
+        for area in new.areas() {
             let (Some(la), Some(lb)) = (
-                self.lsas.get(&router_key(area, a)),
-                self.lsas.get(&router_key(area, b)),
+                new.lsas.get(&router_key(area, a)).cloned(),
+                new.lsas.get(&router_key(area, b)).cloned(),
             ) else {
                 continue;
             };
-            for (lsa, other) in [(la, b), (lb, a)] {
+            for (lsa, other) in [(&la, b), (&lb, a)] {
                 let kept: Vec<RouterLink> = links(lsa)
                     .iter()
                     .filter(|l| {
@@ -264,7 +265,7 @@ impl Database {
                     changed = true;
                 }
             }
-            let nets: Vec<Lsa> = self
+            let nets: Vec<Lsa> = new
                 .lsas
                 .values()
                 .filter(|l| l.lsa_type == LsaType::Network && l.area == Some(area))
@@ -345,13 +346,15 @@ impl Database {
             return (self.clone(), false);
         }
         let mut new = self.clone();
+        new.materialize_lsas();
+        let snapshot = new.clone();
         let mut moved: Vec<RouterLink> = Vec::new();
         let mut template: Option<Lsa> = None;
-        for lsa in self.router_lsas(router) {
+        for lsa in snapshot.router_lsas(router) {
             if lsa.area == Some(area) {
                 continue;
             }
-            let prefix = self.interface_prefix(&lsa, address);
+            let prefix = snapshot.interface_prefix(&lsa, address);
             let (mut taken, stay): (Vec<RouterLink>, Vec<RouterLink>) = links(&lsa)
                 .iter()
                 .cloned()
@@ -371,7 +374,7 @@ impl Database {
                     .map(|l| l.id)
                     .collect();
                 for net_id in transit_ids {
-                    let Some(net) = self.freshest_network_lsa(old_area, net_id).cloned() else {
+                    let Some(net) = snapshot.freshest_network_lsa(old_area, net_id).cloned() else {
                         continue;
                     };
                     let (converted, missing) = restubbed(&taken, &net);

@@ -484,7 +484,7 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
 
     let start = reset_peak();
     let t = Instant::now();
-    let cands = install_candidates(&r, &input.processes, |_d, _v, p| p.len() == 0);
+    let cands = install_candidates(&r, &input.processes);
     let mut installed = 0usize;
     for ((device, vrf), mut list) in cands {
         if let Some(conn) = view.connected.get(&(device.clone(), vrf.clone())) {

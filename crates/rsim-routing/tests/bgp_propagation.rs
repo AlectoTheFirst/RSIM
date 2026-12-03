@@ -855,15 +855,15 @@ fn a_received_path_gets_the_local_as_unless_no_prepend_and_a_path_with_it_is_rej
 }
 
 #[test]
-fn a_key_that_holds_a_session_address_joins_the_group_of_each_key() {
+fn a_key_that_holds_a_session_address_stays_in_its_own_prefix_group() {
     let mut lab = pair(65002);
     lab.originate("r1", P);
     lab.originate("r1", "198.51.100.0/24");
     assert_eq!(lab.run().groups.len(), 2);
     lab.originate("r1", "10.0.0.0/24");
     let r = lab.run();
-    assert_eq!(r.groups.len(), 1);
-    assert_eq!(r.groups[0].keys.len(), 3);
+    assert_eq!(r.groups.len(), 3);
+    assert!(r.groups.iter().all(|g| g.keys.len() == 1));
 }
 
 #[test]

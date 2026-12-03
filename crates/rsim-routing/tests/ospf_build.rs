@@ -111,8 +111,7 @@ fn db<'a>(built: &'a Built, device: &str, version: Version) -> &'a Database {
 }
 
 fn find<'a>(db: &'a Database, lsa_type: LsaType, adv: &str) -> Vec<&'a Lsa> {
-    db.lsas
-        .values()
+    db.iter_lsas()
         .filter(|l| l.lsa_type == lsa_type && l.adv_router == ip(adv))
         .collect()
 }
@@ -264,7 +263,7 @@ fn a_broadcast_segment_elects_the_highest_priority_then_the_highest_router_id() 
     assert!(find(d, LsaType::Network, "203.0.113.2").is_empty());
     let built = segment([0, 0, 0]);
     let d = db(&built, "r1", Version::V2);
-    assert!(d.lsas.values().all(|l| l.lsa_type != LsaType::Network));
+    assert!(d.iter_lsas().all(|l| l.lsa_type != LsaType::Network));
     assert_eq!(
         router_links(d, BACKBONE, "203.0.113.1"),
         vec![v2_link(
@@ -388,7 +387,7 @@ fn the_router_id_is_the_configured_one_else_the_rule_of_the_platform() {
     let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
     let d = db(&built, "r1", Version::V2);
     assert_eq!(d.router_id, None);
-    assert!(d.lsas.is_empty());
+    assert!(d.is_empty_lsas());
     assert_eq!(
         kinds(&built, "r1"),
         vec![
@@ -845,7 +844,7 @@ fn an_active_interface_with_no_address_leaves_out_the_router_and_its_neighbours_
     let built = twin(rs);
     assert!(kinds(&built, "r3").contains(&"ospf-no-address".to_string()));
     let d2 = db(&built, "r2", Version::V2);
-    assert!(d2.lsas.values().all(|l| l.adv_router != ip("203.0.113.3")));
+    assert!(d2.iter_lsas().all(|l| l.adv_router != ip("203.0.113.3")));
     let c = calc(&built, "r2", "203.0.113.2");
     assert!(
         c.gaps
@@ -869,7 +868,7 @@ fn an_active_interface_with_no_address_leaves_out_the_router_and_its_neighbours_
     )]);
     assert!(kinds(&built, "r1").contains(&"ospf-no-address".to_string()));
     let d = db(&built, "r1", Version::V3);
-    assert!(d.lsas.values().all(|l| l.adv_router != ip("203.0.113.1")));
+    assert!(d.iter_lsas().all(|l| l.adv_router != ip("203.0.113.1")));
 }
 
 #[test]
@@ -881,7 +880,7 @@ fn a_process_with_an_unhandled_line_gives_no_lsa_and_its_neighbours_see_a_gap() 
     ));
     let built = twin(rs);
     let d1 = db(&built, "r1", Version::V2);
-    assert!(d1.lsas.values().all(|l| l.adv_router != ip("203.0.113.2")));
+    assert!(d1.iter_lsas().all(|l| l.adv_router != ip("203.0.113.2")));
     assert!(kinds(&built, "r2").contains(&"ospf-unhandled-line".to_string()));
     let c = calc(&built, "r1", "203.0.113.1");
     assert!(!c.gaps.is_empty());
@@ -1066,8 +1065,7 @@ fn a_stub_area_gets_no_as_external_lsa_and_no_asbr_summary() {
     let built = twin(rs);
     let d1 = db(&built, "r1", Version::V2);
     assert!(
-        d1.lsas
-            .values()
+        d1.iter_lsas()
             .all(|l| !matches!(l.lsa_type, LsaType::External | LsaType::AsbrSummary))
     );
     assert_eq!(
@@ -1372,7 +1370,7 @@ fn the_nssa_default_route_is_not_translated() {
     );
     let d1 = db(&built, "r1", Version::V2);
     assert!(
-        d1.lsas.values().all(
+        d1.iter_lsas().all(
             |l| !matches!(l.body, Body::External { prefix, .. } if prefix == pfx("0.0.0.0/0"))
         )
     );
