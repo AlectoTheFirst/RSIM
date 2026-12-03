@@ -439,24 +439,24 @@ impl<'t> Executor<'t> {
             };
             let result = match d {
                 Destination::Endpoint(_) => {
-                    if *branches >= self.opts.max_branches {
-                        ReplyResult::NotRun(format!(
-                            "branch limit {} reached",
-                            self.opts.max_branches
-                        ))
-                    } else {
-                        match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
-                            (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
-                                Some(f) => {
-                                    let ing = Ingress::Found {
-                                        device: dev.clone(),
-                                        interface: iface.clone(),
-                                        function: f.clone(),
-                                        basis: IngressBasis::Reply,
-                                    };
-                                    let reply_arena = self.twin.run_arena(self.opts.node_budget);
-                                    let rs_fwd = b.packets.copy_to(&reply_arena);
-                                    let rs = rs_fwd.reply();
+                    match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
+                        (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
+                            Some(f) => {
+                                let ing = Ingress::Found {
+                                    device: dev.clone(),
+                                    interface: iface.clone(),
+                                    function: f.clone(),
+                                    basis: IngressBasis::Reply,
+                                };
+                                let reply_arena = self.twin.run_arena(self.opts.node_budget);
+                                let rs_fwd = b.packets.copy_to(&reply_arena);
+                                let rs = rs_fwd.reply();
+                                if *branches >= self.opts.max_branches {
+                                    let sa = self.twin.arena(None);
+                                    let v = Verdict::Unknown(self.branch_limit());
+                                    let o = ended(&rs, ing, v);
+                                    ReplyResult::Ran(Box::new(assemble(mode, &rs, &sa, vec![o])))
+                                } else {
                                     let reply_state = b.state.copy_to(&reply_arena);
                                     let r = fault_of(&rs).and_then(|()| {
                                         let q = Query {
@@ -491,12 +491,12 @@ impl<'t> Executor<'t> {
                                         Err(e) => return Err(e),
                                     }
                                 }
-                                None => ReplyResult::NotRun(format!(
-                                    "no ingress function at {dev}/{iface}"
-                                )),
-                            },
-                            _ => ReplyResult::NotRun("delivering interface not known".to_string()),
-                        }
+                            }
+                            None => {
+                                ReplyResult::NotRun(format!("no ingress function at {dev}/{iface}"))
+                            }
+                        },
+                        _ => ReplyResult::NotRun("delivering interface not known".to_string()),
                     }
                 }
                 Destination::Device(d) => {
