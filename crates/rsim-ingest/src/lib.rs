@@ -10,6 +10,7 @@ pub mod bgp_peers;
 pub mod bgp_routes;
 pub mod bgp_table;
 pub mod collected;
+pub mod control;
 pub mod coverage;
 pub mod equinix;
 pub mod estate;

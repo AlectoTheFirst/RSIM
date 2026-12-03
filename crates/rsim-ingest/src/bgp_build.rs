@@ -346,6 +346,32 @@ pub struct BgpBuild {
     /// The layers of a scenario that the calculation refuses, each with the
     /// reason.
     pub refused: Vec<(usize, String)>,
+    /// The states that a scenario gives to the sessions, one for each end.
+    pub changed: Vec<SessionChange>,
+}
+
+/// The state that a scenario gives to the session of an end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionChange {
+    pub end: SessionEnd,
+    pub state: crate::control::SessionState,
+    pub cause: String,
+}
+
+/// Adds the state `state` with the reason `cause` for each end of `ends`.
+fn mark(
+    out: &mut Vec<SessionChange>,
+    ends: &[&SessionEnd],
+    state: crate::control::SessionState,
+    cause: &str,
+) {
+    for end in ends {
+        out.push(SessionChange {
+            end: (*end).clone(),
+            state,
+            cause: cause.to_string(),
+        });
+    }
 }
 
 /// A layer that takes a BGP session down or up.
@@ -566,7 +592,7 @@ impl Components {
 }
 
 /// The text of a convergence result.
-fn describe(c: &Convergence) -> String {
+pub(crate) fn describe(c: &Convergence) -> String {
     match c {
         Convergence::Converged { note: None } => "converged".to_string(),
         Convergence::Converged { note: Some(n) } => format!("converged, {}", n.text),
@@ -757,6 +783,7 @@ pub fn build(
     scenario: Option<&Scenario<'_>>,
 ) -> BgpBuild {
     let mut refused: Vec<(usize, String)> = Vec::new();
+    let mut changed: Vec<SessionChange> = Vec::new();
     let mut processes: Vec<BgpProcess> = Vec::new();
     let mut gaps: Vec<(String, Gap)> = Vec::new();
     let mut igp = BTreeMap::new();
@@ -920,6 +947,19 @@ pub fn build(
                 if let Some(n) = processes[i].neighbors.get_mut(&a) {
                     n.shutdown = !e.up;
                 }
+                changed.push(SessionChange {
+                    end: SessionEnd {
+                        device: processes[i].device.clone(),
+                        vrf: processes[i].vrf.clone(),
+                        neighbor: a,
+                    },
+                    state: if e.up {
+                        crate::control::SessionState::Up
+                    } else {
+                        crate::control::SessionState::Down
+                    },
+                    cause: e.layer.clone(),
+                });
             }
         }
         let was: BTreeMap<(&str, &str), &BgpProcess> = sc
@@ -1360,6 +1400,12 @@ pub fn build(
                 continue;
             }
             if dead(&s.a.device, s.b.neighbor) || dead(&s.b.device, s.a.neighbor) {
+                mark(
+                    &mut changed,
+                    &[&s.a, &s.b],
+                    crate::control::SessionState::Down,
+                    "interface down",
+                );
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
@@ -1369,11 +1415,24 @@ pub fn build(
             };
             match sc.filters.iter().find(same) {
                 Some(f) if f.down => {
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Down,
+                        "filters of the scenario",
+                    );
                     filtered.extend([s.a.clone(), s.b.clone()]);
                     down.extend([s.a.clone(), s.b.clone()]);
                     continue;
                 }
                 Some(f) => {
+                    let why = format!("session filters not decided: {}", f.text);
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Unknown,
+                        &why,
+                    );
                     for x in [&s.a, &s.b] {
                         gaps.push((
                             x.device.clone(),
@@ -1390,6 +1449,13 @@ pub fn build(
                     }
                 }
                 None if sc.checked && !was_sessions.contains(s) => {
+                    let why = "session filters not decided: the base does not have the session";
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Unknown,
+                        why,
+                    );
                     for x in [&s.a, &s.b] {
                         gaps.push((
                             x.device.clone(),
@@ -1419,8 +1485,21 @@ pub fn build(
             };
             if differs(&s.a, &a) || differs(&s.b, &b) {
                 if !a.plain || !b.plain {
+                    let why = "the AS of the session differs from the base";
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Unknown,
+                        why,
+                    );
                     gaps.push(as_gap(&s.a));
                 } else if a.remote != b.asn || b.remote != a.asn {
+                    mark(
+                        &mut changed,
+                        &[&s.a, &s.b],
+                        crate::control::SessionState::Down,
+                        "AS mismatch",
+                    );
                     down.extend([s.a.clone(), s.b.clone()]);
                     continue;
                 }
@@ -1432,11 +1511,24 @@ pub fn build(
             let ends =
                 [&s.a, &s.b].map(|x| (x, state(&x.device, &x.vrf, x.neighbor, false, was_up)));
             if ends.iter().any(|(_, t)| *t == Transport::Down) {
+                mark(
+                    &mut changed,
+                    &[&s.a, &s.b],
+                    crate::control::SessionState::Down,
+                    "no route to the peer",
+                );
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
             for (x, t) in ends {
                 if let Transport::Unknown(why) = t {
+                    let text = format!("session transport not known: {why}");
+                    mark(
+                        &mut changed,
+                        &[x],
+                        crate::control::SessionState::Unknown,
+                        &text,
+                    );
                     gaps.push(unknown(x, &why));
                 }
             }
@@ -1455,13 +1547,36 @@ pub fn build(
                 .and_then(|&i| processes[i].neighbors.get(a))
                 .and_then(|n| n.local_address);
             if local.is_some_and(|l| dead(d, l)) {
+                mark(
+                    &mut changed,
+                    &[&x],
+                    crate::control::SessionState::Down,
+                    "interface down",
+                );
                 down.push(x);
                 continue;
             }
             match state(d, v, *a, true, true) {
                 Transport::Up => {}
-                Transport::Down => down.push(x),
-                Transport::Unknown(why) => gaps.push(unknown(&x, &why)),
+                Transport::Down => {
+                    mark(
+                        &mut changed,
+                        &[&x],
+                        crate::control::SessionState::Down,
+                        "no route to the peer",
+                    );
+                    down.push(x);
+                }
+                Transport::Unknown(why) => {
+                    let text = format!("session transport not known: {why}");
+                    mark(
+                        &mut changed,
+                        &[&x],
+                        crate::control::SessionState::Unknown,
+                        &text,
+                    );
+                    gaps.push(unknown(&x, &why));
+                }
             }
         }
         for x in &down {
@@ -1787,6 +1902,7 @@ pub fn build(
         notes,
         installed,
         refused,
+        changed,
     }
 }
 
