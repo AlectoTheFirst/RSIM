@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use rsim_core::{
-    AddrField, GroupPartition, PacketSet, Prefix, PrefixTable, ReasonCode, RibGuardFlag, SetSpec,
+    AddrField, GroupPartition, PacketSet, Prefix, PrefixTable, ReasonCode, RibGuardFlag,
     SourceSpan, TriePrefixTable,
 };
 
@@ -400,16 +400,7 @@ impl Fib {
                 if !exact {
                     // A whole subtree went to the group: name only routes
                     // that the packets touch.
-                    let arena = g.packets.arena().clone();
-                    routes.retain(|(p, _)| {
-                        let spec = SetSpec {
-                            dst_ip: Some(vec![*p]),
-                            ..SetSpec::default()
-                        };
-                        !PacketSet::from_spec(&arena, &spec)
-                            .intersect(&g.packets)
-                            .is_empty()
-                    });
+                    routes.retain(|(p, _)| g.packets.intersects_prefix(AddrField::Dst, p));
                 }
                 routes.truncate(sample);
                 GroupRoutes {
@@ -439,7 +430,7 @@ impl Fib {
 
 #[cfg(test)]
 mod tests {
-    use rsim_core::{FunctionId, InterfaceId, SetArena};
+    use rsim_core::{FieldValue, FunctionId, InterfaceId, Rewrite, SetArena, SetSpec};
 
     use super::*;
 
@@ -489,6 +480,31 @@ mod tests {
         assert_eq!(groups.len(), 2);
         let total: usize = groups.iter().map(|g| g.count).sum();
         assert!(total >= 4, "{total}");
+    }
+
+    #[test]
+    fn a_whole_subtree_keeps_routes_for_translated_packets() {
+        let f: Fib = [
+            ("10.0.0.0/8", "eth1"),
+            ("10.1.0.0/16", "eth1"),
+            ("10.2.0.0/16", "eth1"),
+            ("10.3.0.0/16", "eth2"),
+        ]
+        .into_iter()
+        .map(|(p, i)| (p.parse().unwrap(), route(i)))
+        .collect();
+        let translated = set("10.0.0.0/8").rewrite(&Rewrite {
+            src_ip: Some(FieldValue::Known("198.51.100.1".parse().unwrap())),
+            dscp: Some(FieldValue::Unknown),
+            ..Rewrite::default()
+        });
+        let (groups, unmatched, uncertain) = f.split(&translated, 5);
+        assert!(unmatched.is_empty() && uncertain.is_empty());
+        assert_eq!(groups.len(), 2);
+        for g in &groups {
+            assert!(!g.sample.is_empty());
+            assert!(!g.spans.is_empty());
+        }
     }
 
     #[test]

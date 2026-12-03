@@ -107,6 +107,7 @@ fn check_node(
 enum Op {
     And,
     Xor,
+    Ite,
     Exists,
     AndExists,
     Rename,
@@ -114,6 +115,123 @@ enum Op {
 }
 
 type Key = (Op, u32, u32, u32);
+
+/// Maximum number of slots in the direct-mapped operation cache (1,048,576 slots).
+const MAX_CACHE_SLOTS: usize = 1 << 20;
+const MIN_CACHE_SLOTS: usize = 1 << 8;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    op: Option<Op>,
+    a: u32,
+    b: u32,
+    c: u32,
+    val: Edge,
+}
+
+impl CacheEntry {
+    const EMPTY: CacheEntry = CacheEntry {
+        op: None,
+        a: 0,
+        b: 0,
+        c: 0,
+        val: Edge::FALSE,
+    };
+
+    fn matches(&self, k: &Key) -> bool {
+        self.op == Some(k.0) && self.a == k.1 && self.b == k.2 && self.c == k.3
+    }
+}
+
+fn cache_hash(k: &Key) -> usize {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (k.0 as u64).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ u64::from(k.1)).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ u64::from(k.2)).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ u64::from(k.3)).wrapping_mul(K);
+    (h ^ (h >> 32)) as usize
+}
+
+/// A deterministic bounded direct-mapped operation cache.
+struct OpCache {
+    entries: Vec<CacheEntry>,
+    occupied: usize,
+}
+
+impl OpCache {
+    fn new() -> Self {
+        OpCache {
+            entries: Vec::new(),
+            occupied: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.occupied
+    }
+
+    fn clear(&mut self) {
+        self.entries.fill(CacheEntry::EMPTY);
+        self.occupied = 0;
+    }
+
+    fn reserve(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let target = count
+            .saturating_mul(2)
+            .next_power_of_two()
+            .clamp(MIN_CACHE_SLOTS, MAX_CACHE_SLOTS);
+        if target > self.entries.len() {
+            self.resize(target);
+        }
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        let old = std::mem::replace(&mut self.entries, vec![CacheEntry::EMPTY; new_len]);
+        let mask = new_len - 1;
+        self.occupied = 0;
+        for e in old {
+            if let Some(op) = e.op {
+                let k = (op, e.a, e.b, e.c);
+                let idx = cache_hash(&k) & mask;
+                if self.entries[idx].op.is_none() {
+                    self.occupied += 1;
+                }
+                self.entries[idx] = e;
+            }
+        }
+    }
+
+    fn get(&self, k: &Key) -> Option<Edge> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let idx = cache_hash(k) & (self.entries.len() - 1);
+        let e = self.entries[idx];
+        e.matches(k).then_some(e.val)
+    }
+
+    fn insert(&mut self, k: Key, val: Edge) {
+        if self.entries.is_empty() {
+            self.entries = vec![CacheEntry::EMPTY; MIN_CACHE_SLOTS];
+        } else if self.occupied * 2 >= self.entries.len() && self.entries.len() < MAX_CACHE_SLOTS {
+            self.resize(self.entries.len() * 2);
+        }
+        let idx = cache_hash(&k) & (self.entries.len() - 1);
+        if self.entries[idx].op.is_none() {
+            self.occupied += 1;
+        }
+        self.entries[idx] = CacheEntry {
+            op: Some(k.0),
+            a: k.1,
+            b: k.2,
+            c: k.3,
+            val,
+        };
+    }
+}
 
 /// The cache key of an operation, and true if the cached result must be
 /// complemented. Commutative operands are in a fixed order, and the
@@ -130,6 +248,7 @@ fn key(op: Op, a: Edge, b: Edge, c: u32) -> (Key, bool) {
             let (x, y) = if x.raw() <= y.raw() { (x, y) } else { (y, x) };
             ((op, x.raw(), y.raw(), 0), neg)
         }
+        Op::Ite => ((op, a.raw(), b.raw(), c), false),
         Op::Exists => ((op, a.raw(), b.raw(), 0), false),
         Op::Rename => ((op, a.regular().raw(), c, 0), a.is_complement()),
         Op::Insert => {
@@ -164,8 +283,10 @@ pub struct Dd {
     offset: u32,
     nodes: Vec<Node>,
     unique: Map<Node, u32>,
-    cache: Map<Key, Edge>,
+    cache: OpCache,
     caches: bool,
+    /// Edges already verified as valid cubes.
+    cubes: Map<Edge, ()>,
     budget: Option<usize>,
     read_only: bool,
     shadow_on: bool,
@@ -197,8 +318,9 @@ impl Dd {
             offset,
             nodes,
             unique: Map::default(),
-            cache: Map::default(),
+            cache: OpCache::new(),
             caches: true,
+            cubes: Map::default(),
             budget,
             read_only: ro,
             shadow_on: true,
@@ -471,6 +593,7 @@ impl Dd {
             self.check_level(l)?;
             acc = self.mk(l, Edge::FALSE, acc)?;
         }
+        self.cubes.insert(acc, ());
         self.post(ShadowOp::Cube(ls), acc)
     }
 
@@ -481,12 +604,14 @@ impl Dd {
         let mut ls = lits.to_vec();
         ls.sort_unstable();
         ls.dedup();
+        for &(l, _) in &ls {
+            self.check_level(l)?;
+        }
         if ls.windows(2).any(|w| w[0].0 == w[1].0) {
             return self.post(ShadowOp::Literals(ls), Edge::FALSE);
         }
         let mut acc = Edge::TRUE;
         for &(l, v) in ls.iter().rev() {
-            self.check_level(l)?;
             acc = if v {
                 self.mk(l, Edge::FALSE, acc)?
             } else {
@@ -608,7 +733,11 @@ impl Dd {
     }
 
     /// Checks that `c` is a conjunction of positive variables.
-    fn check_cube(&self, mut c: Edge) -> Result<(), DdError> {
+    fn check_cube(&mut self, cube: Edge) -> Result<(), DdError> {
+        if cube == Edge::TRUE || self.cubes.contains_key(&cube) {
+            return Ok(());
+        }
+        let mut c = cube;
         while !c.is_constant() {
             let n = self.node(c.index());
             if c.is_complement() || n.lo != Edge::FALSE {
@@ -617,6 +746,7 @@ impl Dd {
             c = n.hi;
         }
         if c == Edge::TRUE {
+            self.cubes.insert(cube, ());
             Ok(())
         } else {
             Err(broken("the cube is false"))
@@ -635,11 +765,12 @@ impl Dd {
             self.check_level(to)?;
             m[from as usize] = to;
         }
-        let mut sorted = m.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if sorted.len() != m.len() {
-            return Err(broken("the level map is not injective"));
+        let mut seen = vec![false; self.levels as usize];
+        for &t in &m {
+            if seen[t as usize] {
+                return Err(broken("the level map is not injective"));
+            }
+            seen[t as usize] = true;
         }
         let mut high = 0;
         let far = m.iter().any(|&t| {
@@ -741,13 +872,13 @@ impl Dd {
                 if leaves.len() > MAX_LEAVES {
                     self.rename_rec(f, map)?
                 } else {
+                    let inds = self.indicators(f, cut, &leaves)?;
                     let mut acc = Edge::FALSE;
-                    for g in leaves {
-                        if g == Edge::FALSE {
+                    for (g, ind) in leaves.into_iter().zip(inds) {
+                        if g == Edge::FALSE || ind == Edge::FALSE {
                             continue;
                         }
-                        let c = self.indicator(f, cut, g)?;
-                        let c = self.rename_rec(c, map)?;
+                        let c = self.rename_rec(ind, map)?;
                         let g = self.cut_rec(g, map, &cuts[i + 1..], memo)?;
                         let part = self.and_rec(c, g)?;
                         acc = self.or_rec(acc, part)?;
@@ -804,15 +935,25 @@ impl Dd {
         out
     }
 
-    /// The function of the levels above `cut` that is true where the path
-    /// of `f` reaches the edge `leaf` at or below `cut`.
-    fn indicator(&mut self, f: Edge, cut: u32, leaf: Edge) -> Result<Edge, DdError> {
-        let mut done: Map<Edge, Edge> = Map::default();
+    /// For each leaf of `leaves`, the function of the levels above `cut` that
+    /// is true where the path of `f` reaches that leaf, computed in one pass.
+    fn indicators(&mut self, f: Edge, cut: u32, leaves: &[Edge]) -> Result<Vec<Edge>, DdError> {
+        let mut leaf_idx: Map<Edge, usize> = Map::default();
+        for (i, &g) in leaves.iter().enumerate() {
+            if g != Edge::FALSE {
+                leaf_idx.insert(g, i);
+            }
+        }
+        let mut done: Map<Edge, Vec<(usize, Edge)>> = Map::default();
         let mut stack = vec![f];
         while let Some(&e) = stack.last() {
             let l = self.level(e);
             if l >= cut {
-                done.insert(e, if e == leaf { Edge::TRUE } else { Edge::FALSE });
+                let entry = match leaf_idx.get(&e) {
+                    Some(&idx) => vec![(idx, Edge::TRUE)],
+                    None => Vec::new(),
+                };
+                done.insert(e, entry);
                 stack.pop();
                 continue;
             }
@@ -821,23 +962,57 @@ impl Dd {
                 continue;
             }
             let (lo, hi) = self.cofactors(e, l);
-            match (done.get(&lo), done.get(&hi)) {
-                (Some(&a), Some(&b)) => {
-                    let r = self.mk(l, a, b)?;
-                    done.insert(e, r);
-                    stack.pop();
+            let has_lo = done.contains_key(&lo);
+            let has_hi = done.contains_key(&hi);
+            if has_lo && has_hi {
+                let a = done[&lo].clone();
+                let b = done[&hi].clone();
+                let mut merged = Vec::with_capacity(a.len().max(b.len()));
+                let (mut ia, mut ib) = (0, 0);
+                while ia < a.len() || ib < b.len() {
+                    let (idx, le, he) = match (a.get(ia), b.get(ib)) {
+                        (Some(&(ka, va)), Some(&(kb, vb))) if ka == kb => {
+                            ia += 1;
+                            ib += 1;
+                            (ka, va, vb)
+                        }
+                        (Some(&(ka, va)), Some(&(kb, _))) if ka < kb => {
+                            ia += 1;
+                            (ka, va, Edge::FALSE)
+                        }
+                        (Some(&(ka, va)), None) => {
+                            ia += 1;
+                            (ka, va, Edge::FALSE)
+                        }
+                        (_, Some(&(kb, vb))) => {
+                            ib += 1;
+                            (kb, Edge::FALSE, vb)
+                        }
+                        (None, None) => break,
+                    };
+                    let r = self.mk(l, le, he)?;
+                    if r != Edge::FALSE {
+                        merged.push((idx, r));
+                    }
                 }
-                (a, b) => {
-                    if b.is_none() {
-                        stack.push(hi);
-                    }
-                    if a.is_none() {
-                        stack.push(lo);
-                    }
+                done.insert(e, merged);
+                stack.pop();
+            } else {
+                if !has_hi {
+                    stack.push(hi);
+                }
+                if !has_lo {
+                    stack.push(lo);
                 }
             }
         }
-        Ok(done[&f])
+        let mut out = vec![Edge::FALSE; leaves.len()];
+        if let Some(entries) = done.get(&f) {
+            for &(idx, r) in entries {
+                out[idx] = r;
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------ evaluator
@@ -851,9 +1026,7 @@ impl Dd {
     }
 
     fn ite_rec(&mut self, f: Edge, g: Edge, h: Edge) -> Result<Edge, DdError> {
-        let x = self.and_rec(f, g)?;
-        let y = self.and_rec(f.not(), h)?;
-        self.or_rec(x, y)
+        self.run(Call::Ite(f, g, h))
     }
 
     fn xor_rec(&mut self, a: Edge, b: Edge) -> Result<Edge, DdError> {
@@ -1018,6 +1191,82 @@ impl Dd {
                     tasks.push(Task::Call(Call::Xor(a0, b0)));
                 }
             }
+            Call::Ite(mut f, mut g, mut h) => {
+                if f == Edge::TRUE {
+                    vals.push(g);
+                    return Ok(());
+                }
+                if f == Edge::FALSE {
+                    vals.push(h);
+                    return Ok(());
+                }
+                if f == g {
+                    g = Edge::TRUE;
+                } else if f == g.not() {
+                    g = Edge::FALSE;
+                }
+                if f == h {
+                    h = Edge::FALSE;
+                } else if f == h.not() {
+                    h = Edge::TRUE;
+                }
+                if g == h {
+                    vals.push(g);
+                    return Ok(());
+                }
+                if g == Edge::TRUE && h == Edge::FALSE {
+                    vals.push(f);
+                    return Ok(());
+                }
+                if g == Edge::FALSE && h == Edge::TRUE {
+                    vals.push(f.not());
+                    return Ok(());
+                }
+                if h == Edge::FALSE {
+                    tasks.push(Task::Call(Call::And(f, g)));
+                    return Ok(());
+                }
+                if g == Edge::FALSE {
+                    tasks.push(Task::Call(Call::And(f.not(), h)));
+                    return Ok(());
+                }
+                if g == Edge::TRUE {
+                    tasks.push(Task::Not);
+                    tasks.push(Task::Call(Call::And(f.not(), h.not())));
+                    return Ok(());
+                }
+                if h == Edge::TRUE {
+                    tasks.push(Task::Not);
+                    tasks.push(Task::Call(Call::And(f, g.not())));
+                    return Ok(());
+                }
+                if f.is_complement() {
+                    f = f.regular();
+                    std::mem::swap(&mut g, &mut h);
+                }
+                let neg = g.is_complement();
+                if neg {
+                    g = g.not();
+                    h = h.not();
+                }
+                let (key, _) = key(Op::Ite, f, g, h.raw());
+                if let Some(r) = self.cached(&key, neg) {
+                    vals.push(r);
+                    return Ok(());
+                }
+                let top = self.level(f).min(self.level(g)).min(self.level(h));
+                let (f0, f1) = self.cofactors(f, top);
+                let (g0, g1) = self.cofactors(g, top);
+                let (h0, h1) = self.cofactors(h, top);
+                let done = Done {
+                    key,
+                    neg,
+                    regular: true,
+                };
+                tasks.push(Task::Node { level: top, done });
+                tasks.push(Task::Call(Call::Ite(f1, g1, h1)));
+                tasks.push(Task::Call(Call::Ite(f0, g0, h0)));
+            }
             Call::Exists(f, cube) => {
                 if f.is_constant() {
                     vals.push(f);
@@ -1171,6 +1420,114 @@ impl Dd {
         Ok(e == Edge::TRUE)
     }
 
+    /// True if every assignment that makes `f` true also satisfies every
+    /// literal in `lits`. Allocates no diagram nodes.
+    pub fn all_satisfy_lits(&self, f: Edge, lits: &[(u32, bool)]) -> Result<bool, DdError> {
+        self.check_edges(&[f])?;
+        let mut ls = lits.to_vec();
+        ls.sort_unstable();
+        ls.dedup();
+        for &(l, _) in &ls {
+            self.check_level(l)?;
+        }
+        if f == Edge::FALSE {
+            return Ok(true);
+        }
+        if ls.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok(false);
+        }
+        if ls.is_empty() {
+            return Ok(true);
+        }
+        let mut seen: Map<Edge, ()> = Map::default();
+        let mut stack: Vec<(Edge, usize)> = vec![(f, 0)];
+        while let Some((e, ci)) = stack.pop() {
+            if ci == ls.len() {
+                continue;
+            }
+            if e == Edge::TRUE {
+                return Ok(false);
+            }
+            let top = self.level(e);
+            if top > ls[ci].0 {
+                return Ok(false);
+            }
+            if top == ls[ci].0 {
+                let (lo, hi) = self.cofactors(e, top);
+                let (good, bad) = if ls[ci].1 { (hi, lo) } else { (lo, hi) };
+                if bad != Edge::FALSE {
+                    return Ok(false);
+                }
+                if good != Edge::FALSE {
+                    stack.push((good, ci + 1));
+                }
+            } else {
+                if seen.insert(e, ()).is_some() {
+                    continue;
+                }
+                let (lo, hi) = self.cofactors(e, top);
+                if hi != Edge::FALSE {
+                    stack.push((hi, ci));
+                }
+                if lo != Edge::FALSE {
+                    stack.push((lo, ci));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// True if at least one assignment that makes `f` true also satisfies
+    /// every literal in `lits`. Allocates no diagram nodes.
+    pub fn any_satisfies_lits(&self, f: Edge, lits: &[(u32, bool)]) -> Result<bool, DdError> {
+        self.check_edges(&[f])?;
+        let mut ls = lits.to_vec();
+        ls.sort_unstable();
+        ls.dedup();
+        for &(l, _) in &ls {
+            self.check_level(l)?;
+        }
+        if f == Edge::FALSE || ls.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Ok(false);
+        }
+        if ls.is_empty() {
+            return Ok(true);
+        }
+        let mut seen: Map<Edge, ()> = Map::default();
+        let mut stack: Vec<(Edge, usize)> = vec![(f, 0)];
+        while let Some((e, mut ci)) = stack.pop() {
+            if e == Edge::FALSE {
+                continue;
+            }
+            let top = self.level(e);
+            while ci < ls.len() && ls[ci].0 < top {
+                ci += 1;
+            }
+            if ci == ls.len() || e == Edge::TRUE {
+                return Ok(true);
+            }
+            if top == ls[ci].0 {
+                let (lo, hi) = self.cofactors(e, top);
+                let next = if ls[ci].1 { hi } else { lo };
+                if next != Edge::FALSE {
+                    stack.push((next, ci + 1));
+                }
+            } else {
+                if seen.insert(e, ()).is_some() {
+                    continue;
+                }
+                let (lo, hi) = self.cofactors(e, top);
+                if hi != Edge::FALSE {
+                    stack.push((hi, ci));
+                }
+                if lo != Edge::FALSE {
+                    stack.push((lo, ci));
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// One assignment that makes `f` true, as the levels on one path and
     /// their values. At each node, the 0 child comes first. Levels that are
     /// not in the list can have each value. A false `f` gives `None`.
@@ -1263,6 +1620,7 @@ impl Dd {
 enum Call {
     And(Edge, Edge),
     Xor(Edge, Edge),
+    Ite(Edge, Edge, Edge),
     Exists(Edge, Edge),
     AndExists(Edge, Edge, Edge),
     Rename(Edge, MapId),

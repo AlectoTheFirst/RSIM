@@ -38,7 +38,13 @@ fn bench(c: &mut Criterion) {
         "mini-enterprise guest->dns forward+reply, unstated defaults (42 steps)",
         |b| b.iter(|| black_box(ex.run(&query(&mini, black_box(&stated), true)).unwrap())),
     );
-    let ex_checked = Executor::new(&mini);
+    let ex_checked = Executor::with_options(
+        &mini,
+        ExecOptions {
+            check_contract: true,
+            ..ExecOptions::default()
+        },
+    );
     c.bench_function(
         "mini-enterprise guest->dns forward+reply, contract checks on",
         |b| b.iter(|| black_box(ex_checked.run(&query(&mini, black_box(&h), true)).unwrap())),

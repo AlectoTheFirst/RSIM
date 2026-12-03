@@ -418,6 +418,100 @@ enum Forward {
 
 fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, usize) {
     let n = g.vars.len();
+    let parts = components(g, &vec![None; n]);
+    if parts.len() <= 1 {
+        return forward_full(g, gi, events);
+    }
+    let mut max_rounds = 0usize;
+    let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
+    let mut first_cycle: Option<(usize, Vec<Vec<BestPath>>)> = None;
+    for part in &parts {
+        let m = part.len();
+        let mut pos_of = vec![usize::MAX; n];
+        for (idx, &v) in part.iter().enumerate() {
+            pos_of[v] = idx;
+        }
+        let step_part = |s: &[BestPath]| -> Vec<BestPath> {
+            let get = |w: usize| Some(s[pos_of[w]].clone());
+            part.iter()
+                .map(|&v| {
+                    let cands = g.candidates(v, &get).expect("component is closed");
+                    g.choose(v, &cands).pick()
+                })
+                .collect()
+        };
+        let x0 = vec![BestPath::None; m];
+        let mut rounds = 0usize;
+        let mut step = |s: &[BestPath]| {
+            let next = step_part(s);
+            rounds += 1;
+            let entry = round_changed.entry(rounds).or_default();
+            for (idx, &v) in part.iter().enumerate() {
+                if s[idx] != next[idx] {
+                    entry.insert(route_at(g, v));
+                }
+            }
+            next
+        };
+        let mut power = 1usize;
+        let mut lam = 1usize;
+        let mut tortoise = x0.clone();
+        let mut hare = step(&x0);
+        while tortoise != hare {
+            if power == lam {
+                tortoise = hare.clone();
+                power *= 2;
+                lam = 0;
+            }
+            hare = step(&hare);
+            lam += 1;
+        }
+        max_rounds = max_rounds.max(rounds);
+        if lam > 1 && first_cycle.is_none() {
+            let mut t = x0.clone();
+            let mut h = x0;
+            for _ in 0..lam {
+                h = step_part(&h);
+            }
+            let mut mu = 0usize;
+            while t != h {
+                t = step_part(&t);
+                h = step_part(&h);
+                mu += 1;
+            }
+            let mut states = Vec::with_capacity(lam);
+            for _ in 0..lam {
+                let mut full = vec![BestPath::None; n];
+                for (idx, &v) in part.iter().enumerate() {
+                    full[v] = t[idx].clone();
+                }
+                states.push(full);
+                t = step_part(&t);
+            }
+            first_cycle = Some((mu, states));
+        }
+    }
+    for (round, changed) in round_changed {
+        events.push(Event::Round {
+            group: gi,
+            round,
+            changed: changed.into_iter().collect(),
+        });
+    }
+    match first_cycle {
+        Some((first_round, states)) => (
+            Forward::Cycle {
+                first_round,
+                states,
+            },
+            max_rounds,
+        ),
+        None => (Forward::Fixed, max_rounds),
+    }
+}
+
+fn forward_full(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, usize) {
+    let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
     let mut rounds = 0;
     let mut step = |s: &[BestPath], events: &mut Vec<Event>| {
@@ -549,12 +643,47 @@ fn possible(
     if g.has_aggregate[v] {
         let cs = &g.contributors[v];
         let dep = cs.iter().copied().find(|&c| fixed[c].is_none());
+        let (p, k) = g.at(v);
+        let as_set = p
+            .aggregates
+            .iter()
+            .find(|a| a.key == k)
+            .is_some_and(|a| a.as_set);
         let lists: Vec<Vec<BestPath>> = cs.iter().map(|&c| values(c)).collect();
-        let mut seen = BTreeSet::new();
-        for combo in product(&lists) {
-            let o = g.aggregate(v, &combo);
-            if seen.insert(o.clone()) {
-                push(dep, Source::Aggregate, o);
+        if !as_set {
+            // Without `as_set`, `aggregate_offer` depends only on whether any
+            // contributor has a `Path` or an `Unknown`, never on their product.
+            let mut seen = BTreeSet::new();
+            let has_definite_path = lists
+                .iter()
+                .any(|l| !l.is_empty() && l.iter().all(|b| matches!(b, BestPath::Path(_))));
+            if let Some(sample_path) = lists
+                .iter()
+                .flat_map(|l| l.iter())
+                .find(|b| matches!(b, BestPath::Path(_)))
+            {
+                let o = g.aggregate(v, std::slice::from_ref(sample_path));
+                if seen.insert(o.clone()) {
+                    push(dep, Source::Aggregate, o);
+                }
+            }
+            if !has_definite_path {
+                for b in lists.iter().flat_map(|l| l.iter()) {
+                    if matches!(b, BestPath::Unknown(_)) {
+                        let o = g.aggregate(v, std::slice::from_ref(b));
+                        if seen.insert(o.clone()) {
+                            push(dep, Source::Aggregate, o);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            for combo in product(&lists) {
+                let o = g.aggregate(v, &combo);
+                if seen.insert(o.clone()) {
+                    push(dep, Source::Aggregate, o);
+                }
             }
         }
     }
@@ -1305,7 +1434,7 @@ fn search(
         domains: &'w [Vec<Assign>],
         silent: &'w BTreeSet<(usize, Source)>,
         distinct: Vec<Vec<BestPath>>,
-        keys: Vec<OutcomeKey>,
+        keys: BTreeSet<OutcomeKey>,
         steps: usize,
         limit: usize,
         limited: bool,
@@ -1342,8 +1471,7 @@ fn search(
                     {
                         let all = outcome(g, &p).0;
                         let key: Vec<_> = self.free.iter().map(|&v| all[v].clone()).collect();
-                        if !self.keys.contains(&key) {
-                            self.keys.push(key);
+                        if self.keys.insert(key) {
                             self.distinct.push(p);
                         }
                     }
@@ -1366,7 +1494,7 @@ fn search(
         domains: &domains,
         silent: &silent,
         distinct: Vec::new(),
-        keys: Vec::new(),
+        keys: BTreeSet::new(),
         steps: 0,
         limit,
         limited: false,
@@ -1679,12 +1807,11 @@ fn run_group(
                 }
                 all = next;
             }
-            let mut seen: Vec<OutcomeKey> = Vec::new();
+            let mut seen: BTreeSet<OutcomeKey> = BTreeSet::new();
             let mut outcomes = Vec::new();
             for a in &all {
                 let (k, routes) = outcome(&g, a);
-                if !seen.contains(&k) {
-                    seen.push(k);
+                if seen.insert(k) {
                     outcomes.push(Outcome { routes });
                 }
             }

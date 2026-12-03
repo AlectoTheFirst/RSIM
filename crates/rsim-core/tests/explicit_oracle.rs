@@ -353,17 +353,53 @@ proptest! {
         let ar = arena();
         let ea = explicit(&a);
         let s = set(&ar, &ea).rewrite(&rw);
-        // The reply header has unstated fields, and they have all values. A
-        // header with 2 unknown addresses does not record the address
-        // family, so the explicit model cannot state it.
-        let mut want = s.empty();
+        let mut want_cur = s.empty();
         for p in &ea {
             let mut c = p.current.clone();
             rw.apply_to(&mut c);
             prop_assume!(c.src_ip != FieldValue::Unknown || c.dst_ip != FieldValue::Unknown);
-            want = want.union(&PacketSet::single(&ar, &c.reply()));
+            want_cur = want_cur.union(&PacketSet::single(&ar, &c.reply()));
         }
-        prop_assert_eq!(s.reply(), want);
+        let r = s.reply();
+        prop_assert_eq!(
+            r.project(&rsim_core::HEADER_FIELDS),
+            want_cur.project(&rsim_core::HEADER_FIELDS)
+        );
+        for p in &ea {
+            let mut c = p.current.clone();
+            rw.apply_to(&mut c);
+            let mut rep = c.reply();
+            rep.dscp = FieldValue::Known(0);
+            rep.ecn = FieldValue::Known(0);
+            if rep.tcp_flags.is_unstated() {
+                rep.tcp_flags = FieldValue::Known(0x10);
+            }
+            if rep.icmp_type.is_unstated() {
+                rep.icmp_type = FieldValue::Known(0);
+            }
+            if rep.icmp_code.is_unstated() {
+                rep.icmp_code = FieldValue::Known(0);
+            }
+            let mut orig = p.original.clone();
+            std::mem::swap(&mut orig.src_ip, &mut orig.dst_ip);
+            std::mem::swap(&mut orig.src_port, &mut orig.dst_port);
+            std::mem::swap(&mut orig.src_mac, &mut orig.dst_mac);
+            orig.dscp = rep.dscp;
+            orig.ecn = rep.ecn;
+            if orig.tcp_flags.is_present() && rep.tcp_flags.is_present() {
+                orig.tcp_flags = rep.tcp_flags;
+            }
+            if orig.icmp_type.is_present() && rep.icmp_type.is_present() {
+                orig.icmp_type = rep.icmp_type;
+                orig.icmp_code = rep.icmp_code;
+            }
+            let pair = PacketPair {
+                original: orig,
+                current: rep,
+            };
+            prop_assert!(r.contains(&pair));
+        }
+        prop_assert!(r.has_free_levels() && r.has_valid_tags());
     }
 
     #[test]
@@ -494,6 +530,48 @@ fn an_unknown_port_matches_its_own_session_and_is_uncertain_against_a_known_port
         .with_dst_port(5000);
     let r = PacketSet::single(&ar, &other).session_lookup(&rel, SessionDirection::Reply);
     assert!(r.matched.is_empty() && r.uncertain.is_empty());
+    // A reply from a different known source port does not match when only the
+    // destination port is unknown.
+    let wrong_sport = Header::request(ip("192.0.2.9"), ip("10.0.0.2"), PROTO_UDP)
+        .with_src_port(80)
+        .with_dst_port(5000);
+    let r = PacketSet::single(&ar, &wrong_sport).session_lookup(&rel, SessionDirection::Reply);
+    assert!(r.matched.is_empty() && r.uncertain.is_empty());
+    // A reply with an unknown source IP is uncertain, not unmatched.
+    let mut unk_ip = known;
+    unk_ip.src_ip = FieldValue::Unknown;
+    let r = PacketSet::single(&ar, &unk_ip).session_lookup(&rel, SessionDirection::Reply);
+    assert!(r.matched.is_empty() && !r.uncertain.is_empty() && r.unmatched.is_empty());
+}
+
+#[test]
+fn a_correlated_session_binding_restores_many_to_one_snat_replies() {
+    let ar = arena();
+    let h1 = Header::request(ip("10.0.0.1"), ip("192.0.2.9"), PROTO_UDP)
+        .with_src_port(40000)
+        .with_dst_port(53);
+    let h2 = Header::request(ip("10.0.0.2"), ip("192.0.2.9"), PROTO_UDP)
+        .with_src_port(40001)
+        .with_dst_port(53);
+    let lookup = PacketSet::single(&ar, &h1).union(&PacketSet::single(&ar, &h2));
+    let commit = lookup.rewrite(&Rewrite {
+        src_ip: Some(FieldValue::Known(ip("198.51.100.1"))),
+        src_port: Some(FieldValue::Unknown),
+        ..Rewrite::default()
+    });
+    let (entry_flow, commit_flow) = lookup.session_binding(&commit);
+    assert_ne!(entry_flow, commit_flow);
+    let reply = commit.reply();
+    let r = reply.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
+    assert!(r.uncertain.is_empty() && r.ambiguous.is_empty() && r.unmatched.is_empty());
+    assert!(
+        r.matched
+            .intersects_prefix(AddrField::Dst, &"10.0.0.1/32".parse().unwrap())
+    );
+    assert!(
+        r.matched
+            .intersects_prefix(AddrField::Dst, &"10.0.0.2/32".parse().unwrap())
+    );
 }
 
 #[test]
@@ -973,16 +1051,19 @@ proptest! {
     fn the_reply_of_an_encapsulated_pair_is_the_reply_of_its_outer_header(ea in pairs()) {
         let ar = arena();
         let s = set(&ar, &ea);
-        let mut want = s.empty();
+        let mut want_cur = s.empty();
         for p in &ea {
             // A reply with 2 unknown addresses does not record the address
             // family, so the explicit model cannot state it.
             let r = p.current.reply();
             prop_assume!(r.src_ip != FieldValue::Unknown || r.dst_ip != FieldValue::Unknown);
-            want = want.union(&PacketSet::single(&ar, &r));
+            want_cur = want_cur.union(&PacketSet::single(&ar, &r));
         }
         let r = s.reply();
-        prop_assert_eq!(&r, &want);
+        prop_assert_eq!(
+            r.project(&rsim_core::HEADER_FIELDS),
+            want_cur.project(&rsim_core::HEADER_FIELDS)
+        );
         prop_assert!(r.has_free_levels() && r.has_valid_tags());
     }
 

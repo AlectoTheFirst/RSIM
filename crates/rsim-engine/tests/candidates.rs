@@ -1,8 +1,10 @@
 //! The summary over the candidates of a selection that is not collected.
 
+use std::collections::BTreeSet;
+
 use rsim_core::{Destination, DeviceId, FunctionId, Reason, ReasonCode, Verdict, VerdictKind};
 use rsim_engine::Summary;
-use rsim_engine::answer::{combine_candidates, combine_paths};
+use rsim_engine::answer::{combine_candidates, combine_flood, combine_paths};
 
 fn select() -> FunctionId {
     FunctionId::new("edge1/sdwan/select/0/hub1")
@@ -46,7 +48,8 @@ fn candidates_with_different_kinds_of_result_give_unknown() {
 
 #[test]
 fn a_candidate_that_depends_on_its_path_gives_unknown() {
-    let s = [deliver("hub1"), Summary::DependsOnPath];
+    let dep = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
+    let s = [deliver("hub1"), dep];
     assert_eq!(
         combine_candidates(&select(), &s).kind(),
         Some(VerdictKind::Unknown)
@@ -54,7 +57,46 @@ fn a_candidate_that_depends_on_its_path_gives_unknown() {
 }
 
 #[test]
+fn candidates_with_different_depends_on_path_kinds_give_unknown() {
+    let a = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
+    let b = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Exit, VerdictKind::Unknown]));
+    assert_eq!(
+        combine_candidates(&select(), &[a, b]).kind(),
+        Some(VerdictKind::Unknown)
+    );
+}
+
+#[test]
 fn the_paths_of_a_forwarding_choice_keep_their_rule() {
     let s = [deliver("hub1"), denied("rule 10")];
-    assert_eq!(combine_paths(&s), Summary::DependsOnPath);
+    assert_eq!(
+        combine_paths(&s),
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]))
+    );
+}
+
+#[test]
+fn flood_unknown_and_deliver_capable_ecmp_outrank_exit() {
+    let exit = Summary::Same(Verdict::Exit(rsim_core::ExitPoint {
+        device: DeviceId::new("edge1"),
+        interface: rsim_core::InterfaceId::new("eth0"),
+    }));
+    let unk = Summary::Same(Verdict::Unknown(Reason::new(
+        ReasonCode::NotCollected,
+        "mac table not collected",
+    )));
+    assert_eq!(
+        combine_flood(&[exit.clone(), unk]).kind(),
+        Some(VerdictKind::Unknown)
+    );
+
+    let ecmp_del =
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
+    assert_eq!(
+        combine_flood(&[exit.clone(), ecmp_del]),
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Exit]))
+    );
+
+    let ecmp_exit = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Exit, VerdictKind::Drop]));
+    assert_eq!(combine_flood(&[exit.clone(), ecmp_exit]), exit);
 }

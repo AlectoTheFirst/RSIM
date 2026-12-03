@@ -91,7 +91,7 @@ pub struct ExecOptions {
 impl Default for ExecOptions {
     fn default() -> Self {
         ExecOptions {
-            check_contract: true,
+            check_contract: cfg!(debug_assertions),
             max_steps: 10_000,
             node_budget: Some(1_000_000),
             max_runs: 256,

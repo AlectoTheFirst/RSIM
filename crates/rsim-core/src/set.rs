@@ -27,8 +27,32 @@ pub struct SetBase {
     /// The cube of the inner levels of the header bits below the
     /// encapsulation fields.
     pub(crate) inner_cube: Edge,
+    /// The cube of all current levels and inner header levels.
+    pub(crate) cur_inner_cube: Edge,
     /// The original bank equals the current bank on the flow bits.
     pub(crate) eq_flow: Edge,
+    /// The current bank equals the work bank on the flow bits.
+    pub(crate) eq_cw_flow: Edge,
+    /// The cube of the flow bits on the current bank.
+    pub(crate) cur_flow_cube: Edge,
+    /// The cube of the flow bits on the work bank.
+    pub(crate) work_flow_cube: Edge,
+    /// The cube of the flow bits on the current and work banks.
+    pub(crate) cur_work_flow_cube: Edge,
+    /// The cube of the non-flow current bits and inner header levels.
+    pub(crate) non_flow_cur_inner_cube: Edge,
+    /// The cube of the reply-varied bits on the original bank.
+    pub(crate) orig_reply_varied_cube: Edge,
+    /// Cubes and original-to-current equalities for reply-varied field groups.
+    pub(crate) orig_dscp_ecn_cube: Edge,
+    pub(crate) eq_dscp_ecn: Edge,
+    pub(crate) orig_tcp_cube: Edge,
+    pub(crate) eq_tcp: Edge,
+    pub(crate) orig_icmp_cube: Edge,
+    pub(crate) eq_icmp: Edge,
+    /// Precomputed `Original == bank` value-bit relations for description fields,
+    /// keyed by `(field.start, bank)`.
+    pub(crate) eq_orig_field: BTreeMap<(u32, Bank), Edge>,
     pub(crate) definite: BTreeMap<Match, Edge>,
     pub(crate) upper: BTreeMap<Match, Edge>,
     /// The largest table sizes of the run arenas on this base so far.
@@ -65,9 +89,103 @@ impl SetBase {
         let cur_cube = b.dd.cube(&cur)?;
         let inner: Vec<u32> = bits::header_bits().map(|x| level(x, Bank::Inner)).collect();
         let inner_cube = b.dd.cube(&inner)?;
+        let cur_inner_cube = b.dd.and(cur_cube, inner_cube)?;
+        let flow = bits::flow_bits();
         let mut eq_flow = Edge::TRUE;
-        for x in bits::flow_bits().into_iter().rev() {
+        let mut eq_cw_flow = Edge::TRUE;
+        for &x in flow.iter().rev() {
             eq_flow = b.eq_bit(x, Bank::Original, Bank::Current, eq_flow)?;
+            eq_cw_flow = b.eq_bit(x, Bank::Current, Bank::Work, eq_cw_flow)?;
+        }
+        let cur_flow: Vec<u32> = flow.iter().map(|&x| level(x, Bank::Current)).collect();
+        let cur_flow_cube = b.dd.cube(&cur_flow)?;
+        let work_flow: Vec<u32> = flow.iter().map(|&x| level(x, Bank::Work)).collect();
+        let work_flow_cube = b.dd.cube(&work_flow)?;
+        let cur_work_flow_cube = b.dd.and(cur_flow_cube, work_flow_cube)?;
+        let non_flow_cur: Vec<u32> = (0..bits::BITS)
+            .filter(|x| !flow.contains(x))
+            .map(|x| level(x, Bank::Current))
+            .collect();
+        let non_flow_cur_cube = b.dd.cube(&non_flow_cur)?;
+        let non_flow_cur_inner_cube = b.dd.and(non_flow_cur_cube, inner_cube)?;
+        let reply_varied = bits::reply_varied_bits();
+        let orig_reply_varied: Vec<u32> = reply_varied
+            .iter()
+            .map(|&x| level(x, Bank::Original))
+            .collect();
+        let orig_reply_varied_cube = b.dd.cube(&orig_reply_varied)?;
+        let mut dscp_ecn_bits: Vec<u32> = bits::DSCP
+            .value_bits()
+            .chain(bits::ECN.value_bits())
+            .collect();
+        dscp_ecn_bits.extend([bits::U_DSCP, bits::U_ECN]);
+        dscp_ecn_bits.sort_unstable();
+        let orig_dscp_ecn: Vec<u32> = dscp_ecn_bits
+            .iter()
+            .map(|&x| level(x, Bank::Original))
+            .collect();
+        let orig_dscp_ecn_cube = b.dd.cube(&orig_dscp_ecn)?;
+        let mut eq_dscp_ecn = Edge::TRUE;
+        for &x in dscp_ecn_bits.iter().rev() {
+            eq_dscp_ecn = b.eq_bit(x, Bank::Original, Bank::Current, eq_dscp_ecn)?;
+        }
+        let tcp_bits: Vec<u32> = bits::TCP_FLAGS.value_bits().collect();
+        let orig_tcp: Vec<u32> = tcp_bits.iter().map(|&x| level(x, Bank::Original)).collect();
+        let orig_tcp_cube = b.dd.cube(&orig_tcp)?;
+        let mut eq_tcp = Edge::TRUE;
+        for &x in tcp_bits.iter().rev() {
+            eq_tcp = b.eq_bit(x, Bank::Original, Bank::Current, eq_tcp)?;
+        }
+        let icmp_bits: Vec<u32> = bits::ICMP_TYPE
+            .value_bits()
+            .chain(bits::ICMP_CODE.value_bits())
+            .collect();
+        let orig_icmp: Vec<u32> = icmp_bits
+            .iter()
+            .map(|&x| level(x, Bank::Original))
+            .collect();
+        let orig_icmp_cube = b.dd.cube(&orig_icmp)?;
+        let mut eq_icmp = Edge::TRUE;
+        for &x in icmp_bits.iter().rev() {
+            eq_icmp = b.eq_bit(x, Bank::Original, Bank::Current, eq_icmp)?;
+        }
+        let mut eq_orig_field = BTreeMap::new();
+        for f in [
+            bits::PROTOCOL,
+            bits::DST_IP,
+            bits::SRC_IP,
+            bits::DST_PORT,
+            bits::SRC_PORT,
+            bits::TCP_FLAGS,
+            bits::ICMP_TYPE,
+            bits::ICMP_CODE,
+            bits::DSCP,
+            bits::ECN,
+            bits::FRAGMENT,
+            bits::VLAN,
+            bits::INNER_VLAN,
+            bits::L2_PRIORITY,
+            bits::INNER_L2_PRIORITY,
+            bits::VLAN_TPID,
+            bits::INNER_VLAN_TPID,
+            bits::DST_MAC,
+            bits::SRC_MAC,
+            bits::MPLS_TC,
+            bits::ENCAP_SRC,
+            bits::ENCAP_DST,
+            bits::ENCAP_VNI,
+            bits::ENCAP_LABEL,
+        ] {
+            for bank in [Bank::Current, Bank::Inner] {
+                if bank == Bank::Inner && !bits::header_bits().contains(&f.start) {
+                    continue;
+                }
+                let mut eq_f = Edge::TRUE;
+                for x in f.value_bits().rev() {
+                    eq_f = b.eq_bit(x, Bank::Original, bank, eq_f)?;
+                }
+                eq_orig_field.insert((f.start, bank), eq_f);
+            }
         }
         let mut definite = BTreeMap::new();
         let mut upper = BTreeMap::new();
@@ -88,7 +206,21 @@ impl SetBase {
             orig_cube,
             cur_cube,
             inner_cube,
+            cur_inner_cube,
             eq_flow,
+            eq_cw_flow,
+            cur_flow_cube,
+            work_flow_cube,
+            cur_work_flow_cube,
+            non_flow_cur_inner_cube,
+            orig_reply_varied_cube,
+            orig_dscp_ecn_cube,
+            eq_dscp_ecn,
+            orig_tcp_cube,
+            eq_tcp,
+            orig_icmp_cube,
+            eq_icmp,
+            eq_orig_field,
             definite,
             upper,
             room: Room::default(),
@@ -118,8 +250,8 @@ pub(crate) enum MapKind {
     /// A flow relation in the reverse direction: source and destination
     /// swap, and the two banks swap.
     ReverseFlow,
-    /// The source and destination fields of the current bank swap.
-    ReplySwap,
+    /// The source and destination fields of both the original and current banks swap.
+    ReplySwapBoth,
     /// The current and the inner levels of the header bits below the
     /// encapsulation fields swap.
     CurrentInner,
@@ -372,11 +504,12 @@ impl Ops<'_> {
                     })
                     .collect()
             }
-            MapKind::ReplySwap => bits::swap_pairs()
+            MapKind::ReplySwapBoth => bits::swap_pairs()
                 .into_iter()
                 .flat_map(|(a, b)| {
-                    let (a, b) = (level(a, Bank::Current), level(b, Bank::Current));
-                    [(a, b), (b, a)]
+                    let (ao, bo) = (level(a, Bank::Original), level(b, Bank::Original));
+                    let (ac, bc) = (level(a, Bank::Current), level(b, Bank::Current));
+                    [(ao, bo), (bo, ao), (ac, bc), (bc, ac)]
                 })
                 .collect(),
         };
@@ -566,16 +699,51 @@ impl Builder<'_> {
         ];
         for (f, c) in conds {
             let Some(c) = c else { continue };
-            let mut e = match f.unknown {
-                Some(u) => {
-                    let uv = self.var(u, bank)?;
-                    if upper {
-                        self.dd.or(uv, c)?
-                    } else {
-                        self.dd.and(uv.not(), c)?
-                    }
+            if c == Edge::FALSE {
+                return Ok(Edge::FALSE);
+            }
+            let mut e = if c == Edge::TRUE {
+                Edge::TRUE
+            } else if f == SRC_IP || f == DST_IP {
+                let u = f.unknown.expect("an address field has an unknown bit");
+                let uv = self.var(u, bank)?;
+                let af = self.var(AF, bank)?;
+                if upper {
+                    let has_v4 = self.dd.and(c, af.not())? != Edge::FALSE;
+                    let has_v6 = self.dd.and(c, af)? != Edge::FALSE;
+                    let allowed = match (has_v4, has_v6) {
+                        (true, true) => Edge::TRUE,
+                        (true, false) => af.not(),
+                        (false, true) => af,
+                        (false, false) => Edge::FALSE,
+                    };
+                    let u_part = self.dd.and(uv, allowed)?;
+                    self.dd.or(u_part, c)?
+                } else {
+                    let full_v4 = self.dd.and(c.not(), af.not())? == Edge::FALSE;
+                    let full_v6 = self.dd.and(c.not(), af)? == Edge::FALSE;
+                    let full = match (full_v4, full_v6) {
+                        (true, true) => Edge::TRUE,
+                        (true, false) => af.not(),
+                        (false, true) => af,
+                        (false, false) => Edge::FALSE,
+                    };
+                    let known = self.dd.and(uv.not(), c)?;
+                    let u_part = self.dd.and(uv, full)?;
+                    self.dd.or(known, u_part)?
                 }
-                None => c,
+            } else {
+                match f.unknown {
+                    Some(u) => {
+                        let uv = self.var(u, bank)?;
+                        if upper {
+                            self.dd.or(uv, c)?
+                        } else {
+                            self.dd.and(uv.not(), c)?
+                        }
+                    }
+                    None => c,
+                }
             };
             if let Some(p) = f.presence {
                 let pv = self.var(p, bank)?;
@@ -688,7 +856,7 @@ pub(crate) fn prefix_lits(f: FieldBits, bank: Bank, p: &Prefix) -> Vec<(u32, boo
     let off = if p.is_ipv4() { 96 } else { 0 };
     let mut lits = vec![(level(bits::AF, bank), !p.is_ipv4())];
     for i in 0..p.len() {
-        lits.push((level(f.start + off + u32::from(i), bank), p.bit(i)));
+        lits.push((level(f.bit(off + u32::from(i)), bank), p.bit(i)));
     }
     lits
 }

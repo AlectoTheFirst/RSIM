@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{
-    AddrCond, AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr,
-    Dependency, Destination, FieldValue, FlowState, FunctionId, FunctionKind, InterfaceId, Mac,
-    Match, NeighbourTarget, NetFunction, NextHop, ObjectId, Outcome, PacketSet, Prefix,
-    PrefixTable, Reason, ReasonCode, Rewrite, RibGuardFlag, RulePredicate, SourceSpan, Tri,
-    TriePrefixTable, VrfId,
+    AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Dependency,
+    Destination, FieldValue, FlowState, FunctionId, FunctionKind, InterfaceId, Mac,
+    NeighbourTarget, NetFunction, NextHop, ObjectId, Outcome, PacketSet, Prefix, PrefixTable,
+    Reason, ReasonCode, Rewrite, RibGuardFlag, RulePredicate, SourceSpan, Tri, TriePrefixTable,
+    VrfId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -462,14 +462,7 @@ fn group_guard(g: &GroupRoutes<'_>) -> RibGuardFlag {
 /// The destination address of a set whose members all have the same known
 /// destination address.
 pub(crate) fn single_destination(set: &PacketSet) -> Option<IpAddr> {
-    let FieldValue::Known(addr) = set.witness()?.current.dst_ip else {
-        return None;
-    };
-    let split = set.split(&RulePredicate::exact(Match {
-        dst_ip: AddrCond::In(vec![Prefix::host(addr)]),
-        ..Match::any()
-    }));
-    (split.unmatched.is_empty() && split.uncertain.is_empty()).then_some(addr)
+    set.single_address(AddrField::Dst)
 }
 
 /// One neighbour entry, from the collected ARP or neighbour table.
