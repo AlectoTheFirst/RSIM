@@ -7,13 +7,17 @@ use rsim_core::SourceSpan;
 
 use crate::stanza::{Body, Stanza};
 
-/// The lines of a candidate config whose stanzas are the same in the base
-/// config, each with its line in the base config.
+/// The lines of a candidate config that the base config has too, each with
+/// its line in the base config.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineMap {
     /// The file of the base config.
     pub file: String,
+    /// The lines of the stanzas with the same key and the same body.
     pub lines: BTreeMap<u32, u32>,
+    /// The line of the key, and the last line with no child on it, of each
+    /// stanza with the same key and another body.
+    pub keys: BTreeMap<u32, u32>,
 }
 
 /// The file of a config. With a line map, the file is a candidate config.
@@ -38,16 +42,24 @@ impl<'a> SourceFile<'a> {
     }
 
     /// The span of the lines `first` to `last`. In a candidate config, a
-    /// range whose lines all map to consecutive lines of the base config
-    /// gives those lines of the base config.
+    /// range gives lines of the base config in 2 cases:
+    ///
+    /// - Each line is a line of [`LineMap::lines`], and their lines of the
+    ///   base config are consecutive.
+    /// - The range is one line of [`LineMap::keys`].
     pub fn span(&self, first: u32, last: u32) -> SourceSpan {
-        if let Some(m) = self.base
-            && let Some(&start) = m.lines.get(&first)
+        let Some(m) = self.base else {
+            return SourceSpan::new(self.file, first, last);
+        };
+        if let Some(&start) = m.lines.get(&first)
             && (first..=last).all(|n| m.lines.get(&n) == Some(&(start + (n - first))))
         {
             return SourceSpan::new(&m.file, start, start + (last - first));
         }
-        SourceSpan::new(self.file, first, last)
+        match m.keys.get(&first) {
+            Some(&line) if first == last => SourceSpan::line(&m.file, line),
+            _ => SourceSpan::new(self.file, first, last),
+        }
     }
 }
 
@@ -116,20 +128,21 @@ fn aligned(c: &Hashed<'_>, b: &Hashed<'_>) -> bool {
 }
 
 /// Adds the lines of the stanza `c` of the candidate config and of its
-/// stanza `b` of the base config.
+/// stanza `b` of the base config to `out`.
 ///
-/// - 2 stanzas with the same hash give each line of the stanza.
+/// - 2 stanzas with the same hash give each line of the stanza as a line
+///   of [`LineMap::lines`].
 /// - 2 stanzas with the same kind of body and other hashes give the line of
-///   the key and the last line, when no child is on that line, and the
-///   lines of their children.
+///   the key and the last line, when no child is on that line, as lines of
+///   [`LineMap::keys`], and the lines of their children.
 ///
 /// The child `n` with a key of `c` goes with the child `n` with that key of
 /// `b`.
-fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut BTreeMap<u32, u32>) {
+fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut LineMap) {
     let (cs, bs) = (c.stanza, b.stanza);
     if c.hash == b.hash && aligned(c, b) {
         for n in cs.first_line..=cs.last_line {
-            out.insert(n, bs.first_line + (n - cs.first_line));
+            out.lines.insert(n, bs.first_line + (n - cs.first_line));
         }
         return;
     }
@@ -149,10 +162,10 @@ fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut BTreeMap<u32, u32>) {
             .is_none_or(|k| k.stanza.last_line < x.stanza.last_line)
     };
     if head(c) && head(b) {
-        out.insert(cs.first_line, bs.first_line);
+        out.keys.insert(cs.first_line, bs.first_line);
     }
     if tail(c) && tail(b) && cs.last_line > cs.first_line && bs.last_line > bs.first_line {
-        out.insert(cs.last_line, bs.last_line);
+        out.keys.insert(cs.last_line, bs.last_line);
     }
     let mut of_key: BTreeMap<&str, Vec<&Hashed<'_>>> = BTreeMap::new();
     for k in &b.children {
@@ -171,12 +184,12 @@ fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut BTreeMap<u32, u32>) {
 /// The line map of the candidate config with the root `candidate` to the
 /// base config `file` with the root `base`.
 pub fn line_map(file: &str, base: &Stanza, candidate: &Stanza) -> LineMap {
-    let mut lines = BTreeMap::new();
-    pair(&hashed(candidate), &hashed(base), &mut lines);
-    LineMap {
+    let mut out = LineMap {
         file: file.to_string(),
-        lines,
-    }
+        ..LineMap::default()
+    };
+    pair(&hashed(candidate), &hashed(base), &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -192,23 +205,47 @@ mod tests {
         )
     }
 
+    fn map(pairs: &[(u32, u32)]) -> BTreeMap<u32, u32> {
+        pairs.iter().copied().collect()
+    }
+
+    const LAYER: &str = "layer 1: replace-section r1/config";
+
     #[test]
     fn a_line_at_the_top_moves_each_stanza_and_a_changed_child_keeps_its_siblings() {
         let base = "hostname r1\n!\ninterface eth1\n description a\n mtu 1500\n!\ninterface eth2\n description b\n";
         let candidate = "banner x\nhostname r1\n!\ninterface eth1\n description a\n mtu 9000\n!\ninterface eth2\n description b\n";
         let m = text_map(base, candidate);
-        let want: BTreeMap<u32, u32> = [(2, 1), (4, 3), (5, 4), (8, 7), (9, 8)].into();
-        assert_eq!(m.lines, want);
-        let s = SourceFile::patched("layer 1: replace-section r1/config", Some(&m));
+        assert_eq!(m.lines, map(&[(2, 1), (5, 4), (8, 7), (9, 8)]));
+        assert_eq!(m.keys, map(&[(4, 3)]));
+        let s = SourceFile::patched(LAYER, Some(&m));
         // An unchanged stanza has the lines of the base config.
         assert_eq!(s.span(8, 9), SourceSpan::new("r1/config", 7, 8));
         assert_eq!(s.span(5, 5), SourceSpan::new("r1/config", 4, 4));
+        // The key line of a stanza with a changed child has its line of the
+        // base config.
+        assert_eq!(s.span(4, 4), SourceSpan::new("r1/config", 3, 3));
         // A new line, a changed line and a stanza with a changed child have
         // the lines of the candidate config.
-        let layer = "layer 1: replace-section r1/config";
-        assert_eq!(s.span(1, 1), SourceSpan::new(layer, 1, 1));
-        assert_eq!(s.span(6, 6), SourceSpan::new(layer, 6, 6));
-        assert_eq!(s.span(4, 6), SourceSpan::new(layer, 4, 6));
+        assert_eq!(s.span(1, 1), SourceSpan::new(LAYER, 1, 1));
+        assert_eq!(s.span(6, 6), SourceSpan::new(LAYER, 6, 6));
+        assert_eq!(s.span(4, 6), SourceSpan::new(LAYER, 4, 6));
+        assert_eq!(s.span(4, 5), SourceSpan::new(LAYER, 4, 5));
+    }
+
+    #[test]
+    fn a_stanza_with_no_last_line_of_the_base_has_the_lines_of_the_candidate() {
+        let base = "interface eth1\n description a\n mtu 1500\ninterface eth2\n";
+        let candidate = "interface eth1\n description a\ninterface eth2\n";
+        let m = text_map(base, candidate);
+        assert_eq!(m.lines, map(&[(2, 2), (3, 4)]));
+        assert_eq!(m.keys, map(&[(1, 1)]));
+        let s = SourceFile::patched(LAYER, Some(&m));
+        assert_eq!(s.span(1, 2), SourceSpan::new(LAYER, 1, 2));
+        assert_eq!(s.span(2, 2), SourceSpan::new("r1/config", 2, 2));
+        assert_eq!(s.span(3, 3), SourceSpan::new("r1/config", 4, 4));
+        // 2 stanzas that are not consecutive in the base config.
+        assert_eq!(s.span(2, 3), SourceSpan::new(LAYER, 2, 3));
     }
 
     #[test]
@@ -216,8 +253,8 @@ mod tests {
         let base = "route-map A permit 10\n match x\nroute-map A permit 10\n match y\n";
         let candidate = "route-map A permit 10\n match x\nroute-map A permit 10\n match z\n";
         let m = text_map(base, candidate);
-        let want: BTreeMap<u32, u32> = [(1, 1), (2, 2), (3, 3)].into();
-        assert_eq!(m.lines, want);
+        assert_eq!(m.lines, map(&[(1, 1), (2, 2)]));
+        assert_eq!(m.keys, map(&[(3, 3)]));
     }
 
     #[test]
@@ -225,8 +262,8 @@ mod tests {
         let base = "interface eth1\n description a\n !\n mtu 1500\n";
         let candidate = "interface eth1\n !\n description a\n mtu 1500\n";
         let m = text_map(base, candidate);
-        let want: BTreeMap<u32, u32> = [(1, 1), (3, 2), (4, 4)].into();
-        assert_eq!(m.lines, want);
+        assert_eq!(m.lines, map(&[(3, 2), (4, 4)]));
+        assert_eq!(m.keys, map(&[(1, 1)]));
     }
 
     #[test]
@@ -240,8 +277,10 @@ mod tests {
         );
         // Lines of the candidate: 1 `{`, 2 `"a": {`, 3 x, 4 y, 5 `}`, 6 b,
         // 7 c, 8 `}`. The base has no line 7.
-        let want: BTreeMap<u32, u32> = [(1, 1), (2, 2), (3, 3), (5, 5), (6, 6), (8, 7)].into();
-        assert_eq!(m.lines, want);
+        assert_eq!(m.lines, map(&[(3, 3), (6, 6)]));
+        assert_eq!(m.keys, map(&[(1, 1), (2, 2), (5, 5), (8, 7)]));
+        let s = SourceFile::patched(LAYER, Some(&m));
+        assert_eq!(s.span(2, 5), SourceSpan::new(LAYER, 2, 5));
     }
 
     #[test]

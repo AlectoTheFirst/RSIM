@@ -46,10 +46,10 @@ use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
 use rsim_guard::Class;
 use rsim_routing::bgp::{
-    AsPath, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence, DEFAULT_VRF as ROUTING_DEFAULT,
-    Event, Family, IgpRoute, IgpSource, IgpView, LocalOrigin, Observed, OverlayCandidate, Peer,
-    Resolution, RouteAt, RouteKey, RouteState, Seed, Session, SessionEnd, SessionKind,
-    install_candidates, overlay_candidates,
+    AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
+    DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
+    LocalOrigin, Observed, OverlayCandidate, Peer, Resolution, RouteAt, RouteKey, RouteState, Seed,
+    Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -391,13 +391,26 @@ enum Transport {
     Unknown(String),
 }
 
+/// The AS numbers of one end of a session in a scenario.
+struct EndAs {
+    /// The AS of the process.
+    asn: Asn,
+    /// True with no confederation and no local AS.
+    plain: bool,
+    /// The remote AS of the neighbour.
+    remote: Asn,
+    local: Option<LocalAs>,
+}
+
 /// The state of the transport of a session of a VRF to the address `peer`,
 /// from the IGP view `base` of the VRF in the base and the IGP view `now`
-/// in the scenario. The session is up in the base.
+/// in the scenario. `was_up` is true for a session of the base.
 ///
-/// - A peer with no route in the scenario and a route in the base is down.
-/// - A peer whose resolution is unknown in the scenario is unknown, unless
-///   the route of the lookup is the same route in the base.
+/// - A peer with no route in the scenario is down. A peer of a session of
+///   the base with no route in the base too is up.
+/// - A peer whose resolution is unknown in the scenario is unknown. A peer
+///   of a session of the base with the same route of the lookup in the base
+///   is up.
 /// - A peer outside the twin on a connected route of the base and on
 ///   another route in the scenario is unknown.
 /// - A VRF with a view in only one of the 2 is unknown.
@@ -407,6 +420,7 @@ fn transport(
     now: Option<&IgpTable>,
     peer: IpAddr,
     outside: bool,
+    was_up: bool,
 ) -> Transport {
     let (base, now) = match (base, now) {
         (Some(b), Some(n)) => (b, n),
@@ -414,7 +428,7 @@ fn transport(
         _ => return Transport::Unknown("no computed route table of the VRF".to_string()),
     };
     if now.no_route(peer) {
-        return if base.no_route(peer) {
+        return if was_up && base.no_route(peer) {
             Transport::Up
         } else {
             Transport::Down
@@ -426,7 +440,7 @@ fn transport(
             .is_some_and(|(_, r)| r.kind == RouteKind::Connected)
     };
     match now.resolve(peer) {
-        Resolution::Unknown(why) if route(base) != route(now) => Transport::Unknown(why),
+        Resolution::Unknown(why) if !was_up || route(base) != route(now) => Transport::Unknown(why),
         Resolution::Resolved { .. } if outside && connected(base) && !connected(now) => {
             Transport::Unknown("the connected route of the peer is not in the scenario".into())
         }
@@ -719,9 +733,12 @@ fn observed_at<'a>(
 ///   through the receipt of a neighbour with no import policy, and is a gap
 ///   of a neighbour with one.
 /// - A session with an end address on an interface that the scenario takes
-///   down is down. Each other session takes the state of [`transport`] of
-///   each end, and an unknown state is a gap. A down session sends no path
-///   and gives no seed.
+///   down is down. A session with an AS, a local AS or a remote AS that
+///   differs from the base is down when the remote AS of an end is not the
+///   AS of the other end, and a gap with a confederation or a local AS.
+///   Each other session takes the state of [`transport`] of each end, and
+///   an unknown state is a gap. A down session sends no path and gives no
+///   seed.
 pub fn build(
     devices: &BTreeMap<String, DeviceInput>,
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
@@ -1243,13 +1260,52 @@ pub fn build(
     if let Some(sc) = scenario {
         let dead = |d: &str, a: IpAddr| sc.down_addresses.get(d).is_some_and(|s| s.contains(&a));
         let base_igp = sc.base.map(|b| &b.igp);
-        let state = |d: &str, v: &str, peer: IpAddr, outside: bool| {
+        let state = |d: &str, v: &str, peer: IpAddr, outside: bool, was_up: bool| {
             let key = (d.to_string(), v.to_string());
             transport(
                 base_igp.and_then(|t| t.get(&key)),
                 igp.get(&key),
                 peer,
                 outside,
+                was_up,
+            )
+        };
+        let was: BTreeMap<(&str, &str), &BgpProcess> = sc
+            .base
+            .iter()
+            .flat_map(|b| &b.input.processes)
+            .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
+            .collect();
+        let was_sessions: BTreeSet<&Session> =
+            sc.base.iter().flat_map(|b| &b.input.sessions).collect();
+        // The process and the neighbour of an end, in the base and in the
+        // scenario.
+        let old = |x: &SessionEnd| {
+            let p = was.get(&(x.device.as_str(), x.vrf.as_str()))?;
+            Some((*p, p.neighbors.get(&x.neighbor)?))
+        };
+        let new = |p: &[BgpProcess], x: &SessionEnd| {
+            let i = *index.get(&(x.device.clone(), x.vrf.clone()))?;
+            let n = p[i].neighbors.get(&x.neighbor)?;
+            Some(EndAs {
+                asn: p[i].asn,
+                plain: p[i].confederation_id.is_none() && n.local_as.is_none(),
+                remote: n.remote_as,
+                local: n.local_as,
+            })
+        };
+        let as_gap = |x: &SessionEnd| {
+            (
+                x.device.clone(),
+                Gap {
+                    vrf: x.vrf.clone(),
+                    families: UNICAST.into_iter().collect(),
+                    text: format!(
+                        "neighbor {}: the AS of the session differs from the base",
+                        x.neighbor
+                    ),
+                    spans: sc.spans.to_vec(),
+                },
             )
         };
         let shut = |p: &[BgpProcess], x: &SessionEnd| {
@@ -1282,7 +1338,30 @@ pub fn build(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            let ends = [&s.a, &s.b].map(|x| (x, state(&x.device, &x.vrf, x.neighbor, false)));
+            let (Some(a), Some(b)) = (new(&processes, &s.a), new(&processes, &s.b)) else {
+                continue;
+            };
+            // An end whose AS, local AS or remote AS differs from the base,
+            // or that the base does not have.
+            let differs = |x: &SessionEnd, n: &EndAs| {
+                old(x).is_none_or(|(p, o)| {
+                    p.asn != n.asn || o.remote_as != n.remote || o.local_as != n.local
+                })
+            };
+            if differs(&s.a, &a) || differs(&s.b, &b) {
+                if !a.plain || !b.plain {
+                    gaps.push(as_gap(&s.a));
+                } else if a.remote != b.asn || b.remote != a.asn {
+                    down.extend([s.a.clone(), s.b.clone()]);
+                    continue;
+                }
+            }
+            let was_up = was_sessions.contains(s)
+                && [&s.a, &s.b]
+                    .iter()
+                    .all(|x| old(x).is_some_and(|(_, o)| !o.shutdown));
+            let ends =
+                [&s.a, &s.b].map(|x| (x, state(&x.device, &x.vrf, x.neighbor, false, was_up)));
             if ends.iter().any(|(_, t)| *t == Transport::Down) {
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
@@ -1310,7 +1389,7 @@ pub fn build(
                 down.push(x);
                 continue;
             }
-            match state(d, v, *a, true) {
+            match state(d, v, *a, true, true) {
                 Transport::Up => {}
                 Transport::Down => down.push(x),
                 Transport::Unknown(why) => gaps.push(unknown(&x, &why)),

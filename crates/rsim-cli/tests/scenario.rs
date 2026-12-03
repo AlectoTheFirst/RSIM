@@ -306,3 +306,51 @@ fn a_replace_section_layer_needs_the_hash_of_the_config_of_the_snapshot() {
     }
     assert_eq!(files(Path::new(dir)), before);
 }
+
+#[test]
+fn a_scenario_with_a_session_layer_and_a_replaced_config_gives_the_same_bytes_in_2_runs() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    let topology = store("rsim-cli-scenario-bytes");
+    let dir = folder(&topology);
+    let store = rsim_cli::commands::open_store(dir).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let blob = snap.devices["r1"].section("config").unwrap().blob.unwrap();
+    let config = String::from_utf8(store.read_blob(&blob).unwrap()).unwrap();
+    let layers = [
+        Layer::parse("session-down ospf r2:Ethernet1/2").unwrap(),
+        Layer::Source(SourcePatch::ReplaceSection {
+            device: "r1".into(),
+            section: "config".into(),
+            base_blob_hash: blob.to_string(),
+            text: config.replacen("ip ospf cost 10", "ip ospf cost 100", 1),
+        }),
+    ];
+    let args = serde_json::json!({
+        "topology": topology,
+        "ingress": "r1/Ethernet1/3",
+        "source.ip": "203.0.113.10",
+        "destination.ip": "203.0.113.74",
+        "network.transport": "tcp",
+        "source.port": 40000,
+        "destination.port": 22,
+    });
+    let args = args.as_object().unwrap();
+    let input = rsim_cli::args::query(args, &[]).expect("the query is valid");
+    let answer = || {
+        let loaded = rsim_cli::commands::load_store_at(dir, None, &layers).unwrap();
+        let out = rsim_cli::commands::path(&input, &loaded).unwrap();
+        rsim_cli::json::to_text(&out, false)
+    };
+    let first = answer();
+    assert_eq!(first, answer());
+    let v: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(
+        v["twin"]["layers"],
+        serde_json::json!([layers[0].text(), layers[1].text()])
+    );
+    // r2 and r3 have no adjacency, so the path stays on the link of the
+    // cost 100.
+    assert_eq!(devices(&v), ["r1", "r2"]);
+    let steps = v["answer"]["branches"][0]["steps"].to_string();
+    assert!(steps.contains("layer 2: replace-section r1/config"));
+}

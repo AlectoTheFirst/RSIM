@@ -1142,6 +1142,48 @@ fn router_steps(a: &Answer) -> Vec<String> {
 }
 
 #[test]
+fn an_unhandled_stanza_of_a_replaced_vyos_config_is_in_the_coverage() {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["5"] = serde_json::json!({
+        "action": "accept", "rsim-test": {"line": "1"}
+    });
+    let layer = Layer::Source(SourcePatch::ReplaceSection {
+        device: "r1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text: v.to_string(),
+    });
+    let hashes = BTreeMap::from([(("r1".to_string(), "config".to_string()), "base".to_string())]);
+    let inputs = || inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let base = assemble(inputs());
+    let e = assemble_scenario(inputs(), &BTreeMap::new(), &hashes, &[layer])
+        .expect("the scenario builds");
+    let new: Vec<&String> = e.coverage["r1"]
+        .unhandled
+        .keys()
+        .filter(|k| !base.coverage["r1"].unhandled.contains_key(*k))
+        .collect();
+    assert_eq!(new, ["firewall/ipv4/name/*/rule/*/rsim-test"]);
+    let steps = router_steps(&run(
+        &e.builder.build().expect("the twin builds"),
+        "192.0.2.70",
+        "192.0.2.50",
+        22,
+    ));
+    let last = steps.last().unwrap();
+    assert!(
+        last.starts_with(
+            "r1/policy rule members not known, policy r1:firewall:zone rule GUEST-LAN/5"
+        ),
+        "{steps:#?}"
+    );
+    assert!(
+        last.ends_with("layer 1: replace-section r1/config:58-63]"),
+        "{last}"
+    );
+}
+
+#[test]
 fn a_replaced_vyos_config_changes_the_path_and_the_spans_of_its_changed_stanzas() {
     let base = router_steps(&run(&twin(), "192.0.2.70", "192.0.2.50", 22));
     assert!(

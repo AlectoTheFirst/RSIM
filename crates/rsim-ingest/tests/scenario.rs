@@ -441,6 +441,62 @@ fn a_replaced_config_moves_the_path_and_changes_the_spans_of_its_changed_stanzas
 }
 
 #[test]
+fn a_stanza_with_no_last_line_of_the_base_has_the_lines_of_the_candidate() {
+    // The candidate has no line `no shutdown` at the end of Ethernet1/3.
+    let config = config_of("r1");
+    let end = "  no shutdown\nrouter ospf 1\n";
+    assert_eq!(config.matches(end).count(), 1);
+    let layers = [replace(
+        "r1",
+        "hash-r1",
+        &config.replace(end, "router ospf 1\n"),
+    )];
+    let t = twin(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers)
+            .expect("the scenario builds"),
+    );
+    let a = run(&t, "203.0.113.138");
+    for f in ["r1/in/Ethernet1/3", "r1/acl-in/Ethernet1/3"] {
+        let now = step(&a, f);
+        assert!(
+            now.ends_with("[layer 1: replace-section r1/config:17-21]"),
+            "{now}"
+        );
+    }
+}
+
+#[test]
+fn an_unhandled_line_of_a_replaced_nxos_config_is_unknown_and_in_the_coverage() {
+    let config = config_of("r1");
+    let end = "  no shutdown\nrouter ospf 1\n";
+    let path = "interface */rsim test-line 1";
+    let base = assemble(inputs(false));
+    assert!(!base.coverage["r1"].unhandled.contains_key(path));
+    let layers = [replace(
+        "r1",
+        "hash-r1",
+        &config.replace(end, "  rsim test-line 1\n  no shutdown\nrouter ospf 1\n"),
+    )];
+    let e = assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers)
+        .expect("the scenario builds");
+    assert_eq!(
+        e.coverage["r1"].unhandled.get(path),
+        Some(&(1, 1)),
+        "{:#?}",
+        e.coverage["r1"].unhandled
+    );
+    let a = run(&twin(e), "203.0.113.138");
+    assert_eq!(text(&a)[0], "Unknown");
+    assert!(
+        text(&a)
+            .iter()
+            .any(|s| s.contains("options not lowered: rsim test-line 1")),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+#[test]
 fn a_replace_section_layer_on_a_device_that_is_not_in_the_twin_is_refused() {
     let layers = [replace("r9", "hash-r9", "hostname r9\n")];
     assert_eq!(

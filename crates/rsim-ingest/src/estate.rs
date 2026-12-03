@@ -619,36 +619,34 @@ pub fn assemble_scenario(
             if patches.contains_key(device) {
                 return Err(format!("{l}: 2 layers replace the section"));
             }
-            let (config, file, json) = inputs
+            type Reader = fn(&[u8]) -> Result<Document, String>;
+            let (config, file, format, read): (_, _, _, Reader) = inputs
                 .iter_mut()
                 .find_map(|i| match i {
                     Input::Vyos {
                         name, config, file, ..
-                    } if name == device => Some((config, file, true)),
+                    } if name == device => Some((config, file, Format::Json, read_json as Reader)),
                     Input::Nxos {
                         name, config, file, ..
+                    } if name == device => {
+                        Some((config, file, Format::Text, |b| Ok(nxos::read_text(b))))
                     }
-                    | Input::Iosxr {
+                    Input::Iosxr {
                         name, config, file, ..
+                    } if name == device => {
+                        Some((config, file, Format::Text, |b| Ok(iosxr::read_text(b))))
                     }
-                    | Input::Iosxe {
+                    Input::Iosxe {
                         name, config, file, ..
-                    } if name == device => Some((config, file, false)),
+                    } if name == device => {
+                        Some((config, file, Format::Text, |b| Ok(iosxe::read_text(b))))
+                    }
                     _ => None,
                 })
                 .ok_or_else(|| format!("{l}: no config of {device}"))?;
-            let format = if json { Format::Json } else { Format::Text };
             let candidate =
                 rsim_store::canonical(format, text.as_bytes()).map_err(|e| format!("{l}: {e}"))?;
-            let read = |bytes: &[u8]| {
-                if json {
-                    read_json(bytes).map_err(|e| format!("{l}: {e}"))
-                } else {
-                    Ok(crate::stanza::read_indented(&String::from_utf8_lossy(
-                        bytes,
-                    )))
-                }
-            };
+            let read = |bytes: &[u8]| read(bytes).map_err(|e| format!("{l}: {e}"));
             let map = crate::source::line_map(file, &read(config)?.root, &read(&candidate)?.root);
             patches.insert(device.clone(), map);
             *config = candidate;
