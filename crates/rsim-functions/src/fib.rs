@@ -1,7 +1,7 @@
 //! A forwarding table: a prefix trie with interned next-hop groups and
 //! compact provenance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use rsim_core::{
@@ -212,6 +212,19 @@ impl Fib {
         &self.groups
     }
 
+    /// The next-hop groups referenced by at least one current route entry.
+    pub fn active_groups(&self) -> Vec<&NextHopGroup> {
+        let mut used = vec![false; self.groups.len()];
+        for e in &self.entries {
+            used[e.group as usize] = true;
+        }
+        self.groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| used[i].then_some(g))
+            .collect()
+    }
+
     /// Calls `f` with the provenance of each route.
     pub fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         for e in &self.entries {
@@ -345,19 +358,113 @@ impl Fib {
         }
     }
 
-    /// The prefixes of the subtree of a node, in prefix order, at most `max`.
-    fn subtree_prefixes(&self, root: u32, max: usize, out: &mut Vec<(Prefix, u32)>) {
-        let mut stack = vec![root];
-        while let Some(n) = stack.pop() {
-            if out.len() >= max {
-                return;
+    /// The prefixes in the subtree of `root` that are the longest-prefix match
+    /// for at least one packet in `packets`, up to `max` entries in prefix order.
+    fn subtree_matched(
+        &self,
+        root: u32,
+        packets: &PacketSet,
+        max: usize,
+        out: &mut Vec<(Prefix, u32)>,
+    ) {
+        if max == 0 || out.len() >= max {
+            return;
+        }
+        let root_node = self.trie.walk_node(root);
+        let root_prefix = Prefix::new(root_node.key, root_node.depth);
+        if !packets.intersects_prefix(AddrField::Dst, &root_prefix) {
+            return;
+        }
+        let initial = if packets.within_prefix(AddrField::Dst, &root_prefix) {
+            packets.clone()
+        } else {
+            packets.in_prefix(AddrField::Dst, &root_prefix)
+        };
+        if initial.is_empty() {
+            return;
+        }
+        let mut seen: BTreeSet<Prefix> = out.iter().map(|(p, _)| *p).collect();
+        let mut push_entry = |entry: Option<(Prefix, u32)>, out: &mut Vec<(Prefix, u32)>| {
+            if let Some((p, id)) = entry
+                && out.len() < max
+                && seen.insert(p)
+            {
+                out.push((p, id));
+            }
+        };
+        let mut stack: Vec<(u32, PacketSet, Option<(Prefix, u32)>)> = vec![(root, initial, None)];
+        while let Some((n, set, best)) = stack.pop() {
+            if out.len() >= max || set.is_empty() {
+                continue;
             }
             let node = self.trie.walk_node(n);
-            if let Some((_, p, id)) = node.entry {
-                out.push((p, *id));
+            let best = node.entry.map(|(_, p, id)| (p, *id)).or(best);
+            let [c0, c1] = node.children;
+            if c0.is_none() && c1.is_none() {
+                push_entry(best, out);
+                continue;
             }
-            for c in node.children.into_iter().rev().flatten() {
-                stack.push(c);
+            let p0 = c0.map(|c| {
+                let cn = self.trie.walk_node(c);
+                Prefix::new(cn.key, cn.depth)
+            });
+            let p1 = c1.map(|c| {
+                let cn = self.trie.walk_node(c);
+                Prefix::new(cn.key, cn.depth)
+            });
+            let i0 = p0.is_some_and(|p| set.intersects_prefix(AddrField::Dst, &p));
+            let i1 = p1.is_some_and(|p| set.intersects_prefix(AddrField::Dst, &p));
+            match (i0, i1) {
+                (false, false) => {
+                    push_entry(best, out);
+                }
+                (true, false) => {
+                    let c = c0.expect("child 0 exists");
+                    let p = p0.expect("child 0 prefix exists");
+                    if set.within_prefix(AddrField::Dst, &p) {
+                        stack.push((c, set, best));
+                    } else {
+                        let s0 = set.in_prefix(AddrField::Dst, &p);
+                        let rem = set.difference(&s0);
+                        if !rem.is_empty() {
+                            push_entry(best, out);
+                        }
+                        if !s0.is_empty() {
+                            stack.push((c, s0, best));
+                        }
+                    }
+                }
+                (false, true) => {
+                    let c = c1.expect("child 1 exists");
+                    let p = p1.expect("child 1 prefix exists");
+                    if set.within_prefix(AddrField::Dst, &p) {
+                        stack.push((c, set, best));
+                    } else {
+                        let s1 = set.in_prefix(AddrField::Dst, &p);
+                        let rem = set.difference(&s1);
+                        if !rem.is_empty() {
+                            push_entry(best, out);
+                        }
+                        if !s1.is_empty() {
+                            stack.push((c, s1, best));
+                        }
+                    }
+                }
+                (true, true) => {
+                    let s0 = set.in_prefix(AddrField::Dst, &p0.expect("child 0 prefix exists"));
+                    let s1 = set.in_prefix(AddrField::Dst, &p1.expect("child 1 prefix exists"));
+                    let covered = s0.union(&s1);
+                    let rem = set.difference(&covered);
+                    if !rem.is_empty() {
+                        push_entry(best, out);
+                    }
+                    if !s1.is_empty() {
+                        stack.push((c1.expect("child 1 exists"), s1, best));
+                    }
+                    if !s0.is_empty() {
+                        stack.push((c0.expect("child 0 exists"), s0, best));
+                    }
+                }
             }
         }
     }
@@ -391,17 +498,14 @@ impl Fib {
                     .collect();
                 let exact = g.subtrees.is_empty();
                 let mut count = routes.len();
+                let mut sub_routes: Vec<(Prefix, u32)> = Vec::new();
                 for n in &g.subtrees {
                     count += self.summary()[*n as usize].count as usize;
-                    self.subtree_prefixes(*n, 4 * sample, &mut routes);
+                    self.subtree_matched(*n, &g.packets, sample, &mut sub_routes);
                 }
+                routes.extend(sub_routes);
                 routes.sort_by_key(|(p, _)| *p);
                 routes.dedup_by_key(|(p, _)| *p);
-                if !exact {
-                    // A whole subtree went to the group: name only routes
-                    // that the packets touch.
-                    routes.retain(|(p, _)| g.packets.intersects_prefix(AddrField::Dst, p));
-                }
                 routes.truncate(sample);
                 GroupRoutes {
                     group: &self.groups[g.key as usize],
@@ -565,5 +669,32 @@ mod tests {
         assert!(groups[0].exact);
         assert_eq!(groups[0].sample[0].to_string(), "10.0.0.0/8");
         assert!(f.summary.get().is_none(), "a path query built the summary");
+    }
+
+    #[test]
+    fn uniform_subtree_skips_shadowed_supernets_and_finds_deep_matches() {
+        let mut f = Fib::new();
+        f.insert("10.0.0.0/8".parse().unwrap(), route("eth1"));
+        f.set_guard(
+            &"10.0.0.0/8".parse().unwrap(),
+            RibGuardFlag::DiffersFromCollected,
+        );
+        for second in 0..=24u8 {
+            let p: Prefix = format!("10.{second}.0.0/16").parse().unwrap();
+            let mut r = route("eth1");
+            r.kind = RouteKind::Learned(RouteProtocol::Bgp);
+            f.insert(p, r);
+            f.set_guard(&p, RibGuardFlag::MatchesCollected);
+        }
+        let deep: Prefix = "10.24.0.0/24".parse().unwrap();
+        let mut deep_r = route("eth1");
+        deep_r.kind = RouteKind::Learned(RouteProtocol::Bgp);
+        f.insert(deep, deep_r);
+        f.set_guard(&deep, RibGuardFlag::MatchesCollected);
+
+        let (groups, _, _) = f.split(&set("10.24.0.0/24"), 5);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sample, vec![deep]);
+        assert_eq!(groups[0].guards, vec![RibGuardFlag::MatchesCollected]);
     }
 }

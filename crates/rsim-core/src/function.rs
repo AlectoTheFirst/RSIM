@@ -85,6 +85,10 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     fn requires(&self) -> Vec<ContextAttr>;
     /// The context attributes that are set after this function.
     fn provides(&self) -> Vec<ContextAttr>;
+    /// The context attributes that this function clears to `Attr::Unset`.
+    fn clears(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
     /// True if the function clears the context when packets enter a device.
     /// Only the attributes in [`ContextAttr::CROSS_DEVICE`] and the provided
     /// attributes are then set.

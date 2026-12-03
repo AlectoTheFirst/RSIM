@@ -10,7 +10,6 @@ use rsim_core::{
 };
 
 use crate::common::{Meta, push_nonempty};
-use crate::forwarding::meta_methods;
 use crate::profile::PortTranslation;
 use crate::rules::{
     Decision, Rule, UnknownCause, describe_all, each_rule_span, evaluate, explain, predicates_of,
@@ -61,10 +60,22 @@ fn nat_apply(
     ctx: &Context,
     state: &FlowState,
 ) -> Vec<Branch> {
+    if input.is_empty() {
+        return Vec::new();
+    }
     let what = match side {
         Side::Source => format!("source NAT {table}"),
         Side::Destination => format!("destination NAT {table}"),
     };
+    if matches!(&ctx.session, Attr::Unknown) {
+        return vec![meta.unknown(
+            input.clone(),
+            ReasonCode::UnknownAttribute,
+            format!("session state not known, {what}"),
+            ctx,
+            state,
+        )];
+    }
     if let Attr::Known(SessionMatch::Forward { .. } | SessionMatch::Reply { .. }) = &ctx.session {
         return vec![meta.forward(
             input.clone(),
@@ -186,7 +197,24 @@ impl SourceNat {
 }
 
 impl NetFunction for SourceNat {
-    meta_methods!(FunctionKind::SourceNat);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::SourceNat
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        crate::policy::qos_reads_of(&self.rules)
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
         each_rule_span(&self.meta.provenance, &self.rules, f);
@@ -244,7 +272,24 @@ pub struct DestinationNat {
 }
 
 impl NetFunction for DestinationNat {
-    meta_methods!(FunctionKind::DestinationNat);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::DestinationNat
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        crate::policy::qos_reads_of(&self.rules)
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
         each_rule_span(&self.meta.provenance, &self.rules, f);

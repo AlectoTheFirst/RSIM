@@ -98,5 +98,49 @@ fn flood_unknown_and_deliver_capable_ecmp_outrank_exit() {
     );
 
     let ecmp_exit = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Exit, VerdictKind::Drop]));
-    assert_eq!(combine_flood(&[exit.clone(), ecmp_exit]), exit);
+    assert_eq!(
+        combine_flood(&[exit.clone(), ecmp_exit]),
+        Summary::SameKind(VerdictKind::Exit)
+    );
+
+    let ecmp_del_drop =
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
+    assert_eq!(
+        combine_flood(&[unk.clone(), ecmp_del_drop]),
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Unknown]))
+    );
+
+    let ecmp_del_exit =
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Exit]));
+    assert_eq!(
+        combine_flood(&[ecmp_del_exit.clone(), denied("rule 1")]),
+        ecmp_del_exit
+    );
+
+    let ecmp_del_unk =
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Unknown]));
+    assert_eq!(
+        combine_flood(&[ecmp_del_unk.clone(), exit.clone()]),
+        ecmp_del_unk
+    );
+
+    assert_eq!(
+        combine_flood(&[deliver("hub1"), deliver("hub2")]),
+        Summary::SameKind(VerdictKind::Deliver)
+    );
+    assert_eq!(
+        combine_flood(&[deliver("hub2"), deliver("hub1")]),
+        Summary::SameKind(VerdictKind::Deliver)
+    );
+}
+
+#[test]
+fn combine_candidates_single_is_idempotent_and_two_depends_on_path_are_unknown() {
+    let dep_unk =
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Unknown]));
+    assert_eq!(combine_candidates(&select(), &[dep_unk.clone()]), dep_unk);
+
+    let dep = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
+    let combined = combine_candidates(&select(), &[dep.clone(), dep]);
+    assert_eq!(combined.kind(), Some(VerdictKind::Unknown));
 }

@@ -2,9 +2,11 @@
 //! goes into a function and comes out of a function as a value.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::id::{DeviceId, FunctionId};
+use crate::id::{DeviceId, FunctionId, VrfId};
 use crate::packet_set::PacketSet;
+use crate::set::SetArena;
 
 /// One firewall session with its NAT binding.
 ///
@@ -17,6 +19,8 @@ pub struct Session {
     pub commit_flow: PacketSet,
     /// True if the binding changes a flow field.
     pub translated: bool,
+    /// The VRF in which the session was created, when known.
+    pub vrf: Option<VrfId>,
     pub created_by: FunctionId,
 }
 
@@ -39,13 +43,42 @@ impl FlowState {
         self.sessions.get(device)?.get(index as usize)
     }
 
-    /// Returns a new flow state with one more session, and its index.
+    /// Returns a new flow state with `s` on `device`, and its index.
+    /// If an equal session is already present on `device`, returns its index.
     pub fn with_session(&self, device: &DeviceId, s: Session) -> (FlowState, u32) {
+        if let Some(existing) = self.sessions.get(device)
+            && let Some(pos) = existing.iter().position(|x| x == &s)
+        {
+            let idx = u32::try_from(pos).expect("too many sessions");
+            return (self.clone(), idx);
+        }
         let mut next = self.clone();
         let v = next.sessions.entry(device.clone()).or_default();
         v.push(s);
         let idx = u32::try_from(v.len() - 1).expect("too many sessions");
         (next, idx)
+    }
+
+    /// Copies all session packet sets into `arena`.
+    pub fn copy_to(&self, arena: &Arc<SetArena>) -> FlowState {
+        let sessions = self
+            .sessions
+            .iter()
+            .map(|(dev, list)| {
+                let copied = list
+                    .iter()
+                    .map(|s| Session {
+                        entry_flow: s.entry_flow.copy_to(arena),
+                        commit_flow: s.commit_flow.copy_to(arena),
+                        translated: s.translated,
+                        vrf: s.vrf.clone(),
+                        created_by: s.created_by.clone(),
+                    })
+                    .collect();
+                (dev.clone(), copied)
+            })
+            .collect();
+        FlowState { sessions }
     }
 
     pub fn session_count(&self) -> usize {

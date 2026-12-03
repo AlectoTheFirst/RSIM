@@ -32,7 +32,7 @@ macro_rules! tunnel_methods {
             Vec::new()
         }
         fn qos_writes(&self) -> Vec<HeaderField> {
-            vec![HeaderField::Dscp, HeaderField::Ecn]
+            HeaderField::QOS.to_vec()
         }
     };
 }
@@ -139,6 +139,13 @@ impl NetFunction for VxlanEncap {
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Device, ContextAttr::Vrf]
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        vec![
+            ContextAttr::EgressInterface,
+            ContextAttr::NextHop,
+            ContextAttr::NeighbourTarget,
+        ]
     }
     fn reads(&self) -> Vec<Dependency> {
         vec![Dependency::Object(rsim_core::ObjectId::new(format!(
@@ -270,11 +277,24 @@ impl NetFunction for VxlanDecap {
                 Segment::BridgeDomain(_) => ContextAttr::BridgeDomain,
             })
             .collect();
+        if self.port.is_some()
+            && self
+                .vnis
+                .values()
+                .any(|(s, _)| matches!(s, Segment::BridgeDomain(_)))
+        {
+            v.push(ContextAttr::IngressPort);
+        }
         v.sort();
         v.dedup();
-        // Each branch sets one of them, so only an attribute that each
-        // branch sets is provided.
-        if v.len() > 1 { Vec::new() } else { v }
+        v
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        vec![
+            ContextAttr::EgressInterface,
+            ContextAttr::NextHop,
+            ContextAttr::NeighbourTarget,
+        ]
     }
     fn reads(&self) -> Vec<Dependency> {
         vec![Dependency::Object(rsim_core::ObjectId::new(format!(
@@ -298,10 +318,10 @@ impl NetFunction for VxlanDecap {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let d = input.decapsulate();
-        let encapsulated = input.difference(&d.plain);
+        let vxlan = input.vxlan();
+        let non_vxlan = input.difference(&vxlan);
         let mut out = Vec::new();
-        let mut rest = encapsulated;
+        let mut rest = vxlan;
         for (&vni, (segment, next)) in &self.vnis {
             let part = rest.vxlan_vni(vni);
             if part.is_empty() {
@@ -352,24 +372,46 @@ impl NetFunction for VxlanDecap {
             ),
         };
         push_nonempty(&mut out, other);
-        let plain = match &self.plain {
-            Some(next) => self.meta.forward(
-                d.plain,
-                next,
-                ReasonCode::Passed,
-                "no encapsulation",
-                ctx.clone(),
-                state,
+        match &self.plain {
+            Some(next) => push_nonempty(
+                &mut out,
+                self.meta.forward(
+                    non_vxlan,
+                    next,
+                    ReasonCode::Passed,
+                    "no VXLAN encapsulation",
+                    ctx.clone(),
+                    state,
+                ),
             ),
-            None => self.meta.branch(
-                d.plain,
-                Outcome::Deliver(Destination::Device(self.meta.device.clone())),
-                Reason::new(ReasonCode::Delivered, format!("to {}", self.meta.device)),
-                ctx.clone(),
-                state,
-            ),
-        };
-        push_nonempty(&mut out, plain);
+            None => {
+                let d = non_vxlan.decapsulate();
+                let other_encap = non_vxlan.difference(&d.plain);
+                push_nonempty(
+                    &mut out,
+                    self.meta.branch(
+                        d.plain,
+                        Outcome::Deliver(Destination::Device(self.meta.device.clone())),
+                        Reason::new(ReasonCode::Delivered, format!("to {}", self.meta.device)),
+                        ctx.clone(),
+                        state,
+                    ),
+                );
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        other_encap,
+                        ReasonCode::UnhandledStanza,
+                        format!(
+                            "encapsulated packets reach {} with no decapsulation",
+                            self.meta.device
+                        ),
+                        ctx,
+                        state,
+                    ),
+                );
+            }
+        }
         out
     }
 }
@@ -584,6 +626,17 @@ impl NetFunction for WireguardEncap {
             ContextAttr::Vrf,
             ContextAttr::SrcZone,
             ContextAttr::Session,
+        ]
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        vec![
+            ContextAttr::IngressInterface,
+            ContextAttr::DstZone,
+            ContextAttr::EgressInterface,
+            ContextAttr::NextHop,
+            ContextAttr::NeighbourTarget,
+            ContextAttr::IngressPort,
+            ContextAttr::BridgeDomain,
         ]
     }
     fn reads(&self) -> Vec<Dependency> {

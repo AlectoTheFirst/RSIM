@@ -55,6 +55,25 @@ pub enum ContextAttr {
 }
 
 impl ContextAttr {
+    /// All context attributes in variant order.
+    pub const ALL: [ContextAttr; 15] = [
+        ContextAttr::Device,
+        ContextAttr::IngressInterface,
+        ContextAttr::Vrf,
+        ContextAttr::SrcZone,
+        ContextAttr::DstZone,
+        ContextAttr::Session,
+        ContextAttr::EgressInterface,
+        ContextAttr::NextHop,
+        ContextAttr::NeighbourTarget,
+        ContextAttr::Application,
+        ContextAttr::TrafficClass,
+        ContextAttr::DropPrecedence,
+        ContextAttr::Queue,
+        ContextAttr::IngressPort,
+        ContextAttr::BridgeDomain,
+    ];
+
     /// The attributes that stay valid across a hand-off to another device.
     /// An ingress function clears all other attributes.
     pub const CROSS_DEVICE: [ContextAttr; 3] = [
@@ -62,6 +81,23 @@ impl ContextAttr {
         ContextAttr::DropPrecedence,
         ContextAttr::Queue,
     ];
+
+    /// The bitmask bit of this attribute.
+    pub const fn bit(self) -> u16 {
+        1u16 << (self as u32)
+    }
+
+    /// The bitmask of all attributes in [`ContextAttr::ALL`].
+    pub const fn all_mask() -> u16 {
+        (1u16 << Self::ALL.len()) - 1
+    }
+
+    /// The bitmask of [`ContextAttr::CROSS_DEVICE`].
+    pub const fn cross_device_mask() -> u16 {
+        ContextAttr::TrafficClass.bit()
+            | ContextAttr::DropPrecedence.bit()
+            | ContextAttr::Queue.bit()
+    }
 }
 
 /// The next hop that a route selected.

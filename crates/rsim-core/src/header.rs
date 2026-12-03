@@ -233,10 +233,11 @@ impl HeaderField {
     }
 
     /// The QoS header fields.
-    pub const QOS: [HeaderField; 4] = [
+    pub const QOS: [HeaderField; 5] = [
         HeaderField::Dscp,
         HeaderField::Ecn,
         HeaderField::L2Priority,
+        HeaderField::InnerL2Priority,
         HeaderField::MplsTrafficClass,
     ];
 }
@@ -389,7 +390,12 @@ impl Header {
             }
             let done = match (d.field, d.value) {
                 (HeaderField::Vlan, DefaultValue::Absent) => {
-                    fill(&mut self.vlan, FieldValue::Absent)
+                    let any_tag_stated = !self.l2_priority.is_unstated()
+                        || !self.vlan_tpid.is_unstated()
+                        || !self.inner_vlan.is_unstated()
+                        || !self.inner_l2_priority.is_unstated()
+                        || !self.inner_vlan_tpid.is_unstated();
+                    !any_tag_stated && fill(&mut self.vlan, FieldValue::Absent)
                 }
                 (HeaderField::L2Priority, DefaultValue::Absent) => {
                     !self.vlan.is_present() && fill(&mut self.l2_priority, FieldValue::Absent)

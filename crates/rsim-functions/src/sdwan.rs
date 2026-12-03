@@ -12,7 +12,6 @@ use rsim_core::{
 };
 
 use crate::common::{Meta, push_nonempty};
-use crate::forwarding::meta_methods;
 use crate::routing::RouteLookup;
 use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
 
@@ -39,7 +38,7 @@ macro_rules! vcmp_methods {
             Vec::new()
         }
         fn qos_writes(&self) -> Vec<HeaderField> {
-            vec![HeaderField::Dscp, HeaderField::Ecn]
+            HeaderField::QOS.to_vec()
         }
     };
 }
@@ -130,13 +129,14 @@ impl OverlaySelect {
         &self,
         set: PacketSet,
         links: &BTreeSet<String>,
+        mandatory: bool,
         rule: Option<&str>,
+        spans: &[SourceSpan],
         ctx: &Context,
         state: &FlowState,
         out: &mut Vec<Branch>,
     ) {
         let pinned = rule.is_some() && !links.is_empty();
-        let mandatory = rule.is_some_and(|r| self.mandatory.contains(r));
         let kept: Vec<&OverlayTunnel> = self
             .tunnels
             .iter()
@@ -146,14 +146,18 @@ impl OverlaySelect {
             Some(r) => format!("steering rule {r}"),
             None => "no steering rule".to_string(),
         };
+        let attach = |mut b: Branch| -> Branch {
+            b.spans.extend(spans.iter().cloned());
+            b
+        };
         if kept.iter().any(|t| t.state == TunnelState::NotCollected) {
-            out.push(self.meta.unknown(
+            out.push(attach(self.meta.unknown(
                 set,
                 ReasonCode::NotCollected,
                 format!("tunnel state to {} not collected", self.far),
                 ctx,
                 state,
-            ));
+            )));
             return;
         }
         let up: Vec<&OverlayTunnel> = kept
@@ -161,14 +165,14 @@ impl OverlaySelect {
             .filter(|t| t.state == TunnelState::Up)
             .collect();
         match up.as_slice() {
-            [] if pinned && mandatory => out.push(self.meta.drop(
+            [] if pinned && mandatory => out.push(attach(self.meta.drop(
                 set,
                 ReasonCode::NoNeighbour,
                 format!("no tunnel to {} is up on the links of {by}", self.far),
                 ctx,
                 state,
-            )),
-            [] if pinned => out.push(self.meta.unknown(
+            ))),
+            [] if pinned => out.push(attach(self.meta.unknown(
                 set,
                 ReasonCode::NotCollected,
                 format!(
@@ -177,15 +181,15 @@ impl OverlaySelect {
                 ),
                 ctx,
                 state,
-            )),
-            [] => out.push(self.meta.unknown(
+            ))),
+            [] => out.push(attach(self.meta.unknown(
                 set,
                 ReasonCode::IncompleteTable,
                 format!("no tunnel to {} is up", self.far),
                 ctx,
                 state,
-            )),
-            [t] => out.push(
+            ))),
+            [t] => out.push(attach(
                 self.meta
                     .forward(
                         set,
@@ -196,11 +200,11 @@ impl OverlaySelect {
                         state,
                     )
                     .with_spans(t.spans.clone()),
-            ),
+            )),
             many => {
                 let count = u32::try_from(many.len()).expect("too many tunnels");
                 for (i, t) in many.iter().enumerate() {
-                    out.push(
+                    out.push(attach(
                         self.meta
                             .forward(
                                 set.clone(),
@@ -223,7 +227,7 @@ impl OverlaySelect {
                                 "{} sends the flow on one or more of its {count} tunnels to {}",
                                 self.meta.device, self.far
                             )),
-                    );
+                    ));
                 }
             }
         }
@@ -231,7 +235,24 @@ impl OverlaySelect {
 }
 
 impl NetFunction for OverlaySelect {
-    meta_methods!(FunctionKind::TunnelSelection);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::TunnelSelection
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        crate::policy::qos_reads_of(&self.steering)
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         for s in &self.meta.provenance {
@@ -270,22 +291,45 @@ impl NetFunction for OverlaySelect {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let each = BTreeSet::new();
+        let rules: Vec<Rule<(BTreeSet<String>, bool)>> = self
+            .steering
+            .iter()
+            .map(|r| {
+                let mandatory = self.mandatory.contains(&r.name);
+                Rule {
+                    name: r.name.clone(),
+                    body: match &r.body {
+                        RuleBody::Handled { predicate, action } => RuleBody::Handled {
+                            predicate: predicate.clone(),
+                            action: (action.clone(), mandatory),
+                        },
+                        RuleBody::Unhandled => RuleBody::Unhandled,
+                    },
+                    spans: r.spans.clone(),
+                }
+            })
+            .collect();
+        let each = (BTreeSet::new(), false);
         let mut out = Vec::new();
-        for (set, decision) in evaluate(&self.steering, &each, input, &|_| Tri::True) {
+        for (set, decision) in evaluate(&rules, &each, input, &|_| Tri::True) {
             match decision {
-                Decision::Action { action, decided_by } => {
+                Decision::Action {
+                    action: (links, mandatory),
+                    decided_by,
+                } => {
                     let rule = match decided_by.first() {
                         Some(RuleRef::Rule(i)) => Some(self.steering[*i].name.as_str()),
                         _ => None,
                     };
-                    self.select(set, &action, rule, ctx, state, &mut out);
+                    let spans = crate::rules::spans_of(&self.steering, &decided_by);
+                    self.select(set, &links, mandatory, rule, &spans, ctx, state, &mut out);
                 }
                 Decision::Unknown { cause } => {
-                    let (code, detail) = match cause {
+                    let (code, detail, spans) = match cause {
                         UnknownCause::Unhandled { rule } => (
                             ReasonCode::UnhandledStanza,
                             format!("steering rule {} not handled", self.steering[rule].name),
+                            self.steering[rule].spans.clone(),
                         ),
                         UnknownCause::Uncertain { rule } => (
                             ReasonCode::MatchUnknown,
@@ -293,9 +337,14 @@ impl NetFunction for OverlaySelect {
                                 "steering rule {}, match not known",
                                 self.steering[rule].name
                             ),
+                            self.steering[rule].spans.clone(),
                         ),
                     };
-                    out.push(self.meta.unknown(set, code, detail, ctx, state));
+                    out.push(
+                        self.meta
+                            .unknown(set, code, detail, ctx, state)
+                            .with_spans(spans),
+                    );
                 }
             }
         }
@@ -363,6 +412,9 @@ impl NetFunction for VcmpEncap {
             ContextAttr::EgressInterface,
             ContextAttr::NextHop,
         ]
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::NeighbourTarget]
     }
     fn reads(&self) -> Vec<Dependency> {
         vec![overlay_object(&self.meta)]
@@ -456,7 +508,18 @@ impl NetFunction for VcmpDecap {
         Vec::new()
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        Vec::new()
+        if self.segments.is_empty() {
+            Vec::new()
+        } else {
+            vec![ContextAttr::Vrf]
+        }
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        vec![
+            ContextAttr::EgressInterface,
+            ContextAttr::NextHop,
+            ContextAttr::NeighbourTarget,
+        ]
     }
     fn reads(&self) -> Vec<Dependency> {
         vec![overlay_object(&self.meta)]
@@ -507,24 +570,46 @@ impl NetFunction for VcmpDecap {
                 state,
             ),
         );
-        let other = match &self.plain {
-            Some(next) => self.meta.forward(
-                plain,
-                next,
-                ReasonCode::Passed,
-                "no VCMP encapsulation",
-                ctx.clone(),
-                state,
+        match &self.plain {
+            Some(next) => push_nonempty(
+                &mut out,
+                self.meta.forward(
+                    plain,
+                    next,
+                    ReasonCode::Passed,
+                    "no VCMP encapsulation",
+                    ctx.clone(),
+                    state,
+                ),
             ),
-            None => self.meta.branch(
-                plain,
-                Outcome::Deliver(Destination::Device(self.meta.device.clone())),
-                Reason::new(ReasonCode::Delivered, format!("to {}", self.meta.device)),
-                ctx.clone(),
-                state,
-            ),
-        };
-        push_nonempty(&mut out, other);
+            None => {
+                let d = plain.decapsulate();
+                let other_encap = plain.difference(&d.plain);
+                push_nonempty(
+                    &mut out,
+                    self.meta.branch(
+                        d.plain,
+                        Outcome::Deliver(Destination::Device(self.meta.device.clone())),
+                        Reason::new(ReasonCode::Delivered, format!("to {}", self.meta.device)),
+                        ctx.clone(),
+                        state,
+                    ),
+                );
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        other_encap,
+                        ReasonCode::UnhandledStanza,
+                        format!(
+                            "encapsulated packets reach {} with no decapsulation",
+                            self.meta.device
+                        ),
+                        ctx,
+                        state,
+                    ),
+                );
+            }
+        }
         out
     }
 }

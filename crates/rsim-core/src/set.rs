@@ -22,21 +22,15 @@ pub struct SetBase {
     pub(crate) eq: Edge,
     /// The cube of all levels of the original bank.
     pub(crate) orig_cube: Edge,
-    /// The cube of all levels of the current bank.
-    pub(crate) cur_cube: Edge,
     /// The cube of the inner levels of the header bits below the
     /// encapsulation fields.
     pub(crate) inner_cube: Edge,
     /// The cube of all current levels and inner header levels.
     pub(crate) cur_inner_cube: Edge,
-    /// The original bank equals the current bank on the flow bits.
-    pub(crate) eq_flow: Edge,
     /// The current bank equals the work bank on the flow bits.
     pub(crate) eq_cw_flow: Edge,
     /// The cube of the flow bits on the current bank.
     pub(crate) cur_flow_cube: Edge,
-    /// The cube of the flow bits on the work bank.
-    pub(crate) work_flow_cube: Edge,
     /// The cube of the flow bits on the current and work banks.
     pub(crate) cur_work_flow_cube: Edge,
     /// The cube of the non-flow current bits and inner header levels.
@@ -91,10 +85,8 @@ impl SetBase {
         let inner_cube = b.dd.cube(&inner)?;
         let cur_inner_cube = b.dd.and(cur_cube, inner_cube)?;
         let flow = bits::flow_bits();
-        let mut eq_flow = Edge::TRUE;
         let mut eq_cw_flow = Edge::TRUE;
         for &x in flow.iter().rev() {
-            eq_flow = b.eq_bit(x, Bank::Original, Bank::Current, eq_flow)?;
             eq_cw_flow = b.eq_bit(x, Bank::Current, Bank::Work, eq_cw_flow)?;
         }
         let cur_flow: Vec<u32> = flow.iter().map(|&x| level(x, Bank::Current)).collect();
@@ -204,13 +196,10 @@ impl SetBase {
             frozen,
             eq,
             orig_cube,
-            cur_cube,
             inner_cube,
             cur_inner_cube,
-            eq_flow,
             eq_cw_flow,
             cur_flow_cube,
-            work_flow_cube,
             cur_work_flow_cube,
             non_flow_cur_inner_cube,
             orig_reply_varied_cube,
@@ -243,13 +232,6 @@ impl SetBase {
 pub(crate) enum MapKind {
     /// The current and the work levels of the flow bits swap.
     CurrentWorkFlow,
-    /// The original and the work levels of the flow bits swap.
-    OriginalWorkFlow,
-    /// The original and the current levels of the flow bits swap.
-    OriginalCurrentFlow,
-    /// A flow relation in the reverse direction: source and destination
-    /// swap, and the two banks swap.
-    ReverseFlow,
     /// The source and destination fields of both the original and current banks swap.
     ReplySwapBoth,
     /// The current and the inner levels of the header bits below the
@@ -477,8 +459,6 @@ impl Ops<'_> {
         let flow = bits::flow_bits();
         let pairs = match kind {
             MapKind::CurrentWorkFlow => swap(Bank::Current, Bank::Work, &flow),
-            MapKind::OriginalWorkFlow => swap(Bank::Original, Bank::Work, &flow),
-            MapKind::OriginalCurrentFlow => swap(Bank::Original, Bank::Current, &flow),
             MapKind::CurrentInner => {
                 let header: Vec<u32> = bits::header_bits().collect();
                 swap(Bank::Current, Bank::Inner, &header)
@@ -491,19 +471,6 @@ impl Ops<'_> {
                     [(a, b), (b, a)]
                 })
                 .collect(),
-            MapKind::ReverseFlow => {
-                let pairs = bits::swap_pairs();
-                let sw = swapped(&pairs);
-                flow.iter()
-                    .flat_map(|&x| {
-                        let y = sw(x);
-                        [
-                            (level(x, Bank::Original), level(y, Bank::Current)),
-                            (level(x, Bank::Current), level(y, Bank::Original)),
-                        ]
-                    })
-                    .collect()
-            }
             MapKind::ReplySwapBoth => bits::swap_pairs()
                 .into_iter()
                 .flat_map(|(a, b)| {
@@ -528,21 +495,6 @@ impl Ops<'_> {
         let e = self.dd.cube(&ls)?;
         self.cubes.insert(key, e);
         Ok(e)
-    }
-}
-
-/// The function that gives the partner of a bit in a list of swap pairs.
-fn swapped(pairs: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
-    move |x| {
-        for &(a, b) in pairs {
-            if x == a {
-                return b;
-            }
-            if x == b {
-                return a;
-            }
-        }
-        x
     }
 }
 

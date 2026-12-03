@@ -15,7 +15,7 @@ use crate::rules::{
 };
 use crate::session::StateAction;
 
-fn qos_reads_of(rules: &[Rule<RuleAction>]) -> Vec<HeaderField> {
+pub(crate) fn qos_reads_of<A>(rules: &[Rule<A>]) -> Vec<HeaderField> {
     let mut v: Vec<HeaderField> = rules
         .iter()
         .flat_map(|r| match &r.body {
@@ -383,21 +383,53 @@ impl NetFunction for FirewallPolicy {
         predicates_of(&self.rules)
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        if let Attr::Known(SessionMatch::Untracked { .. }) = &ctx.session {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if matches!(
+            &ctx.session,
+            Attr::Known(SessionMatch::Untracked { .. }) | Attr::Unknown
+        ) {
             return self.untracked(input, ctx, state);
         }
-        if let Attr::Known(SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. }) =
-            &ctx.session
-            && self.established != StateAction::Continue
+        if let Attr::Known(
+            SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
+        ) = &ctx.session
         {
-            return vec![self.meta.forward(
-                input.clone(),
-                &self.next,
-                ReasonCode::SessionMatched,
-                format!("policy {}, session {index} passes", self.policy),
-                ctx.clone(),
-                state,
-            )];
+            match self.established {
+                StateAction::Accept => {
+                    return vec![self.meta.forward(
+                        input.clone(),
+                        &self.next,
+                        ReasonCode::SessionMatched,
+                        format!("policy {}, session {index} passes", self.policy),
+                        ctx.clone(),
+                        state,
+                    )];
+                }
+                StateAction::Drop => {
+                    return vec![self.meta.drop(
+                        input.clone(),
+                        ReasonCode::Denied,
+                        format!("policy {}, state policy drops session {index}", self.policy),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Unknown => {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::MatchUnknown,
+                        format!(
+                            "policy {}, state policy action for session {index} not known",
+                            self.policy
+                        ),
+                        ctx,
+                        state,
+                    )];
+                }
+                StateAction::Continue => {}
+            }
         }
         let parts = evaluate(&self.rules, &self.default, input, &|i| {
             self.scopes[i].eval(ctx)

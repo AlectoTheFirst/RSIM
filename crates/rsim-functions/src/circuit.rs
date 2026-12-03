@@ -9,7 +9,6 @@ use rsim_core::{
 };
 
 use crate::common::{Meta, push_nonempty};
-use crate::forwarding::meta_methods;
 
 /// One VLAN tag: the VLAN and the TPID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -144,7 +143,30 @@ pub struct Circuit {
 }
 
 impl NetFunction for Circuit {
-    meta_methods!(FunctionKind::Circuit);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::Circuit
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        vec![
+            rsim_core::HeaderField::L2Priority,
+            rsim_core::HeaderField::InnerL2Priority,
+        ]
+    }
+    fn enters_device(&self) -> bool {
+        true
+    }
 
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         for s in self
@@ -180,10 +202,9 @@ impl NetFunction for Circuit {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let mut c = ctx.clone();
+        let mut c = ctx.cross_device();
         c.device = Attr::Known(self.meta.device.clone());
         c.ingress_port = Attr::Known(self.port.clone());
-        c.bridge_domain = Attr::Unset;
         let mut out = Vec::new();
         let mut rest = input.clone();
         let mut unclear = input.empty();
@@ -288,7 +309,27 @@ pub struct TagStack {
 }
 
 impl NetFunction for TagStack {
-    meta_methods!(FunctionKind::TagStack);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::TagStack
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        vec![
+            rsim_core::HeaderField::L2Priority,
+            rsim_core::HeaderField::InnerL2Priority,
+        ]
+    }
 
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()

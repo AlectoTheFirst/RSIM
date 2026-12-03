@@ -146,11 +146,11 @@ fn fault_of(s: &PacketSet) -> Result<(), Stop> {
 
 /// The full state of a branch at the input of a function. A return to the
 /// same full state is a loop.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct StateKey {
+/// The state of a function visit, without packets, for loop detection.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LoopKey {
     function: FunctionId,
     ctx: Context,
-    packets: PacketSet,
     state: FlowState,
 }
 
@@ -192,17 +192,33 @@ impl<'t> Executor<'t> {
     pub fn run(&self, q: &Query) -> Result<Answer, ExecError> {
         let mut outs = Vec::new();
         let mut count = Count::default();
+        let summary_arena =
+            if q.packets.arena().budget().is_none() && q.packets.arena().fault().is_none() {
+                Arc::clone(q.packets.arena())
+            } else {
+                self.twin.arena(None)
+            };
         for (set, ingress) in self.resolve(q)? {
             if set.is_empty() {
                 continue;
             }
             match &ingress {
-                Ingress::Found { function, .. } if count.branches < self.opts.max_branches => {
+                Ingress::Found { function, .. }
+                    if count.branches < self.opts.max_branches
+                        && count.runs < self.opts.max_runs =>
+                {
                     let start = function.clone();
-                    self.run_part(&set, &ingress, &start, q, &mut outs, &mut count)?;
+                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count)?;
+                }
+                Ingress::Found { .. } if count.branches >= self.opts.max_branches => {
+                    let v = Verdict::Unknown(self.branch_limit());
+                    outs.push(ended(&set, ingress.clone(), v));
                 }
                 Ingress::Found { .. } => {
-                    let v = Verdict::Unknown(self.branch_limit());
+                    let v = Verdict::Unknown(Reason::new(
+                        ReasonCode::SetBudget,
+                        format!("run limit {} reached", self.opts.max_runs),
+                    ));
                     outs.push(ended(&set, ingress.clone(), v));
                 }
                 Ingress::NotFound(r) => {
@@ -210,11 +226,15 @@ impl<'t> Executor<'t> {
                 }
             }
         }
-        Ok(assemble(q.mode, &q.packets, outs))
+        Ok(assemble(q.mode, &q.packets, &summary_arena, outs))
     }
 
     /// The parts of the input with their ingress.
     fn resolve(&self, q: &Query) -> Result<Vec<(PacketSet, Ingress)>, ExecError> {
+        fault_of(&q.packets).map_err(|s| match s {
+            Stop::Fault(e) => ExecError::PacketSet(e),
+            Stop::Error(e) => e,
+        })?;
         if let Some((d, i)) = &q.ingress {
             let f = self
                 .twin
@@ -233,6 +253,10 @@ impl<'t> Executor<'t> {
         let part = q
             .packets
             .partition_by_prefix(AddrField::Src, self.twin.ingress_table());
+        fault_of(&q.packets).map_err(|s| match s {
+            Stop::Fault(e) => ExecError::PacketSet(e),
+            Stop::Error(e) => e,
+        })?;
         let mut out: Vec<(PacketSet, Ingress)> = Vec::new();
         // The attachment parts with the same device, interface and function
         // join into one part, at the index of the first of them, with the
@@ -296,47 +320,40 @@ impl<'t> Executor<'t> {
     /// the first bit of its original requests. A part that cannot split, or
     /// a part over the budget when the query has [`ExecOptions::max_runs`]
     /// runs, gets `Unknown` with the reason `SetBudget`.
+    #[allow(clippy::too_many_arguments)]
     fn run_part(
         &self,
         input: &PacketSet,
         ingress: &Ingress,
         start: &FunctionId,
         q: &Query,
+        pending: usize,
         outs: &mut Vec<RunOut>,
         count: &mut Count,
     ) -> Result<(), ExecError> {
         count.runs += 1;
         let branches = count.branches;
-        // Each run has a new arena, so a query that runs again gives the
-        // same answer.
         let s = input.copy_to(&self.twin.run_arena(self.opts.node_budget));
         let (state, n) = (FlowState::new(), &mut count.branches);
         let r = fault_of(&s).and_then(|()| self.try_run(&s, ingress, start, q, state, n));
         match r {
             Ok(out) => outs.push(out),
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
-                // The branches of the dropped run do not count.
                 count.branches = branches;
-                // The arena of the input can have the fault of a run, so
-                // the split then works on a copy in an arena with no budget.
-                let input = if input.arena().fault().is_some() {
-                    input.copy_to(&self.twin.arena(None))
-                } else {
-                    input.clone()
-                };
-                let input = &input;
-                let split = if count.runs < self.opts.max_runs {
-                    input.split_on_first_bit()
+                let safe_input = input.copy_to(&self.twin.arena(None));
+                let can_split = count.runs + pending + 1 < self.opts.max_runs;
+                let split = if can_split {
+                    safe_input.split_on_first_bit()
                 } else {
                     None
                 };
                 match split {
                     Some((a, b)) => {
-                        self.run_part(&a, ingress, start, q, outs, count)?;
-                        self.run_part(&b, ingress, start, q, outs, count)?;
+                        self.run_part(&a, ingress, start, q, pending + 1, outs, count)?;
+                        self.run_part(&b, ingress, start, q, pending, outs, count)?;
                     }
                     None => {
-                        let detail = if count.runs < self.opts.max_runs {
+                        let detail = if can_split {
                             format!("one original request over the node budget {budget}")
                         } else {
                             format!(
@@ -345,7 +362,7 @@ impl<'t> Executor<'t> {
                             )
                         };
                         outs.push(ended(
-                            input,
+                            &safe_input,
                             ingress.clone(),
                             Verdict::Unknown(Reason::new(ReasonCode::SetBudget, detail)),
                         ));
@@ -359,7 +376,7 @@ impl<'t> Executor<'t> {
     }
 
     /// Walks the packets of one run from the start function, and runs the
-    /// replies in the same arena.
+    /// replies in separate arenas.
     fn try_run(
         &self,
         s: &PacketSet,
@@ -377,13 +394,18 @@ impl<'t> Executor<'t> {
         if !req.is_empty() {
             return Err(ExecError::StartRequiresContext(start.clone(), req).into());
         }
+        if self.opts.max_steps == 0 {
+            return Ok(ended(
+                s,
+                ingress.clone(),
+                Verdict::Unknown(Reason::new(ReasonCode::StepBudget, "step limit 0 reached")),
+            ));
+        }
         let nodes = self.walk(start, s.clone(), state, branches)?;
         let parts = aggregate(&nodes).map_err(ExecError::Aggregation)?;
         fault_of(s)?;
-        if self.opts.check_contract {
-            check_parts(&parts, s).map_err(ExecError::Aggregation)?;
-            fault_of(s)?;
-        }
+        check_parts(&parts, s).map_err(ExecError::Aggregation)?;
+        fault_of(s)?;
         let run = Run {
             ingress: ingress.clone(),
             input: s.clone(),
@@ -417,32 +439,64 @@ impl<'t> Executor<'t> {
             };
             let result = match d {
                 Destination::Endpoint(_) => {
-                    match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
-                        (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
-                            Some(f) => {
-                                let ing = Ingress::Found {
-                                    device: dev.clone(),
-                                    interface: iface.clone(),
-                                    function: f.clone(),
-                                    basis: IngressBasis::Reply,
-                                };
-                                let rs = b.packets.reply();
-                                fault_of(&rs)?;
-                                let q = Query {
-                                    ingress: None,
-                                    packets: rs.clone(),
-                                    reply: false,
-                                    mode,
-                                };
-                                let o =
-                                    self.try_run(&rs, &ing, f, &q, b.state.clone(), branches)?;
-                                ReplyResult::Ran(Box::new(assemble(mode, &rs, vec![o])))
-                            }
-                            None => {
-                                ReplyResult::NotRun(format!("no ingress function at {dev}/{iface}"))
-                            }
-                        },
-                        _ => ReplyResult::NotRun("delivering interface not known".to_string()),
+                    if *branches >= self.opts.max_branches {
+                        ReplyResult::NotRun(format!(
+                            "branch limit {} reached",
+                            self.opts.max_branches
+                        ))
+                    } else {
+                        match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
+                            (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
+                                Some(f) => {
+                                    let ing = Ingress::Found {
+                                        device: dev.clone(),
+                                        interface: iface.clone(),
+                                        function: f.clone(),
+                                        basis: IngressBasis::Reply,
+                                    };
+                                    let reply_arena = self.twin.run_arena(self.opts.node_budget);
+                                    let rs_fwd = b.packets.copy_to(&reply_arena);
+                                    let rs = rs_fwd.reply();
+                                    let reply_state = b.state.copy_to(&reply_arena);
+                                    let r = fault_of(&rs).and_then(|()| {
+                                        let q = Query {
+                                            ingress: None,
+                                            packets: rs.clone(),
+                                            reply: false,
+                                            mode,
+                                        };
+                                        self.try_run(&rs, &ing, f, &q, reply_state, branches)
+                                    });
+                                    match r {
+                                        Ok(o) => {
+                                            let sa = self.twin.arena(None);
+                                            ReplyResult::Ran(Box::new(assemble(
+                                                mode,
+                                                &rs,
+                                                &sa,
+                                                vec![o],
+                                            )))
+                                        }
+                                        Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                                            ReplyResult::NotRun(format!(
+                                                "reply over the node budget {budget}"
+                                            ))
+                                        }
+                                        Err(Stop::Error(ExecError::StartRequiresContext(
+                                            func,
+                                            _,
+                                        ))) => ReplyResult::NotRun(format!(
+                                            "reply ingress {func} requires context"
+                                        )),
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                None => ReplyResult::NotRun(format!(
+                                    "no ingress function at {dev}/{iface}"
+                                )),
+                            },
+                            _ => ReplyResult::NotRun("delivering interface not known".to_string()),
+                        }
                     }
                 }
                 Destination::Device(d) => {
@@ -467,6 +521,7 @@ impl<'t> Executor<'t> {
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
     )]
+    #[allow(clippy::too_many_arguments)]
     fn open(
         &self,
         id: &FunctionId,
@@ -474,26 +529,27 @@ impl<'t> Executor<'t> {
         ctx: Context,
         state: FlowState,
         nodes: &mut Vec<ExecNode>,
-        visited: &mut BTreeSet<StateKey>,
+        visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>,
     ) -> Result<Frame, Stop> {
         let f = self
             .twin
-            .function(id)
-            .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?
-            .clone();
+            .function_arc(id)
+            .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?;
         let branches = f.apply(&packets, &ctx, &state);
         fault_of(&packets)?;
         if self.opts.check_contract {
             check_contract(f.as_ref(), &packets, &ctx, &branches)?;
             fault_of(&packets)?;
         }
-        let key = StateKey {
+        let key = LoopKey {
             function: id.clone(),
             ctx,
-            packets,
             state,
         };
-        visited.insert(key.clone());
+        visited
+            .entry(key.clone())
+            .or_default()
+            .push(packets.clone());
         nodes.push(ExecNode {
             function: id.clone(),
             edges: Vec::with_capacity(branches.len()),
@@ -502,6 +558,7 @@ impl<'t> Executor<'t> {
             node: nodes.len() - 1,
             f,
             key,
+            packets,
             pending: branches.into_iter(),
         })
     }
@@ -521,7 +578,7 @@ impl<'t> Executor<'t> {
         branches: &mut usize,
     ) -> Result<Vec<ExecNode>, Stop> {
         let mut nodes = Vec::new();
-        let mut visited = BTreeSet::new();
+        let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
         let mut stack = vec![self.open(
             start,
             packets,
@@ -532,32 +589,57 @@ impl<'t> Executor<'t> {
         )?];
         while let Some(top) = stack.last_mut() {
             let Some(b) = top.pending.next() else {
-                visited.remove(&top.key);
+                if let Some(list) = visited.get_mut(&top.key) {
+                    list.pop();
+                    if list.is_empty() {
+                        visited.remove(&top.key);
+                    }
+                }
                 stack.pop();
                 continue;
             };
             *branches += 1;
             let parent = top.node;
-            let step = trace_step(top.f.as_ref(), &top.key.packets, &b);
-            fault_of(&top.key.packets)?;
+            let step = trace_step(top.f.as_ref(), &top.packets, &b);
+            fault_of(&top.packets)?;
             let depth = stack.len();
-            let edge = match &b.outcome {
+            match &b.outcome {
                 Outcome::Forward(next) => {
-                    let next_key = StateKey {
+                    let next_key = LoopKey {
                         function: next.clone(),
                         ctx: b.ctx.clone(),
-                        packets: b.packets.clone(),
                         state: b.state.clone(),
                     };
-                    if visited.contains(&next_key) {
-                        terminal(
-                            step,
+                    let seen = visited
+                        .get(&next_key)
+                        .map(|list| list.iter().fold(b.packets.empty(), |acc, s| acc.union(s)));
+                    let (looped, fresh) = match seen {
+                        Some(s) => {
+                            let l = b.packets.intersect(&s);
+                            let r = b.packets.difference(&s);
+                            (l, r)
+                        }
+                        None => (b.packets.empty(), b.packets.clone()),
+                    };
+                    fault_of(&b.packets)?;
+                    if !looped.is_empty() {
+                        let mut loop_step = step.clone();
+                        loop_step.output = looped;
+                        let edge = terminal(
+                            loop_step,
                             Verdict::Drop(Reason::new(ReasonCode::Loop, format!("loop at {next}"))),
-                            b,
-                        )
-                    } else if depth >= self.opts.max_steps {
+                            b.clone(),
+                        );
+                        nodes[parent].edges.push(edge);
+                    }
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    let mut fresh_step = step;
+                    fresh_step.output = fresh.clone();
+                    let edge = if depth >= self.opts.max_steps {
                         terminal(
-                            step,
+                            fresh_step,
                             Verdict::Unknown(Reason::new(
                                 ReasonCode::StepBudget,
                                 format!("step limit {} reached", self.opts.max_steps),
@@ -565,38 +647,38 @@ impl<'t> Executor<'t> {
                             b,
                         )
                     } else if *branches > self.opts.max_branches {
-                        terminal(step, Verdict::Unknown(self.branch_limit()), b)
+                        terminal(fresh_step, Verdict::Unknown(self.branch_limit()), b)
                     } else {
                         let next = next.clone();
                         let child =
-                            self.open(&next, b.packets, b.ctx, b.state, &mut nodes, &mut visited)?;
+                            self.open(&next, fresh, b.ctx, b.state, &mut nodes, &mut visited)?;
                         let idx = child.node;
                         stack.push(child);
                         ExecEdge {
-                            step,
+                            step: fresh_step,
                             next: Some(idx),
                             end: None,
                         }
-                    }
+                    };
+                    nodes[parent].edges.push(edge);
                 }
                 Outcome::Deliver(d) => {
                     let v = Verdict::Deliver(d.clone());
-                    terminal(step, v, b)
+                    nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Exit(x) => {
                     let v = Verdict::Exit(x.clone());
-                    terminal(step, v, b)
+                    nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Drop => {
                     let v = Verdict::Drop(b.reason.clone());
-                    terminal(step, v, b)
+                    nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Unknown => {
                     let v = Verdict::Unknown(b.reason.clone());
-                    terminal(step, v, b)
+                    nodes[parent].edges.push(terminal(step, v, b));
                 }
-            };
-            nodes[parent].edges.push(edge);
+            }
         }
         Ok(nodes)
     }
@@ -606,7 +688,8 @@ impl<'t> Executor<'t> {
 struct Frame {
     node: usize,
     f: Arc<dyn NetFunction>,
-    key: StateKey,
+    key: LoopKey,
+    packets: PacketSet,
     pending: std::vec::IntoIter<Branch>,
 }
 
@@ -634,7 +717,12 @@ fn ended(input: &PacketSet, ingress: Ingress, verdict: Verdict) -> RunOut {
 /// The answer of the runs of one query. The branch indexes count over all
 /// runs. A path query has 1 summary part: if the parts have different
 /// results, the result depends on fields that the query does not state.
-fn assemble(mode: Mode, input: &PacketSet, outs: Vec<RunOut>) -> Answer {
+fn assemble(
+    mode: Mode,
+    input: &PacketSet,
+    summary_arena: &Arc<rsim_core::SetArena>,
+    outs: Vec<RunOut>,
+) -> Answer {
     let mut runs = Vec::new();
     let mut parts = Vec::new();
     let mut replies = Vec::new();
@@ -648,25 +736,49 @@ fn assemble(mode: Mode, input: &PacketSet, outs: Vec<RunOut>) -> Answer {
             });
         }
         offset += n;
-        parts.extend(o.parts);
+        for p in o.parts {
+            parts.push(Part {
+                packets: p.packets.copy_to(summary_arena),
+                summary: p.summary,
+            });
+        }
         runs.push(o.run);
     }
     let summary = match mode {
-        Mode::Set => parts,
+        Mode::Set => crate::answer::merge(parts),
         Mode::Path => {
-            let s = match parts.first() {
-                Some(first) if parts.iter().all(|p| p.summary == first.summary) => {
-                    first.summary.clone()
-                }
-                _ => Summary::Same(Verdict::Unknown(Reason::new(
-                    ReasonCode::MatchUnknown,
-                    "result depends on unstated fields",
-                ))),
-            };
-            vec![Part {
-                packets: input.project_original(),
-                summary: s,
-            }]
+            if parts.is_empty() {
+                Vec::new()
+            } else {
+                let s = match parts.first() {
+                    Some(first) if parts.iter().all(|p| p.summary == first.summary) => {
+                        first.summary.clone()
+                    }
+                    _ => parts
+                        .iter()
+                        .find_map(|p| match &p.summary {
+                            Summary::Same(Verdict::Unknown(r))
+                                if matches!(
+                                    r.code,
+                                    ReasonCode::SetBudget | ReasonCode::StepBudget
+                                ) =>
+                            {
+                                Some(p.summary.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            Summary::Same(Verdict::Unknown(Reason::new(
+                                ReasonCode::MatchUnknown,
+                                "result depends on unstated fields",
+                            )))
+                        }),
+                };
+                vec![Part {
+                    packets: input.copy_to(summary_arena).project_original(),
+                    summary: s,
+                }]
+            }
         }
     };
     Answer {
@@ -738,7 +850,28 @@ fn trace_step(f: &dyn NetFunction, input: &PacketSet, b: &Branch) -> TraceStep {
     }
 }
 
-/// Checks the partition rule and the QoS rule of the function contract.
+fn ctx_attr_eq(a: &Context, b: &Context, attr: ContextAttr) -> bool {
+    match attr {
+        ContextAttr::Device => a.device == b.device,
+        ContextAttr::IngressInterface => a.ingress_interface == b.ingress_interface,
+        ContextAttr::Vrf => a.vrf == b.vrf,
+        ContextAttr::SrcZone => a.src_zone == b.src_zone,
+        ContextAttr::DstZone => a.dst_zone == b.dst_zone,
+        ContextAttr::Session => a.session == b.session,
+        ContextAttr::EgressInterface => a.egress_interface == b.egress_interface,
+        ContextAttr::NextHop => a.next_hop == b.next_hop,
+        ContextAttr::NeighbourTarget => a.neighbour == b.neighbour,
+        ContextAttr::Application => a.application == b.application,
+        ContextAttr::TrafficClass => a.traffic_class == b.traffic_class,
+        ContextAttr::DropPrecedence => a.drop_precedence == b.drop_precedence,
+        ContextAttr::Queue => a.queue == b.queue,
+        ContextAttr::IngressPort => a.ingress_port == b.ingress_port,
+        ContextAttr::BridgeDomain => a.bridge_domain == b.bridge_domain,
+    }
+}
+
+/// Checks the partition rule, QoS header rule, and context attribute rule of
+/// the function contract.
 pub fn check_contract(
     f: &dyn NetFunction,
     input: &PacketSet,
@@ -750,25 +883,48 @@ pub fn check_contract(
         detail,
     };
     check_partition(input, branches).map_err(violation)?;
-    if f.qos_writes().is_empty() {
-        let marks = [HeaderField::Dscp, HeaderField::Ecn];
-        let before = input.project_with_original(&marks);
+    let qos_written = f.qos_writes();
+    let kept_qos: Vec<HeaderField> = HeaderField::QOS
+        .into_iter()
+        .filter(|h| !qos_written.contains(h))
+        .collect();
+    if !kept_qos.is_empty() {
+        let before = input.project_with_original(&kept_qos);
         for b in branches {
-            if !b.packets.project_with_original(&marks).is_subset(&before) {
+            if !b
+                .packets
+                .project_with_original(&kept_qos)
+                .is_subset(&before)
+            {
                 return Err(violation(
-                    "the marking changed, and the function declares no QoS write".into(),
+                    "a QoS marking changed without a declared QoS write".into(),
                 ));
             }
-            let provides = f.provides();
-            let class_kept = (provides.contains(&ContextAttr::TrafficClass)
-                || b.ctx.traffic_class == ctx.traffic_class)
-                && (provides.contains(&ContextAttr::DropPrecedence)
-                    || b.ctx.drop_precedence == ctx.drop_precedence)
-                && (provides.contains(&ContextAttr::Queue) || b.ctx.queue == ctx.queue);
-            if !class_kept {
-                return Err(violation(
-                    "the class changed, and the function does not provide it".into(),
-                ));
+        }
+    }
+    let provides = f.provides();
+    let clears = f.clears();
+    let enters = f.enters_device();
+    for b in branches {
+        for attr in ContextAttr::ALL {
+            if provides.contains(&attr) {
+                continue;
+            }
+            if enters && !ContextAttr::CROSS_DEVICE.contains(&attr) {
+                if b.ctx.is_set(attr) {
+                    return Err(violation(format!(
+                        "enters_device function left attribute {attr:?} set"
+                    )));
+                }
+                continue;
+            }
+            if clears.contains(&attr) && !b.ctx.is_set(attr) {
+                continue;
+            }
+            if !ctx_attr_eq(&b.ctx, ctx, attr) {
+                return Err(violation(format!(
+                    "attribute {attr:?} changed without being provided or cleared"
+                )));
             }
         }
     }
@@ -782,11 +938,25 @@ pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), Str
     let orig = |s: &PacketSet| s.project_original();
     let mut plain = Vec::new();
     let mut groups: BTreeMap<(u8, String, String), BTreeMap<u32, PacketSet>> = BTreeMap::new();
+    let mut alt_kinds: BTreeMap<(String, String), rsim_core::AlternativeKind> = BTreeMap::new();
     for b in branches {
         if b.packets.is_empty() {
             return Err("a branch is empty".into());
         }
+        if b.alternative.is_some() && b.flood_copy.is_some() {
+            return Err("a branch has both an alternative and a flood copy".into());
+        }
         if let Some(a) = &b.alternative {
+            let k = (a.choice.to_string(), a.key.clone());
+            if let Some(&prev) = alt_kinds.get(&k)
+                && prev != a.kind
+            {
+                return Err(format!(
+                    "choice {} key {} mixes alternative kinds",
+                    a.choice, a.key
+                ));
+            }
+            alt_kinds.insert(k, a.kind);
             let g = groups
                 .entry((0, a.choice.to_string(), a.key.clone()))
                 .or_default()

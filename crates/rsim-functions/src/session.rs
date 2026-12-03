@@ -71,10 +71,28 @@ impl NetFunction for SessionLookup {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let dev = &self.meta.device;
+        let sessions = state.sessions(dev);
+        if matches!(ctx.vrf, Attr::Unknown) && !sessions.is_empty() {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::UnknownAttribute,
+                "VRF not known for session lookup",
+                ctx,
+                state,
+            )];
+        }
         let mut out = Vec::new();
         let mut rest = input.clone();
-        for (i, s) in state.sessions(dev).iter().enumerate() {
+        for (i, s) in sessions.iter().enumerate() {
+            if let (Some(sv), Some(cv)) = (&s.vrf, ctx.vrf.known())
+                && sv != cv
+            {
+                continue;
+            }
             let index = u32::try_from(i).expect("too many sessions");
             for dir in [SessionDirection::Reply, SessionDirection::Forward] {
                 if rest.is_empty() {
@@ -209,6 +227,18 @@ impl NetFunction for SessionCommit {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if matches!(ctx.session, Attr::Unknown) {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::UnknownAttribute,
+                "session state not known",
+                ctx,
+                state,
+            )];
+        }
         let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
             &ctx.session
         else {
@@ -221,9 +251,6 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         };
-        if input.is_empty() {
-            return Vec::new();
-        }
         let (entry_flow, commit_flow) = entry.session_binding(input);
         let translated = entry_flow != commit_flow;
         if !translated && !self.keep_untranslated {
@@ -242,6 +269,7 @@ impl NetFunction for SessionCommit {
                 entry_flow,
                 commit_flow,
                 translated,
+                vrf: ctx.vrf.known().cloned(),
                 created_by: self.meta.id.clone(),
             },
         );
@@ -293,6 +321,9 @@ impl NetFunction for SessionBypass {
         vec![self.established.clone(), self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         match &ctx.session {
             Attr::Known(
                 SessionMatch::Forward { index, .. } | SessionMatch::Reply { index, .. },
@@ -306,12 +337,19 @@ impl NetFunction for SessionBypass {
                     state,
                 )]
             }
-            _ => vec![self.meta.forward(
+            Attr::Known(SessionMatch::New { .. }) => vec![self.meta.forward(
                 input.clone(),
                 &self.next,
                 ReasonCode::Passed,
                 "no session",
                 ctx.clone(),
+                state,
+            )],
+            _ => vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::UnknownAttribute,
+                "session state not known",
+                ctx,
                 state,
             )],
         }
