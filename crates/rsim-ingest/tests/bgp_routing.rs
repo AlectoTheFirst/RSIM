@@ -935,6 +935,26 @@ fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
 }
 
 #[test]
+fn an_acl_that_blocks_bfd_on_a_device_with_a_bfd_line_is_a_gap() {
+    let x1 = fixture("x1-config.txt").replace("hostname x1\n", "hostname x1\nbfd\n!\n");
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "x1".into(),
+        section: "config".into(),
+        text: "ipv4 access-list NO-BFD\n 10 deny udp any any eq 3784\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-BFD ingress\n".into(),
+    });
+    let inputs = inputs_with(&fixture("n1-config.txt"), &x1);
+    let s = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer])
+        .expect("the scenario builds");
+    assert_eq!(
+        gaps(&s),
+        [
+            "n1: bgp gap: neighbor 198.51.100.2: session filters not decided: the use of BFD is not read on n1",
+            "x1: bgp gap: neighbor 198.51.100.1: session filters not decided: the use of BFD is not read on x1"
+        ]
+    );
+}
+
+#[test]
 fn an_acl_that_blocks_ospf_takes_the_adjacency_down() {
     let build = || {
         merged_x1(
@@ -995,7 +1015,7 @@ fn a_patch_that_deletes_a_line_of_an_iosxr_policy_moves_the_route() {
             inputs(),
             &BTreeMap::new(),
             &BTreeMap::new(),
-            &[layer.clone()],
+            std::slice::from_ref(&layer),
         )
         .expect("the scenario builds")
     };

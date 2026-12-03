@@ -853,7 +853,9 @@ pub fn assemble_scenario(
                 }
             }
             Layer::State(StateOp::HaActive { device }) => {
-                vendor_of(&base, l, device)?;
+                if !base.vendors.contains_key(device) {
+                    return Err(format!("{l}: no device {device} in the twin"));
+                }
                 return Err(format!("{l}: no HA pair of {device} in the twin"));
             }
             Layer::State(StateOp::DeviceDown { device }) => {

@@ -526,7 +526,7 @@ fn a_merged_snippet_and_a_patch_on_one_switch_move_the_path_and_keep_their_spans
                 .expect("the scenario builds"),
         )
     };
-    let one = build(&[snippet.clone()]);
+    let one = build(std::slice::from_ref(&snippet));
     assert_eq!(path(&run(&one, "203.0.113.74")).0, ["r1", "r3", "r2"]);
     let down = Layer::parse("link-down r3:Ethernet1/3").unwrap();
     let layers = [snippet, down, cost(200)];
