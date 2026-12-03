@@ -164,12 +164,6 @@ fn bench(c: &mut Criterion) {
             spec("10.254.0.0/24", "10.255.0.0/24", &[(0, 255)]),
             false,
         ),
-        (
-            "wide-flood 16 ports, /27 to /27, tcp, forward",
-            &flood16,
-            spec("192.0.2.0/27", "192.0.2.0/27", &[(6, 6)]),
-            false,
-        ),
     ];
     for (name, twin, s, reply) in &cases {
         let ex = Executor::with_options(twin, opts);
@@ -187,6 +181,31 @@ fn bench(c: &mut Criterion) {
             b.iter(|| black_box(ex.run(&query(twin, black_box(s), *reply)).unwrap()))
         });
     }
+
+    let flood_name = "wide-flood 16 ports, /27 to /27, tcp, forward";
+    let flood_spec = spec("192.0.2.0/27", "192.0.2.0/27", &[(6, 6)]);
+    let ex = Executor::with_options(&flood16, opts);
+    let a = ex.run(&query(&flood16, &flood_spec, false)).unwrap();
+    let nodes: usize = a.runs.iter().map(|r| r.input.arena().local_nodes()).sum();
+    let members: usize = a.summary.iter().map(|p| p.packets.describe().len()).sum();
+    eprintln!(
+        "{flood_name}: {} parts, {} members in the parts, {} branches, {} runs, {nodes} nodes",
+        a.summary.len(),
+        members,
+        a.branches().len(),
+        a.runs.len()
+    );
+    let mut group = c.benchmark_group("wide-flood");
+    group.sample_size(10);
+    group.bench_function(flood_name, |b| {
+        b.iter(|| {
+            black_box(
+                ex.run(&query(&flood16, black_box(&flood_spec), false))
+                    .unwrap(),
+            )
+        })
+    });
+    group.finish();
 }
 
 criterion_group!(benches, bench);

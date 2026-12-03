@@ -802,9 +802,9 @@ fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>>
     let mut dom: Vec<BTreeSet<BestPath>> = vec![BTreeSet::from([BestPath::None]); n];
     let mut queue = std::collections::VecDeque::new();
     let mut in_queue = vec![false; n];
-    for v in 0..n {
+    for (v, slot) in in_queue.iter_mut().enumerate() {
         if has_local_source(g, v) {
-            in_queue[v] = true;
+            *slot = true;
             queue.push_back(v);
         }
     }
