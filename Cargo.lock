@@ -3347,6 +3347,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsim-scenario"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rsim-contract",
+ "rsim-ingest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rsim-store"
 version = "0.1.0"
 dependencies = [

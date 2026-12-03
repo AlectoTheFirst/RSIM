@@ -195,7 +195,7 @@ pub fn load_store_at(
         Ok(e) => e,
         Err(rsim_ingest::estate::ScenarioError::Store(e)) => return Err(err(e.to_string())),
         Err(rsim_ingest::estate::ScenarioError::Layer(e)) => {
-            return Err(QueryError::new(ErrorCode::InvalidQuery, e));
+            return Err(QueryError::new(ErrorCode::InvalidQuery, e.text));
         }
     };
     let coverage = estate.coverage.clone();

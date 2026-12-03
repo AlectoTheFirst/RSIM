@@ -186,7 +186,14 @@ fn from_query_error(e: QueryError) -> Problem {
         | ErrorCode::InvalidFilter
         | ErrorCode::UnknownIngress
         | ErrorCode::StartRequiresContext => 422,
-        ErrorCode::Store | ErrorCode::ContractViolation | ErrorCode::Internal => 500,
+        ErrorCode::UnknownScenario => 404,
+        ErrorCode::ScenarioExists | ErrorCode::LayerConflict => 409,
+        ErrorCode::SnapshotReplaced => 410,
+        ErrorCode::TwinChanged => 412,
+        ErrorCode::Store
+        | ErrorCode::ScenarioStore
+        | ErrorCode::ContractViolation
+        | ErrorCode::Internal => 500,
     };
     problem(status, e.code.as_str(), e.detail)
 }

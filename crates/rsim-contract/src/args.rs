@@ -309,6 +309,8 @@ pub struct TableQueryArgs {
 pub struct LayerArgs {
     /// Links down, each as <device>:<interface>
     pub down: Option<Vec<String>>,
+    /// Scenario name
+    pub scenario: Option<String>,
 }
 
 /// Topology view
