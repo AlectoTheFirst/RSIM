@@ -328,7 +328,7 @@ impl VrfBgp {
 
 /// The BGP routes of the route table of a VRF in a round: the routes that
 /// the install stage selects over the routes of the other protocols.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Installed {
     /// The prefix of each installed BGP route, with true for a route from
     /// an iBGP or a confederation session or a local aggregate.

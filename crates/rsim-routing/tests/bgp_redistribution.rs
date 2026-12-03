@@ -517,7 +517,9 @@ fn a_mutual_redistribution_that_withdraws_its_own_source_is_a_cycle_of_the_round
     // the OSPF route of r2.
     assert_eq!(redistribution_round(&(false, false), false), (true, true));
     assert_eq!(redistribution_round(&(true, true), false), (false, false));
-    match rounds::run((false, false), |s, _| redistribution_round(s, false)) {
+    match rounds::run((false, false), rounds::MAX_ROUNDS, |s| {
+        redistribution_round(s, false)
+    }) {
         Rounds::Cycle { first, states } => {
             assert_eq!(first, 0);
             assert_eq!(states, vec![(false, false), (true, true)]);
@@ -525,7 +527,9 @@ fn a_mutual_redistribution_that_withdraws_its_own_source_is_a_cycle_of_the_round
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        rounds::run((false, false), |s, _| redistribution_round(s, true)),
+        rounds::run((false, false), rounds::MAX_ROUNDS, |s| {
+            redistribution_round(s, true)
+        }),
         Rounds::Converged {
             state: (true, true),
             rounds: 2
