@@ -328,6 +328,34 @@
         "title": "AuthEventPage",
         "type": "object"
       },
+      "BaseHash": {
+        "additionalProperties": false,
+        "description": "Base hash of a section replacement",
+        "properties": {
+          "base_hash": {
+            "description": "Hash of the section in the new base snapshot",
+            "type": "string"
+          },
+          "edit": {
+            "description": "Edit number in the layer, from 1",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "description": "Layer number, from 1",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "layer",
+          "edit",
+          "base_hash"
+        ],
+        "type": "object"
+      },
       "Bindings": {
         "description": "Bindings",
         "properties": {
@@ -724,6 +752,28 @@
           "claims"
         ],
         "title": "ClaimsOut",
+        "type": "object"
+      },
+      "CloneIn": {
+        "additionalProperties": false,
+        "description": "Clone",
+        "properties": {
+          "name": {
+            "description": "Name of the new scenario",
+            "type": "string"
+          },
+          "revision": {
+            "description": "Revision of the source scenario",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "CloneIn",
         "type": "object"
       },
       "CollectOut": {
@@ -1321,6 +1371,130 @@
         "title": "EdgeDeviceBinding",
         "type": "object"
       },
+      "EditIn": {
+        "description": "Edit",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "State layer",
+            "properties": {
+              "kind": {
+                "const": "state",
+                "type": "string"
+              },
+              "text": {
+                "description": "Layer text, for example link-down core1:eth1",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Section replacement",
+            "properties": {
+              "base_hash": {
+                "description": "Hash of the section in the base snapshot",
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "replace-section",
+                "type": "string"
+              },
+              "section": {
+                "type": "string"
+              },
+              "text": {
+                "description": "Section text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "device",
+              "section",
+              "base_hash",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Config snippet",
+            "properties": {
+              "device": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "merge-snippet",
+                "type": "string"
+              },
+              "section": {
+                "type": "string"
+              },
+              "text": {
+                "description": "Config lines or a JSON object",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "device",
+              "section",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Stanza patch",
+            "properties": {
+              "device": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "patch-stanza",
+                "type": "string"
+              },
+              "op": {
+                "$ref": "#/components/schemas/PatchOp"
+              },
+              "path": {
+                "description": "Path of stanza keys",
+                "items": {
+                  "$ref": "#/components/schemas/PathStep"
+                },
+                "type": "array"
+              },
+              "section": {
+                "type": "string"
+              },
+              "text": {
+                "description": "Text of set, insert-before and insert-after",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind",
+              "device",
+              "section",
+              "path",
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "EncapJson": {
         "description": "Encapsulation header",
         "properties": {
@@ -1397,7 +1571,9 @@
               "contract_violation",
               "unknown_table",
               "invalid_filter",
-              "internal"
+              "internal",
+              "unknown_scenario",
+              "scenario_exists"
             ],
             "type": "string"
           },
@@ -1419,6 +1595,31 @@
           {
             "const": "not_a_source_span",
             "description": "Not a source span",
+            "type": "string"
+          },
+          {
+            "const": "layer_conflict",
+            "description": "Layer refused on the base",
+            "type": "string"
+          },
+          {
+            "const": "twin_changed",
+            "description": "Scenario changed by another write",
+            "type": "string"
+          },
+          {
+            "const": "scenario_store",
+            "description": "Scenario files not readable or not writable",
+            "type": "string"
+          },
+          {
+            "const": "snapshot_replaced",
+            "description": "Base snapshot not held",
+            "type": "string"
+          },
+          {
+            "const": "forbidden",
+            "description": "Scope missing",
             "type": "string"
           }
         ]
@@ -2175,6 +2376,105 @@
         "title": "JumpHostsOut",
         "type": "object"
       },
+      "LayerChange": {
+        "additionalProperties": false,
+        "description": "Layer change",
+        "properties": {
+          "edits": {
+            "items": {
+              "$ref": "#/components/schemas/EditIn"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "LayerChange",
+        "type": "object"
+      },
+      "LayerIn": {
+        "additionalProperties": false,
+        "description": "New layer",
+        "properties": {
+          "edits": {
+            "items": {
+              "$ref": "#/components/schemas/EditIn"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edits"
+        ],
+        "title": "LayerIn",
+        "type": "object"
+      },
+      "LayerOut": {
+        "description": "Layer",
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "edits": {
+            "description": "Edits, each with the hash of its text",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "etag": {
+            "type": "string"
+          },
+          "layer": {
+            "description": "Layer number, from 1",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "layer",
+          "enabled",
+          "author",
+          "etag",
+          "edits"
+        ],
+        "type": "object"
+      },
       "LineRangeJson": {
         "description": "Line range",
         "properties": {
@@ -2363,6 +2663,16 @@
           "result"
         ],
         "type": "object"
+      },
+      "PatchOp": {
+        "description": "Patch operation",
+        "enum": [
+          "set",
+          "delete",
+          "insert-before",
+          "insert-after"
+        ],
+        "type": "string"
       },
       "PathAnswerOut": {
         "properties": {
@@ -2687,6 +2997,99 @@
           "destination.ip"
         ],
         "title": "PathQueryArgs",
+        "type": "object"
+      },
+      "PathStep": {
+        "additionalProperties": false,
+        "description": "Path step",
+        "properties": {
+          "index": {
+            "description": "Position among the stanzas with the same key, from 0",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Stanza key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "PreviewOut": {
+        "description": "Preview of a source edit",
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "edit": {
+            "description": "Edit number in the layer, from 1",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "impact_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "layer": {
+            "description": "Layer number, from 1",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stanzas_added": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "stanzas_modified": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "stanzas_removed": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "unhandled_lines": {
+            "items": {
+              "$ref": "#/components/schemas/UnhandledLineOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "layer",
+          "edit",
+          "device",
+          "stanzas_added",
+          "stanzas_modified",
+          "stanzas_removed",
+          "unhandled_lines",
+          "impact_domains"
+        ],
         "type": "object"
       },
       "Problem": {
@@ -3057,6 +3460,30 @@
           "code",
           "detail"
         ],
+        "type": "object"
+      },
+      "RebaseIn": {
+        "additionalProperties": false,
+        "description": "Rebase",
+        "properties": {
+          "base": {
+            "description": "Base snapshot",
+            "type": "string"
+          },
+          "base_hashes": {
+            "items": {
+              "$ref": "#/components/schemas/BaseHash"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "base"
+        ],
+        "title": "RebaseIn",
         "type": "object"
       },
       "ReplyBriefJson": {
@@ -3491,6 +3918,51 @@
         ],
         "type": "object"
       },
+      "RevertIn": {
+        "additionalProperties": false,
+        "description": "Revert",
+        "properties": {
+          "revision": {
+            "description": "Revision, or base for no layer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "RevertIn",
+        "type": "object"
+      },
+      "RevisionOut": {
+        "description": "Revision",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "base": {
+            "description": "Base snapshot",
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "twin": {
+            "description": "Twin",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "action",
+          "author",
+          "base",
+          "twin"
+        ],
+        "type": "object"
+      },
       "Role": {
         "description": "Role",
         "oneOf": [
@@ -3575,6 +4047,149 @@
           "changed"
         ],
         "type": "string"
+      },
+      "ScenarioBrief": {
+        "description": "Scenario of a list",
+        "properties": {
+          "base": {
+            "description": "Base snapshot",
+            "type": "string"
+          },
+          "layers": {
+            "description": "Layer count",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "scenario": {
+            "description": "Scenario name",
+            "type": "string"
+          },
+          "twin": {
+            "description": "Twin",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scenario",
+          "base",
+          "revision",
+          "twin",
+          "layers"
+        ],
+        "type": "object"
+      },
+      "ScenarioIn": {
+        "additionalProperties": false,
+        "description": "New scenario",
+        "properties": {
+          "base": {
+            "description": "Base snapshot",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Scenario name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ScenarioIn",
+        "type": "object"
+      },
+      "ScenarioOut": {
+        "description": "Scenario",
+        "properties": {
+          "base": {
+            "description": "Base snapshot",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "layers": {
+            "items": {
+              "$ref": "#/components/schemas/LayerOut"
+            },
+            "type": "array"
+          },
+          "previews": {
+            "description": "Previews of the source edits of the enabled layers",
+            "items": {
+              "$ref": "#/components/schemas/PreviewOut"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "string"
+          },
+          "revisions": {
+            "items": {
+              "$ref": "#/components/schemas/RevisionOut"
+            },
+            "type": "array"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scenario": {
+            "description": "Scenario name",
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "scenario",
+          "base",
+          "revision",
+          "twin",
+          "layers",
+          "revisions"
+        ],
+        "title": "ScenarioOut",
+        "type": "object"
+      },
+      "ScenariosOut": {
+        "description": "Scenarios",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scenarios": {
+            "items": {
+              "$ref": "#/components/schemas/ScenarioBrief"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "scenarios"
+        ],
+        "title": "ScenariosOut",
+        "type": "object"
       },
       "SearchFilter": {
         "description": "Search filter",
@@ -5489,6 +6104,26 @@
           "id",
           "base",
           "layers"
+        ],
+        "type": "object"
+      },
+      "UnhandledLineOut": {
+        "description": "Unhandled stanza",
+        "properties": {
+          "line": {
+            "description": "First line",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Coverage path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "line",
+          "path"
         ],
         "type": "object"
       },
@@ -7913,6 +8548,572 @@
           }
         ],
         "summary": "OpenAPI document"
+      }
+    },
+    "/v1/scenarios": {
+      "get": {
+        "operationId": "listScenarios",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenariosOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Scenarios"
+      },
+      "post": {
+        "operationId": "createScenario",
+        "parameters": [
+          {
+            "description": "Idempotency key",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScenarioIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "New scenario"
+      }
+    },
+    "/v1/scenarios/{scenario}": {
+      "get": {
+        "operationId": "getScenario",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Revision",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Scenario"
+      },
+      "patch": {
+        "operationId": "rebaseScenario",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebaseIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "Rebase"
+      }
+    },
+    "/v1/scenarios/{scenario}/clone": {
+      "post": {
+        "operationId": "cloneScenario",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Idempotency key",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloneIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "Clone"
+      }
+    },
+    "/v1/scenarios/{scenario}/layers": {
+      "post": {
+        "operationId": "addLayer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Idempotency key",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LayerIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "New layer"
+      }
+    },
+    "/v1/scenarios/{scenario}/layers/{n}": {
+      "delete": {
+        "operationId": "deleteLayer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "n",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the layer",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "Layer removal"
+      },
+      "patch": {
+        "operationId": "changeLayer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "n",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the layer",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LayerChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "Layer change"
+      }
+    },
+    "/v1/scenarios/{scenario}/revert": {
+      "post": {
+        "operationId": "revertScenario",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Idempotency key",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevertIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.scenario.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.scenario.write"
+            ]
+          }
+        ],
+        "summary": "Revert"
       }
     },
     "/v1/tables": {

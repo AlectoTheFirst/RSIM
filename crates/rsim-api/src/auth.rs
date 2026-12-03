@@ -819,5 +819,17 @@ mod tests {
         );
         assert_eq!(gate("GET", &["v1", "inventory"]), Gate::Scope(SCOPE_READ));
         assert_eq!(gate("POST", &["mcp"]), Gate::Scope(SCOPE_READ));
+        assert_eq!(gate("GET", &["v1", "scenarios"]), Gate::Scope(SCOPE_READ));
+        assert_eq!(
+            gate("GET", &["v1", "scenarios", "{scenario}"]),
+            Gate::Scope(SCOPE_READ)
+        );
+        for r in crate::scenarios::ROUTES
+            .iter()
+            .filter(|r| r.method != "get")
+        {
+            assert_eq!(gate_of(r), Gate::Scope(SCOPE_SCENARIO_WRITE), "{}", r.id);
+        }
+        assert_eq!(crate::scenarios::ROUTES.len(), 9);
     }
 }

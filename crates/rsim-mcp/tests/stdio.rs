@@ -851,3 +851,172 @@ fn the_argument_down_gives_the_scenario_answer_and_its_layers() {
     );
     remove_dir(&dir);
 }
+
+/// Each file below `dir` with its bytes.
+#[allow(clippy::disallowed_methods)]
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-named");
+    let _ = std::fs::remove_dir_all(&root);
+    let (data, scenarios) = (root.join("data"), root.join("scenarios"));
+    fixture_store::write_triangle(&data);
+    let before = files(&data);
+    let dir = empty_dir("named-cwd");
+    let (folder, named) = (data.display().to_string(), scenarios.display().to_string());
+    let query = json!({
+        "topology": "store",
+        "scenario": "a",
+        "ingress": "r1/Ethernet1/3",
+        "source.ip": "203.0.113.10",
+        "destination.ip": "203.0.113.74",
+        "network.transport": "tcp",
+        "source.port": 40000,
+        "destination.port": 22,
+        "reply": false,
+        "form": "full"
+    });
+    let layer = json!({
+        "scenario": "a",
+        "title": "drain",
+        "edits": [{"kind": "state", "text": "link-down r1:Ethernet1/1"}]
+    });
+    let messages = vec![
+        request(1, "server/discover", json!({}), true),
+        request(2, "tools/list", json!({}), true),
+        call(3, "create_scenario", json!({"scenario": "a"}), true),
+        call(4, "add_layer", layer, true),
+        call(5, "path_query", query, true),
+        call(
+            6,
+            "add_layer",
+            json!({"scenario": "a", "edits": [{"kind": "state", "text": "device-down r9"}]}),
+            true,
+        ),
+        call(7, "get_scenario", json!({"scenario": "a"}), true),
+    ];
+    let args = ["--store", folder.as_str(), "--scenarios", named.as_str()];
+    let r = session_with(&dir, &args, &messages);
+    let tools = by_id(&r, 2)["result"]["tools"].as_array().unwrap();
+    let hint = |name: &str| {
+        let t = tools.iter().find(|t| t["name"] == name);
+        t.unwrap_or_else(|| panic!("no tool {name}"))["annotations"]["readOnlyHint"].clone()
+    };
+    assert_eq!(tools.len(), 19);
+    for name in ["list_scenarios", "get_scenario", "path_query"] {
+        assert_eq!(hint(name), true, "{name}");
+    }
+    for name in [
+        "create_scenario",
+        "rebase_scenario",
+        "revert_scenario",
+        "clone_scenario",
+        "add_layer",
+        "change_layer",
+        "delete_layer",
+    ] {
+        assert_eq!(hint(name), false, "{name}");
+    }
+    assert!(tools[1]["inputSchema"]["properties"]["scenario"].is_object());
+    let created = &by_id(&r, 3)["result"];
+    assert_eq!(created["isError"], false, "{created}");
+    let added = &by_id(&r, 4)["result"]["structuredContent"];
+    let twin = added["twin"]["id"].as_str().unwrap();
+    assert!(twin.contains("~a~"), "{twin}");
+    assert_eq!(added["layers"][0]["author"], "rsim-mcp");
+    let answer = &by_id(&r, 5)["result"]["structuredContent"];
+    assert_eq!(answer["twin"]["id"], twin);
+    assert_eq!(path_devices(answer), ["r1", "r3", "r2"]);
+    let refused = &by_id(&r, 6)["result"];
+    assert_eq!(refused["isError"], true);
+    assert_eq!(
+        refused["structuredContent"]["error"]["code"],
+        "layer_conflict"
+    );
+    let now = &by_id(&r, 7)["result"]["structuredContent"];
+    assert_eq!(now["revision"], "r2");
+
+    assert_eq!(files(&data), before, "the server wrote to the store");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "the server wrote a file"
+    );
+    let written: Vec<String> = files(&scenarios)
+        .keys()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(written, [".a.lock", "a.json"]);
+
+    // A server with no scenario folder has no scenario tool.
+    let list = [request(2, "tools/list", json!({}), true)];
+    let r = session_with(&dir, &["--store", folder.as_str()], &list);
+    check_tools_list(&by_id(&r, 2)["result"]);
+    let tools = by_id(&r, 2)["result"]["tools"].as_array().unwrap();
+    assert!(tools[1]["inputSchema"]["properties"]["scenario"].is_null());
+
+    // A scenario folder in the data folder is refused at the start.
+    let inside = format!("{folder}/scenarios");
+    let out = Command::new(env!("CARGO_BIN_EXE_rsim-mcp"))
+        .args(["--store", folder.as_str(), "--scenarios", inside.as_str()])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(files(&data), before);
+    remove_dir(&dir);
+}
+
+#[test]
+fn a_caller_with_no_write_scope_reads_a_scenario_and_writes_none() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-read-only");
+    let _ = std::fs::remove_dir_all(&root);
+    let named = rsim_cli::scenarios::Scenarios::open(&root.display().to_string(), None).unwrap();
+    let tools = rsim_mcp::tools::Tools::default()
+        .with_scenarios(named)
+        .for_author("reader", false);
+    let args = |v: Value| v.as_object().unwrap().clone();
+    for (tool, arguments) in [
+        ("create_scenario", json!({"scenario": "a"})),
+        ("add_layer", json!({"scenario": "a", "edits": []})),
+        (
+            "change_layer",
+            json!({"scenario": "a", "layer": 1, "etag": "x"}),
+        ),
+        (
+            "delete_layer",
+            json!({"scenario": "a", "layer": 1, "etag": "x"}),
+        ),
+        ("rebase_scenario", json!({"scenario": "a", "base": "x"})),
+        (
+            "revert_scenario",
+            json!({"scenario": "a", "revision": "r1"}),
+        ),
+        ("clone_scenario", json!({"scenario": "a", "name": "b"})),
+    ] {
+        let out = tools.call(tool, &args(arguments)).unwrap();
+        assert!(out.is_error, "{tool}");
+        let v: Value = serde_json::from_str(&out.json).unwrap();
+        assert_eq!(v["error"]["code"], "forbidden", "{tool}");
+    }
+    let out = tools.call("list_scenarios", &args(json!({}))).unwrap();
+    assert!(!out.is_error, "{}", out.json);
+    assert!(!root.exists());
+}
