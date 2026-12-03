@@ -55,6 +55,7 @@ pub fn mtus(ent: &Enterprise) -> crate::mtu::Mtus {
                         crate::mtu::InterfaceMtu {
                             bytes: *bytes,
                             span: span.clone(),
+                            layer: false,
                         },
                     );
                 }

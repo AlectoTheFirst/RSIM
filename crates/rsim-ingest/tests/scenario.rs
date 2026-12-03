@@ -551,6 +551,43 @@ fn a_merged_snippet_and_a_patch_on_one_switch_move_the_path_and_keep_their_spans
 }
 
 #[test]
+fn a_link_override_layer_sets_the_mtu_of_the_2_ends_of_the_link() {
+    let layers = [Layer::parse("link-override r1:Ethernet1/1 mtu 1400").unwrap()];
+    let e = assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let rows: Vec<String> = e
+        .mtu
+        .iter()
+        .map(|((d, i), m)| {
+            format!(
+                "{d}:{i} {} {} {}:{}",
+                m.bytes, m.layer, m.span.file, m.span.first_line
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "r1:Ethernet1/1 1400 true layer 1: link-override r1:Ethernet1/1 mtu 1400:1",
+            "r2:Ethernet1/1 1400 true layer 1: link-override r1:Ethernet1/1 mtu 1400:1"
+        ]
+    );
+    let none = [Layer::parse("link-override r1:Ethernet1/9 mtu 1400").unwrap()];
+    assert_eq!(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &none).err(),
+        Some(
+            "link-override r1:Ethernet1/9 mtu 1400: the interface has no link in the twin"
+                .to_string()
+        )
+    );
+    let pair = [Layer::parse("ha-active r1").unwrap()];
+    assert_eq!(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &pair).err(),
+        Some("ha-active r1: no HA pair of r1 in the twin".to_string())
+    );
+}
+
+#[test]
 fn a_replace_section_layer_after_another_source_layer_of_the_device_is_refused() {
     let layers = [
         merge("r1", "interface Ethernet1/1\n  ip ospf cost 100\n"),

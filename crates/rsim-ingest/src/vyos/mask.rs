@@ -78,10 +78,45 @@ pub fn secret_key(key: &str, snmp: bool) -> bool {
     common(key, snmp) || SECRET_WORDS.iter().any(|w| n.contains(w)) || key_like(key)
 }
 
+/// The path of a stanza of a VyOS config with each key after a secret key
+/// masked.
+pub fn path(keys: &[String]) -> Vec<String> {
+    let (mut secret, mut snmp) = (false, false);
+    keys.iter()
+        .map(|k| {
+            if secret {
+                return crate::mask::MASKED.to_string();
+            }
+            secret = secret_key(k, snmp);
+            snmp |= normalized(k).contains("snmp");
+            k.clone()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mask::{MASKED, check, json_lines};
+
+    #[test]
+    fn the_keys_after_a_secret_key_of_a_path_are_masked() {
+        let of = |keys: &[&str]| path(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            of(&[
+                "service",
+                "snmp",
+                "community",
+                "FAKECOMMUNITY",
+                "authorization"
+            ]),
+            ["service", "snmp", "community", MASKED, MASKED]
+        );
+        assert_eq!(
+            of(&["firewall", "ipv4", "name", "GUEST-LAN", "rule", "5"]),
+            ["firewall", "ipv4", "name", "GUEST-LAN", "rule", "5"]
+        );
+    }
     use rsim_store::Format;
     use serde_json::json;
 

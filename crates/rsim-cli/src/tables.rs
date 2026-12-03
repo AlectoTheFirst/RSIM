@@ -506,10 +506,15 @@ pub fn open_ends(t: &Loaded) -> Vec<OpenEnd> {
     out
 }
 
-/// The collected MTU of each interface of a twin: the `links` rows of its
-/// store, then the MTU of the devices with no `links` rows (`Loaded::mtu`).
+/// The MTU of each interface of a twin: the values of the link-override
+/// layers, then the `links` rows of its store, then the MTU of the devices
+/// with no `links` rows (`Loaded::mtu`).
 pub fn collected_mtu(t: &Loaded) -> Result<Mtus, String> {
     let mut out = Mtus::new();
+    for (key, m) in t.mtu.iter().filter(|(_, m)| m.layer) {
+        let span = spans(std::slice::from_ref(&m.span)).remove(0);
+        out.insert(key.clone(), (Some(m.bytes), span));
+    }
     if let Some(src) = &t.source {
         let batches = src
             .store

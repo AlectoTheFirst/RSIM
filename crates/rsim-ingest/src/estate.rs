@@ -21,7 +21,7 @@ use crate::route_tables::RouteTables;
 use crate::scenario::patch;
 use crate::scenario::preview::{self, ImpactTable, Preview, UnhandledLine};
 use crate::scenario::{
-    Adjacency, BaseVrf, DeviceScenario, Layer, Pass, SourcePatch, StateOp, is_down,
+    Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Pass, SourcePatch, StateOp, is_down,
 };
 use crate::source::SourceFile;
 use crate::stanza::{Document, Stanza, read_json};
@@ -48,7 +48,7 @@ pub struct Estate {
     /// One row for each NIC of each guest of each Proxmox VE cluster.
     pub guests: Vec<pve::lower::GuestRow>,
     /// The MTU of the interfaces of the IOS-XR, IOS-XE, UniFi and VeloCloud
-    /// devices.
+    /// devices, and of the 2 ends of each link with a link-override layer.
     pub mtu: crate::mtu::Mtus,
     /// The RIB guard rows of each device with collected route rows, by
     /// twin device.
@@ -685,10 +685,7 @@ pub fn assemble_scenario(
         for (i, (n, _)) in stack.layers.iter().enumerate() {
             let d = preview::diff(roots[i], roots[i + 1]);
             let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
-                paths
-                    .iter()
-                    .map(|p| p.iter().map(|k| (stack.mask)(k)).collect())
-                    .collect()
+                paths.iter().map(|p| stack.mask.path(p)).collect()
             };
             previews.insert(
                 *n,
@@ -729,11 +726,33 @@ pub fn assemble_scenario(
         base_bgp: base.bgp_routing.take(),
         ..ScenarioPlan::default()
     };
+    let mut overrides = crate::mtu::Mtus::new();
     for (l, span) in layers.iter().zip(&spans) {
         match l {
             Layer::Source(_) => {}
             Layer::State(StateOp::LinkDown { .. }) => {}
-            Layer::State(StateOp::LinkOverride { .. }) => {}
+            Layer::State(StateOp::LinkOverride {
+                device,
+                interface,
+                attribute,
+            }) => {
+                let key = (device.clone(), interface.clone());
+                let far = far_ends(&base, &key);
+                if far.is_empty() {
+                    return Err(format!("{l}: the interface has no link in the twin"));
+                }
+                let LinkAttribute::Mtu(bytes) = attribute;
+                for end in std::iter::once(key).chain(far) {
+                    overrides.insert(
+                        end,
+                        crate::mtu::InterfaceMtu {
+                            bytes: u64::from(*bytes),
+                            span: span.clone(),
+                            layer: true,
+                        },
+                    );
+                }
+            }
             Layer::State(StateOp::HaActive { device }) => {
                 vendor_of(&base, l, device)?;
                 return Err(format!("{l}: no HA pair of {device} in the twin"));
@@ -800,6 +819,7 @@ pub fn assemble_scenario(
     }
     e.guard = base.guard;
     e.ospf_guard = base.ospf_guard;
+    e.mtu.extend(overrides);
     for (device, stack) in &stacks {
         let (Some(map), Some(cov)) = (patches.get(device), e.coverage.get(device)) else {
             continue;
@@ -839,14 +859,30 @@ fn config_of<'a>(i: &'a mut Input, device: &str) -> Option<(&'a mut Vec<u8>, &'a
     }
 }
 
+/// The mask of the path of a stanza.
+#[derive(Clone, Copy)]
+enum Mask {
+    /// The mask of each key, a line of an indented config.
+    Line(fn(&str) -> String),
+    Path(fn(&[String]) -> Vec<String>),
+}
+
+impl Mask {
+    fn path(self, keys: &[String]) -> Vec<String> {
+        match self {
+            Mask::Line(m) => keys.iter().map(|k| m(k)).collect(),
+            Mask::Path(m) => m(keys),
+        }
+    }
+}
+
 /// The config of a device after each of its source layers.
 struct Stack {
     format: Format,
     /// The reader and the merge rules of an indented config. A JSON config
     /// has none.
     rules: Option<(patch::Reader, &'static patch::MergeRules)>,
-    /// The mask of a key of the config.
-    mask: fn(&str) -> String,
+    mask: Mask,
     impact: &'static ImpactTable,
     /// The file of the base config.
     file: String,
@@ -867,7 +903,7 @@ impl Stack {
             } if name == device => (
                 Format::Json,
                 None,
-                str::to_string as fn(&str) -> String,
+                Mask::Path(vyos::mask::path),
                 vyos::profile::IMPACT,
                 config,
                 file,
@@ -877,7 +913,7 @@ impl Stack {
             } if name == device => (
                 Format::Text,
                 Some((nxos::read_text as patch::Reader, &nxos::profile::MERGE)),
-                nxos::mask as fn(&str) -> String,
+                Mask::Line(nxos::mask),
                 nxos::profile::IMPACT,
                 config,
                 file,
@@ -887,7 +923,7 @@ impl Stack {
             } if name == device => (
                 Format::Text,
                 Some((iosxr::read_text as patch::Reader, &iosxr::profile::MERGE)),
-                iosxr::mask as fn(&str) -> String,
+                Mask::Line(iosxr::mask),
                 iosxr::profile::IMPACT,
                 config,
                 file,
@@ -897,7 +933,7 @@ impl Stack {
             } if name == device => (
                 Format::Text,
                 Some((iosxe::read_text as patch::Reader, &iosxe::profile::MERGE)),
-                iosxe::mask as fn(&str) -> String,
+                Mask::Line(iosxe::mask),
                 iosxe::profile::IMPACT,
                 config,
                 file,
@@ -1747,6 +1783,7 @@ fn assemble_pass(
                     crate::mtu::InterfaceMtu {
                         bytes,
                         span: s.span,
+                        layer: false,
                     },
                 );
             }
