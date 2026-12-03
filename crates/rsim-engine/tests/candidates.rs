@@ -86,7 +86,7 @@ fn flood_unknown_and_deliver_capable_ecmp_outrank_exit() {
         "mac table not collected",
     )));
     assert_eq!(
-        combine_flood(&[exit.clone(), unk]).kind(),
+        combine_flood(&[exit.clone(), unk.clone()]).kind(),
         Some(VerdictKind::Unknown)
     );
 
