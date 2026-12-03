@@ -430,8 +430,10 @@ fn exit_mark_default_route_ipv6_gateway_does_not_exit_ipv4_packets() {
         rewrite: Rewrite::default(),
         tag: Tag::Keep,
     };
-    let mut ctx = Context::default();
-    ctx.next_hop = Attr::Known(NextHop::Gateway(ip("2001:db8::1")));
+    let ctx = Context {
+        next_hop: Attr::Known(NextHop::Gateway(ip("2001:db8::1"))),
+        ..Context::default()
+    };
     let v4 = single(
         &arena,
         udp("192.0.2.1", 40000, "198.51.100.2", 53).untagged(),
@@ -453,11 +455,13 @@ fn firewall_policy_honors_drop_and_unknown_established_actions() {
         fid("fw1/next"),
     )
     .with_established(StateAction::Drop);
-    let mut ctx = Context::default();
-    ctx.session = Attr::Known(SessionMatch::Reply {
-        device: DeviceId::new("fw1"),
-        index: 0,
-    });
+    let ctx = Context {
+        session: Attr::Known(SessionMatch::Reply {
+            device: DeviceId::new("fw1"),
+            index: 0,
+        }),
+        ..Context::default()
+    };
     let input = single(&arena, udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged());
     let branches = policy.apply(&input, &ctx, &FlowState::new());
     assert_eq!(branches.len(), 1);
@@ -492,7 +496,7 @@ fn validate_composition_rejects_unprovided_attribute_on_bidirectional_cycle() {
         Some(("r1/in/eth0", None)),
         2,
     ));
-    let errors = b.build().err().expect("missing NeighbourTarget must fail");
+    let errors = b.build().expect_err("missing NeighbourTarget must fail");
     assert!(errors.iter().any(|e| matches!(
         e,
         BuildError::MissingContext {
