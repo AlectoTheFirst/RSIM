@@ -1044,22 +1044,40 @@ fn inter_area(
             .cloned();
         let Some(border) = border else {
             if !cx.index.routers.contains_key(&(area, adv)) {
-                let reach = match &lsa.body {
-                    Body::Summary { prefix, .. } => vec![*prefix],
-                    Body::AsbrSummary { router, .. } => external_prefixes(cx.db, *router),
+                let reach: Vec<Prefix> = match &lsa.body {
+                    Body::Summary { prefix, .. } => {
+                        if table
+                            .get(prefix)
+                            .is_some_and(|h| h.path_type == PathType::IntraArea)
+                        {
+                            Vec::new()
+                        } else {
+                            vec![*prefix]
+                        }
+                    }
+                    Body::AsbrSummary { router, .. } => external_prefixes(cx.db, *router)
+                        .into_iter()
+                        .filter(|p| {
+                            !table.get(p).is_some_and(|h| {
+                                matches!(h.path_type, PathType::IntraArea | PathType::InterArea)
+                            })
+                        })
+                        .collect(),
                     _ => Vec::new(),
                 };
-                out.gap(
-                    version,
-                    LsaType::Router,
-                    adv,
-                    Some(area),
-                    &format!(
-                        "the area border router that advertises {}",
-                        lsa.describe(version)
-                    ),
-                    Reach::Prefixes(reach),
-                );
+                if !reach.is_empty() {
+                    out.gap(
+                        version,
+                        LsaType::Router,
+                        adv,
+                        Some(area),
+                        &format!(
+                            "the area border router that advertises {}",
+                            lsa.describe(version)
+                        ),
+                        Reach::Prefixes(reach),
+                    );
+                }
             }
             continue;
         };
@@ -1372,6 +1390,12 @@ fn externals(
         if lsa.adv_router == cx.root || lsa.expired() || *metric >= LS_INFINITY {
             continue;
         }
+        if table
+            .get(prefix)
+            .is_some_and(|h| matches!(h.path_type, PathType::IntraArea | PathType::InterArea))
+        {
+            continue;
+        }
         let fa = forwarding.filter(|a| !a.is_unspecified());
         let Some((distance, hops, asbr_class)) =
             external_path(cx, out, lsa, *prefix, fa, &resolver, routers, &prefix_gaps)
@@ -1387,12 +1411,6 @@ fn externals(
                     lsa.describe(cx.version())
                 ),
             );
-        }
-        if table
-            .get(prefix)
-            .is_some_and(|h| matches!(h.path_type, PathType::IntraArea | PathType::InterArea))
-        {
-            continue;
         }
         let type1 = *metric_type == Some(1);
         let new = NetEntry {
@@ -1479,6 +1497,7 @@ fn own_addresses(db: &Database, index: &Index<'_>, router_id: RouterId) -> BTree
         if let Some((a, _)) = i.address {
             out.insert(a);
         }
+        out.extend(i.extra_addresses.iter().copied());
         for p in &i.prefixes {
             let max = if p.addr().is_ipv4() { 32 } else { 128 };
             if p.len() == max {
@@ -1649,9 +1668,15 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                     .filter(|(b, _)| e.cost >= *b)
                     .map(|(_, g)| g)
                     .or_else(|| {
-                        gaps.iter().find(
-                            |g| matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&prefix)),
-                        )
+                        gaps.iter().find(|g| {
+                            !matches!(
+                                g.lsa_type,
+                                LsaType::Summary
+                                    | LsaType::AsbrSummary
+                                    | LsaType::External
+                                    | LsaType::NssaExternal
+                            ) && matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&prefix))
+                        })
                     })
             }
             path_type => bound.map(|(_, g)| g).or_else(|| {

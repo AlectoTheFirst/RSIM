@@ -22,6 +22,12 @@ use rsim_routing::ospf::{AreaType, Interface, Neighbor, RouterId, Version};
 use super::{Build, RawLink, RawLsa, RawPrefix, VersionSections, dotted, metric_type, num};
 use crate::bgp::Answer;
 
+/// True when an OSPFv3 prefix options text lists the propagate bit `P`.
+fn prefix_options_has_p(s: &str) -> bool {
+    s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')'))
+        .any(|w| w == "P")
+}
+
 /// The first word after `key` in a line, without a final comma.
 fn after<'l>(line: &'l str, key: &str) -> Option<&'l str> {
     let i = line.find(key)?;
@@ -163,6 +169,7 @@ fn interfaces(text: &str, file: &str) -> Vec<Iface> {
                         area: None,
                         address: None,
                         prefixes: Vec::new(),
+                        extra_addresses: Vec::new(),
                         interface_id: None,
                         cost: None,
                         span: SourceSpan::line(file, n),
@@ -297,7 +304,10 @@ fn lsas(text: &str, file: &str, routers: &mut BTreeMap<String, RouterId>) -> Vec
 fn line_of_lsa(t: &str, r: &mut RawLsa) {
     let first = |s: &str| s.split_whitespace().next().map(str::to_string);
     if let Some(v) = field(t, "Options:") {
-        if v.contains("Type 7/5 translation") || v.contains("NP") || v.contains("N/P") {
+        if (!v.contains("No Type 7/5 translation") && v.contains("Type 7/5 translation"))
+            || v.contains("NP")
+            || v.contains("N/P")
+        {
             r.p_bit = true;
         }
     } else if let Some(v) = field(t, "LS Type:") {
@@ -369,11 +379,19 @@ fn line_of_lsa(t: &str, r: &mut RawLsa) {
             ..RawPrefix::default()
         });
         r.prefix.get_or_insert_with(|| v.to_string());
+    } else if let Some(v) = field(t, "Prefix Options:") {
+        if prefix_options_has_p(v) {
+            r.p_bit = true;
+        }
     } else if let Some(v) = field(t, "Prefix Length:") {
         let len = first(v).map(|l| l.trim_end_matches(',').to_string());
         let metric = after(v, "Metric: ").map(str::to_string);
-        if after(v, "Options:").is_some_and(|o| o.split(',').any(|w| w.trim() == "P")) {
-            r.p_bit = true;
+        if let Some(i) = v.find("Options:") {
+            let tail = &v[i + "Options:".len()..];
+            let opts = tail.split("Metric:").next().unwrap_or(tail);
+            if prefix_options_has_p(opts) {
+                r.p_bit = true;
+            }
         }
         if r.prefixes.len() <= 1 {
             r.prefix_len = len.clone();

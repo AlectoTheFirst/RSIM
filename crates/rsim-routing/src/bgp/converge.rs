@@ -709,8 +709,14 @@ fn possible(
                 }
             }
         }
+        let no_suppressor_can_suppress = g.suppressors[w]
+            .iter()
+            .all(|&s| !values(s).iter().any(|b| matches!(b, BestPath::Path(_))));
         if suppressor_can_unknown && any_non_none {
-            let u_dep = if suppressor_definitely_unknown && fixed[w].is_some() {
+            let u_dep = if suppressor_definitely_unknown
+                && no_suppressor_can_suppress
+                && fixed[w].is_some()
+            {
                 None
             } else {
                 dep
@@ -1293,8 +1299,10 @@ fn search_order(g: &Group<'_, '_>, fixed: &[Option<BestPath>]) -> Vec<usize> {
 /// The variables that can have an unknown selection: a variable with an
 /// unknown possible candidate of the domains `dom`, a variable whose
 /// decision over 1, 2 or all of its possible paths is unknown, a variable
-/// with an unknown fixed value, and each variable that reads one of them
-/// through a source of `dependencies` that is not in `silent`.
+/// whose multipath limit cuts an equal-cost subset containing a path with an
+/// unknown router ID, a variable with an unknown fixed value, and each
+/// variable that reads one of them through a source of `dependencies` that is
+/// not in `silent`.
 fn unknowable(
     g: &Group<'_, '_>,
     fixed: &[Option<BestPath>],

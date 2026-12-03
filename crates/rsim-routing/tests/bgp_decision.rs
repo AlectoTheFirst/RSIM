@@ -806,3 +806,65 @@ fn dominated_unknown_router_id_paths_do_not_poison_decide_or_order_winners() {
         "{d:?}"
     );
 }
+
+#[test]
+fn smith_set_ignores_dominated_unknown_router_id_when_winners_tie_and_handles_large_tournament() {
+    let mut a = ebgp("192.0.2.1", &[64501]);
+    a.med = Some(10);
+    a.igp_cost = 0;
+    let mut b = ebgp("192.0.2.2", &[64502]);
+    b.med = Some(10);
+    b.igp_cost = 0;
+    let mut c = ibgp("192.0.2.3", &[64501]);
+    c.med = Some(20);
+    c.igp_cost = 10;
+    c.peer.router_id = None;
+    let mut d = ibgp("192.0.2.4", &[64503]);
+    d.med = Some(10);
+    d.igp_cost = 10;
+    d.peer.router_id = None;
+    let profile = BgpProfile::of(Platform::Iosxe);
+    let options = BgpOptions {
+        deterministic_med: Some(false),
+        ..BgpOptions::default()
+    };
+    let ow = order_winners(
+        &[c.clone(), d.clone(), a.clone(), b.clone()],
+        &options,
+        Some(&profile),
+    )
+    .unwrap();
+    assert_eq!(ow, Some(vec![2, 3]));
+    let dec = best_of(&[c, d, a, b], &options, Platform::Iosxe);
+    assert!(
+        matches!(
+            &dec,
+            Decision::Tie {
+                tied,
+                step: DecisionStep::OldestPath,
+                ..
+            } if tied == &[2, 3]
+        ),
+        "{dec:?}"
+    );
+
+    let mut cycle: Vec<BgpPath> = Vec::new();
+    let mut x = ibgp("192.0.2.1", &[64501]);
+    x.med = Some(10);
+    x.igp_cost = 20;
+    let mut y = ibgp("192.0.2.2", &[64501]);
+    y.med = Some(20);
+    y.igp_cost = 5;
+    let mut z = ibgp("192.0.2.3", &[64502]);
+    z.med = Some(5);
+    z.igp_cost = 10;
+    cycle.extend([x, y, z]);
+    for k in 4u8..=20 {
+        let mut loser = ibgp(&format!("192.0.2.{k}"), &[64503 + u32::from(k)]);
+        loser.med = Some(50);
+        loser.igp_cost = 100 + u32::from(k);
+        cycle.push(loser);
+    }
+    let ow = order_winners(&cycle, &options, Some(&profile)).unwrap();
+    assert_eq!(ow, Some(vec![0, 1, 2]));
+}

@@ -234,6 +234,7 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
                     area: nx_area(row).as_deref().and_then(dotted),
                     address,
                     prefixes: Vec::new(),
+                    extra_addresses: Vec::new(),
                     interface_id: first(row, &["if_id", "ifid", "intf_id", "interface_id"])
                         .as_deref()
                         .and_then(num),
@@ -540,6 +541,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                         })
                     }),
                 };
+                let mut extra_addresses = Vec::new();
                 let prefixes = match version {
                     Version::V2 => Vec::new(),
                     Version::V3 => row
@@ -549,6 +551,12 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                                 .iter()
                                 .filter_map(|x| {
                                     let p = scalar(x, "address")?;
+                                    let (ip_s, _) = p.split_once('/').unwrap_or((p.as_str(), ""));
+                                    if let Ok(IpAddr::V6(v6)) = ip_s.parse::<IpAddr>()
+                                        && v6.segments()[0] & 0xffc0 != 0xfe80
+                                    {
+                                        extra_addresses.push(IpAddr::V6(v6));
+                                    }
                                     let pf = prefix(&p, None)?;
                                     match pf.addr() {
                                         IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 != 0xfe80 => {
@@ -566,6 +574,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                     area: dotted(&area),
                     address,
                     prefixes,
+                    extra_addresses,
                     interface_id: first(row, &["interfaceId", "ifIndex"])
                         .as_deref()
                         .and_then(num),

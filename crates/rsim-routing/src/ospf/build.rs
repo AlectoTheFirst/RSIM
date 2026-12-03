@@ -1795,11 +1795,31 @@ impl<'a> Builder<'a> {
                 prefixes.push(prefix);
             }
             prefixes.extend(secondary_prefixes(version, f.cfg));
+            let mut extra_addresses = Vec::new();
+            match version {
+                Version::V2 => {
+                    for &(a, _) in &f.cfg.secondaries {
+                        if a.is_ipv4() {
+                            extra_addresses.push(a);
+                        }
+                    }
+                }
+                Version::V3 => {
+                    for (a, _) in f.cfg.address.iter().chain(f.cfg.secondaries.iter()) {
+                        if let IpAddr::V6(v6) = *a
+                            && v6.segments()[0] & 0xffc0 != 0xfe80
+                        {
+                            extra_addresses.push(*a);
+                        }
+                    }
+                }
+            }
             db.interfaces.push(Interface {
                 name: f.cfg.name.clone(),
                 area: Some(f.cfg.area),
                 address,
                 prefixes,
+                extra_addresses,
                 interface_id: (version == Version::V3).then_some(f.id),
                 cost: Some(f.cost),
                 span: f.cfg.span.clone(),

@@ -1181,3 +1181,51 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
         Offer::None
     );
 }
+
+#[test]
+fn import_policy_next_hop_self_uses_session_local_address() {
+    let mut lab = Lab::new();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.12.1", "r2", "10.0.12.2");
+    lab.igp.reach("r1", "10.0.12.2", 1);
+    lab.igp.reach("r2", "10.0.12.1", 1);
+    lab.igp.reach("r2", "10.0.12.2", 0);
+    lab.get_mut("r1").networks.push(Network {
+        key: key(P),
+        policy: None,
+        spans: Vec::new(),
+    });
+    lab.igp.add_route("r1", P);
+    let r2 = lab.get_mut("r2");
+    r2.neighbors
+        .get_mut(&ip("10.0.12.1"))
+        .unwrap()
+        .local_address = None;
+    r2.neighbors
+        .get_mut(&ip("10.0.12.1"))
+        .unwrap()
+        .import_policy = Some("NHS".to_string());
+    r2.policy.policies.insert(
+        "NHS".to_string(),
+        Policy {
+            name: "NHS".to_string(),
+            body: PolicyBody::RouteMap(vec![Clause {
+                seq: 10,
+                action: ClauseAction::Permit,
+                matches: Vec::new(),
+                sets: vec![SetAction::NextHop(NextHopSet::SelfAddress)],
+                continue_seq: None,
+                span: SourceSpan::line("r2.cfg", 1),
+            }]),
+            span: SourceSpan::line("r2.cfg", 1),
+        },
+    );
+    let res = lab.run();
+    match res.routes.get(&at("r2", P)) {
+        Some(RouteState::Selected(sel)) => {
+            assert_eq!(sel.best.next_hop, Some(ip("10.0.12.2")));
+        }
+        other => panic!("expected selected route with local next hop, got {other:?}"),
+    }
+}

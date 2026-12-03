@@ -471,14 +471,15 @@ pub(crate) struct Net<'a> {
     /// distinguisher of an EVPN export or seed.
     pub rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
     /// The known EVPN export route targets for each route distinguisher, or
-    /// `None` if an EVPN policy or uncollected seed can add arbitrary route
-    /// targets.
+    /// `None` if an uncollected EVPN seed can carry arbitrary route targets.
     pub rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>>,
-    /// The `(device, vrf)` originators of each route distinguisher.
+    /// The process indices that originate each route distinguisher.
     pub rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
-    /// True if any policy on an EVPN-holding process can add a route target or
-    /// has an unhandled set action.
+    /// True if any policy in the input can add a route target or has an
+    /// unhandled set action, or any unicast seed has uncollected attributes.
     pub evpn_policy_adds_rt: bool,
+    /// Route targets carried by unicast seeds in the input.
+    pub unicast_seed_rts: BTreeSet<super::AdminValue>,
     /// True for a process that holds the unicast keys.
     pub unicast: Vec<bool>,
     /// The collected selection of each process and key of
@@ -631,6 +632,8 @@ impl<'a> Net<'a> {
                 }
             }
         }
+        let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
+        let mut unicast_seed_uncollected = false;
         for s in &seeds {
             if s.key.family == Family::EvpnIpPrefix
                 && let (Some(rd), Some(i)) = (s.key.rd, index_of(&s.device, &s.vrf))
@@ -646,9 +649,15 @@ impl<'a> Net<'a> {
                 {
                     set.extend(s.path.route_targets());
                 }
+            } else if s.key.family != Family::EvpnIpPrefix {
+                if !s.path.attributes_collected {
+                    unicast_seed_uncollected = true;
+                } else {
+                    unicast_seed_rts.extend(s.path.route_targets());
+                }
             }
         }
-        let evpn_policy_adds_rt = {
+        let evpn_policy_adds_rt = unicast_seed_uncollected || {
             use super::policy::{PolicyBody, SetAction, Statement};
             fn has_rt_set(stmts: &[Statement]) -> bool {
                 stmts.iter().any(|s| match s {
@@ -661,20 +670,16 @@ impl<'a> Net<'a> {
                     _ => false,
                 })
             }
-            procs
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| evpn[*i].is_some())
-                .any(|(_, p)| {
-                    p.policy.policies.values().any(|pol| match &pol.body {
-                        PolicyBody::RouteMap(clauses) => clauses.iter().any(|c| {
-                            c.sets.iter().any(|a| {
-                                matches!(a, SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
-                            })
-                        }),
-                        PolicyBody::Rpl(stmts) => has_rt_set(stmts),
-                    })
+            procs.iter().any(|p| {
+                p.policy.policies.values().any(|pol| match &pol.body {
+                    PolicyBody::RouteMap(clauses) => clauses.iter().any(|c| {
+                        c.sets.iter().any(|a| {
+                            matches!(a, SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
+                        })
+                    }),
+                    PolicyBody::Rpl(stmts) => has_rt_set(stmts),
                 })
+            })
         };
         let unicast = procs
             .iter()
@@ -711,6 +716,7 @@ impl<'a> Net<'a> {
             rd_targets,
             rd_originators,
             evpn_policy_adds_rt,
+            unicast_seed_rts,
             unicast,
             observed,
             igp,
@@ -1123,6 +1129,10 @@ impl<'n, 'a> Group<'n, 'a> {
                         let rt_disjoint = !self.net.evpn_policy_adds_rt
                             && self
                                 .net
+                                .unicast_seed_rts
+                                .is_disjoint(&to.targets.evpn_import)
+                            && self
+                                .net
                                 .rd_targets
                                 .get(&rd)
                                 .and_then(|t| t.as_ref())
@@ -1210,7 +1220,14 @@ impl<'n, 'a> Group<'n, 'a> {
         let key = self.vars[w].1;
         let rn = &receiver.neighbors[&link.to_neighbor];
         let offer = match self.sent(l, w, best) {
-            Offer::Path(p) => receive(receiver, rn, sender.router_id, &key, &p),
+            Offer::Path(p) => super::session::receive_with_local(
+                receiver,
+                rn,
+                Some(link.from_neighbor),
+                sender.router_id,
+                &key,
+                &p,
+            ),
             Offer::Unknown(u) => {
                 if rn.shutdown {
                     Offer::None

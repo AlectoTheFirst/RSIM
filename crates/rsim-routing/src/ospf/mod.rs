@@ -287,6 +287,9 @@ pub struct Interface {
     pub address: Option<(IpAddr, Option<u8>)>,
     /// The global prefixes of the interface.
     pub prefixes: Vec<Prefix>,
+    /// Additional interface addresses beyond `address`, including OSPFv3
+    /// global addresses and OSPFv2 secondary addresses.
+    pub extra_addresses: Vec<IpAddr>,
     /// The OSPFv3 interface ID.
     pub interface_id: Option<u32>,
     pub cost: Option<u32>,

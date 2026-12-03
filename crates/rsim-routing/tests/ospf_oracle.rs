@@ -293,6 +293,7 @@ fn random_case(rng: &mut Rng, externals: bool) -> Case {
             area: Some(area),
             address: Some((IpAddr::V4(*addr), Some(*len))),
             prefixes: Vec::new(),
+            extra_addresses: Vec::new(),
             interface_id: None,
             cost: None,
             span: SourceSpan::line("interfaces", k as u32 + 1),

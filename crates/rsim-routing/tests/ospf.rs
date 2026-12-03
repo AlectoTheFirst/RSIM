@@ -297,6 +297,7 @@ fn a_route_keeps_the_spans_of_its_lsas_and_the_interface_of_its_next_hop() {
             area: Some(ip(AREA_0)),
             address: Some((IpAddr::V4(ip(addr)), Some(30))),
             prefixes: Vec::new(),
+            extra_addresses: Vec::new(),
             interface_id: None,
             cost: None,
             span: SourceSpan::line("interfaces", 1),
@@ -1413,6 +1414,7 @@ fn type5_fa_resolves_through_stub_and_nssa_rejects_self_fa_and_resolves_v3_direc
         area: Some(ip(AREA_0)),
         address: Some((IpAddr::V6("fe80::1".parse().unwrap()), None)),
         prefixes: vec![pfx("2001:db8:12::/64")],
+        extra_addresses: Vec::new(),
         interface_id: Some(1),
         cost: Some(10),
         span: SourceSpan::line("interfaces", 1),
@@ -1637,5 +1639,77 @@ fn change_matches_exact_stub_prefix_guards_v3_handles_missing_mask_dr_and_stale_
             .gaps
             .iter()
             .any(|g| g.reach == GapReach::External)
+    );
+}
+
+#[test]
+fn inferior_summary_or_external_prefix_gap_does_not_taint_intra_area_route_and_v3_self_fa_rejected()
+{
+    let mut d = db(single_area());
+    d.gaps.push(Gap {
+        lsa_type: LsaType::External,
+        lsid: ip("198.51.100.128"),
+        area: None,
+        detail: "left out external".into(),
+        reach: GapReach::Prefixes(vec![pfx("198.51.100.128/26")]),
+    });
+    d.insert(external("198.51.100.128/26", 5, "198.51.100.99", 2, None));
+    let c = run(&d, R1, Platform::Nxos);
+    assert!(route(&c, "198.51.100.128/26").unknown.is_none());
+
+    let mut d3 = v3_db(v3_single_area());
+    d3.interfaces.push(Interface {
+        name: "eth0".into(),
+        area: Some(ip(AREA_0)),
+        address: Some((IpAddr::V6("fe80::1".parse().unwrap()), None)),
+        prefixes: vec![pfx("2001:db8:12::/64")],
+        extra_addresses: vec!["2001:db8:12::1".parse().unwrap()],
+        interface_id: Some(1),
+        cost: Some(10),
+        span: SourceSpan::line("interfaces", 1),
+    });
+    d3.insert(lsa(
+        LsaType::IntraAreaPrefix,
+        "0.0.0.10",
+        R1,
+        Some(AREA_0),
+        Body::IntraAreaPrefix {
+            reference: Reference::Router,
+            router: ip(R1),
+            prefixes: vec![(pfx("2001:db8:12::/64"), 10)],
+        },
+    ));
+    d3.insert(lsa(
+        LsaType::External,
+        "0.0.0.21",
+        R3,
+        None,
+        Body::External {
+            prefix: pfx("2001:db8:99::/64"),
+            metric: 20,
+            metric_type: Some(2),
+            forwarding: Some("2001:db8:12::1".parse().unwrap()),
+            tag: None,
+            p_bit: false,
+        },
+    ));
+    let c3 = run(&d3, R1, Platform::Iosxr);
+    assert!(c3.route(pfx("2001:db8:99::/64")).is_none());
+
+    let mut no_mask = db(single_area());
+    for l in no_mask.lsas.values_mut() {
+        if l.lsa_type == LsaType::Network
+            && let Body::Network { mask, .. } = &mut l.body
+        {
+            *mask = None;
+        }
+    }
+    let (moved, touched) = no_mask.with_interface_in_area(ip(R3), ip("192.0.2.67"), ip(AREA_1));
+    assert!(touched);
+    assert!(
+        moved
+            .gaps
+            .iter()
+            .all(|g| g.lsa_type != LsaType::Network || g.area == Some(ip(AREA_0)))
     );
 }
