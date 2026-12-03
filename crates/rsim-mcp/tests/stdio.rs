@@ -985,6 +985,7 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn a_caller_with_no_write_scope_reads_a_scenario_and_writes_none() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-read-only");
     let _ = std::fs::remove_dir_all(&root);

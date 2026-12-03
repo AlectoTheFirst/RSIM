@@ -17,6 +17,7 @@ const PORT: u16 = 8787;
 
 /// A data folder with the triangle store and an empty scenario folder
 /// beside it.
+#[allow(clippy::disallowed_methods)]
 fn folders(tag: &str) -> (PathBuf, PathBuf) {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rsim-api-named-{tag}"));
     let _ = std::fs::remove_dir_all(&root);
