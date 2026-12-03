@@ -53,7 +53,7 @@ pub enum Resolution {
 /// A next hop that resolves only through a BGP route gives
 /// `Resolution::Unknown`. `Resolution::Unresolved` removes the path as a
 /// candidate.
-pub trait IgpView {
+pub trait IgpView: Sync {
     fn resolve(&self, device: &str, vrf: &str, next_hop: IpAddr) -> Resolution;
 
     /// True if the route table holds `prefix` exactly. `None` when it is
@@ -476,6 +476,16 @@ pub(crate) struct Net<'a> {
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
     /// Prefixes of `igp_routes` per process `i`.
     pub igp_prefixes: Vec<Vec<rsim_core::Prefix>>,
+    /// Process indices with an `igp_route` for each prefix, in ascending order.
+    pub igp_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>>,
+    /// `(proc_index, network_index)` for each `network` statement prefix.
+    pub networks_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, usize)>>,
+    /// Seed indices for each prefix, in ascending order.
+    pub seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>>,
+    /// Prefixes that have at least one `aggregate` statement.
+    pub aggregate_prefixes: BTreeSet<rsim_core::Prefix>,
+    /// Prefixes that have at least one `observed` entry.
+    pub observed_prefixes: BTreeSet<rsim_core::Prefix>,
     /// Process indices in each EVPN component, in ascending order.
     pub evpn_components: BTreeMap<usize, Vec<usize>>,
     /// All process indices with `evpn[i].is_some()`, in ascending order.
@@ -611,11 +621,30 @@ impl<'a> Net<'a> {
         }
         let mut igp_routes = BTreeMap::new();
         let mut igp_prefixes: Vec<Vec<rsim_core::Prefix>> = vec![Vec::new(); procs.len()];
+        let mut igp_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         for r in &input.igp_routes {
             if let Some(i) = index_of(&r.device, &r.vrf)
                 && igp_routes.insert((i, r.prefix), r).is_none()
             {
                 igp_prefixes[i].push(r.prefix);
+                igp_by_prefix.entry(r.prefix).or_default().push(i);
+            }
+        }
+        for ps in igp_by_prefix.values_mut() {
+            ps.sort_unstable();
+        }
+        let mut networks_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, usize)>> =
+            BTreeMap::new();
+        let mut aggregate_prefixes: BTreeSet<rsim_core::Prefix> = BTreeSet::new();
+        for (i, p) in procs.iter().enumerate() {
+            for (ni, n) in p.networks.iter().enumerate() {
+                networks_by_prefix
+                    .entry(n.key.prefix)
+                    .or_default()
+                    .push((i, ni));
+            }
+            for a in &p.aggregates {
+                aggregate_prefixes.insert(a.key.prefix);
             }
         }
         let holds: Vec<bool> = procs
@@ -639,11 +668,13 @@ impl<'a> Net<'a> {
             links_in[link.to].push(l);
         }
         let mut seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>> = BTreeMap::new();
+        let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         let mut has_seed = vec![false; procs.len()];
         for (si, s) in seeds.iter().enumerate() {
             if let Some(i) = index_of(&s.device, &s.vrf) {
                 has_seed[i] = true;
                 seeds_by_proc_key.entry((i, s.key)).or_default().push(si);
+                seeds_by_prefix.entry(s.key.prefix).or_default().push(si);
             }
         }
         let mut parent: Vec<usize> = (0..procs.len()).collect();
@@ -756,9 +787,11 @@ impl<'a> Net<'a> {
             })
             .collect();
         let mut observed = BTreeMap::new();
+        let mut observed_prefixes = BTreeSet::new();
         for o in &input.observed {
             if let Some(i) = index_of(&o.device, &o.vrf) {
                 observed.insert((i, o.key), o);
+                observed_prefixes.insert(o.key.prefix);
             }
         }
         Ok(Net {
@@ -773,6 +806,11 @@ impl<'a> Net<'a> {
             leaks_in,
             igp_routes,
             igp_prefixes,
+            igp_by_prefix,
+            networks_by_prefix,
+            seeds_by_prefix,
+            aggregate_prefixes,
+            observed_prefixes,
             evpn_components,
             evpn_procs,
             rd_component,
