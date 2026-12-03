@@ -9,6 +9,7 @@ use rsim_dd::{Dd, DdError, Edge, Frozen, MapId};
 
 use crate::addr::Prefix;
 use crate::bits::{self, Bank, FieldBits, level};
+use crate::describe::{DescCubes, build_desc_base};
 use crate::field::FieldValue;
 use crate::packet_set::Uniform;
 use crate::predicate::{AddrCond, FlagsCond, FragmentCond, MacCond, Match, PortCond, ValueCond};
@@ -47,6 +48,13 @@ pub struct SetBase {
     /// Precomputed `Original == bank` value-bit relations for description fields,
     /// keyed by `(field.start, bank)`.
     pub(crate) eq_orig_field: BTreeMap<(u32, Bank), Edge>,
+    /// Precomputed flag levels and cubes for `describe`.
+    pub(crate) plain_flag_levels: Vec<u32>,
+    pub(crate) encap_flag_levels: Vec<u32>,
+    pub(crate) plain_flag_cube: Edge,
+    pub(crate) encap_flag_cube: Edge,
+    pub(crate) desc_plain: DescCubes,
+    pub(crate) desc_encap: DescCubes,
     pub(crate) definite: BTreeMap<Match, Edge>,
     pub(crate) upper: BTreeMap<Match, Edge>,
     /// The largest table sizes of the run arenas on this base so far.
@@ -179,6 +187,14 @@ impl SetBase {
                 eq_orig_field.insert((f.start, bank), eq_f);
             }
         }
+        let (
+            plain_flag_levels,
+            encap_flag_levels,
+            plain_flag_cube,
+            encap_flag_cube,
+            desc_plain,
+            desc_encap,
+        ) = build_desc_base(b.dd)?;
         let mut definite = BTreeMap::new();
         let mut upper = BTreeMap::new();
         for p in predicates {
@@ -210,6 +226,12 @@ impl SetBase {
             orig_icmp_cube,
             eq_icmp,
             eq_orig_field,
+            plain_flag_levels,
+            encap_flag_levels,
+            plain_flag_cube,
+            encap_flag_cube,
+            desc_plain,
+            desc_encap,
             definite,
             upper,
             room: Room::default(),

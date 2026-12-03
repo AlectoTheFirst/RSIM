@@ -1452,6 +1452,9 @@ impl Dd {
             if top > ls[ci].0 {
                 return Ok(false);
             }
+            if seen.insert(e, ()).is_some() {
+                continue;
+            }
             if top == ls[ci].0 {
                 let (lo, hi) = self.cofactors(e, top);
                 let (good, bad) = if ls[ci].1 { (hi, lo) } else { (lo, hi) };
@@ -1462,9 +1465,6 @@ impl Dd {
                     stack.push((good, ci + 1));
                 }
             } else {
-                if seen.insert(e, ()).is_some() {
-                    continue;
-                }
                 let (lo, hi) = self.cofactors(e, top);
                 if hi != Edge::FALSE {
                     stack.push((hi, ci));
@@ -1506,6 +1506,9 @@ impl Dd {
             if ci == ls.len() || e == Edge::TRUE {
                 return Ok(true);
             }
+            if seen.insert(e, ()).is_some() {
+                continue;
+            }
             if top == ls[ci].0 {
                 let (lo, hi) = self.cofactors(e, top);
                 let next = if ls[ci].1 { hi } else { lo };
@@ -1513,9 +1516,6 @@ impl Dd {
                     stack.push((next, ci + 1));
                 }
             } else {
-                if seen.insert(e, ()).is_some() {
-                    continue;
-                }
                 let (lo, hi) = self.cofactors(e, top);
                 if hi != Edge::FALSE {
                     stack.push((hi, ci));
@@ -1526,6 +1526,84 @@ impl Dd {
             }
         }
         Ok(false)
+    }
+
+    /// The smallest level `l < self.levels` with `l % stride == offset` for
+    /// which `f` has at least one satisfying assignment with `l = 0` and at
+    /// least one with `l = 1`. Allocates no diagram nodes.
+    pub fn first_split_level(
+        &self,
+        f: Edge,
+        stride: u32,
+        offset: u32,
+    ) -> Result<Option<u32>, DdError> {
+        self.check_edges(&[f])?;
+        if f == Edge::FALSE || stride == 0 || offset >= self.levels {
+            return Ok(None);
+        }
+        if f == Edge::TRUE {
+            return Ok(Some(offset));
+        }
+        let n_slots = ((self.levels - offset - 1) / stride + 1) as usize;
+        let mut can_zero = vec![false; n_slots];
+        let mut can_one = vec![false; n_slots];
+        let mut min_split = n_slots;
+        let mark_skipped = |lo_lvl: u32, hi_lvl: u32, min_split: &mut usize| {
+            let first_slot = if lo_lvl <= offset {
+                0
+            } else {
+                (lo_lvl - offset).div_ceil(stride) as usize
+            };
+            if first_slot < *min_split {
+                let first_l = offset + (first_slot as u32) * stride;
+                if first_l < hi_lvl {
+                    *min_split = first_slot;
+                }
+            }
+        };
+        let root_l = self.level(f);
+        mark_skipped(0, root_l, &mut min_split);
+        let mut seen: Map<Edge, ()> = Map::default();
+        let mut stack = vec![f];
+        while let Some(e) = stack.pop() {
+            if e.is_constant() || seen.insert(e, ()).is_some() {
+                continue;
+            }
+            let l = self.level(e);
+            let cutoff = offset.saturating_add((min_split as u32).saturating_mul(stride));
+            if l >= cutoff {
+                continue;
+            }
+            let (lo, hi) = self.cofactors(e, l);
+            if l >= offset && (l - offset) % stride == 0 {
+                let slot = ((l - offset) / stride) as usize;
+                if lo != Edge::FALSE {
+                    can_zero[slot] = true;
+                }
+                if hi != Edge::FALSE {
+                    can_one[slot] = true;
+                }
+                if can_zero[slot] && can_one[slot] {
+                    min_split = min_split.min(slot);
+                }
+            }
+            let next_cutoff = offset.saturating_add((min_split as u32).saturating_mul(stride));
+            for child in [lo, hi] {
+                if child == Edge::FALSE {
+                    continue;
+                }
+                let child_l = if child.is_constant() {
+                    self.levels
+                } else {
+                    self.level(child)
+                };
+                mark_skipped(l + 1, child_l, &mut min_split);
+                if !child.is_constant() && child_l < next_cutoff {
+                    stack.push(child);
+                }
+            }
+        }
+        Ok((min_split < n_slots).then_some(offset + (min_split as u32) * stride))
     }
 
     /// One assignment that makes `f` true, as the levels on one path and

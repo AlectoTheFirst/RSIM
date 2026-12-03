@@ -38,8 +38,8 @@ pub use id::{
 };
 pub use outcome::{Destination, ExitPoint, Outcome, Reason, ReasonCode, Verdict, VerdictKind};
 pub use packet_set::{
-    AddrField, Decapsulated, Encapsulated, GroupPart, GroupPartition, PacketPair, PacketSet,
-    PrefixPartition, Pushed, Rewrite, SessionDirection, SessionSplit, Split, Uniform,
+    AddrField, Decapsulated, Encapsulated, GroupPart, GroupPartition, MacPartition, PacketPair,
+    PacketSet, PrefixPartition, Pushed, Rewrite, SessionDirection, SessionSplit, Split, Uniform,
 };
 pub use predicate::{
     AddrCond, FlagsCond, FragmentCond, MacCond, Match, MatchClass, OpenField, PortCond, RangeCond,

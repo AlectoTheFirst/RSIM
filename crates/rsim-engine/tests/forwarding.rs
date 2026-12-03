@@ -480,12 +480,12 @@ fn a_query_past_the_branch_limit_ends_as_unknown_with_the_reason_step_budget() {
         };
         Executor::with_options(&twin, opts).run(&q).unwrap()
     };
-    let a = with_limit(4);
+    let a = with_limit(0);
     let Some(Verdict::Unknown(r)) = a.verdict() else {
         panic!("{:?}", a.summary)
     };
     assert_eq!(r.code, ReasonCode::StepBudget);
-    assert!(r.detail.contains("branch limit 4"), "{r:?}");
+    assert!(r.detail.contains("branch limit 0"), "{r:?}");
 
     // The reply walk counts against the same limit. The smallest limit that
     // delivers the forward packets on both paths leaves the reply no branch.
