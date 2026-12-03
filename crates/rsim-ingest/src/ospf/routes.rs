@@ -182,6 +182,31 @@ impl OspfRoutes {
         out
     }
 
+    /// The external route tag of each computed route of each version that is
+    /// computed.
+    pub fn tags(&self) -> Vec<(Prefix, Option<u32>)> {
+        let mut out = Vec::new();
+        for calcs in self.by_version.values() {
+            let Ok(calcs) = calcs else {
+                continue;
+            };
+            let mut by_prefix: BTreeMap<Prefix, Vec<&rsim_routing::ospf::Route>> = BTreeMap::new();
+            for c in calcs {
+                for r in &c.routes {
+                    by_prefix.entry(r.prefix).or_default().push(r);
+                }
+            }
+            for (prefix, list) in by_prefix {
+                if let [r] = list.as_slice()
+                    && r.unknown.is_none()
+                {
+                    out.push((prefix, r.tag));
+                }
+            }
+        }
+        out
+    }
+
     /// The reason why the version `v` is not computed in full: the version
     /// is not computed, or a calculation has a gap that can reach any
     /// prefix. `None` when it is.

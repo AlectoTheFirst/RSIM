@@ -25,8 +25,8 @@ use super::process::BgpProcess;
 use super::session::Offer;
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
-    BgpPath, DEFAULT_VRF, ExtCommunity, Leaked, LocalOrigin, Peer, Reason, RouteKey, SessionKind,
-    Unknown,
+    BgpPath, DEFAULT_VRF, ExtCommunity, Leaked, LocalOrigin, Peer, Reason, RouteDistinguisher,
+    RouteKey, SessionKind, Unknown,
 };
 
 /// The EVPN IP prefix path at the process `default` of the default VRF for
@@ -69,11 +69,16 @@ pub fn evpn_export(vrf: &BgpProcess, default: &BgpProcess, best: &BgpPath) -> Of
 
 /// The path that the process `vrf` imports for the best path `best` of an
 /// EVPN IP prefix route of the process of the default VRF of its device.
-pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath) -> Offer {
-    if vrf.vrf == DEFAULT_VRF
-        || matches!(best.peer.kind, SessionKind::Local(_))
-        || (best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop)
-    {
+/// `rd` is the route distinguisher of the EVPN key.
+pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguisher>) -> Offer {
+    if vrf.vrf == DEFAULT_VRF {
+        return Offer::None;
+    }
+    if matches!(best.peer.kind, SessionKind::Local(_)) {
+        if rd.is_none() || rd == vrf.targets.rd {
+            return Offer::None;
+        }
+    } else if best.next_hop.is_some() && best.next_hop == vrf.targets.evpn_next_hop {
         return Offer::None;
     }
     if !best
@@ -83,6 +88,21 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath) -> Offer {
         return Offer::None;
     }
     let mut p = best.clone();
+    p.weight = 0;
+    p.originator_id = None;
+    p.cluster_list.clear();
+    p.peer = Peer {
+        address: None,
+        router_id: best.originator_id.or(best.peer.router_id).or(vrf.router_id),
+        asn: match best.peer.kind {
+            SessionKind::Local(_) => vrf.asn,
+            _ => best.peer.asn,
+        },
+        kind: match best.peer.kind {
+            SessionKind::Local(_) => SessionKind::Ibgp,
+            k => k,
+        },
+    };
     p.leaked = Some(Box::new(Leaked {
         vrf: DEFAULT_VRF.to_string(),
         evpn: true,
@@ -102,6 +122,20 @@ pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath) -> Offer {
     }
     let mut p = best.clone();
     p.weight = 0;
+    p.originator_id = None;
+    p.cluster_list.clear();
+    p.peer = Peer {
+        address: None,
+        router_id: best.originator_id.or(best.peer.router_id).or(to.router_id),
+        asn: match best.peer.kind {
+            SessionKind::Local(_) => to.asn,
+            _ => best.peer.asn,
+        },
+        kind: match best.peer.kind {
+            SessionKind::Local(_) => SessionKind::Ibgp,
+            k => k,
+        },
+    };
     p.ext_communities.extend(
         from.targets
             .export
@@ -165,7 +199,7 @@ impl RoutingStage for LeakStage<'_> {
     fn run(&self, best: &BgpPath) -> Offer {
         match self.kind {
             LeakKind::EvpnExport => evpn_export(self.from, self.to, best),
-            LeakKind::EvpnImport => evpn_import(self.to, best),
+            LeakKind::EvpnImport => evpn_import(self.to, best, self.key.rd),
             LeakKind::Vrf => vrf_leak(self.from, self.to, best),
         }
     }

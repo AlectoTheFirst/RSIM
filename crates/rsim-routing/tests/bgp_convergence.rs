@@ -837,3 +837,127 @@ fn an_unhandled_term_on_a_first_path_only_leaves_the_final_paths_known() {
         );
     }
 }
+
+#[test]
+fn forward_pass_records_per_component_cycle_witness() {
+    let mut lab = Lab::default();
+    let disagree = spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]);
+    let bad = spp(&[
+        &[&[1, 3, 0], &[1, 0]],
+        &[&[2, 1, 0], &[2, 0]],
+        &[&[3, 2, 0], &[3, 0]],
+    ]);
+    let mut comp0 = spp_lab(&disagree);
+    for p in &mut comp0.input.processes {
+        p.device = format!("a_{}", p.device);
+        p.options.network_import_check = Some(false);
+    }
+    for s in &mut comp0.input.sessions {
+        s.a.device = format!("a_{}", s.a.device);
+        s.b.device = format!("a_{}", s.b.device);
+    }
+    for s in &mut comp0.input.seeds {
+        s.device = format!("a_{}", s.device);
+    }
+    let mut comp1 = spp_lab(&bad);
+    let p_b = "198.51.100.0/24";
+    for p in &mut comp1.input.processes {
+        p.device = format!("b_{}", p.device);
+        p.options.network_import_check = Some(false);
+        for n in &mut p.networks {
+            n.key = key(p_b);
+        }
+    }
+    for s in &mut comp1.input.sessions {
+        s.a.device = format!("b_{}", s.a.device);
+        s.b.device = format!("b_{}", s.b.device);
+    }
+    for s in &mut comp1.input.seeds {
+        s.device = format!("b_{}", s.device);
+        s.key = key(p_b);
+    }
+    lab.input.processes.extend(comp0.input.processes);
+    lab.input.processes.extend(comp1.input.processes);
+    lab.input.sessions.extend(comp0.input.sessions);
+    lab.input.sessions.extend(comp1.input.sessions);
+    lab.input.seeds.extend(comp0.input.seeds);
+    lab.input.seeds.extend(comp1.input.seeds);
+    lab.proc("b_n0").networks.push(rsim_routing::bgp::Network {
+        key: key("10.0.0.0/8"),
+        policy: None,
+        spans: Vec::new(),
+    });
+    let r = lab.run();
+    let Convergence::NoConvergence { cycle } = only_group(&r) else {
+        panic!("expected NoConvergence: {:?}", r.groups);
+    };
+    assert!(
+        cycle.changing.keys().all(|k| k.device.starts_with("b_")),
+        "{:?}",
+        cycle.changing.keys().collect::<Vec<_>>()
+    );
+    assert!(!cycle.changing.is_empty());
+}
+
+#[test]
+fn non_as_set_aggregate_with_definite_contributor_and_unknown_suppressor_are_handled() {
+    use rsim_routing::bgp::Aggregate;
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    lab.originate("r1", "192.0.2.0/25");
+    lab.proc("r1").aggregates.push(Aggregate {
+        key: key("192.0.2.0/24"),
+        summary_only: true,
+        as_set: false,
+        spans: Vec::new(),
+    });
+    let r = lab.run();
+    assert!(matches!(
+        only_group(&r),
+        Convergence::Converged { note: None }
+    ));
+    assert!(best(&r, "r2", "192.0.2.0/24").is_some());
+    assert!(state(&r, "r2", "192.0.2.0/25").is_none());
+
+    let mut lab2 = Lab::default();
+    lab2.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab2.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab2.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    lab2.seed("r1", "198.51.100.1", 64500, "192.0.2.0/25", &[64500], None);
+    lab2.seed("r1", "198.51.100.2", 64501, "192.0.2.0/25", &[64501], None);
+    lab2.input.seeds[0].path.attributes_collected = false;
+    lab2.originate("r1", "192.0.2.128/25");
+    lab2.proc("r1").aggregates.push(Aggregate {
+        key: key("192.0.2.0/24"),
+        summary_only: true,
+        as_set: true,
+        spans: Vec::new(),
+    });
+    let r2 = lab2.run();
+    assert!(matches!(
+        state(&r2, "r2", "192.0.2.128/25"),
+        Some(RouteState::Unknown(_))
+    ));
+}
+
+#[test]
+fn unknowable_detects_multipath_truncation_with_unknown_router_id() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.proc("r1").options.maximum_paths_ebgp = Some(2);
+    for (addr, asn, rid) in [
+        ("192.0.2.1", 64500, Some("10.1.0.1")),
+        ("192.0.2.2", 64500, Some("10.1.0.2")),
+        ("192.0.2.3", 64500, None),
+    ] {
+        lab.seed("r1", addr, asn, SPP_PREFIX, &[asn], None);
+        lab.input.seeds.last_mut().unwrap().path.peer.router_id = rid.map(v4);
+    }
+    let r = lab.run();
+    assert!(matches!(
+        state(&r, "r1", SPP_PREFIX),
+        Some(RouteState::Unknown(_))
+    ));
+}

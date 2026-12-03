@@ -331,7 +331,7 @@ struct VrfLines {
     ebgp_paths: Option<u32>,
     ibgp_paths: Option<u32>,
     redistributions: Vec<Redistribution>,
-    default_originate: bool,
+    default_originate: BTreeSet<Family>,
 }
 
 struct Reader<'a> {
@@ -487,7 +487,7 @@ impl Reader<'_> {
                 .is_some(),
             ["no", "synchronization"] | ["no", "auto-summary"] => true,
             ["default-information", "originate"] => {
-                v.default_originate = true;
+                v.default_originate.insert(f);
                 true
             }
             ["redistribute", ..] => match redistribute_words(w) {
@@ -938,7 +938,8 @@ pub fn read(
                 r.vrfs
                     .entry(DEFAULT_VRF.to_string())
                     .or_default()
-                    .default_originate = true;
+                    .default_originate
+                    .insert(Family::Ipv4Unicast);
             }
             w if no_effect(w) => {}
             _ => gap(&mut out, DEFAULT_VRF, &UNICAST, c),
@@ -1305,7 +1306,7 @@ vrf definition RED
             "{texts:?}"
         );
         let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
-        assert!(p.default_originate);
+        assert!(p.default_originate.contains(&Family::Ipv4Unicast));
         let r = &p.redistributions;
         assert_eq!(r.len(), 3);
         assert_eq!(r[0].source, RedistSource::Static);
@@ -1328,7 +1329,7 @@ vrf definition RED
             ]))
         );
         let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
-        assert!(!red.default_originate);
+        assert!(red.default_originate.is_empty());
         assert_eq!(red.redistributions[0].source, RedistSource::Connected);
         let v = |s: &str| s.parse::<AdminValue>().unwrap();
         assert_eq!(red.targets.rd, Some(RouteDistinguisher(v("64500:7"))));

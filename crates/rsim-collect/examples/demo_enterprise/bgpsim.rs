@@ -21,8 +21,8 @@
 //!   or does not resolve in the routes of the other protocols. Its IGP cost
 //!   is the metric of the route that resolves the next hop.
 //! - An eBGP send prepends the AS, sets the next hop to the local address
-//!   and removes the local preference, and the MED of a path that the
-//!   speaker does not originate. An iBGP send of a WAN router sets the next
+//!   and removes the local preference, and the MED of a path from another
+//!   AS. An iBGP send of a WAN router sets the next
 //!   hop to its loopback. A path is not sent back to its neighbour, an
 //!   iBGP path is sent to an iBGP neighbour only by a reflector, and a path
 //!   whose AS path holds the AS of an eBGP neighbour is not sent to it.
@@ -377,7 +377,7 @@ fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) 
         q.as_path.insert(0, s.asn);
         q.next_hop = Some(local);
         q.local_pref = None;
-        if p.from.is_some() {
+        if !p.as_path.is_empty() {
             q.med = None;
         }
         q.originator = None;

@@ -54,7 +54,7 @@ use super::policy::{
 };
 use super::process::{BgpProcess, Neighbor, NextHopSelf};
 use super::stage::{ObjectRef, RoutingStage};
-use super::{BgpPath, Community, Peer, Reason, RouteKey, SessionKind, Unknown};
+use super::{AsPath, BgpPath, Community, Family, Peer, Reason, RouteKey, SessionKind, Unknown};
 
 /// One end of a session: the process and the address of the neighbour in
 /// the neighbours of that process.
@@ -86,7 +86,11 @@ pub enum Offer {
     Unknown(Unknown),
 }
 
-fn families_carry(process: &BgpProcess, n: &Neighbor, key: &RouteKey) -> Result<bool, Unknown> {
+pub(crate) fn families_carry(
+    process: &BgpProcess,
+    n: &Neighbor,
+    key: &RouteKey,
+) -> Result<bool, Unknown> {
     match process.families(n) {
         Some(f) => Ok(f.contains(&key.family)),
         None => Err(Unknown::new(
@@ -137,7 +141,8 @@ pub fn export(
     {
         return Offer::None;
     }
-    let reflect = out == SessionKind::Ibgp && best.peer.kind == SessionKind::Ibgp;
+    let reflect =
+        out == SessionKind::Ibgp && best.peer.kind == SessionKind::Ibgp && best.leaked.is_none();
     if reflect {
         let from_client = best
             .peer
@@ -149,15 +154,19 @@ pub fn export(
         }
     }
     let local = matches!(best.peer.kind, SessionKind::Local(_));
+    let local_as_route = best.as_path.without_confed().segments.is_empty();
     let mut p = best.clone();
     p.weight = 0;
     match out {
         SessionKind::Ebgp => {
-            p.local_pref = None;
             p.originator_id = None;
             p.cluster_list.clear();
-            if !local {
-                p.med = None;
+        }
+        SessionKind::ConfedEbgp => {
+            p.originator_id = None;
+            p.cluster_list.clear();
+            if p.local_pref.is_none() {
+                p.local_pref = Some(profile.default_local_pref(&sender.options));
             }
         }
         _ => {
@@ -186,8 +195,15 @@ pub fn export(
             None => id_unknown = Some(format!("cluster id of {}", sender.device)),
         }
     }
-    let (result, next_hop_set) =
-        neighbor_policy_next_hop(sender, neighbor, Direction::Export, key, &p, Some(&profile));
+    let (result, effects) = neighbor_policy_next_hop(
+        sender,
+        neighbor,
+        Direction::Export,
+        key,
+        &p,
+        Some(&profile),
+        Some(local_address),
+    );
     let mut q = match result {
         PolicyResult::Permit(q) => q,
         PolicyResult::Deny => return Offer::None,
@@ -198,29 +214,46 @@ pub fn export(
     }
     match out {
         SessionKind::Ebgp => {
+            q.local_pref = None;
+            if !local_as_route && !effects.med_set {
+                q.med = None;
+            }
             let own = sender.confederation_id.unwrap_or(sender.asn);
-            let path = q.as_path.without_confed();
+            let mut path = q.as_path.without_confed();
+            if neighbor.remove_private_as
+                && !path.segments.is_empty()
+                && path.segments.iter().all(|s| {
+                    s.asns
+                        .iter()
+                        .all(|a| a.is_private() && *a != neighbor.remote_as)
+                })
+            {
+                path = AsPath::default();
+            }
             q.as_path = match neighbor.local_as {
                 None => path.prepend(&[own]),
                 Some(l) if l.replace_as => path.prepend(&[l.asn]),
                 Some(l) => path.prepend(&[l.asn, own]),
             };
-            if !next_hop_set {
+            if !effects.next_hop_set {
                 q.next_hop = Some(local_address);
             }
         }
         SessionKind::ConfedEbgp => {
             q.as_path = q.as_path.prepend_confed(sender.asn);
-            let self_hop = q.next_hop.is_none() || neighbor.next_hop_self != NextHopSelf::Off;
-            if self_hop && !next_hop_set {
+            let self_hop = (local && key.family != Family::EvpnIpPrefix)
+                || q.next_hop.is_none()
+                || neighbor.next_hop_self != NextHopSelf::Off;
+            if self_hop && !effects.next_hop_set {
                 q.next_hop = Some(local_address);
             }
         }
         _ => {
-            let self_hop = q.next_hop.is_none()
+            let self_hop = (local && key.family != Family::EvpnIpPrefix)
+                || q.next_hop.is_none()
                 || neighbor.next_hop_self == NextHopSelf::All
                 || (neighbor.next_hop_self == NextHopSelf::On && !reflect);
-            if self_hop && !next_hop_set {
+            if self_hop && !effects.next_hop_set {
                 q.next_hop = Some(local_address);
             }
         }
@@ -271,11 +304,10 @@ pub fn receive(
     let path = &sent.as_path;
     let looped = match kind {
         SessionKind::Ebgp => {
-            path.contains(receiver.asn)
-                || receiver.confederation_id.is_some_and(|c| path.contains(c))
-                || neighbor.local_as.is_some_and(|l| path.contains(l.asn))
+            let own = receiver.confederation_id.unwrap_or(receiver.asn);
+            path.contains(own) || neighbor.local_as.is_some_and(|l| path.contains(l.asn))
         }
-        SessionKind::ConfedEbgp => path.contains(receiver.asn),
+        SessionKind::ConfedEbgp => path.contains_confed(receiver.asn),
         _ => false,
     };
     let mut id_unknown = None;

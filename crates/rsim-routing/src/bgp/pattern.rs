@@ -94,18 +94,17 @@ impl fmt::Display for PatternError {
 impl std::error::Error for PatternError {}
 
 impl Pattern {
-    /// Parses a pattern. The pattern loses the white space at its ends, and
-    /// then the single or double quotes around it.
+    /// Parses a pattern after stripping matching outer single or double
+    /// quotes.
     pub fn parse(text: &str) -> Result<Pattern, PatternError> {
-        let trimmed = text.trim();
-        let bytes = trimmed.as_bytes();
+        let bytes = text.as_bytes();
         let inner = if bytes.len() >= 2
             && bytes[0] == bytes[bytes.len() - 1]
             && (bytes[0] == b'"' || bytes[0] == b'\'')
         {
-            &trimmed[1..trimmed.len() - 1]
+            &text[1..text.len() - 1]
         } else {
-            trimmed
+            text
         };
         let mut p = Parser {
             text: inner.as_bytes(),

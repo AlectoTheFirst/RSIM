@@ -145,7 +145,7 @@ fn a_route_map_filters_the_connected_routes_and_a_default_route_needs_default_in
         !install_candidates(&r, &lab.input.processes)
             .contains_key(&("r1".to_string(), "default".to_string()))
     );
-    lab.proc("r1").default_originate = true;
+    lab.proc("r1").default_originate.insert(Family::Ipv4Unicast);
     let r = lab.run();
     assert!(best(&r, "r2", "0.0.0.0/0").is_some());
 }
@@ -308,7 +308,8 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
     );
     assert_eq!(s.best.next_hop, Some(ip("192.0.2.11")));
     assert_eq!(s.best.peer.kind, SessionKind::Ibgp);
-    assert_eq!(s.best.peer.address, Some(ip("10.0.0.1")));
+    assert_eq!(s.best.peer.address, None);
+    assert_eq!(s.best.peer.router_id, Some(v4("10.0.0.11")));
     assert!(
         s.best
             .ext_communities
@@ -530,4 +531,107 @@ fn a_mutual_redistribution_that_withdraws_its_own_source_is_a_cycle_of_the_round
             rounds: 2
         }
     );
+}
+
+#[test]
+fn local_vrf_to_vrf_evpn_leak_and_peer_rewrite_and_per_af_default_and_ospf_tags() {
+    use rsim_routing::bgp::{Offer, Reason, redistribute_offer};
+    let mut input = BgpInput::default();
+    let d1_def = BgpProcess::new(
+        "d1",
+        "default",
+        Some(Platform::Nxos),
+        Asn(65100),
+        v4("10.0.0.1"),
+    );
+    let mut red = BgpProcess::new(
+        "d1",
+        "RED",
+        Some(Platform::Nxos),
+        Asn(65100),
+        v4("10.0.0.1"),
+    );
+    red.targets.rd = Some(RouteDistinguisher("10.0.0.1:10".parse().unwrap()));
+    red.targets.evpn_export = BTreeSet::from([rt("65100:10")]);
+    red.targets.advertise_evpn = true;
+    red.targets.evpn_next_hop = Some(ip("192.0.2.1"));
+    red.redistributions = vec![redistribute(RedistSource::Connected, None)];
+
+    let mut blue = BgpProcess::new(
+        "d1",
+        "BLUE",
+        Some(Platform::Nxos),
+        Asn(65100),
+        v4("10.0.0.1"),
+    );
+    blue.targets.rd = Some(RouteDistinguisher("10.0.0.1:20".parse().unwrap()));
+    blue.targets.evpn_import = BTreeSet::from([rt("65100:10")]);
+    blue.targets.evpn_next_hop = Some(ip("192.0.2.1"));
+
+    input.processes = vec![d1_def, red, blue];
+    input.igp_routes = vec![route("d1", "RED", "10.9.0.0/24", IgpSource::Connected, 0)];
+    let r = compute(&input, &View::default()).unwrap();
+    let s = selected(&r, "d1", "BLUE", "10.9.0.0/24").expect("local EVPN leak RED -> BLUE");
+    assert_eq!(s.best.weight, 0);
+    assert_eq!(s.best.peer.kind, SessionKind::Ibgp);
+    assert_eq!(s.best.peer.address, None);
+    assert_eq!(s.best.originator_id, None);
+    assert!(s.best.cluster_list.is_empty());
+
+    let mut p = BgpProcess::new(
+        "r1",
+        "default",
+        Some(Platform::Iosxe),
+        Asn(65001),
+        v4("10.0.0.1"),
+    );
+    p.default_originate.insert(Family::Ipv4Unicast);
+    let r_v6 = Redistribution {
+        family: Family::Ipv6Unicast,
+        source: RedistSource::Static,
+        ospf_match: None,
+        policy: None,
+        metric: None,
+        spans: Vec::new(),
+    };
+    let igp_v6_def = route("r1", "default", "::/0", IgpSource::Static, 0);
+    assert_eq!(
+        redistribute_offer(&p, &r_v6, &key("::/0"), &igp_v6_def),
+        Offer::None
+    );
+
+    let r_ospf = redistribute(RedistSource::Ospf(None), None);
+    let ospf_nk = route("r1", "default", "10.4.0.0/24", IgpSource::OspfNotKnown, 0);
+    assert!(matches!(
+        redistribute_offer(&p, &r_ospf, &key("10.4.0.0/24"), &ospf_nk),
+        Offer::Unknown(u) if u.reason == Reason::RedistributedRouteNotKnown
+    ));
+
+    let mut c_tag = Clause::new(10, true);
+    c_tag.matches.push(MatchTerm::Tag(vec![42]));
+    p.policy.policies.insert(
+        "TAG42".into(),
+        RoutePolicy {
+            name: "TAG42".into(),
+            body: PolicyBody::RouteMap(vec![c_tag]),
+            spans: Vec::new(),
+        },
+    );
+    let mut r_ospf_ext = redistribute(RedistSource::Ospf(None), Some("TAG42"));
+    r_ospf_ext.ospf_match = Some(BTreeSet::from([OspfRouteType::External2]));
+    let ext_src = IgpSource::Ospf {
+        process: "1".into(),
+        route_type: OspfRouteType::External2,
+    };
+    let mut with_tag = route("r1", "default", "10.8.0.0/24", ext_src.clone(), 20);
+    with_tag.tag = Some(42);
+    assert!(matches!(
+        redistribute_offer(&p, &r_ospf_ext, &key("10.8.0.0/24"), &with_tag),
+        Offer::Path(_)
+    ));
+    let without_tag = route("r1", "default", "10.8.0.0/24", ext_src, 20);
+    assert!(matches!(
+        redistribute_offer(&p, &r_ospf_ext, &key("10.8.0.0/24"), &without_tag),
+        Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated
+    ));
 }

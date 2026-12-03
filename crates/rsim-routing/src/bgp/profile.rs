@@ -169,6 +169,7 @@ impl BgpProfile {
                 deterministic_med_fixed: true,
                 ebgp_requires_policy: true,
                 undefined_policy: UndefinedPolicy::NoPolicy,
+                match_reads: MatchReads::Output,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute

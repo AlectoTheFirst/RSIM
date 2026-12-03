@@ -369,6 +369,14 @@ impl AsPath {
         self.segments.iter().any(|s| s.asns.contains(&asn))
     }
 
+    /// True if an AS of a confederation segment is `asn`.
+    pub fn contains_confed(&self, asn: Asn) -> bool {
+        self.segments
+            .iter()
+            .filter(|s| matches!(s.kind, SegmentKind::ConfedSequence | SegmentKind::ConfedSet))
+            .any(|s| s.asns.contains(&asn))
+    }
+
     /// The path with the confederation segments removed.
     pub fn without_confed(&self) -> AsPath {
         AsPath {
@@ -397,20 +405,26 @@ impl AsPath {
         out
     }
 
-    /// The path with `asns` before it, in the first AS_SEQUENCE.
+    /// The path with `asns` before its regular segments, in the first
+    /// AS_SEQUENCE after any leading confederation segments.
     pub fn prepend(&self, asns: &[Asn]) -> AsPath {
         let mut out = self.clone();
         if asns.is_empty() {
             return out;
         }
-        match out.segments.first_mut() {
+        let pos = out
+            .segments
+            .iter()
+            .position(|s| !matches!(s.kind, SegmentKind::ConfedSequence | SegmentKind::ConfedSet))
+            .unwrap_or(out.segments.len());
+        match out.segments.get_mut(pos) {
             Some(s) if s.kind == SegmentKind::Sequence => {
                 let mut v = asns.to_vec();
                 v.extend_from_slice(&s.asns);
                 s.asns = v;
             }
             _ => out.segments.insert(
-                0,
+                pos,
                 AsSegment {
                     kind: SegmentKind::Sequence,
                     asns: asns.to_vec(),

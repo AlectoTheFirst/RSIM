@@ -225,6 +225,15 @@ impl CommunityLine {
             CommunityTerm::Unhandled(_) => None,
         }
     }
+
+    /// The match of the line on one community during a delete, `None` if
+    /// unknown. A standard list line matches any community listed in it.
+    pub fn matches_delete(&self, c: Community) -> Option<bool> {
+        match &self.term {
+            CommunityTerm::All(wanted) => Some(wanted.contains(&c)),
+            _ => self.matches(&BTreeSet::from([c])),
+        }
+    }
 }
 
 /// A community list, or an IOS-XR community set as a list of permit lines.
@@ -264,9 +273,9 @@ impl CommunityList {
     }
 
     /// True if a delete by this list removes `c`: the first line that
-    /// matches `c` alone is a permit line.
+    /// matches `c` is a permit line.
     pub fn deletes(&self, c: Community) -> Option<bool> {
-        self.permits(&BTreeSet::from([c]))
+        first_match(self.lines.iter().map(|l| (l.permit, l.matches_delete(c))))
     }
 
     /// The text of each unhandled line.
@@ -320,7 +329,9 @@ impl AsPathLine {
         let run_at = |asns: &[Asn], f: &[Asn], i: usize| f[i..].starts_with(asns);
         match &self.term {
             AsPathTerm::Pattern(p) => Some(p.is_match(&path.to_string())),
-            AsPathTerm::NeighborIs(asns) => Some(!asns.is_empty() && flat().starts_with(asns)),
+            AsPathTerm::NeighborIs(asns) => {
+                Some(!asns.is_empty() && path.without_confed().flat().starts_with(asns))
+            }
             AsPathTerm::OriginatesFrom(asns) => Some(!asns.is_empty() && flat().ends_with(asns)),
             AsPathTerm::PassesThrough(asns) => {
                 let f = flat();

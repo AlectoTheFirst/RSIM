@@ -2059,6 +2059,7 @@ fn igp_tables(
             );
             t.ospf = routes.metrics().into_iter().collect();
             t.ospf_types = routes.route_types().into_iter().collect();
+            t.ospf_tags = routes.tags().into_iter().collect();
             t.incomplete = incomplete;
             t.gap_prefixes = gap_prefixes;
             (vrf, t)

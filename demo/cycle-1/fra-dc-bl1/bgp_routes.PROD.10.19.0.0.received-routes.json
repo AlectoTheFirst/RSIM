@@ -154,7 +154,7 @@
                                 "best": "false",
                                 "ipnexthop": "10.19.0.0",
                                 "localpref": "100",
-                                "metric": "",
+                                "metric": "11",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"

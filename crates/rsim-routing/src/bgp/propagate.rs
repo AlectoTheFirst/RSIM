@@ -29,7 +29,7 @@ use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_rea
 use super::process::{Aggregate, BgpProcess, Network};
 use super::profile::{BgpProfile, UndefinedPolicy};
 use super::redistribute::{IgpRoute, redistribute_offer};
-use super::session::{Offer, Session, export, receive};
+use super::session::{Offer, Session, export, families_carry, receive};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
     AsPath, AsSegment, Asn, BgpOrigin, BgpPath, DEFAULT_VRF, Family, LocalOrigin, Peer, Reason,
@@ -467,9 +467,18 @@ pub(crate) struct Net<'a> {
     /// The component over the sessions of each process that holds the EVPN
     /// IP prefix keys, `None` for another process.
     pub evpn: Vec<Option<usize>>,
-    /// The component of the process of the default VRF of the device of
-    /// each route distinguisher of an EVPN export.
-    pub rd_component: BTreeMap<RouteDistinguisher, usize>,
+    /// The components of the processes of the default VRF of each route
+    /// distinguisher of an EVPN export or seed.
+    pub rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
+    /// The known EVPN export route targets for each route distinguisher, or
+    /// `None` if an EVPN policy or uncollected seed can add arbitrary route
+    /// targets.
+    pub rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>>,
+    /// The `(device, vrf)` originators of each route distinguisher.
+    pub rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
+    /// True if any policy on an EVPN-holding process can add a route target or
+    /// has an unhandled set action.
+    pub evpn_policy_adds_rt: bool,
     /// True for a process that holds the unicast keys.
     pub unicast: Vec<bool>,
     /// The collected selection of each process and key of
@@ -606,12 +615,67 @@ impl<'a> Net<'a> {
         let evpn: Vec<Option<usize>> = (0..procs.len())
             .map(|i| holds[i].then(|| root(&mut parent, i)))
             .collect();
-        let mut rd_component = BTreeMap::new();
+        let mut rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
+        let mut rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>> =
+            BTreeMap::new();
+        let mut rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
         for l in leaks.iter().filter(|l| l.kind == LeakKind::EvpnExport) {
             if let (Some(rd), Some(c)) = (procs[l.from].targets.rd, evpn[l.to]) {
-                rd_component.insert(rd, c);
+                rd_component.entry(rd).or_default().insert(c);
+                rd_originators.entry(rd).or_default().insert(l.from);
+                if let Some(set) = rd_targets
+                    .entry(rd)
+                    .or_insert_with(|| Some(BTreeSet::new()))
+                {
+                    set.extend(procs[l.from].targets.evpn_export.iter().copied());
+                }
             }
         }
+        for s in &seeds {
+            if s.key.family == Family::EvpnIpPrefix
+                && let (Some(rd), Some(i)) = (s.key.rd, index_of(&s.device, &s.vrf))
+                && let Some(c) = evpn[i]
+            {
+                rd_component.entry(rd).or_default().insert(c);
+                rd_originators.entry(rd).or_default().insert(i);
+                if !s.path.attributes_collected {
+                    rd_targets.insert(rd, None);
+                } else if let Some(set) = rd_targets
+                    .entry(rd)
+                    .or_insert_with(|| Some(BTreeSet::new()))
+                {
+                    set.extend(s.path.route_targets());
+                }
+            }
+        }
+        let evpn_policy_adds_rt = {
+            use super::policy::{PolicyBody, SetAction, Statement};
+            fn has_rt_set(stmts: &[Statement]) -> bool {
+                stmts.iter().any(|s| match s {
+                    Statement::Set(SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
+                    | Statement::Unhandled(_) => true,
+                    Statement::If {
+                        branches,
+                        otherwise,
+                    } => branches.iter().any(|(_, b)| has_rt_set(b)) || has_rt_set(otherwise),
+                    _ => false,
+                })
+            }
+            procs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| evpn[*i].is_some())
+                .any(|(_, p)| {
+                    p.policy.policies.values().any(|pol| match &pol.body {
+                        PolicyBody::RouteMap(clauses) => clauses.iter().any(|c| {
+                            c.sets.iter().any(|a| {
+                                matches!(a, SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
+                            })
+                        }),
+                        PolicyBody::Rpl(stmts) => has_rt_set(stmts),
+                    })
+                })
+        };
         let unicast = procs
             .iter()
             .enumerate()
@@ -644,6 +708,9 @@ impl<'a> Net<'a> {
             igp_routes,
             evpn,
             rd_component,
+            rd_targets,
+            rd_originators,
+            evpn_policy_adds_rt,
             unicast,
             observed,
             igp,
@@ -673,7 +740,12 @@ impl<'a> Net<'a> {
                 out.insert(RouteKey::unicast(prefix));
             }
         }
-        out.extend(self.seeds.iter().map(|s| s.key));
+        for s in &self.seeds {
+            out.insert(s.key);
+            if s.key.family == Family::EvpnIpPrefix {
+                out.insert(RouteKey::unicast(s.key.prefix));
+            }
+        }
         let unicast: Vec<RouteKey> = out
             .iter()
             .filter(|k| k.family != Family::EvpnIpPrefix)
@@ -725,7 +797,7 @@ impl<'a> Net<'a> {
             self.evpn[i],
             key.rd.and_then(|rd| self.rd_component.get(&rd)),
         ) {
-            (Some(c), Some(r)) => c == *r,
+            (Some(c), Some(rs)) => rs.contains(&c),
             (Some(_), None) => true,
             (None, _) => false,
         }
@@ -1017,16 +1089,57 @@ impl<'n, 'a> Group<'n, 'a> {
     }
 
     /// The offer of leak `li` for the best path `best` of its source
-    /// variable, with the IGP cost at the receiver.
-    pub fn leak(&self, li: usize, best: &BestPath) -> Offer {
+    /// variable `w`, with the IGP cost at the receiver.
+    pub fn leak(&self, li: usize, w: usize, best: &BestPath) -> Offer {
         let lk = self.net.leaks[li];
         let (from, to) = (self.net.procs[lk.from], self.net.procs[lk.to]);
+        let key = self.vars[w].1;
         let offer = match best {
             BestPath::None => Offer::None,
-            BestPath::Unknown(u) => Offer::Unknown(u.clone()),
+            BestPath::Unknown(u) => match lk.kind {
+                LeakKind::EvpnExport => {
+                    if !from.targets.advertise_evpn || from.targets.rd.is_none() {
+                        Offer::None
+                    } else {
+                        Offer::Unknown(u.clone())
+                    }
+                }
+                LeakKind::Vrf => {
+                    if from.vrf == to.vrf || from.targets.export.is_disjoint(&to.targets.import) {
+                        Offer::None
+                    } else {
+                        Offer::Unknown(u.clone())
+                    }
+                }
+                LeakKind::EvpnImport => {
+                    if to.vrf == DEFAULT_VRF || to.targets.evpn_import.is_empty() {
+                        Offer::None
+                    } else if let Some(rd) = key.rd {
+                        let only_self = self
+                            .net
+                            .rd_originators
+                            .get(&rd)
+                            .is_some_and(|orig| orig.len() == 1 && orig.contains(&lk.to));
+                        let rt_disjoint = !self.net.evpn_policy_adds_rt
+                            && self
+                                .net
+                                .rd_targets
+                                .get(&rd)
+                                .and_then(|t| t.as_ref())
+                                .is_some_and(|rts| rts.is_disjoint(&to.targets.evpn_import));
+                        if only_self || rt_disjoint {
+                            Offer::None
+                        } else {
+                            Offer::Unknown(u.clone())
+                        }
+                    } else {
+                        Offer::Unknown(u.clone())
+                    }
+                }
+            },
             BestPath::Path(p) => match lk.kind {
                 LeakKind::EvpnExport => evpn_export(from, to, p),
-                LeakKind::EvpnImport => evpn_import(to, p),
+                LeakKind::EvpnImport => evpn_import(to, p, key.rd),
                 LeakKind::Vrf => vrf_leak(from, to, p),
             },
         };
@@ -1060,6 +1173,14 @@ impl<'n, 'a> Group<'n, 'a> {
             BestPath::None => Offer::None,
             BestPath::Unknown(u) => {
                 let n = &sender.neighbors[&link.from_neighbor];
+                if n.shutdown {
+                    return Offer::None;
+                }
+                match families_carry(sender, n, &key) {
+                    Ok(true) => {}
+                    Ok(false) => return Offer::None,
+                    Err(err) => return Offer::Unknown(err),
+                }
                 if sender.session_kind(n) == SessionKind::Ibgp
                     && !n.route_reflector_client
                     && self.ibgp_only(w)
@@ -1087,15 +1208,21 @@ impl<'n, 'a> Group<'n, 'a> {
         let receiver = self.net.procs[link.to];
         let sender = self.net.procs[link.from];
         let key = self.vars[w].1;
+        let rn = &receiver.neighbors[&link.to_neighbor];
         let offer = match self.sent(l, w, best) {
-            Offer::Path(p) => receive(
-                receiver,
-                &receiver.neighbors[&link.to_neighbor],
-                sender.router_id,
-                &key,
-                &p,
-            ),
-            other => other,
+            Offer::Path(p) => receive(receiver, rn, sender.router_id, &key, &p),
+            Offer::Unknown(u) => {
+                if rn.shutdown {
+                    Offer::None
+                } else {
+                    match families_carry(receiver, rn, &key) {
+                        Ok(true) => Offer::Unknown(u),
+                        Ok(false) => Offer::None,
+                        Err(err) => Offer::Unknown(err),
+                    }
+                }
+            }
+            Offer::None => Offer::None,
         };
         self.resolve(link.to, offer)
     }
@@ -1175,7 +1302,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 continue;
             }
             let best = get(w)?;
-            push(Source::Leak(pos), &self.leak(li, &best));
+            push(Source::Leak(pos), &self.leak(li, w, &best));
         }
         for &(l, w) in &self.inlinks[v] {
             if skip(Source::Link(l)) {
@@ -1185,8 +1312,8 @@ impl<'n, 'a> Group<'n, 'a> {
             let offer = match self.suppressed(w, get)? {
                 Some(true) => Offer::None,
                 Some(false) => self.transfer(l, w, &best),
-                None => match best {
-                    BestPath::None => Offer::None,
+                None => match self.transfer(l, w, &best) {
+                    Offer::None => Offer::None,
                     _ => Offer::Unknown(Unknown::new(
                         Reason::SelectionNotKnown,
                         "summary-only aggregate".to_string(),
@@ -1264,6 +1391,14 @@ impl<'n, 'a> Group<'n, 'a> {
                 Ok(Some(winners)) if winners.len() > 1 => {
                     let profile = profile.expect("order winners have a profile");
                     return tie(&winners, &profile);
+                }
+                Ok(Some(winners)) if winners.len() == 1 => {
+                    let profile = profile.expect("order winners have a profile");
+                    let best = winners[0];
+                    return match multipath_for(&paths, best, &p.options, &profile) {
+                        Ok(mp) => Choice::Best(cands[best].source, Box::new(sel(best, &mp))),
+                        Err(u) => Choice::Unknown(u),
+                    };
                 }
                 Ok(_) => {}
             }

@@ -545,7 +545,7 @@
                                 "best": "false",
                                 "ipnexthop": "10.29.0.2",
                                 "localpref": "100",
-                                "metric": "",
+                                "metric": "11",
                                 "origin": "?",
                                 "pathnr": "0",
                                 "weight": "0"

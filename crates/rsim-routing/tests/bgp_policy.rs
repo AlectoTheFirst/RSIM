@@ -555,16 +555,19 @@ fn an_rpl_policy_with_no_pass_and_no_set_denies() {
 }
 
 #[test]
-fn done_in_an_applied_policy_ends_the_parent_and_permits() {
+fn done_in_an_applied_policy_stops_the_callee_and_returns_to_its_caller() {
     let mut set = lists();
     set.policies.insert(
         "CHILD".into(),
         rpl(
             "CHILD",
-            vec![Statement::If {
-                branches: vec![(in_a(), vec![Statement::Done])],
-                otherwise: vec![],
-            }],
+            vec![
+                Statement::If {
+                    branches: vec![(in_a(), vec![Statement::Done])],
+                    otherwise: vec![],
+                },
+                Statement::Set(SetAction::Weight(50)),
+            ],
         ),
     );
     let parent = rpl(
@@ -574,14 +577,10 @@ fn done_in_an_applied_policy_ends_the_parent_and_permits() {
             Statement::Set(SetAction::Med(MedSet::Value(99))),
         ],
     );
-    assert_eq!(
-        permitted(run(&set, &parent, "192.0.2.0/24", &route())).med,
-        None
-    );
-    assert_eq!(
-        permitted(run(&set, &parent, "198.51.100.0/24", &route())).med,
-        Some(99)
-    );
+    let a = permitted(run(&set, &parent, "192.0.2.0/24", &route()));
+    assert_eq!((a.weight, a.med), (0, Some(99)));
+    let b = permitted(run(&set, &parent, "198.51.100.0/24", &route()));
+    assert_eq!((b.weight, b.med), (50, Some(99)));
 }
 
 #[test]
@@ -1078,4 +1077,109 @@ fn the_policy_stage_reads_the_policy_its_lists_and_the_applied_policies() {
     assert_eq!(stage.name(), "bgp import policy");
     let r = stage.run(&(key("198.51.100.0/24"), route()));
     assert_eq!(permitted(r), route());
+}
+
+#[test]
+fn community_list_deletes_multi_community_all_term() {
+    let list = CommunityList::new(vec![standard(10, true, &["65000:1", "65000:2"])]);
+    assert_eq!(list.deletes(c("65000:1")), Some(true));
+    assert_eq!(list.deletes(c("65000:2")), Some(true));
+    assert_eq!(list.deletes(c("65000:3")), Some(false));
+}
+
+#[test]
+fn match_med_does_not_equate_none_with_zero() {
+    let set = lists();
+    let rm = route_map(
+        "MED",
+        vec![clause(10, true, vec![MatchTerm::Med(Cmp::Eq, 0)], vec![])],
+    );
+    let mut p = route();
+    p.med = None;
+    assert_eq!(run(&set, &rm, "192.0.2.0/24", &p), PolicyResult::Deny);
+    p.med = Some(0);
+    assert!(matches!(
+        run(&set, &rm, "192.0.2.0/24", &p),
+        PolicyResult::Permit(_)
+    ));
+}
+
+#[test]
+fn as_path_prepend_and_neighbor_is_and_prepend_last_as_respect_confed_segments() {
+    let base = AsPath::sequence(&[64500, 64501]).prepend_confed(Asn(65101));
+    let prepended = base.prepend(&[Asn(64499)]);
+    assert_eq!(prepended.to_string(), "(65101) 64499 64500 64501");
+
+    let n_is = AsPathLine {
+        seq: 10,
+        permit: true,
+        term: AsPathTerm::NeighborIs(vec![Asn(64500)]),
+    };
+    assert_eq!(n_is.matches(&base), Some(true));
+
+    let set = lists();
+    let rm = route_map(
+        "LAST",
+        vec![clause(
+            10,
+            true,
+            vec![],
+            vec![SetAction::AsPathPrependLastAs(2)],
+        )],
+    );
+    let mut p = route();
+    p.as_path = base;
+    let out = permitted(run(&set, &rm, "192.0.2.0/24", &p));
+    assert_eq!(out.as_path.to_string(), "(65101) 64500 64500 64500 64501");
+}
+
+#[test]
+fn pattern_parse_preserves_leading_and_trailing_spaces() {
+    use rsim_routing::bgp::Pattern;
+    let p = Pattern::parse(" 65001 ").unwrap();
+    assert!(p.is_match("65000 65001 65002"));
+    assert!(!p.is_match("165001"));
+    assert!(!p.is_match("65001"));
+}
+
+#[test]
+fn explore_keys_by_term_identity_and_caps_branch_explosion() {
+    let set = lists();
+    let u = Guard::Term(MatchTerm::Unhandled("match rpki valid".into()));
+    let pol = rpl(
+        "T",
+        vec![
+            Statement::If {
+                branches: vec![(u.clone(), vec![Statement::Set(SetAction::LocalPref(200))])],
+                otherwise: vec![],
+            },
+            Statement::If {
+                branches: vec![(
+                    Guard::Not(Box::new(u)),
+                    vec![Statement::Set(SetAction::LocalPref(200))],
+                )],
+                otherwise: vec![],
+            },
+        ],
+    );
+    let out = permitted(run(&set, &pol, "192.0.2.0/24", &route()));
+    assert_eq!(out.local_pref, Some(200));
+
+    let clauses: Vec<Clause> = (0..25)
+        .map(|i| {
+            let mut cl = clause(
+                (i + 1) * 10,
+                true,
+                vec![MatchTerm::Unhandled(format!("unknown_{i}"))],
+                vec![SetAction::LocalPref(100 + i)],
+            );
+            cl.continue_to = Some(rsim_routing::bgp::Continue::Next);
+            cl
+        })
+        .collect();
+    let big = route_map("BIG", clauses);
+    assert_eq!(
+        unknown_reason(&run(&set, &big, "192.0.2.0/24", &route())),
+        Some(Reason::PolicyClauseNotEvaluated)
+    );
 }
