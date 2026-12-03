@@ -298,7 +298,7 @@ fn a_replace_section_layer_needs_the_hash_of_the_config_of_the_snapshot() {
     // The 12 characters of the file name are not the hash.
     let short: String = blob.to_string().chars().take(12).collect();
     for hash in [short, "0".repeat(64)] {
-        let err = devices(&[layer(hash)]).err().expect("the layer is refused");
+        let err = devices(&[layer(hash)]).expect_err("the layer is refused");
         assert_eq!(
             err.detail,
             "replace-section r1/config: the base hash of the layer is not the hash of the section"

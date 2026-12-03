@@ -2558,7 +2558,7 @@ fn place_ospf(
 
 /// The IGP view of each device with BGP from a lowering of the device over
 /// its OSPF state.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn bgp_igp(
     bgp_devices: &mut BTreeMap<String, crate::bgp_build::DeviceInput>,
     routers: &BTreeMap<String, Router>,

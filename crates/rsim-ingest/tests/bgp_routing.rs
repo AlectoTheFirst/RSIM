@@ -459,6 +459,47 @@ fn a_session_up_layer_brings_up_a_session_that_the_config_shuts_down() {
 }
 
 #[test]
+fn a_session_down_layer_to_a_peer_outside_the_twin_removes_its_routes() {
+    let s = scenario(&["session-down bgp n1 default 203.0.113.2"]);
+    let b = s.bgp_routing.as_ref().unwrap();
+    assert!(b.input.seeds.is_empty(), "{:?}", b.input.seeds);
+    assert!(b.gaps.is_empty(), "{:?}", b.gaps);
+    for d in ["n1", "x1", "x2", "x3"] {
+        assert!(
+            !installed(&s, d).contains(&"198.51.100.128/25".to_string()),
+            "{d}"
+        );
+    }
+    let (detail, _) = lookup(s, "x3", "TenGigE0/0/0/0", "198.51.100.130");
+    assert!(detail.contains("no route"), "{detail}");
+}
+
+#[test]
+fn a_session_up_layer_to_a_peer_outside_the_twin_is_a_gap() {
+    // The routes of a peer that is shut down in the base are not collected.
+    let peer = "    remote-as 64499\n";
+    let n1 = fixture("n1-config.txt");
+    assert!(n1.contains(peer));
+    let n1 = n1.replace(peer, &format!("{peer}    shutdown\n"));
+    let s = scenario_of(
+        inputs_with(&n1, &fixture("x1-config.txt")),
+        &BTreeMap::new(),
+        &["session-up bgp n1 default 203.0.113.2"],
+    )
+    .expect("the scenario builds");
+    let b = s.bgp_routing.as_ref().unwrap();
+    assert_eq!(
+        b.gaps["n1"],
+        ["bgp gap: neighbor 203.0.113.2: the routes of the peer are not collected on n1"]
+    );
+    let (detail, _) = lookup(s, "x3", "TenGigE0/0/0/0", "203.0.113.70");
+    assert!(
+        detail.contains("the routes of the peer are not collected"),
+        "{detail}"
+    );
+}
+
+#[test]
 fn a_device_down_layer_takes_down_its_links_and_its_bgp_process() {
     let s = scenario(&["device-down x2"]);
     assert_eq!(sessions(&s), [pair("n1", "x1"), pair("x1", "x3")]);

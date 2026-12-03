@@ -1172,7 +1172,7 @@ pub fn build(
                         device: r.device.clone(),
                         vrf: r.vrf.clone(),
                         neighbor: r.neighbor,
-                        key: key.clone(),
+                        key,
                         path,
                         received: true,
                     });
