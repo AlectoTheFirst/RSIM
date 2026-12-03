@@ -5,6 +5,7 @@
 //! and the egress of each port with a link. Gives the summary of the router
 //! for the link join too.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -256,7 +257,7 @@ pub fn interface_states(
 /// the estate. Gives the summary of the router for the estate too.
 pub fn lower(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     sections: &BTreeMap<String, (Vec<u8>, String)>,
@@ -1457,17 +1458,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
     let mut igp = cands.clone();
     igp.extend(ospf.candidates(hops.platform, true, &|i, gw| hop(l, i, gw), &interface_of));
     cands.extend(ospf.candidates(hops.platform, false, &|i, gw| hop(l, i, gw), &interface_of));
-    // In a scenario each BGP route of the computed table of the base is an
-    // unknown candidate.
-    let bgp = match hops.pass {
-        crate::scenario::Pass::Scenario(s) => s.base.get(vrf).map(|b| {
-            crate::bgp_build::VrfBgp::scenario(
-                &b.computed,
-                crate::bgp_build::unknown_distance(hops.platform),
-            )
-        }),
-        _ => hops.bgp.get(vrf).cloned(),
-    };
+    let bgp = hops.bgp.get(vrf).cloned();
     if let Some(b) = &bgp {
         cands.extend(b.candidates.iter().cloned());
     }

@@ -63,9 +63,10 @@ fn run(
         computed,
         collected: collected.clone(),
         rows,
+        routes,
     };
     let down = BTreeSet::from(["eth1".to_string()]);
-    forward(&collected, &routes, &base, &fib(now), &down, &layers())
+    forward(&collected, &base, &fib(now), &down, &layers())
 }
 
 fn files(r: &Route) -> Vec<String> {
@@ -240,7 +241,10 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
     );
     let bgp = t.get(&p("203.0.113.0/24")).unwrap();
     assert_eq!(bgp.kind, BGP);
-    assert_eq!(bgp.unknown_reason(), Some(NOT_RECOMPUTED));
+    assert_eq!(
+        bgp.unknown_reason(),
+        Some("bgp route not computed: bgp not computed")
+    );
     assert_eq!(files(&bgp), ["collected", "layer 1: link-down r1:eth1"]);
     let seeded = t.get(&p("0.0.0.0/0")).unwrap();
     assert_eq!(seeded.next_hops(), [hop("eth2", "198.51.100.9")]);
@@ -325,6 +329,72 @@ fn a_layer_reads_back_from_its_text() {
 }
 
 #[test]
+fn each_state_layer_reads_back_from_its_text() {
+    for text in [
+        "device-down core1",
+        "session-down bgp core1 default 192.0.2.1",
+        "session-up bgp core1 RED 2001:db8::1",
+        "session-down ospf core1:Ethernet1/1",
+        "session-up ospf core1:Ethernet1/1",
+        "external-route withdraw core1 default 192.0.2.1 198.51.100.0/24",
+        "external-route inject core1 default 192.0.2.1 198.51.100.0/24",
+        "external-route inject core1 default 192.0.2.1 198.51.100.0/24 next-hop 192.0.2.9 as-path 64500,64501 origin incomplete med 5 local-pref 200 communities 64500:1,64500:2",
+        "external-route modify core1 default 192.0.2.1 198.51.100.0/24 as-path - communities -",
+    ] {
+        let l = Layer::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(l.text(), text);
+        assert_eq!(l.summary(), text);
+        assert_eq!(l.check(), Ok(()));
+    }
+    for bad in [
+        "device-down",
+        "device-down a b",
+        "session-down bgp core1 192.0.2.1",
+        "session-down ospf core1",
+        "session-down isis core1:eth1",
+        "external-route withdraw core1 default 192.0.2.1 198.51.100.0/24 med 5",
+        "external-route inject core1 default 192.0.2.1 198.51.100.0/24 med",
+        "external-route inject core1 default 192.0.2.1 198.51.100.0/24 med 5 as-path 1",
+        "external-route inject core1 default 192.0.2.1 198.51.100.0/24 med 5 med 6",
+        "external-route inject core1 default 192.0.2.1 198.51.100.0/24 origin best",
+        "external-route drop core1 default 192.0.2.1 198.51.100.0/24",
+        "replace-section core1/config",
+    ] {
+        assert!(Layer::parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_text_of_a_source_patch_holds_the_hash_of_its_text_and_its_summary_does_not() {
+    let patch = |text: &str| {
+        Layer::Source(SourcePatch::ReplaceSection {
+            device: "core1".into(),
+            section: "config".into(),
+            base_blob_hash: "ab12".into(),
+            text: text.into(),
+        })
+    };
+    let (a, b) = (patch("hostname core1\n"), patch("hostname core2\n"));
+    assert_eq!(a.summary(), "replace-section core1/config");
+    assert_eq!(a.summary(), b.summary());
+    assert_ne!(a.text(), b.text());
+    assert!(a.text().starts_with("replace-section core1/config ab12 "));
+    assert_eq!(
+        a.text().len(),
+        "replace-section core1/config ab12 ".len() + 64
+    );
+    assert!(!a.text().contains("hostname"));
+    assert_eq!(&*a.span(1).file, "layer 1: replace-section core1/config");
+    let bad = Layer::Source(SourcePatch::ReplaceSection {
+        device: "core 1".into(),
+        section: "config".into(),
+        base_blob_hash: "ab12".into(),
+        text: String::new(),
+    });
+    assert!(bad.check().is_err());
+}
+
+#[test]
 fn a_sub_interface_of_a_down_interface_is_down() {
     let down = BTreeSet::from(["eth1".to_string()]);
     assert!(is_down(&down, "eth1"));
@@ -334,7 +404,7 @@ fn a_sub_interface_of_a_down_interface_is_down() {
 }
 
 #[test]
-fn a_bgp_route_that_is_the_same_in_the_base_and_the_scenario_is_unknown() {
+fn a_bgp_route_that_is_the_same_in_the_base_and_the_scenario_keeps_its_collected_route() {
     let route = |file: &str| via(BGP, "eth2", "198.51.100.2", file);
     let t = run(
         &[("203.0.113.0/24", route("collected"))],
@@ -344,6 +414,119 @@ fn a_bgp_route_that_is_the_same_in_the_base_and_the_scenario_is_unknown() {
     );
     let r = t.get(&p("203.0.113.0/24")).unwrap();
     assert_eq!(r.kind, BGP);
+    assert_eq!(r.unknown_reason(), None);
+    assert_eq!(files(&r), ["collected"]);
+}
+
+#[test]
+fn a_bgp_route_that_changes_takes_the_computed_route_of_the_scenario() {
+    let t = run(
+        &[(
+            "203.0.113.0/24",
+            via(BGP, "eth2", "198.51.100.2", "collected"),
+        )],
+        &[("203.0.113.0/24", class("bgp", Class::Compared))],
+        &[("203.0.113.0/24", via(BGP, "eth2", "198.51.100.2", "base"))],
+        &[(
+            "203.0.113.0/24",
+            via(BGP, "eth3", "198.51.100.6", "scenario"),
+        )],
+    );
+    let r = t.get(&p("203.0.113.0/24")).unwrap();
+    assert_eq!(r.next_hops(), [hop("eth3", "198.51.100.6")]);
+    assert_eq!(files(&r), ["scenario", "layer 1: link-down r1:eth1"]);
+}
+
+#[test]
+fn a_seeded_bgp_route_follows_the_computed_routes_and_a_seeded_static_route_stays() {
+    let col = [
+        (
+            "203.0.113.0/24",
+            via(BGP, "eth2", "198.51.100.2", "collected"),
+        ),
+        (
+            "192.0.2.0/24",
+            via(BGP, "eth2", "198.51.100.2", "collected"),
+        ),
+        (
+            "0.0.0.0/0",
+            via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
+        ),
+    ];
+    let routes = [
+        ("203.0.113.0/24", class("bgp", Class::Seeded)),
+        ("192.0.2.0/24", class("bgp", Class::Seeded)),
+        ("0.0.0.0/0", class("static", Class::Seeded)),
+    ];
+    let was = [
+        ("203.0.113.0/24", via(BGP, "eth2", "198.51.100.2", "base")),
+        ("192.0.2.0/24", via(BGP, "eth2", "198.51.100.2", "base")),
+    ];
+    // The scenario has no route of 203.0.113.0/24 and another next hop of
+    // 192.0.2.0/24.
+    let now = [("192.0.2.0/24", via(BGP, "eth3", "198.51.100.6", "scenario"))];
+    let t = run(&col, &routes, &was, &now);
+    assert!(t.get(&p("203.0.113.0/24")).is_none());
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(r.next_hops(), [hop("eth3", "198.51.100.6")]);
+    assert_eq!(files(&r), ["scenario", "layer 1: link-down r1:eth1"]);
+    let seeded = t.get(&p("0.0.0.0/0")).unwrap();
+    assert_eq!(files(&seeded), ["collected"]);
+}
+
+#[test]
+fn a_seeded_bgp_route_whose_computed_route_of_the_base_differs_is_unknown() {
+    let t = run(
+        &[(
+            "203.0.113.0/24",
+            via(BGP, "eth2", "198.51.100.2", "collected"),
+        )],
+        &[("203.0.113.0/24", class("bgp", Class::Seeded))],
+        &[("203.0.113.0/24", via(BGP, "eth3", "198.51.100.6", "base"))],
+        &[],
+    );
+    let r = t.get(&p("203.0.113.0/24")).unwrap();
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
+}
+
+#[test]
+fn an_unknown_computed_bgp_route_of_the_scenario_keeps_its_reason() {
+    let t = run(
+        &[(
+            "203.0.113.0/24",
+            via(BGP, "eth2", "198.51.100.2", "collected"),
+        )],
+        &[("203.0.113.0/24", class("bgp", Class::Compared))],
+        &[("203.0.113.0/24", via(BGP, "eth2", "198.51.100.2", "base"))],
+        &[(
+            "203.0.113.0/24",
+            Route::unknown(BGP, "path attributes not collected", span("scenario")),
+        )],
+    );
+    let r = t.get(&p("203.0.113.0/24")).unwrap();
+    assert_eq!(r.unknown_reason(), Some("path attributes not collected"));
+    assert_eq!(files(&r), ["scenario", "layer 1: link-down r1:eth1"]);
+}
+
+#[test]
+fn a_collected_route_of_a_protocol_with_no_calculation_is_not_recomputed() {
+    let t = run(
+        &[(
+            "203.0.113.0/24",
+            via(
+                RouteKind::Learned(RouteProtocol::Isis),
+                "eth2",
+                "198.51.100.2",
+                "collected",
+            ),
+        )],
+        &[(
+            "203.0.113.0/24",
+            class("isis", Class::NotComputed("isis not computed".into())),
+        )],
+        &[],
+        &[],
+    );
+    let r = t.get(&p("203.0.113.0/24")).unwrap();
     assert_eq!(r.unknown_reason(), Some(NOT_RECOMPUTED));
-    assert_eq!(files(&r), ["collected", "layer 1: link-down r1:eth1"]);
 }

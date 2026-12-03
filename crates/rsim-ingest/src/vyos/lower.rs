@@ -1,6 +1,7 @@
 //! Lowering of a VyOS configuration and its collected state into function
 //! instances.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -97,7 +98,7 @@ pub struct Lowered {
 
 struct L<'a> {
     dev: &'a str,
-    file: &'a str,
+    file: SourceFile<'a>,
     profile: &'a VendorProfile,
     cfg: &'a Config,
     pass: &'a crate::scenario::Pass,
@@ -111,7 +112,7 @@ impl L<'_> {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
     fn span(&self, l: Lines) -> SourceSpan {
-        SourceSpan::new(self.file, l.first.max(1), l.last.max(l.first).max(1))
+        self.file.span(l.first.max(1), l.last.max(l.first).max(1))
     }
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
@@ -191,7 +192,7 @@ fn main_addresses(cfg: &Config, addrs: &Addrs) -> Addrs {
 /// collected route rows.
 pub fn igp_tables(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     col: &Collected,
@@ -243,7 +244,7 @@ pub fn physical(name: &str) -> (&str, Option<u16>) {
 /// interface with a layer 2 link.
 pub fn lower(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     col: &Collected,
@@ -269,7 +270,7 @@ pub fn lower(
 #[allow(clippy::too_many_arguments)]
 pub fn lower_in(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     col: &Collected,
@@ -858,7 +859,7 @@ pub fn interface_addresses(cfg: &Config, col: &Collected) -> BTreeMap<String, Ve
 /// router has no neighbour section.
 pub fn link_summary(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     cfg: &Config,
     col: &Collected,
 ) -> crate::links::Summary {
@@ -916,7 +917,7 @@ pub fn link_summary(
                 i.name.clone(),
                 (
                     text.clone(),
-                    SourceSpan::new(file, lines.first.max(1), lines.last.max(lines.first).max(1)),
+                    file.span(lines.first.max(1), lines.last.max(lines.first).max(1)),
                 ),
             );
         }
@@ -1071,9 +1072,7 @@ impl L<'_> {
     /// The RIB guard of the main VRF: the computed route table of the
     /// connected, static, local, OSPF and BGP routes against the collected
     /// route table `t`, whose routes it marks. The notes of the static
-    /// routes are not kept, as the device forwards on `t`. In a scenario
-    /// each BGP route of the computed table of the base is an unknown
-    /// candidate.
+    /// routes are not kept, as the device forwards on `t`.
     fn guard(&mut self, t: &mut Fib, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) {
         let notes = self.out.notes.len();
         let mut cands = self.config_candidates(addrs);
@@ -1092,15 +1091,7 @@ impl L<'_> {
             }),
         );
         let igp = cands.clone();
-        let bgp = match self.pass {
-            crate::scenario::Pass::Scenario(s) => s.base.get(VRF).map(|b| {
-                crate::bgp_build::VrfBgp::scenario(
-                    &b.computed,
-                    crate::bgp_build::unknown_distance(PLATFORM),
-                )
-            }),
-            _ => self.bgp.get(VRF).cloned(),
-        };
+        let bgp = self.bgp.get(VRF).cloned();
         if let Some(b) = &bgp {
             cands.extend(b.candidates.iter().cloned());
         }
@@ -1516,7 +1507,7 @@ impl L<'_> {
         ));
         // A global filter that the handlers do not read comes first, so the
         // policy is unknown for each packet.
-        let whole = SourceSpan::new(self.file, 1, 1);
+        let whole = self.file.span(1, 1);
         if self.cfg.forward_filter {
             self.note("global forward filter not lowered".into());
             forward.insert(
@@ -1595,7 +1586,7 @@ impl L<'_> {
                 None,
                 None,
                 None,
-                FRule::unhandled(msg, SourceSpan::new(self.file, 1, 1)),
+                FRule::unhandled(msg, self.file.span(1, 1)),
             )];
         };
         let mut out = Vec::new();
@@ -1998,7 +1989,7 @@ mod tests {
             ],
             ..Collected::default()
         };
-        let s = link_summary("r1", "r1/config", &Config::default(), &col);
+        let s = link_summary("r1", "r1/config".into(), &Config::default(), &col);
         let arp: Vec<(Option<u16>, String, String)> = s
             .arp
             .iter()

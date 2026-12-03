@@ -354,7 +354,7 @@ mod twin {
         let cfg = vyos::read(&read_json(config).unwrap());
         let low = vyos::lower(
             "r1",
-            "r1/config",
+            "r1/config".into(),
             &vyos::profile(),
             &cfg,
             col,
@@ -630,7 +630,7 @@ mod twin {
         let cfg = vyos::read(&read_json(&config).unwrap());
         let low = vyos::lower(
             "r1",
-            "r1/config",
+            "r1/config".into(),
             &vyos::profile(),
             &cfg,
             &collected(),
@@ -991,7 +991,7 @@ mod twin {
         });
         let low = vyos::lower(
             "r1",
-            "r1/config",
+            "r1/config".into(),
             &vyos::profile(),
             &cfg,
             &col,

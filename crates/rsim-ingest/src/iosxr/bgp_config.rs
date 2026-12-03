@@ -34,6 +34,7 @@
 //! in`, with a named or an inline set. A condition with another part is an
 //! unknown term, and another statement is an unknown statement.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -720,7 +721,7 @@ impl Policies<'_> {
 /// `read`.
 pub fn policies(
     doc: &Document,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
 ) -> PolicySet {
@@ -1005,7 +1006,7 @@ pub fn collected_of(rib: &super::state::Rib) -> Vec<CollectedBgp> {
 pub fn read(
     doc: &Document,
     bgp: &BgpConfig,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
 ) -> DeviceBgp {
@@ -1154,7 +1155,7 @@ fn redistribution(w: &[&str], family: Family, spans: Vec<SourceSpan>) -> Option<
 #[allow(clippy::type_complexity)]
 fn vrf_targets(
     doc: &Document,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
     out: &mut DeviceBgp,
@@ -1239,7 +1240,7 @@ struct Scope<'a, 'b> {
     g: &'a Groups<'b>,
     bgp: &'a BgpConfig,
     policy: &'a PolicySet,
-    file: &'a str,
+    file: SourceFile<'a>,
 }
 
 impl Scope<'_, '_> {
@@ -1568,7 +1569,13 @@ router bgp 64502
             &mut read,
             &|k| k.to_string(),
         );
-        let out = super::read(&doc, &bgp, "x1/config", &|k| k.to_string(), &mut read);
+        let out = super::read(
+            &doc,
+            &bgp,
+            "x1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         (out, read)
     }
 
@@ -1721,7 +1728,13 @@ router bgp 64502
             &mut read,
             &|k| k.to_string(),
         );
-        let d = super::read(&doc, &bgp, "x1/config", &|k| k.to_string(), &mut read);
+        let d = super::read(
+            &doc,
+            &bgp,
+            "x1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         let texts: Vec<(&str, &str)> = d
             .gaps
             .iter()
@@ -1788,7 +1801,13 @@ router bgp 64502
             &mut read,
             &|k| k.to_string(),
         );
-        let d = super::read(&doc, &bgp, "x1/config", &|k| k.to_string(), &mut read);
+        let d = super::read(
+            &doc,
+            &bgp,
+            "x1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         let p = &d.processes[0];
         assert!(p.default_originate.contains(&Family::Ipv4Unicast));
         assert_eq!(p.redistributions.len(), 1);

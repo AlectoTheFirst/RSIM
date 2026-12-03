@@ -4,7 +4,6 @@
 //! base.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::sync::Arc;
 
 use rsim_core::{NetFunction, Prefix, RibGuardFlag, SourceSpan};
@@ -12,9 +11,20 @@ use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteProtocol};
 use rsim_guard::{Category, Class, CollectedRoute, Row, View};
 use rsim_routing::ospf::config::RouterConfig;
 
+mod layer;
+
+pub use layer::{
+    Adjacency, ExternalRoute, Layer, RouteAttributes, RouteChange, SemanticPatch, SourcePatch,
+    StateOp,
+};
+
 /// The reason of a collected route of a protocol that the engine does not
 /// compute, in a scenario.
 pub const NOT_RECOMPUTED: &str = "routing not recomputed";
+
+/// The start of the reason of a collected BGP route that the calculation of
+/// the base does not give, in a scenario. The reason of the base follows it.
+pub const BGP_NOT_COMPUTED: &str = "bgp route not computed";
 
 /// The reason of a route that a scenario changes or keeps through a down
 /// interface, where the computed table of the base does not agree with the
@@ -23,58 +33,6 @@ pub const GUARD_MISMATCH: &str = "route table guard mismatch";
 
 /// The vendors whose routers and switches a layer can change.
 pub const VENDORS: &[&str] = &["vyos", "nxos", "iosxr", "iosxe"];
-
-/// A what-if layer.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Layer {
-    /// Both ends of the link of the interface are administratively down. An
-    /// interface with no link goes down alone. A far port with 2 or more
-    /// peers stays up.
-    LinkDown { device: String, interface: String },
-}
-
-impl Layer {
-    /// The link-down layer of `<device>:<interface>`.
-    pub fn link_down(target: &str) -> Result<Layer, String> {
-        let bad = |s: &str| s.is_empty() || s.contains(char::is_whitespace);
-        match target.split_once(':') {
-            Some((device, interface)) if !bad(device) && !bad(interface) => Ok(Layer::LinkDown {
-                device: device.to_string(),
-                interface: interface.to_string(),
-            }),
-            _ => Err(format!("{target:?} is not <device>:<interface>")),
-        }
-    }
-
-    /// The layer of a text, for example `link-down r1:eth1`.
-    pub fn parse(text: &str) -> Result<Layer, String> {
-        match text.split_once(' ') {
-            Some(("link-down", target)) => Layer::link_down(target),
-            _ => Err(format!(
-                "{text:?} is not a layer: link-down <device>:<interface>"
-            )),
-        }
-    }
-
-    /// The text of the layer, for example `link-down r1:eth1`.
-    pub fn text(&self) -> String {
-        match self {
-            Layer::LinkDown { device, interface } => format!("link-down {device}:{interface}"),
-        }
-    }
-
-    /// The span of the layer at the position `n` of the scenario, from 1:
-    /// the file `layer <n>: <text>` and the line 1.
-    pub fn span(&self, n: usize) -> SourceSpan {
-        SourceSpan::line(format!("layer {n}: {}", self.text()), 1)
-    }
-}
-
-impl fmt::Display for Layer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.text())
-    }
-}
 
 /// The pass of the lowering of a router or a switch.
 #[derive(Clone, Debug, Default)]
@@ -112,6 +70,8 @@ pub struct BaseVrf {
     /// The collected table with the guard results.
     pub collected: Fib,
     pub rows: Vec<Row>,
+    /// The collected route of each prefix with its class.
+    pub routes: BTreeMap<Prefix, CollectedRoute>,
 }
 
 /// True if the interface `name` is down: a layer names it or the interface
@@ -135,10 +95,25 @@ pub fn down_ospf(cfg: &mut RouterConfig, down: &BTreeSet<String>) {
     }
 }
 
+/// Sets the passive state of each OSPF interface `interface` of the config.
+/// Gives true if such an interface was passive, and `None` with no such
+/// interface.
+pub fn set_passive(cfg: &mut RouterConfig, interface: &str, passive: bool) -> Option<bool> {
+    let mut was = None;
+    for p in &mut cfg.processes {
+        for i in p.interfaces.iter_mut().filter(|i| i.name == interface) {
+            was = Some(was.unwrap_or(false) || i.passive);
+            i.passive = passive;
+        }
+    }
+    was
+}
+
 /// The end of the RIB guard of a VRF, with the computed table `computed`
 /// and the collected route of each prefix in `routes`. A snapshot pass
 /// marks the collected table `t` with the guard rows and adds the rows to
-/// `rows`. A base pass also adds the tables of the VRF to `tables`. A
+/// `rows`. A base pass also adds the tables and the collected routes of the
+/// VRF to `tables`. A
 /// scenario pass marks `t` with the rows of the base and replaces it with
 /// the table of [`forward`], or of [`fallback`] for a VRF with no tables in
 /// the base.
@@ -162,6 +137,7 @@ pub(crate) fn finish(
                         computed,
                         collected: t.clone(),
                         rows: r.clone(),
+                        routes: routes.clone(),
                     },
                 ));
             }
@@ -170,7 +146,7 @@ pub(crate) fn finish(
         Pass::Scenario(s) => match s.base.get(vrf) {
             Some(b) => {
                 rsim_guard::mark(t, &b.rows);
-                *t = forward(t, routes, b, &computed, &s.down, &s.spans);
+                *t = forward(t, b, &computed, &s.down, &s.spans);
             }
             None => *t = fallback(t, &s.down, &s.spans),
         },
@@ -218,15 +194,16 @@ fn kept(
 }
 
 /// The forwarding table of a VRF in a scenario. `t` is the collected table
-/// with the guard results of the base, `routes` the collected route of each
-/// prefix, `base` the tables of the base, and `computed` the computed table
-/// of the scenario. For each prefix in order:
+/// with the guard results of the base, `base` the tables of the base with
+/// the class of each collected route, and `computed` the computed table of
+/// the scenario. For each prefix in order:
 ///
-/// - A prefix with a BGP route in the collected table, in the computed
-///   table of the base or in the computed table of the scenario is unknown
+/// - A collected BGP route that the calculation of the base does not give
+///   is unknown with the reason [`BGP_NOT_COMPUTED`] and the reason of the
+///   base.
+/// - A collected route of another protocol that is not computed is unknown
 ///   with the reason [`NOT_RECOMPUTED`].
-/// - A collected route that is not computed is unknown with the reason
-///   [`NOT_RECOMPUTED`]. A seeded route stays.
+/// - A seeded route other than a BGP route stays.
 /// - A prefix whose computed route is the same and known in the base and in
 ///   the scenario keeps its collected route.
 /// - A prefix with no route in the base that the scenario computes gets the
@@ -239,18 +216,18 @@ fn kept(
 ///   reason [`GUARD_MISMATCH`].
 ///
 /// The guard of the base matches for a prefix when its guard row is a
-/// match, or, for a prefix with no guard row, when the collected route of
-/// the base and the computed route of the base are the same and known, or
-/// both absent. Each route that the scenario changes gets the spans of the
-/// layers.
+/// match. For a seeded BGP route and for a prefix with no guard row, it
+/// matches when the collected route of the base and the computed route of
+/// the base are the same and known, or both absent. Each route that the
+/// scenario changes gets the spans of the layers.
 pub fn forward(
     t: &Fib,
-    routes: &BTreeMap<Prefix, CollectedRoute>,
     base: &BaseVrf,
     computed: &Fib,
     down: &BTreeSet<String>,
     spans: &[SourceSpan],
 ) -> Fib {
+    const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
     let rows: BTreeMap<Prefix, Category> =
         base.rows.iter().map(|r| (r.prefix, r.category)).collect();
     let mine: BTreeMap<Prefix, Route> = t.entries().into_iter().collect();
@@ -269,28 +246,30 @@ pub fn forward(
         let col = mine.get(&p);
         let (b, s) = (was.get(&p), now.get(&p));
         let flag = t.guard(&p).unwrap_or(RibGuardFlag::NotChecked);
-        let class = routes.get(&p).map(|c| &c.class);
-        let bgp = [col, b, s]
-            .into_iter()
-            .any(|r| r.is_some_and(|r| r.kind == RouteKind::Learned(RouteProtocol::Bgp)));
+        let class = base.routes.get(&p).map(|c| &c.class);
         let result: Option<(Route, RibGuardFlag)> = match (class, col) {
-            _ if bgp => col
-                .or(b)
-                .or(s)
-                .map(|r| (unknown(r, NOT_RECOMPUTED, spans), RibGuardFlag::NotChecked)),
+            (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
+                unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),
+                flag,
+            )),
             (Some(Class::NotComputed(_)), Some(c)) => {
                 Some((unknown(c, NOT_RECOMPUTED, spans), flag))
             }
-            (Some(Class::Seeded), Some(c)) => Some(kept(c, flag, down, spans)),
+            (Some(Class::Seeded), Some(c)) if c.kind != BGP => Some(kept(c, flag, down, spans)),
             _ if view(b) == view(s) && known(b) => col.map(|c| kept(c, flag, down, spans)),
             _ if b.is_none() && base.collected.get(&p).is_none() && col.is_none() => {
                 s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
             }
             _ => {
                 let collected_base = base.collected.get(&p);
+                let same = || view(collected_base.as_ref()) == view(b) && known(b);
                 let matches = match rows.get(&p) {
-                    Some(c) => *c == Category::Match,
-                    None => view(collected_base.as_ref()) == view(b) && known(b),
+                    Some(Category::Match) => true,
+                    Some(Category::Seeded) => {
+                        collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
+                    }
+                    Some(_) => false,
+                    None => same(),
                 };
                 if matches {
                     s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))

@@ -471,7 +471,7 @@ fn a_shut_interface_and_an_interface_with_no_address_are_not_lowered() {
     );
     let (low, _) = iosxr::lower(
         "pe1",
-        "pe1/config",
+        "pe1/config".into(),
         &iosxr::profile(),
         &cfg,
         &sections(),

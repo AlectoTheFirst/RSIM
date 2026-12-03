@@ -54,9 +54,12 @@ Not done: a recorded result of the routing benchmark.
 
 ## Step 5
 
-Complete: the unnamed scenario of a snapshot with the layer `link-down`, rule W0, and the option `--down` of `rsim-cli`, the argument `down` of `rsim-mcp` and the query parameter `down` of `rsim-api`.
+Complete:
 
-Not started: the named scenarios and the other layer kinds.
+- the unnamed scenario of a snapshot with the layer `link-down`, and the option `--down` of `rsim-cli`, the argument `down` of `rsim-mcp` and the query parameter `down` of `rsim-api`
+- part W1: the 3 planes of a layer, the OSPF and BGP calculation of a scenario, the layers `device-down`, `session-down`, `session-up` and `external-route`, and the layer `replace-section` on VyOS, NX-OS, IOS-XR and IOS-XE. `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` take only the layer `link-down`.
+
+Not started: parts W2 to W6.
 
 ## Other parts
 

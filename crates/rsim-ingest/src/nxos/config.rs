@@ -577,9 +577,14 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             _ => {}
         }
     }
-    super::ospf_config::parse(doc, &cfg.interfaces, "", &mut r.read);
-    cfg.bgp_routing =
-        super::bgp_config::read(doc, &cfg.bgp, "", &|k| table.report_key(k), &mut r.read);
+    super::ospf_config::parse(doc, &cfg.interfaces, "".into(), &mut r.read);
+    cfg.bgp_routing = super::bgp_config::read(
+        doc,
+        &cfg.bgp,
+        "".into(),
+        &|k| table.report_key(k),
+        &mut r.read,
+    );
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
     cfg

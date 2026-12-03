@@ -2,6 +2,7 @@
 //! `router ospfv3` stanzas with their `vrf` stanzas, and the OSPF lines of
 //! the interfaces.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -145,7 +146,7 @@ fn words(s: &str) -> Vec<&str> {
 /// The reader state: the file of the spans, the first line of each stanza
 /// that the reader read, and the scope tables.
 struct R<'a> {
-    file: &'a str,
+    file: SourceFile<'a>,
     read: &'a mut BTreeSet<u32>,
     v2: Table,
     v3: Table,
@@ -157,7 +158,7 @@ struct R<'a> {
 impl R<'_> {
     fn lines(&self, first: u32, last: u32) -> SourceSpan {
         let first = first.max(1);
-        SourceSpan::new(self.file, first, last.max(first))
+        self.file.span(first, last.max(first))
     }
 
     fn span(&self, s: &Stanza) -> SourceSpan {
@@ -200,7 +201,7 @@ fn process(version: Version, vrf: &str, tag: &str, span: SourceSpan) -> Process 
 /// `None` with no such line. A line of a router stanza or an OSPF line of
 /// a joined interface that the reader does not read goes into the
 /// `unhandled` list of its process, masked.
-pub fn read(doc: &Document, cfg: &Config, file: &str) -> RouterConfig {
+pub fn read(doc: &Document, cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
     let mut read = BTreeSet::new();
     parse(doc, &cfg.interfaces, file, &mut read)
 }
@@ -210,7 +211,7 @@ pub fn read(doc: &Document, cfg: &Config, file: &str) -> RouterConfig {
 pub(crate) fn parse(
     doc: &Document,
     interfaces: &[Interface],
-    file: &str,
+    file: SourceFile<'_>,
     read: &mut BTreeSet<u32>,
 ) -> RouterConfig {
     let mut r = R {
@@ -741,7 +742,7 @@ mod tests {
         let doc = read_indented(text);
         let tables = RouteTables::uniform(false, super::super::dynamic_vrfs(&doc));
         let cfg = super::super::read(&doc, &super::super::table(&tables));
-        read(&doc, &cfg, "sw1")
+        read(&doc, &cfg, "sw1".into())
     }
 
     fn interface<'a>(p: &'a Process, name: &str) -> &'a OspfInterface {

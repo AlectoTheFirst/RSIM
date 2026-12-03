@@ -34,6 +34,7 @@
 //! `advertise l2vpn evpn` of a unicast family of a VRF are gaps of the
 //! VRF.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -336,7 +337,7 @@ struct VrfLines {
 
 struct Reader<'a> {
     mask: &'a dyn Fn(&str) -> String,
-    file: &'a str,
+    file: SourceFile<'a>,
     /// The settings of each VRF, family and name.
     af: BTreeMap<(String, Family, String), Entry>,
     /// The peer group of each VRF and name.
@@ -654,7 +655,7 @@ impl Targets {
 /// read are gaps.
 fn vrf_targets(
     doc: &Document,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
     out: &mut DeviceBgp,
@@ -760,7 +761,7 @@ fn vrf_targets(
 pub fn read(
     doc: &Document,
     bgp: &BgpConfig,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
 ) -> DeviceBgp {
@@ -1099,7 +1100,13 @@ vrf definition RED
             .find(|s| s.key.starts_with("router bgp"))
             .unwrap();
         let bgp = super::super::bgp::read(rb, &mut read, &|k| k.to_string());
-        let out = super::read(&doc, &bgp, "r1/config", &|k| k.to_string(), &mut read);
+        let out = super::read(
+            &doc,
+            &bgp,
+            "r1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         (out, read)
     }
 
@@ -1216,7 +1223,13 @@ ip vrf BLUE
             .find(|s| s.key.starts_with("router bgp"))
             .unwrap();
         let bgp = super::super::bgp::read(rb, &mut read, &|k| k.to_string());
-        let d = super::read(&doc, &bgp, "r1/config", &|k| k.to_string(), &mut read);
+        let d = super::read(
+            &doc,
+            &bgp,
+            "r1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         let texts: Vec<(&str, &str)> = d
             .gaps
             .iter()
@@ -1288,7 +1301,13 @@ vrf definition RED
             .find(|s| s.key.starts_with("router bgp"))
             .unwrap();
         let bgp = super::super::bgp::read(rb, &mut read, &|k| k.to_string());
-        let d = super::read(&doc, &bgp, "r1/config", &|k| k.to_string(), &mut read);
+        let d = super::read(
+            &doc,
+            &bgp,
+            "r1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         let texts: Vec<(&str, &str)> = d
             .gaps
             .iter()

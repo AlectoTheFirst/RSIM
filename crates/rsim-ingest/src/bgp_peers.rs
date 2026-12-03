@@ -11,6 +11,7 @@
 //! are `Unknown` with the reason of the gap, and the activated address
 //! families are not known in full.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
@@ -344,7 +345,7 @@ fn gap_reason(r: &Resolved) -> Option<String> {
 /// interfaces.
 struct Ctx<'a> {
     device: &'a str,
-    file: &'a str,
+    file: SourceFile<'a>,
     cfg: &'a BgpConfig,
     sessions: &'a Sessions,
     interfaces: &'a InterfaceAddresses,
@@ -352,7 +353,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn span(&self, l: Lines) -> SourceSpan {
-        SourceSpan::new(self.file, l.0, l.1.max(l.0))
+        self.file.span(l.0, l.1.max(l.0))
     }
 
     /// The AS of the peer of a configured neighbour.
@@ -746,7 +747,7 @@ fn observed_asn(rows: &[SessionRow]) -> Option<u32> {
 /// VRF and the peer.
 pub fn facts(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     cfg: &BgpConfig,
     sessions: &Sessions,
     interfaces: &InterfaceAddresses,
@@ -1149,7 +1150,13 @@ mod tests {
     }
 
     fn observed_fact(cfg: &BgpConfig, rows: Vec<SessionRow>, peer: &str) -> BgpPeerFact {
-        let f = facts("r1", "r1/config@0", cfg, &sessions(rows), &BTreeMap::new());
+        let f = facts(
+            "r1",
+            "r1/config@0".into(),
+            cfg,
+            &sessions(rows),
+            &BTreeMap::new(),
+        );
         f.into_iter()
             .find(|f| f.peer.to_string() == peer)
             .unwrap_or_else(|| panic!("no fact of {peer}"))
@@ -1346,7 +1353,7 @@ mod tests {
                 gapped,
             ],
         };
-        let mut f = facts("r1", "r1/config@0", &cfg, &sessions(Vec::new()), &i);
+        let mut f = facts("r1", "r1/config@0".into(), &cfg, &sessions(Vec::new()), &i);
         lookup_sources(&mut f, &routes, &i);
         let at = |p: &str| f.iter().find(|x| x.peer.to_string() == p).unwrap();
         assert_eq!(

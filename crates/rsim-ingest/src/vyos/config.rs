@@ -427,7 +427,7 @@ pub fn read(doc: &Document) -> Config {
         }
     }
     c.bgp = super::bgp::read(root, &mut r.read);
-    c.bgp_routing = super::bgp_config::read(root, &c.bgp, "", &mut r.read);
+    c.bgp_routing = super::bgp_config::read(root, &c.bgp, "".into(), &mut r.read);
     super::ospf_config::mark(root, &mut r.read);
     c.read = r.read;
     c

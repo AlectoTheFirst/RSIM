@@ -7,10 +7,10 @@
 //! stanza, else from the process level of the default VRF or of the `vrf`
 //! stanza.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use rsim_core::SourceSpan;
 use rsim_routing::ospf::config::{
     Area, DefaultOriginate, NetworkType, OspfInterface, Process, Redistribute, RouterConfig, Source,
 };
@@ -726,8 +726,8 @@ fn link_local(a: &Ipv6Addr) -> bool {
 /// the unhandled lines of the process. A process of the
 /// default VRF with no area, router ID, redistribution, default route or
 /// unhandled line is left out.
-pub fn router_config(cfg: &Config, file: &str) -> RouterConfig {
-    let span = |l: Lines| SourceSpan::new(file, l.first, l.last);
+pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
+    let span = |l: Lines| file.span(l.first, l.last);
     let mut out = RouterConfig::default();
     for p in &cfg.ospf {
         let mut unhandled: Vec<(String, Lines)> = p.unhandled.clone();

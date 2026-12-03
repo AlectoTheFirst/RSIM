@@ -43,20 +43,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{Prefix, SourceSpan};
-use rsim_functions::{Fib, Route, RouteKind, RouteProtocol};
+use rsim_functions::{Route, RouteKind, RouteProtocol};
 use rsim_guard::Class;
 use rsim_routing::bgp::{
-    AsPath, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence, DEFAULT_VRF as ROUTING_DEFAULT,
-    Event, Family, IgpRoute, IgpSource, IgpView, LocalOrigin, Observed, OverlayCandidate, Peer,
-    Resolution, RouteAt, RouteKey, RouteState, Seed, Session, SessionEnd, SessionKind,
-    install_candidates, overlay_candidates,
+    AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
+    DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
+    LocalOrigin, Observed, OverlayCandidate, Peer, Resolution, RouteAt, RouteKey, RouteState, Seed,
+    Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
 use crate::bgp_config::{DeviceBgp, GAP, Gap, UNICAST};
 use crate::bgp_peers::DEFAULT_VRF;
 use crate::links::{BgpFar, BgpPeer, BgpPeerFact, FarSide, PeerSource};
-use crate::scenario::NOT_RECOMPUTED;
+use crate::scenario::{ExternalRoute, RouteAttributes, RouteChange};
 
 /// The device and the VRF of a process.
 type Node = (String, String);
@@ -209,6 +209,14 @@ impl IgpTable {
         }
     }
 
+    /// True if `routes` has no route that holds `addr` other than a default
+    /// route, and no OSPF gap can hide one.
+    pub fn no_route(&self, addr: IpAddr) -> bool {
+        self.lookup(addr).is_none()
+            && !self.incomplete.contains_key(&addr.is_ipv4())
+            && !self.gap_prefixes.keys().any(|g| g.contains(addr))
+    }
+
     /// Whether the routes of the candidates alone hold a route of `prefix`.
     /// With the OSPF of the family not computed in full, only a connected or
     /// a local route gives an answer. A prefix of `gap_prefixes` with no
@@ -291,9 +299,6 @@ pub struct VrfBgp {
     pub overlay: Vec<OverlayCandidate>,
     /// The class of each collected BGP route that is not compared.
     pub classes: BTreeMap<Prefix, Class>,
-    /// The class of a collected BGP route that `classes` does not hold;
-    /// `None` for a compared route.
-    pub otherwise: Option<Class>,
 }
 
 impl VrfBgp {
@@ -302,27 +307,7 @@ impl VrfBgp {
         self.classes
             .get(&prefix)
             .cloned()
-            .or_else(|| self.otherwise.clone())
             .unwrap_or(Class::Compared)
-    }
-
-    /// The BGP routes of a VRF in a scenario: an unknown candidate with the
-    /// reason [`NOT_RECOMPUTED`] for each BGP route of the computed table of
-    /// the base, with the distance `distance`, and each collected BGP route
-    /// not computed with that reason.
-    pub fn scenario(base: &Fib, distance: u8) -> VrfBgp {
-        let candidates = base
-            .entries()
-            .into_iter()
-            .filter(|(_, r)| r.kind == BGP)
-            .map(|(p, r)| Candidate::new(p, distance, Route::unknown(BGP, NOT_RECOMPUTED, r.spans)))
-            .collect();
-        VrfBgp {
-            candidates,
-            overlay: Vec::new(),
-            classes: BTreeMap::new(),
-            otherwise: Some(Class::NotComputed(NOT_RECOMPUTED.to_string())),
-        }
     }
 }
 
@@ -358,6 +343,110 @@ pub struct BgpBuild {
     pub notes: BTreeMap<String, Vec<String>>,
     /// The installed BGP routes of each device and VRF.
     pub installed: Rounds,
+    /// The layers of a scenario that the calculation refuses, each with the
+    /// reason.
+    pub refused: Vec<String>,
+}
+
+/// A layer that takes a BGP session down or up.
+#[derive(Clone, Debug)]
+pub struct SessionEdit {
+    pub device: String,
+    pub vrf: String,
+    pub neighbor: IpAddr,
+    pub up: bool,
+    /// The text of the layer.
+    pub layer: String,
+}
+
+/// A layer that changes a route of a peer outside the twin.
+#[derive(Clone, Debug)]
+pub struct RouteEdit {
+    pub route: ExternalRoute,
+    /// The text of the layer.
+    pub layer: String,
+    pub span: SourceSpan,
+}
+
+/// The input of the BGP calculation of a scenario.
+#[derive(Clone, Copy, Debug)]
+pub struct Scenario<'a> {
+    /// The calculation of the base.
+    pub base: Option<&'a BgpBuild>,
+    /// The addresses of the interfaces of each device that the scenario
+    /// takes down.
+    pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
+    pub sessions: &'a [SessionEdit],
+    pub routes: &'a [RouteEdit],
+    /// The spans of the layers of the scenario.
+    pub spans: &'a [SourceSpan],
+}
+
+/// The state of the transport of a session in a scenario.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Transport {
+    Up,
+    Down,
+    /// The route tables do not settle the state, with the reason.
+    Unknown(String),
+}
+
+/// The AS numbers of one end of a session in a scenario.
+struct EndAs {
+    /// The AS of the process.
+    asn: Asn,
+    /// True with no confederation and no local AS.
+    plain: bool,
+    /// The remote AS of the neighbour.
+    remote: Asn,
+    local: Option<LocalAs>,
+}
+
+/// The state of the transport of a session of a VRF to the address `peer`,
+/// from the IGP view `base` of the VRF in the base and the IGP view `now`
+/// in the scenario. `was_up` is true for a session of the base.
+///
+/// - A peer with no route in the scenario is down. A peer of a session of
+///   the base with no route in the base too is up.
+/// - A peer whose resolution is unknown in the scenario is unknown. A peer
+///   of a session of the base with the same route of the lookup in the base
+///   is up.
+/// - A peer outside the twin on a connected route of the base and on
+///   another route in the scenario is unknown.
+/// - A VRF with a view in only one of the 2 is unknown. A VRF with no view
+///   is unknown, and up for a session of the base.
+/// - Each other peer is up.
+fn transport(
+    base: Option<&IgpTable>,
+    now: Option<&IgpTable>,
+    peer: IpAddr,
+    outside: bool,
+    was_up: bool,
+) -> Transport {
+    let (base, now) = match (base, now) {
+        (Some(b), Some(n)) => (b, n),
+        (None, None) if was_up => return Transport::Up,
+        _ => return Transport::Unknown("no computed route table of the VRF".to_string()),
+    };
+    if now.no_route(peer) {
+        return if was_up && base.no_route(peer) {
+            Transport::Up
+        } else {
+            Transport::Down
+        };
+    }
+    let route = |t: &IgpTable| t.lookup(peer).map(|(p, r)| (p, rsim_guard::View::of(r)));
+    let connected = |t: &IgpTable| {
+        t.lookup(peer)
+            .is_some_and(|(_, r)| r.kind == RouteKind::Connected)
+    };
+    match now.resolve(peer) {
+        Resolution::Unknown(why) if !was_up || route(base) != route(now) => Transport::Unknown(why),
+        Resolution::Resolved { .. } if outside && connected(base) && !connected(now) => {
+            Transport::Unknown("the connected route of the peer is not in the scenario".into())
+        }
+        _ => Transport::Up,
+    }
 }
 
 /// The reason of a gap of a device.
@@ -629,11 +718,35 @@ fn observed_at<'a>(
 /// The BGP calculation of the lowered devices with the BGP peer facts of
 /// the link join. `before` holds the installed BGP routes of the round
 /// before, empty for the first round.
+///
+/// With `scenario`, the calculation is the one of a scenario:
+///
+/// - It uses no collected selection.
+/// - A session layer sets the shutdown state of the neighbour at each end
+///   of its session.
+/// - A neighbour outside the twin that the base does not have, or has shut
+///   down, is a gap, and so is one whose AS or local AS differs from the
+///   base. A neighbour outside the twin whose import policy differs from
+///   the base and whose seeds are not paths of its received table is a gap
+///   with the text `received table not collected`.
+/// - A route layer adds, changes or removes the seeds of its neighbour and
+///   prefix. A changed seed that is not a path of the received table goes
+///   through the receipt of a neighbour with no import policy, and is a gap
+///   of a neighbour with one.
+/// - A session with an end address on an interface that the scenario takes
+///   down is down. A session with an AS, a local AS or a remote AS that
+///   differs from the base is down when the remote AS of an end is not the
+///   AS of the other end, and a gap with a confederation or a local AS.
+///   Each other session takes the state of [`transport`] of each end, and
+///   an unknown state is a gap. A down session sends no path and gives no
+///   seed.
 pub fn build(
     devices: &BTreeMap<String, DeviceInput>,
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
     before: &Rounds,
+    scenario: Option<&Scenario<'_>>,
 ) -> BgpBuild {
+    let mut refused: Vec<String> = Vec::new();
     let mut processes: Vec<BgpProcess> = Vec::new();
     let mut gaps: Vec<(String, Gap)> = Vec::new();
     let mut igp = BTreeMap::new();
@@ -736,6 +849,102 @@ pub fn build(
                         gaps.push((d.clone(), gap(w)));
                     }
                 }
+            }
+        }
+    }
+    // The neighbours outside the twin whose import policy differs from the
+    // base.
+    let mut policy_changed: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
+    if let Some(sc) = scenario {
+        let at = |x: &SessionEnd| index.get(&(x.device.clone(), x.vrf.clone())).copied();
+        for e in sc.sessions {
+            let near = SessionEnd {
+                device: e.device.clone(),
+                vrf: e.vrf.clone(),
+                neighbor: e.neighbor,
+            };
+            let Some(i) = at(&near) else {
+                refused.push(format!(
+                    "{}: no bgp process of the vrf {} on {}",
+                    e.layer, e.vrf, e.device
+                ));
+                continue;
+            };
+            if !processes[i].neighbors.contains_key(&e.neighbor) {
+                refused.push(format!(
+                    "{}: no neighbor {} in the vrf {} of {}",
+                    e.layer, e.neighbor, e.vrf, e.device
+                ));
+                continue;
+            }
+            let far = sessions.iter().find_map(|s| {
+                if s.a == near {
+                    Some(s.b.clone())
+                } else if s.b == near {
+                    Some(s.a.clone())
+                } else {
+                    None
+                }
+            });
+            let ends: Vec<(usize, IpAddr)> = std::iter::once(near)
+                .chain(far)
+                .filter_map(|x| Some((at(&x)?, x.neighbor)))
+                .collect();
+            let shut = |p: &[BgpProcess], (i, a): &(usize, IpAddr)| {
+                p[*i].neighbors.get(a).is_some_and(|n| n.shutdown)
+            };
+            if e.up && !ends.iter().any(|x| shut(&processes, x)) {
+                refused.push(format!("{}: the session is not shut down", e.layer));
+                continue;
+            }
+            for (i, a) in ends {
+                if let Some(n) = processes[i].neighbors.get_mut(&a) {
+                    n.shutdown = !e.up;
+                }
+            }
+        }
+        let was: BTreeMap<(&str, &str), &BgpProcess> = sc
+            .base
+            .iter()
+            .flat_map(|b| &b.input.processes)
+            .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
+            .collect();
+        for (d, v, a) in &outside {
+            let Some(&i) = index.get(&(d.clone(), v.clone())) else {
+                continue;
+            };
+            let p = &processes[i];
+            let Some(n) = p.neighbors.get(a).filter(|n| !n.shutdown) else {
+                continue;
+            };
+            let old = was
+                .get(&(d.as_str(), v.as_str()))
+                .and_then(|b| Some((*b, b.neighbors.get(a)?)));
+            let why = match old {
+                Some((_, o)) if o.shutdown => Some("the routes of the peer are not collected"),
+                None => Some("the routes of the peer are not collected"),
+                Some((_, o)) if o.remote_as != n.remote_as || o.local_as != n.local_as => {
+                    Some("the AS of the session differs from the base")
+                }
+                Some((b, o)) => {
+                    if (o.import_policy.is_some() || n.import_policy.is_some())
+                        && (o.import_policy != n.import_policy || b.policy != p.policy)
+                    {
+                        policy_changed.insert((d.clone(), v.clone(), *a));
+                    }
+                    None
+                }
+            };
+            if let Some(why) = why {
+                gaps.push((
+                    d.clone(),
+                    Gap {
+                        vrf: v.clone(),
+                        families: UNICAST.into_iter().collect(),
+                        text: format!("neighbor {a}: {why}"),
+                        spans: sc.spans.to_vec(),
+                    },
+                ));
             }
         }
     }
@@ -914,7 +1123,110 @@ pub fn build(
             }
         }
     }
-    let comps = Components::new(index.keys().cloned(), &edges, &gaps);
+    if let Some(sc) = scenario {
+        let mut not_received: BTreeSet<(String, String, IpAddr)> = seeds
+            .iter()
+            .filter(|s| !s.received)
+            .map(|s| (s.device.clone(), s.vrf.clone(), s.neighbor))
+            .filter(|at| policy_changed.contains(at))
+            .collect();
+        for e in sc.routes {
+            let r = &e.route;
+            let at = (r.device.clone(), r.vrf.clone(), r.neighbor);
+            let key = RouteKey::unicast(r.prefix);
+            let found = index
+                .get(&(r.device.clone(), r.vrf.clone()))
+                .map(|&i| &processes[i])
+                .and_then(|p| Some((p, p.neighbors.get(&r.neighbor)?)))
+                .filter(|_| outside.contains(&at));
+            let Some((p, n)) = found else {
+                refused.push(format!(
+                    "{}: {} is not a neighbor outside the twin in the vrf {} of {}",
+                    e.layer, r.neighbor, r.vrf, r.device
+                ));
+                continue;
+            };
+            if n.shutdown {
+                refused.push(format!("{}: the session is shut down", e.layer));
+                continue;
+            }
+            let mine = |s: &Seed| {
+                s.device == r.device && s.vrf == r.vrf && s.neighbor == r.neighbor && s.key == key
+            };
+            let held = seeds.iter().any(mine);
+            match &r.change {
+                RouteChange::Inject(_) if held => refused.push(format!(
+                    "{}: the neighbor sends the route in the base",
+                    e.layer
+                )),
+                RouteChange::Modify(_) | RouteChange::Withdraw if !held => refused.push(format!(
+                    "{}: the neighbor sends no such route in the base",
+                    e.layer
+                )),
+                RouteChange::Inject(a) => {
+                    let kind = p.session_kind(n);
+                    let router_id = seed_router_id(
+                        kind,
+                        devices
+                            .get(&r.device)
+                            .and_then(|x| x.router_ids.get(&(r.vrf.clone(), r.neighbor)))
+                            .copied(),
+                    );
+                    let as_path = if kind == SessionKind::Ebgp {
+                        AsPath::sequence(&[n.remote_as.0])
+                    } else {
+                        AsPath::default()
+                    };
+                    let peer = Peer {
+                        address: Some(r.neighbor),
+                        router_id,
+                        asn: n.remote_as,
+                        kind,
+                    };
+                    let mut path = BgpPath::new(peer, Some(r.neighbor), as_path);
+                    set_attributes(&mut path, a);
+                    path.spans = vec![e.span.clone()];
+                    seeds.push(Seed {
+                        device: r.device.clone(),
+                        vrf: r.vrf.clone(),
+                        neighbor: r.neighbor,
+                        key,
+                        path,
+                        received: true,
+                    });
+                }
+                RouteChange::Modify(a) => {
+                    for s in seeds.iter_mut().filter(|s| mine(s)) {
+                        if !s.received {
+                            if n.import_policy.is_some() {
+                                not_received.insert(at.clone());
+                            } else {
+                                s.received = true;
+                            }
+                        }
+                        set_attributes(&mut s.path, a);
+                        if a.as_path.is_some() && a.origin.is_some() && a.communities.is_some() {
+                            s.path.attributes_collected = true;
+                        }
+                        s.path.spans.push(e.span.clone());
+                    }
+                }
+                RouteChange::Withdraw => seeds.retain(|s| !mine(s)),
+            }
+        }
+        for (d, v, a) in not_received {
+            gaps.push((
+                d,
+                Gap {
+                    vrf: v,
+                    families: UNICAST.into_iter().collect(),
+                    text: format!("neighbor {a}: received table not collected"),
+                    spans: sc.spans.to_vec(),
+                },
+            ));
+        }
+    }
+    let mut comps = Components::new(index.keys().cloned(), &edges, &gaps);
     // The keys of the BGP calculation of each component, and the BGP
     // prefixes of each process for the IGP view.
     let mut comp_keys: BTreeMap<usize, BTreeSet<Prefix>> = BTreeMap::new();
@@ -945,6 +1257,159 @@ pub fn build(
         set.insert(Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));
         t.install(&set);
+    }
+    if let Some(sc) = scenario {
+        let dead = |d: &str, a: IpAddr| sc.down_addresses.get(d).is_some_and(|s| s.contains(&a));
+        let base_igp = sc.base.map(|b| &b.igp);
+        let state = |d: &str, v: &str, peer: IpAddr, outside: bool, was_up: bool| {
+            let key = (d.to_string(), v.to_string());
+            transport(
+                base_igp.and_then(|t| t.get(&key)),
+                igp.get(&key),
+                peer,
+                outside,
+                was_up,
+            )
+        };
+        let was: BTreeMap<(&str, &str), &BgpProcess> = sc
+            .base
+            .iter()
+            .flat_map(|b| &b.input.processes)
+            .map(|p| ((p.device.as_str(), p.vrf.as_str()), p))
+            .collect();
+        let was_sessions: BTreeSet<&Session> =
+            sc.base.iter().flat_map(|b| &b.input.sessions).collect();
+        // The process and the neighbour of an end, in the base and in the
+        // scenario.
+        let old = |x: &SessionEnd| {
+            let p = was.get(&(x.device.as_str(), x.vrf.as_str()))?;
+            Some((*p, p.neighbors.get(&x.neighbor)?))
+        };
+        let new = |p: &[BgpProcess], x: &SessionEnd| {
+            let i = *index.get(&(x.device.clone(), x.vrf.clone()))?;
+            let n = p[i].neighbors.get(&x.neighbor)?;
+            Some(EndAs {
+                asn: p[i].asn,
+                plain: p[i].confederation_id.is_none() && n.local_as.is_none(),
+                remote: n.remote_as,
+                local: n.local_as,
+            })
+        };
+        let as_gap = |x: &SessionEnd| {
+            (
+                x.device.clone(),
+                Gap {
+                    vrf: x.vrf.clone(),
+                    families: UNICAST.into_iter().collect(),
+                    text: format!(
+                        "neighbor {}: the AS of the session differs from the base",
+                        x.neighbor
+                    ),
+                    spans: sc.spans.to_vec(),
+                },
+            )
+        };
+        let shut = |p: &[BgpProcess], x: &SessionEnd| {
+            index
+                .get(&(x.device.clone(), x.vrf.clone()))
+                .and_then(|&i| p[i].neighbors.get(&x.neighbor))
+                .is_none_or(|n| n.shutdown)
+        };
+        let unknown = |x: &SessionEnd, why: &str| {
+            (
+                x.device.clone(),
+                Gap {
+                    vrf: x.vrf.clone(),
+                    families: UNICAST.into_iter().collect(),
+                    text: format!(
+                        "neighbor {}: session transport not known: {why}",
+                        x.neighbor
+                    ),
+                    spans: sc.spans.to_vec(),
+                },
+            )
+        };
+        // The ends whose session is down.
+        let mut down: Vec<SessionEnd> = Vec::new();
+        for s in &sessions {
+            if shut(&processes, &s.a) || shut(&processes, &s.b) {
+                continue;
+            }
+            if dead(&s.a.device, s.b.neighbor) || dead(&s.b.device, s.a.neighbor) {
+                down.extend([s.a.clone(), s.b.clone()]);
+                continue;
+            }
+            let (Some(a), Some(b)) = (new(&processes, &s.a), new(&processes, &s.b)) else {
+                continue;
+            };
+            // An end whose AS, local AS or remote AS differs from the base,
+            // or that the base does not have.
+            let differs = |x: &SessionEnd, n: &EndAs| {
+                old(x).is_none_or(|(p, o)| {
+                    p.asn != n.asn || o.remote_as != n.remote || o.local_as != n.local
+                })
+            };
+            if differs(&s.a, &a) || differs(&s.b, &b) {
+                if !a.plain || !b.plain {
+                    gaps.push(as_gap(&s.a));
+                } else if a.remote != b.asn || b.remote != a.asn {
+                    down.extend([s.a.clone(), s.b.clone()]);
+                    continue;
+                }
+            }
+            let was_up = was_sessions.contains(s)
+                && [&s.a, &s.b]
+                    .iter()
+                    .all(|x| old(x).is_some_and(|(_, o)| !o.shutdown));
+            let ends =
+                [&s.a, &s.b].map(|x| (x, state(&x.device, &x.vrf, x.neighbor, false, was_up)));
+            if ends.iter().any(|(_, t)| *t == Transport::Down) {
+                down.extend([s.a.clone(), s.b.clone()]);
+                continue;
+            }
+            for (x, t) in ends {
+                if let Transport::Unknown(why) = t {
+                    gaps.push(unknown(x, &why));
+                }
+            }
+        }
+        for (d, v, a) in &outside {
+            let x = SessionEnd {
+                device: d.clone(),
+                vrf: v.clone(),
+                neighbor: *a,
+            };
+            if shut(&processes, &x) {
+                continue;
+            }
+            let local = index
+                .get(&(d.clone(), v.clone()))
+                .and_then(|&i| processes[i].neighbors.get(a))
+                .and_then(|n| n.local_address);
+            if local.is_some_and(|l| dead(d, l)) {
+                down.push(x);
+                continue;
+            }
+            match state(d, v, *a, true, true) {
+                Transport::Up => {}
+                Transport::Down => down.push(x),
+                Transport::Unknown(why) => gaps.push(unknown(&x, &why)),
+            }
+        }
+        for x in &down {
+            if let Some(&i) = index.get(&(x.device.clone(), x.vrf.clone()))
+                && let Some(n) = processes[i].neighbors.get_mut(&x.neighbor)
+            {
+                n.shutdown = true;
+            }
+        }
+        sessions.retain(|s| !down.contains(&s.a));
+        seeds.retain(|s| {
+            !down
+                .iter()
+                .any(|x| x.device == s.device && x.vrf == s.vrf && x.neighbor == s.neighbor)
+        });
+        comps = Components::new(index.keys().cloned(), &edges, &gaps);
     }
     // The installed routes of the processes with a `redistribute`
     // statement, other than the prefixes of the BGP routes that the round
@@ -999,7 +1464,7 @@ pub fn build(
     // received and accepted tables that mark a path best, and the next hops
     // of the collected BGP route.
     let mut observed: BTreeMap<(String, String, Prefix), Observed> = BTreeMap::new();
-    for (d, x) in devices {
+    for (d, x) in devices.iter().filter(|_| scenario.is_none()) {
         for t in x.tables.iter().filter(|t| {
             t.complete()
                 && matches!(
@@ -1247,6 +1712,29 @@ pub fn build(
         gaps: gap_texts,
         notes,
         installed,
+        refused,
+    }
+}
+
+/// Sets the stated attributes of `a` on the path.
+fn set_attributes(path: &mut BgpPath, a: &RouteAttributes) {
+    if let Some(h) = a.next_hop {
+        path.next_hop = Some(h);
+    }
+    if let Some(p) = &a.as_path {
+        path.as_path = AsPath::sequence(p);
+    }
+    if let Some(o) = a.origin {
+        path.origin = o;
+    }
+    if let Some(m) = a.med {
+        path.med = Some(m);
+    }
+    if let Some(l) = a.local_pref {
+        path.local_pref = Some(l);
+    }
+    if let Some(c) = &a.communities {
+        path.communities.clone_from(c);
     }
 }
 
@@ -1271,6 +1759,7 @@ pub fn unknown_distance(platform: Platform) -> u8 {
 mod tests {
     use super::*;
     use rsim_core::{FunctionId, InterfaceId};
+    use rsim_functions::Fib;
     use rsim_functions::RouteNextHop;
 
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
@@ -1348,6 +1837,47 @@ mod tests {
 
     fn unknown(r: Resolution) -> bool {
         matches!(r, Resolution::Unknown(_))
+    }
+
+    #[test]
+    fn a_session_that_the_base_does_not_have_needs_a_known_route_of_its_peer() {
+        // 198.51.100.9 has no route, and the OSPF route of 192.0.2.9 has no
+        // metric.
+        let t = || {
+            view(
+                vec![
+                    connected("192.0.2.0/30", "eth1"),
+                    ospf("192.0.2.9/32", "192.0.2.2"),
+                ],
+                &[],
+                &[],
+            )
+        };
+        let (base, now) = (t(), t());
+        let state =
+            |peer: &str, was_up: bool| transport(Some(&base), Some(&now), ip(peer), false, was_up);
+        assert_eq!(state("198.51.100.9", true), Transport::Up);
+        assert_eq!(state("198.51.100.9", false), Transport::Down);
+        assert_eq!(state("192.0.2.9", true), Transport::Up);
+        assert_eq!(
+            state("192.0.2.9", false),
+            Transport::Unknown("no OSPF metric of route 192.0.2.9/32".into())
+        );
+        assert_eq!(state("192.0.2.2", false), Transport::Up);
+        // A VRF with no route table.
+        let none = "no computed route table of the VRF";
+        assert_eq!(
+            transport(None, None, ip("192.0.2.2"), false, true),
+            Transport::Up
+        );
+        assert_eq!(
+            transport(None, None, ip("192.0.2.2"), false, false),
+            Transport::Unknown(none.into())
+        );
+        assert_eq!(
+            transport(None, Some(&now), ip("192.0.2.2"), false, true),
+            Transport::Unknown(none.into())
+        );
     }
 
     #[test]

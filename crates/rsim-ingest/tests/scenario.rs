@@ -1,5 +1,5 @@
-//! The link-down scenarios on the synthetic OSPF triangle of the NX-OS
-//! switches r1, r2 and r3.
+//! The scenarios on the synthetic OSPF triangle of the NX-OS switches r1,
+//! r2 and r3.
 
 #[path = "support/triangle.rs"]
 mod triangle;
@@ -11,7 +11,7 @@ use rsim_core::{Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
-use rsim_ingest::scenario::{GUARD_MISMATCH, Layer, NOT_RECOMPUTED};
+use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch};
 
 fn inputs(mismatch: bool) -> Vec<Input> {
     triangle::devices(mismatch)
@@ -80,8 +80,13 @@ fn layers(down: &[&str]) -> Vec<Layer> {
 }
 
 fn scenario(mismatch: bool, down: &[&str]) -> Estate {
-    assemble_scenario(inputs(mismatch), &BTreeMap::new(), &layers(down))
-        .expect("the scenario builds")
+    assemble_scenario(
+        inputs(mismatch),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers(down),
+    )
+    .expect("the scenario builds")
 }
 
 fn twin(e: Estate) -> Twin {
@@ -239,7 +244,7 @@ fn a_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
 }
 
 #[test]
-fn a_bgp_route_is_unknown_in_a_scenario_and_definite_in_the_base() {
+fn a_bgp_route_of_a_device_with_no_bgp_process_is_unknown_in_a_scenario_and_definite_in_the_base() {
     let base = twin(assemble(inputs(false)));
     let a = run(&base, "192.0.2.130");
     let (devices, verdict) = path(&a);
@@ -248,7 +253,9 @@ fn a_bgp_route_is_unknown_in_a_scenario_and_definite_in_the_base() {
     let t = twin(scenario(false, &["r2:Ethernet1/2"]));
     let a = run(&t, "192.0.2.130");
     assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
-    assert!(last_reason(&a).contains(NOT_RECOMPUTED), "{:#?}", text(&a));
+    let reason = last_reason(&a);
+    assert!(reason.contains(BGP_NOT_COMPUTED), "{:#?}", text(&a));
+    assert!(reason.contains("no bgp process of the vrf"), "{reason}");
 }
 
 #[test]
@@ -268,9 +275,14 @@ fn a_scenario_with_no_layer_is_the_snapshot_twin_and_a_scenario_is_the_same_in_2
 #[test]
 fn a_layer_on_an_interface_or_a_device_that_does_not_exist_is_refused() {
     let err = |down: &str| {
-        assemble_scenario(inputs(false), &BTreeMap::new(), &layers(&[down]))
-            .err()
-            .expect("the layer is refused")
+        assemble_scenario(
+            inputs(false),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(&[down]),
+        )
+        .err()
+        .expect("the layer is refused")
     };
     assert_eq!(
         err("r1:Ethernet1/9"),
@@ -287,4 +299,208 @@ fn the_guard_rows_of_a_scenario_are_the_rows_of_the_base() {
     let base = assemble(inputs(false));
     let e = scenario(false, &["r1:Ethernet1/1"]);
     assert_eq!(e.guard, base.guard);
+}
+
+/// The scenario of the layers of `texts`.
+fn scenario_of(texts: &[&str]) -> Result<Estate, String> {
+    let layers: Vec<Layer> = texts.iter().map(|t| Layer::parse(t).unwrap()).collect();
+    assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &layers)
+}
+
+#[test]
+fn an_ospf_session_down_layer_moves_the_path_and_keeps_the_interface_up() {
+    let layer = "session-down ospf r1:Ethernet1/1";
+    let t = twin(scenario_of(&[layer]).expect("the scenario builds"));
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert!(names_layer(&a, &format!("layer 1: {layer}")));
+    // The far end r2 has no adjacency on the link, and the connected
+    // network of the link stays at r1.
+    let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.10");
+    assert_eq!(path(&back).0, ["r2", "r3", "r1"], "{:#?}", text(&back));
+    let link = run(&t, "198.51.100.2");
+    assert_eq!(path(&link).0, ["r1", "r2"], "{:#?}", text(&link));
+    // The same layer from the far end gives the same answers.
+    let other = twin(scenario_of(&["session-down ospf r2:Ethernet1/1"]).unwrap());
+    assert_eq!(path(&run(&other, "203.0.113.74")).0, ["r1", "r3", "r2"]);
+}
+
+#[test]
+fn an_ospf_session_layer_on_an_interface_with_no_link_or_no_passive_end_is_refused() {
+    let err = |text: &str| scenario_of(&[text]).err().expect("the layer is refused");
+    assert_eq!(
+        err("session-down ospf r1:Ethernet1/3"),
+        "session-down ospf r1:Ethernet1/3: the interface has 0 far ends, and the layer needs 1"
+    );
+    assert_eq!(
+        err("session-up ospf r1:Ethernet1/1"),
+        "session-up ospf r1:Ethernet1/1: the adjacency is not passive"
+    );
+    assert_eq!(
+        err("session-down ospf r9:Ethernet1/1"),
+        "session-down ospf r9:Ethernet1/1: no device r9 in the twin"
+    );
+}
+
+#[test]
+fn a_device_down_layer_removes_the_routes_through_the_device() {
+    let t = twin(scenario_of(&["device-down r2"]).expect("the scenario builds"));
+    // The LAN of r2 has no route at r1, and the LAN of r3 keeps its path.
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1"], "{:#?}", text(&a));
+    assert!(last_reason(&a).contains("no route"), "{:#?}", text(&a));
+    let other = run(&t, "203.0.113.138");
+    assert_eq!(path(&other).0, ["r1", "r3"], "{:#?}", text(&other));
+    assert_eq!(last_reason(&other), LAN_EGRESS);
+    assert_eq!(
+        scenario_of(&["device-down r9"]).err().as_deref(),
+        Some("device-down r9: no device r9 in the twin")
+    );
+}
+
+/// The config of `device`.
+fn config_of(device: &str) -> String {
+    triangle::devices(false)
+        .into_iter()
+        .find(|d| d.name == device)
+        .map(|d| d.config)
+        .unwrap()
+}
+
+/// The hash of the config of each switch in the tests.
+fn hashes() -> rsim_ingest::estate::SectionHashes {
+    ["r1", "r2", "r3"]
+        .into_iter()
+        .map(|d| ((d.to_string(), "config".to_string()), format!("hash-{d}")))
+        .collect()
+}
+
+fn replace(device: &str, hash: &str, text: &str) -> Layer {
+    Layer::Source(SourcePatch::ReplaceSection {
+        device: device.into(),
+        section: "config".into(),
+        base_blob_hash: hash.into(),
+        text: text.into(),
+    })
+}
+
+/// The steps of `function` in the one branch.
+fn step(a: &Answer, function: &str) -> String {
+    text(a)
+        .into_iter()
+        .find(|s| s.starts_with(&format!("{function} ")))
+        .unwrap_or_else(|| panic!("no step {function} in {:#?}", text(a)))
+}
+
+/// The config of r1 with a line at the top and the OSPF cost 100 on
+/// `Ethernet1/1`.
+fn candidate() -> String {
+    format!(
+        "banner motd candidate\n{}",
+        config_of("r1").replacen("ip ospf cost 10", "ip ospf cost 100", 1)
+    )
+}
+
+#[test]
+fn a_replaced_config_moves_the_path_and_changes_the_spans_of_its_changed_stanzas() {
+    let layers = [replace("r1", "hash-r1", &candidate())];
+    let build = || {
+        twin(
+            assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers)
+                .expect("the scenario builds"),
+        )
+    };
+    let base = twin(assemble(inputs(false)));
+    let t = build();
+    // The cost 100 moves the path to the LAN of r2 through r3.
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    let layer = "layer 1: replace-section r1/config";
+    assert!(names_layer(&a, layer), "{:#?}", text(&a));
+    // The stanzas of Ethernet1/2 and Ethernet1/3 are the same, so their
+    // spans have the lines of the base config.
+    let was = run(&base, "203.0.113.138");
+    let now = run(&t, "203.0.113.138");
+    for f in ["r1/in/Ethernet1/3", "r1/out/Ethernet1/2", "r1/route"] {
+        assert_eq!(step(&now, f), step(&was, f));
+    }
+    assert!(step(&now, "r1/in/Ethernet1/3").ends_with("[r1/config:17-22]"));
+    // The stanza of Ethernet1/1 has the lines of the candidate config.
+    let link = run(&t, "198.51.100.2");
+    assert!(
+        step(&link, "r1/out/Ethernet1/1").contains(&format!("[{layer}:4-10,")),
+        "{:#?}",
+        text(&link)
+    );
+    assert!(step(&run(&base, "198.51.100.2"), "r1/out/Ethernet1/1").contains("[r1/config:3-9,"));
+    // 2 builds give the same answers.
+    let again = build();
+    for d in ["203.0.113.74", "203.0.113.138", "198.51.100.2"] {
+        assert_eq!(text(&run(&again, d)), text(&run(&t, d)));
+    }
+}
+
+#[test]
+fn a_stanza_with_no_last_line_of_the_base_has_the_lines_of_the_candidate() {
+    // The candidate has no line `no shutdown` at the end of Ethernet1/3.
+    let config = config_of("r1");
+    let end = "  no shutdown\nrouter ospf 1\n";
+    assert_eq!(config.matches(end).count(), 1);
+    let layers = [replace(
+        "r1",
+        "hash-r1",
+        &config.replace(end, "router ospf 1\n"),
+    )];
+    let t = twin(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers)
+            .expect("the scenario builds"),
+    );
+    let a = run(&t, "203.0.113.138");
+    for f in ["r1/in/Ethernet1/3", "r1/acl-in/Ethernet1/3"] {
+        let now = step(&a, f);
+        assert!(
+            now.ends_with("[layer 1: replace-section r1/config:17-21]"),
+            "{now}"
+        );
+    }
+}
+
+#[test]
+fn an_unhandled_line_of_a_replaced_nxos_config_is_unknown_and_in_the_coverage() {
+    let config = config_of("r1");
+    let end = "  no shutdown\nrouter ospf 1\n";
+    let path = "interface */rsim test-line 1";
+    let base = assemble(inputs(false));
+    assert!(!base.coverage["r1"].unhandled.contains_key(path));
+    let layers = [replace(
+        "r1",
+        "hash-r1",
+        &config.replace(end, "  rsim test-line 1\n  no shutdown\nrouter ospf 1\n"),
+    )];
+    let e = assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers)
+        .expect("the scenario builds");
+    assert_eq!(
+        e.coverage["r1"].unhandled.get(path),
+        Some(&(1, 1)),
+        "{:#?}",
+        e.coverage["r1"].unhandled
+    );
+    let a = run(&twin(e), "203.0.113.138");
+    assert_eq!(text(&a)[0], "Unknown");
+    assert!(
+        text(&a)
+            .iter()
+            .any(|s| s.contains("options not lowered: rsim test-line 1")),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+#[test]
+fn a_replace_section_layer_on_a_device_that_is_not_in_the_twin_is_refused() {
+    let layers = [replace("r9", "hash-r9", "hostname r9\n")];
+    assert_eq!(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers).err(),
+        Some("replace-section r9/config: no device r9 in the twin".to_string())
+    );
 }

@@ -334,7 +334,7 @@ fn the_summary_of_the_router() {
     );
     let (_, sum) = iosxr::lower(
         "pe1",
-        "pe1/config",
+        "pe1/config".into(),
         &iosxr::profile(),
         &cfg,
         &sections(),

@@ -15,9 +15,10 @@ use rsim_functions::{
     RouteLookup, RouteNextHop, Tag, VrfSelection,
 };
 use rsim_ingest::collected::Collected;
-use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
 use rsim_ingest::links::{External, Peer};
 use rsim_ingest::route_tables::RouteTables;
+use rsim_ingest::scenario::{Layer, SourcePatch};
 use rsim_ingest::{classify, iosxe};
 
 const CONFIG: &[u8] = include_bytes!("fixtures/iosxe/running-config.txt");
@@ -172,7 +173,7 @@ fn linked() -> Twin {
     };
     let (low, _) = iosxe::lower(
         "edge1",
-        "edge1/config",
+        "edge1/config".into(),
         &iosxe::profile(),
         &cfg,
         &sections(),
@@ -749,7 +750,7 @@ fn a_shut_interface_and_an_interface_with_no_address_are_not_lowered() {
     );
     let (low, _) = iosxe::lower(
         "edge1",
-        "edge1/config",
+        "edge1/config".into(),
         &iosxe::profile(),
         &cfg,
         &sections(),
@@ -1029,7 +1030,7 @@ fn the_qos_policy_of_a_parent_port_applies_to_its_sub_interfaces() {
     );
     let (low, _) = iosxe::lower(
         "edge1",
-        "edge1/config",
+        "edge1/config".into(),
         &iosxe::profile(),
         &cfg,
         &sections(),
@@ -1145,4 +1146,164 @@ fn a_vrf_with_a_dynamic_protocol_and_no_printed_table_is_unknown_outside_its_rou
     }
     assert!(!partial.unhandled.contains_key("vrf definition */rd .."));
     assert!(!partial.unhandled.contains_key("router bgp .."));
+}
+
+/// The functions, reasons and provenance of the steps of the one branch.
+fn provenance(a: &Answer) -> Vec<String> {
+    a.branches()[0]
+        .steps
+        .iter()
+        .map(|s| {
+            let spans: Vec<String> = s
+                .provenance
+                .iter()
+                .map(|p| format!("{}:{}-{}", p.file, p.first_line, p.last_line))
+                .collect();
+            format!("{} {} [{}]", s.function, s.reason.detail, spans.join(", "))
+        })
+        .collect()
+}
+
+/// The scenario of the fixture with the config replaced by `candidate`.
+fn replaced(candidate: &str) -> Result<Estate, String> {
+    let layer = Layer::Source(SourcePatch::ReplaceSection {
+        device: "edge1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text: candidate.into(),
+    });
+    let hashes = BTreeMap::from([(
+        ("edge1".to_string(), "config".to_string()),
+        "base".to_string(),
+    )]);
+    assemble_scenario(
+        vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: CONFIG.to_vec(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: sections(),
+        }],
+        &BTreeMap::new(),
+        &hashes,
+        &[layer],
+    )
+}
+
+/// The config with a line at the top, the entry 10 of the access list
+/// `WAN2-IN` changed to a permit, and a zone line on the port of the office
+/// users.
+fn candidate() -> String {
+    let base = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let deny = " 10 deny   tcp any host 203.0.113.20 eq 22\n";
+    let users = " description office users\n";
+    assert!(base.contains(deny) && base.contains(users));
+    format!(
+        "service compress-config\n{}",
+        base.replace(deny, " 10 permit tcp any host 203.0.113.20 eq 22\n")
+            .replace(users, &format!("{users} zone-member security OUTSIDE\n"))
+    )
+}
+
+#[test]
+fn a_replaced_config_changes_the_path_and_the_spans_of_its_changed_stanzas() {
+    let flow = |t: &Twin| {
+        run(
+            t,
+            "GigabitEthernet0/0/4",
+            "198.51.100.77",
+            "203.0.113.20",
+            22,
+        )
+    };
+    let base = provenance(&flow(&twin()));
+    assert_eq!(
+        base.last().unwrap(),
+        "edge1/acl-in/GigabitEthernet0/0/4 denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 301 [edge1/config:207-207, edge1/config:301-301]"
+    );
+    let t = replaced(&candidate()).unwrap().builder.build().unwrap();
+    let steps = provenance(&flow(&t));
+    // The interface stanza is the same, so its span has the lines of the
+    // base config. The changed entry has the line of the candidate config.
+    assert_eq!(steps[0], base[0]);
+    assert_eq!(
+        steps[1],
+        "edge1/acl-in/GigabitEthernet0/0/4 permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 303 [edge1/config:207-207, layer 1: replace-section edge1/config:303-303]"
+    );
+    assert!(steps.len() > 2, "{steps:#?}");
+    let again = replaced(&candidate()).unwrap().builder.build().unwrap();
+    assert_eq!(provenance(&flow(&again)), steps);
+}
+
+#[test]
+fn an_unhandled_line_of_a_replaced_config_is_unknown_and_in_the_coverage() {
+    let path = "interface */zone-member security OUTSIDE";
+    assert_eq!(estate().coverage["edge1"].unhandled[path], (1, 1));
+    let flow = |t: &Twin| {
+        run(
+            t,
+            "GigabitEthernet0/0/5",
+            "192.0.2.200",
+            "203.0.113.20",
+            443,
+        )
+    };
+    assert!(!has(
+        &only(&flow(&twin())).1,
+        "acl-in/GigabitEthernet0/0/5 config not supported"
+    ));
+    let e = replaced(&candidate()).unwrap();
+    assert_eq!(e.coverage["edge1"].unhandled[path], (2, 2));
+    let t = e.builder.build().unwrap();
+    let a = flow(&t);
+    assert_eq!(only(&a).0, VerdictKind::Unknown);
+    assert_eq!(
+        provenance(&a).last().unwrap(),
+        "edge1/acl-in/GigabitEthernet0/0/5 config not supported, ACL edge1:acl-in/GigabitEthernet0/0/5 rule GigabitEthernet0/0/5: options not lowered: zone-member security OUTSIDE, line 212 [layer 1: replace-section edge1/config:212-217]"
+    );
+}
+
+#[test]
+fn a_replace_section_layer_with_another_base_hash_or_section_is_refused() {
+    let layer = |section: &str, hash: &str| {
+        Layer::Source(SourcePatch::ReplaceSection {
+            device: "edge1".into(),
+            section: section.into(),
+            base_blob_hash: hash.into(),
+            text: candidate(),
+        })
+    };
+    let build = |layers: &[Layer], hashes: &[(&str, &str)]| {
+        let hashes = hashes
+            .iter()
+            .map(|(s, h)| (("edge1".to_string(), s.to_string()), h.to_string()))
+            .collect();
+        let input = Input::Iosxe {
+            name: "edge1".into(),
+            config: CONFIG.to_vec(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: sections(),
+        };
+        assemble_scenario(vec![input], &BTreeMap::new(), &hashes, layers)
+            .err()
+            .expect("the layer is refused")
+    };
+    let known = [("config", "base"), ("rib", "base")];
+    assert_eq!(
+        build(&[layer("config", "other")], &known),
+        "replace-section edge1/config: the base hash of the layer is not the hash of the section"
+    );
+    assert_eq!(
+        build(&[layer("config", "base")], &[]),
+        "replace-section edge1/config: no hash of the section"
+    );
+    assert_eq!(
+        build(&[layer("rib", "base")], &known),
+        "replace-section edge1/rib: a layer replaces only the section config"
+    );
+    assert_eq!(
+        build(&[layer("config", "base"), layer("config", "base")], &known),
+        "replace-section edge1/config: 2 layers replace the section"
+    );
 }

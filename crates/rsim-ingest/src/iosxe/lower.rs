@@ -10,6 +10,7 @@
 //! next-hop resolution, output ACL, output QoS and egress. Gives the summary
 //! of the device for the link join too.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
@@ -97,7 +98,7 @@ pub fn interface_states(
 /// from the estate. Gives the summary of the device for the estate too.
 pub fn lower(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     sections: &BTreeMap<String, (Vec<u8>, String)>,

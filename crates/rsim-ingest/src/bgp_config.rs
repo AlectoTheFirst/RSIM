@@ -7,6 +7,7 @@
 //! unknown AS, an inheritance gap, a listen range and a neighbour named by
 //! its interface are gaps.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
@@ -136,8 +137,8 @@ impl AfSettings {
 }
 
 /// The span of the lines `lines` of `file`.
-pub fn span(file: &str, lines: (u32, u32)) -> SourceSpan {
-    SourceSpan::new(file, lines.0, lines.1.max(lines.0))
+pub fn span(file: SourceFile<'_>, lines: (u32, u32)) -> SourceSpan {
+    file.span(lines.0, lines.1.max(lines.0))
 }
 
 /// The neighbour of a process from the config after the inheritance and the
@@ -148,7 +149,7 @@ pub fn neighbor(
     n: &Neighbour,
     asn: u32,
     af: &BTreeMap<Family, AfSettings>,
-    file: &str,
+    file: SourceFile<'_>,
 ) -> Result<Neighbor, String> {
     let address: IpAddr = match &n.peer {
         BgpPeer::Address(a) => *a,

@@ -1,0 +1,292 @@
+//! The file of a config for the spans of its lines, and the line map of a
+//! candidate config that replaces a section.
+
+use std::collections::BTreeMap;
+
+use rsim_core::SourceSpan;
+
+use crate::stanza::{Body, Stanza};
+
+/// The lines of a candidate config that the base config has too, each with
+/// its line in the base config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineMap {
+    /// The file of the base config.
+    pub file: String,
+    /// The lines of the stanzas with the same key and the same body.
+    pub lines: BTreeMap<u32, u32>,
+    /// The line of the key, and the last line with no child on it, of each
+    /// stanza with the same key and another body.
+    pub keys: BTreeMap<u32, u32>,
+}
+
+/// The file of a config. With a line map, the file is a candidate config.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceFile<'a> {
+    file: &'a str,
+    base: Option<&'a LineMap>,
+}
+
+impl<'a> SourceFile<'a> {
+    pub fn new(file: &'a str) -> Self {
+        Self { file, base: None }
+    }
+
+    /// The candidate config `file` with the line map to its base config.
+    pub fn patched(file: &'a str, base: Option<&'a LineMap>) -> Self {
+        Self { file, base }
+    }
+
+    pub fn file(&self) -> &'a str {
+        self.file
+    }
+
+    /// The span of the lines `first` to `last`. In a candidate config, a
+    /// range gives lines of the base config in 2 cases:
+    ///
+    /// - Each line is a line of [`LineMap::lines`], and their lines of the
+    ///   base config are consecutive.
+    /// - The range is one line of [`LineMap::keys`].
+    pub fn span(&self, first: u32, last: u32) -> SourceSpan {
+        let Some(m) = self.base else {
+            return SourceSpan::new(self.file, first, last);
+        };
+        if let Some(&start) = m.lines.get(&first)
+            && (first..=last).all(|n| m.lines.get(&n) == Some(&(start + (n - first))))
+        {
+            return SourceSpan::new(&m.file, start, start + (last - first));
+        }
+        match m.keys.get(&first) {
+            Some(&line) if first == last => SourceSpan::line(&m.file, line),
+            _ => SourceSpan::new(self.file, first, last),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for SourceFile<'a> {
+    fn from(file: &'a str) -> Self {
+        Self::new(file)
+    }
+}
+
+impl<'a> From<&'a String> for SourceFile<'a> {
+    fn from(file: &'a String) -> Self {
+        Self::new(file)
+    }
+}
+
+/// A stanza with the hash of its key and its body.
+struct Hashed<'a> {
+    stanza: &'a Stanza,
+    hash: blake3::Hash,
+    children: Vec<Hashed<'a>>,
+}
+
+fn hashed(s: &Stanza) -> Hashed<'_> {
+    let children: Vec<Hashed<'_>> = s.children().iter().map(hashed).collect();
+    let mut h = blake3::Hasher::new();
+    h.update(&(s.key.len() as u64).to_le_bytes());
+    h.update(s.key.as_bytes());
+    match &s.body {
+        Body::Object(_) => h.update(b"o"),
+        Body::Array(_) => h.update(b"a"),
+        Body::Scalar(text) => h.update(b"s").update(text.as_bytes()),
+    };
+    for c in &children {
+        h.update(c.hash.as_bytes());
+    }
+    Hashed {
+        stanza: s,
+        hash: h.finalize(),
+        children,
+    }
+}
+
+/// True if each stanza below `c` has the same offset from the first line of
+/// `c` as its stanza below `b`. The 2 stanzas have the same hash.
+fn aligned(c: &Hashed<'_>, b: &Hashed<'_>) -> bool {
+    let offset = |x: &Hashed<'_>, root: &Hashed<'_>| {
+        (
+            x.stanza.first_line - root.stanza.first_line,
+            x.stanza.last_line - root.stanza.first_line,
+        )
+    };
+    fn walk<'x>(x: &'x Hashed<'x>, out: &mut Vec<&'x Hashed<'x>>) {
+        out.push(x);
+        for c in &x.children {
+            walk(c, out);
+        }
+    }
+    let (mut cs, mut bs) = (Vec::new(), Vec::new());
+    walk(c, &mut cs);
+    walk(b, &mut bs);
+    cs.len() == bs.len()
+        && cs
+            .iter()
+            .zip(&bs)
+            .all(|(x, y)| offset(x, c) == offset(y, b))
+}
+
+/// Adds the lines of the stanza `c` of the candidate config and of its
+/// stanza `b` of the base config to `out`.
+///
+/// - 2 stanzas with the same hash give each line of the stanza as a line
+///   of [`LineMap::lines`].
+/// - 2 stanzas with the same kind of body and other hashes give the line of
+///   the key and the last line, when no child is on that line, as lines of
+///   [`LineMap::keys`], and the lines of their children.
+///
+/// The child `n` with a key of `c` goes with the child `n` with that key of
+/// `b`.
+fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut LineMap) {
+    let (cs, bs) = (c.stanza, b.stanza);
+    if c.hash == b.hash && aligned(c, b) {
+        for n in cs.first_line..=cs.last_line {
+            out.lines.insert(n, bs.first_line + (n - cs.first_line));
+        }
+        return;
+    }
+    if std::mem::discriminant(&cs.body) != std::mem::discriminant(&bs.body)
+        || matches!(cs.body, Body::Scalar(_))
+    {
+        return;
+    }
+    let head = |x: &Hashed<'_>| {
+        x.children
+            .first()
+            .is_none_or(|k| k.stanza.first_line > x.stanza.first_line)
+    };
+    let tail = |x: &Hashed<'_>| {
+        x.children
+            .last()
+            .is_none_or(|k| k.stanza.last_line < x.stanza.last_line)
+    };
+    if head(c) && head(b) {
+        out.keys.insert(cs.first_line, bs.first_line);
+    }
+    if tail(c) && tail(b) && cs.last_line > cs.first_line && bs.last_line > bs.first_line {
+        out.keys.insert(cs.last_line, bs.last_line);
+    }
+    let mut of_key: BTreeMap<&str, Vec<&Hashed<'_>>> = BTreeMap::new();
+    for k in &b.children {
+        of_key.entry(k.stanza.key.as_str()).or_default().push(k);
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for k in &c.children {
+        let n = seen.entry(k.stanza.key.as_str()).or_default();
+        if let Some(far) = of_key.get(k.stanza.key.as_str()).and_then(|v| v.get(*n)) {
+            pair(k, far, out);
+        }
+        *n += 1;
+    }
+}
+
+/// The line map of the candidate config with the root `candidate` to the
+/// base config `file` with the root `base`.
+pub fn line_map(file: &str, base: &Stanza, candidate: &Stanza) -> LineMap {
+    let mut out = LineMap {
+        file: file.to_string(),
+        ..LineMap::default()
+    };
+    pair(&hashed(candidate), &hashed(base), &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stanza::{read_indented, read_json};
+
+    fn text_map(base: &str, candidate: &str) -> LineMap {
+        line_map(
+            "r1/config",
+            &read_indented(base).root,
+            &read_indented(candidate).root,
+        )
+    }
+
+    fn map(pairs: &[(u32, u32)]) -> BTreeMap<u32, u32> {
+        pairs.iter().copied().collect()
+    }
+
+    const LAYER: &str = "layer 1: replace-section r1/config";
+
+    #[test]
+    fn a_line_at_the_top_moves_each_stanza_and_a_changed_child_keeps_its_siblings() {
+        let base = "hostname r1\n!\ninterface eth1\n description a\n mtu 1500\n!\ninterface eth2\n description b\n";
+        let candidate = "banner x\nhostname r1\n!\ninterface eth1\n description a\n mtu 9000\n!\ninterface eth2\n description b\n";
+        let m = text_map(base, candidate);
+        assert_eq!(m.lines, map(&[(2, 1), (5, 4), (8, 7), (9, 8)]));
+        assert_eq!(m.keys, map(&[(4, 3)]));
+        let s = SourceFile::patched(LAYER, Some(&m));
+        // An unchanged stanza has the lines of the base config.
+        assert_eq!(s.span(8, 9), SourceSpan::new("r1/config", 7, 8));
+        assert_eq!(s.span(5, 5), SourceSpan::new("r1/config", 4, 4));
+        // The key line of a stanza with a changed child has its line of the
+        // base config.
+        assert_eq!(s.span(4, 4), SourceSpan::new("r1/config", 3, 3));
+        // A new line, a changed line and a stanza with a changed child have
+        // the lines of the candidate config.
+        assert_eq!(s.span(1, 1), SourceSpan::new(LAYER, 1, 1));
+        assert_eq!(s.span(6, 6), SourceSpan::new(LAYER, 6, 6));
+        assert_eq!(s.span(4, 6), SourceSpan::new(LAYER, 4, 6));
+        assert_eq!(s.span(4, 5), SourceSpan::new(LAYER, 4, 5));
+    }
+
+    #[test]
+    fn a_stanza_with_no_last_line_of_the_base_has_the_lines_of_the_candidate() {
+        let base = "interface eth1\n description a\n mtu 1500\ninterface eth2\n";
+        let candidate = "interface eth1\n description a\ninterface eth2\n";
+        let m = text_map(base, candidate);
+        assert_eq!(m.lines, map(&[(2, 2), (3, 4)]));
+        assert_eq!(m.keys, map(&[(1, 1)]));
+        let s = SourceFile::patched(LAYER, Some(&m));
+        assert_eq!(s.span(1, 2), SourceSpan::new(LAYER, 1, 2));
+        assert_eq!(s.span(2, 2), SourceSpan::new("r1/config", 2, 2));
+        assert_eq!(s.span(3, 3), SourceSpan::new("r1/config", 4, 4));
+        // 2 stanzas that are not consecutive in the base config.
+        assert_eq!(s.span(2, 3), SourceSpan::new(LAYER, 2, 3));
+    }
+
+    #[test]
+    fn the_second_stanza_with_a_key_goes_with_the_second_stanza_of_the_base() {
+        let base = "route-map A permit 10\n match x\nroute-map A permit 10\n match y\n";
+        let candidate = "route-map A permit 10\n match x\nroute-map A permit 10\n match z\n";
+        let m = text_map(base, candidate);
+        assert_eq!(m.lines, map(&[(1, 1), (2, 2)]));
+        assert_eq!(m.keys, map(&[(3, 3)]));
+    }
+
+    #[test]
+    fn a_comment_that_moves_inside_a_stanza_gives_the_lines_of_its_stanzas_only() {
+        let base = "interface eth1\n description a\n !\n mtu 1500\n";
+        let candidate = "interface eth1\n !\n description a\n mtu 1500\n";
+        let m = text_map(base, candidate);
+        assert_eq!(m.lines, map(&[(3, 2), (4, 4)]));
+        assert_eq!(m.keys, map(&[(1, 1)]));
+    }
+
+    #[test]
+    fn a_json_member_that_changes_keeps_the_other_members_and_the_braces() {
+        let base = br#"{"a":{"x":"1","y":"2"},"b":"3"}"#;
+        let candidate = br#"{"a":{"x":"1","y":"9"},"b":"3","c":"4"}"#;
+        let m = line_map(
+            "r1/config",
+            &read_json(base).unwrap().root,
+            &read_json(candidate).unwrap().root,
+        );
+        // Lines of the candidate: 1 `{`, 2 `"a": {`, 3 x, 4 y, 5 `}`, 6 b,
+        // 7 c, 8 `}`. The base has no line 7.
+        assert_eq!(m.lines, map(&[(3, 3), (6, 6)]));
+        assert_eq!(m.keys, map(&[(1, 1), (2, 2), (5, 5), (8, 7)]));
+        let s = SourceFile::patched(LAYER, Some(&m));
+        assert_eq!(s.span(2, 5), SourceSpan::new(LAYER, 2, 5));
+    }
+
+    #[test]
+    fn a_source_with_no_line_map_gives_its_own_lines() {
+        let s = SourceFile::new("r1/config");
+        assert_eq!(s.span(3, 4), SourceSpan::new("r1/config", 3, 4));
+        assert_eq!(SourceFile::from("r1/config").file(), "r1/config");
+    }
+}
