@@ -860,13 +860,9 @@ fn forward_pass_records_per_component_cycle_witness() {
         s.device = format!("a_{}", s.device);
     }
     let mut comp1 = spp_lab(&bad);
-    let p_b = "198.51.100.0/24";
     for p in &mut comp1.input.processes {
         p.device = format!("b_{}", p.device);
         p.options.network_import_check = Some(false);
-        for n in &mut p.networks {
-            n.key = key(p_b);
-        }
     }
     for s in &mut comp1.input.sessions {
         s.a.device = format!("b_{}", s.a.device);
@@ -874,7 +870,6 @@ fn forward_pass_records_per_component_cycle_witness() {
     }
     for s in &mut comp1.input.seeds {
         s.device = format!("b_{}", s.device);
-        s.key = key(p_b);
     }
     lab.input.processes.extend(comp0.input.processes);
     lab.input.processes.extend(comp1.input.processes);
@@ -882,11 +877,6 @@ fn forward_pass_records_per_component_cycle_witness() {
     lab.input.sessions.extend(comp1.input.sessions);
     lab.input.seeds.extend(comp0.input.seeds);
     lab.input.seeds.extend(comp1.input.seeds);
-    lab.proc("b_n0").networks.push(rsim_routing::bgp::Network {
-        key: key("10.0.0.0/8"),
-        policy: None,
-        spans: Vec::new(),
-    });
     let r = lab.run();
     let Convergence::NoConvergence { cycle } = only_group(&r) else {
         panic!("expected NoConvergence: {:?}", r.groups);

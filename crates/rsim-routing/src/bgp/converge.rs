@@ -432,18 +432,19 @@ fn forward(
     parts: &[Vec<usize>],
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
-) -> (Vec<PartCycle>, usize) {
+) -> (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>) {
     let n = g.vars.len();
     if parts.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, Vec::new());
     }
     if parts.len() == 1 {
-        let (cycle, rounds) = forward_full(g, gi, readers, events);
-        return (vec![cycle], rounds);
+        let (cycle, rounds, fp) = forward_full(g, gi, readers, events);
+        return (vec![cycle], rounds, vec![fp]);
     }
     let mut max_rounds = 0usize;
     let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
     let mut cycles: Vec<PartCycle> = vec![None; parts.len()];
+    let mut fixed_states: Vec<Option<Vec<BestPath>>> = vec![None; parts.len()];
     let mut pos_of = vec![usize::MAX; n];
     for (pi, part) in parts.iter().enumerate() {
         let m = part.len();
@@ -513,7 +514,9 @@ fn forward(
             lam = 1;
         }
         max_rounds = max_rounds.max(rounds);
-        if lam > 1 {
+        if lam == 1 {
+            fixed_states[pi] = Some(hare);
+        } else if lam > 1 {
             let mut t = x0.clone();
             let mut h = x0;
             for _ in 0..lam {
@@ -544,7 +547,7 @@ fn forward(
             changed: changed.into_iter().collect(),
         });
     }
-    (cycles, max_rounds)
+    (cycles, max_rounds, fixed_states)
 }
 
 fn forward_full(
@@ -552,7 +555,7 @@ fn forward_full(
     gi: usize,
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
-) -> (PartCycle, usize) {
+) -> (PartCycle, usize, Option<Vec<BestPath>>) {
     let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
     let init_dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
@@ -597,7 +600,7 @@ fn forward_full(
         lam += 1;
     }
     if same || lam == 1 {
-        return (None, rounds);
+        return (None, rounds, Some(hare));
     }
     let mut t = x0.clone();
     let mut h = x0;
@@ -616,7 +619,7 @@ fn forward_full(
         states.push(t);
         t = next;
     }
-    (Some((mu, states)), rounds)
+    (Some((mu, states)), rounds, None)
 }
 
 /// Each combination of one value of each list.
@@ -1772,7 +1775,7 @@ fn run_group(
     let n = g.vars.len();
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
-    let (cycles, rounds) = forward(&g, gi, &parts, &readers, events);
+    let (cycles, rounds, fixed_states) = forward(&g, gi, &parts, &readers, events);
     let dom = domains(&g, &readers);
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
@@ -1780,7 +1783,7 @@ fn run_group(
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
     let mut wheel = None;
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
-    for part in &parts {
+    for (pi, part) in parts.iter().enumerate() {
         let check = strict(&g, &dom, part);
         let checked = check.is_ok();
         searched.push(Searching {
@@ -1797,15 +1800,15 @@ fn run_group(
         });
         if !checked {
             let e = searched.last_mut().expect("just pushed");
-            if !part
+            let has_obs = part
                 .iter()
-                .any(|&v| g.net.observed.contains_key(&g.vars[v]))
-            {
-                e.unconfirmed = Some("no variable has a collected selection".to_string());
-                continue;
-            }
-            let check = collected_pass(&g, part)
-                .and_then(|state| confirmed(&g, part, &state).map(|()| state));
+                .any(|&v| g.net.observed.contains_key(&g.vars[v]));
+            let check = if !has_obs && let Some(fp) = &fixed_states[pi] {
+                confirmed(&g, part, fp).map(|()| fp.clone())
+            } else {
+                collected_pass(&g, part)
+                    .and_then(|state| confirmed(&g, part, &state).map(|()| state))
+            };
             match check {
                 Ok(state) => {
                     for (idx, &v) in part.iter().enumerate() {
