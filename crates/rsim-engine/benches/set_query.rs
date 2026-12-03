@@ -92,7 +92,7 @@ fn wide_flood(ports: u8) -> Twin {
             device: sw.name.as_str().into(),
             interface: InterfaceId::new(&pname),
             kind: AttachmentKind::Client,
-            host: host.into(),
+            host,
             provenance: vec![span.clone()],
         });
     }

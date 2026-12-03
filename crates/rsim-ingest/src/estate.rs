@@ -2464,7 +2464,7 @@ fn mark_oscillating(
     };
     for facts in peers.values() {
         for fact in facts {
-            if let crate::links::BgpFar::Device { device, vrf, .. } = &fact.far {
+            if let Some(crate::links::BgpFar::Device { device, vrf, .. }) = &fact.far {
                 connect(
                     (fact.device.clone(), fact.vrf.clone()),
                     (device.clone(), vrf.clone()),

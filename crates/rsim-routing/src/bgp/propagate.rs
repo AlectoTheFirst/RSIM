@@ -472,15 +472,10 @@ pub(crate) struct Net<'a> {
     pub leaks: Vec<LeakLink>,
     /// Indices into `leaks` where `leak.to == i`, per process `i`.
     pub leaks_in: Vec<Vec<usize>>,
-    /// Indices into `leaks` where `leak.from == i`, per process `i`.
-    pub leaks_out: Vec<Vec<usize>>,
     /// The installed route of each process and prefix.
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
     /// Prefixes of `igp_routes` per process `i`.
     pub igp_prefixes: Vec<Vec<rsim_core::Prefix>>,
-    /// The component over the sessions of each process that holds the EVPN
-    /// IP prefix keys, `None` for another process.
-    pub evpn: Vec<Option<usize>>,
     /// Process indices in each EVPN component, in ascending order.
     pub evpn_components: BTreeMap<usize, Vec<usize>>,
     /// All process indices with `evpn[i].is_some()`, in ascending order.
@@ -594,8 +589,8 @@ impl<'a> Net<'a> {
                     }
                 }
                 if !p.targets.export.is_empty() {
-                    for j in dev_start..dev_end {
-                        if i != j && !p.targets.export.is_disjoint(&procs[j].targets.import) {
+                    for (j, q) in procs.iter().enumerate().take(dev_end).skip(dev_start) {
+                        if i != j && !p.targets.export.is_disjoint(&q.targets.import) {
                             leaks.insert(LeakLink {
                                 from: i,
                                 to: j,
@@ -776,10 +771,8 @@ impl<'a> Net<'a> {
             has_seed,
             leaks,
             leaks_in,
-            leaks_out,
             igp_routes,
             igp_prefixes,
-            evpn,
             evpn_components,
             evpn_procs,
             rd_component,
