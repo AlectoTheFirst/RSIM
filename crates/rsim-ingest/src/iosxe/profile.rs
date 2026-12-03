@@ -4,6 +4,8 @@ use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
 use crate::nxos::names::Types;
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
+use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 
 /// The VRF of an interface with no `vrf forwarding` line, and of the global
@@ -274,3 +276,64 @@ pub const MERGE: MergeRules = MergeRules {
         "no ip proxy-arp",
     ],
 };
+
+/// The impact domains of the stanzas of IOS-XE.
+pub const IMPACT: &ImpactTable = &[
+    ("router bgp ..", &[Bgp]),
+    ("router ospf ..", &[Igp]),
+    ("router ospfv3 ..", &[Igp]),
+    ("interface */ip ospf ..", &[Igp]),
+    ("interface */ospfv3 ..", &[Igp]),
+    ("route-map ..", &[ForwardingOnly, Igp, Bgp]),
+    ("ip prefix-list ..", &[Igp, Bgp]),
+    ("ipv6 prefix-list ..", &[Igp, Bgp]),
+    ("ip community-list ..", &[Bgp]),
+    ("ip as-path access-list ..", &[Bgp]),
+    ("ip access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("interface */ip access-group ..", &[Filter]),
+    ("interface */ipv6 traffic-filter ..", &[Filter]),
+    ("interface */zone-member ..", &[Filter]),
+    ("zone security ..", &[Filter]),
+    ("zone-pair ..", &[Filter]),
+    ("class-map ..", &[Filter, ForwardingOnly]),
+    ("policy-map ..", &[Filter, ForwardingOnly]),
+    ("ip nat ..", &[ForwardingOnly]),
+    ("interface */ip nat ..", &[ForwardingOnly]),
+    ("vlan ..", &[L2Topology]),
+    ("interface */switchport ..", &[L2Topology]),
+    ("spanning-tree ..", &[L2Topology]),
+    ("interface */spanning-tree ..", &[L2Topology]),
+    ("interface */channel-group ..", &[L2Topology]),
+    (
+        "interface */no switchport",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
+    ("interface */mtu ..", &[LinkAttributes]),
+    ("interface */ip mtu ..", &[LinkAttributes]),
+    ("interface */speed ..", &[LinkAttributes]),
+    ("interface */duplex ..", &[LinkAttributes]),
+    ("interface */bandwidth ..", &[LinkAttributes]),
+    ("interface */ip address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */no ip address", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */vrf forwarding ..", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interface */shutdown",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    ("ip route ..", &[ForwardingOnly, Igp, Bgp]),
+    ("ipv6 route ..", &[ForwardingOnly, Igp, Bgp]),
+    ("vrf definition ..", &[ForwardingOnly, Igp, Bgp]),
+    ("hostname ..", &[]),
+    ("banner ..", &[]),
+    ("logging ..", &[]),
+    ("ntp ..", &[]),
+    ("snmp-server ..", &[]),
+    ("username ..", &[]),
+    ("line ..", &[]),
+    ("aaa ..", &[]),
+    ("clock ..", &[]),
+    ("interface */description ..", &[]),
+];

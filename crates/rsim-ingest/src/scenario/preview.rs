@@ -1,0 +1,270 @@
+//! The preview of a layer: the stanzas that it adds, changes and removes,
+//! the unhandled lines that it adds, and its impact domains.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::coverage::matches;
+use crate::source::{Hashed, hashed};
+use crate::stanza::{Body, Stanza};
+
+/// A part of the twin that a layer can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ImpactDomain {
+    /// The forwarding functions of the device: NAT, policy routing and the
+    /// routes of its own config.
+    ForwardingOnly,
+    /// The packet filters and their attachment.
+    Filter,
+    /// The VLANs, the switch ports, the port channels and the segments.
+    L2Topology,
+    /// The inputs of OSPF.
+    Igp,
+    /// The inputs of BGP.
+    Bgp,
+    /// The MTU, the speed and the bandwidth of a link.
+    LinkAttributes,
+}
+
+impl ImpactDomain {
+    pub const ALL: [ImpactDomain; 6] = [
+        ImpactDomain::ForwardingOnly,
+        ImpactDomain::Filter,
+        ImpactDomain::L2Topology,
+        ImpactDomain::Igp,
+        ImpactDomain::Bgp,
+        ImpactDomain::LinkAttributes,
+    ];
+
+    /// The name of the domain in a preview.
+    pub fn name(self) -> &'static str {
+        match self {
+            ImpactDomain::ForwardingOnly => "forwarding_only",
+            ImpactDomain::Filter => "filter",
+            ImpactDomain::L2Topology => "l2_topology",
+            ImpactDomain::Igp => "igp",
+            ImpactDomain::Bgp => "bgp",
+            ImpactDomain::LinkAttributes => "link_attributes",
+        }
+    }
+}
+
+/// The impact domains of the stanzas of a vendor, by a path of
+/// [`crate::coverage::Entry`]. A path covers its stanza and each stanza
+/// below it. The path with the most segments that matches a stanza decides,
+/// and a stanza with no path has each domain.
+pub type ImpactTable = [(&'static str, &'static [ImpactDomain])];
+
+/// The impact domains of the stanza at `path`.
+pub fn domains(table: &ImpactTable, path: &[String]) -> BTreeSet<ImpactDomain> {
+    table
+        .iter()
+        .filter_map(|(p, d)| {
+            let segments: Vec<&str> = p.split('/').collect();
+            (segments.len() <= path.len() && segments.iter().zip(path).all(|(s, k)| matches(s, k)))
+                .then_some((segments.len(), *d))
+        })
+        .max_by_key(|(n, _)| *n)
+        .map_or_else(
+            || ImpactDomain::ALL.into_iter().collect(),
+            |(_, d)| d.iter().copied().collect(),
+        )
+}
+
+/// An unhandled line of the config of a device after a layer.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnhandledLine {
+    /// The first line of the stanza in the config of the scenario.
+    pub line: u32,
+    /// The path of the stanza in the coverage report.
+    pub path: String,
+}
+
+/// The preview of one layer of a scenario.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    /// The position of the layer in the scenario, from 1.
+    pub layer: usize,
+    pub device: String,
+    /// The paths of the stanzas that the config before the layer does not
+    /// have. A path holds the key of each level, through the mask of the
+    /// vendor.
+    pub stanzas_added: Vec<Vec<String>>,
+    /// The paths of the stanzas with an added, a removed or a changed
+    /// stanza directly below them, and of the changed values of a JSON
+    /// config.
+    pub stanzas_modified: Vec<Vec<String>>,
+    /// The paths of the stanzas that the config after the layer does not
+    /// have.
+    pub stanzas_removed: Vec<Vec<String>>,
+    /// The unhandled stanzas of the config of the scenario with a line that
+    /// the layer changed last.
+    pub unhandled_lines: Vec<UnhandledLine>,
+    pub impact_domains: BTreeSet<ImpactDomain>,
+}
+
+/// The difference of 2 configs of a device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    pub added: Vec<Vec<String>>,
+    pub modified: Vec<Vec<String>>,
+    pub removed: Vec<Vec<String>>,
+    /// The paths of the added and the removed stanzas with no stanza below
+    /// them, and of the changed values.
+    pub leaves: Vec<Vec<String>>,
+}
+
+fn leaves(s: &Stanza, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    path.push(s.key.clone());
+    if s.children().is_empty() {
+        out.push(path.clone());
+    }
+    for c in s.children() {
+        leaves(c, path, out);
+    }
+    path.pop();
+}
+
+/// Adds the difference of the stanza `a` after the layer and its stanza
+/// `b` before the layer, which have other hashes. The child `n` with a key
+/// of `a` goes with the child `n` with that key of `b`.
+fn walk(a: &Hashed<'_>, b: &Hashed<'_>, path: &mut Vec<String>, out: &mut Diff) {
+    let mut of_key: BTreeMap<&str, Vec<&Hashed<'_>>> = BTreeMap::new();
+    for k in &b.children {
+        of_key.entry(k.stanza.key.as_str()).or_default().push(k);
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut direct = false;
+    for k in &a.children {
+        let n = seen.entry(k.stanza.key.as_str()).or_default();
+        let far = of_key.get(k.stanza.key.as_str()).and_then(|v| v.get(*n));
+        *n += 1;
+        match far {
+            Some(far) if far.hash == k.hash => {}
+            Some(far) => {
+                path.push(k.stanza.key.clone());
+                let scalar = |x: &Hashed<'_>| matches!(x.stanza.body, Body::Scalar(_));
+                if scalar(k) || scalar(far) {
+                    out.modified.push(path.clone());
+                    out.leaves.push(path.clone());
+                } else {
+                    walk(k, far, path, out);
+                }
+                path.pop();
+            }
+            None => {
+                direct = true;
+                path.push(k.stanza.key.clone());
+                out.added.push(path.clone());
+                path.pop();
+                leaves(k.stanza, path, &mut out.leaves);
+            }
+        }
+    }
+    for (key, list) in &of_key {
+        for k in list.iter().skip(seen.get(key).copied().unwrap_or(0)) {
+            direct = true;
+            path.push(k.stanza.key.clone());
+            out.removed.push(path.clone());
+            path.pop();
+            leaves(k.stanza, path, &mut out.leaves);
+        }
+    }
+    if direct && !path.is_empty() {
+        out.modified.push(path.clone());
+    }
+}
+
+/// The difference of the config with the root `after` to the config with
+/// the root `before`.
+pub fn diff(before: &Stanza, after: &Stanza) -> Diff {
+    let mut out = Diff::default();
+    let (a, b) = (hashed(after), hashed(before));
+    if a.hash != b.hash {
+        walk(&a, &b, &mut Vec::new(), &mut out);
+    }
+    out.added.sort();
+    out.modified.sort();
+    out.removed.sort();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stanza::{read_indented, read_json};
+
+    fn paths(v: &[Vec<String>]) -> Vec<String> {
+        v.iter().map(|p| p.join("/")).collect()
+    }
+
+    #[test]
+    fn the_difference_of_2_text_configs_has_the_lines_and_the_stanza_above_them() {
+        let before = "interface eth1\n mtu 1500\n no shutdown\ninterface eth2\n mtu 1500\n";
+        let after = "interface eth1\n mtu 9000\n no shutdown\ninterface eth3\n mtu 1500\n";
+        let d = diff(&read_indented(before).root, &read_indented(after).root);
+        assert_eq!(
+            paths(&d.added),
+            ["interface eth1/mtu 9000", "interface eth3"]
+        );
+        assert_eq!(
+            paths(&d.removed),
+            ["interface eth1/mtu 1500", "interface eth2"]
+        );
+        assert_eq!(paths(&d.modified), ["interface eth1"]);
+        assert_eq!(
+            paths(&d.leaves),
+            [
+                "interface eth1/mtu 9000",
+                "interface eth1/mtu 1500",
+                "interface eth3/mtu 1500",
+                "interface eth2/mtu 1500"
+            ]
+        );
+        let same = diff(&read_indented(before).root, &read_indented(before).root);
+        assert_eq!(same, Diff::default());
+    }
+
+    #[test]
+    fn the_difference_of_2_json_configs_has_the_changed_value() {
+        let before = br#"{"a":{"x":"1","y":"2"},"b":"3"}"#;
+        let after = br#"{"a":{"x":"1","y":"9","z":{"q":"1"}}}"#;
+        let d = diff(
+            &read_json(before).unwrap().root,
+            &read_json(after).unwrap().root,
+        );
+        assert_eq!(paths(&d.added), ["a/z"]);
+        assert_eq!(paths(&d.modified), ["a", "a/y"]);
+        assert_eq!(paths(&d.removed), ["b"]);
+        assert_eq!(paths(&d.leaves), ["a/y", "a/z/q", "b"]);
+    }
+
+    #[test]
+    fn the_path_with_the_most_segments_gives_the_domains_and_no_path_gives_each_domain() {
+        use ImpactDomain::*;
+        let table: &ImpactTable = &[
+            ("interface */description ..", &[]),
+            ("interface */ip access-group ..", &[Filter]),
+            ("router bgp ..", &[Bgp]),
+            ("router bgp ../neighbor */description ..", &[]),
+        ];
+        let of = |path: &[&str]| {
+            let path: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+            domains(table, &path).into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(of(&["interface eth1", "ip access-group A in"]), [Filter]);
+        assert_eq!(of(&["interface eth1", "description x"]), []);
+        assert_eq!(
+            of(&["router bgp 64500", "neighbor 192.0.2.1", "remote-as 1"]),
+            [Bgp]
+        );
+        assert_eq!(
+            of(&["router bgp 64500", "neighbor 192.0.2.1", "description x"]),
+            []
+        );
+        assert_eq!(
+            of(&["interface eth1", "service-policy input X"]),
+            ImpactDomain::ALL
+        );
+        assert_eq!(of(&["interface eth1"]), ImpactDomain::ALL);
+    }
+}

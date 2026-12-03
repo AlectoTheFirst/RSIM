@@ -192,6 +192,9 @@ pub struct Coverage {
     /// lines of each. A path has `*` in place of each key that a `*` of the
     /// table matches.
     pub unhandled: BTreeMap<String, (u32, u32)>,
+    /// The first line, the last line and the path of each unhandled stanza,
+    /// in the order of the document.
+    pub at: Vec<(u32, u32, String)>,
 }
 
 impl Coverage {
@@ -240,6 +243,7 @@ fn walk<'a>(
     let state = table.state(path);
     if state == State::Unhandled && !inside_unhandled {
         let pattern = generalize(path, table);
+        cov.at.push((s.first_line, s.last_line, pattern.clone()));
         let e = cov.unhandled.entry(pattern).or_default();
         e.0 += 1;
         e.1 += s.last_line - s.first_line + 1;

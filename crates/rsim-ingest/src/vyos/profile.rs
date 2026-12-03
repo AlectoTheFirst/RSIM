@@ -1,5 +1,7 @@
 //! The vendor behaviour profile of VyOS.
 
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
+use crate::scenario::ImpactTable;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
@@ -85,3 +87,33 @@ pub const MODEL_LINE: &str = "Hardware model:";
 /// The label of the serial line of `show version`. The serial is the rest
 /// of that line only.
 pub const SERIAL_LINE: &str = "Hardware S/N:";
+
+/// The impact domains of the stanzas of a VyOS config.
+pub const IMPACT: &ImpactTable = &[
+    ("firewall", &[Filter]),
+    ("nat", &[ForwardingOnly]),
+    ("nat66", &[ForwardingOnly]),
+    ("policy", &[ForwardingOnly, Igp, Bgp]),
+    ("protocols/bgp", &[Bgp]),
+    ("protocols/ospf", &[Igp]),
+    ("protocols/ospfv3", &[Igp]),
+    ("protocols/static", &[ForwardingOnly, Igp, Bgp]),
+    ("interfaces/bridge", &[L2Topology, ForwardingOnly, Igp, Bgp]),
+    ("interfaces/*/*/address", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interfaces/*/*/disable",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    ("interfaces/*/*/vrf", &[ForwardingOnly, Igp, Bgp]),
+    ("interfaces/*/*/mtu", &[LinkAttributes]),
+    ("interfaces/*/*/description", &[]),
+    ("interfaces/*/*/vif/*/address", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interfaces/*/*/vif/*/disable",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    ("interfaces/*/*/vif/*/vrf", &[ForwardingOnly, Igp, Bgp]),
+    ("interfaces/*/*/vif/*/mtu", &[LinkAttributes]),
+    ("interfaces/*/*/vif/*/description", &[]),
+    ("system", &[]),
+];

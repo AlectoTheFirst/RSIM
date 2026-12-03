@@ -91,13 +91,13 @@ impl<'a> From<&'a String> for SourceFile<'a> {
 }
 
 /// A stanza with the hash of its key and its body.
-struct Hashed<'a> {
-    stanza: &'a Stanza,
-    hash: blake3::Hash,
-    children: Vec<Hashed<'a>>,
+pub(crate) struct Hashed<'a> {
+    pub(crate) stanza: &'a Stanza,
+    pub(crate) hash: blake3::Hash,
+    pub(crate) children: Vec<Hashed<'a>>,
 }
 
-fn hashed(s: &Stanza) -> Hashed<'_> {
+pub(crate) fn hashed(s: &Stanza) -> Hashed<'_> {
     let children: Vec<Hashed<'_>> = s.children().iter().map(hashed).collect();
     let mut h = blake3::Hasher::new();
     h.update(&(s.key.len() as u64).to_le_bytes());

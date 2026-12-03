@@ -19,6 +19,7 @@ use crate::links::{BgpPeerFact, PortAddress, Summary};
 use crate::ospf::inputs as ospf_inputs;
 use crate::route_tables::RouteTables;
 use crate::scenario::patch;
+use crate::scenario::preview::{self, ImpactTable, Preview, UnhandledLine};
 use crate::scenario::{
     Adjacency, BaseVrf, DeviceScenario, Layer, Pass, SourcePatch, StateOp, is_down,
 };
@@ -59,6 +60,9 @@ pub struct Estate {
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
+    /// The preview of each source layer of a scenario, in the order of the
+    /// layers.
+    pub previews: Vec<Preview>,
     /// The tables of each VRF with a guard of each device, in the base of a
     /// scenario; empty for a snapshot twin.
     pub base: BTreeMap<String, BTreeMap<String, BaseVrf>>,
@@ -597,6 +601,7 @@ pub fn assemble_scenario(
     let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &Patches::new());
     let mut patches = Patches::new();
     let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
+    let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
     for (n, l) in layers.iter().enumerate() {
         let Layer::Source(patch) = l else {
             continue;
@@ -677,6 +682,31 @@ pub fn assemble_scenario(
         let roots: Vec<&Stanza> = docs.iter().map(|d| &d.root).collect();
         let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
         let last = files.last().expect("a stack has a layer").clone();
+        for (i, (n, _)) in stack.layers.iter().enumerate() {
+            let d = preview::diff(roots[i], roots[i + 1]);
+            let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
+                paths
+                    .iter()
+                    .map(|p| p.iter().map(|k| (stack.mask)(k)).collect())
+                    .collect()
+            };
+            previews.insert(
+                *n,
+                Preview {
+                    layer: n + 1,
+                    device: device.clone(),
+                    stanzas_added: masked(&d.added),
+                    stanzas_modified: masked(&d.modified),
+                    stanzas_removed: masked(&d.removed),
+                    unhandled_lines: Vec::new(),
+                    impact_domains: d
+                        .leaves
+                        .iter()
+                        .flat_map(|p| preview::domains(stack.impact, p))
+                        .collect(),
+                },
+            );
+        }
         patches.insert(
             device.clone(),
             crate::source::stacked_map(&stack.file, files, &roots),
@@ -770,11 +800,25 @@ pub fn assemble_scenario(
     }
     e.guard = base.guard;
     e.ospf_guard = base.ospf_guard;
+    for (device, stack) in &stacks {
+        let (Some(map), Some(cov)) = (patches.get(device), e.coverage.get(device)) else {
+            continue;
+        };
+        for (first, last, path) in &cov.at {
+            let owner = (*first..=*last).filter_map(|n| map.owner.get(&n)).max();
+            let layer = owner.and_then(|i| stack.layers.get(*i));
+            if let Some(p) = layer.and_then(|(n, _)| previews.get_mut(n)) {
+                p.unhandled_lines.push(UnhandledLine {
+                    line: *first,
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+    e.previews = previews.into_values().collect();
     Ok(e)
 }
 
-/// Refuses a layer on a device that is not in the twin or whose vendor has
-/// no route calculation.
 /// The config and the file of the config of the input of `device`, of a
 /// vendor with source layers.
 fn config_of<'a>(i: &'a mut Input, device: &str) -> Option<(&'a mut Vec<u8>, &'a mut String)> {
@@ -801,6 +845,9 @@ struct Stack {
     /// The reader and the merge rules of an indented config. A JSON config
     /// has none.
     rules: Option<(patch::Reader, &'static patch::MergeRules)>,
+    /// The mask of a key of the config.
+    mask: fn(&str) -> String,
+    impact: &'static ImpactTable,
     /// The file of the base config.
     file: String,
     /// The base config, then the config after each layer.
@@ -814,15 +861,24 @@ struct Stack {
 impl Stack {
     /// The stack of the input of `device`, with its base config.
     fn of(i: &Input, device: &str) -> Option<Stack> {
-        let (format, rules, config, file) = match i {
+        let (format, rules, mask, impact, config, file) = match i {
             Input::Vyos {
                 name, config, file, ..
-            } if name == device => (Format::Json, None, config, file),
+            } if name == device => (
+                Format::Json,
+                None,
+                str::to_string as fn(&str) -> String,
+                vyos::profile::IMPACT,
+                config,
+                file,
+            ),
             Input::Nxos {
                 name, config, file, ..
             } if name == device => (
                 Format::Text,
                 Some((nxos::read_text as patch::Reader, &nxos::profile::MERGE)),
+                nxos::mask as fn(&str) -> String,
+                nxos::profile::IMPACT,
                 config,
                 file,
             ),
@@ -831,6 +887,8 @@ impl Stack {
             } if name == device => (
                 Format::Text,
                 Some((iosxr::read_text as patch::Reader, &iosxr::profile::MERGE)),
+                iosxr::mask as fn(&str) -> String,
+                iosxr::profile::IMPACT,
                 config,
                 file,
             ),
@@ -839,6 +897,8 @@ impl Stack {
             } if name == device => (
                 Format::Text,
                 Some((iosxe::read_text as patch::Reader, &iosxe::profile::MERGE)),
+                iosxe::mask as fn(&str) -> String,
+                iosxe::profile::IMPACT,
                 config,
                 file,
             ),
@@ -847,6 +907,8 @@ impl Stack {
         Some(Stack {
             format,
             rules,
+            mask,
+            impact,
             file: file.clone(),
             texts: vec![config.clone()],
             layers: Vec::new(),
@@ -862,6 +924,8 @@ impl Stack {
     }
 }
 
+/// Refuses a layer on a device that is not in the twin or whose vendor has
+/// no route calculation.
 fn vendor_of(base: &Estate, l: &Layer, d: &str) -> Result<(), String> {
     match base.vendors.get(d) {
         None => Err(format!("{l}: no device {d} in the twin")),
@@ -1011,6 +1075,7 @@ fn assemble_pass(
     let mut e = Estate {
         builder: TwinBuilder::new(),
         coverage: BTreeMap::new(),
+        previews: Vec::new(),
         unread: BTreeMap::new(),
         notes: BTreeMap::new(),
         bgp: BTreeMap::new(),

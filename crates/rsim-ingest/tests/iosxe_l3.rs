@@ -1247,6 +1247,73 @@ fn a_merged_snippet_and_a_patch_change_the_path_and_each_has_its_own_spans() {
 }
 
 #[test]
+fn the_preview_of_each_layer_has_its_stanzas_its_unhandled_lines_and_its_domains() {
+    use rsim_ingest::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp};
+    let layers = [
+        merge(
+            "ip access-list extended WAN2-IN\n 10 permit tcp any host 203.0.113.20 eq 22\n no 20\n",
+        ),
+        Layer::parse("link-down edge1:GigabitEthernet0/0/5").unwrap(),
+        merge(
+            "interface GigabitEthernet0/0/5\n description office users 2\n zone-member security OUTSIDE\n",
+        ),
+    ];
+    let e = layered(&BTreeMap::new(), &layers).unwrap();
+    let keys = |v: &[Vec<String>]| -> Vec<String> { v.iter().map(|p| p.join(" | ")).collect() };
+    assert_eq!(e.previews.len(), 2);
+    let acl = &e.previews[0];
+    assert_eq!((acl.layer, acl.device.as_str()), (1, "edge1"));
+    assert_eq!(
+        keys(&acl.stanzas_added),
+        ["ip access-list extended WAN2-IN | 10 permit tcp any host 203.0.113.20 eq 22"]
+    );
+    assert_eq!(
+        keys(&acl.stanzas_removed),
+        [
+            "ip access-list extended WAN2-IN | 10 deny tcp any host 203.0.113.20 eq 22",
+            "ip access-list extended WAN2-IN | 20 permit tcp any host 203.0.113.20 eq 443"
+        ]
+    );
+    assert_eq!(
+        keys(&acl.stanzas_modified),
+        ["ip access-list extended WAN2-IN"]
+    );
+    assert_eq!(acl.unhandled_lines, []);
+    assert_eq!(
+        acl.impact_domains.iter().copied().collect::<Vec<_>>(),
+        [ForwardingOnly, Filter, Igp, Bgp]
+    );
+    let port = &e.previews[1];
+    assert_eq!(port.layer, 3);
+    assert_eq!(
+        keys(&port.stanzas_added),
+        [
+            "interface GigabitEthernet0/0/5 | description office users 2",
+            "interface GigabitEthernet0/0/5 | zone-member security OUTSIDE"
+        ]
+    );
+    assert_eq!(
+        keys(&port.stanzas_removed),
+        ["interface GigabitEthernet0/0/5 | description office users"]
+    );
+    assert_eq!(
+        port.unhandled_lines
+            .iter()
+            .map(|u| (u.line, u.path.as_str()))
+            .collect::<Vec<_>>(),
+        [(216, "interface */zone-member security OUTSIDE")]
+    );
+    assert_eq!(
+        port.impact_domains.iter().copied().collect::<Vec<_>>(),
+        [Filter]
+    );
+    assert_eq!(
+        layered(&BTreeMap::new(), &layers).unwrap().previews,
+        e.previews
+    );
+}
+
+#[test]
 fn a_snippet_with_a_line_that_negates_2_lines_or_no_line_is_refused() {
     let refused = |text: &str| layered(&BTreeMap::new(), &[merge(text)]).err().unwrap();
     assert_eq!(

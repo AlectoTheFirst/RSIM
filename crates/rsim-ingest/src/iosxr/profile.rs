@@ -4,6 +4,8 @@ use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
 use crate::nxos::names::Types;
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, LinkAttributes};
+use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 
 /// The VRF of an interface with no `vrf` line, and the VRF name of the
@@ -176,3 +178,36 @@ pub const MERGE: MergeRules = MergeRules {
     ],
     kept_negations: &[],
 };
+
+/// The impact domains of the stanzas of IOS-XR.
+pub const IMPACT: &ImpactTable = &[
+    ("router bgp ..", &[Bgp]),
+    ("router ospf ..", &[Igp]),
+    ("router ospfv3 ..", &[Igp]),
+    ("router static ..", &[ForwardingOnly, Igp, Bgp]),
+    ("route-policy ..", &[Igp, Bgp]),
+    ("prefix-set ..", &[Igp, Bgp]),
+    ("community-set ..", &[Bgp]),
+    ("as-path-set ..", &[Bgp]),
+    ("ipv4 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv4 access-group ..", &[Filter]),
+    ("interface */ipv6 access-group ..", &[Filter]),
+    ("interface */mtu ..", &[LinkAttributes]),
+    ("interface */bandwidth ..", &[LinkAttributes]),
+    ("interface */ipv4 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */vrf ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */shutdown", &[ForwardingOnly, Igp, Bgp]),
+    ("vrf ..", &[ForwardingOnly, Igp, Bgp]),
+    ("hostname ..", &[]),
+    ("banner ..", &[]),
+    ("logging ..", &[]),
+    ("ntp ..", &[]),
+    ("snmp-server ..", &[]),
+    ("username ..", &[]),
+    ("line ..", &[]),
+    ("aaa ..", &[]),
+    ("clock ..", &[]),
+    ("interface */description ..", &[]),
+];
