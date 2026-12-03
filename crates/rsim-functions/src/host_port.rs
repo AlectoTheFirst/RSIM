@@ -37,13 +37,32 @@ pub struct HostPort {
 
 impl HostPort {
     fn up(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let mut table: TriePrefixTable<()> = TriePrefixTable::new();
-        for p in &self.addresses {
-            table.insert(*p, ());
-        }
-        let part = input.partition_by_prefix(AddrField::Dst, &table);
+        let (matched_sets, unmatched, uncertain) = match self.addresses.as_slice() {
+            [] => (Vec::new(), input.clone(), input.empty()),
+            [only] => {
+                let s = input.split_prefix(AddrField::Dst, *only);
+                let matched = if s.matched.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s.matched]
+                };
+                (matched, s.unmatched, s.uncertain)
+            }
+            addrs => {
+                let mut table: TriePrefixTable<()> = TriePrefixTable::new();
+                for p in addrs {
+                    table.insert(*p, ());
+                }
+                let part = input.partition_by_prefix(AddrField::Dst, &table);
+                (
+                    part.matched.into_iter().map(|(_, _, s)| s).collect(),
+                    part.unmatched,
+                    part.uncertain,
+                )
+            }
+        };
         let mut out = Vec::new();
-        for (_, _, set) in part.matched {
+        for set in matched_sets {
             let b = match &self.next {
                 Some(next) => self.meta.forward(
                     set,
@@ -63,7 +82,7 @@ impl HostPort {
             };
             push_nonempty(&mut out, b);
         }
-        let other = match single_destination(&part.unmatched) {
+        let other = match single_destination(&unmatched) {
             Some(a) => format!(
                 "destination {a} not an address of the host on port {}",
                 self.port
@@ -75,18 +94,13 @@ impl HostPort {
         };
         push_nonempty(
             &mut out,
-            self.meta.unknown(
-                part.unmatched,
-                ReasonCode::UnknownAttribute,
-                other,
-                ctx,
-                state,
-            ),
+            self.meta
+                .unknown(unmatched, ReasonCode::UnknownAttribute, other, ctx, state),
         );
         push_nonempty(
             &mut out,
             self.meta.unknown(
-                part.uncertain,
+                uncertain,
                 ReasonCode::UnknownAttribute,
                 "destination address not known",
                 ctx,
