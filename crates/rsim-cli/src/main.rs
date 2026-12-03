@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 
 use rsim_cli::tables;
 use rsim_contract::args::Form;
+use rsim_contract::scenario::{
+    BaseHash, CloneIn, EditIn, LayerChange, LayerIn, RebaseIn, RevertIn, ScenarioIn, ScenarioOut,
+};
 use rsim_contract::table::Selection;
 use std::io::Write;
 use std::net::IpAddr;
@@ -105,6 +108,21 @@ enum Command {
         #[arg(long)]
         source_lines: bool,
     },
+    /// The named scenarios of a scenario folder. A write builds the twin of
+    /// the new revision on the store, and it writes only the scenario file.
+    Scenario {
+        /// The scenario folder.
+        #[arg(long, global = true)]
+        scenarios: Option<String>,
+        /// The data folder of the store, for a write.
+        #[arg(long, global = true)]
+        store: Option<String>,
+        /// The author of a layer and of a revision.
+        #[arg(long, global = true, default_value = "rsim-cli")]
+        author: String,
+        #[command(subcommand)]
+        action: ScenarioAction,
+    },
     /// One trace step of the answer.
     Explain {
         #[command(flatten)]
@@ -124,6 +142,126 @@ enum Command {
         #[arg(long)]
         source_lines: bool,
     },
+}
+
+#[derive(Subcommand, Clone)]
+enum ScenarioAction {
+    /// The scenarios of the folder.
+    List,
+    /// A scenario with its layers and its revisions.
+    Show {
+        name: String,
+        /// A revision, such as r2.
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// A scenario with no layer.
+    Create {
+        name: String,
+        /// The snapshot of the base. Without it, the newest snapshot of the
+        /// store.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// A scenario with the base and the layers of another scenario.
+    Clone {
+        name: String,
+        /// The name of the new scenario.
+        new: String,
+        /// A revision of the source scenario, such as r2.
+        #[arg(long)]
+        revision: Option<String>,
+    },
+    /// A layer after the layers of the scenario.
+    AddLayer {
+        name: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Add the layer with its toggle off.
+        #[arg(long)]
+        disabled: bool,
+        #[command(flatten)]
+        edits: EditArgs,
+    },
+    /// A change of the title, the edits or the toggle of a layer.
+    ChangeLayer {
+        name: String,
+        /// The layer number, from 1.
+        layer: usize,
+        /// The ETag of the layer.
+        #[arg(long)]
+        etag: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[command(flatten)]
+        edits: EditArgs,
+    },
+    /// The removal of a layer.
+    DeleteLayer {
+        name: String,
+        /// The layer number, from 1.
+        layer: usize,
+        /// The ETag of the layer.
+        #[arg(long)]
+        etag: String,
+    },
+    /// The move of a scenario to another snapshot.
+    Rebase {
+        name: String,
+        /// The snapshot of the new base.
+        #[arg(long)]
+        base: String,
+        /// The hash of a replaced section in the new base, as
+        /// <layer>.<edit>=<hash>. The option can repeat.
+        #[arg(long = "base-hash")]
+        base_hash: Vec<String>,
+    },
+    /// A new revision with the base and the layers of an older revision,
+    /// or with no layer for `base`.
+    Revert { name: String, revision: String },
+}
+
+#[derive(Args, Clone)]
+struct EditArgs {
+    /// An edit: the text of a state layer such as `link-down r1:eth0`, or
+    /// the JSON object of an edit. The option can repeat.
+    #[arg(long)]
+    edit: Vec<String>,
+    /// A file with the JSON list of the edits.
+    #[arg(long, conflicts_with = "edit")]
+    edits_file: Option<String>,
+}
+
+impl EditArgs {
+    /// The edits of the options, or `None` with no option.
+    fn edits(&self) -> Result<Option<Vec<EditIn>>, QueryError> {
+        let invalid = |d: String| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, d);
+        if let Some(path) = &self.edits_file {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| invalid(format!("{path}: {e}")))?;
+            return serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| invalid(format!("{path}: {e}")));
+        }
+        if self.edit.is_empty() {
+            return Ok(None);
+        }
+        self.edit
+            .iter()
+            .map(|e| {
+                if e.trim_start().starts_with('{') {
+                    serde_json::from_str(e).map_err(|err| invalid(format!("--edit {e}: {err}")))
+                } else {
+                    Ok(EditIn::State { text: e.clone() })
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
 }
 
 #[derive(Args, Clone)]
@@ -204,6 +342,12 @@ struct QueryArgs {
     /// option can repeat.
     #[arg(long)]
     down: Vec<String>,
+    /// A named scenario on a store twin, from the folder of `--scenarios`.
+    #[arg(long)]
+    scenario: Option<String>,
+    /// The scenario folder.
+    #[arg(long)]
+    scenarios: Option<String>,
 }
 
 /// The fields of a set query. Each field takes a set: an address, a
@@ -267,9 +411,23 @@ struct SetArgs {
     /// option can repeat.
     #[arg(long)]
     down: Vec<String>,
+    /// A named scenario on a store twin, from the folder of `--scenarios`.
+    #[arg(long)]
+    scenario: Option<String>,
+    /// The scenario folder.
+    #[arg(long)]
+    scenarios: Option<String>,
 }
 
 impl SetArgs {
+    fn layers(&self) -> commands::LayerOptions {
+        commands::LayerOptions {
+            down: self.down.clone(),
+            scenario: self.scenario.clone(),
+            scenarios: self.scenarios.clone(),
+        }
+    }
+
     fn input(&self) -> SetInput {
         let a = self.clone();
         SetInput {
@@ -315,6 +473,14 @@ fn transport(s: &str) -> Result<Protocol, String> {
 }
 
 impl QueryArgs {
+    fn layers(&self) -> commands::LayerOptions {
+        commands::LayerOptions {
+            down: self.down.clone(),
+            scenario: self.scenario.clone(),
+            scenarios: self.scenarios.clone(),
+        }
+    }
+
     fn clone_input(&self) -> QueryInput {
         let a = self.clone();
         QueryInput {
@@ -383,7 +549,7 @@ fn main() -> ExitCode {
         }
         Command::Path(q) => {
             let input = q.clone_input();
-            let loaded = commands::load_with(&input.topology, &q.down);
+            let loaded = commands::load_layered(&input.topology, &q.layers());
             match cli.brief() {
                 Some(f) => emit(
                     &cli,
@@ -399,7 +565,7 @@ fn main() -> ExitCode {
         }
         Command::Set(q) => {
             let input = q.input();
-            let loaded = commands::load_with(&input.topology, &q.down);
+            let loaded = commands::load_layered(&input.topology, &q.layers());
             match cli.brief() {
                 Some(f) => emit(
                     &cli,
@@ -426,7 +592,7 @@ fn main() -> ExitCode {
                 branch: *branch,
                 step: *step,
             };
-            let r = commands::load_with(&input.topology, &query.down).and_then(|t| {
+            let r = commands::load_layered(&input.topology, &query.layers()).and_then(|t| {
                 let mut o = commands::explain_set(&input, at, &t)?;
                 if *source_lines {
                     rsim_cli::sources::attach(&mut o, &t);
@@ -435,6 +601,12 @@ fn main() -> ExitCode {
             });
             emit(&cli, r, text::step)
         }
+        Command::Scenario {
+            scenarios,
+            store,
+            author,
+            action,
+        } => scenario_command(&cli, scenarios.as_deref(), store.as_deref(), author, action),
         Command::Explain {
             query,
             branch,
@@ -448,7 +620,7 @@ fn main() -> ExitCode {
                 branch: *branch,
                 step: *step,
             };
-            let r = commands::load_with(&input.topology, &query.down).and_then(|t| {
+            let r = commands::load_layered(&input.topology, &query.layers()).and_then(|t| {
                 let mut o = commands::explain(&input, at, &t)?;
                 if *source_lines {
                     rsim_cli::sources::attach(&mut o, &t);
@@ -456,6 +628,186 @@ fn main() -> ExitCode {
                 Ok(o)
             });
             emit(&cli, r, text::step)
+        }
+    }
+}
+
+/// The text of a scenario: its revision, its twin, its layers with their
+/// ETags and edits, the previews of a write and the revisions.
+fn scenario_text(o: &ScenarioOut) -> String {
+    let mut t = format!(
+        "{} {} on {}\ntwin {}\n",
+        o.scenario, o.revision, o.base, o.twin.id
+    );
+    for l in &o.layers {
+        t.push_str(&format!(
+            "layer {} {} {} {} {}\n",
+            l.layer,
+            if l.enabled { "on" } else { "off" },
+            l.etag,
+            l.author,
+            l.title.as_deref().unwrap_or_default()
+        ));
+        for e in &l.edits {
+            t.push_str(&format!("  {e}\n"));
+        }
+    }
+    for p in o.previews.iter().flatten() {
+        t.push_str(&format!(
+            "preview {}.{} {}: {} added, {} modified, {} removed, {} unhandled, {}\n",
+            p.layer,
+            p.edit,
+            p.device,
+            p.stanzas_added.len(),
+            p.stanzas_modified.len(),
+            p.stanzas_removed.len(),
+            p.unhandled_lines.len(),
+            p.impact_domains.join(",")
+        ));
+    }
+    for r in &o.revisions {
+        t.push_str(&format!(
+            "{} {} {} {}\n",
+            r.revision, r.author, r.action, r.twin
+        ));
+    }
+    t
+}
+
+/// `rsim scenario <action>`.
+fn scenario_command(
+    cli: &Cli,
+    scenarios: Option<&str>,
+    store: Option<&str>,
+    author: &str,
+    action: &ScenarioAction,
+) -> ExitCode {
+    use rsim_cli::scenarios::{Scenarios, StoreBases};
+    let Some(folder) = scenarios else {
+        return usage_error("--scenarios <folder> is needed");
+    };
+    let named = match Scenarios::open(folder, store) {
+        Ok(s) => s,
+        Err(e) => return emit::<()>(cli, Err(e), |_| String::new()),
+    };
+    let written = |r: Result<rsim_cli::scenarios::Written, QueryError>| {
+        emit(cli, r.map(|w| w.out), scenario_text)
+    };
+    let bases = match (action, store) {
+        (ScenarioAction::List | ScenarioAction::Show { .. }, _) => StoreBases(""),
+        (_, Some(data)) => StoreBases(data),
+        (_, None) => return usage_error("--store <data folder> is needed"),
+    };
+    match action {
+        ScenarioAction::List => emit(cli, named.list(), |o| {
+            o.scenarios
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} {} on {}, {} layers, twin {}\n",
+                        s.scenario, s.revision, s.base, s.layers, s.twin
+                    )
+                })
+                .collect()
+        }),
+        ScenarioAction::Show { name, revision } => {
+            emit(cli, named.get(name, revision.as_deref()), scenario_text)
+        }
+        ScenarioAction::Create { name, base } => {
+            let body = ScenarioIn {
+                name: name.clone(),
+                base: base.clone(),
+            };
+            written(named.create(&bases, author, None, &body))
+        }
+        ScenarioAction::Clone {
+            name,
+            new,
+            revision,
+        } => {
+            let body = CloneIn {
+                name: new.clone(),
+                revision: revision.clone(),
+            };
+            written(named.clone_as(&bases, author, None, name, &body))
+        }
+        ScenarioAction::AddLayer {
+            name,
+            title,
+            disabled,
+            edits,
+        } => {
+            let r = edits.edits().and_then(|e| {
+                let body = LayerIn {
+                    title: title.clone(),
+                    enabled: disabled.then_some(false),
+                    edits: e.unwrap_or_default(),
+                };
+                named.add_layer(&bases, author, None, name, &body)
+            });
+            written(r)
+        }
+        ScenarioAction::ChangeLayer {
+            name,
+            layer,
+            etag,
+            title,
+            enable,
+            disable,
+            edits,
+        } => {
+            let r = edits.edits().and_then(|e| {
+                let body = LayerChange {
+                    title: title.clone(),
+                    enabled: match (enable, disable) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    },
+                    edits: e,
+                };
+                named.change_layer(&bases, author, name, *layer, etag, &body)
+            });
+            written(r)
+        }
+        ScenarioAction::DeleteLayer { name, layer, etag } => {
+            written(named.delete_layer(&bases, author, name, *layer, etag))
+        }
+        ScenarioAction::Rebase {
+            name,
+            base,
+            base_hash,
+        } => {
+            let mut hashes = Vec::new();
+            for h in base_hash {
+                let parsed = h.split_once('=').and_then(|(at, hash)| {
+                    let (layer, edit) = at.split_once('.')?;
+                    Some(BaseHash {
+                        layer: layer.parse().ok()?,
+                        edit: edit.parse().ok()?,
+                        base_hash: hash.to_string(),
+                    })
+                });
+                match parsed {
+                    Some(b) => hashes.push(b),
+                    None => {
+                        return usage_error(&format!(
+                            "--base-hash {h} is not <layer>.<edit>=<hash>"
+                        ));
+                    }
+                }
+            }
+            let body = RebaseIn {
+                base: base.clone(),
+                base_hashes: (!hashes.is_empty()).then_some(hashes),
+            };
+            written(named.rebase(&bases, author, name, &body))
+        }
+        ScenarioAction::Revert { name, revision } => {
+            let body = RevertIn {
+                revision: revision.clone(),
+            };
+            written(named.revert(&bases, author, None, name, &body))
         }
     }
 }
@@ -509,8 +861,8 @@ fn rows_text(columns: &[String], rows: &[Vec<serde_json::Value>]) -> String {
 }
 
 /// The parts of a table command: the twin, the table, the verb, the
-/// positional arguments, the selection, the other options and the links of
-/// `--down`.
+/// positional arguments, the selection, the other options and the layers of
+/// `--down`, `--scenario` and `--scenarios`.
 type Parsed = (
     String,
     String,
@@ -518,7 +870,7 @@ type Parsed = (
     Vec<String>,
     Selection,
     BTreeMap<String, String>,
-    Vec<String>,
+    commands::LayerOptions,
 );
 
 /// `rsim <twin> <table> [verb] [flags]`.
@@ -569,7 +921,7 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
         let mut positional = Vec::new();
         let mut sel = Selection::default();
         let mut opts = BTreeMap::new();
-        let mut down = Vec::new();
+        let mut layers = commands::LayerOptions::default();
         let mut first = true;
         while let Some(a) = rest.next() {
             match a.strip_prefix("--") {
@@ -597,7 +949,13 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
                     );
                 }
                 Some("cursor") => sel.cursor = Some(flag_value(&mut rest, "cursor")?.clone()),
-                Some("down") => down.push(flag_value(&mut rest, "down")?.clone()),
+                Some("down") => layers.down.push(flag_value(&mut rest, "down")?.clone()),
+                Some("scenario") => {
+                    layers.scenario = Some(flag_value(&mut rest, "scenario")?.clone());
+                }
+                Some("scenarios") => {
+                    layers.scenarios = Some(flag_value(&mut rest, "scenarios")?.clone());
+                }
                 Some(k @ ("column" | "count" | "as")) => {
                     opts.insert(k.to_string(), flag_value(&mut rest, k)?.clone());
                 }
@@ -618,13 +976,13 @@ fn table_command(cli: &Cli, args: &[String]) -> ExitCode {
             }
             first = false;
         }
-        Ok((twin, table, verb, positional, sel, opts, down))
+        Ok((twin, table, verb, positional, sel, opts, layers))
     })();
-    let (twin, table, verb, positional, sel, opts, down) = match parsed {
+    let (twin, table, verb, positional, sel, opts, layers) = match parsed {
         Ok(p) => p,
         Err(e) => return usage_error(&e.detail),
     };
-    let loaded = match commands::load_with(&twin, &down) {
+    let loaded = match commands::load_layered(&twin, &layers) {
         Ok(l) => l,
         Err(e) => return emit::<()>(cli, Err(e), |_| String::new()),
     };
@@ -719,13 +1077,17 @@ fn search_command(cli: &Cli, args: &[String]) -> ExitCode {
         .unwrap_or(&args[0])
         .to_string();
     let mut words = Vec::new();
-    let mut down = Vec::new();
+    let mut layers = commands::LayerOptions::default();
     let mut rest = args[2..].iter();
     while let Some(a) = rest.next() {
-        if a == "--down" {
-            match rest.next() {
-                Some(v) => down.push(v.clone()),
-                None => return usage_error("--down needs a value"),
+        if matches!(a.as_str(), "--down" | "--scenario" | "--scenarios") {
+            let Some(v) = rest.next() else {
+                return usage_error(&format!("{a} needs a value"));
+            };
+            match a.as_str() {
+                "--down" => layers.down.push(v.clone()),
+                "--scenario" => layers.scenario = Some(v.clone()),
+                _ => layers.scenarios = Some(v.clone()),
             }
         } else {
             words.push(a.as_str());
@@ -735,7 +1097,7 @@ fn search_command(cli: &Cli, args: &[String]) -> ExitCode {
         return usage_error("a search text is needed");
     }
     let q = words.join(" ");
-    let r = commands::load_with(&twin, &down).and_then(|t| tables::search(&twin, &t, &q));
+    let r = commands::load_layered(&twin, &layers).and_then(|t| tables::search(&twin, &t, &q));
     emit(cli, r, |o| {
         let mut out = String::new();
         for g in &o.groups {
@@ -792,7 +1154,7 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
     };
     let mut devices = None;
     let mut min = None;
-    let mut down = Vec::new();
+    let mut layers = commands::LayerOptions::default();
     let mut query = serde_json::Map::new();
     let mut rest = args[4..].iter();
     while let Some(a) = rest.next() {
@@ -812,7 +1174,15 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
                 continue;
             }
             "down" => {
-                down.push(v.clone());
+                layers.down.push(v.clone());
+                continue;
+            }
+            "scenario" => {
+                layers.scenario = Some(v.clone());
+                continue;
+            }
+            "scenarios" => {
+                layers.scenarios = Some(v.clone());
                 continue;
             }
             "min" => {
@@ -839,7 +1209,8 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
         query: (!query.is_empty()).then_some(query),
         min,
     };
-    let r = commands::load_with(&twin, &down).and_then(|t| rsim_cli::claims::run(&twin, &t, &a));
+    let r =
+        commands::load_layered(&twin, &layers).and_then(|t| rsim_cli::claims::run(&twin, &t, &a));
     let code = match &r {
         Ok(o) => match o.result {
             ClaimResult::Confirmed => 0,

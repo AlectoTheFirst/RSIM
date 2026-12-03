@@ -95,6 +95,38 @@ pub fn load_with(topology: &str, down: &[String]) -> Result<Loaded, QueryError> 
     load_store_at(folder, None, &layers)
 }
 
+/// The layers of a command on a store twin: the links of `--down`, or the
+/// named scenario of `--scenario` in the scenario folder of `--scenarios`.
+#[derive(Clone, Debug, Default)]
+pub struct LayerOptions {
+    pub down: Vec<String>,
+    pub scenario: Option<String>,
+    pub scenarios: Option<String>,
+}
+
+/// The twin of `topology` with the layers of `layers`: the twin of
+/// [`load_with`], or the twin of the newest revision of the named
+/// scenario. It writes nothing.
+pub fn load_layered(topology: &str, layers: &LayerOptions) -> Result<Loaded, QueryError> {
+    let Some(name) = &layers.scenario else {
+        return load_with(topology, &layers.down);
+    };
+    let invalid = |d: String| QueryError::new(ErrorCode::InvalidQuery, d);
+    if !layers.down.is_empty() {
+        return Err(invalid("a command takes --down or --scenario".into()));
+    }
+    let Some(folder) = &layers.scenarios else {
+        return Err(invalid("--scenario needs --scenarios <folder>".into()));
+    };
+    let Some(data) = topology.strip_prefix(STORE_PREFIX) else {
+        return Err(invalid(format!(
+            "{topology} is not a store twin; a scenario needs {STORE_PREFIX}<data folder>"
+        )));
+    };
+    let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+    load_scenario(data, &r.name, &r.base, &r.plan)
+}
+
 /// The link-down layers of `<device>:<interface>` texts, in order.
 pub fn layers(down: &[String]) -> Result<Vec<rsim_ingest::scenario::Layer>, QueryError> {
     down.iter()

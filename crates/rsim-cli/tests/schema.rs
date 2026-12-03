@@ -154,6 +154,8 @@ fn the_flags_of_the_query_commands_are_the_fields_of_the_registry() {
             "format".to_string(),
             "pretty".to_string(),
             "down".to_string(),
+            "scenario".to_string(),
+            "scenarios".to_string(),
         ]);
         fields.sort();
         assert_eq!(flags(command), fields, "{command}");
