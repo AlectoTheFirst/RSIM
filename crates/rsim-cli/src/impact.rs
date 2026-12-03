@@ -1,0 +1,553 @@
+//! The impact report: the changes from the twin `against` to a twin, in
+//! the buckets confirmed, uncertain by cause, and unchanged.
+
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+
+use rsim_contract::claim::{ClaimOut, ClaimResult, Evidence};
+use rsim_contract::impact::{
+    AssertionChange, ConvergenceChange, ImpactOut, ROUTE_LIMIT, ROUTE_LIMIT_MAX, RouteChange,
+    RouteSide, SessionChange, SessionSide, SymmetryChange, Uncertain, UnhandledChange, VrfRef,
+};
+use rsim_contract::suite::{self, SuiteFile, SuiteResult};
+use rsim_contract::table::RowChange;
+use rsim_core::{Prefix, ReasonCode};
+use rsim_functions::{Route, RouteLookup};
+use rsim_ingest::scenario::{
+    BGP_NOT_COMPUTED, GUARD_MISMATCH, NOT_RECOMPUTED, STP_AFTER_LINK_DOWN,
+};
+use serde_json::json;
+
+use crate::commands::{self, Loaded};
+use crate::error::{ErrorCode, QueryError};
+
+/// The suffix of the function of a port whose spanning tree state is not
+/// known after a link goes down.
+const STP_PORT: &str = "/stp-link-down";
+/// The start of the file of a span of a layer.
+const LAYER_FILE: &str = "layer ";
+
+/// A cause of uncertain impact with its reason text and the data that
+/// resolves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cause {
+    pub cause: &'static str,
+    pub reason: &'static str,
+    pub needs: &'static str,
+}
+
+/// The causes with a rule, in the order of the report.
+pub const CAUSES: &[Cause] = &[
+    Cause {
+        cause: "U15",
+        reason: GUARD_MISMATCH,
+        needs: "a base whose computed route agrees with the collected route of the prefix",
+    },
+    Cause {
+        cause: "U16",
+        reason: BGP_NOT_COMPUTED,
+        needs: "the BGP calculation of the route in the base",
+    },
+    Cause {
+        cause: "U17",
+        reason: "path attributes not collected",
+        needs: "the BGP table of each device at the boundary of the twin",
+    },
+    Cause {
+        cause: "W0",
+        reason: NOT_RECOMPUTED,
+        needs: "a route calculation of the protocol of the route",
+    },
+    Cause {
+        cause: "S4",
+        reason: STP_AFTER_LINK_DOWN,
+        needs: "a spanning tree calculation",
+    },
+    Cause {
+        cause: "unhandled-stanza",
+        reason: "config stanza not handled",
+        needs: "a handler of the stanza",
+    },
+    Cause {
+        cause: "convergence",
+        reason: "route calculation with no single stable state",
+        needs: "a route calculation that converges to one state",
+    },
+    Cause {
+        cause: "session",
+        reason: "session state not known",
+        needs: "a decided filter result and a known route to the peer",
+    },
+];
+
+/// The texts of the reasons of a route calculation with no single stable
+/// state.
+const CONVERGENCE: &[&str] = &[
+    "multiple stable outcomes",
+    "no convergence",
+    "convergence not determined",
+];
+
+fn cause(name: &str) -> &'static Cause {
+    CAUSES
+        .iter()
+        .find(|c| c.cause == name)
+        .expect("the cause is in the list")
+}
+
+/// The cause of the reason text of an unknown result, with the code of
+/// the reason when it has one. `None` for a text with no rule.
+pub fn cause_of(code: Option<ReasonCode>, text: &str) -> Option<&'static Cause> {
+    if text.contains(GUARD_MISMATCH) {
+        Some(cause("U15"))
+    } else if text.contains(BGP_NOT_COMPUTED) {
+        Some(cause("U16"))
+    } else if text.contains(cause("U17").reason) {
+        Some(cause("U17"))
+    } else if text.contains(NOT_RECOMPUTED) {
+        Some(cause("W0"))
+    } else if text.contains(STP_AFTER_LINK_DOWN) {
+        Some(cause("S4"))
+    } else if code == Some(ReasonCode::UnhandledStanza) || text.contains("UnhandledStanza") {
+        Some(cause("unhandled-stanza"))
+    } else if CONVERGENCE.iter().any(|c| text.contains(c)) {
+        Some(cause("convergence"))
+    } else {
+        None
+    }
+}
+
+/// The uncertain impact by cause. A text with no rule is a cause `other`
+/// with the text as its reason.
+#[derive(Default)]
+struct Groups {
+    by_cause: BTreeMap<(usize, String), Uncertain>,
+}
+
+impl Groups {
+    fn of(&mut self, c: &'static Cause) -> &mut Uncertain {
+        let at = CAUSES.iter().position(|x| x.cause == c.cause).unwrap_or(0);
+        self.by_cause
+            .entry((at, String::new()))
+            .or_insert_with(|| Uncertain {
+                cause: c.cause.into(),
+                reason: c.reason.into(),
+                needs: c.needs.into(),
+                ..Uncertain::default()
+            })
+    }
+
+    fn text(&mut self, code: Option<ReasonCode>, text: &str) -> &mut Uncertain {
+        match cause_of(code, text) {
+            Some(c) => self.of(c),
+            None => self
+                .by_cause
+                .entry((CAUSES.len(), text.to_string()))
+                .or_insert_with(|| Uncertain {
+                    cause: "other".into(),
+                    reason: text.to_string(),
+                    ..Uncertain::default()
+                }),
+        }
+    }
+}
+
+fn side(r: &Route) -> RouteSide {
+    RouteSide {
+        kind: r.kind.name().to_string(),
+        next_hops: r
+            .next_hops()
+            .iter()
+            .map(|h| match h.gateway {
+                Some(g) => format!("{g}@{}", h.interface),
+                None => h.interface.to_string(),
+            })
+            .collect(),
+        unknown: r.unknown_reason().map(str::to_string),
+    }
+}
+
+/// The route lookup functions of a twin by their identifiers.
+fn lookups(t: &Loaded) -> BTreeMap<String, (Option<String>, &RouteLookup)> {
+    let mut out = BTreeMap::new();
+    for f in t.functions() {
+        let any: &dyn Any = f.as_ref();
+        if let Some(rl) = any.downcast_ref::<RouteLookup>() {
+            out.insert(f.id().to_string(), (f.device().map(|d| d.to_string()), rl));
+        }
+    }
+    out
+}
+
+/// The devices of a twin with a function that has a span of a layer.
+fn layer_devices(t: &Loaded, out: &mut BTreeSet<String>) {
+    for f in t.functions() {
+        let Some(d) = f.device() else { continue };
+        if out.contains(d.as_str()) {
+            continue;
+        }
+        let mut hit = false;
+        f.each_span(&mut |s| hit |= s.file.starts_with(LAYER_FILE));
+        if hit {
+            out.insert(d.to_string());
+        }
+    }
+}
+
+fn change_of<T>(before: &Option<T>, after: &Option<T>) -> RowChange {
+    match (before, after) {
+        (None, _) => RowChange::Added,
+        (_, None) => RowChange::Removed,
+        _ => RowChange::Changed,
+    }
+}
+
+/// The text of the first row of `rows` with the result `result`.
+fn first_detail(rows: &[Evidence], result: ClaimResult) -> String {
+    rows.iter()
+        .find(|e| e.result == result)
+        .map(|e| e.detail.clone())
+        .unwrap_or_default()
+}
+
+/// The impact report of the twin `t` against the twin `against`, with the
+/// suites `suites` on both twins. A list of route changes holds `limit`
+/// changes at most, and its total counts each change.
+pub fn report(
+    topology: &str,
+    t: &Loaded,
+    against: &Loaded,
+    suites: &[SuiteFile],
+    limit: Option<usize>,
+) -> Result<ImpactOut, QueryError> {
+    let limit = limit.unwrap_or(ROUTE_LIMIT);
+    if limit > ROUTE_LIMIT_MAX {
+        return Err(QueryError::new(
+            ErrorCode::InvalidQuery,
+            format!("limit is {limit}, and the most is {ROUTE_LIMIT_MAX}"),
+        ));
+    }
+    let mut out = ImpactOut::new(topology, t.identity.clone(), against.identity.clone());
+    out.suites = suites.iter().map(|s| s.name.clone()).collect();
+    let mut groups = Groups::default();
+    // The devices with a difference, and the VRFs with a changed route.
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut vrfs: BTreeSet<VrfRef> = BTreeSet::new();
+    let mut changed_vrfs: BTreeSet<VrfRef> = BTreeSet::new();
+
+    // The forwarding tables.
+    let (old, new) = (lookups(against), lookups(t));
+    let ids: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    for id in ids {
+        let (b, a) = (old.get(id), new.get(id));
+        let device = a.or(b).and_then(|x| x.0.clone()).unwrap_or_default();
+        let names: BTreeSet<String> = [b, a]
+            .into_iter()
+            .flatten()
+            .flat_map(|x| x.1.tables.keys().map(|v| v.to_string()))
+            .collect();
+        for vrf in names {
+            let rows = |x: Option<&(Option<String>, &RouteLookup)>| -> BTreeMap<Prefix, Route> {
+                x.and_then(|x| x.1.tables.iter().find(|(v, _)| v.to_string() == vrf))
+                    .map(|(_, fib)| fib.entries().into_iter().collect())
+                    .unwrap_or_default()
+            };
+            let (was, now) = (rows(b), rows(a));
+            let at = VrfRef {
+                device: device.clone(),
+                vrf: vrf.clone(),
+            };
+            vrfs.insert(at.clone());
+            let prefixes: BTreeSet<&Prefix> = was.keys().chain(now.keys()).collect();
+            for p in prefixes {
+                let before = was.get(p).map(side);
+                let after = now.get(p).map(side);
+                if before == after {
+                    continue;
+                }
+                changed_vrfs.insert(at.clone());
+                let change = RouteChange {
+                    change: change_of(&before, &after),
+                    device: device.clone(),
+                    vrf: vrf.clone(),
+                    prefix: p.to_string(),
+                    function: id.clone(),
+                    before,
+                    after,
+                };
+                let unknown = now.get(p).and_then(|r| r.unknown_code());
+                let (list, total) = match unknown {
+                    Some((code, text)) => {
+                        let g = groups.text(Some(code), text);
+                        (&mut g.routes, &mut g.routes_total)
+                    }
+                    None => (&mut out.confirmed.routes, &mut out.confirmed.routes_total),
+                };
+                *total += 1;
+                if list.len() < limit {
+                    list.push(change);
+                }
+            }
+        }
+    }
+    touched.extend(changed_vrfs.iter().map(|v| v.device.clone()));
+
+    // The BGP sessions and the OSPF adjacencies.
+    let mut sessions: Vec<SessionChange> = Vec::new();
+    type Key = (String, String, String, Option<String>, Option<String>);
+    let bgp = |t: &Loaded| -> BTreeMap<Key, SessionSide> {
+        t.control
+            .sessions
+            .iter()
+            .map(|s| {
+                (
+                    (
+                        s.device.clone(),
+                        s.vrf.clone(),
+                        s.peer.to_string(),
+                        s.far.clone(),
+                        None,
+                    ),
+                    SessionSide {
+                        state: s.state.name().to_string(),
+                        cause: s.cause.clone(),
+                    },
+                )
+            })
+            .collect()
+    };
+    let ospf = |t: &Loaded| -> BTreeMap<Key, SessionSide> {
+        t.control
+            .adjacencies
+            .iter()
+            .map(|a| {
+                (
+                    (
+                        a.device.clone(),
+                        a.vrf.clone(),
+                        a.neighbor.clone(),
+                        None,
+                        Some(a.interface.clone()),
+                    ),
+                    SessionSide {
+                        state: a.state.clone(),
+                        cause: String::new(),
+                    },
+                )
+            })
+            .collect()
+    };
+    for (protocol, was, now) in [
+        ("bgp", bgp(against), bgp(t)),
+        ("ospf", ospf(against), ospf(t)),
+    ] {
+        let keys: BTreeSet<&Key> = was.keys().chain(now.keys()).collect();
+        for k in keys {
+            let (before, after) = (was.get(k).cloned(), now.get(k).cloned());
+            if before == after {
+                continue;
+            }
+            sessions.push(SessionChange {
+                change: change_of(&before, &after),
+                protocol: protocol.to_string(),
+                device: k.0.clone(),
+                vrf: k.1.clone(),
+                peer: k.2.clone(),
+                far: k.3.clone(),
+                interface: k.4.clone(),
+                before,
+                after,
+            });
+        }
+    }
+    for s in sessions {
+        touched.insert(s.device.clone());
+        if s.after.as_ref().is_some_and(|a| a.state == "unknown") {
+            groups.of(cause("session")).sessions.push(s);
+        } else {
+            out.confirmed.sessions.push(s);
+        }
+    }
+
+    // The convergence of the route calculation.
+    let states = |t: &Loaded| -> BTreeMap<String, (String, String)> {
+        t.control
+            .convergence
+            .iter()
+            .map(|c| (c.scope.clone(), (c.state.clone(), c.detail.clone())))
+            .collect()
+    };
+    let (was, now) = (states(against), states(t));
+    let scopes: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
+    for scope in scopes {
+        let (before, after) = (was.get(scope), now.get(scope));
+        if before == after {
+            continue;
+        }
+        let c = ConvergenceChange {
+            change: change_of(&before, &after),
+            scope: scope.clone(),
+            before: before.map(|x| x.0.clone()),
+            after: after.map(|x| x.0.clone()),
+            detail: after.or(before).map(|x| x.1.clone()).unwrap_or_default(),
+        };
+        if after.is_some_and(|x| x.0 != "converged") {
+            groups.of(cause("convergence")).convergence.push(c);
+        } else {
+            out.confirmed.convergence.push(c);
+        }
+    }
+
+    // The ports with a spanning tree state that is not known.
+    for f in t.functions() {
+        let id = f.id().to_string();
+        if let Some(port) = id.strip_suffix(STP_PORT)
+            && against.function(f.id()).is_none()
+        {
+            groups.of(cause("S4")).ports.push(port.to_string());
+            touched.extend(f.device().map(|d| d.to_string()));
+        }
+    }
+
+    // The unhandled config lines.
+    for (device, cov) in &t.coverage {
+        let was = against.coverage.get(device);
+        for (path, n) in &cov.unhandled {
+            if was.and_then(|c| c.unhandled.get(path)) == Some(n) {
+                continue;
+            }
+            touched.insert(device.clone());
+            groups
+                .of(cause("unhandled-stanza"))
+                .unhandled
+                .push(UnhandledChange {
+                    device: device.clone(),
+                    path: path.clone(),
+                    stanzas: n.0 as usize,
+                    lines: n.1 as usize,
+                });
+        }
+    }
+
+    // The suites and the stateful symmetry of the flows of their assertions.
+    for s in suites {
+        let before = crate::suites::claims(topology, against, s)?;
+        let after = crate::suites::claims(topology, t, s)?;
+        for (a, (b, c)) in s.assertions.iter().zip(before.iter().zip(&after)) {
+            if let Some(q) = &a.query {
+                let rows = |twin: &Loaded| -> Result<Vec<Evidence>, QueryError> {
+                    let mut q = q.clone();
+                    q.insert("topology".into(), json!(topology));
+                    let input = crate::args::query(&q, &[])?;
+                    Ok(crate::claims::symmetry(&commands::run(&input, twin)?))
+                };
+                let (rb, ra) = (rows(against)?, rows(t)?);
+                let (sb, sa) = (
+                    crate::claims::symmetry_state(&rb),
+                    crate::claims::symmetry_state(&ra),
+                );
+                if sb != sa {
+                    let unknown = sa == "unknown";
+                    let detail = first_detail(
+                        &ra,
+                        if unknown {
+                            ClaimResult::Unknown
+                        } else {
+                            ClaimResult::Refuted
+                        },
+                    );
+                    let change = SymmetryChange {
+                        suite: s.name.clone(),
+                        assertion: a.name.clone(),
+                        before: sb.to_string(),
+                        after: sa.to_string(),
+                        regression: sb == "symmetric",
+                        detail: detail.clone(),
+                    };
+                    if unknown {
+                        groups.text(None, &detail).symmetry.push(change);
+                    } else {
+                        out.confirmed.symmetry.push(change);
+                    }
+                }
+            }
+            let expect = a.expected();
+            let (jb, ja) = (
+                suite::judge(expect, b.result),
+                suite::judge(expect, c.result),
+            );
+            if b.result == c.result {
+                continue;
+            }
+            let change = AssertionChange {
+                suite: s.name.clone(),
+                assertion: a.name.clone(),
+                claim: a.claim.clone(),
+                expect,
+                claim_before: b.result,
+                claim_after: c.result,
+                before: jb,
+                after: ja,
+                rows: crate::diff::evidence(&b.evidence, &c.evidence),
+            };
+            if c.result == ClaimResult::Unknown {
+                let detail = unknown_detail(c);
+                groups.text(None, &detail).assertions.push(change);
+            } else {
+                out.confirmed.assertions.push(change);
+            }
+        }
+    }
+
+    // The unchanged scope.
+    layer_devices(t, &mut touched);
+    layer_devices(against, &mut touched);
+    let devices: BTreeSet<String> = t
+        .devices()
+        .into_iter()
+        .chain(against.devices())
+        .map(|d| d.to_string())
+        .collect();
+    out.unchanged.compared = [
+        "forwarding tables",
+        "bgp sessions",
+        "ospf adjacencies",
+        "unhandled config lines",
+        "layer spans of the functions",
+    ]
+    .map(String::from)
+    .to_vec();
+    out.unchanged.devices = devices
+        .into_iter()
+        .filter(|d| !touched.contains(d))
+        .collect();
+    out.unchanged.vrfs = vrfs
+        .into_iter()
+        .filter(|v| touched.contains(&v.device) && !changed_vrfs.contains(v))
+        .collect();
+    out.uncertain = groups.by_cause.into_values().collect();
+    Ok(out)
+}
+
+/// The text of the first unknown row of a claim, or the detail of the
+/// claim with no such row.
+fn unknown_detail(c: &ClaimOut) -> String {
+    let d = first_detail(&c.evidence, ClaimResult::Unknown);
+    if d.is_empty() { c.detail.clone() } else { d }
+}
+
+/// The result of the suites of a report for a gate: `Fail` if an assertion
+/// that passed on `against` fails on the twin, else `Unknown` if one is
+/// unknown on the twin, else `Pass`.
+pub fn gate(o: &ImpactOut) -> SuiteResult {
+    let changes = o
+        .confirmed
+        .assertions
+        .iter()
+        .chain(o.uncertain.iter().flat_map(|u| &u.assertions));
+    suite::combine(
+        changes
+            .filter(|c| c.before == SuiteResult::Pass)
+            .map(|c| c.after),
+    )
+}

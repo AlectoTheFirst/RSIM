@@ -57,6 +57,9 @@ pub struct Loaded {
     /// The previews of the source layers of a scenario, in the order of
     /// the layers.
     pub previews: Vec<rsim_ingest::scenario::Preview>,
+    /// The BGP sessions, the OSPF adjacencies and the convergence of the
+    /// route calculation of a store twin.
+    pub control: rsim_ingest::control::Control,
 }
 
 impl std::ops::Deref for Loaded {
@@ -175,6 +178,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         tables: Default::default(),
         source: None,
         previews: Vec::new(),
+        control: Default::default(),
     })
 }
 
@@ -296,6 +300,7 @@ fn load_layers(
         }
     };
     let previews = estate.previews.clone();
+    let control = estate.control.clone();
     let coverage = estate.coverage.clone();
     let bgp = estate.bgp.clone();
     let facts = estate.facts.clone();
@@ -332,6 +337,7 @@ fn load_layers(
         tables: Default::default(),
         source: Some(crate::sources::SourceStore::new(store, snap)),
         previews,
+        control,
     })
 }
 

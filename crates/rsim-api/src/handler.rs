@@ -197,9 +197,10 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
         ErrorCode::NotMasked | ErrorCode::NotASourceSpan | ErrorCode::Forbidden => 403,
         ErrorCode::InvalidQuery
         | ErrorCode::InvalidFilter
+        | ErrorCode::InvalidSuite
         | ErrorCode::UnknownIngress
         | ErrorCode::StartRequiresContext => 422,
-        ErrorCode::UnknownScenario => 404,
+        ErrorCode::UnknownScenario | ErrorCode::UnknownSuite => 404,
         ErrorCode::ScenarioExists | ErrorCode::LayerConflict => 409,
         ErrorCode::SnapshotReplaced => 410,
         ErrorCode::TwinChanged => 412,
