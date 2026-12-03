@@ -3318,7 +3318,15 @@ mod layer_tests {
             refused: Vec::new(),
         };
         let why = "routing rounds: a cycle of 2 rounds from round 1";
-        mark_oscillating(&mut build, &bgp_devices, &ospf_in, &osc, why);
+        mark_oscillating(
+            &mut build,
+            &bgp_devices,
+            &BTreeMap::new(),
+            &ospf_in,
+            &osc,
+            why,
+            rsim_routing::bgp::ConvergenceKind::NoConvergence,
+        );
         assert!(
             build
                 .gaps

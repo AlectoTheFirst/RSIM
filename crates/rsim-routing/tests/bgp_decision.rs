@@ -828,7 +828,7 @@ fn smith_set_ignores_dominated_unknown_router_id_when_winners_tie_and_handles_la
         deterministic_med: Some(false),
         ..BgpOptions::default()
     };
-    let ow = order_winners(
+    let ow = rsim_routing::bgp::order_winners(
         &[c.clone(), d.clone(), a.clone(), b.clone()],
         &options,
         Some(&profile),
@@ -865,6 +865,6 @@ fn smith_set_ignores_dominated_unknown_router_id_when_winners_tie_and_handles_la
         loser.igp_cost = 100 + u32::from(k);
         cycle.push(loser);
     }
-    let ow = order_winners(&cycle, &options, Some(&profile)).unwrap();
+    let ow = rsim_routing::bgp::order_winners(&cycle, &options, Some(&profile)).unwrap();
     assert_eq!(ow, Some(vec![0, 1, 2]));
 }
