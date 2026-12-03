@@ -19,15 +19,20 @@ fn main() -> ExitCode {
     );
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || {
-        eprintln!("usage: rsim-mcp [--store <data folder>] [--scenarios <folder>]");
+        eprintln!(
+            "usage: rsim-mcp [--store <data folder>] [--scenarios <folder>] [--suites <folder>]"
+        );
         ExitCode::FAILURE
     };
-    let (mut store, mut scenarios) = (None, None);
+    let (mut store, mut scenarios, mut suites) = (None, None, None);
     for pair in args.chunks(2) {
         match pair {
             [flag, folder] if flag == "--store" && store.is_none() => store = Some(folder.clone()),
             [flag, folder] if flag == "--scenarios" && scenarios.is_none() => {
                 scenarios = Some(folder.clone());
+            }
+            [flag, folder] if flag == "--suites" && suites.is_none() => {
+                suites = Some(folder.clone());
             }
             _ => return usage(),
         }
@@ -44,6 +49,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if let Some(folder) = &suites {
+        tools = tools.with_suites(rsim_cli::suites::Suites::open(folder));
     }
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();

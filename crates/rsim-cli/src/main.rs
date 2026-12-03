@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 
 use rsim_cli::tables;
 use rsim_contract::args::Form;
+use rsim_contract::impact::ImpactOut;
 use rsim_contract::scenario::{
     BaseHash, CloneIn, EditIn, LayerChange, LayerIn, RebaseIn, RevertIn, ScenarioIn, ScenarioOut,
 };
+use rsim_contract::suite::{SuiteOut, SuiteResult};
 use rsim_contract::table::Selection;
 use std::io::Write;
 use std::net::IpAddr;
@@ -123,6 +125,31 @@ enum Command {
         #[command(subcommand)]
         action: ScenarioAction,
     },
+    /// A guardrail suite on a twin. The exit code is 0 if each assertion
+    /// passes, 1 if an assertion fails, and 3 if an assertion is unknown
+    /// and none fails.
+    Suite {
+        topology: String,
+        /// The suite file.
+        #[arg(long)]
+        suite: String,
+        #[command(flatten)]
+        layers: LayerFlags,
+    },
+    /// The impact of the layers of a scenario against its base. The exit
+    /// code is 0, 1 if an assertion of a suite that passes on the base
+    /// fails with the layers, and 3 if one is unknown and none fails.
+    Impact {
+        topology: String,
+        /// A suite file. The option can repeat.
+        #[arg(long)]
+        suite: Vec<String>,
+        /// The most route changes of each list.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        layers: LayerFlags,
+    },
     /// One trace step of the answer.
     Explain {
         #[command(flatten)]
@@ -142,6 +169,30 @@ enum Command {
         #[arg(long)]
         source_lines: bool,
     },
+}
+
+#[derive(Args, Clone)]
+struct LayerFlags {
+    /// A link to take down in a store twin, as <device>:<interface>. The
+    /// option can repeat.
+    #[arg(long)]
+    down: Vec<String>,
+    /// A named scenario on a store twin, from the folder of `--scenarios`.
+    #[arg(long)]
+    scenario: Option<String>,
+    /// The scenario folder.
+    #[arg(long)]
+    scenarios: Option<String>,
+}
+
+impl LayerFlags {
+    fn layers(&self) -> commands::LayerOptions {
+        commands::LayerOptions {
+            down: self.down.clone(),
+            scenario: self.scenario.clone(),
+            scenarios: self.scenarios.clone(),
+        }
+    }
 }
 
 #[derive(Subcommand, Clone)]
@@ -601,6 +652,42 @@ fn main() -> ExitCode {
             });
             emit(&cli, r, text::step)
         }
+        Command::Suite {
+            topology,
+            suite,
+            layers,
+        } => {
+            let r = rsim_cli::suites::read_file(suite).and_then(|s| {
+                let t = commands::load_layered(topology, &layers.layers())?;
+                rsim_cli::suites::run(topology, &t, &s)
+            });
+            let code = gate_code(r.as_ref().map(|o| o.result));
+            let _ = emit(&cli, r, suite_text);
+            code
+        }
+        Command::Impact {
+            topology,
+            suite,
+            limit,
+            layers,
+        } => {
+            let layers = layers.layers();
+            if layers.down.is_empty() && layers.scenario.is_none() {
+                return usage_error("impact needs --down or --scenario");
+            }
+            let r = suite
+                .iter()
+                .map(|f| rsim_cli::suites::read_file(f))
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|suites| {
+                    let t = commands::load_layered(topology, &layers)?;
+                    let base = commands::load_base(topology, &layers)?;
+                    rsim_cli::impact::report(topology, &t, &base, &suites, *limit)
+                });
+            let code = gate_code(r.as_ref().map(rsim_cli::impact::gate));
+            let _ = emit(&cli, r, impact_text);
+            code
+        }
         Command::Scenario {
             scenarios,
             store,
@@ -630,6 +717,148 @@ fn main() -> ExitCode {
             emit(&cli, r, text::step)
         }
     }
+}
+
+/// The exit code of a suite result: 0 for a pass, 1 for a failure or an
+/// error, and 3 for an unknown result.
+fn gate_code(r: Result<SuiteResult, &QueryError>) -> ExitCode {
+    ExitCode::from(match r {
+        Ok(SuiteResult::Pass) => 0,
+        Ok(SuiteResult::Unknown) => 3,
+        Ok(SuiteResult::Fail) | Err(_) => 1,
+    })
+}
+
+fn suite_text(o: &SuiteOut) -> String {
+    let mut t = format!("{} {:?} on {}\n", o.suite, o.result, o.twin.id);
+    for a in &o.assertions {
+        t.push_str(&format!(
+            "{:<8} {} {} expected {:?}, result {:?}\n",
+            format!("{:?}", a.result),
+            a.name,
+            a.claim,
+            a.expect,
+            a.claim_result
+        ));
+        for e in &a.evidence {
+            t.push_str(&format!(
+                "  {:<10} {}  {} {}\n",
+                format!("{:?}", e.result),
+                e.subject,
+                e.reason,
+                e.detail
+            ));
+        }
+    }
+    t
+}
+
+fn impact_text(o: &ImpactOut) -> String {
+    use rsim_contract::impact::{
+        AssertionChange, ConvergenceChange, RouteChange, RouteSide, SessionChange, SymmetryChange,
+    };
+    let route = |r: &Option<RouteSide>| match r {
+        None => "no route".to_string(),
+        Some(RouteSide {
+            unknown: Some(why), ..
+        }) => format!("unknown ({why})"),
+        Some(s) => format!("{} {}", s.kind, s.next_hops.join(",")),
+    };
+    let routes = |t: &mut String, list: &[RouteChange], total: usize| {
+        for r in list {
+            t.push_str(&format!(
+                "  route {} vrf {} {}: {}, before {}\n",
+                r.device,
+                r.vrf,
+                r.prefix,
+                route(&r.after),
+                route(&r.before)
+            ));
+        }
+        if total > list.len() {
+            t.push_str(&format!("  {} of {total} routes\n", list.len()));
+        }
+    };
+    let sessions = |t: &mut String, list: &[SessionChange]| {
+        for s in list {
+            let state = |x: &Option<rsim_contract::impact::SessionSide>| match x {
+                None => "no session".to_string(),
+                Some(x) if x.cause.is_empty() => x.state.clone(),
+                Some(x) => format!("{} ({})", x.state, x.cause),
+            };
+            t.push_str(&format!(
+                "  {} session {} vrf {} peer {}: {}, before {}\n",
+                s.protocol,
+                s.device,
+                s.vrf,
+                s.peer,
+                state(&s.after),
+                state(&s.before)
+            ));
+        }
+    };
+    let convergence = |t: &mut String, list: &[ConvergenceChange]| {
+        for c in list {
+            t.push_str(&format!(
+                "  convergence {}: {}, before {}\n",
+                c.scope,
+                c.after.as_deref().unwrap_or("none"),
+                c.before.as_deref().unwrap_or("none")
+            ));
+        }
+    };
+    let assertions = |t: &mut String, list: &[AssertionChange]| {
+        for a in list {
+            t.push_str(&format!(
+                "  assertion {} {}: {:?}, before {:?}\n",
+                a.suite, a.assertion, a.after, a.before
+            ));
+        }
+    };
+    let symmetry = |t: &mut String, list: &[SymmetryChange]| {
+        for s in list {
+            t.push_str(&format!(
+                "  symmetry {} {}: {}, before {}\n",
+                s.suite, s.assertion, s.after, s.before
+            ));
+        }
+    };
+    let mut t = format!(
+        "impact of {} against {}\nconfirmed\n",
+        o.twin.id, o.against.id
+    );
+    let c = &o.confirmed;
+    routes(&mut t, &c.routes, c.routes_total);
+    sessions(&mut t, &c.sessions);
+    convergence(&mut t, &c.convergence);
+    assertions(&mut t, &c.assertions);
+    symmetry(&mut t, &c.symmetry);
+    for u in &o.uncertain {
+        t.push_str(&format!("uncertain {}: {}\n", u.cause, u.reason));
+        if !u.needs.is_empty() {
+            t.push_str(&format!("  needs {}\n", u.needs));
+        }
+        routes(&mut t, &u.routes, u.routes_total);
+        sessions(&mut t, &u.sessions);
+        convergence(&mut t, &u.convergence);
+        for p in &u.ports {
+            t.push_str(&format!("  port {p}\n"));
+        }
+        for l in &u.unhandled {
+            t.push_str(&format!(
+                "  unhandled {} {}: {} lines\n",
+                l.device, l.path, l.lines
+            ));
+        }
+        assertions(&mut t, &u.assertions);
+        symmetry(&mut t, &u.symmetry);
+    }
+    t.push_str(&format!(
+        "unchanged: {} devices, {} VRFs of the other devices\n",
+        o.unchanged.devices.len(),
+        o.unchanged.vrfs.len()
+    ));
+    t
 }
 
 /// The text of a scenario: its revision, its twin, its layers with their

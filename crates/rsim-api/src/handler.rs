@@ -125,6 +125,13 @@ impl State {
         self
     }
 
+    /// The server with the suites of a suite folder: the routes of the
+    /// suites and the suite tools of the MCP transport.
+    pub fn with_suites(mut self, suites: rsim_cli::suites::Suites) -> Self {
+        self.mcp = self.mcp.with_suites(suites);
+        self
+    }
+
     /// The tools of the MCP transport, which hold the twins.
     pub(crate) fn tools(&self) -> &rsim_mcp::tools::Tools {
         &self.mcp
@@ -728,6 +735,11 @@ fn route(
         ["v1", "admin", rest @ ..] => crate::auth::route_admin(state, req, rest, user),
         ["mcp"] => mcp(state, req, user),
         ["v1", "scenarios", rest @ ..] => crate::scenarios::route(state, req, rest, user),
+        ["v1", "suites"] => {
+            method(req, "GET")?;
+            let suites = state.mcp.suites().map_err(from_query_error)?;
+            Ok(json_response(&suites.list().map_err(from_query_error)?))
+        }
         ["v1", "inventory", rest @ ..] => crate::inventory::route(state, req, rest, user),
         ["v1", "twins", twin, rest @ ..] => {
             let down = down(req);
@@ -776,8 +788,10 @@ fn route(
                 topology: t.topology,
             };
             // The ETag of a request with `against` holds the compared twin.
-            // A request whose `against` names no held twin gets no ETag.
+            // A request whose `against` names no held twin gets no ETag,
+            // and a request that reads the suite folder gets none.
             let etag = match params(req).get("against") {
+                _ if crate::openapi::reads_suites(rest) => None,
                 None => Some(format!("{}.{contract}", t.loaded.identity.id)),
                 Some(a) => state
                     .held(a)
@@ -1169,6 +1183,39 @@ fn twin_route(
         ["batch"] => {
             method(req, "POST")?;
             batch(state, req, t)
+        }
+        ["suites", suite] => {
+            method(req, "GET")?;
+            let s = state
+                .mcp
+                .suites()
+                .and_then(|s| s.read(suite))
+                .map_err(err)?;
+            Ok(json_response(
+                &rsim_cli::suites::run(top, l, &s).map_err(err)?,
+            ))
+        }
+        ["impact"] => {
+            method(req, "GET")?;
+            let other = match p.get("against") {
+                Some(a) => state.held(a)?.1,
+                None => state.mcp.base_of(l).map_err(err)?,
+            };
+            let names: Option<Vec<String>> = p
+                .get("suite")
+                .map(|s| s.split(',').map(str::to_string).collect());
+            let suites = state.mcp.select_suites(names.as_deref()).map_err(err)?;
+            let limit = p
+                .get("limit")
+                .map(|n| {
+                    n.parse::<usize>().map_err(|_| {
+                        problem(422, "invalid_query", format!("limit {n} is not a number"))
+                    })
+                })
+                .transpose()?;
+            Ok(json_response(
+                &rsim_cli::impact::report(top, l, &other, &suites, limit).map_err(err)?,
+            ))
         }
         ["claims", claim, "diff"] => {
             method(req, "GET")?;

@@ -151,6 +151,8 @@ pub struct Tools {
     head: Arc<Mutex<Option<(u64, u64)>>>,
     /// The named scenarios, if the server has a scenario folder.
     named: Option<Scenarios>,
+    /// The suites, if the server has a suite folder.
+    suites: Option<rsim_cli::suites::Suites>,
     /// The author of the layers and the revisions that a call writes.
     author: String,
     /// False if a call cannot write a scenario.
@@ -169,6 +171,7 @@ impl Default for Tools {
             reload: None,
             head: Arc::default(),
             named: None,
+            suites: None,
             author: AUTHOR.to_string(),
             write: true,
         }
@@ -595,6 +598,51 @@ impl Tools {
         self
     }
 
+    /// The same tools with the suites of a suite folder.
+    pub fn with_suites(mut self, suites: rsim_cli::suites::Suites) -> Tools {
+        self.suites = Some(suites);
+        self
+    }
+
+    /// The suites of the server.
+    pub fn suites(&self) -> Result<&rsim_cli::suites::Suites, QueryError> {
+        self.suites.as_ref().ok_or_else(|| {
+            QueryError::new(
+                rsim_cli::ErrorCode::UnknownSuite,
+                "the server has no suite folder".to_string(),
+            )
+        })
+    }
+
+    /// True if the server has a suite folder.
+    pub fn has_suites(&self) -> bool {
+        self.suites.is_some()
+    }
+
+    /// The suites `names` of the server, or each suite with `None`. A
+    /// server with no suite folder has no suite.
+    pub fn select_suites(
+        &self,
+        names: Option<&[String]>,
+    ) -> Result<Vec<rsim_contract::suite::SuiteFile>, QueryError> {
+        match (&self.suites, names) {
+            (None, None) => Ok(Vec::new()),
+            (None, Some(_)) => self.suites().map(|_| Vec::new()),
+            (Some(s), names) => s.select(names),
+        }
+    }
+
+    /// The twin of the base snapshot of a twin with layers.
+    pub fn base_of(&self, twin: &Loaded) -> Result<Arc<Loaded>, QueryError> {
+        if twin.identity.id == twin.identity.base {
+            return Err(QueryError::new(
+                rsim_cli::ErrorCode::InvalidQuery,
+                format!("{} has no layer", twin.identity.id),
+            ));
+        }
+        self.held(&twin.identity.base)
+    }
+
     /// The same tools for the calls of `author`. With `write` false, a call
     /// cannot write a scenario.
     pub fn for_author(mut self, author: &str, write: bool) -> Tools {
@@ -876,6 +924,36 @@ impl Tools {
                 tables::search(&a.topology, &twin, &a.q).map(|o| text(&o))
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
+            "list_suites" => {
+                if arguments.is_empty() {
+                    self.suites().and_then(|s| s.list()).map(|o| text(&o))
+                } else {
+                    Err(QueryError::new(
+                        rsim_cli::ErrorCode::InvalidQuery,
+                        "list_suites takes no argument".to_string(),
+                    ))
+                }
+            }
+            "run_suite" => serde_json::from_value::<rsim_contract::suite::SuiteArgs>(
+                Value::Object(arguments.clone()),
+            )
+            .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
+            .and_then(|a| {
+                let suite = self.suites()?.read(&a.suite)?;
+                let twin = self.twin_with(&a.topology, down)?;
+                rsim_cli::suites::run(&a.topology, &twin, &suite).map(|o| text(&o))
+            }),
+            "impact_report" => serde_json::from_value::<rsim_contract::impact::ImpactArgs>(
+                Value::Object(arguments.clone()),
+            )
+            .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
+            .and_then(|a| {
+                let suites = self.select_suites(a.suites.as_deref())?;
+                let twin = self.twin_with(&a.topology, down)?;
+                let base = self.base_of(&twin)?;
+                rsim_cli::impact::report(&a.topology, &twin, &base, &suites, a.limit)
+                    .map(|o| text(&o))
+            }),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(
                 Value::Object(arguments.clone()),
             )
@@ -1006,12 +1084,13 @@ fn text<T: Serialize>(v: &T) -> String {
 
 /// The tool definitions, from the registry of operations. `names` are the
 /// topology names. With `scenarios`, the list has the tools of the named
-/// scenarios.
-pub fn definitions(names: &[&str], scenarios: bool) -> Value {
+/// scenarios. With `suites`, it has the tools of the suites.
+pub fn definitions(names: &[&str], scenarios: bool, suites: bool) -> Value {
     Value::Array(
         registry::OPERATIONS
             .iter()
             .filter(|op| scenarios || !registry::is_scenario(op))
+            .filter(|op| suites || !registry::is_suite(op))
             .filter_map(|op| {
                 Some(json!({
                     "name": op.tool?,

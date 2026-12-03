@@ -6,9 +6,11 @@ use serde_json::{Map, Value, json};
 use rsim_contract::args::{PathQueryArgs, SetQueryArgs};
 use rsim_contract::claim::{ClaimOut, ClaimsOut};
 use rsim_contract::diff::{ClaimDiffOut, QueryDiffOut};
+use rsim_contract::impact::ImpactOut;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::schema;
 use rsim_contract::source::SourceLinesOut;
+use rsim_contract::suite::{SuiteOut, SuitesOut};
 use rsim_contract::table::{SearchOut, SummarizeOut, TableDiffOut, TableOut, TablesOut, UniqueOut};
 use rsim_contract::topology::TopologyOut;
 
@@ -41,7 +43,13 @@ const SELECTION: &[(&str, &str)] = &[
 
 /// The first segments after `/v1/twins/{twin}/` of the routes that take
 /// the parameter `down`.
-const LAYERED: [&str; 4] = ["queries", "tables", "claims", "search"];
+const LAYERED: [&str; 6] = ["queries", "tables", "claims", "search", "suites", "impact"];
+
+/// True if the route of the segments after `/v1/twins/{twin}` reads the
+/// suite folder.
+pub fn reads_suites(rest: &[&str]) -> bool {
+    matches!(rest.first(), Some(&"suites" | &"impact"))
+}
 
 /// True if the route of the segments after `/v1/twins/{twin}` takes the
 /// parameter `down`.
@@ -276,6 +284,37 @@ pub const ROUTES: &[Route] = &[
         ],
         body: &[],
         ok: (200, &[schema::<ClaimDiffOut>]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/suites",
+        id: "listSuites",
+        summary: "Suites",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<SuitesOut>]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/twins/{twin}/suites/{suite}",
+        id: "runSuite",
+        summary: "Suite result",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<SuiteOut>]),
+    },
+    Route {
+        method: "get",
+        path: "/v1/twins/{twin}/impact",
+        id: "getImpact",
+        summary: "Impact report",
+        query: &[
+            ("against", "Compared twin"),
+            ("suite", "Suites"),
+            ("limit", "Most route changes of each list"),
+        ],
+        body: &[],
+        ok: (200, &[schema::<ImpactOut>]),
     },
     Route {
         method: "get",

@@ -130,6 +130,22 @@ pub fn load_layered(topology: &str, layers: &LayerOptions) -> Result<Loaded, Que
     load_scenario(data, &r.name, &r.base, &r.plan)
 }
 
+/// The twin that the layers of `layers` change: the twin of `topology`
+/// with no layer, or the snapshot of the base of the named scenario. It
+/// writes nothing.
+pub fn load_base(topology: &str, layers: &LayerOptions) -> Result<Loaded, QueryError> {
+    let (Some(name), Some(folder), Some(data)) = (
+        &layers.scenario,
+        &layers.scenarios,
+        topology.strip_prefix(STORE_PREFIX),
+    ) else {
+        return load(topology);
+    };
+    let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+    let cycle = base_cycle(&open_store(data)?, &r.base)?;
+    load_store_at(data, Some(cycle), &[])
+}
+
 /// The link-down layers of `<device>:<interface>` texts, in order.
 pub fn layers(down: &[String]) -> Result<Vec<rsim_ingest::scenario::Layer>, QueryError> {
     down.iter()
