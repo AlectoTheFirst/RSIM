@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::{
-    Destination, EndpointId, ExitPoint, FieldValue, Header, PROTO_TCP, ReasonCode, Verdict,
+    Destination, EndpointId, ExitPoint, FieldValue, FunctionId, Header, PROTO_TCP, ReasonCode,
+    Verdict,
 };
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::State;
 use rsim_ingest::collected::{AddressRow, Collected, LinkRow, RouteRow, SpeedRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
-use rsim_ingest::scenario::{Layer, SourcePatch};
+use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};
 
 const VYOS: &[u8] = include_bytes!("fixtures/vyos/r1-config.json");
 
@@ -1139,6 +1140,62 @@ fn router_steps(a: &Answer) -> Vec<String> {
             format!("{} {} [{}]", s.function, s.reason.detail, spans.join(", "))
         })
         .collect()
+}
+
+#[test]
+fn a_blocked_unifi_port_is_unknown_with_a_layer_that_changes_the_layer_2_topology() {
+    // The port 2 of the switch does not forward.
+    let blocked = |name: &str, bytes: Vec<u8>| {
+        if name != "devices" {
+            return bytes;
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        let from = "\"native_networkconf_id\": \"n-lan\", \"stp_state\": \"forwarding\"";
+        assert_eq!(text.matches(from).count(), 1);
+        text.replace(
+            from,
+            "\"native_networkconf_id\": \"n-lan\", \"stp_state\": \"discarding\"",
+        )
+        .into_bytes()
+    };
+    // The copies of the flood of the switch to its port 2, and the function
+    // of the port for a state that is not known.
+    let copies = |layers: &[Layer]| -> (Vec<String>, String) {
+        let inputs = inputs_from(VYOS, blocked, Vec::new(), Vec::new());
+        let t = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds");
+        let to_port: Vec<String> = t
+            .function(&FunctionId::new("sw1/flood"))
+            .expect("a flood")
+            .successors()
+            .iter()
+            .map(ToString::to_string)
+            .filter(|f| f.starts_with("sw1/port/2/"))
+            .collect();
+        let sink = t
+            .function(&FunctionId::new("sw1/port/2/stp-link-down"))
+            .map_or(String::new(), |f| format!("{f:?}"));
+        (to_port, sink)
+    };
+    assert_eq!(copies(&[]), (Vec::new(), String::new()));
+    let snippet = serde_json::json!({"interfaces": {"ethernet": {"eth9": {"disable": {}}}}});
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "r1".into(),
+        section: "config".into(),
+        text: snippet.to_string(),
+    });
+    let (to_port, sink) = copies(&[layer]);
+    assert_eq!(to_port, ["sw1/port/2/stp-link-down"]);
+    assert!(
+        sink.contains(&format!(
+            "sw1 port 2: {STP_AFTER_LINK_DOWN} in the network LAN"
+        )),
+        "{sink}"
+    );
+    assert!(sink.contains("layer 1: merge-snippet r1/config"), "{sink}");
 }
 
 #[test]

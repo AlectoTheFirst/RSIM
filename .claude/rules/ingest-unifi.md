@@ -9,3 +9,5 @@ paths:
 # `rsim-ingest`, UniFi
 
 The UniFi handlers are in `unifi/site.rs`, the coverage rules in `unifi/coverage.rs` and the lowering in `unifi/lower.rs`. An SSID with one WLAN on an access point has the port `wlan/<ssid>`; an SSID with more than one WLAN there has a port `wlan/<ssid>/wlan-<id>` for each, and a wireless client takes the port of its `radio`. The radio picks the port only if each vap of the SSID names its radio. A client whose network is not the network of its port, or whose SSID port its radio does not tell, is not placed: a note names it, and the ingress function `Unplaced` at `unplaced/<endpoint>` makes each packet from it unknown. A client whose port has no known network is not placed and has a note.
+
+A port forwards if it is up, enabled, not disabled by its profile, and its `stp_state` is missing or is `forwarding`. In a scenario, a port that only its `stp_state` keeps from forwarding (`Port::blocked`) goes to `port/<n>/stp-link-down`, which gives `Unknown`, in each network whose spanning tree the layers change.

@@ -6,13 +6,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, NetFunction, PortId, Prefix,
-    PrefixTable, SourceSpan, TriePrefixTable,
+    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, NetFunction, ObjectId, PortId,
+    Prefix, PrefixTable, SourceSpan, TriePrefixTable,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
-    Flood, HostMac, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta, PortEgress,
-    PortIngress, PortPeer, Unplaced, VendorProfile, WirelessAttachment,
+    AclMatch, Flood, HostMac, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta,
+    PortEgress, PortIngress, PortPeer, Rule, RuleAction, Unplaced, VendorProfile,
+    WirelessAttachment,
 };
 
 use crate::links::{External, VlanInfo};
@@ -63,6 +64,9 @@ pub struct Joins<'a> {
     pub external: &'a BTreeMap<String, External>,
     /// The addresses that a device has behind an uplink.
     pub behind: &'a BTreeSet<IpAddr>,
+    /// In a scenario: the VLANs whose spanning tree the layers change, and
+    /// the spans of the layers.
+    pub stp: Option<(&'a crate::scenario::StpChange, &'a [SourceSpan])>,
 }
 
 /// The files of the sections, for the provenance.
@@ -647,6 +651,43 @@ pub fn lower(
                         .entry(l.bd(n))
                         .or_default()
                         .push((pid.clone(), out_id.clone()));
+                }
+            } else if let Some((stp, layers)) = joins.stp.filter(|_| p.blocked()) {
+                // The networks of the port in which a layer changes the
+                // spanning tree. A network with no VLAN is one of them.
+                let stale: Vec<&Network> = native
+                    .into_iter()
+                    .chain(tagged.iter().copied())
+                    .filter(|n| !stp.is_empty() && n.vlan.is_none_or(|v| stp.has(v)))
+                    .collect();
+                if !stale.is_empty() {
+                    let name = format!("port/{}/stp-link-down", p.idx);
+                    let names: Vec<&str> = stale.iter().map(|n| n.name.as_str()).collect();
+                    let why = format!(
+                        "{} port {}: {} in the network {}",
+                        d.name,
+                        p.idx,
+                        crate::scenario::STP_AFTER_LINK_DOWN,
+                        names.join(", ")
+                    );
+                    let span = l.dev_span(d);
+                    let spans = std::iter::once(span.clone())
+                        .chain(layers.iter().cloned())
+                        .collect();
+                    let id = l.id(d, &name);
+                    l.out.functions.push(Arc::new(AclMatch {
+                        meta: l.meta(d, &name, spans),
+                        acl: ObjectId::new(id.to_string()),
+                        rules: vec![Rule::unhandled(why, span)],
+                        default: RuleAction::Deny,
+                        next: id.clone(),
+                    }));
+                    for n in stale {
+                        flood
+                            .entry(l.bd(n))
+                            .or_default()
+                            .push((pid.clone(), id.clone()));
+                    }
                 }
             }
         }

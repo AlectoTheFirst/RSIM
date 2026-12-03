@@ -35,6 +35,28 @@ pub const BGP_NOT_COMPUTED: &str = "bgp route not computed";
 /// collected table.
 pub const GUARD_MISMATCH: &str = "route table guard mismatch";
 
+/// The reason of a flood copy to a port that does not forward in a VLAN of
+/// a port that a layer takes down.
+pub const STP_AFTER_LINK_DOWN: &str = "spanning tree state not known after link down";
+
+/// The VLANs whose spanning tree the layers of a scenario change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StpChange {
+    /// True if each VLAN changes.
+    pub all: bool,
+    pub vlans: BTreeSet<u16>,
+}
+
+impl StpChange {
+    pub fn has(&self, vlan: u16) -> bool {
+        self.all || self.vlans.contains(&vlan)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.vlans.is_empty()
+    }
+}
+
 /// The vendors whose routers and switches a layer can change.
 pub const VENDORS: &[&str] = &["vyos", "nxos", "iosxr", "iosxe"];
 
@@ -65,6 +87,8 @@ pub struct DeviceScenario {
     pub far: BTreeSet<String>,
     /// The spans of the layers of the scenario.
     pub spans: Vec<SourceSpan>,
+    /// The VLANs whose spanning tree the layers change.
+    pub stp: StpChange,
 }
 
 /// The tables of one VRF of the base with a guard.

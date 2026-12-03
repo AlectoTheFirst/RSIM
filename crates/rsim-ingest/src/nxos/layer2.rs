@@ -24,6 +24,7 @@ use super::profile::{ACCESS_VLAN, DEFAULT_MODE_IS_ACCESS, NATIVE_VLAN, STATE_WOR
 use super::state::{self, State};
 use crate::collected::Collected;
 use crate::links::{External, PortVlans, Summary, VlanInfo, VpcSummary};
+use crate::scenario::Pass;
 
 /// The gateway facts of a layer 3 interface.
 #[derive(Clone, Debug, Default)]
@@ -640,12 +641,22 @@ impl L<'_> {
                     // spanning tree state is not known.
                     let open = *edge && !ext.peers.contains_key(name);
                     let mut copies: Vec<(u16, bool)> = Vec::new();
+                    // The VLANs in which the port does not forward and a
+                    // layer of the scenario changes the spanning tree, with
+                    // the span of the state.
+                    let mut stale: Vec<(u16, SourceSpan)> = Vec::new();
                     for v in native.iter().chain(tagged.iter()) {
                         let state = st.stp.as_ref().map(|m| m.get(&(name.clone(), *v)));
                         match state {
                             None => copies.push((*v, open)),
                             Some(Some((Some(true), _))) => copies.push((*v, true)),
-                            Some(Some((Some(false), _))) => {}
+                            Some(Some((Some(false), row))) => {
+                                if let Pass::Scenario(sc) = &ext.pass
+                                    && sc.stp.has(*v)
+                                {
+                                    stale.push((*v, row.clone()));
+                                }
+                            }
                             Some(None) if open => copies.push((*v, true)),
                             Some(_) => copies.push((*v, false)),
                         }
@@ -675,6 +686,32 @@ impl L<'_> {
                             stp_id.clone()
                         };
                         flood.entry(self.bd(v)).or_default().push((pid.clone(), f));
+                    }
+                    if let (Some((_, row)), Pass::Scenario(sc)) = (stale.first(), &ext.pass) {
+                        let list: Vec<String> = stale.iter().map(|c| c.0.to_string()).collect();
+                        let f = format!("port/{name}/stp-link-down");
+                        let why = format!(
+                            "{name}: {} in VLAN {}",
+                            crate::scenario::STP_AFTER_LINK_DOWN,
+                            list.join(", ")
+                        );
+                        let mut s = self.sink(&f, why, row.clone());
+                        s.meta = self.meta(
+                            &f,
+                            stale
+                                .iter()
+                                .map(|c| c.1.clone())
+                                .chain(sc.spans.iter().cloned())
+                                .collect(),
+                        );
+                        self.add(s);
+                        let id = self.id(&f);
+                        for (v, _) in &stale {
+                            flood
+                                .entry(self.bd(*v))
+                                .or_default()
+                                .push((pid.clone(), id.clone()));
+                        }
                     }
                 }
             }
