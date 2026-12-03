@@ -600,6 +600,58 @@ fn a_replace_section_layer_after_another_source_layer_of_the_device_is_refused()
 }
 
 #[test]
+fn a_scenario_with_labels_has_them_in_its_spans_and_a_refusal_has_the_position_of_its_layer() {
+    use rsim_ingest::estate::{Refused, assemble_scenario_as};
+    let layers = [
+        merge("r1", "interface Ethernet1/1\n  ip ospf cost 100\n"),
+        Layer::parse("link-down r1:Ethernet1/2").unwrap(),
+    ];
+    let labels = ["3.1".to_string(), "3.2".to_string()];
+    let build = |layers: &[Layer], labels: &[String]| {
+        assemble_scenario_as(inputs(false), &BTreeMap::new(), &hashes(), layers, labels)
+    };
+    let e = build(&layers, &labels).expect("the scenario builds");
+    assert_eq!(e.previews.len(), 1);
+    assert_eq!(e.previews[0].layer, 1);
+    let files: Vec<String> = e
+        .builder
+        .build()
+        .expect("the twin builds")
+        .functions()
+        .flat_map(|f| f.provenance().to_vec())
+        .map(|s| s.file.to_string())
+        .filter(|f| f.starts_with("layer "))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(files, ["layer 3.1: merge-snippet r1/config"]);
+    // The second layer is refused.
+    let refused = [
+        layers[0].clone(),
+        Layer::parse("link-down r1:Ethernet9/9").unwrap(),
+    ];
+    let r = build(&refused, &labels).err().expect("a refusal");
+    assert_eq!(r.layer, Some(1));
+    // A layer that the BGP calculation refuses.
+    let refused = [
+        layers[0].clone(),
+        layers[1].clone(),
+        Layer::parse("session-down bgp r1 default 192.0.2.99").unwrap(),
+    ];
+    let labels3 = ["1".to_string(), "2".to_string(), "3".to_string()];
+    let r = build(&refused, &labels3).err().expect("a refusal");
+    assert_eq!(r.layer, Some(2), "{}", r.text);
+    // 2 layers with one label.
+    assert_eq!(
+        build(&layers, &["1".to_string(), "1".to_string()]).err(),
+        Some(Refused {
+            layer: None,
+            text: "the layers need one unique label each".into()
+        })
+    );
+}
+
+#[test]
 fn a_replace_section_layer_on_a_device_that_is_not_in_the_twin_is_refused() {
     let layers = [replace("r9", "hash-r9", "hostname r9\n")];
     assert_eq!(

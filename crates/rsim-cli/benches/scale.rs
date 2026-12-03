@@ -293,6 +293,7 @@ fn main() {
             guests: Vec::new(),
             tables: Default::default(),
             source: None,
+            previews: Vec::new(),
         };
         let page = Selection {
             limit: Some(100),

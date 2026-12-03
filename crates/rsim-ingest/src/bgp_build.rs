@@ -345,7 +345,7 @@ pub struct BgpBuild {
     pub installed: Rounds,
     /// The layers of a scenario that the calculation refuses, each with the
     /// reason.
-    pub refused: Vec<String>,
+    pub refused: Vec<(usize, String)>,
 }
 
 /// A layer that takes a BGP session down or up.
@@ -357,6 +357,8 @@ pub struct SessionEdit {
     pub up: bool,
     /// The text of the layer.
     pub layer: String,
+    /// The position of the layer in the scenario, from 0.
+    pub index: usize,
 }
 
 /// A layer that changes a route of a peer outside the twin.
@@ -365,6 +367,8 @@ pub struct RouteEdit {
     pub route: ExternalRoute,
     /// The text of the layer.
     pub layer: String,
+    /// The position of the layer in the scenario, from 0.
+    pub index: usize,
     pub span: SourceSpan,
 }
 
@@ -752,7 +756,7 @@ pub fn build(
     before: &Rounds,
     scenario: Option<&Scenario<'_>>,
 ) -> BgpBuild {
-    let mut refused: Vec<String> = Vec::new();
+    let mut refused: Vec<(usize, String)> = Vec::new();
     let mut processes: Vec<BgpProcess> = Vec::new();
     let mut gaps: Vec<(String, Gap)> = Vec::new();
     let mut igp = BTreeMap::new();
@@ -870,16 +874,22 @@ pub fn build(
                 neighbor: e.neighbor,
             };
             let Some(i) = at(&near) else {
-                refused.push(format!(
-                    "{}: no bgp process of the vrf {} on {}",
-                    e.layer, e.vrf, e.device
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: no bgp process of the vrf {} on {}",
+                        e.layer, e.vrf, e.device
+                    ),
                 ));
                 continue;
             };
             if !processes[i].neighbors.contains_key(&e.neighbor) {
-                refused.push(format!(
-                    "{}: no neighbor {} in the vrf {} of {}",
-                    e.layer, e.neighbor, e.vrf, e.device
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: no neighbor {} in the vrf {} of {}",
+                        e.layer, e.neighbor, e.vrf, e.device
+                    ),
                 ));
                 continue;
             }
@@ -900,7 +910,10 @@ pub fn build(
                 p[*i].neighbors.get(a).is_some_and(|n| n.shutdown)
             };
             if e.up && !ends.iter().any(|x| shut(&processes, x)) {
-                refused.push(format!("{}: the session is not shut down", e.layer));
+                refused.push((
+                    e.index,
+                    format!("{}: the session is not shut down", e.layer),
+                ));
                 continue;
             }
             for (i, a) in ends {
@@ -1146,14 +1159,17 @@ pub fn build(
                 .and_then(|p| Some((p, p.neighbors.get(&r.neighbor)?)))
                 .filter(|_| outside.contains(&at));
             let Some((p, n)) = found else {
-                refused.push(format!(
-                    "{}: {} is not a neighbor outside the twin in the vrf {} of {}",
-                    e.layer, r.neighbor, r.vrf, r.device
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: {} is not a neighbor outside the twin in the vrf {} of {}",
+                        e.layer, r.neighbor, r.vrf, r.device
+                    ),
                 ));
                 continue;
             };
             if n.shutdown {
-                refused.push(format!("{}: the session is shut down", e.layer));
+                refused.push((e.index, format!("{}: the session is shut down", e.layer)));
                 continue;
             }
             let mine = |s: &Seed| {
@@ -1161,13 +1177,13 @@ pub fn build(
             };
             let held = seeds.iter().any(mine);
             match &r.change {
-                RouteChange::Inject(_) if held => refused.push(format!(
-                    "{}: the neighbor sends the route in the base",
-                    e.layer
+                RouteChange::Inject(_) if held => refused.push((
+                    e.index,
+                    format!("{}: the neighbor sends the route in the base", e.layer),
                 )),
-                RouteChange::Modify(_) | RouteChange::Withdraw if !held => refused.push(format!(
-                    "{}: the neighbor sends no such route in the base",
-                    e.layer
+                RouteChange::Modify(_) | RouteChange::Withdraw if !held => refused.push((
+                    e.index,
+                    format!("{}: the neighbor sends no such route in the base", e.layer),
                 )),
                 RouteChange::Inject(a) => {
                     let kind = p.session_kind(n);

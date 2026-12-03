@@ -116,6 +116,19 @@ impl State {
         self.inventory = Some(inventory);
         self
     }
+
+    /// The server with the named scenarios of a scenario folder: the
+    /// routes `/v1/scenarios`, the twins of the scenarios and the scenario
+    /// tools of the MCP transport.
+    pub fn with_scenarios(mut self, scenarios: rsim_cli::scenarios::Scenarios) -> Self {
+        self.mcp = self.mcp.with_scenarios(scenarios);
+        self
+    }
+
+    /// The tools of the MCP transport, which hold the twins.
+    pub(crate) fn tools(&self) -> &rsim_mcp::tools::Tools {
+        &self.mcp
+    }
 }
 
 /// The largest sum of the lengths of the kept query texts, in bytes.
@@ -175,18 +188,25 @@ fn json_response<T: Serialize>(v: &T) -> Response {
     }
 }
 
-fn from_query_error(e: QueryError) -> Problem {
+pub(crate) fn from_query_error(e: QueryError) -> Problem {
     let status = match e.code {
         ErrorCode::UnknownTopology
         | ErrorCode::NoSuchStep
         | ErrorCode::UnknownTable
         | ErrorCode::NoSourceText => 404,
-        ErrorCode::NotMasked | ErrorCode::NotASourceSpan => 403,
+        ErrorCode::NotMasked | ErrorCode::NotASourceSpan | ErrorCode::Forbidden => 403,
         ErrorCode::InvalidQuery
         | ErrorCode::InvalidFilter
         | ErrorCode::UnknownIngress
         | ErrorCode::StartRequiresContext => 422,
-        ErrorCode::Store | ErrorCode::ContractViolation | ErrorCode::Internal => 500,
+        ErrorCode::UnknownScenario => 404,
+        ErrorCode::ScenarioExists | ErrorCode::LayerConflict => 409,
+        ErrorCode::SnapshotReplaced => 410,
+        ErrorCode::TwinChanged => 412,
+        ErrorCode::Store
+        | ErrorCode::ScenarioStore
+        | ErrorCode::ContractViolation
+        | ErrorCode::Internal => 500,
     };
     problem(status, e.code.as_str(), e.detail)
 }
@@ -197,8 +217,10 @@ impl State {
         self.mcp.twin(topology).map_err(from_query_error)
     }
 
-    /// The twin of a path segment: `snapshot-YYYY-MM-DD-HHMMSS`, the alias `store`, or
-    /// `builtin.<topology>` for a hand-built topology of the tests.
+    /// The twin of a path segment: `snapshot-YYYY-MM-DD-HHMMSS`, the alias
+    /// `store`, `<snapshot>~<scenario>~<hash>` for a revision of a named
+    /// scenario, or `builtin.<topology>` for a hand-built topology of the
+    /// tests.
     fn twin(&self, segment: &str) -> Result<Resolved, Problem> {
         let unknown = |d: String| problem(404, "unknown_twin", d);
         let store = |s: &Self| -> Result<Arc<Loaded>, Problem> {
@@ -210,6 +232,19 @@ impl State {
         if segment == "store" {
             let t = store(self)?;
             return Ok(Resolved::Redirect(t));
+        }
+        if let Some(r) = rsim_contract::twin::ScenarioRef::parse(segment) {
+            let no_twin = || unknown(format!("{segment} is not a twin of a scenario"));
+            let scenarios = self.mcp.scenarios().map_err(|_| no_twin())?;
+            let revision = scenarios
+                .resolve(&r)
+                .map_err(from_query_error)?
+                .ok_or_else(no_twin)?;
+            let loaded = self.mcp.named(&revision).map_err(from_query_error)?;
+            return Ok(Resolved::Twin(TwinRef {
+                topology: "store".into(),
+                loaded,
+            }));
         }
         let id = TwinJson::parse(segment).map_err(unknown)?;
         match id.snapshot_second() {
@@ -453,11 +488,11 @@ pub fn handle(state: &State, req: &Request) -> Response {
             headers: vec![
                 (
                     "access-control-allow-methods".into(),
-                    "GET, POST, PUT, DELETE, OPTIONS".into(),
+                    "GET, POST, PUT, PATCH, DELETE, OPTIONS".into(),
                 ),
                 (
                     "access-control-allow-headers".into(),
-                    "authorization, content-type, if-none-match, mcp-protocol-version, mcp-method, mcp-name"
+                    "authorization, content-type, if-match, if-none-match, idempotency-key, mcp-protocol-version, mcp-method, mcp-name"
                         .into(),
                 ),
             ],
@@ -690,7 +725,8 @@ fn route(
         ["readyz"] => crate::auth::probe(state, req, true),
         ["v1", "auth", rest @ ..] => crate::auth::route_auth(state, req, rest, user),
         ["v1", "admin", rest @ ..] => crate::auth::route_admin(state, req, rest, user),
-        ["mcp"] => mcp(state, req),
+        ["mcp"] => mcp(state, req, user),
+        ["v1", "scenarios", rest @ ..] => crate::scenarios::route(state, req, rest, user),
         ["v1", "inventory", rest @ ..] => crate::inventory::route(state, req, rest, user),
         ["v1", "twins", twin, rest @ ..] => {
             let down = down(req);
@@ -965,11 +1001,16 @@ fn twin_route(
             }
             let text = Value::Object(m).to_string();
             let q = state.remember(&text);
-            let location = format!(
-                "/v1/twins/{}/queries/{q}{}",
-                l.identity.base,
-                down_query(req)
-            );
+            // The twin of a named scenario has its own path segment. The
+            // twin of an unnamed scenario is its base with the parameters
+            // `down`.
+            let named = rsim_contract::twin::ScenarioRef::parse(&l.identity.id).is_some();
+            let segment = if named {
+                &l.identity.id
+            } else {
+                &l.identity.base
+            };
+            let location = format!("/v1/twins/{segment}/queries/{q}{}", down_query(req));
             let body =
                 json!({"rsim_json": VERSION, "kind": "query_ref", "qid": q, "href": location});
             let mut r = json_response(&body);
@@ -1352,7 +1393,11 @@ fn rpc_error(status: u16, id: &Value, code: i64, message: String) -> Response {
 /// body. The headers `MCP-Protocol-Version`, `Mcp-Method` and, for a tool
 /// call, `Mcp-Name` must agree with the body. The server keeps no session,
 /// so `initialize` is not a method.
-fn mcp(state: &State, req: &Request) -> Result<Response, Problem> {
+fn mcp(
+    state: &State,
+    req: &Request,
+    user: Option<&rsim_inventory::Principal>,
+) -> Result<Response, Problem> {
     method(req, "POST")?;
     let msg: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
@@ -1415,7 +1460,12 @@ fn mcp(state: &State, req: &Request) -> Result<Response, Problem> {
             }
         }
     }
-    let mut server = rsim_mcp::server::Server::without_handshake(state.mcp.clone());
+    let author = user.map_or(rsim_mcp::tools::AUTHOR, |u| u.name.as_str());
+    let tools = state
+        .mcp
+        .clone()
+        .for_author(author, crate::scenarios::can_write(user));
+    let mut server = rsim_mcp::server::Server::without_handshake(tools);
     Ok(match server.handle_line(&req.body) {
         Some(line) => Response {
             status: 200,

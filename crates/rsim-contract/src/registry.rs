@@ -12,6 +12,10 @@ use crate::json::{
     DevicesOut, ErrorOut, PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut,
     TopologiesOut,
 };
+use crate::scenario::{
+    AddLayerArgs, ChangeLayerArgs, CloneScenarioArgs, CreateScenarioArgs, DeleteLayerArgs,
+    NamedArgs, RebaseArgs, RevertArgs, ScenarioArgs, ScenarioOut, ScenariosOut,
+};
 use crate::schema;
 use crate::table::{SearchOut, SummarizeOut, TableOut, TablesOut, UniqueOut};
 use crate::topology::TopologyOut;
@@ -30,6 +34,8 @@ pub enum Effect {
 pub enum Method {
     Get,
     Post,
+    Patch,
+    Delete,
 }
 
 /// One operation of the registry.
@@ -183,6 +189,105 @@ pub const OPERATIONS: &[Operation] = &[
         layers: false,
         outputs: &[schema::<TopologyOut>],
     },
+    Operation {
+        id: "listScenarios",
+        description: "Scenarios",
+        effect: Effect::Read,
+        tool: Some("list_scenarios"),
+        command: Some("scenario list"),
+        http: Some((Method::Get, "/v1/scenarios")),
+        input: Some(empty),
+        layers: false,
+        outputs: &[schema::<ScenariosOut>],
+    },
+    Operation {
+        id: "createScenario",
+        description: "New scenario",
+        effect: Effect::ScenarioWrite,
+        tool: Some("create_scenario"),
+        command: Some("scenario create"),
+        http: Some((Method::Post, "/v1/scenarios")),
+        input: Some(schema::<CreateScenarioArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "getScenario",
+        description: "Scenario",
+        effect: Effect::Read,
+        tool: Some("get_scenario"),
+        command: Some("scenario show"),
+        http: Some((Method::Get, "/v1/scenarios/{scenario}")),
+        input: Some(schema::<ScenarioArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "rebaseScenario",
+        description: "Rebase",
+        effect: Effect::ScenarioWrite,
+        tool: Some("rebase_scenario"),
+        command: Some("scenario rebase"),
+        http: Some((Method::Patch, "/v1/scenarios/{scenario}")),
+        input: Some(schema::<RebaseArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "revertScenario",
+        description: "Revert",
+        effect: Effect::ScenarioWrite,
+        tool: Some("revert_scenario"),
+        command: Some("scenario revert"),
+        http: Some((Method::Post, "/v1/scenarios/{scenario}/revert")),
+        input: Some(schema::<RevertArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "cloneScenario",
+        description: "Clone",
+        effect: Effect::ScenarioWrite,
+        tool: Some("clone_scenario"),
+        command: Some("scenario clone"),
+        http: Some((Method::Post, "/v1/scenarios/{scenario}/clone")),
+        input: Some(schema::<CloneScenarioArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "addLayer",
+        description: "New layer",
+        effect: Effect::ScenarioWrite,
+        tool: Some("add_layer"),
+        command: Some("scenario add-layer"),
+        http: Some((Method::Post, "/v1/scenarios/{scenario}/layers")),
+        input: Some(schema::<AddLayerArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "changeLayer",
+        description: "Layer change",
+        effect: Effect::ScenarioWrite,
+        tool: Some("change_layer"),
+        command: Some("scenario change-layer"),
+        http: Some((Method::Patch, "/v1/scenarios/{scenario}/layers/{n}")),
+        input: Some(schema::<ChangeLayerArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
+    Operation {
+        id: "deleteLayer",
+        description: "Layer removal",
+        effect: Effect::ScenarioWrite,
+        tool: Some("delete_layer"),
+        command: Some("scenario delete-layer"),
+        http: Some((Method::Delete, "/v1/scenarios/{scenario}/layers/{n}")),
+        input: Some(schema::<DeleteLayerArgs>),
+        layers: false,
+        outputs: &[schema::<ScenarioOut>],
+    },
 ];
 
 /// The schema of an operation with no arguments.
@@ -195,18 +300,31 @@ pub fn by_tool(tool: &str) -> Option<&'static Operation> {
     OPERATIONS.iter().find(|o| o.tool == Some(tool))
 }
 
+/// True for an operation on the named scenarios.
+pub fn is_scenario(op: &Operation) -> bool {
+    op.http
+        .is_some_and(|(_, path)| path.starts_with("/v1/scenarios"))
+}
+
 /// The input schema of a tool: the schema of its arguments and, with
 /// `layers`, the fields of [`LayerArgs`], with the topology names as an
-/// enumeration and no other field.
-pub fn tool_input(op: &Operation, topologies: &[&str]) -> Value {
+/// enumeration and no other field. With `scenarios`, a tool with `layers`
+/// also has the fields of [`NamedArgs`].
+pub fn tool_input(op: &Operation, topologies: &[&str], scenarios: bool) -> Value {
     let mut s = op.input.map_or_else(|| json!({"type": "object"}), |f| f());
-    if op.layers
-        && let (Some(Value::Object(props)), Value::Object(extra)) = (
-            s.get_mut("properties"),
-            schema::<LayerArgs>()["properties"].take(),
-        )
-    {
-        props.extend(extra);
+    let mut extra = Vec::new();
+    if op.layers {
+        extra.push(schema::<LayerArgs>());
+        if scenarios {
+            extra.push(schema::<NamedArgs>());
+        }
+    }
+    for mut e in extra {
+        if let (Some(Value::Object(props)), Value::Object(more)) =
+            (s.get_mut("properties"), e["properties"].take())
+        {
+            props.extend(more);
+        }
     }
     if let Some(t) = s.pointer_mut("/properties/topology") {
         t["enum"] = json!(topologies);

@@ -578,6 +578,111 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/scenarios": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Scenarios */
+        get: operations["listScenarios"];
+        put?: never;
+        /** New scenario */
+        post: operations["createScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Scenario */
+        get: operations["getScenario"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Rebase */
+        patch: operations["rebaseScenario"];
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clone */
+        post: operations["cloneScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}/layers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** New layer */
+        post: operations["addLayer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}/layers/{n}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Layer removal */
+        delete: operations["deleteLayer"];
+        options?: never;
+        head?: never;
+        /** Layer change */
+        patch: operations["changeLayer"];
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revert */
+        post: operations["revertScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/tables": {
         parameters: {
             query?: never;
@@ -1070,6 +1175,21 @@ export interface components {
             /** Format: int64 */
             next_before?: number | null;
         };
+        /** @description Base hash of a section replacement */
+        BaseHash: {
+            /** @description Hash of the section in the new base snapshot */
+            base_hash: string;
+            /**
+             * Format: uint
+             * @description Edit number in the layer, from 1
+             */
+            edit: number;
+            /**
+             * Format: uint
+             * @description Layer number, from 1
+             */
+            layer: number;
+        };
         /** @description Bindings */
         Bindings: {
             edge_devices: components["schemas"]["EdgeDeviceBinding"][];
@@ -1195,6 +1315,16 @@ export interface components {
             kind: string;
             /** Format: uint32 */
             rsim_json: number;
+        };
+        /**
+         * CloneIn
+         * @description Clone
+         */
+        CloneIn: {
+            /** @description Name of the new scenario */
+            name: string;
+            /** @description Revision of the source scenario */
+            revision?: string | null;
         };
         /**
          * CollectOut
@@ -1409,6 +1539,39 @@ export interface components {
              */
             edge_device: string;
         };
+        /** @description Edit */
+        EditIn: {
+            /** @constant */
+            kind: "state";
+            /** @description Layer text, for example link-down core1:eth1 */
+            text: string;
+        } | {
+            /** @description Hash of the section in the base snapshot */
+            base_hash: string;
+            device: string;
+            /** @constant */
+            kind: "replace-section";
+            section: string;
+            /** @description Section text */
+            text: string;
+        } | {
+            device: string;
+            /** @constant */
+            kind: "merge-snippet";
+            section: string;
+            /** @description Config lines or a JSON object */
+            text: string;
+        } | {
+            device: string;
+            /** @constant */
+            kind: "patch-stanza";
+            op: components["schemas"]["PatchOp"];
+            /** @description Path of stanza keys */
+            path: components["schemas"]["PathStep"][];
+            section: string;
+            /** @description Text of set, insert-before and insert-after */
+            text?: string | null;
+        };
         /** @description Encapsulation header */
         EncapJson: {
             dst?: components["schemas"]["Field_string"] | null;
@@ -1420,7 +1583,7 @@ export interface components {
             vni?: components["schemas"]["Field_uint32"] | null;
         };
         /** @description Error code */
-        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal") | "store" | "no_source_text" | "not_masked" | "not_a_source_span";
+        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "forbidden";
         /** @description Evidence row */
         Evidence: {
             detail: string;
@@ -1626,6 +1789,38 @@ export interface components {
             /** Format: uint64 */
             version: number;
         };
+        /**
+         * LayerChange
+         * @description Layer change
+         */
+        LayerChange: {
+            edits?: components["schemas"]["EditIn"][] | null;
+            enabled?: boolean | null;
+            title?: string | null;
+        };
+        /**
+         * LayerIn
+         * @description New layer
+         */
+        LayerIn: {
+            edits: components["schemas"]["EditIn"][];
+            enabled?: boolean | null;
+            title?: string | null;
+        };
+        /** @description Layer */
+        LayerOut: {
+            author: string;
+            /** @description Edits, each with the hash of its text */
+            edits: string[];
+            enabled: boolean;
+            etag: string;
+            /**
+             * Format: uint
+             * @description Layer number, from 1
+             */
+            layer: number;
+            title?: string | null;
+        };
         /** @description Line range */
         LineRangeJson: {
             /** Format: uint32 */
@@ -1676,6 +1871,11 @@ export interface components {
             packets: components["schemas"]["PacketSetJson"];
             result: components["schemas"]["SummaryResultJson"];
         };
+        /**
+         * @description Patch operation
+         * @enum {string}
+         */
+        PatchOp: "set" | "delete" | "insert-before" | "insert-after";
         /** PathAnswerOut */
         PathAnswerOut: {
             answer: components["schemas"]["AnswerJson"];
@@ -1796,6 +1996,35 @@ export interface components {
             /** @description Unstated fields */
             unstated?: components["schemas"]["Unstated"] | null;
         };
+        /** @description Path step */
+        PathStep: {
+            /**
+             * Format: uint
+             * @description Position among the stanzas with the same key, from 0
+             */
+            index?: number | null;
+            /** @description Stanza key */
+            key: string;
+        };
+        /** @description Preview of a source edit */
+        PreviewOut: {
+            device: string;
+            /**
+             * Format: uint
+             * @description Edit number in the layer, from 1
+             */
+            edit: number;
+            impact_domains: string[];
+            /**
+             * Format: uint
+             * @description Layer number, from 1
+             */
+            layer: number;
+            stanzas_added: string[][];
+            stanzas_modified: string[][];
+            stanzas_removed: string[][];
+            unhandled_lines: components["schemas"]["UnhandledLineOut"][];
+        };
         /** @description Problem */
         Problem: {
             code: string;
@@ -1886,6 +2115,15 @@ export interface components {
         ReasonJson: {
             code: string;
             detail: string;
+        };
+        /**
+         * RebaseIn
+         * @description Rebase
+         */
+        RebaseIn: {
+            /** @description Base snapshot */
+            base: string;
+            base_hashes?: components["schemas"]["BaseHash"][] | null;
         };
         /** @description Brief reply */
         ReplyBriefJson: {
@@ -2014,6 +2252,24 @@ export interface components {
             tls_ca_file: components["schemas"]["Resolved"];
             tls_trust: components["schemas"]["Resolved6"];
         };
+        /**
+         * RevertIn
+         * @description Revert
+         */
+        RevertIn: {
+            /** @description Revision, or base for no layer */
+            revision: string;
+        };
+        /** @description Revision */
+        RevisionOut: {
+            action: string;
+            author: string;
+            /** @description Base snapshot */
+            base: string;
+            revision: string;
+            /** @description Twin */
+            twin: string;
+        };
         /** @description Role */
         Role: "viewer" | "operator" | "admin";
         /**
@@ -2047,6 +2303,60 @@ export interface components {
          * @enum {string}
          */
         RowChange: "added" | "removed" | "changed";
+        /** @description Scenario of a list */
+        ScenarioBrief: {
+            /** @description Base snapshot */
+            base: string;
+            /**
+             * Format: uint
+             * @description Layer count
+             */
+            layers: number;
+            revision: string;
+            /** @description Scenario name */
+            scenario: string;
+            /** @description Twin */
+            twin: string;
+        };
+        /**
+         * ScenarioIn
+         * @description New scenario
+         */
+        ScenarioIn: {
+            /** @description Base snapshot */
+            base?: string | null;
+            /** @description Scenario name */
+            name: string;
+        };
+        /**
+         * ScenarioOut
+         * @description Scenario
+         */
+        ScenarioOut: {
+            /** @description Base snapshot */
+            base: string;
+            kind: string;
+            layers: components["schemas"]["LayerOut"][];
+            /** @description Previews of the source edits of the enabled layers */
+            previews?: components["schemas"]["PreviewOut"][] | null;
+            revision: string;
+            revisions: components["schemas"]["RevisionOut"][];
+            /** Format: uint32 */
+            rsim_json: number;
+            /** @description Scenario name */
+            scenario: string;
+            twin: components["schemas"]["TwinJson"];
+        };
+        /**
+         * ScenariosOut
+         * @description Scenarios
+         */
+        ScenariosOut: {
+            kind: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            scenarios: components["schemas"]["ScenarioBrief"][];
+        };
         /** @description Search filter */
         SearchFilter: {
             column: string;
@@ -2601,6 +2911,16 @@ export interface components {
             layers: string[];
             /** @description Snapshot time */
             snapshot?: string | null;
+        };
+        /** @description Unhandled stanza */
+        UnhandledLineOut: {
+            /**
+             * Format: uint32
+             * @description First line
+             */
+            line: number;
+            /** @description Coverage path */
+            path: string;
         };
         /** @description QoS field */
         UniformJson: {
@@ -4112,6 +4432,328 @@ export interface operations {
                 };
                 content: {
                     "application/json": Record<string, never>;
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listScenarios: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenariosOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createScenario: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Idempotency key */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScenarioIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getScenario: {
+        parameters: {
+            query?: {
+                /** @description Revision */
+                revision?: string;
+            };
+            header?: never;
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rebaseScenario: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RebaseIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cloneScenario: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Idempotency key */
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloneIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    addLayer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Idempotency key */
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LayerIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteLayer: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ETag of the layer */
+                "If-Match": string;
+            };
+            path: {
+                scenario: string;
+                n: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    changeLayer: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description ETag of the layer */
+                "If-Match": string;
+            };
+            path: {
+                scenario: string;
+                n: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LayerChange"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revertScenario: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Idempotency key */
+                "Idempotency-Key"?: string;
+            };
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevertIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
                 };
             };
             /** @description Problem */

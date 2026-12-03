@@ -58,10 +58,11 @@ Complete:
 - part W1: the 3 planes of a layer, the OSPF and BGP calculation of a scenario, the layers `device-down`, `session-down`, `session-up` and `external-route`, and the layer `replace-section` on VyOS, NX-OS, IOS-XR and IOS-XE
 - part W2: the layers `merge-snippet` and `patch-stanza` on VyOS, NX-OS, IOS-XR and IOS-XE with the stack of the source layers of a device, the preview of each source layer with its impact domains, the layer `link-override` with the MTU, and the filter check of the BGP sessions, the OSPFv2 adjacencies and BFD. The layer `ha-active` is refused, because the twin holds no HA pair.
 - rule S4 of the spanning tree: in a scenario, a port that does not forward gives `Unknown` in the VLANs of a port that a layer takes down
+- part W3: the named scenarios in scenario files of a scenario folder, with layers of 1 or more edits, titles, toggles, revisions, the revert, the clone and the rebase with the layer conflict; the routes `/v1/scenarios` and the scenario twins of `rsim-api`; the scenario tools of `rsim-mcp`; the commands `rsim scenario` and the options `--scenario` and `--scenarios` of `rsim-cli`
 
-`rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` take only the layer `link-down`.
+A named scenario takes each layer. The unnamed scenario of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` takes only the layer `link-down`.
 
-Not started: parts W3 to W6.
+Not started: parts W4 to W6.
 
 ## Other parts
 
@@ -84,4 +85,4 @@ Complete:
 - part U3 of `rsim-tui`: the device panel, the minimap and the keys of the neighbours and the hops of the topology view
 - part U4 of `rsim-tui`: the sidebar of the table groups, the row panel below the table, the bars of `summarize` and `unique`, the claim results with the evidence, and the signs of the changes
 
-The Cargo workspace has 17 crates. The other crates of section 3 of the brief come with their steps.
+The Cargo workspace has 18 crates. The other crates of section 3 of the brief come with their steps.

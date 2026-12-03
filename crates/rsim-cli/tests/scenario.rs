@@ -354,3 +354,171 @@ fn a_scenario_with_a_session_layer_and_a_replaced_config_gives_the_same_bytes_in
     let steps = v["answer"]["branches"][0]["steps"].to_string();
     assert!(steps.contains("layer 2: replace-section r1/config"));
 }
+
+/// Runs `rsim scenario <args>` on a scenario folder and a data folder, with
+/// JSON output.
+fn named(scenarios: &Path, data: &str, args: &[&str]) -> Output {
+    let folder = scenarios.display().to_string();
+    let mut a = vec!["scenario"];
+    a.extend(args);
+    a.extend(["--scenarios", folder.as_str(), "--store", data]);
+    a.extend(["--format", "json"]);
+    rsim(&a)
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn the_scenario_commands_write_a_scenario_file_and_the_queries_run_on_it() {
+    let topology = store("rsim-cli-named-data");
+    let data = folder(&topology);
+    let scenarios = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-named-scenarios");
+    let _ = std::fs::remove_dir_all(&scenarios);
+    let before = files(Path::new(data));
+
+    let o = named(&scenarios, data, &["create", "dc-move"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let v = json_of(&o);
+    assert_eq!(v["revision"], "r1");
+    assert_eq!(v["revisions"][0]["author"], "rsim-cli");
+    let o = named(
+        &scenarios,
+        data,
+        &[
+            "add-layer",
+            "dc-move",
+            "--title",
+            "drain",
+            "--edit",
+            "link-down r1:Ethernet1/1",
+            "--author",
+            "ann",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let v = json_of(&o);
+    assert_eq!(v["layers"][0]["author"], "ann");
+    let twin = v["twin"]["id"].as_str().unwrap().to_string();
+    let etag = v["layers"][0]["etag"].as_str().unwrap().to_string();
+
+    // A path query, a table and a claim on the scenario.
+    let folder_text = scenarios.display().to_string();
+    let with = ["--scenario", "dc-move", "--scenarios", folder_text.as_str()];
+    let mut a: Vec<String> = vec!["path".into(), topology.clone()];
+    a.extend(query("203.0.113.74"));
+    a.extend(["--no-reply", "--format", "json"].map(String::from));
+    a.extend(with.map(String::from));
+    let args: Vec<&str> = a.iter().map(String::as_str).collect();
+    let answer = json_of(&rsim(&args));
+    assert_eq!(answer["twin"]["id"], twin.as_str());
+    assert_eq!(devices(&answer), ["r1", "r3", "r2"]);
+    assert!(answer.to_string().contains(LAYER));
+    let mut a = vec![topology.as_str(), "fib", "show", "--device", "r1"];
+    a.extend(with);
+    a.extend(["--format", "json"]);
+    assert_eq!(json_of(&rsim(&a))["twin"]["id"], twin.as_str());
+    let mut both = args.clone();
+    both.extend(["--down", "r1:Ethernet1/2"]);
+    let o = rsim(&both);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(json_of(&o)["error"]["code"], "invalid_query");
+
+    // A layer that the base refuses writes no revision.
+    let file = scenarios.join("dc-move.json");
+    let kept = std::fs::read(&file).unwrap();
+    let o = named(
+        &scenarios,
+        data,
+        &["add-layer", "dc-move", "--edit", "device-down r9"],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(json_of(&o)["error"]["code"], "layer_conflict");
+    let o = named(
+        &scenarios,
+        data,
+        &[
+            "change-layer",
+            "dc-move",
+            "1",
+            "--etag",
+            "\"x.1\"",
+            "--disable",
+        ],
+    );
+    assert_eq!(json_of(&o)["error"]["code"], "twin_changed");
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+
+    let o = named(
+        &scenarios,
+        data,
+        &["change-layer", "dc-move", "1", "--etag", &etag, "--disable"],
+    );
+    let v = json_of(&o);
+    assert_eq!(v["layers"][0]["enabled"], false);
+    assert_eq!(v["revision"], "r3");
+    let o = named(
+        &scenarios,
+        data,
+        &["clone", "dc-move", "dc-move-b", "--revision", "r2"],
+    );
+    assert_eq!(
+        json_of(&o)["twin"]["layers"],
+        serde_json::json!(["link-down r1:Ethernet1/1"])
+    );
+    let o = named(&scenarios, data, &["revert", "dc-move", "r2"]);
+    assert_eq!(json_of(&o)["twin"]["id"], twin.as_str());
+    let o = named(&scenarios, data, &["list"]);
+    let names: Vec<String> = json_of(&o)["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["scenario"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["dc-move", "dc-move-b"]);
+
+    // The text output of a scenario.
+    let o = rsim(&[
+        "scenario",
+        "show",
+        "dc-move",
+        "--scenarios",
+        folder_text.as_str(),
+    ]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.starts_with("dc-move r4 on snapshot-"), "{text}");
+    assert!(text.contains("  link-down r1:Ethernet1/1\n"), "{text}");
+    assert!(text.contains("r3 rsim-cli disable layer 1 "), "{text}");
+
+    // The usage errors, and a scenario folder in the data folder.
+    assert_eq!(rsim(&["scenario", "list"]).status.code(), Some(2));
+    let o = rsim(&[
+        "scenario",
+        "create",
+        "x",
+        "--scenarios",
+        folder_text.as_str(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    let inside = format!("{data}/scenarios");
+    let o = rsim(&[
+        "scenario",
+        "create",
+        "x",
+        "--scenarios",
+        &inside,
+        "--store",
+        data,
+    ]);
+    assert_eq!(o.status.code(), Some(1));
+    // A relative scenario folder from the data folder.
+    for store in [data, "."] {
+        let o = Command::new(env!("CARGO_BIN_EXE_rsim"))
+            .args(["scenario", "create", "x", "--scenarios", "scen"])
+            .args(["--store", store, "--format", "json"])
+            .current_dir(data)
+            .output()
+            .expect("rsim runs");
+        assert_eq!(o.status.code(), Some(1), "{store}");
+        assert_eq!(json_of(&o)["error"]["code"], "scenario_store", "{store}");
+    }
+    assert_eq!(files(Path::new(data)), before);
+}

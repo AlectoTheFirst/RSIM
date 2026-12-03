@@ -5,11 +5,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use rsim_cli::commands::Loaded;
 use rsim_cli::json::{self, ErrorOut};
+use rsim_cli::scenarios::{Bases, Resolved, Scenarios, Written};
 use rsim_cli::{QueryError, args, commands, tables};
 use rsim_contract::args::Form;
 use rsim_contract::args::{TableQueryArgs, TableVerb};
 use rsim_contract::claim::ClaimArgs;
 use rsim_contract::registry;
+use rsim_contract::scenario::{
+    AddLayerArgs, ChangeLayerArgs, CloneIn, CloneScenarioArgs, CreateScenarioArgs, DeleteLayerArgs,
+    LayerChange, LayerIn, RebaseArgs, RebaseIn, RevertArgs, RevertIn, ScenarioArgs, ScenarioIn,
+};
 use rsim_contract::twin::{TwinJson, snapshot_name};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -144,7 +149,16 @@ pub struct Tools {
     reload: Option<Arc<Reload<Loaded>>>,
     /// The cycle of `HEAD` of the last read and the time of its snapshot.
     head: Arc<Mutex<Option<(u64, u64)>>>,
+    /// The named scenarios, if the server has a scenario folder.
+    named: Option<Scenarios>,
+    /// The author of the layers and the revisions that a call writes.
+    author: String,
+    /// False if a call cannot write a scenario.
+    write: bool,
 }
+
+/// The author of a write with no user.
+pub const AUTHOR: &str = "rsim-mcp";
 
 impl Default for Tools {
     fn default() -> Self {
@@ -154,6 +168,38 @@ impl Default for Tools {
             store: None,
             reload: None,
             head: Arc::default(),
+            named: None,
+            author: AUTHOR.to_string(),
+            write: true,
+        }
+    }
+}
+
+impl Bases for Tools {
+    fn newest(&self) -> Result<String, QueryError> {
+        Ok(self.twin(STORE)?.identity.base.clone())
+    }
+
+    fn check(&self, base: &str) -> Result<(), QueryError> {
+        self.held(base).map(|_| ())
+    }
+
+    fn build(
+        &self,
+        name: &str,
+        base: &str,
+        plan: &rsim_cli::scenarios::Plan,
+    ) -> Result<Loaded, QueryError> {
+        let twin = self.held(base)?;
+        match (&self.store, &twin.source) {
+            (Some(folder), Some(source)) => {
+                let cycle = source.snapshot.manifest.cycle;
+                commands::load_scenario_at(folder, cycle, name, plan)
+            }
+            _ => Err(QueryError::new(
+                rsim_cli::ErrorCode::UnknownTopology,
+                "the server has no store".to_string(),
+            )),
         }
     }
 }
@@ -500,6 +546,12 @@ impl Tools {
         if down.is_empty() {
             return Ok(base);
         }
+        if base.identity.id.contains('~') {
+            return Err(QueryError::new(
+                rsim_cli::ErrorCode::InvalidQuery,
+                format!("{} is a scenario twin and takes no down", base.identity.id),
+            ));
+        }
         let layers = commands::layers(down)?;
         let (Some(folder), Some(source)) = (&self.store, &base.source) else {
             return Err(QueryError::new(
@@ -522,9 +574,195 @@ impl Tools {
         load().map(Arc::new)
     }
 
-    /// The twin of a topology name with the layers of `down`.
-    fn twin_with(&self, topology: &str, down: &[String]) -> Result<Arc<Loaded>, QueryError> {
-        self.scenario(self.twin(topology)?, down)
+    /// The twin of a topology name with the layers of `layers`.
+    fn twin_with(&self, topology: &str, layers: &Layers) -> Result<Arc<Loaded>, QueryError> {
+        let Some(name) = &layers.scenario else {
+            return self.scenario(self.twin(topology)?, &layers.down);
+        };
+        let invalid = |d: &str| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, d.to_string());
+        if !layers.down.is_empty() {
+            return Err(invalid("a call takes down or scenario"));
+        }
+        if topology != STORE {
+            return Err(invalid("a scenario needs the topology store"));
+        }
+        self.named(&self.scenarios()?.head(name)?)
+    }
+
+    /// The same tools with the named scenarios of a scenario folder.
+    pub fn with_scenarios(mut self, scenarios: Scenarios) -> Tools {
+        self.named = Some(scenarios);
+        self
+    }
+
+    /// The same tools for the calls of `author`. With `write` false, a call
+    /// cannot write a scenario.
+    pub fn for_author(mut self, author: &str, write: bool) -> Tools {
+        self.author = author.to_string();
+        self.write = write;
+        self
+    }
+
+    /// The named scenarios of the server.
+    pub fn scenarios(&self) -> Result<&Scenarios, QueryError> {
+        self.named.as_ref().ok_or_else(|| {
+            QueryError::new(
+                rsim_cli::ErrorCode::UnknownScenario,
+                "the server has no scenario folder".to_string(),
+            )
+        })
+    }
+
+    /// True if the server has a scenario folder.
+    pub fn has_scenarios(&self) -> bool {
+        self.named.is_some()
+    }
+
+    /// The twin of the snapshot `base` that the tools hold as the current
+    /// or the previous twin of the store.
+    fn held(&self, base: &str) -> Result<Arc<Loaded>, QueryError> {
+        let second = rsim_cli::scenarios::base_second(base)?;
+        let (found, current) = self.store_snapshot(second)?;
+        if let Some(twin) = found {
+            return Ok(twin);
+        }
+        let newest = &current.identity.id;
+        Err(if current.identity.snapshot_second() > Some(second) {
+            QueryError::new(
+                rsim_cli::ErrorCode::SnapshotReplaced,
+                format!("{base} is replaced by {newest}"),
+            )
+        } else {
+            QueryError::new(
+                rsim_cli::ErrorCode::UnknownTopology,
+                format!("{base} not built, newest built snapshot {newest}"),
+            )
+        })
+    }
+
+    /// The twin of a revision of a named scenario. The tools hold it with
+    /// the last [`SCENARIOS`] scenario twins by twin ID.
+    pub fn named(&self, r: &Resolved) -> Result<Arc<Loaded>, QueryError> {
+        self.held(&r.base)?;
+        let load = || self.build(&r.name, &r.base, &r.plan);
+        let twin = self.scenarios.get_or_load(&r.identity.id, load)?;
+        if twin.identity.layers == r.identity.layers {
+            return Ok(twin);
+        }
+        // Another list of layers with the same twin ID is held.
+        load().map(Arc::new)
+    }
+
+    /// Holds the twin that a write built with the scenario twins.
+    pub fn keep(&self, written: Written) -> rsim_contract::scenario::ScenarioOut {
+        if let Some(twin) = written.twin {
+            let id = twin.identity.id.clone();
+            let _ = self
+                .scenarios
+                .get_or_load(&id, || Ok::<_, QueryError>(twin));
+        }
+        written.out
+    }
+
+    /// Calls a tool of the named scenarios. `None` is a name that is not
+    /// such a tool.
+    fn scenario_call(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+    ) -> Option<Result<String, QueryError>> {
+        let op = registry::by_tool(name).filter(|op| registry::is_scenario(op))?;
+        Some((|| {
+            let s = self.scenarios()?;
+            if op.effect == registry::Effect::ScenarioWrite && !self.write {
+                return Err(QueryError::new(
+                    rsim_cli::ErrorCode::Forbidden,
+                    format!("the tool {name} needs the scope rsim.scenario.write"),
+                ));
+            }
+            fn read<T: serde::de::DeserializeOwned>(
+                arguments: &Map<String, Value>,
+            ) -> Result<T, QueryError> {
+                serde_json::from_value(Value::Object(arguments.clone()))
+                    .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
+            }
+            let who = self.author.as_str();
+            let written = match name {
+                "list_scenarios" => {
+                    if !arguments.is_empty() {
+                        return Err(QueryError::new(
+                            rsim_cli::ErrorCode::InvalidQuery,
+                            "list_scenarios takes no argument".to_string(),
+                        ));
+                    }
+                    return s.list().map(|o| text(&o));
+                }
+                "get_scenario" => {
+                    let a: ScenarioArgs = read(arguments)?;
+                    return s.get(&a.scenario, a.revision.as_deref()).map(|o| text(&o));
+                }
+                "create_scenario" => {
+                    let a: CreateScenarioArgs = read(arguments)?;
+                    let body = ScenarioIn {
+                        name: a.scenario,
+                        base: a.base,
+                    };
+                    s.create(self, who, None, &body)
+                }
+                "clone_scenario" => {
+                    let a: CloneScenarioArgs = read(arguments)?;
+                    let body = CloneIn {
+                        name: a.name,
+                        revision: a.revision,
+                    };
+                    s.clone_as(self, who, None, &a.scenario, &body)
+                }
+                "add_layer" => {
+                    let a: AddLayerArgs = read(arguments)?;
+                    let body = LayerIn {
+                        title: a.title,
+                        enabled: a.enabled,
+                        edits: a.edits,
+                    };
+                    s.add_layer(self, who, None, &a.scenario, &body)
+                }
+                "change_layer" => {
+                    let a: ChangeLayerArgs = read(arguments)?;
+                    let body = LayerChange {
+                        title: a.title,
+                        enabled: a.enabled,
+                        edits: a.edits,
+                    };
+                    s.change_layer(self, who, &a.scenario, a.layer, &a.etag, &body)
+                }
+                "delete_layer" => {
+                    let a: DeleteLayerArgs = read(arguments)?;
+                    s.delete_layer(self, who, &a.scenario, a.layer, &a.etag)
+                }
+                "rebase_scenario" => {
+                    let a: RebaseArgs = read(arguments)?;
+                    let body = RebaseIn {
+                        base: a.base,
+                        base_hashes: a.base_hashes,
+                    };
+                    s.rebase(self, who, &a.scenario, &body)
+                }
+                "revert_scenario" => {
+                    let a: RevertArgs = read(arguments)?;
+                    let body = RevertIn {
+                        revision: a.revision,
+                    };
+                    s.revert(self, who, None, &a.scenario, &body)
+                }
+                _ => {
+                    return Err(QueryError::new(
+                        rsim_cli::ErrorCode::Internal,
+                        format!("{name} has no call"),
+                    ));
+                }
+            };
+            written.map(|w| text(&self.keep(w)))
+        })())
     }
 
     /// The state of the store of the tools that follow its newest snapshot,
@@ -569,15 +807,24 @@ impl Tools {
 
     /// Calls the tool `name`. `None` is a name that is not a tool.
     pub fn call(&self, name: &str, arguments: &Map<String, Value>) -> Option<Output> {
+        if let Some(r) = self.scenario_call(name, arguments) {
+            return Some(match r {
+                Ok(json) => Output {
+                    json,
+                    is_error: false,
+                },
+                Err(e) => error(e),
+            });
+        }
         let mut arguments = arguments.clone();
-        let down = match registry::by_tool(name) {
-            Some(op) if op.layers => match take_down(&mut arguments) {
+        let layers = match registry::by_tool(name) {
+            Some(op) if op.layers => match take_layers(&mut arguments) {
                 Ok(d) => d,
                 Err(e) => return Some(error(e)),
             },
-            _ => Vec::new(),
+            _ => Layers::default(),
         };
-        let (arguments, down) = (&arguments, down.as_slice());
+        let (arguments, down) = (&arguments, &layers);
         let r = match name {
             "list_devices" => args::topology(arguments)
                 .and_then(|t| self.twin(&t).map(|twin| commands::devices(&t, &twin)))
@@ -705,6 +952,32 @@ fn error(e: QueryError) -> Output {
     }
 }
 
+/// The layers of a call: the link-down layers of an unnamed scenario, or a
+/// named scenario.
+#[derive(Default)]
+struct Layers {
+    down: Vec<String>,
+    scenario: Option<String>,
+}
+
+/// Takes the arguments `down` and `scenario` out of the arguments.
+fn take_layers(arguments: &mut Map<String, Value>) -> Result<Layers, QueryError> {
+    let scenario = match arguments.remove("scenario") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => {
+            return Err(QueryError::new(
+                rsim_cli::ErrorCode::InvalidQuery,
+                "scenario is not a scenario name".to_string(),
+            ));
+        }
+    };
+    Ok(Layers {
+        down: take_down(arguments)?,
+        scenario,
+    })
+}
+
 /// Takes the argument `down` out of the arguments: a list of
 /// `<device>:<interface>`, or none.
 fn take_down(arguments: &mut Map<String, Value>) -> Result<Vec<String>, QueryError> {
@@ -732,16 +1005,18 @@ fn text<T: Serialize>(v: &T) -> String {
 }
 
 /// The tool definitions, from the registry of operations. `names` are the
-/// topology names.
-pub fn definitions(names: &[&str]) -> Value {
+/// topology names. With `scenarios`, the list has the tools of the named
+/// scenarios.
+pub fn definitions(names: &[&str], scenarios: bool) -> Value {
     Value::Array(
         registry::OPERATIONS
             .iter()
+            .filter(|op| scenarios || !registry::is_scenario(op))
             .filter_map(|op| {
                 Some(json!({
                     "name": op.tool?,
                     "description": op.description,
-                    "inputSchema": registry::tool_input(op, names),
+                    "inputSchema": registry::tool_input(op, names, scenarios),
                     "outputSchema": registry::tool_output(op),
                     "annotations": {"readOnlyHint": op.effect == registry::Effect::Read}
                 }))

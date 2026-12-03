@@ -143,14 +143,28 @@ impl TwinJson {
     /// each text followed by a line feed.
     pub fn scenario(time_ms: u64, layers: Vec<String>) -> TwinJson {
         let base = snapshot_name(time_ms);
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in layers.iter().flat_map(|l| l.bytes().chain(*b"\n")) {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let hex = format!("{hash:016x}");
         TwinJson {
-            id: format!("{base}~~{}", &hex[..12]),
+            id: format!("{base}~~{}", hash(layers.iter().map(String::as_str))),
+            base,
+            snapshot: Some(utc_time(time_ms)),
+            layers,
+        }
+    }
+
+    /// The twin of the scenario `name` on the snapshot of the store at a
+    /// time in milliseconds since the Unix epoch, with the label and the
+    /// text of each layer in order. The identifier is
+    /// `<snapshot>~<name>~<hash>`, where `<hash>` is the hash of
+    /// [`TwinJson::scenario`] over the lines `<label> <text>`.
+    pub fn named(time_ms: u64, name: &str, labels: &[String], layers: Vec<String>) -> TwinJson {
+        let base = snapshot_name(time_ms);
+        let lines: Vec<String> = labels
+            .iter()
+            .zip(&layers)
+            .map(|(label, text)| format!("{label} {text}"))
+            .collect();
+        TwinJson {
+            id: format!("{base}~{name}~{}", hash(lines.iter().map(String::as_str))),
             base,
             snapshot: Some(utc_time(time_ms)),
             layers,
@@ -163,15 +177,16 @@ impl TwinJson {
         snapshot_second(&self.base)
     }
 
-    /// Reads a twin identifier with no scenario. A scenario identifier is
-    /// refused until the what-if layers exist.
+    /// Reads a twin identifier with no scenario. The identifier of a
+    /// scenario does not hold its layers, and [`ScenarioRef::parse`] reads
+    /// it.
     pub fn parse(id: &str) -> Result<TwinJson, String> {
         if let Some(t) = id.strip_prefix("builtin.") {
             return TwinJson::builtin(t);
         }
         if id.starts_with(PREFIX) {
             if id.contains('~') {
-                return Err(format!("{id:?}: a scenario twin is not available"));
+                return Err(format!("{id:?} is the identifier of a scenario"));
             }
             return snapshot_second(id)
                 .map(|s| TwinJson::snapshot(s * 1000))
@@ -183,9 +198,82 @@ impl TwinJson {
     }
 }
 
+/// The first 12 hex digits of the 64-bit FNV-1a hash of the lines, each
+/// line followed by a line feed.
+fn hash<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in lines.flat_map(|l| l.bytes().chain(*b"\n")) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")[..12].to_string()
+}
+
+/// The parts of the identifier of a named scenario twin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScenarioRef {
+    /// The name of the snapshot of the base.
+    pub base: String,
+    /// The second since the Unix epoch of the snapshot of the base.
+    pub second: u64,
+    pub scenario: String,
+    /// The 12 hex digits of the hash of the layers.
+    pub hash: String,
+}
+
+impl ScenarioRef {
+    /// Reads `<snapshot>~<scenario>~<hash>` with a scenario name. `None`
+    /// for each other text, also for an unnamed scenario.
+    pub fn parse(id: &str) -> Option<ScenarioRef> {
+        let mut parts = id.split('~');
+        let (base, scenario, hash) = (parts.next()?, parts.next()?, parts.next()?);
+        let hex = |h: &str| {
+            h.len() == 12
+                && h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if parts.next().is_some() || !is_name(scenario) || !hex(hash) {
+            return None;
+        }
+        Some(ScenarioRef {
+            second: snapshot_second(base)?,
+            base: base.to_string(),
+            scenario: scenario.to_string(),
+            hash: hash.to_string(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_identifier_of_a_named_scenario_reads_back_to_its_parts() {
+        let layers = vec!["link-down r1:eth0".to_string()];
+        let t = TwinJson::named(TIME, "dc-move", &["1".into()], layers.clone());
+        let unnamed = TwinJson::scenario(TIME, layers.clone());
+        assert_eq!(t.layers, layers);
+        assert_ne!(
+            t.id,
+            TwinJson::named(TIME, "dc-move", &["2".into()], layers).id
+        );
+        let r = ScenarioRef::parse(&t.id).unwrap();
+        assert_eq!(r.base, "snapshot-2026-11-22-140512");
+        assert_eq!(r.second, TIME / 1000);
+        assert_eq!(r.scenario, "dc-move");
+        assert_eq!(format!("{}~{}~{}", r.base, r.scenario, r.hash), t.id);
+        for bad in [
+            unnamed.id.as_str(),
+            "snapshot-2026-11-22-140512",
+            "snapshot-2026-11-22-140512~a~12",
+            "snapshot-2026-11-22-140512~a~0123456789ab~x",
+            "snapshot-2026-11-22-140512~A~0123456789ab",
+            "builtin.ecmp~a~0123456789ab",
+        ] {
+            assert_eq!(ScenarioRef::parse(bad), None, "{bad}");
+        }
+    }
 
     /// 2026-11-22 14:05:12.345 UTC.
     const TIME: u64 = 1_795_356_312_345;

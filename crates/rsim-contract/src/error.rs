@@ -24,6 +24,18 @@ pub enum ErrorCode {
     /// Not a source span
     NotASourceSpan,
     Internal,
+    UnknownScenario,
+    ScenarioExists,
+    /// Layer refused on the base
+    LayerConflict,
+    /// Scenario changed by another write
+    TwinChanged,
+    /// Scenario files not readable or not writable
+    ScenarioStore,
+    /// Base snapshot not held
+    SnapshotReplaced,
+    /// Scope missing
+    Forbidden,
 }
 
 impl ErrorCode {
@@ -42,6 +54,13 @@ impl ErrorCode {
             ErrorCode::NotMasked => "not_masked",
             ErrorCode::NotASourceSpan => "not_a_source_span",
             ErrorCode::Internal => "internal",
+            ErrorCode::UnknownScenario => "unknown_scenario",
+            ErrorCode::ScenarioExists => "scenario_exists",
+            ErrorCode::LayerConflict => "layer_conflict",
+            ErrorCode::TwinChanged => "twin_changed",
+            ErrorCode::ScenarioStore => "scenario_store",
+            ErrorCode::SnapshotReplaced => "snapshot_replaced",
+            ErrorCode::Forbidden => "forbidden",
         }
     }
 }

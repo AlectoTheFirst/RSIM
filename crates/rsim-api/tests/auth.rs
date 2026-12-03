@@ -313,6 +313,124 @@ fn a_token_has_only_its_scopes_and_cannot_manage_tokens() {
     );
 }
 
+/// The result of the tool `name` at `/mcp` for the bearer token `token`.
+fn mcp_call(s: &State, token: &str, name: &str, arguments: Value) -> Value {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": "rsim-test", "version": "1"}
+        }}
+    });
+    let mut r = bearer(with_body(req("POST", "/mcp"), body), token);
+    for (k, v) in [
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", name),
+    ] {
+        r.headers.insert(k.into(), v.into());
+    }
+    let r = handle(s, &r);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    json(&r)["result"].clone()
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_scenario_write_needs_its_scope_and_a_session_write_needs_its_origin() {
+    let Some((s, _rt)) = with_db("api_auth_scenarios") else {
+        return;
+    };
+    let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-auth-scenarios");
+    let _ = std::fs::remove_dir_all(&folder);
+    let named = rsim_cli::scenarios::Scenarios::open(&folder.display().to_string(), None).unwrap();
+    let s = s.with_scenarios(named);
+    let c = setup(&s);
+    let read = new_token(&s, &c, &["rsim.read"]);
+    let write = new_token(&s, &c, &["rsim.read", "rsim.scenario.write"]);
+
+    let mut writes = 0;
+    for r in all_routes().filter(|r| r.path.starts_with("/v1/scenarios")) {
+        let m = r.method.to_ascii_uppercase();
+        let path = concrete(r.path);
+        let call = |token: &str| {
+            let mut q = bearer(with_body(req(&m, &path), json!({})), token);
+            q.headers.insert("if-match".into(), "\"x.1\"".into());
+            handle(&s, &q)
+        };
+        let res = call(&read);
+        if m == "GET" {
+            assert!(matches!(res.status, 200 | 404), "{m} {path} {}", res.status);
+            continue;
+        }
+        assert_eq!(res.status, 403, "{m} {path}");
+        assert_eq!(json(&res)["code"], "forbidden", "{m} {path}");
+        let res = call(&write);
+        assert!(
+            !matches!(res.status, 401 | 403),
+            "{m} {path} {}",
+            res.status
+        );
+        // A session with no Origin header.
+        let mut q = cookie(with_body(req(&m, &path), json!({})), &c);
+        q.headers.remove("origin");
+        let res = handle(&s, &q);
+        assert_eq!(res.status, 403, "{m} {path}");
+        assert_eq!(json(&res)["code"], "forbidden_origin", "{m} {path}");
+        let res = handle(&s, &cookie(with_body(req(&m, &path), json!({})), &c));
+        assert!(
+            !matches!(res.status, 401 | 403),
+            "{m} {path} {}",
+            res.status
+        );
+        writes += 1;
+    }
+    assert_eq!(writes, 7);
+
+    // The tools at `/mcp`.
+    let list = mcp_call(&s, &read, "list_scenarios", json!({}));
+    assert_eq!(list["structuredContent"]["scenarios"], json!([]));
+    for (tool, arguments) in [
+        ("create_scenario", json!({"scenario": "a"})),
+        ("clone_scenario", json!({"scenario": "a", "name": "b"})),
+        (
+            "add_layer",
+            json!({"scenario": "a", "edits": [{"kind": "state", "text": "device-down r1"}]}),
+        ),
+        (
+            "change_layer",
+            json!({"scenario": "a", "layer": 1, "etag": "\"x.1\"", "enabled": false}),
+        ),
+        (
+            "delete_layer",
+            json!({"scenario": "a", "layer": 1, "etag": "\"x.1\""}),
+        ),
+        (
+            "rebase_scenario",
+            json!({"scenario": "a", "base": "snapshot-2026-11-22-140512"}),
+        ),
+        (
+            "revert_scenario",
+            json!({"scenario": "a", "revision": "base"}),
+        ),
+    ] {
+        let r = mcp_call(&s, &read, tool, arguments.clone());
+        assert_eq!(r["isError"], true, "{tool}");
+        assert_eq!(
+            r["structuredContent"]["error"]["code"], "forbidden",
+            "{tool}"
+        );
+        let r = mcp_call(&s, &write, tool, arguments);
+        assert_ne!(
+            r["structuredContent"]["error"]["code"], "forbidden",
+            "{tool}"
+        );
+    }
+    assert!(!folder.join("a.json").exists());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 #[test]
 fn a_disabled_user_loses_the_session_and_the_tokens() {
     let Some((s, _rt)) = with_db("api_auth_disable") else {

@@ -154,7 +154,9 @@ Before a change is done, read each new or changed text of the change against thi
 | One trace step | `cargo run -p rsim-cli --features test-fixtures -- explain mini-enterprise --source.ip 172.31.10.20 --destination.ip 10.20.0.53 --network.transport udp --destination.port 53 --branch 0 --step 7`. Add `--source-lines` for the masked source lines of each span of the step; a hand-built topology of the tests has no source text. |
 | MCP server on stdio | `cargo run -p rsim-mcp` |
 | Path query on the newest snapshot of a store | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <a> --destination.ip <b> ...`. The data folder is the folder of `rsim-collect` with `store` and `keys`. |
-| MCP server with a store | `cargo run -p rsim-mcp -- --store <data folder>`. The tools then accept the topology `store`. |
+| MCP server with a store | `cargo run -p rsim-mcp -- --store <data folder>`. The tools then accept the topology `store`. Add `--scenarios <folder>` for the tools of the named scenarios. |
+| Named scenario | `cargo run -p rsim-cli -- scenario create <name> --scenarios <folder> --store <data folder>`, then `scenario add-layer <name> --edit 'link-down <device>:<interface>'` with the same 2 options. `scenario list` and `scenario show <name>` need only `--scenarios`. |
+| Path query on a named scenario | Add `--scenario <name> --scenarios <folder>` to a `path` command on `store:<data folder>`. |
 | Decision diagram tests | `cargo test -p rsim-dd` |
 | Decision diagram tests, release build with the validator | `cargo test -p rsim-dd --release --features dd-check` |
 | Decision diagram benchmark | `cargo bench -p rsim-dd --bench ops` |
@@ -247,7 +249,7 @@ Section 18 of the brief defines layer 2.
 - OxiDD and Batfish are test aids for oracle comparison only. Do not make them a dependency of the product.
 - Only `rsim-collect`, `rsim-inventory` and the server of `rsim-api` use an async runtime. `rsim-tui` has no async runtime, and its client test runs `rsim-api` on `tokio`.
 - A clock and random bytes are used only in `rsim-collect`, in the writer of `rsim-store`, and for the sign-in: `rsim-inventory` makes the random session tokens, API tokens and password salts, and `rsim-api` uses a monotonic timer for the limit of the request rate. The reader of `rsim-store` and `rsim-ingest` use neither. The database gives the time of each audit record, sign-in event and session, so `rsim-api` and `rsim-inventory` read no wall clock. `rsim-tui` uses a monotonic timer for the animations, the poll of the twin list and the wait of `Retry-After`. It reads no wall clock and makes no random bytes. `rustls` reads the wall clock for the validity of a certificate and makes the random bytes of TLS.
-- `crates/rsim-cli/clippy.toml` and `crates/rsim-mcp/clippy.toml` deny the file write functions and the network socket types. `crates/rsim-api/clippy.toml` denies the file write functions; the server opens its TCP listener and, with `--inventory`, its connection to the inventory database, and it writes only to that database. `crates/rsim-tui/clippy.toml` denies the file write functions and the network socket types of `std`, and only the module `export` allows the file writes. Only a test helper can allow them.
+- `crates/rsim-cli/clippy.toml` and `crates/rsim-mcp/clippy.toml` deny the file write functions and the network socket types. `crates/rsim-api/clippy.toml` denies the file write functions; the server opens its TCP listener and, with `--inventory`, its connection to the inventory database, and it writes only to that database and, with `--scenarios`, the scenario files through `rsim-scenario`. `crates/rsim-tui/clippy.toml` denies the file write functions and the network socket types of `std`, and only the module `export` allows the file writes. Only a test helper can allow them.
 - The UI dependencies have exact versions in `ui/package.json`, and the lockfile is committed.
 - Each GitHub action is pinned by its commit SHA, with the release tag as a comment. Each base image of `Containerfile` is pinned by its digest. `compose.yaml` uses only features of both `podman compose` and Docker Compose.
 
@@ -258,7 +260,8 @@ Section 18 of the brief defines layer 2.
 - The JSON output is versioned and deterministic: the same query gives the same bytes.
 - The JSON output is version 2. The summary is a list of parts, and each packet value is a set of members with field values. The field names are the names of the Elastic Common Schema where it has one, for example `source.ip`.
 - If an intended change alters the JSON output, make the stored answers in `crates/rsim-cli/tests/golden/` again (section "Commands"). The CLI test and the MCP stdio test compare their outputs with these files.
-- `rsim-mcp` uses the stdio transport and writes nothing. With `--store <data folder>`, the topology `store` is the newest snapshot of that store when a call first names it. A tool call cannot name another store.
+- `rsim-mcp` uses the stdio transport. With `--store <data folder>`, the topology `store` is the newest snapshot of that store when a call first names it. A tool call cannot name another store. It writes nothing with no `--scenarios <folder>`. With that folder, the scenario tools write only scenario files in it.
+- Only the module `folder` of `rsim-scenario` writes scenario files. `rsim-cli`, `rsim-mcp` and `rsim-api` write them only through it, in the scenario folder that the caller sets. A scenario folder in the data folder of a store is refused.
 - A topology name `store:<data folder>` opens the store with `Store::open_read`, which writes nothing. It keeps no answer between calls.
 - The libraries are `serde` and `serde_json` for JSON and `clap` for the arguments. The MCP protocol code is in-house and has no async runtime.
 
@@ -300,6 +303,7 @@ CI is in `.github/workflows/ci.yml`. For each pull request, it runs the format c
 | `store.md` | `rsim-store` |
 | `routing.md` | `rsim-routing` |
 | `guard.md` | `rsim-guard` |
+| `scenario.md` | `rsim-scenario` and the named scenarios |
 | `collect.md` | `rsim-collect` |
 | `ingest.md` | `rsim-ingest` |
 | `ingest-vyos.md` | `rsim-ingest`, VyOS |

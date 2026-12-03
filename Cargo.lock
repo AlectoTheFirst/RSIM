@@ -3200,6 +3200,7 @@ dependencies = [
  "rsim-functions",
  "rsim-guard",
  "rsim-ingest",
+ "rsim-scenario",
  "rsim-store",
  "rsim-topologies",
  "serde",
@@ -3344,6 +3345,17 @@ version = "0.1.0"
 dependencies = [
  "rsim-core",
  "rsim-functions",
+]
+
+[[package]]
+name = "rsim-scenario"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rsim-contract",
+ "rsim-ingest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

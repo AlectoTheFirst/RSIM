@@ -10,6 +10,7 @@ pub mod error;
 pub mod json;
 pub mod query;
 pub mod registry;
+pub mod scenario;
 pub mod source;
 pub mod table;
 pub mod topology;
