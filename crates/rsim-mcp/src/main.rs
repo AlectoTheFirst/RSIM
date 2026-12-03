@@ -1,7 +1,8 @@
 //! `rsim-mcp`: a Model Context Protocol server on stdio for path queries on
 //! the newest snapshot of the store of `--store <data folder>`, the topology
-//! `store`. It writes only protocol
-//! messages to stdout and its log to stderr.
+//! `store`. It writes only protocol messages to stdout and its log to
+//! stderr. With `--scenarios <folder>`, it has the tools of the named
+//! scenarios, which write scenario files in that folder.
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -17,14 +18,33 @@ fn main() -> ExitCode {
         server::LEGACY
     );
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let tools = match args.as_slice() {
-        [] => tools::Tools::default(),
-        [flag, folder] if flag == "--store" => tools::Tools::with_store(folder.clone()),
-        _ => {
-            eprintln!("usage: rsim-mcp [--store <data folder>]");
-            return ExitCode::FAILURE;
-        }
+    let usage = || {
+        eprintln!("usage: rsim-mcp [--store <data folder>] [--scenarios <folder>]");
+        ExitCode::FAILURE
     };
+    let (mut store, mut scenarios) = (None, None);
+    for pair in args.chunks(2) {
+        match pair {
+            [flag, folder] if flag == "--store" && store.is_none() => store = Some(folder.clone()),
+            [flag, folder] if flag == "--scenarios" && scenarios.is_none() => {
+                scenarios = Some(folder.clone());
+            }
+            _ => return usage(),
+        }
+    }
+    let mut tools = match &store {
+        Some(folder) => tools::Tools::with_store(folder.clone()),
+        None => tools::Tools::default(),
+    };
+    if let Some(folder) = &scenarios {
+        match rsim_cli::scenarios::Scenarios::open(folder, store.as_deref()) {
+            Ok(s) => tools = tools.with_scenarios(s),
+            Err(e) => {
+                eprintln!("rsim-mcp: {}", e.detail);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
     match server::Server::new(tools).serve(stdin, stdout) {

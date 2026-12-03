@@ -54,6 +54,9 @@ pub struct Loaded {
     /// The store and the snapshot of a store twin, for the text of its
     /// source lines; none for a hand-built topology of the tests.
     pub source: Option<crate::sources::SourceStore>,
+    /// The previews of the source layers of a scenario, in the order of
+    /// the layers.
+    pub previews: Vec<rsim_ingest::scenario::Preview>,
 }
 
 impl std::ops::Deref for Loaded {
@@ -139,6 +142,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         guests: Vec::new(),
         tables: Default::default(),
         source: None,
+        previews: Vec::new(),
     })
 }
 
@@ -182,6 +186,54 @@ pub fn load_store_at(
     cycle: Option<u64>,
     layers: &[rsim_ingest::scenario::Layer],
 ) -> Result<Loaded, QueryError> {
+    load_layers(folder, cycle, layers, None)
+}
+
+/// The cycle of the snapshot `base` of a store.
+pub fn base_cycle(store: &rsim_store::Store, base: &str) -> Result<u64, QueryError> {
+    let second = crate::scenarios::base_second(base)?;
+    store
+        .cycle_at(second)
+        .map_err(|e| QueryError::new(ErrorCode::Store, e.to_string()))?
+        .ok_or_else(|| {
+            QueryError::new(
+                ErrorCode::SnapshotReplaced,
+                format!("the store has no snapshot {base}"),
+            )
+        })
+}
+
+/// The twin of the scenario `name` on the snapshot `base` of a store, with
+/// the layers of `plan`. It reads the store and writes nothing.
+pub fn load_scenario(
+    folder: &str,
+    name: &str,
+    base: &str,
+    plan: &rsim_scenario::Plan,
+) -> Result<Loaded, QueryError> {
+    let cycle = base_cycle(&open_store(folder)?, base)?;
+    load_scenario_at(folder, cycle, name, plan)
+}
+
+/// [`load_scenario`] on the snapshot `cycle`.
+pub fn load_scenario_at(
+    folder: &str,
+    cycle: u64,
+    name: &str,
+    plan: &rsim_scenario::Plan,
+) -> Result<Loaded, QueryError> {
+    load_layers(folder, Some(cycle), &plan.layers, Some((name, plan)))
+}
+
+/// The twin of [`load_store_at`], or of the named scenario `named`, whose
+/// plan holds `layers`. A layer of a named scenario that the build refuses
+/// is a layer conflict.
+fn load_layers(
+    folder: &str,
+    cycle: Option<u64>,
+    layers: &[rsim_ingest::scenario::Layer],
+    named: Option<(&str, &rsim_scenario::Plan)>,
+) -> Result<Loaded, QueryError> {
     let err = |d: String| QueryError::new(ErrorCode::Store, d);
     let store = open_store(folder)?;
     let snap = match cycle {
@@ -191,13 +243,27 @@ pub fn load_store_at(
             .map_err(|e| err(e.to_string()))?
             .ok_or_else(|| err(format!("{folder} has no snapshot")))?,
     };
-    let estate = match rsim_ingest::estate::build_scenario(&store, &snap, layers) {
-        Ok(e) => e,
-        Err(rsim_ingest::estate::ScenarioError::Store(e)) => return Err(err(e.to_string())),
-        Err(rsim_ingest::estate::ScenarioError::Layer(e)) => {
+    let built = match named {
+        Some((_, plan)) => {
+            rsim_ingest::estate::build_scenario_as(&store, &snap, layers, &plan.labels)
+        }
+        None => rsim_ingest::estate::build_scenario(&store, &snap, layers),
+    };
+    let estate = match (built, named) {
+        (Ok(e), _) => e,
+        (Err(rsim_ingest::estate::ScenarioError::Store(e)), _) => return Err(err(e.to_string())),
+        (Err(rsim_ingest::estate::ScenarioError::Layer(e)), None) => {
             return Err(QueryError::new(ErrorCode::InvalidQuery, e.text));
         }
+        (Err(rsim_ingest::estate::ScenarioError::Layer(e)), Some((_, plan))) => {
+            let detail = match e.layer.and_then(|n| plan.labels.get(n)) {
+                Some(label) => format!("layer {label}: {}", e.text),
+                None => e.text,
+            };
+            return Err(QueryError::new(ErrorCode::LayerConflict, detail));
+        }
     };
+    let previews = estate.previews.clone();
     let coverage = estate.coverage.clone();
     let bgp = estate.bgp.clone();
     let facts = estate.facts.clone();
@@ -211,13 +277,13 @@ pub fn load_store_at(
         let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
         err(format!("the twin does not build: {}", text.join("; ")))
     })?;
-    let identity = if layers.is_empty() {
-        TwinJson::snapshot(snap.manifest.time)
-    } else {
-        TwinJson::scenario(
+    let identity = match named {
+        Some((name, plan)) => plan.identity_at(name, snap.manifest.time),
+        None if layers.is_empty() => TwinJson::snapshot(snap.manifest.time),
+        None => TwinJson::scenario(
             snap.manifest.time,
             layers.iter().map(|l| l.text()).collect(),
-        )
+        ),
     };
     Ok(Loaded {
         twin,
@@ -233,6 +299,7 @@ pub fn load_store_at(
         guests,
         tables: Default::default(),
         source: Some(crate::sources::SourceStore::new(store, snap)),
+        previews,
     })
 }
 

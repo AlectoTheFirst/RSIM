@@ -14,7 +14,7 @@ use crate::json::{
 };
 use crate::scenario::{
     AddLayerArgs, ChangeLayerArgs, CloneScenarioArgs, CreateScenarioArgs, DeleteLayerArgs,
-    RebaseArgs, RevertArgs, ScenarioArgs, ScenarioOut, ScenariosOut,
+    NamedArgs, RebaseArgs, RevertArgs, ScenarioArgs, ScenarioOut, ScenariosOut,
 };
 use crate::schema;
 use crate::table::{SearchOut, SummarizeOut, TableOut, TablesOut, UniqueOut};
@@ -300,18 +300,31 @@ pub fn by_tool(tool: &str) -> Option<&'static Operation> {
     OPERATIONS.iter().find(|o| o.tool == Some(tool))
 }
 
+/// True for an operation on the named scenarios.
+pub fn is_scenario(op: &Operation) -> bool {
+    op.http
+        .is_some_and(|(_, path)| path.starts_with("/v1/scenarios"))
+}
+
 /// The input schema of a tool: the schema of its arguments and, with
 /// `layers`, the fields of [`LayerArgs`], with the topology names as an
-/// enumeration and no other field.
-pub fn tool_input(op: &Operation, topologies: &[&str]) -> Value {
+/// enumeration and no other field. With `scenarios`, a tool with `layers`
+/// also has the fields of [`NamedArgs`].
+pub fn tool_input(op: &Operation, topologies: &[&str], scenarios: bool) -> Value {
     let mut s = op.input.map_or_else(|| json!({"type": "object"}), |f| f());
-    if op.layers
-        && let (Some(Value::Object(props)), Value::Object(extra)) = (
-            s.get_mut("properties"),
-            schema::<LayerArgs>()["properties"].take(),
-        )
-    {
-        props.extend(extra);
+    let mut extra = Vec::new();
+    if op.layers {
+        extra.push(schema::<LayerArgs>());
+        if scenarios {
+            extra.push(schema::<NamedArgs>());
+        }
+    }
+    for mut e in extra {
+        if let (Some(Value::Object(props)), Value::Object(more)) =
+            (s.get_mut("properties"), e["properties"].take())
+        {
+            props.extend(more);
+        }
     }
     if let Some(t) = s.pointer_mut("/properties/topology") {
         t["enum"] = json!(topologies);

@@ -115,6 +115,7 @@ fn loaded_with(m: &BTreeMap<String, Value>, estate: Vec<Input>) -> Loaded {
         guests: estate.guests,
         tables: Default::default(),
         source: None,
+        previews: Vec::new(),
     }
 }
 

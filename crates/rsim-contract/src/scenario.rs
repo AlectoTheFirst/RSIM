@@ -140,6 +140,14 @@ pub struct CloneIn {
     pub revision: Option<String>,
 }
 
+/// The named scenario of a query on a store twin
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NamedArgs {
+    /// Scenario name
+    pub scenario: Option<String>,
+}
+
 /// Scenario
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

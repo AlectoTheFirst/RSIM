@@ -385,6 +385,7 @@ fn one_of(list: &[fn() -> Value], components: &mut Map<String, Value>) -> Value 
 pub fn all_routes() -> impl Iterator<Item = &'static Route> {
     ROUTES
         .iter()
+        .chain(crate::scenarios::ROUTES)
         .chain(crate::inventory::ROUTES)
         .chain(crate::auth::ROUTES)
 }
@@ -439,6 +440,10 @@ pub fn document() -> Value {
                 "schema": {"type": "array", "items": {"type": "string"}}
             }));
         }
+        let headers = crate::scenarios::HEADERS.iter().filter(|h| h.0 == r.id);
+        params.extend(headers.map(|(_, name, required, d)| {
+            json!({"name": name, "in": "header", "required": required, "description": d, "schema": {"type": "string"}})
+        }));
         let files = FILES.iter().find(|(id, _)| *id == r.id).map(|f| f.1);
         let success = if let Some(media) = files {
             let content: Map<String, Value> = media

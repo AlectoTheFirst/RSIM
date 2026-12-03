@@ -10,5 +10,6 @@ pub mod inventory;
 pub mod openapi;
 pub mod problem;
 pub mod qid;
+pub mod scenarios;
 pub mod server;
 pub mod ui;

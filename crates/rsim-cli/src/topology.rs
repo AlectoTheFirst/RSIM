@@ -843,6 +843,7 @@ mod tests {
             guests: Vec::new(),
             tables: Default::default(),
             source: None,
+            previews: Vec::new(),
         }
     }
 
@@ -890,6 +891,7 @@ mod tests {
             guests: Vec::new(),
             tables: Default::default(),
             source: None,
+            previews: Vec::new(),
         }
     }
 

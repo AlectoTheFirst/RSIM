@@ -10,7 +10,7 @@ use std::sync::Arc;
 use rsim_api::handler::{Settings, State};
 use rsim_api::inventory::InventoryHandle;
 
-const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
+const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
 
 /// An origin `scheme://host[:port]` of HTTP or HTTPS with no path, in
 /// lower case.
@@ -40,6 +40,7 @@ async fn stop_signal() {
 fn main() -> ExitCode {
     let mut listen: SocketAddr = ([127, 0, 0, 1], 8787).into();
     let mut store = None;
+    let mut scenarios = None;
     let mut inventory = std::env::var(rsim_inventory::URL_VAR).ok();
     let mut inventory_ca = std::env::var(rsim_inventory::CA_FILE_VAR).ok();
     let mut env_file = None;
@@ -65,6 +66,10 @@ fn main() -> ExitCode {
             ("--listen", Some(v)) => v.parse().map(|x| listen = x).is_ok(),
             ("--store", Some(v)) => {
                 store = Some(v);
+                true
+            }
+            ("--scenarios", Some(v)) => {
+                scenarios = Some(v);
                 true
             }
             ("--allow-origin", Some(v)) => {
@@ -111,6 +116,16 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let scenarios = match scenarios
+        .map(|f: String| rsim_cli::scenarios::Scenarios::open(&f, store.as_deref()))
+        .transpose()
+    {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {}", e.detail);
+            return ExitCode::from(2);
+        }
+    };
     if !listen.ip().is_loopback() && trusted_proxies.is_empty() {
         eprintln!(
             "warning: {listen} is not a loopback address and no --trusted-proxy is set: the session cookie is not Secure, so publish the port only on a loopback address of the host or put a proxy with TLS in front"
@@ -144,6 +159,9 @@ fn main() -> ExitCode {
             public_origins,
             trusted_proxies,
         });
+        if let Some(s) = scenarios {
+            state = state.with_scenarios(s);
+        }
         if let Some(url) = &inventory {
             let ca = inventory_ca
                 .as_deref()

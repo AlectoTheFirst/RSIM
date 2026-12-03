@@ -12,8 +12,8 @@ use std::time::Instant;
 use rsim_contract::schema;
 use rsim_inventory::{
     Attempt, AuthEventPage, Principal, Role, SCOPE_ADMIN, SCOPE_INVENTORY_WRITE, SCOPE_READ,
-    SESSION_MAX_SECONDS, TOKEN_PREFIX, TokenInfo, User, Via, hash_password, new_secret,
-    secret_hash, verify_nothing, verify_password,
+    SCOPE_SCENARIO_WRITE, SESSION_MAX_SECONDS, TOKEN_PREFIX, TokenInfo, User, Via, hash_password,
+    new_secret, secret_hash, verify_nothing, verify_password,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,7 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
         ["v1", "inventory", ..] if method == "PUT" || method == "DELETE" || method == "POST" => {
             Gate::Scope(SCOPE_INVENTORY_WRITE)
         }
+        ["v1", "scenarios", ..] if method != "GET" => Gate::Scope(SCOPE_SCENARIO_WRITE),
         _ => Gate::Scope(SCOPE_READ),
     }
 }

@@ -3200,6 +3200,7 @@ dependencies = [
  "rsim-functions",
  "rsim-guard",
  "rsim-ingest",
+ "rsim-scenario",
  "rsim-store",
  "rsim-topologies",
  "serde",

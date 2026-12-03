@@ -42,6 +42,7 @@ fn loaded() -> Loaded {
         guests: estate.guests,
         tables: Default::default(),
         source: None,
+        previews: Vec::new(),
     }
 }
 

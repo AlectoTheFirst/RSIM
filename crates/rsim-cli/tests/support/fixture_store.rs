@@ -241,10 +241,69 @@ fn write_with(dir: &Path, l2: bool) {
 pub fn write_triangle(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut c = store.begin(TIME).unwrap();
+    for u in triangle_updates(&store, None) {
+        c.add(u).unwrap();
+    }
+    c.prepare()
+        .unwrap()
+        .expect("the cycle has changes")
+        .publish()
+        .unwrap();
+}
+
+/// Writes a snapshot of the second after the newest snapshot of the
+/// triangle store in `dir`, with the lines `extra` after the config of
+/// `device`. It gives the time of the snapshot.
+#[allow(dead_code, clippy::disallowed_methods)]
+pub fn write_triangle_config(dir: &Path, device: &str, extra: &str) -> u64 {
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let newest = store.head_manifest().unwrap().unwrap().time;
+    let mut c = store.begin(newest / 1000 * 1000 + 1000).unwrap();
+    for u in triangle_updates(&store, Some((device, extra))) {
+        if u.device == device {
+            c.add(u).unwrap();
+        }
+    }
+    c.prepare()
+        .unwrap()
+        .expect("the cycle has changes")
+        .publish()
+        .unwrap()
+        .manifest
+        .time
+}
+
+/// The config of a device of the OSPF triangle.
+#[allow(dead_code)]
+pub fn triangle_config(device: &str) -> String {
+    let d = triangle::devices(false)
+        .into_iter()
+        .find(|d| d.name == device);
+    d.unwrap().config
+}
+
+/// The hash of the section `config` of `device` in the newest snapshot of
+/// the store in `dir`, in hex.
+#[allow(dead_code)]
+pub fn config_hash(dir: &Path, device: &str) -> String {
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let blob = snap.devices[device].section("config").unwrap().blob;
+    blob.unwrap().to_string()
+}
+
+/// The devices of the OSPF triangle, with the lines `change.1` after the
+/// config of the device `change.0`.
+#[allow(dead_code, clippy::disallowed_methods)]
+fn triangle_updates(store: &Store, change: Option<(&str, &str)>) -> Vec<DeviceUpdate> {
     let mut e = Os;
     let opt = |v: &Option<String>| v.as_deref().map_or(Cell::Null, s);
     let mut updates = Vec::new();
-    for d in triangle::devices(false) {
+    for mut d in triangle::devices(false) {
+        if let Some((_, extra)) = change.filter(|(name, _)| *name == d.name) {
+            d.config.push_str(extra);
+        }
         let mut put = |b: &[u8]| store.put_blob(b, &mut e).unwrap();
         let config = put(d.config.as_bytes());
         let lldp = put(d.lldp.as_bytes());
@@ -309,13 +368,5 @@ pub fn write_triangle(dir: &Path) {
             management_address: None,
         });
     }
-    let mut c = store.begin(TIME).unwrap();
-    for u in updates {
-        c.add(u).unwrap();
-    }
-    c.prepare()
-        .unwrap()
-        .expect("the cycle has changes")
-        .publish()
-        .unwrap();
+    updates
 }

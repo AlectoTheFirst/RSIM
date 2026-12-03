@@ -43,6 +43,13 @@ pub fn title(code: &str) -> &'static str {
         "conflict" => "Conflict",
         "invalid_record" => "Record not valid",
         "no_inventory" => "No inventory database",
+        "unknown_scenario" => "Scenario not known",
+        "scenario_exists" => "Scenario exists",
+        "layer_conflict" => "Layer conflict",
+        "twin_changed" => "Layer changed",
+        "precondition_required" => "If-Match missing",
+        "scenario_store" => "Scenario folder not usable",
+        "forbidden" => "Not allowed",
         "inventory_unavailable" => "Inventory database not usable",
         _ => "Internal error",
     }
