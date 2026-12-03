@@ -339,6 +339,7 @@ impl<'t> Executor<'t> {
         match r {
             Ok(out) => outs.push(out),
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                drop(s);
                 count.branches = branches;
                 let safe_input = input.copy_to(&self.twin.arena(None));
                 let can_split = count.runs + pending + 1 < self.opts.max_runs;
@@ -453,9 +454,18 @@ impl<'t> Executor<'t> {
                                 let rs = rs_fwd.reply();
                                 if *branches >= self.opts.max_branches {
                                     let sa = self.twin.arena(None);
+                                    let rs_summary = rs.copy_to(&sa);
+                                    drop(rs);
+                                    drop(rs_fwd);
+                                    drop(reply_arena);
                                     let v = Verdict::Unknown(self.branch_limit());
-                                    let o = ended(&rs, ing, v);
-                                    ReplyResult::Ran(Box::new(assemble(mode, &rs, &sa, vec![o])))
+                                    let o = ended(&rs_summary, ing, v);
+                                    ReplyResult::Ran(Box::new(assemble(
+                                        mode,
+                                        &rs_summary,
+                                        &sa,
+                                        vec![o],
+                                    )))
                                 } else {
                                     let reply_state = b.state.copy_to(&reply_arena);
                                     let r = fault_of(&rs).and_then(|()| {
@@ -558,15 +568,21 @@ impl<'t> Executor<'t> {
         Ok(Frame {
             node: nodes.len() - 1,
             f,
-            key,
+            key: key.clone(),
             packets,
             pending: branches.into_iter(),
+            emitted: 0,
+            clean: true,
+            max_depth: 0,
+            paths: 0,
+            subtree_keys: std::collections::BTreeSet::from([key]),
         })
     }
 
     /// Follows every branch from the start function, depth first, in the
-    /// order of the branches, and adds each branch to `branches`. The walk
-    /// uses an explicit stack, so a long path does not use the call stack.
+    /// order of the branches, and adds each path to `branches`. Clean
+    /// subtrees that reconverge at an identical `(function, packets, ctx,
+    /// state)` are reused as DAG nodes. The walk uses an explicit stack.
     #[allow(
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
@@ -578,8 +594,23 @@ impl<'t> Executor<'t> {
         state: FlowState,
         branches: &mut usize,
     ) -> Result<Vec<ExecNode>, Stop> {
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+        struct MemoKey {
+            function: FunctionId,
+            packets: PacketSet,
+            ctx: Context,
+            state: FlowState,
+        }
+        struct MemoEntry {
+            node: usize,
+            max_depth: usize,
+            paths: usize,
+            keys: std::collections::BTreeSet<LoopKey>,
+        }
         let mut nodes = Vec::new();
         let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
+        let mut memo: BTreeMap<MemoKey, MemoEntry> = BTreeMap::new();
+        *branches += 1;
         let mut stack = vec![self.open(
             start,
             packets,
@@ -590,16 +621,43 @@ impl<'t> Executor<'t> {
         )?];
         while let Some(top) = stack.last_mut() {
             let Some(b) = top.pending.next() else {
-                if let Some(list) = visited.get_mut(&top.key) {
+                let done = stack.pop().expect("top exists");
+                if let Some(list) = visited.get_mut(&done.key) {
                     list.pop();
                     if list.is_empty() {
-                        visited.remove(&top.key);
+                        visited.remove(&done.key);
                     }
                 }
-                stack.pop();
+                if done.clean && done.subtree_keys.len() <= 256 {
+                    memo.insert(
+                        MemoKey {
+                            function: done.key.function.clone(),
+                            packets: done.packets.clone(),
+                            ctx: done.key.ctx.clone(),
+                            state: done.key.state.clone(),
+                        },
+                        MemoEntry {
+                            node: done.node,
+                            max_depth: done.max_depth,
+                            paths: done.paths.max(1),
+                            keys: done.subtree_keys.clone(),
+                        },
+                    );
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.clean &= done.clean;
+                    parent.max_depth = parent.max_depth.max(done.max_depth + 1);
+                    parent.paths += done.paths.max(1);
+                    if parent.clean {
+                        parent.subtree_keys.extend(done.subtree_keys);
+                    }
+                }
                 continue;
             };
-            *branches += 1;
+            if top.emitted > 0 {
+                *branches += 1;
+            }
+            top.emitted += 1;
             let parent = top.node;
             let step = trace_step(top.f.as_ref(), &top.packets, &b);
             fault_of(&top.packets)?;
@@ -624,6 +682,8 @@ impl<'t> Executor<'t> {
                     };
                     fault_of(&b.packets)?;
                     if !looped.is_empty() {
+                        top.clean = false;
+                        top.paths += 1;
                         let mut loop_step = step.clone();
                         loop_step.output = looped;
                         let edge = terminal(
@@ -632,6 +692,9 @@ impl<'t> Executor<'t> {
                             b.clone(),
                         );
                         nodes[parent].edges.push(edge);
+                        if !fresh.is_empty() {
+                            *branches += 1;
+                        }
                     }
                     if fresh.is_empty() {
                         continue;
@@ -639,6 +702,8 @@ impl<'t> Executor<'t> {
                     let mut fresh_step = step;
                     fresh_step.output = fresh.clone();
                     let edge = if depth >= self.opts.max_steps {
+                        top.clean = false;
+                        top.paths += 1;
                         terminal(
                             fresh_step,
                             Verdict::Unknown(Reason::new(
@@ -648,34 +713,64 @@ impl<'t> Executor<'t> {
                             b,
                         )
                     } else if *branches > self.opts.max_branches {
+                        top.clean = false;
+                        top.paths += 1;
                         terminal(fresh_step, Verdict::Unknown(self.branch_limit()), b)
                     } else {
-                        let next = next.clone();
-                        let child =
-                            self.open(&next, fresh, b.ctx, b.state, &mut nodes, &mut visited)?;
-                        let idx = child.node;
-                        stack.push(child);
-                        ExecEdge {
-                            step: fresh_step,
-                            next: Some(idx),
-                            end: None,
+                        let mkey = MemoKey {
+                            function: next.clone(),
+                            packets: fresh.clone(),
+                            ctx: b.ctx.clone(),
+                            state: b.state.clone(),
+                        };
+                        if let Some(m) = memo.get(&mkey)
+                            && depth + m.max_depth < self.opts.max_steps
+                            && *branches + m.paths.saturating_sub(1) <= self.opts.max_branches
+                            && !m.keys.iter().any(|k| visited.contains_key(k))
+                        {
+                            *branches += m.paths.saturating_sub(1);
+                            top.max_depth = top.max_depth.max(m.max_depth + 1);
+                            top.paths += m.paths;
+                            if top.clean {
+                                top.subtree_keys.extend(m.keys.iter().cloned());
+                            }
+                            ExecEdge {
+                                step: fresh_step,
+                                next: Some(m.node),
+                                end: None,
+                            }
+                        } else {
+                            let next = next.clone();
+                            let child =
+                                self.open(&next, fresh, b.ctx, b.state, &mut nodes, &mut visited)?;
+                            let idx = child.node;
+                            stack.push(child);
+                            ExecEdge {
+                                step: fresh_step,
+                                next: Some(idx),
+                                end: None,
+                            }
                         }
                     };
                     nodes[parent].edges.push(edge);
                 }
                 Outcome::Deliver(d) => {
+                    top.paths += 1;
                     let v = Verdict::Deliver(d.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Exit(x) => {
+                    top.paths += 1;
                     let v = Verdict::Exit(x.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Drop => {
+                    top.paths += 1;
                     let v = Verdict::Drop(b.reason.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Unknown => {
+                    top.paths += 1;
                     let v = Verdict::Unknown(b.reason.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
@@ -692,6 +787,11 @@ struct Frame {
     key: LoopKey,
     packets: PacketSet,
     pending: std::vec::IntoIter<Branch>,
+    emitted: usize,
+    clean: bool,
+    max_depth: usize,
+    paths: usize,
+    subtree_keys: std::collections::BTreeSet<LoopKey>,
 }
 
 /// A run that ended before a function.

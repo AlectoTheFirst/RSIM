@@ -138,6 +138,17 @@ pub struct PrefixPartition<'t, V> {
     pub uncertain: PacketSet,
 }
 
+/// The result of a partition by destination MAC address.
+#[derive(Debug)]
+pub struct MacPartition<'t, V> {
+    /// For each matched MAC, in MAC order: the value and the packets.
+    pub matched: Vec<(Mac, &'t V, PacketSet)>,
+    /// Packets with a known destination MAC that is not in the table.
+    pub unmatched: PacketSet,
+    /// Packets where the destination MAC is unknown.
+    pub uncertain: PacketSet,
+}
+
 /// A rewrite of the current header. `None` leaves a field as it is.
 /// A rewrite never changes the original request header.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -612,6 +623,167 @@ impl PacketSet {
         }
     }
 
+    /// The destination MAC address if the set is non-empty and every member
+    /// has the same known destination MAC in the current header.
+    pub fn single_dst_mac(&self) -> Option<Mac> {
+        let w = self.witness()?;
+        let FieldValue::Known(mac) = w.current.dst_mac else {
+            return None;
+        };
+        let mut lits = Vec::with_capacity(49);
+        lits.push((level(bits::U_DST_MAC, Bank::Current), false));
+        let raw = u64::from_be_bytes([
+            0, 0, mac.0[0], mac.0[1], mac.0[2], mac.0[3], mac.0[4], mac.0[5],
+        ]);
+        for i in 0..48u32 {
+            let bit = (raw >> (47 - i)) & 1 != 0;
+            lits.push((level(bits::DST_MAC.bit(i), Bank::Current), bit));
+        }
+        self.run(&[], |ops| ops.dd.all_satisfy_lits(self.edge, &lits))
+            .unwrap_or(false)
+            .then_some(mac)
+    }
+
+    /// Splits the set by one prefix on `field` of the current header.
+    pub fn split_prefix(&self, field: AddrField, prefix: Prefix) -> Split {
+        let f = match field {
+            AddrField::Src => bits::SRC_IP,
+            AddrField::Dst => bits::DST_IP,
+        };
+        let u = f.unknown.expect("an address field has an unknown bit");
+        let lits = prefix_lits(f, Bank::Current, &prefix);
+        let r = self.run(&[], |ops| {
+            let uv = ops.builder().var(u, Bank::Current)?;
+            let unc = ops.dd.and(self.edge, uv)?;
+            let known = ops.dd.diff(self.edge, uv)?;
+            if known == Edge::FALSE {
+                return Ok((Edge::FALSE, unc, Edge::FALSE));
+            }
+            let cube = ops.dd.literals(&lits)?;
+            let matched = ops.dd.and(known, cube)?;
+            let unmatched = ops.dd.diff(known, cube)?;
+            Ok((matched, unc, unmatched))
+        });
+        let (m, u_e, n) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE));
+        Split {
+            matched: self.with(m),
+            uncertain: self.with(u_e),
+            unmatched: self.with(n),
+        }
+    }
+
+    /// Partitions the set by destination MAC address against `table`.
+    pub fn partition_by_dst_mac<'t, V>(&self, table: &'t BTreeMap<Mac, V>) -> MacPartition<'t, V> {
+        if self.is_empty() {
+            return MacPartition {
+                matched: Vec::new(),
+                unmatched: self.empty(),
+                uncertain: self.empty(),
+            };
+        }
+        if let Some(mac) = self.single_dst_mac() {
+            return match table.get(&mac) {
+                Some(v) => MacPartition {
+                    matched: vec![(mac, v, self.clone())],
+                    unmatched: self.empty(),
+                    uncertain: self.empty(),
+                },
+                None => MacPartition {
+                    matched: Vec::new(),
+                    unmatched: self.clone(),
+                    uncertain: self.empty(),
+                },
+            };
+        }
+        let entries: Vec<(u64, Mac, &'t V)> = table
+            .iter()
+            .map(|(&m, v)| {
+                let raw =
+                    u64::from_be_bytes([0, 0, m.0[0], m.0[1], m.0[2], m.0[3], m.0[4], m.0[5]]);
+                (raw, m, v)
+            })
+            .collect();
+        let res = self.run(&[], |ops| {
+            let uv = ops.builder().var(bits::U_DST_MAC, Bank::Current)?;
+            let unc = ops.dd.and(self.edge, uv)?;
+            let known = ops.dd.diff(self.edge, uv)?;
+            if known == Edge::FALSE || entries.is_empty() {
+                return Ok((Vec::new(), known, unc));
+            }
+            let mut matched: Vec<(Mac, &'t V, Edge)> = Vec::new();
+            let mut unmatched = Edge::FALSE;
+            let mut lits = Vec::with_capacity(48);
+            // (edge, start_idx, end_idx, bit_depth)
+            let mut stack: Vec<(Edge, usize, usize, u8)> = vec![(known, 0, entries.len(), 0)];
+            while let Some((edge, start, end, depth)) = stack.pop() {
+                if edge == Edge::FALSE {
+                    continue;
+                }
+                if start >= end {
+                    unmatched = ops.dd.or(unmatched, edge)?;
+                    continue;
+                }
+                let first_raw = entries[start].0;
+                let last_raw = entries[end - 1].0;
+                let common_end: u8 = if first_raw == last_raw {
+                    48
+                } else {
+                    let xor = (first_raw ^ last_raw) << (16 + depth);
+                    (depth + xor.leading_zeros() as u8).min(48)
+                };
+                let keep = if common_end > depth {
+                    lits.clear();
+                    for i in depth..common_end {
+                        let bit = (first_raw >> (47 - i)) & 1 != 0;
+                        lits.push((level(bits::DST_MAC.bit(u32::from(i)), Bank::Current), bit));
+                    }
+                    let cube = ops.dd.literals(&lits)?;
+                    let k = ops.dd.and(edge, cube)?;
+                    let other = ops.dd.diff(edge, cube)?;
+                    if other != Edge::FALSE {
+                        unmatched = ops.dd.or(unmatched, other)?;
+                    }
+                    k
+                } else {
+                    edge
+                };
+                if keep == Edge::FALSE {
+                    continue;
+                }
+                if common_end == 48 {
+                    matched.push((entries[start].1, entries[start].2, keep));
+                    continue;
+                }
+                let split_bit = 47 - common_end;
+                let mid = start
+                    + entries[start..end]
+                        .partition_point(|(raw, _, _)| (raw >> split_bit) & 1 == 0);
+                let v = ops.dd.var(level(
+                    bits::DST_MAC.bit(u32::from(common_end)),
+                    Bank::Current,
+                ))?;
+                let hi = ops.dd.and(keep, v)?;
+                let lo = ops.dd.diff(keep, v)?;
+                if hi != Edge::FALSE {
+                    stack.push((hi, mid, end, common_end + 1));
+                }
+                if lo != Edge::FALSE {
+                    stack.push((lo, start, mid, common_end + 1));
+                }
+            }
+            Ok((matched, unmatched, unc))
+        });
+        let (matched, unmatched, unc) = res.unwrap_or((Vec::new(), Edge::FALSE, Edge::FALSE));
+        MacPartition {
+            matched: matched
+                .into_iter()
+                .map(|(m, v, e)| (m, v, self.with(e)))
+                .collect(),
+            unmatched: self.with(unmatched),
+            uncertain: self.with(unc),
+        }
+    }
+
     /// Partitions the set by longest-prefix match of an address field.
     pub fn partition_by_prefix<'t, V, T>(
         &self,
@@ -663,83 +835,97 @@ impl PacketSet {
                 }
             }
         }
-        // A walk along the trie of the table. It visits only the trie nodes
-        // that hold packets of the set. The bits between the depths of 2
-        // nodes are the bits of the key of the lower node; the packets with
-        // another bit there get the best entry above.
-        let mut parts: BTreeMap<usize, PacketSet> = BTreeMap::new();
-        let mut unmatched = self.empty();
-        for v6 in [false, true] {
-            let fam = known.in_family(v6);
-            if fam.is_empty() {
-                continue;
-            }
-            let Some(root) = table.walk_root(v6) else {
-                unmatched = unmatched.union(&fam);
-                continue;
-            };
-            let off: u32 = if v6 { 0 } else { 96 };
-            let width: u8 = if v6 { 128 } else { 32 };
-            let bit = |i: u8| f.bit(off + u32::from(i));
-            let mut give = |set: PacketSet, best: Option<usize>| match best {
-                Some(e) => {
-                    let x = match parts.remove(&e) {
-                        Some(x) => x.union(&set),
-                        None => set,
-                    };
-                    parts.insert(e, x);
-                }
-                None => unmatched = unmatched.union(&set),
-            };
-            // (trie node, packets, best entry above)
-            let mut stack = vec![(root, fam, None::<usize>)];
-            while let Some((n, set, best)) = stack.pop() {
-                let node = table.walk_node(n);
-                let best = node.entry.map(|e| e.0).or(best);
-                if node.depth == width || node.children == [None, None] {
-                    give(set, best);
+        // A walk along the trie of the table inside one arena lock. Compressed
+        // edges are intersected as one `literals` cube.
+        let walked = known.run(&[], |ops| {
+            let mut parts: BTreeMap<usize, Edge> = BTreeMap::new();
+            let mut unmatched = Edge::FALSE;
+            let mut lits = Vec::with_capacity(128);
+            for v6 in [false, true] {
+                let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
+                let fam = ops.dd.and(known.edge, af)?;
+                if fam == Edge::FALSE {
                     continue;
                 }
-                let (zero, one) = set.split_bit(bit(node.depth));
-                for (b, part) in [(1usize, one), (0usize, zero)] {
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let Some(c) = node.children[b] else {
-                        give(part, best);
-                        continue;
+                let Some(root) = table.walk_root(v6) else {
+                    unmatched = ops.dd.or(unmatched, fam)?;
+                    continue;
+                };
+                let off: u32 = if v6 { 0 } else { 96 };
+                let width: u8 = if v6 { 128 } else { 32 };
+                let bit_lvl = |i: u8| level(f.bit(off + u32::from(i)), Bank::Current);
+                // (trie node, edge, best entry above)
+                let mut stack = vec![(root, fam, None::<usize>)];
+                while let Some((n, edge, best)) = stack.pop() {
+                    let node = table.walk_node(n);
+                    let best = node.entry.map(|e| e.0).or(best);
+                    let mut give = |ops: &mut crate::set::Ops<'_>,
+                                    e_add: Edge,
+                                    b: Option<usize>|
+                     -> Result<(), DdError> {
+                        if e_add == Edge::FALSE {
+                            return Ok(());
+                        }
+                        match b {
+                            Some(idx) => {
+                                let merged = match parts.remove(&idx) {
+                                    Some(prev) => ops.dd.or(prev, e_add)?,
+                                    None => e_add,
+                                };
+                                parts.insert(idx, merged);
+                            }
+                            None => unmatched = ops.dd.or(unmatched, e_add)?,
+                        }
+                        Ok(())
                     };
-                    let child = table.walk_node(c);
-                    let mut part = part;
-                    for i in node.depth + 1..child.depth {
-                        let (z, o) = part.split_bit(bit(i));
-                        let (keep, other) = if addr_bit(child.key, i) {
-                            (o, z)
-                        } else {
-                            (z, o)
-                        };
-                        if !other.is_empty() {
-                            give(other, best);
-                        }
-                        part = keep;
-                        if part.is_empty() {
-                            break;
-                        }
+                    if node.depth == width || node.children == [None, None] {
+                        give(ops, edge, best)?;
+                        continue;
                     }
-                    if !part.is_empty() {
-                        stack.push((c, part, best));
+                    let v = ops.dd.var(bit_lvl(node.depth))?;
+                    let one = ops.dd.and(edge, v)?;
+                    let zero = ops.dd.diff(edge, v)?;
+                    for (b, part) in [(1usize, one), (0usize, zero)] {
+                        if part == Edge::FALSE {
+                            continue;
+                        }
+                        let Some(c) = node.children[b] else {
+                            give(ops, part, best)?;
+                            continue;
+                        };
+                        let child = table.walk_node(c);
+                        let keep = if child.depth > node.depth + 1 {
+                            lits.clear();
+                            for i in node.depth + 1..child.depth {
+                                lits.push((bit_lvl(i), addr_bit(child.key, i)));
+                            }
+                            let cube = ops.dd.literals(&lits)?;
+                            let k = ops.dd.and(part, cube)?;
+                            let other = ops.dd.diff(part, cube)?;
+                            if other != Edge::FALSE {
+                                give(ops, other, best)?;
+                            }
+                            k
+                        } else {
+                            part
+                        };
+                        if keep != Edge::FALSE {
+                            stack.push((c, keep, best));
+                        }
                     }
                 }
             }
-        }
-        for (i, set) in parts {
+            Ok((parts, unmatched))
+        });
+        let (parts, unmatched_e) = walked.unwrap_or((BTreeMap::new(), Edge::FALSE));
+        for (i, edge) in parts {
             let (p, v) = table.entry(i);
-            matched.push((p, v, set));
+            matched.push((p, v, self.with(edge)));
         }
         matched.sort_by_key(|(p, _, _)| *p);
         PrefixPartition {
             matched,
-            unmatched,
+            unmatched: self.with(unmatched_e),
             uncertain,
         }
     }
@@ -811,126 +997,138 @@ impl PacketSet {
                 }
             }
         }
-        let mut groups: BTreeMap<K, GroupPart<K>> = BTreeMap::new();
-        let mut unmatched = self.empty();
-        for v6 in [false, true] {
-            let fam = known.in_family(v6);
-            if fam.is_empty() {
-                continue;
-            }
-            let Some(root) = table.walk_root(v6) else {
-                unmatched = unmatched.union(&fam);
-                continue;
-            };
-            let off: u32 = if v6 { 0 } else { 96 };
-            let width: u8 = if v6 { 128 } else { 32 };
-            let bit = |i: u8| f.bit(off + u32::from(i));
-            // (best entry above with its group)
-            type Best<K> = Option<(usize, K)>;
-            let mut give = |set: PacketSet, best: &Best<K>, subtree: Option<u32>| match best {
-                Some((e, k)) => {
-                    let g = groups.entry(k.clone()).or_insert_with(|| GroupPart {
-                        key: k.clone(),
-                        entries: Vec::new(),
-                        subtrees: Vec::new(),
-                        packets: set.empty(),
-                    });
-                    g.packets = g.packets.union(&set);
-                    match subtree {
-                        Some(n) => g.subtrees.push(n),
-                        None => g.entries.push(*e),
-                    }
-                }
-                None => unmatched = unmatched.union(&set),
-            };
-            let mut stack: Vec<(u32, PacketSet, Best<K>)> = vec![(root, fam, None)];
-            while let Some((n, set, best)) = stack.pop() {
-                let node = table.walk_node(n);
-                let best = match node.entry {
-                    Some((i, _, v)) => Some((i, key(v))),
-                    None => best,
-                };
-                if let Some(k) = uniform(n)
-                    && (node.entry.is_some() || best.as_ref().is_some_and(|b| b.1 == k))
-                {
-                    let e = best.as_ref().map_or(0, |b| b.0);
-                    if node.entry.is_none() {
-                        // The packets between the entries of the subtree
-                        // match the entry above.
-                        give(set.empty(), &Some((e, k.clone())), None);
-                    }
-                    give(set, &Some((e, k)), Some(n));
-                    continue;
-                }
-                if node.depth == width || node.children == [None, None] {
-                    give(set, &best, None);
-                    continue;
-                }
-                let (zero, one) = set.split_bit(bit(node.depth));
-                for (b, part) in [(1usize, one), (0usize, zero)] {
-                    if part.is_empty() {
-                        continue;
-                    }
-                    let Some(c) = node.children[b] else {
-                        give(part, &best, None);
-                        continue;
-                    };
-                    let child = table.walk_node(c);
-                    let mut part = part;
-                    for i in node.depth + 1..child.depth {
-                        let (z, o) = part.split_bit(bit(i));
-                        let (keep, other) = if addr_bit(child.key, i) {
-                            (o, z)
-                        } else {
-                            (z, o)
-                        };
-                        if !other.is_empty() {
-                            give(other, &best, None);
-                        }
-                        part = keep;
-                        if part.is_empty() {
-                            break;
-                        }
-                    }
-                    if !part.is_empty() {
-                        stack.push((c, part, best.clone()));
-                    }
-                }
-            }
+        type Best<K> = Option<(usize, K)>;
+        struct RawGroup<K> {
+            key: K,
+            entries: Vec<usize>,
+            subtrees: Vec<u32>,
+            edge: Edge,
         }
-        let groups = groups
+        let walked = known.run(&[], |ops| {
+            let mut groups: BTreeMap<K, RawGroup<K>> = BTreeMap::new();
+            let mut unmatched = Edge::FALSE;
+            let mut lits = Vec::with_capacity(128);
+            for v6 in [false, true] {
+                let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
+                let fam = ops.dd.and(known.edge, af)?;
+                if fam == Edge::FALSE {
+                    continue;
+                }
+                let Some(root) = table.walk_root(v6) else {
+                    unmatched = ops.dd.or(unmatched, fam)?;
+                    continue;
+                };
+                let off: u32 = if v6 { 0 } else { 96 };
+                let width: u8 = if v6 { 128 } else { 32 };
+                let bit_lvl = |i: u8| level(f.bit(off + u32::from(i)), Bank::Current);
+                let mut stack: Vec<(u32, Edge, Best<K>)> = vec![(root, fam, None)];
+                while let Some((n, edge, best)) = stack.pop() {
+                    let node = table.walk_node(n);
+                    let best = match node.entry {
+                        Some((i, _, v)) => Some((i, key(v))),
+                        None => best,
+                    };
+                    let mut give = |ops: &mut crate::set::Ops<'_>,
+                                    e_add: Edge,
+                                    b: &Best<K>,
+                                    subtree: Option<u32>|
+                     -> Result<(), DdError> {
+                        match b {
+                            Some((e_idx, k)) => {
+                                let g = groups.entry(k.clone()).or_insert_with(|| RawGroup {
+                                    key: k.clone(),
+                                    entries: Vec::new(),
+                                    subtrees: Vec::new(),
+                                    edge: Edge::FALSE,
+                                });
+                                if e_add != Edge::FALSE {
+                                    g.edge = ops.dd.or(g.edge, e_add)?;
+                                }
+                                match subtree {
+                                    Some(sn) => g.subtrees.push(sn),
+                                    None => g.entries.push(*e_idx),
+                                }
+                            }
+                            None => {
+                                if e_add != Edge::FALSE {
+                                    unmatched = ops.dd.or(unmatched, e_add)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    if let Some(k) = uniform(n)
+                        && (node.entry.is_some() || best.as_ref().is_some_and(|b| b.1 == k))
+                    {
+                        let e = best.as_ref().map_or(0, |b| b.0);
+                        if node.entry.is_none() {
+                            // The packets between the entries of the subtree
+                            // match the entry above.
+                            give(ops, Edge::FALSE, &Some((e, k.clone())), None)?;
+                        }
+                        give(ops, edge, &Some((e, k)), Some(n))?;
+                        continue;
+                    }
+                    if node.depth == width || node.children == [None, None] {
+                        give(ops, edge, &best, None)?;
+                        continue;
+                    }
+                    let v = ops.dd.var(bit_lvl(node.depth))?;
+                    let one = ops.dd.and(edge, v)?;
+                    let zero = ops.dd.diff(edge, v)?;
+                    for (b, part) in [(1usize, one), (0usize, zero)] {
+                        if part == Edge::FALSE {
+                            continue;
+                        }
+                        let Some(c) = node.children[b] else {
+                            give(ops, part, &best, None)?;
+                            continue;
+                        };
+                        let child = table.walk_node(c);
+                        let keep = if child.depth > node.depth + 1 {
+                            lits.clear();
+                            for i in node.depth + 1..child.depth {
+                                lits.push((bit_lvl(i), addr_bit(child.key, i)));
+                            }
+                            let cube = ops.dd.literals(&lits)?;
+                            let k = ops.dd.and(part, cube)?;
+                            let other = ops.dd.diff(part, cube)?;
+                            if other != Edge::FALSE {
+                                give(ops, other, &best, None)?;
+                            }
+                            k
+                        } else {
+                            part
+                        };
+                        if keep != Edge::FALSE {
+                            stack.push((c, keep, best.clone()));
+                        }
+                    }
+                }
+            }
+            Ok((groups, unmatched))
+        });
+        let (raw_groups, unmatched_e) = walked.unwrap_or((BTreeMap::new(), Edge::FALSE));
+        let groups = raw_groups
             .into_values()
             .map(|mut g| {
                 g.entries.sort_unstable();
                 g.entries.dedup();
                 g.subtrees.sort_unstable();
                 g.subtrees.dedup();
-                g
+                GroupPart {
+                    key: g.key,
+                    entries: g.entries,
+                    subtrees: g.subtrees,
+                    packets: self.with(g.edge),
+                }
             })
             .collect();
         GroupPartition {
             groups,
-            unmatched,
+            unmatched: self.with(unmatched_e),
             uncertain,
         }
-    }
-
-    /// The members with the address family `v6` in the current header.
-    fn in_family(&self, v6: bool) -> PacketSet {
-        self.op(&[], |ops| {
-            let e = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
-            ops.dd.and(self.edge, e)
-        })
-    }
-
-    /// The members with 0 and with 1 in a bit of the current header.
-    fn split_bit(&self, bit: u32) -> (PacketSet, PacketSet) {
-        let r = self.run(&[], |ops| {
-            let v = ops.dd.var(level(bit, Bank::Current))?;
-            Ok((ops.dd.diff(self.edge, v)?, ops.dd.and(self.edge, v)?))
-        });
-        let (z, o) = r.unwrap_or((Edge::FALSE, Edge::FALSE));
-        (self.with(z), self.with(o))
     }
 
     /// True if at least one member has a known current address in `p`.
@@ -1605,16 +1803,14 @@ impl PacketSet {
     /// fixed order of the bit table, for which the two parts are not empty.
     /// The 0 part comes first. A set with one original request gives `None`.
     pub fn split_on_first_bit(&self) -> Option<(PacketSet, PacketSet)> {
-        for x in 0..bits::BITS {
-            let r = self.run(&[], |ops| {
-                let v = ops.builder().var(x, Bank::Original)?;
-                Ok((ops.dd.diff(self.edge, v)?, ops.dd.and(self.edge, v)?))
-            })?;
-            if r.0 != Edge::FALSE && r.1 != Edge::FALSE {
-                return Some((self.with(r.0), self.with(r.1)));
-            }
-        }
-        None
+        let (lo, hi) = self.run(&[], |ops| {
+            let Some(l) = ops.dd.first_split_level(self.edge, 4, 0)? else {
+                return Ok((Edge::FALSE, Edge::FALSE));
+            };
+            let v = ops.dd.var(l)?;
+            Ok((ops.dd.diff(self.edge, v)?, ops.dd.and(self.edge, v)?))
+        })?;
+        (lo != Edge::FALSE && hi != Edge::FALSE).then(|| (self.with(lo), self.with(hi)))
     }
 
     pub(crate) fn from_edge(arena: &Arc<SetArena>, edge: Edge) -> PacketSet {
