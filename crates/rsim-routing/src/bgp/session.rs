@@ -52,9 +52,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::policy::{
-    Direction, PolicyResult, neighbor_policy, neighbor_policy_next_hop, policy_reads,
-};
+use super::policy::{Direction, PolicyResult, neighbor_policy_next_hop, policy_reads};
 use super::process::{BgpProcess, Neighbor, NextHopSelf};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{AsPath, BgpPath, Community, Family, Peer, Reason, RouteKey, SessionKind, Unknown};

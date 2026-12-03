@@ -355,7 +355,7 @@ type Store = BTreeMap<LsaKey, Lsa>;
 
 struct Builder<'a> {
     procs: Vec<Proc<'a>>,
-    proc_keys: BTreeSet<DbKey>,
+    proc_keys: BTreeSet<ProcessKey>,
     notes: Vec<Vec<Note>>,
     global: Vec<(String, Note)>,
     uf: UnionFind,
@@ -1664,7 +1664,7 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     let q_rid = self.procs[q].rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    let reached = abr_comp.is_some() && comp_of.get(&q_rid) == abr_comp;
+                    let reached = abr_comp.is_some() && comp_of.get(&q_rid).copied() == abr_comp;
                     if !reached {
                         missed = true;
                         let hidden = comp_of.get(&q_rid).is_none_or(|&c| comp_dangling[c])
