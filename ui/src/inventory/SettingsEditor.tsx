@@ -1,10 +1,10 @@
 // The fields of an edit of a device or a group in its panel: the text
 // fields and the choices of the record, and each setting with the value
 // that it takes when it is empty and the origin of its value.
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Pill } from "../page/Pill";
 import type { Inventory, Origin, SettingDefaults, SettingField, SettingKey, Settings, Vendors } from "./model";
-import { type Draft, SETTING_FIELDS, draftOrigin, inherited, usedSetting } from "./model";
+import { type Draft, SETTING_FIELDS, compatibleCredentials, draftOrigin, inherited, inheritedChoiceText, visibleSetting } from "./model";
 
 /** The handlers of the fields of an edit: a text change, a choice and the keys of each field. */
 export interface FieldHandlers {
@@ -63,10 +63,15 @@ export function PickField(props: { id: string; k: string; label: string; draft: 
 }
 
 /** The choices of a setting: first the inherited value, then each value, with the current value when no record has it. */
-function choices(f: SettingField, inv: Inventory, inherit: string, current: string): { value: string; text: string }[] {
-  const values = f.kind === "credential" ? inv.credentials.map((c) => c.name) : f.kind === "route" ? inv.routes.map((r) => r.name) : [...(f.choices ?? [])];
+function choices(f: SettingField, inv: Inventory, vendors: Vendors | null, vendor: string, inherit: { from: "group" | "default"; text: string }, current: string): { value: string; text: string }[] {
+  const values =
+    f.kind === "credential"
+      ? compatibleCredentials(inv.credentials, vendors, vendor).map((c) => c.name)
+      : f.kind === "route"
+        ? inv.routes.map((r) => r.name)
+        : [...(f.choices ?? [])];
   if (current && !values.includes(current)) values.push(current);
-  return [{ value: "", text: inherit }, ...values.map((v) => ({ value: v, text: v }))];
+  return [{ value: "", text: inheritedChoiceText(inherit.from, inherit.text) }, ...values.map((v) => ({ value: v, text: v }))];
 }
 
 /** The pill of the origin of a setting: the record in the parameter colour, the group or the default muted. */
@@ -95,44 +100,74 @@ export function SettingsEditor(props: {
   h: FieldHandlers;
 }) {
   const { id, h, draft } = props;
+  const visible = SETTING_FIELDS.filter((f) => !props.omit?.includes(f.key) && visibleSetting(f, props.vendors, props.vendor, draft, props.group, props.defaults));
+  const ownSet = (f: SettingField) => (draft[f.key] ?? "").trim() !== "";
+  const [showAdvanced, setShowAdvanced] = useState(() => visible.some((f) => f.advanced && ownSet(f)));
+  const [showOverrides, setShowOverrides] = useState(() => props.own === "device" && visible.some(ownSet));
+
+  const renderField = (f: SettingField) => {
+    const i = inherited(f, props.group, props.defaults, props.vendor);
+    const origin = draftOrigin(f, draft, props.group, props.own);
+    const set = origin === props.own;
+    const value = draft[f.key] ?? "";
+    const fid = `${id}-${f.key}`;
+    return (
+      <div class="inv-setting">
+        <label class="t-label muted" for={fid}>
+          {f.label}
+        </label>
+        <OriginPill origin={origin} own={props.own} />
+        {f.kind === "number" || f.kind === "text" ? (
+          <span class="inv-control">
+            <input
+              id={fid}
+              class={`t-value${f.kind === "number" ? " inv-number" : ""}${set ? " param" : ""}`}
+              value={value}
+              placeholder={i.text}
+              spellcheck={false}
+              autoComplete="off"
+              onInput={(e) => h.onInput(f.key, e.currentTarget.value)}
+              onKeyDown={h.keys(f.key)}
+            />
+            {f.unit ? <span class="t-label muted">{f.unit}</span> : null}
+          </span>
+        ) : (
+          <select id={fid} class={`t-value${set ? " param" : ""}`} value={value} onChange={(e) => h.onPick(f.key, e.currentTarget.value)} onKeyDown={h.keys(f.key)}>
+            {choices(f, props.inv, props.vendors, props.vendor, i, value).map((o) => (
+              <option value={o.value}>{o.text}</option>
+            ))}
+          </select>
+        )}
+      </div>
+    );
+  };
+
+  if (props.own === "device") {
+    const activeCount = visible.filter(ownSet).length;
+    return (
+      <div class="inv-settings">
+        <button type="button" class="ghost inv-toggle" aria-expanded={showOverrides} onClick={() => setShowOverrides((x) => !x)}>
+          {showOverrides ? "Hide overrides" : activeCount ? `Overrides (${activeCount})` : "Override group settings"}
+        </button>
+        {showOverrides ? visible.map(renderField) : null}
+      </div>
+    );
+  }
+
+  const primary = visible.filter((f) => !f.advanced);
+  const advanced = visible.filter((f) => f.advanced);
+  const advSetCount = advanced.filter(ownSet).length;
   return (
     <div class="inv-settings">
-      {SETTING_FIELDS.filter((f) => !props.omit?.includes(f.key) && usedSetting(f, props.vendors, props.vendor)).map((f) => {
-        const i = inherited(f, props.group, props.defaults, props.vendor);
-        const origin = draftOrigin(f, draft, props.group, props.own);
-        const set = origin === props.own;
-        const value = draft[f.key] ?? "";
-        const fid = `${id}-${f.key}`;
-        return (
-          <div class="inv-setting">
-            <label class="t-label muted" for={fid}>
-              {f.label}
-            </label>
-            <OriginPill origin={origin} own={props.own} />
-            {f.kind === "number" || f.kind === "text" ? (
-              <span class="inv-control">
-                <input
-                  id={fid}
-                  class={`t-value${f.kind === "number" ? " inv-number" : ""}${set ? " param" : ""}`}
-                  value={value}
-                  placeholder={i.text}
-                  spellcheck={false}
-                  autoComplete="off"
-                  onInput={(e) => h.onInput(f.key, e.currentTarget.value)}
-                  onKeyDown={h.keys(f.key)}
-                />
-                {f.unit ? <span class="t-label muted">{f.unit}</span> : null}
-              </span>
-            ) : (
-              <select id={fid} class={`t-value${set ? " param" : ""}`} value={value} onChange={(e) => h.onPick(f.key, e.currentTarget.value)} onKeyDown={h.keys(f.key)}>
-                {choices(f, props.inv, i.text, value).map((o) => (
-                  <option value={o.value}>{o.text}</option>
-                ))}
-              </select>
-            )}
-          </div>
-        );
-      })}
+      {primary.map(renderField)}
+      {advanced.length ? (
+        <>
+          <button type="button" class="ghost inv-toggle" aria-expanded={showAdvanced} onClick={() => setShowAdvanced((x) => !x)}>
+            {showAdvanced ? "Hide advanced" : advSetCount ? `Advanced (${advSetCount})` : "Advanced"}
+          </button>
+          {showAdvanced ? advanced.map(renderField) : null}
+        </>
+      ) : null}
     </div>
   );
 }

@@ -103,21 +103,29 @@ function RouteRow(props: { inv: Inventory; r: Route; editing: boolean; onEdit: (
         </>
       )}
       <span class="group">
-        <button
-          type="button"
-          aria-pressed={props.editing}
-          onClick={() => {
-            if (props.editing) save();
-            else {
-              setF(routeFields(r));
-              props.onEdit(true);
-            }
-          }}
-          onKeyDown={(e) => props.editing && e.key === "Escape" && cancel()}
-        >
-          Edit
-        </button>
-        <DeleteButton name={r.name} onDelete={() => props.write(() => deleteRoute(r.name))} />
+        {props.editing ? (
+          <>
+            <button type="button" class="primary" onClick={save}>
+              Save
+            </button>
+            <button type="button" onClick={cancel}>
+              Cancel
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setF(routeFields(r));
+                props.onEdit(true);
+              }}
+            >
+              Edit
+            </button>
+            <DeleteButton name={r.name} onDelete={() => props.write(() => deleteRoute(r.name))} />
+          </>
+        )}
       </span>
     </div>
   );
@@ -140,9 +148,11 @@ export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () =>
       title="Routes"
       flush
       foot={
-        <button type="button" aria-pressed={props.adding} onClick={() => (props.adding ? add() : props.onAdding())}>
-          Add route
-        </button>
+        !props.adding ? (
+          <button type="button" onClick={props.onAdding}>
+            Add route
+          </button>
+        ) : undefined
       }
     >
       <div class="inv-table route" role="table" aria-label="Routes">
@@ -165,7 +175,20 @@ export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () =>
               <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
             </span>
             <RouteEdit inv={inv} f={f} onChange={(x) => setF({ ...f, ...x, jumps: [...x.jumps] })} keys={keys} />
-            <span />
+            <span class="group">
+              <button type="button" class="primary" onClick={add}>
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setF(empty);
+                  props.onClose();
+                }}
+              >
+                Cancel
+              </button>
+            </span>
           </div>
         ) : null}
       </div>
@@ -232,21 +255,29 @@ function JumpHostRow(props: { inv: Inventory; j: JumpHost; editing: boolean; onE
       )}
       <Names names={routes} />
       <span class="group">
-        <button
-          type="button"
-          aria-pressed={props.editing}
-          onClick={() => {
-            if (props.editing) save();
-            else {
-              setF(jumpFields(j));
-              props.onEdit(true);
-            }
-          }}
-          onKeyDown={(e) => props.editing && e.key === "Escape" && cancel()}
-        >
-          Edit
-        </button>
-        <DeleteButton name={j.name} onDelete={() => props.write(() => deleteJumpHost(j.name))} />
+        {props.editing ? (
+          <>
+            <button type="button" class="primary" onClick={save}>
+              Save
+            </button>
+            <button type="button" onClick={cancel}>
+              Cancel
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setF(jumpFields(j));
+                props.onEdit(true);
+              }}
+            >
+              Edit
+            </button>
+            <DeleteButton name={j.name} onDelete={() => props.write(() => deleteJumpHost(j.name))} />
+          </>
+        )}
       </span>
     </div>
   );
@@ -269,9 +300,11 @@ export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: ()
       title="Jump hosts"
       flush
       foot={
-        <button type="button" aria-pressed={props.adding} onClick={() => (props.adding ? add() : props.onAdding())}>
-          Add jump host
-        </button>
+        !props.adding ? (
+          <button type="button" onClick={props.onAdding}>
+            Add jump host
+          </button>
+        ) : undefined
       }
     >
       <div class="inv-table jump" role="table" aria-label="Jump hosts">
@@ -297,7 +330,20 @@ export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: ()
             </span>
             <JumpHostEdit inv={inv} f={f} onChange={(x) => setF({ ...f, ...x })} keys={keys} />
             <span />
-            <span />
+            <span class="group">
+              <button type="button" class="primary" onClick={add}>
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setF(empty());
+                  props.onClose();
+                }}
+              >
+                Cancel
+              </button>
+            </span>
           </div>
         ) : null}
       </div>

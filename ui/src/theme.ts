@@ -215,7 +215,7 @@ export const SIZE = {
   invMark: 16,
   invCycle: 120,
   invSerial: 160,
-  invGroupAction: 72,
+  invGroupAction: 152,
   invFilter: 240,
   invSettingLabel: 128,
   invNumber: 128,

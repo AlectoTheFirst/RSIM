@@ -266,16 +266,40 @@ impl Collector {
     }
 
     /// Replaces the inventory, the sources and the time limits of the
-    /// devices before a cycle. The schedule state of each device stays.
+    /// devices before a cycle. The schedule state of each unchanged device
+    /// stays; a device whose address, vendor, credential, site or route
+    /// changed drops its backoff state.
     pub fn reconfigure(
         &mut self,
         inventory: Box<dyn Inventory>,
         sources: Vec<Arc<dyn Source>>,
         times: BTreeMap<String, TimeLimits>,
     ) {
+        let prev: BTreeMap<String, Device> = self
+            .inventory
+            .devices()
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
+        for d in inventory.devices() {
+            if prev.get(&d.id).is_some_and(|old| {
+                old.address != d.address
+                    || old.vendor != d.vendor
+                    || old.credential != d.credential
+                    || old.site != d.site
+                    || old.route != d.route
+            }) {
+                self.scheduler.forget(&d.id);
+            }
+        }
         self.inventory = inventory;
         self.sources = sources.into_iter().map(|s| (s.vendor(), s)).collect();
         self.times = Arc::new(times);
+    }
+
+    /// Drops the scheduler state of a device so it is due on the next cycle.
+    pub fn forget(&mut self, device: &str) {
+        self.scheduler.forget(device);
     }
 
     /// Sets the devices that only a request makes due.
@@ -976,5 +1000,30 @@ mod tests {
             ]
         );
         assert!(!capture.failed());
+    }
+
+    #[tokio::test]
+    async fn reconfigure_resets_backoff_when_device_connection_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), rsim_store::Keys::new([1; 32], [2; 32])).unwrap();
+        let d1 = vyos("r1");
+        let mut c = Collector::new(
+            store,
+            Box::new(vec![d1.clone()]),
+            Schedule::default(),
+            Limits::default(),
+            Arc::new(TokioClock::new(1_000)),
+        )
+        .unwrap();
+        c.scheduler.record("r1", 1_000, true, true);
+        assert_eq!(c.scheduler().failures("r1"), 1);
+
+        c.reconfigure(Box::new(vec![d1.clone()]), vec![], BTreeMap::new());
+        assert_eq!(c.scheduler().failures("r1"), 1);
+
+        let mut changed = d1;
+        changed.address = "192.0.2.2".into();
+        c.reconfigure(Box::new(vec![changed]), vec![], BTreeMap::new());
+        assert_eq!(c.scheduler().failures("r1"), 0);
     }
 }

@@ -1314,8 +1314,18 @@ fn inventory_route(
 /// its credential; a device with no credential, or a credential whose
 /// secret is not given or does not open, is an error, so that a cycle does
 /// not remove a device for a typing error.
+#[cfg(test)]
 fn setup_from_inventory(
     inv: &Inventory,
+    secrets: &Secrets,
+) -> Result<(Setup, Vec<String>), String> {
+    let resolved = inv.resolve()?;
+    setup_from_resolved(inv, &resolved, secrets)
+}
+
+fn setup_from_resolved(
+    inv: &Inventory,
+    resolved: &[rsim_inventory::ResolvedDevice],
     secrets: &Secrets,
 ) -> Result<(Setup, Vec<String>), String> {
     let env = secrets.env;
@@ -1330,7 +1340,7 @@ fn setup_from_inventory(
     };
     let mut notes = Vec::new();
     let mut references = References::default();
-    for d in inv.resolve()? {
+    for d in resolved {
         let Some(vendor) = Vendor::ALL.into_iter().find(|v| v.name() == d.vendor) else {
             notes.push(format!(
                 "{} is not collected: the vendor {} has no collector",
@@ -1639,6 +1649,7 @@ async fn configure_from_inventory(
     trust: &Arc<TrustStore>,
     memory: &Arc<VelocloudMemory>,
     collector: &mut Collector,
+    secret_revisions: &mut BTreeMap<String, Option<u64>>,
 ) -> Result<(Inventory, Vec<Device>), String> {
     let (inv, sealed) = db.load_with_secrets().await.map_err(|e| e.to_string())?;
     let secrets = Secrets {
@@ -1646,7 +1657,8 @@ async fn configure_from_inventory(
         key,
         sealed: &sealed,
     };
-    let (setup, notes) = setup_from_inventory(&inv, &secrets)?;
+    let resolved = inv.resolve()?;
+    let (setup, notes) = setup_from_resolved(&inv, &resolved, &secrets)?;
     for n in notes {
         eprintln!("{n}");
     }
@@ -1663,21 +1675,29 @@ async fn configure_from_inventory(
         sources,
         times,
     );
+    let next_revs: BTreeMap<String, Option<u64>> = inv
+        .credentials
+        .iter()
+        .map(|c| (c.name.clone(), c.secret_revision))
+        .collect();
+    for d in &devices {
+        if secret_revisions.contains_key(&d.credential)
+            && secret_revisions.get(&d.credential) != next_revs.get(&d.credential)
+        {
+            collector.forget(&d.id);
+        }
+    }
+    *secret_revisions = next_revs;
     collector.set_history(Duration::from_secs(
         u64::from(inv.collection.history_days) * 86_400,
     ));
-    collector.set_manual(manual_devices(&inv)?);
-    Ok((inv, devices))
-}
-
-/// The devices of an inventory whose collection mode is `manual`.
-fn manual_devices(inv: &Inventory) -> Result<std::collections::BTreeSet<String>, String> {
-    Ok(inv
-        .resolve()?
-        .into_iter()
+    let manual = resolved
+        .iter()
         .filter(|d| d.settings.collection.value == rsim_inventory::CollectionMode::Manual)
-        .map(|d| d.name)
-        .collect())
+        .map(|d| d.name.clone())
+        .collect();
+    collector.set_manual(manual);
+    Ok((inv, devices))
 }
 
 /// Reads the store keys, or makes new keys in a file that only the owner
@@ -1855,9 +1875,10 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
         Some(db) => {
             let stop = stop_signal();
             tokio::pin!(stop);
-            let mut shown = None;
+            let mut loaded_version: Option<u64> = None;
+            let mut secret_revisions: BTreeMap<String, Option<u64>> = BTreeMap::new();
             let mut wait = Duration::ZERO;
-            // A requested collection wakes the loop at once.
+            // A requested collection or inventory change wakes the loop at once.
             let wake = Arc::new(tokio::sync::Notify::new());
             let listener = repeat.then(|| db.listen_collect(wake.clone()));
             loop {
@@ -1867,28 +1888,39 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                     _ = wake.notified() => {}
                 }
                 wait = WAKE_LIMIT;
-                match configure_from_inventory(
-                    &db,
-                    &env,
-                    key.as_ref(),
-                    &trust,
-                    &memory,
-                    &mut collector,
-                )
-                .await
-                {
-                    Ok((inv, devices)) => {
-                        if shown != Some(inv.version) {
-                            eprintln!("inventory version {}", inv.version);
-                            print_devices(&devices);
-                            shown = Some(inv.version);
-                        }
-                    }
+                let needs_reload = match db.version().await {
+                    Ok(v) => loaded_version != Some(v),
                     Err(e) if repeat => {
+                        loaded_version = None;
                         eprintln!("error: inventory: {e}; the cycle writes nothing");
                         continue;
                     }
                     Err(e) => return Err(format!("inventory: {e}")),
+                };
+                if needs_reload {
+                    match configure_from_inventory(
+                        &db,
+                        &env,
+                        key.as_ref(),
+                        &trust,
+                        &memory,
+                        &mut collector,
+                        &mut secret_revisions,
+                    )
+                    .await
+                    {
+                        Ok((inv, devices)) => {
+                            eprintln!("inventory version {}", inv.version);
+                            print_devices(&devices);
+                            loaded_version = Some(inv.version);
+                        }
+                        Err(e) if repeat => {
+                            loaded_version = None;
+                            eprintln!("error: inventory: {e}; the cycle writes nothing");
+                            continue;
+                        }
+                        Err(e) => return Err(format!("inventory: {e}")),
+                    }
                 }
                 match db.take_collection_requests().await {
                     Ok(r) if r.is_empty() => {}

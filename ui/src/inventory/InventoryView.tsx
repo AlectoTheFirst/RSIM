@@ -66,7 +66,7 @@ const PARTS: readonly { id: Part; label: string }[] = [
 type Adding = "credential" | "jump host" | "route" | null;
 
 /** The record of the panel: a stored device or group, or a new one. */
-type Opened = { kind: "device"; name: string } | { kind: "group"; name: string } | { kind: "new device"; name: string } | { kind: "new group" } | null;
+type Opened = { kind: "device"; name: string } | { kind: "group"; name: string } | { kind: "new device"; name: string; group?: string } | { kind: "new group" } | null;
 
 /** The most rows that the list of the devices that the twin sees shows before it scrolls. */
 const SEEN_ROWS = 5;
@@ -136,7 +136,7 @@ function HeadRow() {
   );
 }
 
-function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; vendors: Vendors | null; onEdit: (name: string) => void }) {
+function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; vendors: Vendors | null; onEdit: (name: string) => void; onAddDevice: (group: string) => void }) {
   const { section: s } = props.r;
   const g = s.group;
   const transport = g ? transportOf(props.vendors, g.vendor) : null;
@@ -157,6 +157,17 @@ function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; 
       <span />
       {g ? (
         <span class="inv-action">
+          <button
+            type="button"
+            class="ghost"
+            aria-label={`Add device to ${g.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onAddDevice(g.name);
+            }}
+          >
+            Add device
+          </button>
           <button
             type="button"
             class="ghost"
@@ -504,11 +515,12 @@ export function InventoryView(props: { twin: string; row: number }) {
   } else if (opened?.kind === "new device") {
     panel = (
       <NewDevicePanel
-        key={`new:${opened.name}`}
+        key={`new:${opened.name}:${opened.group ?? ""}`}
         inv={inv}
         vendors={vendors}
         defaults={defaults}
         name={opened.name}
+        group={opened.group}
         onAdd={(f: DeviceFields, d: Draft) => writeChecked(inv.devices, newDeviceChecked(f, d), putDevice)}
         onClose={close}
         returnFocus={opener}
@@ -575,7 +587,7 @@ export function InventoryView(props: { twin: string; row: number }) {
               resetKey={`${by}\n${filter}`}
               row={(i) => {
                 const r = rows[i]!;
-                if (r.kind === "group") return <GroupRow r={r} by={by} vendors={vendors} onEdit={(name) => open({ kind: "group", name })} />;
+                if (r.kind === "group") return <GroupRow r={r} by={by} vendors={vendors} onEdit={(name) => open({ kind: "group", name })} onAddDevice={(group) => open({ kind: "new device", name: "", group })} />;
                 return <DeviceRow d={r.device} underGroup={r.underGroup} vendors={vendors} facts={factsOf(r.device.name)} now={now} />;
               }}
             />
