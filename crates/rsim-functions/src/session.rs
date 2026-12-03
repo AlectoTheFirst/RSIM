@@ -80,7 +80,7 @@ impl NetFunction for SessionLookup {
                 if rest.is_empty() {
                     break;
                 }
-                let split = rest.session_lookup(&s.relation, dir);
+                let split = rest.session_lookup_binding(&s.entry_flow, &s.commit_flow, dir);
                 let (name, m) = match dir {
                     SessionDirection::Reply => (
                         "reply",
@@ -146,7 +146,7 @@ impl NetFunction for SessionLookup {
                     self.meta.unknown(
                         split.uncertain,
                         ReasonCode::MatchUnknown,
-                        format!("session {index}, port not known"),
+                        format!("session {index}, flow field not known"),
                         ctx,
                         state,
                     ),
@@ -224,8 +224,8 @@ impl NetFunction for SessionCommit {
         if input.is_empty() {
             return Vec::new();
         }
-        let relation = entry.session_relation(input);
-        let translated = relation.changes_flow();
+        let (entry_flow, commit_flow) = entry.session_binding(input);
+        let translated = entry_flow != commit_flow;
         if !translated && !self.keep_untranslated {
             return vec![self.meta.forward(
                 input.clone(),
@@ -239,7 +239,8 @@ impl NetFunction for SessionCommit {
         let (next_state, index) = state.with_session(
             &self.meta.device,
             Session {
-                relation,
+                entry_flow,
+                commit_flow,
                 translated,
                 created_by: self.meta.id.clone(),
             },

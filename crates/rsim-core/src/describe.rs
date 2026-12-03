@@ -155,6 +155,84 @@ impl PacketSet {
     }
 }
 
+/// Precomputed cubes for `decompose` over `VALUE_FIELDS`.
+struct DescCubes {
+    f_levels: Vec<Vec<u32>>,
+    f_cubes: Vec<Edge>,
+    rest_cubes: Vec<Edge>,
+    orig_levels: Vec<Vec<u32>>,
+    cur_levels: Vec<Vec<u32>>,
+    co: Vec<Edge>,
+    cc: Vec<Edge>,
+    ci: Vec<Edge>,
+    cci: Vec<Edge>,
+    coi: Vec<Edge>,
+    coc: Vec<Edge>,
+}
+
+impl DescCubes {
+    fn build(ops: &mut Ops<'_>, inner: bool) -> Result<Self, DdError> {
+        let n = VALUE_FIELDS.len();
+        let f_levels: Vec<Vec<u32>> = VALUE_FIELDS
+            .iter()
+            .map(|&f| value_levels(f, inner))
+            .collect();
+        let mut f_cubes = Vec::with_capacity(n);
+        for ls in &f_levels {
+            f_cubes.push(ops.dd.cube(ls)?);
+        }
+        let mut rest_cubes = vec![Edge::TRUE; n];
+        for i in (0..n.saturating_sub(1)).rev() {
+            rest_cubes[i] = ops.dd.and(f_cubes[i + 1], rest_cubes[i + 1])?;
+        }
+        let mut orig_levels = Vec::with_capacity(n);
+        let mut cur_levels = Vec::with_capacity(n);
+        let mut co = Vec::with_capacity(n);
+        let mut cc = Vec::with_capacity(n);
+        let mut ci = Vec::with_capacity(n);
+        let mut cci = Vec::with_capacity(n);
+        let mut coi = Vec::with_capacity(n);
+        let mut coc = Vec::with_capacity(n);
+        for &f in &VALUE_FIELDS {
+            let bits: Vec<u32> = f.value_bits().collect();
+            let orig: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Original)).collect();
+            let cur: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Current)).collect();
+            let e_co = ops.cube(&bits, Bank::Original)?;
+            let e_cc = ops.cube(&bits, Bank::Current)?;
+            let (e_ci, e_cci, e_coi, e_coc) = if inner && has_inner(f) {
+                let e_ci = ops.cube(&bits, Bank::Inner)?;
+                let e_cci = ops.dd.and(e_cc, e_ci)?;
+                let e_coi = ops.dd.and(e_co, e_ci)?;
+                let e_coc = ops.dd.and(e_co, e_cc)?;
+                (e_ci, e_cci, e_coi, e_coc)
+            } else {
+                (Edge::TRUE, Edge::TRUE, Edge::TRUE, Edge::TRUE)
+            };
+            orig_levels.push(orig);
+            cur_levels.push(cur);
+            co.push(e_co);
+            cc.push(e_cc);
+            ci.push(e_ci);
+            cci.push(e_cci);
+            coi.push(e_coi);
+            coc.push(e_coc);
+        }
+        Ok(DescCubes {
+            f_levels,
+            f_cubes,
+            rest_cubes,
+            orig_levels,
+            cur_levels,
+            co,
+            cc,
+            ci,
+            cci,
+            coi,
+            coc,
+        })
+    }
+}
+
 fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
     let flags = flag_bits();
     let mut plain_levels = Vec::new();
@@ -167,6 +245,8 @@ fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
     encap_levels.extend((0..=bits::LAST_FLAG).map(|b| level(b, Bank::Inner)));
     let plain_cube = ops.dd.cube(&plain_levels)?;
     let encap_cube = ops.dd.cube(&encap_levels)?;
+    let mut plain_cubes: Option<DescCubes> = None;
+    let mut encap_cubes: Option<DescCubes> = None;
     let mut out = Vec::new();
     let mut rest = s;
     while rest != Edge::FALSE {
@@ -198,7 +278,18 @@ fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
                 })
             })
             .collect();
-        for row in decompose(ops, r, 0, inner, &absent)? {
+        let cubes = if inner {
+            if encap_cubes.is_none() {
+                encap_cubes = Some(DescCubes::build(ops, true)?);
+            }
+            encap_cubes.as_ref().expect("built")
+        } else {
+            if plain_cubes.is_none() {
+                plain_cubes = Some(DescCubes::build(ops, false)?);
+            }
+            plain_cubes.as_ref().expect("built")
+        };
+        for row in decompose(ops, cubes, r, 0, inner, &absent)? {
             let mut current = header(&row, Bank::Current, &flag);
             if inner {
                 current.inner = Some(Box::new(header(&row, Bank::Inner, &flag)));
@@ -328,6 +419,7 @@ fn value_levels(f: FieldBits, inner: bool) -> Vec<u32> {
 /// of the inner header.
 fn decompose(
     ops: &mut Ops<'_>,
+    cubes: &DescCubes,
     r: Edge,
     i: usize,
     inner: bool,
@@ -337,13 +429,12 @@ fn decompose(
         return Ok(vec![Vec::new()]);
     }
     let f = VALUE_FIELDS[i];
-    let f_levels = value_levels(f, inner);
+    let cube_f = cubes.f_cubes[i];
     if absent[i] {
-        let cube_f = ops.dd.cube(&f_levels)?;
         let residual = ops.dd.exists(r, cube_f)?;
         let inner_cell = (inner && has_inner(f)).then_some(Values::Absent);
         let cell: Cell = (Values::Absent, Values::Absent, inner_cell);
-        return Ok(decompose(ops, residual, i + 1, inner, absent)?
+        return Ok(decompose(ops, cubes, residual, i + 1, inner, absent)?
             .into_iter()
             .map(|t| {
                 let mut row = vec![cell.clone()];
@@ -352,12 +443,8 @@ fn decompose(
             })
             .collect());
     }
-    let rest_levels: Vec<u32> = VALUE_FIELDS[i + 1..]
-        .iter()
-        .flat_map(|g| value_levels(*g, inner))
-        .collect();
-    let cube_f = ops.dd.cube(&f_levels)?;
-    let cube_rest = ops.dd.cube(&rest_levels)?;
+    let f_levels = &cubes.f_levels[i];
+    let cube_rest = cubes.rest_cubes[i];
     let mut out = Vec::new();
     let mut rem = r;
     while rem != Edge::FALSE {
@@ -376,8 +463,8 @@ fn decompose(
         let proj = ops.dd.exists(rem, cube_rest)?;
         let group = ops.dd.diff(proj, bad)?;
         rem = ops.dd.diff(rem, group)?;
-        let tails = decompose(ops, residual, i + 1, inner, absent)?;
-        for cell in field_values(ops, group, f, inner && has_inner(f))? {
+        let tails = decompose(ops, cubes, residual, i + 1, inner, absent)?;
+        for cell in field_values(ops, cubes, group, i, inner && has_inner(f))? {
             for t in &tails {
                 let mut row = vec![cell.clone()];
                 row.extend(t.iter().cloned());
@@ -394,18 +481,17 @@ fn decompose(
 /// header, or more products.
 fn field_values(
     ops: &mut Ops<'_>,
+    cubes: &DescCubes,
     g: Edge,
-    f: FieldBits,
+    i: usize,
     inner: bool,
 ) -> Result<Vec<Cell>, DdError> {
     if inner {
-        return field_values_inner(ops, g, f);
+        return field_values_inner(ops, cubes, g, i);
     }
-    let bits: Vec<u32> = f.value_bits().collect();
-    let orig: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Original)).collect();
-    let cur: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Current)).collect();
-    let co = ops.dd.cube(&orig)?;
-    let cc = ops.dd.cube(&cur)?;
+    let f = VALUE_FIELDS[i];
+    let co = cubes.co[i];
+    let cc = cubes.cc[i];
     let o = ops.dd.exists(g, cc)?;
     let c = ops.dd.exists(g, co)?;
     let product = ops.dd.and(o, c)?;
@@ -427,7 +513,7 @@ fn field_values(
     }
     // Group the original values by the set of their current values.
     let mut out = Vec::new();
-    for (og, c0) in group_by(ops, g, &orig, co, cc)? {
+    for (og, c0) in group_by(ops, g, &cubes.orig_levels[i], co, cc)? {
         out.push((
             ranges(ops, og, f, Bank::Original)?,
             ranges(ops, c0, f, Bank::Current)?,
@@ -438,22 +524,24 @@ fn field_values(
 }
 
 /// [`field_values`] with the inner bits.
-fn field_values_inner(ops: &mut Ops<'_>, g: Edge, f: FieldBits) -> Result<Vec<Cell>, DdError> {
-    let bits: Vec<u32> = f.value_bits().collect();
-    let orig: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Original)).collect();
-    let cur: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Current)).collect();
-    let inn: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Inner)).collect();
-    let co = ops.dd.cube(&orig)?;
-    let cc = ops.dd.cube(&cur)?;
-    let ci = ops.dd.cube(&inn)?;
-    let cci = ops.dd.and(cc, ci)?;
-    let coi = ops.dd.and(co, ci)?;
-    let coc = ops.dd.and(co, cc)?;
+fn field_values_inner(
+    ops: &mut Ops<'_>,
+    cubes: &DescCubes,
+    g: Edge,
+    i: usize,
+) -> Result<Vec<Cell>, DdError> {
+    let f = VALUE_FIELDS[i];
+    let co = cubes.co[i];
+    let cc = cubes.cc[i];
+    let ci = cubes.ci[i];
+    let cci = cubes.cci[i];
+    let coi = cubes.coi[i];
+    let coc = cubes.coc[i];
     let o = ops.dd.exists(g, cci)?;
     let c = ops.dd.exists(g, coi)?;
-    let i = ops.dd.exists(g, coc)?;
+    let inn = ops.dd.exists(g, coc)?;
     let mut forms = Vec::new();
-    for (e, bank) in [(c, Bank::Current), (i, Bank::Inner)] {
+    for (e, bank) in [(c, Bank::Current), (inn, Bank::Inner)] {
         let vals = ranges(ops, e, f, bank)?;
         let eq = eq_original(ops, f, bank)?;
         // A single value first, then the original value, then a product.
@@ -479,9 +567,9 @@ fn field_values_inner(ops: &mut Ops<'_>, g: Edge, f: FieldBits) -> Result<Vec<Ce
     // Group the original values by the relation of their current and inner
     // values, and then the current values by the set of their inner values.
     let mut out = Vec::new();
-    for (og, r0) in group_by(ops, g, &orig, co, cci)? {
+    for (og, r0) in group_by(ops, g, &cubes.orig_levels[i], co, cci)? {
         let ov = ranges(ops, og, f, Bank::Original)?;
-        for (cg, i0) in group_by(ops, r0, &cur, cc, ci)? {
+        for (cg, i0) in group_by(ops, r0, &cubes.cur_levels[i], cc, ci)? {
             out.push((
                 ov.clone(),
                 ranges(ops, cg, f, Bank::Current)?,
@@ -494,6 +582,9 @@ fn field_values_inner(ops: &mut Ops<'_>, g: Edge, f: FieldBits) -> Result<Vec<Ce
 
 /// The relation "the bits of `f` in `bank` equal the original request".
 fn eq_original(ops: &mut Ops<'_>, f: FieldBits, bank: Bank) -> Result<Edge, DdError> {
+    if let Some(&eq) = ops.base.eq_orig_field.get(&(f.start, bank)) {
+        return Ok(eq);
+    }
     let mut eq = Edge::TRUE;
     let mut b = ops.builder();
     for x in f.value_bits().rev() {

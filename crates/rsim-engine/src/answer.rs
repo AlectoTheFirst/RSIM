@@ -16,8 +16,8 @@ pub enum Summary {
     /// Every path ends with this kind of verdict, with different details,
     /// for example different drop reasons.
     SameKind(VerdictKind),
-    /// The ECMP paths end differently.
-    DependsOnPath,
+    /// The ECMP paths end with more than one kind of verdict.
+    DependsOnPath(BTreeSet<VerdictKind>),
 }
 
 impl Summary {
@@ -34,7 +34,16 @@ impl Summary {
         match self {
             Summary::Same(v) => Some(v.kind()),
             Summary::SameKind(k) => Some(*k),
-            Summary::DependsOnPath => None,
+            Summary::DependsOnPath(_) => None,
+        }
+    }
+
+    /// The set of verdict kinds that can occur over the paths of this summary.
+    pub fn kinds(&self) -> BTreeSet<VerdictKind> {
+        match self {
+            Summary::Same(v) => BTreeSet::from([v.kind()]),
+            Summary::SameKind(k) => BTreeSet::from([*k]),
+            Summary::DependsOnPath(ks) => ks.clone(),
         }
     }
 }
@@ -298,18 +307,33 @@ pub fn combine_paths(paths: &[Summary]) -> Summary {
     }
     match first.kind() {
         Some(k) if paths.iter().all(|p| p.kind() == Some(k)) => Summary::SameKind(k),
-        _ => Summary::DependsOnPath,
+        _ => {
+            let mut kinds = BTreeSet::new();
+            for p in paths {
+                kinds.extend(p.kinds());
+            }
+            Summary::DependsOnPath(kinds)
+        }
     }
 }
 
 /// Combines the results of the candidates of the selection of `choice`,
 /// which is not collected: the common result, or the common kind of
-/// result. Candidates with different kinds of result give `Unknown`.
+/// result. Candidates with different kinds of result, or with unknown paths
+/// mixed into `DependsOnPath`, give `Unknown`.
 pub fn combine_candidates(choice: &FunctionId, paths: &[Summary]) -> Summary {
     let Some(first) = paths.first() else {
         unreachable!("a selection has at least one candidate")
     };
     if paths.iter().all(|p| p == first) {
+        if let Summary::DependsOnPath(ks) = first
+            && ks.contains(&VerdictKind::Unknown)
+        {
+            return Summary::Same(Verdict::Unknown(Reason::new(
+                ReasonCode::SelectionNotCollected,
+                format!("the candidates of {choice} end differently"),
+            )));
+        }
         return first.clone();
     }
     match first.kind() {
@@ -321,27 +345,52 @@ pub fn combine_candidates(choice: &FunctionId, paths: &[Summary]) -> Summary {
     }
 }
 
-/// Combines the results of the copies of a flood: delivered if a minimum of
-/// one copy delivers. If not, an exit if a minimum of one copy leaves the
-/// twin. If not, the result depends on the path if a minimum of one copy
-/// depends on the path. If not, `Unknown` if a minimum of one copy is
-/// `Unknown`. If not, dropped. The first copy of the selected kind, in the
-/// fixed order of the copies, gives the result.
+/// Combines the results of the copies of a flood:
+/// - `Deliver` if at least one copy unconditionally delivers.
+/// - Else `Unknown` if at least one copy is unconditionally `Unknown` (it
+///   could deliver and override `Exit` or `Drop`).
+/// - Else if at least one copy is `DependsOnPath`: if an unconditional `Exit`
+///   copy exists and no copy can deliver or be unknown, that `Exit` wins;
+///   otherwise `DependsOnPath` over the reachable flood verdict kinds.
+/// - Else `Exit` if at least one copy exits; else `Drop`.
 pub fn combine_flood(copies: &[Summary]) -> Summary {
-    let rank = |s: &Summary| match s.kind() {
-        Some(VerdictKind::Deliver) => 0,
-        Some(VerdictKind::Exit) => 1,
-        None => 2,
-        Some(VerdictKind::Unknown) => 3,
-        Some(VerdictKind::Drop) => 4,
-    };
-    let Some(best) = copies.iter().map(rank).min() else {
-        unreachable!("a flood has at least one copy")
-    };
-    let Some(first) = copies.iter().find(|c| rank(c) == best) else {
-        unreachable!("the minimum comes from a copy")
-    };
-    first.clone()
+    if copies.is_empty() {
+        unreachable!("a flood has at least one copy");
+    }
+    if let Some(d) = copies
+        .iter()
+        .find(|c| c.kind() == Some(VerdictKind::Deliver))
+    {
+        return d.clone();
+    }
+    if let Some(u) = copies
+        .iter()
+        .find(|c| c.kind() == Some(VerdictKind::Unknown))
+    {
+        return u.clone();
+    }
+    let has_depends = copies
+        .iter()
+        .any(|c| matches!(c, Summary::DependsOnPath(_)));
+    if has_depends {
+        let always_exit = copies.iter().find(|c| c.kind() == Some(VerdictKind::Exit));
+        let mut kinds = BTreeSet::new();
+        for c in copies {
+            kinds.extend(c.kinds());
+        }
+        if let Some(ex) = always_exit {
+            if !kinds.contains(&VerdictKind::Deliver) && !kinds.contains(&VerdictKind::Unknown) {
+                return ex.clone();
+            }
+            kinds.remove(&VerdictKind::Drop);
+            kinds.insert(VerdictKind::Exit);
+        }
+        return Summary::DependsOnPath(kinds);
+    }
+    if let Some(ex) = copies.iter().find(|c| c.kind() == Some(VerdictKind::Exit)) {
+        return ex.clone();
+    }
+    copies[0].clone()
 }
 
 /// The summary parts of the nodes of one run, from the end of each path

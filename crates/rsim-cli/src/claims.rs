@@ -222,7 +222,7 @@ fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
         let (kind, result) = match &p.summary {
             rsim_engine::Summary::Same(v) => (v.kind(), v.kind() == VerdictKind::Unknown),
             rsim_engine::Summary::SameKind(k) => (*k, *k == VerdictKind::Unknown),
-            rsim_engine::Summary::DependsOnPath => continue,
+            rsim_engine::Summary::DependsOnPath(_) => continue,
         };
         if result {
             let detail = match p.summary.verdict() {

@@ -2,7 +2,7 @@
 //! candidates by the administrative distance, and it resolves the next hops
 //! of the candidates over the routes that it installs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::Prefix;
@@ -73,21 +73,28 @@ fn rank(kind: RouteKind) -> (u8, u8) {
 
 /// The result of the resolution of one gateway.
 enum Resolved {
-    Hops(Vec<RouteNextHop>, Vec<rsim_core::SourceSpan>),
-    /// No route, a local route or a discard route.
+    Hops(
+        Vec<RouteNextHop>,
+        Vec<rsim_core::SourceSpan>,
+        BTreeSet<Prefix>,
+    ),
+    /// No route, a local route, a discard route, or a dependency cycle.
     No,
-    Unknown(String),
+    Unknown(String, BTreeSet<Prefix>),
 }
+
+type Installed = (Route, BTreeSet<Prefix>);
 
 /// The installed routes, with the longest prefix match.
 struct Table<'a> {
-    routes: &'a BTreeMap<Prefix, Route>,
+    routes: &'a BTreeMap<Prefix, Installed>,
     through_default: bool,
 }
 
 impl Table<'_> {
     /// The resolution of `gw` for a candidate of `own`. The route of `own`
-    /// does not resolve it, and a default route resolves it only with
+    /// does not resolve it, a route that transitively depends on `own` does
+    /// not resolve it, and a default route resolves it only with
     /// `through_default`.
     fn resolve(&self, gw: IpAddr, own: Prefix) -> Resolved {
         let max = if gw.is_ipv4() { 32 } else { 128 };
@@ -97,15 +104,23 @@ impl Table<'_> {
             if p == own {
                 continue;
             }
-            let Some(r) = self.routes.get(&p) else {
+            let Some((r, deps)) = self.routes.get(&p) else {
                 continue;
             };
+            if deps.contains(&own) {
+                return Resolved::No;
+            }
             if matches!(r.kind, RouteKind::Local | RouteKind::Null) {
                 return Resolved::No;
             }
+            let mut next_deps = deps.clone();
+            next_deps.insert(p);
             if r.next_hops().is_empty() {
                 let why = r.unknown_reason().unwrap_or("a route with no next hop");
-                return Resolved::Unknown(format!("next hop {gw} resolves through {p}: {why}"));
+                return Resolved::Unknown(
+                    format!("next hop {gw} resolves through {p}: {why}"),
+                    next_deps,
+                );
             }
             let hops = r
                 .next_hops()
@@ -116,7 +131,7 @@ impl Table<'_> {
                     next: h.next.clone(),
                 })
                 .collect();
-            return Resolved::Hops(hops, r.spans.clone());
+            return Resolved::Hops(hops, r.spans.clone(), next_deps);
         }
         Resolved::No
     }
@@ -124,27 +139,29 @@ impl Table<'_> {
 
 /// The state of one candidate in a pass.
 enum State {
-    /// The route that the candidate gives.
-    Route(Route),
+    /// The route that the candidate gives, with its transitive prefix dependencies.
+    Route(Route, BTreeSet<Prefix>),
     /// The candidate has no next hop that resolves.
     Absent,
-    Unknown(Route),
+    Unknown(Route, BTreeSet<Prefix>),
 }
 
 fn state(c: &Candidate, table: &Table<'_>) -> State {
     if c.gateways.is_empty() {
         return if unknown(&c.route) {
-            State::Unknown(c.route.clone())
+            State::Unknown(c.route.clone(), BTreeSet::new())
         } else {
-            State::Route(c.route.clone())
+            State::Route(c.route.clone(), BTreeSet::new())
         };
     }
     let mut hops: Vec<RouteNextHop> = c.route.next_hops().to_vec();
     let mut spans = c.route.spans.clone();
+    let mut deps = BTreeSet::new();
     for gw in &c.gateways {
         match table.resolve(*gw, c.prefix) {
-            Resolved::Hops(h, s) => {
+            Resolved::Hops(h, s, d) => {
                 hops.extend(h);
+                deps.extend(d);
                 for x in s {
                     if !spans.contains(&x) {
                         spans.push(x);
@@ -152,15 +169,16 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
                 }
             }
             Resolved::No => {}
-            Resolved::Unknown(why) => {
-                return State::Unknown(Route::unknown(c.route.kind, why, spans));
+            Resolved::Unknown(why, d) => {
+                deps.extend(d);
+                return State::Unknown(Route::unknown(c.route.kind, why, spans), deps);
             }
         }
     }
     if hops.is_empty() {
         State::Absent
     } else {
-        State::Route(Route::new(c.route.kind, hops, spans))
+        State::Route(Route::new(c.route.kind, hops, spans), deps)
     }
 }
 
@@ -169,7 +187,7 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
 /// unknown gives the route. One unknown candidate makes the route unknown.
 /// Else the candidates of the first kind give one route with all their next
 /// hops. `None` if no candidate resolves.
-fn select(list: &[Candidate], table: &Table<'_>) -> Option<Route> {
+fn select(list: &[Candidate], table: &Table<'_>) -> Option<Installed> {
     let mut i = 0;
     while i < list.len() {
         let distance = list[i].distance;
@@ -179,42 +197,56 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<Route> {
             .collect();
         i += level.len();
         let states: Vec<State> = level.iter().map(|c| state(c, table)).collect();
-        if let Some(u) = states.iter().find_map(|s| match s {
-            State::Unknown(r) => Some(r),
+        if let Some((u, u_deps)) = states.iter().find_map(|s| match s {
+            State::Unknown(r, d) => Some((r, d)),
             _ => None,
         }) {
             if level.len() == 1 {
-                return Some(u.clone());
+                return Some((u.clone(), u_deps.clone()));
             }
             let spans = level
                 .iter()
                 .flat_map(|c| c.route.spans.iter().cloned())
                 .collect();
+            let mut deps = BTreeSet::new();
+            for s in &states {
+                if let State::Route(_, d) | State::Unknown(_, d) = s {
+                    deps.extend(d.iter().copied());
+                }
+            }
             let why = u.unknown_reason().unwrap_or("a route with no next hop");
-            return Some(Route::unknown(
-                u.kind,
-                format!("a route of distance {distance}: {why}"),
-                spans,
+            return Some((
+                Route::unknown(
+                    u.kind,
+                    format!("a route of distance {distance}: {why}"),
+                    spans,
+                ),
+                deps,
             ));
         }
-        let routes: Vec<Route> = states
+        let routes: Vec<(Route, BTreeSet<Prefix>)> = states
             .into_iter()
             .filter_map(|s| match s {
-                State::Route(r) => Some(r),
+                State::Route(r, d) => Some((r, d)),
                 _ => None,
             })
             .collect();
-        let Some(first) = routes.first() else {
+        let Some((first, _)) = routes.first() else {
             continue;
         };
         let kind = first.kind;
-        let same: Vec<&Route> = routes.iter().filter(|r| r.kind == kind).collect();
+        let same: Vec<&(Route, BTreeSet<Prefix>)> =
+            routes.iter().filter(|(r, _)| r.kind == kind).collect();
         let hops = same
             .iter()
-            .flat_map(|r| r.next_hops().iter().cloned())
+            .flat_map(|(r, _)| r.next_hops().iter().cloned())
             .collect();
-        let spans = same.iter().flat_map(|r| r.spans.iter().cloned()).collect();
-        return Some(Route::new(kind, hops, spans));
+        let spans = same
+            .iter()
+            .flat_map(|(r, _)| r.spans.iter().cloned())
+            .collect();
+        let deps = same.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        return Some((Route::new(kind, hops, spans), deps));
     }
     None
 }
@@ -225,16 +257,16 @@ fn order(list: &mut [Candidate]) {
     list.sort_by_key(|c| (c.distance, rank(c.route.kind)));
 }
 
-/// The bound on the passes of the next hop resolution, as in HST
-/// `simul/convergence.py`.
+/// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
 
-/// The route table of the candidates. Each pass selects the route of each
-/// prefix in prefix order over the routes that are installed at that
-/// moment, from this pass and the passes before. The passes stop when a
-/// pass changes no route, after at most [`PASSES`] passes. The routes that
-/// the last pass still changes are unknown. `through_default` is the flag
-/// `COMPUTED_THROUGH_DEFAULT` of the vendor profile.
+/// The route table of the candidates. Runs synchronous passes over the routes
+/// of the previous pass while tracking prefix resolution dependencies so
+/// ungrounded cycles cannot self-justify. Stops at a fixed point, at an exact
+/// oscillation cycle, or after [`PASSES`] passes. Any oscillating or unsettled
+/// prefix and every prefix that transitively depends on it becomes unknown.
+/// `through_default` is the flag `COMPUTED_THROUGH_DEFAULT` of the vendor
+/// profile.
 pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
@@ -243,46 +275,80 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
     for list in by_prefix.values_mut() {
         order(list);
     }
-    let mut routes: BTreeMap<Prefix, Route> = BTreeMap::new();
-    let bound = PASSES;
-    let mut changed: Vec<Prefix> = Vec::new();
-    for _ in 0..bound {
-        changed.clear();
+    let mut routes: BTreeMap<Prefix, Installed> = BTreeMap::new();
+    let mut history: Vec<BTreeMap<Prefix, Installed>> = vec![routes.clone()];
+    let mut unsettled: BTreeSet<Prefix> = BTreeSet::new();
+    for _ in 0..PASSES {
+        let table = Table {
+            routes: &routes,
+            through_default,
+        };
+        let mut next: BTreeMap<Prefix, Installed> = BTreeMap::new();
         for (prefix, list) in &by_prefix {
-            let table = Table {
-                routes: &routes,
-                through_default,
-            };
-            let new = select(list, &table);
-            if new.as_ref() != routes.get(prefix) {
-                changed.push(*prefix);
-                match new {
-                    Some(r) => routes.insert(*prefix, r),
-                    None => routes.remove(prefix),
-                };
+            if let Some(inst) = select(list, &table) {
+                next.insert(*prefix, inst);
             }
         }
-        if changed.is_empty() {
+        if next == routes {
             break;
         }
+        if let Some(first) = history.iter().position(|h| h == &next) {
+            let cycle = &history[first..];
+            for prefix in by_prefix.keys() {
+                let base = cycle[0].get(prefix);
+                if cycle.iter().skip(1).any(|s| s.get(prefix) != base) || next.get(prefix) != base {
+                    unsettled.insert(*prefix);
+                }
+            }
+            routes = next;
+            break;
+        }
+        routes = next;
+        if history.len() == PASSES {
+            let prev = history.last().expect("history is non-empty");
+            for prefix in by_prefix.keys() {
+                if routes.get(prefix) != prev.get(prefix) {
+                    unsettled.insert(*prefix);
+                }
+            }
+            break;
+        }
+        history.push(routes.clone());
     }
-    for p in &changed {
-        let list = &by_prefix[p];
-        let spans = list
-            .iter()
-            .flat_map(|c| c.route.spans.iter().cloned())
-            .collect();
-        routes.insert(
-            *p,
-            Route::unknown(
-                list[0].route.kind,
-                "next hop resolution does not settle",
-                spans,
-            ),
-        );
+    if !unsettled.is_empty() {
+        loop {
+            let mut grew = false;
+            for (prefix, (_, deps)) in &routes {
+                if !unsettled.contains(prefix) && deps.iter().any(|d| unsettled.contains(d)) {
+                    unsettled.insert(*prefix);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for p in &unsettled {
+            let list = &by_prefix[p];
+            let spans = list
+                .iter()
+                .flat_map(|c| c.route.spans.iter().cloned())
+                .collect();
+            routes.insert(
+                *p,
+                (
+                    Route::unknown(
+                        list[0].route.kind,
+                        "next hop resolution does not settle",
+                        spans,
+                    ),
+                    BTreeSet::new(),
+                ),
+            );
+        }
     }
     let mut fib = Fib::new();
-    for (p, r) in routes {
+    for (p, (r, _)) in routes {
         fib.insert(p, r);
     }
     fib
@@ -493,6 +559,28 @@ mod tests {
         );
         assert_eq!(
             get(&fib, "192.0.2.0/24").unwrap().next_hops(),
+            [via("eth0", "198.51.100.1")]
+        );
+    }
+
+    #[test]
+    fn mutual_recursive_gateways_cannot_self_justify_after_overwriting_backup() {
+        let fib = install(
+            vec![
+                gw("198.51.100.0/24", 1, "203.0.113.1"),
+                cand("198.51.100.0/24", 200, RouteKind::Static, &["eth0"]),
+                gw("203.0.113.0/24", 1, "198.51.100.1"),
+            ],
+            false,
+        );
+        // 198.51.100.0/24 keeps its grounded AD 200 direct route on eth0
+        // rather than forming an ungrounded cycle through 203.0.113.0/24.
+        assert_eq!(
+            get(&fib, "198.51.100.0/24").unwrap().next_hops(),
+            [hop("eth0")]
+        );
+        assert_eq!(
+            get(&fib, "203.0.113.0/24").unwrap().next_hops(),
             [via("eth0", "198.51.100.1")]
         );
     }

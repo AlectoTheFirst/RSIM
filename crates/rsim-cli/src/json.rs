@@ -132,7 +132,7 @@ impl FromEngine<Summary> for SummaryResultJson {
                 verdict: None,
                 verdict_kind: Some(verdict_kind(*k)),
             },
-            Summary::DependsOnPath => SummaryResultJson {
+            Summary::DependsOnPath(_) => SummaryResultJson {
                 kind: "depends_on_path".into(),
                 verdict: None,
                 verdict_kind: None,

@@ -63,6 +63,35 @@ fn a_reply_through_a_source_nat_that_selects_a_port_matches_its_session() {
     assert_eq!(back.dst_ip, FieldValue::Known(ip("172.31.10.20")));
 }
 
+#[test]
+fn a_set_query_with_many_sources_through_snat_delivers_replies() {
+    let twin = mini_enterprise(MiniOpts::default()).build().unwrap();
+    let arena = twin.arena(None);
+    let spec = rsim_core::SetSpec {
+        src_ip: Some(vec!["172.31.10.0/24".parse().unwrap()]),
+        dst_ip: Some(vec!["10.20.0.53/32".parse().unwrap()]),
+        protocol: Some(vec![(PROTO_UDP, PROTO_UDP)]),
+        src_port: Some(vec![(40000, 40001)]),
+        dst_port: Some(vec![(53, 53)]),
+        ..rsim_core::SetSpec::default()
+    };
+    let a = Executor::new(&twin)
+        .run(&Query::set(PacketSet::from_spec(&arena, &spec)))
+        .unwrap();
+    assert!(!a.replies.is_empty());
+    for r in &a.replies {
+        let rsim_engine::ReplyResult::Ran(ans) = &r.result else {
+            panic!("reply did not run: {r:?}");
+        };
+        assert_eq!(
+            ans.verdict().map(Verdict::kind),
+            Some(rsim_core::VerdictKind::Deliver),
+            "{:?}",
+            ans.summary
+        );
+    }
+}
+
 /// The summary parts with a witness of each part.
 fn view(a: &Answer) -> Vec<String> {
     let mut v: Vec<String> = a

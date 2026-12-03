@@ -439,7 +439,10 @@ fn equal_cost_paths_are_shown_one_by_one() {
     let twin = ecmp().build().unwrap();
     let ssh = tcp("10.1.0.10", 40000, "10.4.0.10", 22);
     let a = run(&twin, "client", ssh);
-    assert_eq!(a.single_summary(), Some(&Summary::DependsOnPath));
+    assert!(matches!(
+        a.single_summary(),
+        Some(Summary::DependsOnPath(_))
+    ));
 
     // The trace names each path with its result, in the fixed order.
     let br = a.branches();

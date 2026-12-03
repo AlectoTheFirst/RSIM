@@ -83,16 +83,27 @@ impl FieldBits {
         }
     }
 
-    /// A field whose value bits alternate with the value bits of the same
-    /// field of the other VLAN tag.
-    const fn tag(start: u32, width: u32, presence: u32, unknown: Option<u32>) -> Self {
+    /// A field whose value bits alternate with the value bits of a paired
+    /// field (source/destination or outer/inner VLAN tag).
+    const fn interleaved(
+        start: u32,
+        width: u32,
+        presence: Option<u32>,
+        unknown: Option<u32>,
+    ) -> Self {
         FieldBits {
             start,
             width,
             stride: 2,
-            presence: Some(presence),
+            presence,
             unknown,
         }
+    }
+
+    /// A field whose value bits alternate with the value bits of the same
+    /// field of the other VLAN tag.
+    const fn tag(start: u32, width: u32, presence: u32, unknown: Option<u32>) -> Self {
+        Self::interleaved(start, width, Some(presence), unknown)
     }
 
     /// The value bit `i`, from the most significant bit.
@@ -115,10 +126,10 @@ impl FieldBits {
 }
 
 pub const PROTOCOL: FieldBits = FieldBits::new(20, 8, None, None);
-pub const DST_IP: FieldBits = FieldBits::new(28, 128, None, Some(U_DST_IP));
-pub const SRC_IP: FieldBits = FieldBits::new(156, 128, None, Some(U_SRC_IP));
-pub const DST_PORT: FieldBits = FieldBits::new(284, 16, Some(P_PORTS), Some(U_DST_PORT));
-pub const SRC_PORT: FieldBits = FieldBits::new(300, 16, Some(P_PORTS), Some(U_SRC_PORT));
+pub const DST_IP: FieldBits = FieldBits::interleaved(28, 128, None, Some(U_DST_IP));
+pub const SRC_IP: FieldBits = FieldBits::interleaved(29, 128, None, Some(U_SRC_IP));
+pub const DST_PORT: FieldBits = FieldBits::interleaved(284, 16, Some(P_PORTS), Some(U_DST_PORT));
+pub const SRC_PORT: FieldBits = FieldBits::interleaved(285, 16, Some(P_PORTS), Some(U_SRC_PORT));
 pub const TCP_FLAGS: FieldBits = FieldBits::new(316, 8, Some(P_TCP), None);
 pub const ICMP_TYPE: FieldBits = FieldBits::new(324, 8, Some(P_ICMP), None);
 pub const ICMP_CODE: FieldBits = FieldBits::new(332, 8, Some(P_ICMP), None);
@@ -135,8 +146,8 @@ pub const INNER_L2_PRIORITY: FieldBits =
 /// The TPID of the outer tag. It shares the presence bit of the outer tag.
 pub const VLAN_TPID: FieldBits = FieldBits::tag(380, 16, P_VLAN, None);
 pub const INNER_VLAN_TPID: FieldBits = FieldBits::tag(381, 16, P_INNER_VLAN, None);
-pub const DST_MAC: FieldBits = FieldBits::new(412, 48, None, Some(U_DST_MAC));
-pub const SRC_MAC: FieldBits = FieldBits::new(460, 48, None, Some(U_SRC_MAC));
+pub const DST_MAC: FieldBits = FieldBits::interleaved(412, 48, None, Some(U_DST_MAC));
+pub const SRC_MAC: FieldBits = FieldBits::interleaved(413, 48, None, Some(U_SRC_MAC));
 pub const MPLS_TC: FieldBits = FieldBits::new(508, 3, Some(P_MPLS), Some(U_MPLS_TC));
 pub const ENCAP_KIND: FieldBits = FieldBits::new(511, 3, None, None);
 pub const ENCAP_SRC: FieldBits = FieldBits::new(514, 128, None, None);
@@ -241,6 +252,32 @@ pub fn swap_pairs() -> Vec<(u32, u32)> {
     v
 }
 
+/// The pairs of flow bits that a reply swaps: addresses and ports, with their
+/// unknown bits.
+pub fn swap_flow_pairs() -> Vec<(u32, u32)> {
+    let mut v = Vec::new();
+    for (a, b) in [(SRC_IP, DST_IP), (SRC_PORT, DST_PORT)] {
+        v.extend(a.value_bits().zip(b.value_bits()));
+        if let (Some(x), Some(y)) = (a.unknown, b.unknown) {
+            v.push((x, y));
+        }
+    }
+    v
+}
+
+/// The bits that a reply can leave unconstrained per forward request: TCP
+/// flags, ICMP type and code, DSCP and ECN (with their unknown bits).
+pub fn reply_varied_bits() -> Vec<u32> {
+    let mut v = Vec::new();
+    for f in [TCP_FLAGS, ICMP_TYPE, ICMP_CODE, DSCP, ECN] {
+        v.extend(f.value_bits());
+        v.extend(f.unknown);
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// The value of a bit in a header: fixed, or free with the same value in
 /// the original request and the current header.
 pub(crate) type BitValue = Option<bool>;
@@ -272,8 +309,8 @@ pub(crate) fn encode(h: &Header) -> Vec<BitValue> {
     if v6 == Some(false) {
         // An IPv4 address uses the low 32 bits.
         for f in [DST_IP, SRC_IP] {
-            for b in f.start..f.start + 96 {
-                bits[b as usize] = Some(false);
+            for i in 0..96 {
+                bits[f.bit(i) as usize] = Some(false);
             }
         }
     }
@@ -567,13 +604,18 @@ mod tests {
         }
         used.sort_unstable();
         assert_eq!(used, (0..BITS).collect::<Vec<_>>());
-        // Each value bit of the outer tag has the bit of the inner tag next
-        // to it.
-        for (f, g) in OUTER_TAG.iter().zip(INNER_TAG) {
+        // Paired fields alternate bit by bit.
+        for (f, g) in OUTER_TAG.iter().copied().zip(INNER_TAG).chain([
+            (DST_IP, SRC_IP),
+            (DST_PORT, SRC_PORT),
+            (DST_MAC, SRC_MAC),
+        ]) {
             for (a, b) in f.value_bits().zip(g.value_bits()) {
                 assert_eq!(a + 1, b);
             }
         }
+        let flow = flow_bits();
+        assert!(reply_varied_bits().iter().all(|b| !flow.contains(b)));
     }
 
     #[test]

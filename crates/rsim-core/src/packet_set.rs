@@ -161,10 +161,11 @@ impl Rewrite {
     }
 
     /// The rewrite of one header. A rewrite does not create a header that
-    /// is absent.
+    /// is absent, and `FieldValue::Absent` leaves a present field unchanged.
     pub fn apply_to(&self, h: &mut Header) {
         fn set<T: Copy>(slot: &mut FieldValue<T>, v: Option<FieldValue<T>>) {
             if let Some(v) = v
+                && !matches!(v, FieldValue::Absent)
                 && slot.is_present()
             {
                 *slot = v;
@@ -372,6 +373,26 @@ impl PacketSet {
                     let e = b.dd.or(p.not(), tpid)?;
                     acc = b.dd.and(acc, e)?;
                 }
+                // Exclude the unused fragment encoding 0b11 when fragment is free.
+                if enc[bits::FRAGMENT.bit(0) as usize].is_none()
+                    || enc[bits::FRAGMENT.bit(1) as usize].is_none()
+                {
+                    let f0 = b.var(bits::FRAGMENT.bit(0), Bank::Current)?;
+                    let f1 = b.var(bits::FRAGMENT.bit(1), Bank::Current)?;
+                    let invalid = b.dd.and(f0, f1)?;
+                    acc = b.dd.and(acc, invalid.not())?;
+                }
+                // An IPv4 address uses the low 32 bits when address family is free.
+                if enc[bits::AF as usize].is_none() {
+                    let af = b.var(bits::AF, Bank::Current)?;
+                    let mut hi = Vec::with_capacity(192);
+                    for f in [bits::DST_IP, bits::SRC_IP] {
+                        hi.extend((0..96).map(|i| f.bit(i)));
+                    }
+                    let z = b.zeros(&hi, Bank::Current)?;
+                    let ok = b.dd.or(af, z)?;
+                    acc = b.dd.and(acc, ok)?;
+                }
                 Ok(acc)
             })
             .unwrap_or(Edge::FALSE);
@@ -494,8 +515,7 @@ impl PacketSet {
             if let Some(&e) = ops.memo.get(&(MEMO_ORIGINAL, self.edge)) {
                 return Ok(e);
             }
-            let cube = ops.dd.and(ops.base.cur_cube, ops.base.inner_cube)?;
-            let o = ops.dd.exists(self.edge, cube)?;
+            let o = ops.dd.exists(self.edge, ops.base.cur_inner_cube)?;
             let e = ops.dd.and(o, ops.base.eq)?;
             ops.memo.insert((MEMO_ORIGINAL, self.edge), e);
             Ok(e)
@@ -603,8 +623,11 @@ impl PacketSet {
                 AddrField::Dst => w.current.dst_ip,
             };
             if let FieldValue::Known(a) = addr {
-                let one = known.in_prefix(f, &Prefix::host(a));
-                if one == known {
+                let lits = prefix_lits(f, Bank::Current, &Prefix::host(a));
+                if known
+                    .run(&[], |ops| ops.dd.all_satisfy_lits(known.edge, &lits))
+                    .unwrap_or(false)
+                {
                     return match table.longest_match(a) {
                         Some((p, v)) => PrefixPartition {
                             matched: vec![(p, v, known.clone())],
@@ -637,7 +660,7 @@ impl PacketSet {
             };
             let off: u32 = if v6 { 0 } else { 96 };
             let width: u8 = if v6 { 128 } else { 32 };
-            let bit = |i: u8| f.start + off + u32::from(i);
+            let bit = |i: u8| f.bit(off + u32::from(i));
             let mut give = |set: PacketSet, best: Option<usize>| match best {
                 Some(e) => {
                     let x = match parts.remove(&e) {
@@ -738,30 +761,34 @@ impl PacketSet {
                 AddrField::Src => w.current.src_ip,
                 AddrField::Dst => w.current.dst_ip,
             };
-            if let FieldValue::Known(a) = addr
-                && known.in_prefix(f, &Prefix::host(a)) == known
-            {
-                let found = table.longest_match(a).and_then(|(p, v)| {
-                    let k = key(v);
-                    find_entry(table, p).map(|i| (k, i))
-                });
-                return match found {
-                    Some((k, i)) => GroupPartition {
-                        groups: vec![GroupPart {
-                            key: k,
-                            entries: vec![i],
-                            subtrees: Vec::new(),
-                            packets: known,
-                        }],
-                        unmatched: self.empty(),
-                        uncertain,
-                    },
-                    None => GroupPartition {
-                        groups: Vec::new(),
-                        unmatched: known,
-                        uncertain,
-                    },
-                };
+            if let FieldValue::Known(a) = addr {
+                let lits = prefix_lits(f, Bank::Current, &Prefix::host(a));
+                if known
+                    .run(&[], |ops| ops.dd.all_satisfy_lits(known.edge, &lits))
+                    .unwrap_or(false)
+                {
+                    let found = table.longest_match(a).and_then(|(p, v)| {
+                        let k = key(v);
+                        find_entry(table, p).map(|i| (k, i))
+                    });
+                    return match found {
+                        Some((k, i)) => GroupPartition {
+                            groups: vec![GroupPart {
+                                key: k,
+                                entries: vec![i],
+                                subtrees: Vec::new(),
+                                packets: known,
+                            }],
+                            unmatched: self.empty(),
+                            uncertain,
+                        },
+                        None => GroupPartition {
+                            groups: Vec::new(),
+                            unmatched: known,
+                            uncertain,
+                        },
+                    };
+                }
             }
         }
         let mut groups: BTreeMap<K, GroupPart<K>> = BTreeMap::new();
@@ -777,7 +804,7 @@ impl PacketSet {
             };
             let off: u32 = if v6 { 0 } else { 96 };
             let width: u8 = if v6 { 128 } else { 32 };
-            let bit = |i: u8| f.start + off + u32::from(i);
+            let bit = |i: u8| f.bit(off + u32::from(i));
             // (best entry above with its group)
             type Best<K> = Option<(usize, K)>;
             let mut give = |set: PacketSet, best: &Best<K>, subtree: Option<u32>| match best {
@@ -886,13 +913,37 @@ impl PacketSet {
         (self.with(z), self.with(o))
     }
 
-    /// The members whose current address field `f` is in `p`.
-    fn in_prefix(&self, f: FieldBits, p: &Prefix) -> PacketSet {
-        self.op(&[], |ops| {
-            let lits = prefix_lits(f, Bank::Current, p);
-            let e = ops.dd.literals(&lits)?;
-            ops.dd.and(self.edge, e)
-        })
+    /// True if at least one member has a known current address in `p`.
+    /// Allocates no diagram nodes.
+    pub fn intersects_prefix(&self, field: AddrField, p: &Prefix) -> bool {
+        let f = match field {
+            AddrField::Src => bits::SRC_IP,
+            AddrField::Dst => bits::DST_IP,
+        };
+        let u = f.unknown.expect("an address field has an unknown bit");
+        let mut lits = prefix_lits(f, Bank::Current, p);
+        lits.push((level(u, Bank::Current), false));
+        self.run(&[], |ops| ops.dd.any_satisfies_lits(self.edge, &lits))
+            .unwrap_or(false)
+    }
+
+    /// The current address of `field`, if the set is non-empty and all members
+    /// agree on the same known address. Allocates no diagram nodes.
+    pub fn single_address(&self, field: AddrField) -> Option<std::net::IpAddr> {
+        let w = self.witness()?;
+        let (f, addr) = match field {
+            AddrField::Src => (bits::SRC_IP, w.current.src_ip),
+            AddrField::Dst => (bits::DST_IP, w.current.dst_ip),
+        };
+        let FieldValue::Known(a) = addr else {
+            return None;
+        };
+        let u = f.unknown.expect("an address field has an unknown bit");
+        let mut lits = prefix_lits(f, Bank::Current, &Prefix::host(a));
+        lits.push((level(u, Bank::Current), false));
+        self.run(&[], |ops| ops.dd.all_satisfy_lits(self.edge, &lits))
+            .unwrap_or(false)
+            .then_some(a)
     }
 
     /// Sets the outer VLAN tag of the current header. `None` removes both
@@ -1040,16 +1091,54 @@ impl PacketSet {
     }
 
     /// Rewrites fields of the current header. The original request stays.
-    /// A rewrite does not create a header that is absent.
+    /// A rewrite does not create a header that is absent. An IP rewrite whose
+    /// address family disagrees with the packet sets that field to unknown
+    /// unless both IP fields are rewritten to the same address family.
     pub fn rewrite(&self, rw: &Rewrite) -> PacketSet {
         if rw.is_identity() {
             return self.clone();
         }
+        let both_ip_v6 = match (rw.src_ip, rw.dst_ip) {
+            (Some(FieldValue::Known(a)), Some(FieldValue::Known(b)))
+                if a.is_ipv6() == b.is_ipv6() =>
+            {
+                Some(a.is_ipv6())
+            }
+            _ => None,
+        };
         let fields = rw.fields();
         self.op(&[], |ops| {
             let mut s = self.edge;
+            if let Some(v6) = both_ip_v6 {
+                let af_cube = ops.cube(&[bits::AF], Bank::Current)?;
+                let e = ops.dd.exists(s, af_cube)?;
+                let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
+                s = ops.dd.and(e, af)?;
+            }
             for (f, v) in fields {
-                s = rewrite_field(ops, s, f, v)?;
+                let ip_v6 = match (f, rw.src_ip, rw.dst_ip) {
+                    (x, Some(FieldValue::Known(a)), _) if x == bits::SRC_IP => Some(a.is_ipv6()),
+                    (x, _, Some(FieldValue::Known(a))) if x == bits::DST_IP => Some(a.is_ipv6()),
+                    _ => None,
+                };
+                if let (Some(v6), None) = (ip_v6, both_ip_v6) {
+                    let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
+                    let same = ops.dd.and(s, af)?;
+                    let other = ops.dd.diff(s, af)?;
+                    let same = if same == Edge::FALSE {
+                        Edge::FALSE
+                    } else {
+                        rewrite_field(ops, same, f, v)?
+                    };
+                    let other = if other == Edge::FALSE {
+                        Edge::FALSE
+                    } else {
+                        rewrite_field(ops, other, f, FieldValue::Unknown)?
+                    };
+                    s = ops.dd.or(same, other)?;
+                } else {
+                    s = rewrite_field(ops, s, f, v)?;
+                }
             }
             Ok(s)
         })
@@ -1177,17 +1266,19 @@ impl PacketSet {
         })
     }
 
-    /// The reply packets of the current header. The addresses, the ports
-    /// and the MAC addresses swap. An echo request gives an echo reply. TCP
-    /// flags with only SYN give SYN and ACK. All other TCP flags and ICMP
-    /// types and codes have all values. The DSCP and the ECN have all
-    /// values. The reply is a new request, so its original request is the
-    /// reply header. The reply of an encapsulated packet is the reply of
-    /// its outer header with no encapsulation and no MPLS traffic class.
+    /// The reply packets of the current header, correlated to the original
+    /// forward request. The addresses, the ports and the MAC addresses swap.
+    /// An echo request gives an echo reply. TCP flags with only SYN give SYN
+    /// and ACK. All other TCP flags and ICMP types and codes have all values.
+    /// The DSCP and the ECN have all values. The original request stays as the
+    /// forward request on all non-reply-varied fields, and equals the reply
+    /// header on DSCP, ECN, TCP flags (when present in both) and ICMP type and
+    /// code (when present in both). The reply of an encapsulated packet is the
+    /// reply of its outer header with no encapsulation and no MPLS traffic
+    /// class.
     pub fn reply(&self) -> PacketSet {
         self.op(&[], |ops| {
-            let orig = ops.base.orig_cube;
-            let mut e = ops.dd.exists(self.edge, orig)?;
+            let mut e = self.edge;
             let none = ops
                 .builder()
                 .value(bits::ENCAP_KIND, Bank::Current, bits::ENCAP_NONE)?;
@@ -1261,37 +1352,56 @@ impl PacketSet {
             e = ops.dd.exists(e, qc)?;
             let z = ops.builder().zeros(&[bits::U_DSCP, bits::U_ECN], c)?;
             e = ops.dd.and(e, z)?;
-            ops.dd.and(e, ops.base.eq)
+            // Sync reply-varied fields into Original so reply branches splitting
+            // on DSCP, ECN, TCP flags or ICMP type/code partition Original.
+            e = ops.dd.exists(e, ops.base.orig_dscp_ecn_cube)?;
+            e = ops.dd.and(e, ops.base.eq_dscp_ecn)?;
+            let p_tcp_o = ops.builder().var(bits::P_TCP, Bank::Original)?;
+            let both_tcp = ops.dd.and(p_tcp_o, p_tcp)?;
+            let tcp_part = ops.dd.and(e, both_tcp)?;
+            if tcp_part != Edge::FALSE {
+                let rest_tcp = ops.dd.diff(e, both_tcp)?;
+                let synced = ops.dd.exists(tcp_part, ops.base.orig_tcp_cube)?;
+                let synced = ops.dd.and(synced, ops.base.eq_tcp)?;
+                e = ops.dd.or(rest_tcp, synced)?;
+            }
+            let p_icmp_o = ops.builder().var(bits::P_ICMP, Bank::Original)?;
+            let both_icmp = ops.dd.and(p_icmp_o, p_icmp)?;
+            let icmp_part = ops.dd.and(e, both_icmp)?;
+            if icmp_part != Edge::FALSE {
+                let rest_icmp = ops.dd.diff(e, both_icmp)?;
+                let synced = ops.dd.exists(icmp_part, ops.base.orig_icmp_cube)?;
+                let synced = ops.dd.and(synced, ops.base.eq_icmp)?;
+                e = ops.dd.or(rest_icmp, synced)?;
+            }
+            Ok(e)
         })
     }
 
-    /// A QoS field of the current header, where all members agree.
+    /// A QoS field of the current header, where all members agree. Allocates
+    /// no diagram nodes.
     fn uniform(&self, f: FieldBits, get: fn(&Header) -> FieldValue<u8>) -> Uniform<FieldValue<u8>> {
         let Some(w) = self.witness() else {
             return Uniform::None;
         };
         let v = get(&w.current);
-        let x = match v {
-            FieldValue::Known(x) => Some(u128::from(x)),
-            _ => None,
+        let lits: Vec<(u32, bool)> = match (v, f.unknown) {
+            (FieldValue::Known(x), Some(u)) => {
+                let mut ls = crate::set::value_lits(f, Bank::Current, u128::from(x));
+                ls.push((level(u, Bank::Current), false));
+                ls
+            }
+            (FieldValue::Known(x), None) => crate::set::value_lits(f, Bank::Current, u128::from(x)),
+            (FieldValue::Unknown, Some(u)) => vec![(level(u, Bank::Current), true)],
+            _ => Vec::new(),
         };
-        let same = self.run(&[], |ops| {
-            let mut b = ops.builder();
-            let e = match (x, f.unknown) {
-                (Some(x), Some(u)) => {
-                    let val = b.value(f, Bank::Current, x)?;
-                    let uv = b.var(u, Bank::Current)?;
-                    b.dd.and(val, uv.not())?
-                }
-                (Some(x), None) => b.value(f, Bank::Current, x)?,
-                (None, Some(u)) => b.var(u, Bank::Current)?,
-                (None, None) => Edge::TRUE,
-            };
-            b.dd.diff(self.edge, e)
-        });
-        match same {
-            Some(e) if e == Edge::FALSE => Uniform::Value(v),
-            _ => Uniform::Varies,
+        let same = self
+            .run(&[], |ops| ops.dd.all_satisfy_lits(self.edge, &lits))
+            .unwrap_or(false);
+        if same {
+            Uniform::Value(v)
+        } else {
+            Uniform::Varies
         }
     }
 
@@ -1322,6 +1432,73 @@ impl PacketSet {
         u
     }
 
+    /// The correlated session binding of packets that a session lookup saw as
+    /// `self` and that reach the session commit as `commit`. Returns
+    /// `(entry_flow, commit_flow)`, each keyed by the original request without
+    /// the reply-varied fields and holding only the current flow bits.
+    pub fn session_binding(&self, commit: &PacketSet) -> (PacketSet, PacketSet) {
+        let r = self.run(&[commit], |ops| {
+            let commit_flow = ops
+                .dd
+                .exists(commit.edge, ops.base.non_flow_cur_inner_cube)?;
+            let commit_flow = ops
+                .dd
+                .exists(commit_flow, ops.base.orig_reply_varied_cube)?;
+            let commit_orig = ops.dd.exists(commit_flow, ops.base.cur_flow_cube)?;
+            let entry_flow = ops.dd.exists(self.edge, ops.base.non_flow_cur_inner_cube)?;
+            let entry_flow = ops.dd.exists(entry_flow, ops.base.orig_reply_varied_cube)?;
+            let entry_flow = ops.dd.and(entry_flow, commit_orig)?;
+            Ok((entry_flow, commit_flow))
+        });
+        let (e, c) = r.unwrap_or((Edge::FALSE, Edge::FALSE));
+        (self.with(e), self.with(c))
+    }
+
+    /// Looks up a correlated session binding `(entry_flow, commit_flow)` for
+    /// the current header, matching each packet against the binding of its own
+    /// original request.
+    pub fn session_lookup_binding(
+        &self,
+        entry_flow: &PacketSet,
+        commit_flow: &PacketSet,
+        dir: SessionDirection,
+    ) -> SessionSplit {
+        let r = self.run(&[entry_flow, commit_flow], |ops| {
+            let (lookup_side, target_side) = match dir {
+                SessionDirection::Forward => (entry_flow.edge, commit_flow.edge),
+                SessionDirection::Reply => {
+                    let m = ops.map(MapKind::ReplySwapFlow)?;
+                    (
+                        ops.dd.rename(commit_flow.edge, m)?,
+                        ops.dd.rename(entry_flow.edge, m)?,
+                    )
+                }
+            };
+            let up = widen_unknown_flow(ops, lookup_side)?;
+            let cw = ops.map(MapKind::CurrentWorkFlow)?;
+            let other = ops.dd.rename(target_side, cw)?;
+            let both = ops.dd.and(target_side, other)?;
+            let two = ops.dd.diff(both, ops.base.eq_cw_flow)?;
+            let many = ops.dd.exists(two, ops.base.cur_work_flow_cube)?;
+            let in_dom = ops.dd.and(self.edge, lookup_side)?;
+            let ambiguous = ops.dd.and(in_dom, many)?;
+            let matched = ops.dd.diff(in_dom, many)?;
+            let rest = ops.dd.diff(self.edge, lookup_side)?;
+            let uncertain = ops.dd.and(rest, up)?;
+            let unmatched = ops.dd.diff(rest, up)?;
+            let m_non_flow = ops.dd.exists(matched, ops.base.cur_flow_cube)?;
+            let image = ops.dd.and(m_non_flow, target_side)?;
+            Ok((image, uncertain, ambiguous, unmatched))
+        });
+        let (m, u, a, n) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE, Edge::FALSE));
+        SessionSplit {
+            matched: self.with(m),
+            uncertain: self.with(u),
+            ambiguous: self.with(a),
+            unmatched: self.with(n),
+        }
+    }
+
     /// The session relation of packets that a session lookup saw as this
     /// set and that reach the session commit as `commit`. A pair of flows is
     /// in the relation if one original request has the first flow at the
@@ -1330,14 +1507,10 @@ impl PacketSet {
     /// commit. The other fields and the inner header have all values.
     pub fn session_relation(&self, commit: &PacketSet) -> PacketSet {
         self.op(&[commit], |ops| {
-            let flow = bits::flow_bits();
-            let rest: Vec<u32> = (0..bits::BITS).filter(|b| !flow.contains(b)).collect();
-            let rest_cur = ops.cube(&rest, Bank::Current)?;
-            let rest_cur = ops.dd.and(rest_cur, ops.base.inner_cube)?;
-            // The flows at the lookup and at the commit, with the original
-            // requests.
-            let at_lookup = ops.dd.exists(self.edge, rest_cur)?;
-            let at_commit = ops.dd.exists(commit.edge, rest_cur)?;
+            let at_lookup = ops.dd.exists(self.edge, ops.base.non_flow_cur_inner_cube)?;
+            let at_commit = ops
+                .dd
+                .exists(commit.edge, ops.base.non_flow_cur_inner_cube)?;
             let cw = ops.map(MapKind::CurrentWorkFlow)?;
             let a = ops.dd.rename(at_lookup, cw)?;
             let t = ops.dd.and_exists(a, at_commit, ops.base.orig_cube)?;
@@ -1388,42 +1561,14 @@ impl PacketSet {
             let dom = ops.dd.exists(rel, ops.base.cur_cube)?;
             let oc = ops.map(MapKind::OriginalCurrentFlow)?;
             let dom = ops.dd.rename(dom, oc)?;
-            // An unknown port can be equal to each known port.
-            let c = Bank::Current;
-            let mut b = ops.builder();
-            let usp = b.var(bits::U_SRC_PORT, c)?;
-            let udp = b.var(bits::U_DST_PORT, c)?;
-            let unk = b.dd.or(usp, udp)?;
-            let mut ports: Vec<u32> = bits::SRC_PORT
-                .value_bits()
-                .chain(bits::DST_PORT.value_bits())
-                .collect();
-            ports.extend([bits::U_SRC_PORT, bits::U_DST_PORT]);
-            let pc = ops.cube(&ports, c)?;
-            let dom_unk = ops.dd.and(dom, unk)?;
-            let w1 = ops.dd.exists(dom_unk, pc)?;
-            let wide = ops.dd.exists(dom, pc)?;
-            let w2 = ops.dd.and(wide, unk)?;
-            let up = ops.dd.or(dom, w1)?;
-            let up = ops.dd.or(up, w2)?;
+            let up = widen_unknown_flow(ops, dom)?;
             // The flows of the lookup side with more than one flow on the
             // other side.
             let cw = ops.map(MapKind::CurrentWorkFlow)?;
             let other = ops.dd.rename(rel, cw)?;
             let both = ops.dd.and(rel, other)?;
-            let mut eq_cw = Edge::TRUE;
-            {
-                let mut b = ops.builder();
-                for x in bits::flow_bits().into_iter().rev() {
-                    eq_cw = b.eq_bit(x, Bank::Current, Bank::Work, eq_cw)?;
-                }
-            }
-            let two = ops.dd.diff(both, eq_cw)?;
-            let flow = bits::flow_bits();
-            let cur_flow = ops.cube(&flow, Bank::Current)?;
-            let work_flow = ops.cube(&flow, Bank::Work)?;
-            let cube2 = ops.dd.and(cur_flow, work_flow)?;
-            let many = ops.dd.exists(two, cube2)?;
+            let two = ops.dd.diff(both, ops.base.eq_cw_flow)?;
+            let many = ops.dd.exists(two, ops.base.cur_work_flow_cube)?;
             let many = ops.dd.rename(many, oc)?;
             let in_dom = ops.dd.and(self.edge, dom)?;
             let ambiguous = ops.dd.and(in_dom, many)?;
@@ -1435,9 +1580,7 @@ impl PacketSet {
             let m2 = ops.dd.rename(matched, cw)?;
             let owf = ops.map(MapKind::OriginalWorkFlow)?;
             let r2 = ops.dd.rename(rel, owf)?;
-            let flow = bits::flow_bits();
-            let wc = ops.cube(&flow, Bank::Work)?;
-            let image = ops.dd.and_exists(m2, r2, wc)?;
+            let image = ops.dd.and_exists(m2, r2, ops.base.work_flow_cube)?;
             Ok((image, uncertain, ambiguous, unmatched))
         });
         let (m, u, a, n) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE, Edge::FALSE));
@@ -1491,6 +1634,27 @@ impl PacketSet {
     pub(crate) fn edge(&self) -> Edge {
         self.edge
     }
+}
+
+/// Widens a lookup-side flow set `dom` over unknown flow fields independently:
+/// an unknown source IP, destination IP, source port or destination port on
+/// either side can equal any value of that same field on the other side.
+fn widen_unknown_flow(ops: &mut Ops<'_>, mut w: Edge) -> Result<Edge, DdError> {
+    let c = Bank::Current;
+    for f in [bits::SRC_IP, bits::DST_IP, bits::SRC_PORT, bits::DST_PORT] {
+        let u = f.unknown.expect("a flow field has an unknown bit");
+        let uv = ops.builder().var(u, c)?;
+        let mut fb: Vec<u32> = f.value_bits().collect();
+        fb.push(u);
+        let fc = ops.cube(&fb, c)?;
+        let w_unk = ops.dd.and(w, uv)?;
+        let a = ops.dd.exists(w_unk, fc)?;
+        let wide = ops.dd.exists(w, fc)?;
+        let b = ops.dd.and(wide, uv)?;
+        let ab = ops.dd.or(a, b)?;
+        w = ops.dd.or(w, ab)?;
+    }
+    Ok(w)
 }
 
 /// The bits of the original request, the current header and the inner

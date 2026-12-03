@@ -225,11 +225,22 @@ impl Comparator<'_> {
                 win = set;
                 continue;
             }
-            match self.compare(&c[first], &c[win[0]]) {
-                Rank::Better(_) => win = set,
-                Rank::Same(_) => win.extend(set),
-                Rank::Worse(_) => {}
-                Rank::Unknown => return None,
+            let mut worse = false;
+            let mut kept: Vec<usize> = Vec::with_capacity(win.len());
+            for &w in &win {
+                match self.compare(&c[first], &c[w]) {
+                    Rank::Better(_) => {}
+                    Rank::Same(_) => kept.push(w),
+                    Rank::Worse(_) => {
+                        worse = true;
+                        break;
+                    }
+                    Rank::Unknown => return None,
+                }
+            }
+            if !worse {
+                kept.extend(set);
+                win = kept;
             }
         }
         Some(win)
@@ -314,36 +325,101 @@ pub fn order_winners(
     {
         return Ok(None);
     }
-    let mut layer: BTreeMap<BTreeSet<usize>, BTreeSet<Vec<usize>>> =
-        BTreeMap::from([(BTreeSet::new(), BTreeSet::from([Vec::new()]))]);
-    for _ in 0..top.len() {
-        let mut next: BTreeMap<BTreeSet<usize>, BTreeSet<Vec<usize>>> = BTreeMap::new();
-        for (done, wins) in &layer {
-            for &x in top.iter().filter(|x| !done.contains(x)) {
-                let mut key = done.clone();
-                key.insert(x);
-                let entry = next.entry(key).or_default();
-                for win in wins {
-                    let w = match win.first() {
-                        None => vec![x],
-                        Some(&first) => match cmp.compare(&candidates[x], &candidates[first]) {
-                            Rank::Better(_) => vec![x],
-                            Rank::Same(_) => {
-                                let mut w = win.clone();
-                                w.push(x);
-                                w
-                            }
-                            Rank::Worse(_) => win.clone(),
-                            Rank::Unknown => return Err(router_id_reason(candidates)),
-                        },
-                    };
-                    entry.insert(w);
-                }
+    let m = top.len();
+    let mut mat = vec![vec![Rank::Same(DecisionStep::NeighborAddress); m]; m];
+    for i in 0..m {
+        for j in i + 1..m {
+            let r = cmp.compare(&candidates[top[i]], &candidates[top[j]]);
+            if matches!(r, Rank::Unknown) {
+                return Err(router_id_reason(candidates));
+            }
+            mat[i][j] = r;
+            mat[j][i] = match r {
+                Rank::Better(s) => Rank::Worse(s),
+                Rank::Worse(s) => Rank::Better(s),
+                Rank::Same(s) => Rank::Same(s),
+                Rank::Unknown => Rank::Unknown,
+            };
+        }
+    }
+    // Fast path: if a Condorcet winner strictly beats every other top candidate,
+    // no order can prevent it from winning alone.
+    if let Some(cond) = (0..m).find(|&i| {
+        (0..m)
+            .filter(|&j| j != i)
+            .all(|j| matches!(mat[i][j], Rank::Better(_)))
+    }) {
+        return Ok(Some(vec![top[cond]]));
+    }
+    let step_win = |win: &[usize], x: usize| -> Vec<usize> {
+        if win.is_empty() {
+            return vec![x];
+        }
+        let mut kept = Vec::with_capacity(win.len() + 1);
+        for &w in win {
+            match mat[x][w] {
+                Rank::Better(_) => {}
+                Rank::Same(_) => kept.push(w),
+                Rank::Worse(_) => return win.to_vec(),
+                Rank::Unknown => unreachable!("unknown checked in matrix"),
             }
         }
-        layer = next;
-    }
-    let winners: BTreeSet<usize> = layer.into_values().flatten().flatten().collect();
+        kept.push(x);
+        kept.sort_unstable();
+        kept
+    };
+    let winners: BTreeSet<usize> = if m <= 64 {
+        let mut layer: BTreeMap<u64, BTreeSet<Vec<usize>>> =
+            BTreeMap::from([(0u64, BTreeSet::from([Vec::new()]))]);
+        for _ in 0..m {
+            let mut next: BTreeMap<u64, BTreeSet<Vec<usize>>> = BTreeMap::new();
+            for (&mask, wins) in &layer {
+                for x in 0..m {
+                    let bit = 1u64 << x;
+                    if mask & bit != 0 {
+                        continue;
+                    }
+                    let entry = next.entry(mask | bit).or_default();
+                    for win in wins {
+                        entry.insert(step_win(win, x));
+                    }
+                }
+            }
+            layer = next;
+        }
+        layer
+            .into_values()
+            .flatten()
+            .flatten()
+            .map(|i| top[i])
+            .collect()
+    } else {
+        let mut layer: BTreeMap<BTreeSet<usize>, BTreeSet<Vec<usize>>> =
+            BTreeMap::from([(BTreeSet::new(), BTreeSet::from([Vec::new()]))]);
+        for _ in 0..m {
+            let mut next: BTreeMap<BTreeSet<usize>, BTreeSet<Vec<usize>>> = BTreeMap::new();
+            for (done, wins) in &layer {
+                for x in 0..m {
+                    if done.contains(&x) {
+                        continue;
+                    }
+                    let mut key = done.clone();
+                    key.insert(x);
+                    let entry = next.entry(key).or_default();
+                    for win in wins {
+                        entry.insert(step_win(win, x));
+                    }
+                }
+            }
+            layer = next;
+        }
+        layer
+            .into_values()
+            .flatten()
+            .flatten()
+            .map(|i| top[i])
+            .collect()
+    };
     Ok(Some(winners.into_iter().collect()))
 }
 

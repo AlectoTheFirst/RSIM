@@ -3,8 +3,48 @@
 use std::collections::BTreeSet;
 
 use crate::addr::{Mac, Prefix};
+use crate::bits;
 use crate::field::{FieldValue, Tri};
-use crate::header::{Fragment, Header, HeaderField};
+use crate::header::{Encap, Fragment, Header, HeaderField};
+
+/// True if the prefixes of family `v6` in `ps` cover the entire address space
+/// of that family.
+fn covers_family(ps: &[Prefix], v6: bool) -> bool {
+    let max: u128 = if v6 { u128::MAX } else { u128::from(u32::MAX) };
+    let width: u32 = if v6 { 128 } else { 32 };
+    let mut intervals: Vec<(u128, u128)> = ps
+        .iter()
+        .filter(|p| p.is_ipv4() != v6)
+        .map(|p| {
+            let lo = bits::ip_bits(p.addr());
+            let shift = width - u32::from(p.len());
+            let hi = if shift >= 128 {
+                u128::MAX
+            } else {
+                lo | ((1u128 << shift) - 1)
+            };
+            (lo, hi)
+        })
+        .collect();
+    if intervals.is_empty() {
+        return false;
+    }
+    intervals.sort_unstable();
+    if intervals[0].0 != 0 {
+        return false;
+    }
+    let mut reach = intervals[0].1;
+    for (lo, hi) in intervals.into_iter().skip(1) {
+        if reach == max {
+            return true;
+        }
+        if lo > reach.saturating_add(1) {
+            return false;
+        }
+        reach = reach.max(hi);
+    }
+    reach == max
+}
 
 /// A condition on an address field.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -22,10 +62,35 @@ impl AddrCond {
         )
     }
 
-    fn eval(&self, v: FieldValue<std::net::IpAddr>) -> Tri {
+    fn eval(&self, v: FieldValue<std::net::IpAddr>, v6: Option<bool>) -> Tri {
         match self {
             AddrCond::Any => Tri::True,
-            AddrCond::In(ps) => v.test(|ip| ps.iter().any(|p| p.contains(ip))),
+            AddrCond::In(ps) => {
+                if ps.is_empty() || !v.is_present() {
+                    return Tri::False;
+                }
+                if let FieldValue::Known(ip) = v {
+                    return Tri::from(ps.iter().any(|p| p.contains(ip)));
+                }
+                match v6 {
+                    Some(is_v6) => {
+                        if !ps.iter().any(|p| p.is_ipv4() != is_v6) {
+                            Tri::False
+                        } else if covers_family(ps, is_v6) {
+                            Tri::True
+                        } else {
+                            Tri::Unknown
+                        }
+                    }
+                    None => {
+                        if covers_family(ps, false) && covers_family(ps, true) {
+                            Tri::True
+                        } else {
+                            Tri::Unknown
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -42,10 +107,26 @@ impl ValueCond {
         ValueCond::In([v].into_iter().collect())
     }
 
-    fn eval(&self, v: FieldValue<u8>) -> Tri {
+    fn eval(&self, v: FieldValue<u8>, width: u32) -> Tri {
         match self {
             ValueCond::Any => Tri::True,
-            ValueCond::In(s) => v.test(|x| s.contains(&x)),
+            ValueCond::In(s) => {
+                if !v.is_present() {
+                    return Tri::False;
+                }
+                let max = ((1u16 << width) - 1) as u8;
+                if let FieldValue::Known(x) = v {
+                    return Tri::from(x <= max && s.contains(&x));
+                }
+                let count = s.iter().filter(|&&x| x <= max).count();
+                if count == 0 {
+                    Tri::False
+                } else if count == (1usize << width) {
+                    Tri::True
+                } else {
+                    Tri::Unknown
+                }
+            }
         }
     }
 }
@@ -62,10 +143,42 @@ impl PortCond {
         PortCond::In(vec![(p, p)])
     }
 
-    fn eval(&self, v: FieldValue<u16>) -> Tri {
+    fn eval(&self, v: FieldValue<u16>, width: u32) -> Tri {
         match self {
             PortCond::Any => Tri::True,
-            PortCond::In(rs) => v.test(|p| rs.iter().any(|&(lo, hi)| lo <= p && p <= hi)),
+            PortCond::In(rs) => {
+                if !v.is_present() {
+                    return Tri::False;
+                }
+                let max = ((1u32 << width) - 1) as u16;
+                if let FieldValue::Known(p) = v {
+                    return Tri::from(p <= max && rs.iter().any(|&(lo, hi)| lo <= p && p <= hi));
+                }
+                let mut valid: Vec<(u16, u16)> = rs
+                    .iter()
+                    .filter_map(|&(lo, hi)| {
+                        let hi = hi.min(max);
+                        (lo <= hi).then_some((lo, hi))
+                    })
+                    .collect();
+                if valid.is_empty() {
+                    return Tri::False;
+                }
+                valid.sort_unstable();
+                let mut reach = valid[0].1;
+                if valid[0].0 == 0 {
+                    for &(lo, hi) in valid.iter().skip(1) {
+                        if lo > reach.saturating_add(1) {
+                            break;
+                        }
+                        reach = reach.max(hi);
+                    }
+                    if reach == max {
+                        return Tri::True;
+                    }
+                }
+                Tri::Unknown
+            }
         }
     }
 }
@@ -85,7 +198,15 @@ impl FlagsCond {
     fn eval(&self, v: FieldValue<u8>) -> Tri {
         match self {
             FlagsCond::Any => Tri::True,
-            FlagsCond::Bits { mask, value } => v.test(|f| f & mask == *value),
+            FlagsCond::Bits { mask, value } => {
+                if !v.is_present() || (value & !mask != 0) {
+                    return Tri::False;
+                }
+                if *mask == 0 {
+                    return Tri::True;
+                }
+                v.test(|f| f & mask == *value)
+            }
         }
     }
 }
@@ -101,7 +222,19 @@ impl FragmentCond {
     fn eval(&self, v: FieldValue<Fragment>) -> Tri {
         match self {
             FragmentCond::Any => Tri::True,
-            FragmentCond::In(s) => v.test(|x| s.contains(&x)),
+            FragmentCond::In(s) => {
+                if !v.is_present() || s.is_empty() {
+                    return Tri::False;
+                }
+                if let FieldValue::Known(x) = v {
+                    return Tri::from(s.contains(&x));
+                }
+                if s.len() == 3 {
+                    Tri::True
+                } else {
+                    Tri::Unknown
+                }
+            }
         }
     }
 }
@@ -117,8 +250,30 @@ impl MacCond {
     fn eval(&self, v: FieldValue<Mac>) -> Tri {
         match self {
             MacCond::Any => Tri::True,
-            MacCond::In(s) => v.test(|x| s.contains(&x)),
+            MacCond::In(s) => {
+                if !v.is_present() || s.is_empty() {
+                    return Tri::False;
+                }
+                v.test(|x| s.contains(&x))
+            }
         }
+    }
+}
+
+fn header_family(h: &Header) -> Option<bool> {
+    match (h.src_ip, h.dst_ip, h.encap.first()) {
+        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => Some(a.is_ipv6()),
+        (
+            _,
+            _,
+            Some(
+                Encap::Gre { src, .. }
+                | Encap::Vxlan { src, .. }
+                | Encap::Wireguard { src, .. }
+                | Encap::Vcmp { src, .. },
+            ),
+        ) => Some(src.is_ipv6()),
+        _ => None,
     }
 }
 
@@ -181,27 +336,37 @@ impl Match {
 
     /// Evaluates the predicate on one header with Kleene logic.
     pub fn eval(&self, h: &Header) -> Tri {
+        let v6 = header_family(h);
         self.src_ip
-            .eval(h.src_ip)
-            .and(self.dst_ip.eval(h.dst_ip))
-            .and(self.protocol.eval(h.protocol))
-            .and(self.src_port.eval(h.src_port))
-            .and(self.dst_port.eval(h.dst_port))
-            .and(self.dscp.eval(h.dscp))
-            .and(self.ecn.eval(h.ecn))
+            .eval(h.src_ip, v6)
+            .and(self.dst_ip.eval(h.dst_ip, v6))
+            .and(self.protocol.eval(h.protocol, bits::PROTOCOL.width))
+            .and(self.src_port.eval(h.src_port, bits::SRC_PORT.width))
+            .and(self.dst_port.eval(h.dst_port, bits::DST_PORT.width))
+            .and(self.dscp.eval(h.dscp, bits::DSCP.width))
+            .and(self.ecn.eval(h.ecn, bits::ECN.width))
             .and(self.fragment.eval(h.fragment))
             .and(self.tcp_flags.eval(h.tcp_flags))
-            .and(self.icmp_type.eval(h.icmp_type))
-            .and(self.icmp_code.eval(h.icmp_code))
+            .and(self.icmp_type.eval(h.icmp_type, bits::ICMP_TYPE.width))
+            .and(self.icmp_code.eval(h.icmp_code, bits::ICMP_CODE.width))
             .and(self.src_mac.eval(h.src_mac))
             .and(self.dst_mac.eval(h.dst_mac))
-            .and(self.vlan.eval(h.vlan))
-            .and(self.l2_priority.eval(h.l2_priority))
-            .and(self.vlan_tpid.eval(h.vlan_tpid))
-            .and(self.inner_vlan.eval(h.inner_vlan))
-            .and(self.inner_l2_priority.eval(h.inner_l2_priority))
-            .and(self.inner_vlan_tpid.eval(h.inner_vlan_tpid))
-            .and(self.mpls_tc.eval(h.mpls_tc))
+            .and(self.vlan.eval(h.vlan, bits::VLAN.width))
+            .and(
+                self.l2_priority
+                    .eval(h.l2_priority, bits::L2_PRIORITY.width),
+            )
+            .and(self.vlan_tpid.eval(h.vlan_tpid, bits::VLAN_TPID.width))
+            .and(self.inner_vlan.eval(h.inner_vlan, bits::INNER_VLAN.width))
+            .and(
+                self.inner_l2_priority
+                    .eval(h.inner_l2_priority, bits::INNER_L2_PRIORITY.width),
+            )
+            .and(
+                self.inner_vlan_tpid
+                    .eval(h.inner_vlan_tpid, bits::INNER_VLAN_TPID.width),
+            )
+            .and(self.mpls_tc.eval(h.mpls_tc, bits::MPLS_TC.width))
     }
 
     /// The fields of `h` for which the predicate has no definite result,
@@ -214,29 +379,45 @@ impl Match {
                 _ => None,
             }
         }
+        let v6 = header_family(h);
         let checks = [
             (
                 HeaderField::SrcIp,
-                open(self.src_ip.eval(h.src_ip), h.src_ip),
+                open(self.src_ip.eval(h.src_ip, v6), h.src_ip),
             ),
             (
                 HeaderField::DstIp,
-                open(self.dst_ip.eval(h.dst_ip), h.dst_ip),
+                open(self.dst_ip.eval(h.dst_ip, v6), h.dst_ip),
             ),
             (
                 HeaderField::Protocol,
-                open(self.protocol.eval(h.protocol), h.protocol),
+                open(
+                    self.protocol.eval(h.protocol, bits::PROTOCOL.width),
+                    h.protocol,
+                ),
             ),
             (
                 HeaderField::SrcPort,
-                open(self.src_port.eval(h.src_port), h.src_port),
+                open(
+                    self.src_port.eval(h.src_port, bits::SRC_PORT.width),
+                    h.src_port,
+                ),
             ),
             (
                 HeaderField::DstPort,
-                open(self.dst_port.eval(h.dst_port), h.dst_port),
+                open(
+                    self.dst_port.eval(h.dst_port, bits::DST_PORT.width),
+                    h.dst_port,
+                ),
             ),
-            (HeaderField::Dscp, open(self.dscp.eval(h.dscp), h.dscp)),
-            (HeaderField::Ecn, open(self.ecn.eval(h.ecn), h.ecn)),
+            (
+                HeaderField::Dscp,
+                open(self.dscp.eval(h.dscp, bits::DSCP.width), h.dscp),
+            ),
+            (
+                HeaderField::Ecn,
+                open(self.ecn.eval(h.ecn, bits::ECN.width), h.ecn),
+            ),
             (
                 HeaderField::Fragment,
                 open(self.fragment.eval(h.fragment), h.fragment),
@@ -247,11 +428,17 @@ impl Match {
             ),
             (
                 HeaderField::IcmpType,
-                open(self.icmp_type.eval(h.icmp_type), h.icmp_type),
+                open(
+                    self.icmp_type.eval(h.icmp_type, bits::ICMP_TYPE.width),
+                    h.icmp_type,
+                ),
             ),
             (
                 HeaderField::IcmpCode,
-                open(self.icmp_code.eval(h.icmp_code), h.icmp_code),
+                open(
+                    self.icmp_code.eval(h.icmp_code, bits::ICMP_CODE.width),
+                    h.icmp_code,
+                ),
             ),
             (
                 HeaderField::SrcMac,
@@ -261,36 +448,51 @@ impl Match {
                 HeaderField::DstMac,
                 open(self.dst_mac.eval(h.dst_mac), h.dst_mac),
             ),
-            (HeaderField::Vlan, open(self.vlan.eval(h.vlan), h.vlan)),
+            (
+                HeaderField::Vlan,
+                open(self.vlan.eval(h.vlan, bits::VLAN.width), h.vlan),
+            ),
             (
                 HeaderField::L2Priority,
-                open(self.l2_priority.eval(h.l2_priority), h.l2_priority),
+                open(
+                    self.l2_priority
+                        .eval(h.l2_priority, bits::L2_PRIORITY.width),
+                    h.l2_priority,
+                ),
             ),
             (
                 HeaderField::VlanTpid,
-                open(self.vlan_tpid.eval(h.vlan_tpid), h.vlan_tpid),
+                open(
+                    self.vlan_tpid.eval(h.vlan_tpid, bits::VLAN_TPID.width),
+                    h.vlan_tpid,
+                ),
             ),
             (
                 HeaderField::InnerVlan,
-                open(self.inner_vlan.eval(h.inner_vlan), h.inner_vlan),
+                open(
+                    self.inner_vlan.eval(h.inner_vlan, bits::INNER_VLAN.width),
+                    h.inner_vlan,
+                ),
             ),
             (
                 HeaderField::InnerL2Priority,
                 open(
-                    self.inner_l2_priority.eval(h.inner_l2_priority),
+                    self.inner_l2_priority
+                        .eval(h.inner_l2_priority, bits::INNER_L2_PRIORITY.width),
                     h.inner_l2_priority,
                 ),
             ),
             (
                 HeaderField::InnerVlanTpid,
                 open(
-                    self.inner_vlan_tpid.eval(h.inner_vlan_tpid),
+                    self.inner_vlan_tpid
+                        .eval(h.inner_vlan_tpid, bits::INNER_VLAN_TPID.width),
                     h.inner_vlan_tpid,
                 ),
             ),
             (
                 HeaderField::MplsTrafficClass,
-                open(self.mpls_tc.eval(h.mpls_tc), h.mpls_tc),
+                open(self.mpls_tc.eval(h.mpls_tc, bits::MPLS_TC.width), h.mpls_tc),
             ),
         ];
         checks

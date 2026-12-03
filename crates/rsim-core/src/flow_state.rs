@@ -8,14 +8,14 @@ use crate::packet_set::PacketSet;
 
 /// One firewall session with its NAT binding.
 ///
-/// `relation` is a relation from the forward flow at the session lookup of
-/// the device to the forward flow after all translations of the device.
-/// See [`PacketSet::session_relation`]. The NAT binding is part of the
-/// relation.
+/// `entry_flow` holds the forward flow at the session lookup of the device and
+/// `commit_flow` holds the forward flow at the session commit, each keyed by
+/// the original request without the reply-varied fields.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Session {
-    pub relation: PacketSet,
-    /// True if the relation changes a flow field.
+    pub entry_flow: PacketSet,
+    pub commit_flow: PacketSet,
+    /// True if the binding changes a flow field.
     pub translated: bool,
     pub created_by: FunctionId,
 }
