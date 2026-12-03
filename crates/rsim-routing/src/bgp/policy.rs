@@ -23,7 +23,7 @@
 //! "policy clause not evaluated" only when these runs give different
 //! results. An unhandled action that a run reaches gives `Unknown`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
@@ -247,34 +247,53 @@ pub enum PolicyResult {
     Unknown(Unknown),
 }
 
+/// Side effects of a permitting policy run that the session export reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PolicyEffects {
+    pub next_hop_set: bool,
+    pub med_set: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
-    /// The path, and true if a set action sets the next hop.
-    Permit(Box<BgpPath>, bool),
+    Permit(Box<BgpPath>, PolicyEffects),
     Deny,
 }
 
-enum Stop {
-    /// The run needs the match of an unknown term.
-    Choice(String),
+/// Key for an unknown match decision in policy exploration.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ChoiceKey {
+    PrefixList(Vec<String>),
+    CommunityList(Vec<String>, bool, BTreeSet<Community>),
+    AsPathList(Vec<String>, super::AsPath),
+    NextHop(Vec<String>, Option<IpAddr>),
+    RouteType(RouteTypeMatch),
+    Tag(Vec<u32>),
     Unhandled(String),
 }
 
+enum Stop {
+    Choice(ChoiceKey, String),
+    Unhandled(String),
+}
+
+const MAX_EXPLORE_STEPS: usize = 256;
+
+#[derive(Clone, Copy)]
 enum Flow {
     Next,
-    Drop,
     Done,
+    Drop,
 }
 
 struct Run<'a> {
     ctx: &'a PolicyContext<'a>,
     key: &'a RouteKey,
     input: &'a BgpPath,
-    choices: &'a [bool],
-    used: usize,
+    choices: &'a BTreeMap<ChoiceKey, bool>,
     applied: Vec<String>,
-    /// True after a set action that sets the next hop.
-    next_hop_set: bool,
+    effects: PolicyEffects,
+    tag_unknown: bool,
 }
 
 fn any(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
@@ -293,16 +312,17 @@ impl<'a> Run<'a> {
     fn decide(
         &mut self,
         value: Option<bool>,
+        key: impl FnOnce() -> ChoiceKey,
         detail: impl FnOnce() -> String,
     ) -> Result<bool, Stop> {
         if let Some(v) = value {
             return Ok(v);
         }
-        if let Some(&c) = self.choices.get(self.used) {
-            self.used += 1;
+        let k = key();
+        if let Some(&c) = self.choices.get(&k) {
             return Ok(c);
         }
-        Err(Stop::Choice(detail()))
+        Err(Stop::Choice(k, detail()))
     }
 
     fn term(&mut self, t: &MatchTerm, path: &BgpPath, at: &str) -> Result<bool, Stop> {
@@ -342,28 +362,55 @@ impl<'a> Run<'a> {
                 RouteTypeMatch::Internal => path.peer.kind.is_internal(),
                 RouteTypeMatch::External => path.peer.kind == SessionKind::Ebgp,
             }),
-            MatchTerm::Tag(tags) => Some(path.tag.is_some_and(|t| tags.contains(&t))),
+            MatchTerm::Tag(tags) => {
+                if path.tag.is_none() && self.tag_unknown {
+                    None
+                } else {
+                    Some(path.tag.is_some_and(|t| tags.contains(&t)))
+                }
+            }
             MatchTerm::LocalPref(cmp, v) => {
                 Some(cmp.holds(path.local_pref.unwrap_or(self.ctx.default_local_pref), *v))
             }
-            MatchTerm::Med(cmp, v) => Some(cmp.holds(path.med.unwrap_or(0), *v)),
+            MatchTerm::Med(cmp, v) => Some(path.med.is_some_and(|m| cmp.holds(m, *v))),
             MatchTerm::Origin(o) => Some(path.origin == *o),
             MatchTerm::AsPathLength(cmp, v) => Some(cmp.holds(path.as_path.len(), *v)),
             MatchTerm::Unhandled(_) => None,
         };
-        self.decide(value, || format!("{at}: {t:?}"))
+        let choice_key = || match t {
+            MatchTerm::PrefixList(names) => ChoiceKey::PrefixList(names.clone()),
+            MatchTerm::CommunityList { names, every } => {
+                ChoiceKey::CommunityList(names.clone(), *every, path.communities.clone())
+            }
+            MatchTerm::AsPathList(names) => {
+                ChoiceKey::AsPathList(names.clone(), path.as_path.clone())
+            }
+            MatchTerm::NextHop(NextHopMatch::PrefixList(names)) => {
+                ChoiceKey::NextHop(names.clone(), path.next_hop)
+            }
+            MatchTerm::RouteType(rt) => ChoiceKey::RouteType(*rt),
+            MatchTerm::Tag(tags) => ChoiceKey::Tag(tags.clone()),
+            MatchTerm::Unhandled(s) => ChoiceKey::Unhandled(s.clone()),
+            _ => ChoiceKey::Unhandled(format!("{t:?}")),
+        };
+        self.decide(value, choice_key, || format!("{at}: {t:?}"))
     }
 
     fn set(&mut self, a: &SetAction, out: &mut BgpPath, at: &str) -> Result<(), Stop> {
         let unhandled = |what: &str| Stop::Unhandled(format!("{at}: {what}"));
         match a {
             SetAction::LocalPref(v) => out.local_pref = Some(*v),
-            SetAction::Med(MedSet::Value(v)) => out.med = Some(*v),
+            SetAction::Med(MedSet::Value(v)) => {
+                out.med = Some(*v);
+                self.effects.med_set = true;
+            }
             SetAction::Med(MedSet::Add(v)) => {
-                out.med = Some(out.med.unwrap_or(0).saturating_add(*v))
+                out.med = Some(out.med.unwrap_or(0).saturating_add(*v));
+                self.effects.med_set = true;
             }
             SetAction::Med(MedSet::Subtract(v)) => {
-                out.med = Some(out.med.unwrap_or(0).saturating_sub(*v))
+                out.med = Some(out.med.unwrap_or(0).saturating_sub(*v));
+                self.effects.med_set = true;
             }
             SetAction::Weight(v) => out.weight = *v,
             SetAction::Origin(o) => out.origin = *o,
@@ -390,7 +437,7 @@ impl<'a> Run<'a> {
                 .extend(rts.iter().map(|&r| ExtCommunity::RouteTarget(r))),
             SetAction::AsPathPrepend(asns) => out.as_path = out.as_path.prepend(asns),
             SetAction::AsPathPrependLastAs(n) => {
-                let Some(&last) = out.as_path.flat().first() else {
+                let Some(&last) = out.as_path.without_confed().flat().first() else {
                     return Err(unhandled("prepend last-as on an empty AS path"));
                 };
                 out.as_path = out.as_path.prepend(&vec![last; usize::from(*n)]);
@@ -408,7 +455,7 @@ impl<'a> Run<'a> {
                 match addr {
                     Some(a) => {
                         out.next_hop = Some(a);
-                        self.next_hop_set = true;
+                        self.effects.next_hop_set = true;
                     }
                     None => return Err(unhandled("next hop address of the session not known")),
                 }
@@ -453,7 +500,7 @@ impl<'a> Run<'a> {
             }
             matched = true;
             match c.continue_to {
-                None => return Ok(Outcome::Permit(Box::new(out), self.next_hop_set)),
+                None => return Ok(Outcome::Permit(Box::new(out), self.effects)),
                 Some(Continue::Next) => i += 1,
                 Some(Continue::Seq(s)) => {
                     if s <= c.seq {
@@ -464,7 +511,7 @@ impl<'a> Run<'a> {
             }
         }
         Ok(if matched {
-            Outcome::Permit(Box::new(out), self.next_hop_set)
+            Outcome::Permit(Box::new(out), self.effects)
         } else {
             Outcome::Deny
         })
@@ -508,7 +555,10 @@ impl<'a> Run<'a> {
                 }
                 Statement::Pass => *passed = true,
                 Statement::Drop => return Ok(Flow::Drop),
-                Statement::Done => return Ok(Flow::Done),
+                Statement::Done => {
+                    *passed = true;
+                    return Ok(Flow::Done);
+                }
                 Statement::If {
                     branches,
                     otherwise,
@@ -544,7 +594,8 @@ impl<'a> Run<'a> {
                     self.applied.pop();
                     match flow {
                         Flow::Next => {}
-                        f => return Ok(f),
+                        Flow::Done => *passed = true,
+                        Flow::Drop => return Ok(Flow::Drop),
                     }
                 }
                 Statement::Unhandled(text) => {
@@ -565,8 +616,8 @@ impl<'a> Run<'a> {
                 let flow = self.rpl(&policy.name, stmts, &mut out, &mut passed)?;
                 Ok(match flow {
                     Flow::Drop => Outcome::Deny,
-                    Flow::Done => Outcome::Permit(Box::new(out), self.next_hop_set),
-                    Flow::Next if passed => Outcome::Permit(Box::new(out), self.next_hop_set),
+                    Flow::Done => Outcome::Permit(Box::new(out), self.effects),
+                    Flow::Next if passed => Outcome::Permit(Box::new(out), self.effects),
                     Flow::Next => Outcome::Deny,
                 })
             }
@@ -574,23 +625,31 @@ impl<'a> Run<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn explore(
     policy: &RoutePolicy,
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
-    choices: &mut Vec<bool>,
+    tag_unknown: bool,
+    choices: &mut BTreeMap<ChoiceKey, bool>,
+    steps: &mut usize,
     details: &mut BTreeSet<String>,
 ) -> Option<Outcome> {
+    if *steps >= MAX_EXPLORE_STEPS {
+        details.insert("policy exploration step limit reached".to_string());
+        return None;
+    }
+    *steps += 1;
     let result = {
         let mut run = Run {
             ctx,
             key,
             input: path,
-            choices: choices.as_slice(),
-            used: 0,
+            choices,
             applied: Vec::new(),
-            next_hop_set: false,
+            effects: PolicyEffects::default(),
+            tag_unknown,
         };
         run.policy(policy)
     };
@@ -600,19 +659,18 @@ fn explore(
             details.insert(d);
             None
         }
-        Err(Stop::Choice(d)) => {
+        Err(Stop::Choice(choice_key, d)) => {
             details.insert(d);
-            choices.push(false);
-            let without = explore(policy, key, path, ctx, choices, details);
-            choices.pop();
-            choices.push(true);
-            let with = explore(policy, key, path, ctx, choices, details);
-            choices.pop();
-            if without.is_some() && without == with {
-                without
-            } else {
-                None
+            choices.insert(choice_key.clone(), false);
+            let without = explore(policy, key, path, ctx, tag_unknown, choices, steps, details);
+            if without.is_none() {
+                choices.remove(&choice_key);
+                return None;
             }
+            choices.insert(choice_key.clone(), true);
+            let with = explore(policy, key, path, ctx, tag_unknown, choices, steps, details);
+            choices.remove(&choice_key);
+            if without == with { without } else { None }
         }
     }
 }
@@ -624,27 +682,47 @@ pub fn evaluate(
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
 ) -> PolicyResult {
-    evaluate_next_hop(policy, key, path, ctx).0
+    evaluate_with(policy, key, path, ctx, false).0
 }
 
-/// The result of [`evaluate`], and true if a set action of a permit sets
-/// the next hop.
-fn evaluate_next_hop(
+pub(crate) fn evaluate_redistribute(
     policy: &RoutePolicy,
     key: &RouteKey,
     path: &BgpPath,
     ctx: &PolicyContext<'_>,
-) -> (PolicyResult, bool) {
+    tag_unknown: bool,
+) -> PolicyResult {
+    evaluate_with(policy, key, path, ctx, tag_unknown).0
+}
+
+/// The result of [`evaluate`], and the side effects of a permit.
+fn evaluate_with(
+    policy: &RoutePolicy,
+    key: &RouteKey,
+    path: &BgpPath,
+    ctx: &PolicyContext<'_>,
+    tag_unknown: bool,
+) -> (PolicyResult, PolicyEffects) {
     let mut details = BTreeSet::new();
-    match explore(policy, key, path, ctx, &mut Vec::new(), &mut details) {
-        Some(Outcome::Permit(p, set)) => (PolicyResult::Permit(*p), set),
-        Some(Outcome::Deny) => (PolicyResult::Deny, false),
+    let mut steps = 0usize;
+    match explore(
+        policy,
+        key,
+        path,
+        ctx,
+        tag_unknown,
+        &mut BTreeMap::new(),
+        &mut steps,
+        &mut details,
+    ) {
+        Some(Outcome::Permit(p, effects)) => (PolicyResult::Permit(*p), effects),
+        Some(Outcome::Deny) => (PolicyResult::Deny, PolicyEffects::default()),
         None => (
             PolicyResult::Unknown(Unknown {
                 reason: Reason::PolicyClauseNotEvaluated,
                 details,
             }),
-            false,
+            PolicyEffects::default(),
         ),
     }
 }
@@ -664,11 +742,19 @@ pub fn neighbor_policy(
     path: &BgpPath,
     profile: Option<&BgpProfile>,
 ) -> PolicyResult {
-    neighbor_policy_next_hop(process, neighbor, direction, key, path, profile).0
+    neighbor_policy_next_hop(
+        process,
+        neighbor,
+        direction,
+        key,
+        path,
+        profile,
+        neighbor.local_address,
+    )
+    .0
 }
 
-/// The result of [`neighbor_policy`], and true if a set action of a permit
-/// sets the next hop.
+/// The result of [`neighbor_policy`], and the side effects of a permit.
 pub(crate) fn neighbor_policy_next_hop(
     process: &BgpProcess,
     neighbor: &Neighbor,
@@ -676,11 +762,12 @@ pub(crate) fn neighbor_policy_next_hop(
     key: &RouteKey,
     path: &BgpPath,
     profile: Option<&BgpProfile>,
-) -> (PolicyResult, bool) {
+    local_address: Option<IpAddr>,
+) -> (PolicyResult, PolicyEffects) {
     let Some(profile) = profile else {
         return (
             PolicyResult::Unknown(Unknown::new(Reason::NoBgpProfile, "the platform")),
-            false,
+            PolicyEffects::default(),
         );
     };
     let kind = process.session_kind(neighbor);
@@ -690,7 +777,7 @@ pub(crate) fn neighbor_policy_next_hop(
         } else {
             PolicyResult::Deny
         };
-        (r, false)
+        (r, PolicyEffects::default())
     };
     let name = match direction {
         Direction::Import => &neighbor.import_policy,
@@ -702,19 +789,19 @@ pub(crate) fn neighbor_policy_next_hop(
     };
     let Some(policy) = process.policy.policies.get(name) else {
         return match profile.undefined_policy {
-            UndefinedPolicy::Deny => (PolicyResult::Deny, false),
+            UndefinedPolicy::Deny => (PolicyResult::Deny, PolicyEffects::default()),
             UndefinedPolicy::NoPolicy => no_policy(),
         };
     };
     let ctx = PolicyContext {
         set: &process.policy,
         direction,
-        local_address: neighbor.local_address,
+        local_address: local_address.or(neighbor.local_address),
         peer_address: Some(neighbor.address),
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    evaluate_next_hop(policy, key, path, &ctx)
+    evaluate_with(policy, key, path, &ctx, false)
 }
 
 /// The import or the export policy stage of one neighbour.

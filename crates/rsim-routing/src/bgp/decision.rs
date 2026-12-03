@@ -92,12 +92,14 @@ fn router_id(p: &BgpPath) -> Option<std::net::Ipv4Addr> {
 }
 
 /// True if the router-ID step of `a` and `b` has no known result: a router
-/// ID is not known, and the 2 paths do not come from the same peer.
+/// ID is not known, and the 2 paths do not come from the same peer or from
+/// local origination on the same process.
 fn router_id_unknown(a: &BgpPath, b: &BgpPath) -> bool {
+    let same_local = matches!(a.peer.kind, SessionKind::Local(_))
+        && matches!(b.peer.kind, SessionKind::Local(_));
     let same_peer = a.originator_id.is_none()
         && b.originator_id.is_none()
-        && a.peer.address.is_some()
-        && a.peer.address == b.peer.address;
+        && (same_local || (a.peer.address.is_some() && a.peer.address == b.peer.address));
     (router_id(a).is_none() || router_id(b).is_none()) && !same_peer
 }
 
@@ -208,6 +210,76 @@ impl Comparator<'_> {
         }
     }
 
+    /// Compares `a` and `b` on the steps before `DecisionStep::Med`.
+    fn pre_med_cmp(&self, a: &BgpPath, b: &BgpPath) -> Ordering {
+        for &step in self.profile.order {
+            if step == DecisionStep::Med {
+                break;
+            }
+            if let Some(ord) = self.step(step, a, b)
+                && ord != Ordering::Equal
+            {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// The indices of the candidates that no candidate beats in a step before
+    /// `DecisionStep::Med`.
+    fn pre_med_maxima(&self, c: &[BgpPath]) -> Vec<usize> {
+        let mut best: Vec<usize> = Vec::new();
+        for (i, p) in c.iter().enumerate() {
+            match best.first() {
+                None => best.push(i),
+                Some(&b) => match self.pre_med_cmp(p, &c[b]) {
+                    Ordering::Greater => {
+                        best.clear();
+                        best.push(i);
+                    }
+                    Ordering::Equal => best.push(i),
+                    Ordering::Less => {}
+                },
+            }
+        }
+        best
+    }
+
+    /// Compares `a` and `b` on `ExternalOverInternal` and `IgpCost`.
+    fn ext_igp_cmp(&self, a: &BgpPath, b: &BgpPath) -> Ordering {
+        for &step in self.profile.order {
+            if matches!(
+                step,
+                DecisionStep::ExternalOverInternal | DecisionStep::IgpCost
+            ) && let Some(ord) = self.step(step, a, b)
+                && ord != Ordering::Equal
+            {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// The indices in `indices` that no other index beats on
+    /// `ExternalOverInternal` or `IgpCost`.
+    fn ext_igp_maxima(&self, c: &[BgpPath], indices: &[usize]) -> Vec<usize> {
+        let mut best: Vec<usize> = Vec::new();
+        for &i in indices {
+            match best.first() {
+                None => best.push(i),
+                Some(&b) => match self.ext_igp_cmp(&c[i], &c[b]) {
+                    Ordering::Greater => {
+                        best.clear();
+                        best.push(i);
+                    }
+                    Ordering::Equal => best.push(i),
+                    Ordering::Less => {}
+                },
+            }
+        }
+        best
+    }
+
     /// The best paths of `group`, each compared with the best so far, in
     /// the order of `group`. `None` when a comparison needs a router ID that
     /// is not known.
@@ -225,23 +297,24 @@ impl Comparator<'_> {
                 win = set;
                 continue;
             }
-            let mut worse = false;
-            let mut kept: Vec<usize> = Vec::with_capacity(win.len());
+            let mut any_better = false;
+            let mut any_worse = false;
+            let mut kept: Vec<usize> = Vec::with_capacity(win.len() + set.len());
             for &w in &win {
                 match self.compare(&c[first], &c[w]) {
-                    Rank::Better(_) => {}
+                    Rank::Better(_) => any_better = true,
                     Rank::Same(_) => kept.push(w),
                     Rank::Worse(_) => {
-                        worse = true;
-                        break;
+                        any_worse = true;
+                        kept.push(w);
                     }
                     Rank::Unknown => return None,
                 }
             }
-            if !worse {
+            if any_better || !any_worse {
                 kept.extend(set);
-                win = kept;
             }
+            win = kept;
         }
         Some(win)
     }
@@ -295,17 +368,10 @@ pub fn order_winners(
     if cmp.always_med || profile.deterministic_med(options) {
         return Ok(None);
     }
-    let n = candidates.len();
-    let top: Vec<usize> = (0..n)
-        .filter(|&x| {
-            !(0..n).any(|y| {
-                matches!(
-                    cmp.compare(&candidates[y], &candidates[x]),
-                    Rank::Better(s) if s < DecisionStep::Med
-                )
-            })
-        })
-        .collect();
+    let top = cmp.pre_med_maxima(candidates);
+    if top.len() <= 1 {
+        return Ok(None);
+    }
     let med_pair = top.iter().enumerate().any(|(i, &a)| {
         top[i + 1..].iter().any(|&b| {
             matches!(
@@ -327,11 +393,12 @@ pub fn order_winners(
     }
     let m = top.len();
     let mut mat = vec![vec![Rank::Same(DecisionStep::NeighborAddress); m]; m];
+    let mut has_unknown = false;
     for i in 0..m {
         for j in i + 1..m {
             let r = cmp.compare(&candidates[top[i]], &candidates[top[j]]);
             if matches!(r, Rank::Unknown) {
-                return Err(router_id_reason(candidates));
+                has_unknown = true;
             }
             mat[i][j] = r;
             mat[j][i] = match r {
@@ -342,8 +409,8 @@ pub fn order_winners(
             };
         }
     }
-    // Fast path: if a Condorcet winner strictly beats every other top candidate,
-    // no order can prevent it from winning alone.
+    // A candidate that strictly beats every other top candidate wins in every
+    // arrival order.
     if let Some(cond) = (0..m).find(|&i| {
         (0..m)
             .filter(|&j| j != i)
@@ -351,74 +418,68 @@ pub fn order_winners(
     }) {
         return Ok(Some(vec![top[cond]]));
     }
-    let step_win = |win: &[usize], x: usize| -> Vec<usize> {
-        if win.is_empty() {
-            return vec![x];
-        }
-        let mut kept = Vec::with_capacity(win.len() + 1);
-        for &w in win {
-            match mat[x][w] {
-                Rank::Better(_) => {}
-                Rank::Same(_) => kept.push(w),
-                Rank::Worse(_) => return win.to_vec(),
-                Rank::Unknown => unreachable!("unknown checked in matrix"),
-            }
-        }
-        kept.push(x);
-        kept.sort_unstable();
-        kept
-    };
+    if has_unknown {
+        return Err(router_id_reason(candidates));
+    }
     let winners: BTreeSet<usize> = if m <= 64 {
-        let mut layer: BTreeMap<u64, BTreeSet<Vec<usize>>> =
-            BTreeMap::from([(0u64, BTreeSet::from([Vec::new()]))]);
-        for _ in 0..m {
-            let mut next: BTreeMap<u64, BTreeSet<Vec<usize>>> = BTreeMap::new();
-            for (&mask, wins) in &layer {
-                for x in 0..m {
+        let mut layer: BTreeMap<u64, u64> = (0..m).map(|x| (1u64 << x, 1u64 << x)).collect();
+        for _ in 1..m {
+            let mut next: BTreeMap<u64, u64> = BTreeMap::new();
+            for (&mask, &wins) in &layer {
+                for (x, row) in mat.iter().enumerate() {
                     let bit = 1u64 << x;
                     if mask & bit != 0 {
                         continue;
                     }
-                    let entry = next.entry(mask | bit).or_default();
-                    for win in wins {
-                        entry.insert(step_win(win, x));
+                    let mut out_wins = 0u64;
+                    let mut rem = wins;
+                    while rem != 0 {
+                        let w = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let winner = match row[w] {
+                            Rank::Better(_) => x,
+                            Rank::Worse(_) | Rank::Same(_) => w,
+                            Rank::Unknown => unreachable!("unknown checked in matrix"),
+                        };
+                        out_wins |= 1u64 << winner;
                     }
+                    *next.entry(mask | bit).or_default() |= out_wins;
                 }
             }
             layer = next;
         }
-        layer
-            .into_values()
-            .flatten()
-            .flatten()
+        let full = layer.into_values().fold(0u64, |a, b| a | b);
+        (0..m)
+            .filter(|&i| full & (1u64 << i) != 0)
             .map(|i| top[i])
             .collect()
     } else {
-        let mut layer: BTreeMap<BTreeSet<usize>, BTreeSet<Vec<usize>>> =
-            BTreeMap::from([(BTreeSet::new(), BTreeSet::from([Vec::new()]))]);
-        for _ in 0..m {
-            let mut next: BTreeMap<BTreeSet<usize>, BTreeSet<Vec<usize>>> = BTreeMap::new();
+        let mut layer: BTreeMap<BTreeSet<usize>, BTreeSet<usize>> = (0..m)
+            .map(|x| (BTreeSet::from([x]), BTreeSet::from([x])))
+            .collect();
+        for _ in 1..m {
+            let mut next: BTreeMap<BTreeSet<usize>, BTreeSet<usize>> = BTreeMap::new();
             for (done, wins) in &layer {
-                for x in 0..m {
+                for (x, row) in mat.iter().enumerate() {
                     if done.contains(&x) {
                         continue;
                     }
                     let mut key = done.clone();
                     key.insert(x);
                     let entry = next.entry(key).or_default();
-                    for win in wins {
-                        entry.insert(step_win(win, x));
+                    for &w in wins {
+                        let winner = match row[w] {
+                            Rank::Better(_) => x,
+                            Rank::Worse(_) | Rank::Same(_) => w,
+                            Rank::Unknown => unreachable!("unknown checked in matrix"),
+                        };
+                        entry.insert(winner);
                     }
                 }
             }
             layer = next;
         }
-        layer
-            .into_values()
-            .flatten()
-            .flatten()
-            .map(|i| top[i])
-            .collect()
+        layer.into_values().flatten().map(|i| top[i]).collect()
     };
     Ok(Some(winners.into_iter().collect()))
 }
@@ -461,20 +522,42 @@ pub fn decide(
         }
     }
     let cmp = comparator(profile, options);
-    let win = if !cmp.always_med && profile.deterministic_med(options) {
+    let top = cmp.pre_med_maxima(candidates);
+    let win = if top.len() == 1 {
+        Some(top)
+    } else if cmp.always_med {
+        let min_med = top.iter().map(|&i| cmp.med(&candidates[i])).min().unwrap();
+        let med_best: Vec<usize> = top
+            .into_iter()
+            .filter(|&i| cmp.med(&candidates[i]) == min_med)
+            .collect();
+        let pre_rid = cmp.ext_igp_maxima(candidates, &med_best);
+        cmp.fold(candidates, pre_rid.into_iter().map(|i| vec![i]))
+    } else if profile.deterministic_med(options) {
         let mut groups: BTreeMap<(NeighbourAs, Option<usize>), Vec<usize>> = BTreeMap::new();
-        for (i, p) in candidates.iter().enumerate() {
-            let n = p.as_path.neighbour_as();
+        for &i in &top {
+            let n = candidates[i].as_path.neighbour_as();
             let own = (n == NeighbourAs::Set).then_some(i);
             groups.entry((n, own)).or_default().push(i);
         }
-        let winners: Option<Vec<Vec<usize>>> = groups
-            .into_values()
-            .map(|g| cmp.fold(candidates, g.into_iter().map(|i| vec![i])))
-            .collect();
-        winners.and_then(|w| cmp.fold(candidates, w))
+        let mut med_winners: Vec<usize> = Vec::new();
+        for g in groups.into_values() {
+            let min_med = g.iter().map(|&i| cmp.med(&candidates[i])).min().unwrap();
+            med_winners.extend(
+                g.into_iter()
+                    .filter(|&i| cmp.med(&candidates[i]) == min_med),
+            );
+        }
+        let pre_rid = cmp.ext_igp_maxima(candidates, &med_winners);
+        cmp.fold(candidates, pre_rid.into_iter().map(|i| vec![i]))
+    } else if let Some(&cond) = top.iter().find(|&&i| {
+        top.iter()
+            .filter(|&&j| j != i)
+            .all(|&j| matches!(cmp.compare(&candidates[i], &candidates[j]), Rank::Better(_)))
+    }) {
+        Some(vec![cond])
     } else {
-        cmp.fold(candidates, (0..candidates.len()).map(|i| vec![i]))
+        cmp.fold(candidates, top.into_iter().map(|i| vec![i]))
     };
     let Some(mut win) = win else {
         return Decision::Unknown(router_id_reason(candidates));
@@ -560,7 +643,7 @@ fn multipath(
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
-        if out.len() > n && out[1..].iter().any(|&j| router_id(&c[j]).is_none()) {
+        if n > 1 && out.len() > n && out[1..].iter().any(|&j| router_id(&c[j]).is_none()) {
             let paths: Vec<BgpPath> = out.iter().map(|&j| c[j].clone()).collect();
             return Err(router_id_reason(&paths));
         }

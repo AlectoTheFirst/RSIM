@@ -77,7 +77,7 @@ use std::net::IpAddr;
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
 
-use super::decision::{Decision, DecisionStep, decide};
+use super::decision::{Decision, DecisionStep, decide, multipath_for};
 use super::process::BgpProcess;
 use super::propagate::{
     BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source, inside,
@@ -395,10 +395,13 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
             .map(|&l| match held {
                 Some(true) => BestPath::None,
                 Some(false) => plain_offer(g.sent(l, v, pick)),
-                None => BestPath::Unknown(Unknown::new(
-                    Reason::SelectionNotKnown,
-                    "summary-only aggregate".to_string(),
-                )),
+                None => match g.sent(l, v, pick) {
+                    Offer::None => BestPath::None,
+                    _ => BestPath::Unknown(Unknown::new(
+                        Reason::SelectionNotKnown,
+                        "summary-only aggregate".to_string(),
+                    )),
+                },
             })
             .collect();
         key.push((installed, sent));
@@ -406,26 +409,28 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
     (key, routes)
 }
 
-/// The forward pass: the fixed point, or the cycle states with the first
-/// round of the cycle, and the number of rounds.
-enum Forward {
-    Fixed,
-    Cycle {
-        first_round: usize,
-        states: Vec<Vec<BestPath>>,
-    },
-}
+/// The cycle of one component from the forward pass: the first round of the
+/// cycle and the states of the cycle.
+type PartCycle = Option<(usize, Vec<Vec<BestPath>>)>;
 
-fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, usize) {
+fn forward(
+    g: &Group<'_, '_>,
+    gi: usize,
+    parts: &[Vec<usize>],
+    events: &mut Vec<Event>,
+) -> (Vec<PartCycle>, usize) {
     let n = g.vars.len();
-    let parts = components(g, &vec![None; n]);
-    if parts.len() <= 1 {
-        return forward_full(g, gi, events);
+    if parts.is_empty() {
+        return (Vec::new(), 0);
+    }
+    if parts.len() == 1 {
+        let (cycle, rounds) = forward_full(g, gi, events);
+        return (vec![cycle], rounds);
     }
     let mut max_rounds = 0usize;
     let mut round_changed: BTreeMap<usize, BTreeSet<RouteAt>> = BTreeMap::new();
-    let mut first_cycle: Option<(usize, Vec<Vec<BestPath>>)> = None;
-    for part in &parts {
+    let mut cycles: Vec<PartCycle> = vec![None; parts.len()];
+    for (pi, part) in parts.iter().enumerate() {
         let m = part.len();
         let mut pos_of = vec![usize::MAX; n];
         for (idx, &v) in part.iter().enumerate() {
@@ -467,7 +472,7 @@ fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, u
             lam += 1;
         }
         max_rounds = max_rounds.max(rounds);
-        if lam > 1 && first_cycle.is_none() {
+        if lam > 1 {
             let mut t = x0.clone();
             let mut h = x0;
             for _ in 0..lam {
@@ -488,7 +493,7 @@ fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, u
                 states.push(full);
                 t = step_part(&t);
             }
-            first_cycle = Some((mu, states));
+            cycles[pi] = Some((mu, states));
         }
     }
     for (round, changed) in round_changed {
@@ -498,19 +503,10 @@ fn forward(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, u
             changed: changed.into_iter().collect(),
         });
     }
-    match first_cycle {
-        Some((first_round, states)) => (
-            Forward::Cycle {
-                first_round,
-                states,
-            },
-            max_rounds,
-        ),
-        None => (Forward::Fixed, max_rounds),
-    }
+    (cycles, max_rounds)
 }
 
-fn forward_full(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forward, usize) {
+fn forward_full(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (PartCycle, usize) {
     let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
     let mut rounds = 0;
@@ -542,7 +538,7 @@ fn forward_full(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forwa
         lam += 1;
     }
     if lam == 1 {
-        return (Forward::Fixed, rounds);
+        return (None, rounds);
     }
     let mut t = x0.clone();
     let mut h = x0;
@@ -561,13 +557,7 @@ fn forward_full(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (Forwa
         states.push(t);
         t = next;
     }
-    (
-        Forward::Cycle {
-            first_round: mu,
-            states,
-        },
-        rounds,
-    )
+    (Some((mu, states)), rounds)
 }
 
 /// Each combination of one value of each list.
@@ -632,10 +622,10 @@ fn possible(
     }
     for (pos, &(li, w)) in g.inleaks[v].iter().enumerate() {
         match &fixed[w] {
-            Some(x) => push(None, Source::Leak(pos), g.leak(li, x)),
+            Some(x) => push(None, Source::Leak(pos), g.leak(li, w, x)),
             None => {
                 for x in values(w) {
-                    push(Some(w), Source::Leak(pos), g.leak(li, &x));
+                    push(Some(w), Source::Leak(pos), g.leak(li, w, &x));
                 }
             }
         }
@@ -652,11 +642,12 @@ fn possible(
         let lists: Vec<Vec<BestPath>> = cs.iter().map(|&c| values(c)).collect();
         if !as_set {
             // Without `as_set`, `aggregate_offer` depends only on whether any
-            // contributor has a `Path` or an `Unknown`, never on their product.
+            // contributor holds a `Path` or an `Unknown`.
             let mut seen = BTreeSet::new();
             let has_definite_path = lists
                 .iter()
                 .any(|l| !l.is_empty() && l.iter().all(|b| matches!(b, BestPath::Path(_))));
+            let agg_dep = if has_definite_path { None } else { dep };
             if let Some(sample_path) = lists
                 .iter()
                 .flat_map(|l| l.iter())
@@ -664,7 +655,7 @@ fn possible(
             {
                 let o = g.aggregate(v, std::slice::from_ref(sample_path));
                 if seen.insert(o.clone()) {
-                    push(dep, Source::Aggregate, o);
+                    push(agg_dep, Source::Aggregate, o);
                 }
             }
             if !has_definite_path {
@@ -688,25 +679,50 @@ fn possible(
         }
     }
     for &(l, w) in &g.inlinks[v] {
+        let suppressed_definite = g.suppressors[w].iter().any(|&s| {
+            let vs = values(s);
+            !vs.is_empty() && vs.iter().all(|b| matches!(b, BestPath::Path(_)))
+        });
+        if suppressed_definite {
+            continue;
+        }
         let dep = std::iter::once(w)
             .chain(g.suppressors[w].iter().copied())
             .find(|&x| fixed[x].is_none());
-        let get = |x: usize| fixed[x].clone();
-        if dep.is_none() {
-            let best = fixed[w].clone().expect("fixed");
-            let o = match g.suppressed(w, &get).expect("fixed") {
-                Some(true) => Offer::None,
-                Some(false) => g.transfer(l, w, &best),
-                None => Offer::Unknown(Unknown::new(
+        let suppressor_can_unknown = g.suppressors[w]
+            .iter()
+            .any(|&s| values(s).iter().any(|b| matches!(b, BestPath::Unknown(_))));
+        let suppressor_definitely_unknown = g.suppressors[w].iter().any(|&s| {
+            let vs = values(s);
+            !vs.is_empty() && vs.iter().all(|b| matches!(b, BestPath::Unknown(_)))
+        });
+        let suppressor_can_clear = g.suppressors[w]
+            .iter()
+            .all(|&s| values(s).iter().any(|b| matches!(b, BestPath::None)));
+        let mut any_non_none = false;
+        for x in values(w) {
+            let o = g.transfer(l, w, &x);
+            if !matches!(o, Offer::None) {
+                any_non_none = true;
+                if !suppressor_definitely_unknown && suppressor_can_clear {
+                    push(dep, Source::Link(l), o);
+                }
+            }
+        }
+        if suppressor_can_unknown && any_non_none {
+            let u_dep = if suppressor_definitely_unknown && fixed[w].is_some() {
+                None
+            } else {
+                dep
+            };
+            push(
+                u_dep,
+                Source::Link(l),
+                Offer::Unknown(Unknown::new(
                     Reason::SelectionNotKnown,
                     "summary-only aggregate".to_string(),
                 )),
-            };
-            push(None, Source::Link(l), o);
-        } else {
-            for x in values(w) {
-                push(dep, Source::Link(l), g.transfer(l, w, &x));
-            }
+            );
         }
     }
     out
@@ -1087,7 +1103,7 @@ impl Derive<'_, '_, '_, '_> {
             Assign::From(Source::Leak(pos)) => {
                 let &(li, w) = g.inleaks[v].get(pos).ok_or(Fail::Invalid)?;
                 let b = self.best(w)?;
-                Self::path(&g.leak(li, &b))
+                Self::path(&g.leak(li, w, &b))
             }
             Assign::From(Source::Link(l)) => {
                 let &(_, w) = g.inlinks[v]
@@ -1301,7 +1317,16 @@ fn unknowable(
             continue;
         }
         let unknown = |set: &[Cand]| matches!(g.choose(v, set), Choice::Unknown(_));
-        can[v] = unknown(&cands)
+        let (proc, _) = g.at(v);
+        let mp_unknown = proc.profile().is_some_and(|profile| {
+            let paths: Vec<BgpPath> = cands
+                .iter()
+                .filter_map(|c| c.offer.as_ref().ok().cloned())
+                .collect();
+            (0..paths.len()).any(|i| multipath_for(&paths, i, &proc.options, &profile).is_err())
+        });
+        can[v] = mp_unknown
+            || unknown(&cands)
             || (0..cands.len())
                 .any(|i| (i..cands.len()).any(|j| unknown(&[cands[i].clone(), cands[j].clone()])));
     }
@@ -1378,7 +1403,7 @@ fn search(
             if dom[w]
                 .iter()
                 .chain([&probe])
-                .all(|x| matches!(g.leak(li, x), Offer::None))
+                .all(|x| matches!(g.leak(li, w, x), Offer::None))
             {
                 silent.insert((v, Source::Leak(pos)));
             }
@@ -1531,13 +1556,13 @@ fn run_group(
     events: &mut Vec<Event>,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
     let g = Group::new(net, keys);
-    let (fwd, rounds) = forward(&g, gi, events);
+    let n = g.vars.len();
+    let parts = components(&g, &vec![None; n]);
+    let (cycles, rounds) = forward(&g, gi, &parts, events);
     let dom = domains(&g);
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
     // applies.
-    let n = g.vars.len();
-    let parts = components(&g, &vec![None; n]);
     let mut fixed: Vec<Option<BestPath>> = vec![None; n];
     let mut wheel = None;
     let mut searched: Vec<Searching> = Vec::with_capacity(parts.len());
@@ -1661,7 +1686,7 @@ fn run_group(
                 _ => None,
             })
             .collect();
-        let (kind, reason) = match (outcomes, &fwd) {
+        let (kind, reason) = match (outcomes, &cycles[pi]) {
             _ if limited => {
                 let prefixes: BTreeSet<String> = part
                     .iter()
@@ -1685,13 +1710,7 @@ fn run_group(
                     Some(Unknown::new(Reason::ConvergenceNotDetermined, text)),
                 )
             }
-            (
-                0,
-                Forward::Cycle {
-                    first_round,
-                    states,
-                },
-            ) => (
+            (0, Some((first_round, states))) => (
                 ConvergenceKind::NoConvergence,
                 Some(Unknown::new(
                     Reason::NoConvergence,
@@ -1701,7 +1720,7 @@ fn run_group(
                     ),
                 )),
             ),
-            (0, Forward::Fixed) => (
+            (0, None) => (
                 ConvergenceKind::Unknown,
                 Some(Unknown::new(
                     Reason::Internal,
@@ -1770,23 +1789,24 @@ fn run_group(
         .iter()
         .any(|r| matches!(r.method, Method::CompleteSearch | Method::StepLimit));
     let by_collected = results.iter().any(|r| r.method == Method::CollectedState);
+    let any_cycle = cycles.iter().any(Option::is_some);
     let convergence = match worst {
         ConvergenceKind::Converged => Convergence::Converged {
-            note: match (wheel, &fwd, searched_any) {
-                (None, Forward::Fixed, _) if by_collected => Some(Note {
+            note: match (wheel, any_cycle, searched_any) {
+                (None, false, _) if by_collected => Some(Note {
                     text: OTHER_STATE,
                     wheel: Vec::new(),
                 }),
-                (_, Forward::Fixed, false) => None,
+                (_, false, false) => None,
                 (Some(w), _, _) => Some(Note {
                     text: NOT_SAFE,
                     wheel: w,
                 }),
-                (None, Forward::Cycle { .. }, _) => Some(Note {
+                (None, true, _) => Some(Note {
                     text: NOT_SAFE,
                     wheel: Vec::new(),
                 }),
-                (None, Forward::Fixed, true) => Some(Note {
+                (None, false, true) => Some(Note {
                     text: NOT_CHECKED,
                     wheel: Vec::new(),
                 }),
@@ -1817,35 +1837,39 @@ fn run_group(
             }
             Convergence::MultipleStableOutcomes { outcomes }
         }
-        ConvergenceKind::NoConvergence => match &fwd {
-            Forward::Cycle {
-                first_round,
-                states,
-            } => {
-                let changing = (0..n)
-                    .filter(|&v| states.iter().any(|s| s[v] != states[0][v]))
-                    .map(|v| {
-                        (
-                            route_at(&g, v),
-                            states.iter().map(|s| s[v].clone()).collect(),
-                        )
-                    })
-                    .collect();
-                Convergence::NoConvergence {
-                    cycle: CycleWitness {
-                        first_round: *first_round,
-                        length: states.len(),
-                        changing,
-                    },
+        ConvergenceKind::NoConvergence => {
+            let witness = results
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.convergence == ConvergenceKind::NoConvergence)
+                .find_map(|(pi, _)| cycles[pi].as_ref());
+            match witness {
+                Some((first_round, states)) => {
+                    let changing = (0..n)
+                        .filter(|&v| states.iter().any(|s| s[v] != states[0][v]))
+                        .map(|v| {
+                            (
+                                route_at(&g, v),
+                                states.iter().map(|s| s[v].clone()).collect(),
+                            )
+                        })
+                        .collect();
+                    Convergence::NoConvergence {
+                        cycle: CycleWitness {
+                            first_round: *first_round,
+                            length: states.len(),
+                            changing,
+                        },
+                    }
                 }
+                None => Convergence::Unknown {
+                    reason: Unknown::new(
+                        Reason::Internal,
+                        "no stable outcome at the fixed point of the forward pass",
+                    ),
+                },
             }
-            Forward::Fixed => Convergence::Unknown {
-                reason: Unknown::new(
-                    Reason::Internal,
-                    "no stable outcome at the fixed point of the forward pass",
-                ),
-            },
-        },
+        }
         ConvergenceKind::Unknown => Convergence::Unknown {
             reason: if not_determined.is_empty() {
                 Unknown::new(
@@ -1867,7 +1891,7 @@ fn run_group(
             result: convergence.kind(),
         });
     }
-    let fixed_point = matches!(fwd, Forward::Fixed);
+    let fixed_point = !any_cycle;
     (
         GroupResult {
             keys: keys.clone(),

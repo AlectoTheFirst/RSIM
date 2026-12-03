@@ -84,6 +84,7 @@ enum Resolved {
 }
 
 type Installed = (Route, BTreeSet<Prefix>);
+type Priority = (u8, (u8, u8));
 
 /// The installed routes, with the longest prefix match.
 struct Table<'a> {
@@ -184,10 +185,11 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
 
 /// The route of one prefix from its candidates, in the order of
 /// [`order`]. The lowest distance with a candidate that resolves or that is
-/// unknown gives the route. One unknown candidate makes the route unknown.
-/// Else the candidates of the first kind give one route with all their next
-/// hops. `None` if no candidate resolves.
-fn select(list: &[Candidate], table: &Table<'_>) -> Option<Installed> {
+/// unknown gives the route. An unknown candidate makes the route unknown
+/// unless a resolved candidate at the same distance has a strictly better
+/// kind rank. Else the candidates of the first kind give one route with all
+/// their next hops. `None` if no candidate resolves.
+fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)> {
     let mut i = 0;
     while i < list.len() {
         let distance = list[i].distance;
@@ -197,12 +199,20 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<Installed> {
             .collect();
         i += level.len();
         let states: Vec<State> = level.iter().map(|c| state(c, table)).collect();
-        if let Some((u, u_deps)) = states.iter().find_map(|s| match s {
+        let best_route_rank = states.iter().find_map(|s| match s {
+            State::Route(r, _) => Some(rank(r.kind)),
+            _ => None,
+        });
+        let first_unknown = states.iter().find_map(|s| match s {
             State::Unknown(r, d) => Some((r, d)),
             _ => None,
-        }) {
+        });
+        if let Some((u, u_deps)) = first_unknown
+            && best_route_rank.is_none_or(|rr| rr >= rank(u.kind))
+        {
+            let key = (distance, rank(u.kind));
             if level.len() == 1 {
-                return Some((u.clone(), u_deps.clone()));
+                return Some(((u.clone(), u_deps.clone()), key));
             }
             let spans = level
                 .iter()
@@ -216,12 +226,15 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<Installed> {
             }
             let why = u.unknown_reason().unwrap_or("a route with no next hop");
             return Some((
-                Route::unknown(
-                    u.kind,
-                    format!("a route of distance {distance}: {why}"),
-                    spans,
+                (
+                    Route::unknown(
+                        u.kind,
+                        format!("a route of distance {distance}: {why}"),
+                        spans,
+                    ),
+                    deps,
                 ),
-                deps,
+                key,
             ));
         }
         let routes: Vec<(Route, BTreeSet<Prefix>)> = states
@@ -246,9 +259,38 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<Installed> {
             .flat_map(|(r, _)| r.spans.iter().cloned())
             .collect();
         let deps = same.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-        return Some((Route::new(kind, hops, spans), deps));
+        return Some((
+            (Route::new(kind, hops, spans), deps),
+            (distance, rank(kind)),
+        ));
     }
     None
+}
+
+/// True if `gw` of a candidate for `own` matches a prefix in `unsettled`
+/// before any settled installed route in `routes`.
+fn gateway_touches_unsettled(
+    gw: IpAddr,
+    own: Prefix,
+    routes: &BTreeMap<Prefix, Installed>,
+    unsettled: &BTreeSet<Prefix>,
+    through_default: bool,
+) -> bool {
+    let max = if gw.is_ipv4() { 32 } else { 128 };
+    let min = if through_default { 0 } else { 1 };
+    for len in (min..=max).rev() {
+        let p = Prefix::new(gw, len);
+        if p == own {
+            continue;
+        }
+        if unsettled.contains(&p) {
+            return true;
+        }
+        if routes.contains_key(&p) {
+            return false;
+        }
+    }
+    false
 }
 
 /// The candidates of a prefix in the order of the selection: by distance,
@@ -260,13 +302,11 @@ fn order(list: &mut [Candidate]) {
 /// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
 
-/// The route table of the candidates. Runs synchronous passes over the routes
-/// of the previous pass while tracking prefix resolution dependencies so
-/// ungrounded cycles cannot self-justify. Stops at a fixed point, at an exact
-/// oscillation cycle, or after [`PASSES`] passes. Any oscillating or unsettled
-/// prefix and every prefix that transitively depends on it becomes unknown.
-/// `through_default` is the flag `COMPUTED_THROUGH_DEFAULT` of the vendor
-/// profile.
+/// The route table of the candidates. The install stage runs up to [`PASSES`]
+/// synchronous passes over the routes of the round before and tracks prefix
+/// dependencies. Each prefix that oscillates, does not settle, or depends on
+/// one becomes unknown. `through_default` is the flag
+/// `COMPUTED_THROUGH_DEFAULT` of the vendor profile.
 pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
@@ -276,6 +316,7 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
         order(list);
     }
     let mut routes: BTreeMap<Prefix, Installed> = BTreeMap::new();
+    let mut priority: BTreeMap<Prefix, Priority> = BTreeMap::new();
     let mut history: Vec<BTreeMap<Prefix, Installed>> = vec![routes.clone()];
     let mut unsettled: BTreeSet<Prefix> = BTreeSet::new();
     for _ in 0..PASSES {
@@ -284,12 +325,15 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
             through_default,
         };
         let mut next: BTreeMap<Prefix, Installed> = BTreeMap::new();
+        let mut next_priority: BTreeMap<Prefix, Priority> = BTreeMap::new();
         for (prefix, list) in &by_prefix {
-            if let Some(inst) = select(list, &table) {
+            if let Some((inst, prio)) = select(list, &table) {
                 next.insert(*prefix, inst);
+                next_priority.insert(*prefix, prio);
             }
         }
         if next == routes {
+            priority = next_priority;
             break;
         }
         if let Some(first) = history.iter().position(|h| h == &next) {
@@ -301,9 +345,11 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
                 }
             }
             routes = next;
+            priority = next_priority;
             break;
         }
         routes = next;
+        priority = next_priority;
         if history.len() == PASSES {
             let prev = history.last().expect("history is non-empty");
             for prefix in by_prefix.keys() {
@@ -318,8 +364,28 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
     if !unsettled.is_empty() {
         loop {
             let mut grew = false;
-            for (prefix, (_, deps)) in &routes {
-                if !unsettled.contains(prefix) && deps.iter().any(|d| unsettled.contains(d)) {
+            for (prefix, list) in &by_prefix {
+                if unsettled.contains(prefix) {
+                    continue;
+                }
+                let dep_hit = routes
+                    .get(prefix)
+                    .is_some_and(|(_, deps)| deps.iter().any(|d| unsettled.contains(d)));
+                let installed_prio = priority.get(prefix).copied();
+                let cand_hit = list.iter().any(|c| {
+                    let cand_prio = (c.distance, rank(c.route.kind));
+                    installed_prio.is_none_or(|ip| cand_prio <= ip)
+                        && c.gateways.iter().any(|gw| {
+                            gateway_touches_unsettled(
+                                *gw,
+                                *prefix,
+                                &routes,
+                                &unsettled,
+                                through_default,
+                            )
+                        })
+                });
+                if dep_hit || cand_hit {
                     unsettled.insert(*prefix);
                     grew = true;
                 }
@@ -582,6 +648,52 @@ mod tests {
         assert_eq!(
             get(&fib, "203.0.113.0/24").unwrap().next_hops(),
             [via("eth0", "198.51.100.1")]
+        );
+    }
+
+    #[test]
+    fn lower_ranked_unknown_at_same_distance_does_not_poison_better_kind() {
+        let fib = install(
+            vec![
+                cand("198.51.100.0/24", 20, RouteKind::Static, &["eth0"]),
+                Candidate::new(
+                    "198.51.100.0/24".parse().unwrap(),
+                    20,
+                    Route::unknown(
+                        RouteKind::Learned(RouteProtocol::Bgp),
+                        "bgp unknown",
+                        span(),
+                    ),
+                ),
+            ],
+            false,
+        );
+        let r = get(&fib, "198.51.100.0/24").unwrap();
+        assert_eq!(r.kind, RouteKind::Static);
+        assert_eq!(r.next_hops(), [hop("eth0")]);
+    }
+
+    #[test]
+    fn pass_limit_cutoff_marks_dependent_prefix_with_backup_route_unknown() {
+        let mut cands = Vec::new();
+        cands.push(cand("10.0.0.0/24", 0, RouteKind::Connected, &["eth0"]));
+        for i in 1..=PASSES {
+            let p = format!("10.0.{i}.0/24");
+            let prev = format!("10.0.{}.1", i - 1);
+            cands.push(gw(&p, 1, &prev));
+        }
+        cands.push(cand(
+            &format!("10.0.{PASSES}.0/24"),
+            200,
+            RouteKind::Static,
+            &["eth_backup"],
+        ));
+        let fib = install(cands, false);
+        let r = get(&fib, &format!("10.0.{PASSES}.0/24")).unwrap();
+        assert!(r.next_hops().is_empty());
+        assert_eq!(
+            r.unknown_reason(),
+            Some("next hop resolution does not settle")
         );
     }
 }

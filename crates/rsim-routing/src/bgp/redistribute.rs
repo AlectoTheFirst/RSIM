@@ -16,7 +16,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, SourceSpan};
 
-use super::policy::{Direction, PolicyContext, PolicyResult, evaluate, policy_reads};
+use super::policy::{Direction, PolicyContext, PolicyResult, evaluate_redistribute, policy_reads};
 use super::process::{BgpProcess, OspfRouteType, RedistSource, Redistribution};
 use super::session::Offer;
 use super::stage::{ObjectRef, RoutingStage};
@@ -95,7 +95,7 @@ pub fn redistribute_offer(
         return Offer::None;
     }
     let at = format!("{} at {} {}", key.prefix, process.device, process.vrf);
-    if key.prefix.len() == 0 && !process.default_originate {
+    if key.prefix.len() == 0 && !process.default_originate.contains(&key.family) {
         match defaults.excludes_default {
             Some(true) => return Offer::None,
             Some(false) => {}
@@ -111,6 +111,12 @@ pub fn redistribute_offer(
         return Offer::Unknown(Unknown::new(
             Reason::RedistributedRouteNotKnown,
             format!("{at}: {why}"),
+        ));
+    }
+    if matches!(route.source, IgpSource::OspfNotKnown) {
+        return Offer::Unknown(Unknown::new(
+            Reason::RedistributedRouteNotKnown,
+            format!("{at}: OSPF process or route type not known"),
         ));
     }
     let peer = Peer {
@@ -147,7 +153,18 @@ pub fn redistribute_offer(
         default_local_pref: profile.default_local_pref(&process.options),
         match_reads: profile.match_reads,
     };
-    match evaluate(policy, key, &path, &ctx) {
+    let tag_unknown = route.tag.is_none()
+        && matches!(
+            route.source,
+            IgpSource::Ospf {
+                route_type: OspfRouteType::External1
+                    | OspfRouteType::External2
+                    | OspfRouteType::NssaExternal1
+                    | OspfRouteType::NssaExternal2,
+                ..
+            }
+        );
+    match evaluate_redistribute(policy, key, &path, &ctx, tag_unknown) {
         PolicyResult::Permit(p) => Offer::Path(p),
         PolicyResult::Deny => Offer::None,
         PolicyResult::Unknown(u) => Offer::Unknown(u),

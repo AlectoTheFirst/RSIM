@@ -225,9 +225,9 @@ pub struct BgpProcess {
     pub networks: Vec<Network>,
     pub aggregates: Vec<Aggregate>,
     pub redistributions: Vec<Redistribution>,
-    /// `default-information originate`: a redistribution can offer a
-    /// default route.
-    pub default_originate: bool,
+    /// `default-information originate`, by unicast address family: a
+    /// redistribution can offer a default route for each listed family.
+    pub default_originate: BTreeSet<Family>,
     pub targets: VrfTargets,
     pub policy: PolicySet,
     pub spans: Vec<SourceSpan>,
@@ -256,7 +256,7 @@ impl BgpProcess {
             networks: Vec::new(),
             aggregates: Vec::new(),
             redistributions: Vec::new(),
-            default_originate: false,
+            default_originate: BTreeSet::new(),
             targets: VrfTargets::default(),
             policy: PolicySet::default(),
             spans: Vec::new(),

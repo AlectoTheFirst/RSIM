@@ -582,7 +582,7 @@ fn the_other_profile_values() {
         let frr = matches!(platform, Platform::FrrTraditional | Platform::FrrDatacenter);
         assert_eq!(
             p.match_reads,
-            if frr {
+            if frr || platform == Platform::Iosxr {
                 MatchReads::Output
             } else {
                 MatchReads::Input
@@ -691,4 +691,118 @@ fn an_ibgp_decision_that_reaches_the_router_id_step_with_a_router_id_not_known_i
     worse.local_pref = Some(50);
     let d = best_of(&[a, worse], &BgpOptions::default(), Platform::Iosxe);
     assert!(matches!(d, Decision::Best { best: 0, .. }), "{d:?}");
+}
+
+#[test]
+fn oldest_path_tie_with_non_transitive_med_gives_true_arrival_winners() {
+    use rsim_routing::bgp::order_winners;
+    let mut w1 = ebgp("192.0.2.1", &[64500]);
+    w1.med = Some(20);
+    w1.igp_cost = 0;
+    let mut w2 = ebgp("192.0.2.2", &[64501]);
+    w2.med = Some(10);
+    w2.igp_cost = 0;
+    let mut x = ebgp("192.0.2.3", &[64500]);
+    x.med = Some(10);
+    x.igp_cost = 10;
+    let profile = BgpProfile::of(Platform::Iosxe);
+    let options = BgpOptions {
+        always_compare_med: false,
+        deterministic_med: Some(false),
+        compare_routerid: false,
+        ..BgpOptions::default()
+    };
+    let winners = order_winners(
+        &[w1.clone(), w2.clone(), x.clone()],
+        &options,
+        Some(&profile),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(winners, vec![1, 2]);
+    let d = decide(&[w1, w2, x], &options, Some(&profile));
+    assert!(
+        matches!(&d, Decision::Tie { tied, .. } if tied == &[1, 2]),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn multipath_limit_one_does_not_fail_on_unknown_router_id_of_other_paths() {
+    let a = ebgp("192.0.2.1", &[64500]);
+    let mut b = ebgp("192.0.2.2", &[64500]);
+    b.peer.router_id = None;
+    let options = BgpOptions {
+        maximum_paths_ebgp: Some(1),
+        ..BgpOptions::default()
+    };
+    let d = best_of(&[a, b], &options, Platform::Iosxe);
+    assert!(
+        matches!(&d, Decision::Tie { multipath, multipath_limit: Some(1), .. } if multipath == &[0]),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn dominated_unknown_router_id_paths_do_not_poison_decide_or_order_winners() {
+    use rsim_routing::bgp::{LocalOrigin, order_winners};
+    let mut z1 = ibgp("192.0.2.1", &[64500]);
+    z1.local_pref = Some(50);
+    z1.peer.router_id = None;
+    let mut z2 = ibgp("192.0.2.2", &[64500]);
+    z2.local_pref = Some(50);
+    z2.peer.router_id = None;
+    let mut x = ibgp("192.0.2.3", &[64501]);
+    x.local_pref = Some(200);
+    let cands = [z1, z2, x];
+    for det in [false, true] {
+        let options = BgpOptions {
+            deterministic_med: Some(det),
+            ..BgpOptions::default()
+        };
+        let d = best_of(&cands, &options, Platform::Iosxe);
+        assert!(
+            matches!(d, Decision::Best { best: 2, .. }),
+            "det={det}: {d:?}"
+        );
+    }
+
+    let mut u1 = ibgp("192.0.2.1", &[64500]);
+    u1.med = Some(20);
+    u1.igp_cost = 100;
+    u1.peer.router_id = None;
+    let mut u2 = ibgp("192.0.2.2", &[64500]);
+    u2.med = Some(20);
+    u2.igp_cost = 100;
+    u2.peer.router_id = None;
+    let mut cond = ibgp("192.0.2.3", &[64501]);
+    cond.med = Some(10);
+    cond.igp_cost = 10;
+    let mut y = ibgp("192.0.2.4", &[64500]);
+    y.med = Some(10);
+    y.igp_cost = 50;
+    let profile = BgpProfile::of(Platform::Iosxe);
+    let options = BgpOptions {
+        deterministic_med: Some(false),
+        ..BgpOptions::default()
+    };
+    let ow = order_winners(&[u1, u2, cond, y], &options, Some(&profile)).unwrap();
+    assert_eq!(ow, Some(vec![2]));
+
+    let mut l1 = bgp_common::path(SessionKind::Local(LocalOrigin::Network), "192.0.2.1", &[]);
+    l1.peer.address = None;
+    l1.peer.router_id = None;
+    let mut l2 = l1.clone();
+    l2.peer.kind = SessionKind::Local(LocalOrigin::Redistribute);
+    let d = best_of(&[l1, l2], &BgpOptions::default(), Platform::Iosxe);
+    assert!(
+        matches!(
+            d,
+            Decision::Tie {
+                step: DecisionStep::NeighborAddress,
+                ..
+            }
+        ),
+        "{d:?}"
+    );
 }

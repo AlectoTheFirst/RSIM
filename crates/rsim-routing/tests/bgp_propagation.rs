@@ -961,3 +961,223 @@ fn assert_cause(u: &rsim_routing::bgp::Unknown, cause: Reason) {
     assert_eq!(u.reason, Reason::ConvergenceNotDetermined, "{u}");
     assert!(u.details.iter().any(|d| d.starts_with(cause.text())), "{u}");
 }
+
+#[test]
+fn unknown_best_path_respects_shutdown_and_address_families() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.router("r3", Platform::Iosxe, 65003, "10.255.0.3");
+    lab.peer("r1", "10.0.12.1", "r2", "10.0.12.2");
+    lab.peer("r1", "10.0.13.1", "r3", "10.0.13.3");
+    lab.neighbor_mut("r1", "10.0.12.2").shutdown = true;
+    let n3 = lab.neighbor_mut("r1", "10.0.13.3");
+    n3.activated.remove(&Family::Ipv4Unicast);
+    n3.deactivated.insert(Family::Ipv4Unicast);
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    lab.seed("r1", "192.0.2.2", 64501, P, &[64501], None);
+    lab.input.seeds[0].path.attributes_collected = false;
+    let r = lab.run();
+    assert!(matches!(state(&r, "r1", P), Some(RouteState::Unknown(_))));
+    assert!(state(&r, "r2", P).is_none());
+    assert!(state(&r, "r3", P).is_none());
+}
+
+#[test]
+fn external_evpn_seed_imports_into_vrf_and_shared_rd_works_across_disconnected_islands() {
+    use rsim_routing::bgp::{BgpPath, BgpProcess, LocalOrigin, Peer, Seed};
+    let rd = RouteDistinguisher("10.0.0.1:100".parse().unwrap());
+    let rt: AdminValue = "65100:100".parse().unwrap();
+
+    let mut lab = Lab::default();
+    lab.router("l1", Platform::Nxos, 65100, "10.0.0.1");
+    let mut n = bgp_common::neighbor("10.0.0.99", 65100, "10.0.0.1");
+    n.activated = [Family::EvpnIpPrefix].into();
+    lab.proc("l1").neighbors.insert(ip("10.0.0.99"), n);
+    let mut vrf = BgpProcess::new("l1", "A", Some(Platform::Nxos), Asn(65100), v4("10.0.0.1"));
+    vrf.targets.rd = Some(RouteDistinguisher("10.0.0.1:200".parse().unwrap()));
+    vrf.targets.evpn_import = [rt].into();
+    vrf.targets.evpn_next_hop = Some(ip("192.0.2.1"));
+    lab.input.processes.push(vrf);
+
+    let mut path = BgpPath::new(
+        Peer {
+            address: Some(ip("10.0.0.99")),
+            router_id: Some(v4("10.0.0.99")),
+            asn: Asn(65100),
+            kind: SessionKind::Ibgp,
+        },
+        Some(ip("192.0.2.99")),
+        AsPath::default(),
+    );
+    path.ext_communities.insert(ExtCommunity::RouteTarget(rt));
+    lab.input.seeds.push(Seed {
+        device: "l1".into(),
+        vrf: "default".into(),
+        neighbor: ip("10.0.0.99"),
+        key: RouteKey::evpn_ip_prefix(rd, pfx(P)),
+        path,
+        received: false,
+    });
+    let r = lab.run();
+    let vrf_at = rsim_routing::bgp::RouteAt {
+        device: "l1".into(),
+        vrf: "A".into(),
+        key: key(P),
+    };
+    assert!(matches!(
+        r.routes.get(&vrf_at),
+        Some(RouteState::Selected(_))
+    ));
+
+    let mut islands = Lab::default();
+    for (d1, d2, ip1, ip2) in [
+        ("a1", "a2", "10.1.0.1", "10.1.0.2"),
+        ("b1", "b2", "10.2.0.1", "10.2.0.2"),
+    ] {
+        islands.router(d1, Platform::Nxos, 65100, ip1);
+        islands.router(d2, Platform::Nxos, 65100, ip2);
+        islands.peer(d1, ip1, d2, ip2);
+        islands.neighbor_mut(d1, ip2).activated = [Family::EvpnIpPrefix].into();
+        islands.neighbor_mut(d2, ip1).activated = [Family::EvpnIpPrefix].into();
+        let mut v1 = BgpProcess::new(d1, "A", Some(Platform::Nxos), Asn(65100), v4(ip1));
+        v1.options.network_import_check = Some(false);
+        v1.targets.rd = Some(rd);
+        v1.targets.evpn_export = [rt].into();
+        v1.targets.advertise_evpn = true;
+        v1.targets.evpn_next_hop = Some(ip(ip1));
+        v1.networks.push(Network {
+            key: key(P),
+            policy: None,
+            spans: Vec::new(),
+        });
+        let mut v2 = BgpProcess::new(d2, "A", Some(Platform::Nxos), Asn(65100), v4(ip2));
+        v2.targets.rd = Some(RouteDistinguisher(format!("{ip2}:100").parse().unwrap()));
+        v2.targets.evpn_import = [rt].into();
+        v2.targets.evpn_next_hop = Some(ip(ip2));
+        islands.input.processes.extend([v1, v2]);
+    }
+    let res = islands.run();
+    for d in ["a2", "b2"] {
+        let at = rsim_routing::bgp::RouteAt {
+            device: d.into(),
+            vrf: "A".into(),
+            key: key(P),
+        };
+        assert!(
+            matches!(res.routes.get(&at), Some(RouteState::Selected(_))),
+            "{d} did not import shared-RD EVPN route"
+        );
+    }
+    let _ = LocalOrigin::Network;
+}
+
+#[test]
+fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold() {
+    use rsim_routing::bgp::{BgpPath, Cmp, LocalOrigin, NextHopSet, Peer};
+    let mut lab = pair(65002);
+    let mut c = Clause::new(10, true);
+    c.matches.push(MatchTerm::LocalPref(Cmp::Eq, 250));
+    c.matches.push(MatchTerm::Med(Cmp::Eq, 40));
+    c.sets.push(SetAction::NextHop(NextHopSet::SelfAddress));
+    lab.proc("r1").policy.policies.insert(
+        "OUT".into(),
+        RoutePolicy {
+            name: "OUT".into(),
+            body: PolicyBody::RouteMap(vec![c]),
+            spans: Vec::new(),
+        },
+    );
+    let n = lab.neighbor_mut("r1", "10.0.0.2");
+    n.local_address = None;
+    n.export_policy = Some("OUT".into());
+    n.remove_private_as = true;
+
+    let mut local_as_ibgp = ibgp("10.9.9.9", &[]);
+    local_as_ibgp.local_pref = Some(250);
+    local_as_ibgp.med = Some(40);
+    let offer = transfer(&lab, &local_as_ibgp).0;
+    let out = sent(&offer);
+    assert_eq!(out.local_pref, None);
+    assert_eq!(out.med, Some(40));
+    assert_eq!(out.next_hop, Some(ip("10.0.0.1")));
+
+    let mut priv_only = ibgp("10.9.9.9", &[65010, 65011]);
+    priv_only.local_pref = Some(250);
+    priv_only.med = Some(40);
+    let offer = transfer(&lab, &priv_only).0;
+    let out = sent(&offer);
+    assert_eq!(out.as_path, AsPath::sequence(&[65001]));
+    assert_eq!(out.med, None);
+
+    let mut mixed = ibgp("10.9.9.9", &[65010, 64500]);
+    mixed.local_pref = Some(250);
+    mixed.med = Some(40);
+    let offer = transfer(&lab, &mixed).0;
+    let out = sent(&offer);
+    assert_eq!(out.as_path, AsPath::sequence(&[65001, 65010, 64500]));
+
+    let mut confed = confederation_pair();
+    let mut refl = ibgp("10.9.9.9", &[64500]);
+    refl.originator_id = Some(v4("10.255.0.9"));
+    refl.cluster_list = vec![v4("10.255.0.8")];
+    let offer = transfer(&confed, &refl).0;
+    let out = sent(&offer);
+    assert_eq!(out.originator_id, None);
+    assert!(out.cluster_list.is_empty());
+
+    let local_with_nh = BgpPath::new(
+        Peer {
+            address: None,
+            router_id: Some(v4("10.255.0.1")),
+            asn: Asn(65101),
+            kind: SessionKind::Local(LocalOrigin::Redistribute),
+        },
+        Some(ip("192.0.2.5")),
+        AsPath::default(),
+    );
+    let offer = transfer(&confed, &local_with_nh).0;
+    let out = sent(&offer);
+    assert_eq!(out.next_hop, Some(ip("10.0.0.1")));
+
+    let r2 = confed.get("r2").clone();
+    let n_confed = &r2.neighbors[&ip("10.0.0.1")];
+    let ext_with_member_as = ibgp("10.0.0.1", &[65102]);
+    assert!(matches!(
+        receive(
+            &r2,
+            n_confed,
+            Some(v4("10.255.0.1")),
+            &key(P),
+            &ext_with_member_as
+        ),
+        Offer::Path(_)
+    ));
+
+    confed.router("ext", Platform::Iosxe, 64500, "10.255.0.9");
+    confed.peer("r2", "10.0.29.2", "ext", "10.0.29.9");
+    let r2 = confed.get("r2");
+    let n_ext = &r2.neighbors[&ip("10.0.29.9")];
+    let from_ext_with_member_as = ebgp("10.0.29.9", &[64500, 65102]);
+    assert!(matches!(
+        receive(
+            r2,
+            n_ext,
+            Some(v4("10.255.0.9")),
+            &key(P),
+            &from_ext_with_member_as
+        ),
+        Offer::Path(_)
+    ));
+    let from_ext_with_confed_id = ebgp("10.0.29.9", &[64500, 65000]);
+    assert_eq!(
+        receive(
+            r2,
+            n_ext,
+            Some(v4("10.255.0.9")),
+            &key(P),
+            &from_ext_with_confed_id
+        ),
+        Offer::None
+    );
+}

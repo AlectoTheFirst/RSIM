@@ -97,6 +97,8 @@ pub struct IgpTable {
     /// The process and the route type of each computed OSPF route, or the
     /// reason why the route is unknown.
     pub ospf_types: BTreeMap<Prefix, crate::ospf::routes::RouteType>,
+    /// The external route tag of each computed OSPF route.
+    pub ospf_tags: BTreeMap<Prefix, Option<u32>>,
 }
 
 /// The lowest BGP distance of a platform: its eBGP or its iBGP distance.
@@ -488,9 +490,9 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
             .unwrap_or("a route with no next hop")
             .to_string()
     });
-    let (source, metric) = match r.kind {
-        RouteKind::Connected => (IgpSource::Connected, 0),
-        RouteKind::Static => (IgpSource::Static, 0),
+    let (source, metric, tag) = match r.kind {
+        RouteKind::Connected => (IgpSource::Connected, 0, None),
+        RouteKind::Static => (IgpSource::Static, 0, None),
         RouteKind::Learned(RouteProtocol::Ospf) => {
             let metric = match t.ospf.get(&prefix) {
                 Some(Ok(m)) => *m,
@@ -500,6 +502,7 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
                 }
                 None => 0,
             };
+            let tag = t.ospf_tags.get(&prefix).copied().flatten();
             match t.ospf_types.get(&prefix) {
                 Some(Ok((process, route_type))) => (
                     IgpSource::Ospf {
@@ -507,10 +510,11 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
                         route_type: *route_type,
                     },
                     metric,
+                    tag,
                 ),
                 Some(Err(why)) => {
                     unknown.get_or_insert_with(|| why.clone());
-                    (IgpSource::OspfNotKnown, metric)
+                    (IgpSource::OspfNotKnown, metric, None)
                 }
                 None => return None,
             }
@@ -524,7 +528,7 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
         prefix,
         source,
         metric,
-        tag: None,
+        tag,
         next_hop: match gateways.as_slice() {
             [g] => Some(*g),
             _ => None,

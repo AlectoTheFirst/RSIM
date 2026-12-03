@@ -1253,7 +1253,7 @@ impl Scope<'_, '_> {
         let mut networks = Vec::new();
         let mut aggregates = Vec::new();
         let mut redistributions = Vec::new();
-        let mut default_originate = false;
+        let mut default_originate = BTreeSet::new();
         let mut rd = None;
         let mut ebgp_paths: Option<u32> = None;
         let mut ibgp_paths: Option<u32> = None;
@@ -1285,7 +1285,7 @@ impl Scope<'_, '_> {
                 },
                 ["default-information", "originate"] => {
                     read.insert(c.first_line);
-                    default_originate = true;
+                    default_originate.extend(UNICAST);
                 }
                 ["rd", v] if !top && *v != "auto" => match v.parse::<AdminValue>() {
                     Ok(x) => rd = Some(RouteDistinguisher(x)),
@@ -1360,6 +1360,10 @@ impl Scope<'_, '_> {
                             }),
                             ["redistribute", rest @ ..] => {
                                 redistribution(rest, f, spans).map(|r| redistributions.push(r))
+                            }
+                            ["default-information", "originate"] => {
+                                default_originate.insert(f);
+                                Some(())
                             }
                             w if no_effect(w) => continue,
                             _ => None,
@@ -1786,7 +1790,7 @@ router bgp 64502
         );
         let d = super::read(&doc, &bgp, "x1/config", &|k| k.to_string(), &mut read);
         let p = &d.processes[0];
-        assert!(p.default_originate);
+        assert!(p.default_originate.contains(&Family::Ipv4Unicast));
         assert_eq!(p.redistributions.len(), 1);
         let r = &p.redistributions[0];
         assert_eq!(r.source, RedistSource::Ospf(Some("CORE".to_string())));

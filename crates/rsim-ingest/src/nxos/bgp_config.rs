@@ -1066,7 +1066,7 @@ impl Scope<'_, '_> {
         let mut networks = Vec::new();
         let mut aggregates = Vec::new();
         let mut redistributions = Vec::new();
-        let mut default_originate = false;
+        let mut default_originate = BTreeSet::new();
         let mut advertise_evpn = false;
         let mut ebgp_paths: Option<u32> = None;
         let mut ibgp_paths: Option<u32> = None;
@@ -1182,7 +1182,7 @@ impl Scope<'_, '_> {
                                 })
                             }
                             ["default-information", "originate"] => {
-                                default_originate = true;
+                                default_originate.insert(f);
                                 Some(())
                             }
                             ["advertise", "l2vpn", "evpn"] if !top => {
@@ -1563,7 +1563,7 @@ router bgp 64500
         let auto: AdminValue = "64500:10010".parse().unwrap();
         assert_eq!(red.targets.import, BTreeSet::from([auto]));
         assert_eq!(red.targets.evpn_export, BTreeSet::from([auto]));
-        assert!(red.default_originate);
+        assert!(red.default_originate.contains(&Family::Ipv4Unicast));
         assert_eq!(
             red.redistributions
                 .iter()
