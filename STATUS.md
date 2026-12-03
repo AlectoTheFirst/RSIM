@@ -8,7 +8,7 @@ Section 13 of `../rsim-project/BUILD_BRIEF.md` gives the steps. `../rsim-project
 | 1b: `rsim-topologies`, `rsim-cli` and `rsim-mcp` | Complete |
 | 2: the packet sets | Complete |
 | 3: collection, the snapshot store, ingestion and the snapshot view | Complete |
-| 4: routing, convergence and the RIB guard | In progress |
+| 4: routing, convergence and the RIB guard | Complete |
 | 5: what-if | In progress |
 | 6 to 9 | Not started |
 
@@ -48,9 +48,7 @@ Complete:
 - the BGP calculation in `rsim-routing`: the policy evaluator, the decision function, the propagation and the convergence detection, on hand-built inputs
 - BGP from the config of VyOS, NX-OS, IOS-XR and IOS-XE, the section `bgp_routes` and the BGP rows of the guard
 - redistribution, VRF leaking and the EVPN import
-- the routing benchmark `cargo bench -p rsim-routing --bench routing`
-
-Not done: a recorded result of the routing benchmark.
+- the routing benchmark `cargo bench -p rsim-routing --bench routing`, with recorded results in `../rsim-project/benchmarks.md`
 
 ## Step 5
 

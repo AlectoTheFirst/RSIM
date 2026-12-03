@@ -7,12 +7,13 @@
 //!   targets of the VRF and the address of the tunnel end as its next hop.
 //!   A selection from an EVPN import or a VRF leak is not advertised.
 //! - A VRF imports an EVPN IP prefix route of the process of the default VRF
-//!   whose route targets hold an EVPN import route target of the VRF. A
-//!   local path of the default VRF and a path whose next hop is the tunnel
-//!   end of the VRF, as from the other switch of a vPC pair with a shared
-//!   tunnel end, are not imported (RFC 4271 section 5.1.3). The imported
-//!   path keeps
-//!   its attributes, and its next hop resolves in the default VRF.
+//!   whose route targets hold an EVPN import route target of the VRF. A path
+//!   whose route distinguisher equals the VRF's own route distinguisher and a
+//!   non-local path whose next hop is the tunnel end of the VRF, as from the
+//!   other switch of a vPC pair with a shared tunnel end, are not imported
+//!   (RFC 4271 section 5.1.3). The imported path clears weight, ORIGINATOR_ID
+//!   and CLUSTER_LIST, rewrites `peer.kind` when local, and resolves its next
+//!   hop in the default VRF.
 //! - A VRF imports the unicast selection of another VRF of the device when
 //!   an export route target of that VRF is an import route target of the
 //!   importing VRF. The leaked path has the weight 0 and the export route

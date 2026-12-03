@@ -10,24 +10,26 @@
 //!   peers is a route-reflector client. The reflected path gets the
 //!   ORIGINATOR_ID of the iBGP peer that it came from, if it has none, and
 //!   the cluster ID of the sender before its CLUSTER_LIST (RFC 4456 8).
-//! - The weight is 0 on each session. To an eBGP peer, the local
-//!   preference, the ORIGINATOR_ID and the CLUSTER_LIST are removed, and
-//!   the MED of a path that the sender does not originate is removed
-//!   (RFC 4271 5.1.4). To an iBGP or a confederation eBGP peer, a path with
-//!   no local preference gets the default local preference of the sender.
-//! - The export policy of the neighbour runs on this path.
-//! - To an eBGP peer, the confederation segments are removed and the
-//!   confederation ID, or else the AS of the sender, is prepended. A
-//!   `local-as` prepends the local AS, and the AS of the sender after it
-//!   unless `replace-as` is set. The next hop becomes the local address of
-//!   the session.
+//! - The weight is 0 on each session. To an eBGP or a confederation eBGP peer,
+//!   the ORIGINATOR_ID and the CLUSTER_LIST are removed. To an iBGP or a
+//!   confederation eBGP peer, a path with no local preference gets the default
+//!   local preference of the sender.
+//! - The export policy of the neighbour runs on this path with the local
+//!   address of the session.
+//! - To an eBGP peer, the local preference is removed after policy evaluation,
+//!   the MED of a non-local path is removed unless the export policy set a
+//!   MED (RFC 4271 5.1.4), private AS numbers are stripped when configured,
+//!   the confederation segments are removed and the confederation ID, or else
+//!   the AS of the sender, is prepended. A `local-as` prepends the local AS,
+//!   and the AS of the sender after it unless `replace-as` is set. The next
+//!   hop becomes the local address of the session.
 //! - To a confederation eBGP peer, the member AS of the sender is prepended
 //!   in an AS_CONFED_SEQUENCE (RFC 5065). The next hop becomes the local
-//!   address of the session for a local path and with `next-hop-self` or
-//!   `next-hop-self all`.
+//!   address of the session for a local path, a path with no next hop, and
+//!   with `next-hop-self` or `next-hop-self all`.
 //! - To an iBGP peer, the next hop becomes the local address of the session
-//!   for a local path, with `next-hop-self all`, and with `next-hop-self`
-//!   for a path that is not reflected.
+//!   for a local path, a path with no next hop, with `next-hop-self all`, and
+//!   with `next-hop-self` for a path that is not reflected.
 //! - A next hop that a set action of the export policy sets is kept.
 //! - Without `send_community` the standard and the large communities are
 //!   removed. Without `send_community_extended` the extended communities
@@ -36,9 +38,10 @@
 //!   leak.
 //!
 //! The receipt of a path from the neighbour `n`:
-//! - An eBGP path whose AS path holds the AS, the confederation ID or the
-//!   `local-as` of the receiver is rejected. A confederation eBGP path
-//!   whose AS path holds the member AS of the receiver is rejected.
+//! - An eBGP path whose AS path holds the confederation ID (or the AS when
+//!   not in a confederation) or the `local-as` of the receiver is rejected. A
+//!   confederation eBGP path whose confederation segments hold the member AS
+//!   of the receiver is rejected.
 //! - A path whose ORIGINATOR_ID is the router ID of the receiver, or whose
 //!   CLUSTER_LIST holds the cluster ID of the receiver, is rejected.
 //! - The path gets the peer of the session and the weight 0. An eBGP path
@@ -49,9 +52,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::policy::{
-    Direction, PolicyResult, neighbor_policy, neighbor_policy_next_hop, policy_reads,
-};
+use super::policy::{Direction, PolicyResult, neighbor_policy_next_hop, policy_reads};
 use super::process::{BgpProcess, Neighbor, NextHopSelf};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{AsPath, BgpPath, Community, Family, Peer, Reason, RouteKey, SessionKind, Unknown};
@@ -289,6 +290,24 @@ pub fn receive(
     key: &RouteKey,
     sent: &BgpPath,
 ) -> Offer {
+    receive_with_local(
+        receiver,
+        neighbor,
+        neighbor.local_address,
+        sender_router_id,
+        key,
+        sent,
+    )
+}
+
+pub(crate) fn receive_with_local(
+    receiver: &BgpProcess,
+    neighbor: &Neighbor,
+    local_address: Option<IpAddr>,
+    sender_router_id: Option<Ipv4Addr>,
+    key: &RouteKey,
+    sent: &BgpPath,
+) -> Offer {
     let Some(profile) = receiver.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, receiver.device.clone()));
     };
@@ -346,14 +365,16 @@ pub fn receive(
         asn: neighbor.remote_as,
         kind,
     };
-    let offer = policy_offer(neighbor_policy(
+    let (result, _) = neighbor_policy_next_hop(
         receiver,
         neighbor,
         Direction::Import,
         key,
         &p,
         Some(&profile),
-    ));
+        local_address.or(neighbor.local_address),
+    );
+    let offer = policy_offer(result);
     match (offer, id_unknown) {
         (Offer::Path(_), Some(why)) => Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why)),
         (offer, _) => offer,
@@ -437,7 +458,14 @@ impl RoutingStage for SessionStage<'_> {
         };
         let sent = export(self.sender, ns, self.session.b.neighbor, key, best);
         let accepted = match &sent {
-            Offer::Path(p) => receive(self.receiver, nr, self.sender.router_id, key, p),
+            Offer::Path(p) => receive_with_local(
+                self.receiver,
+                nr,
+                Some(self.session.a.neighbor),
+                self.sender.router_id,
+                key,
+                p,
+            ),
             other => other.clone(),
         };
         (sent, accepted)

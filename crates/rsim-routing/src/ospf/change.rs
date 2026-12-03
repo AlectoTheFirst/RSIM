@@ -13,9 +13,9 @@ use super::{
     Version,
 };
 
-/// True if the interface of a router at `address` with subnet `prefix` gives
-/// the link: the interface address is the link data of a point-to-point,
-/// transit or virtual link, and a stub link matches `prefix` exactly.
+/// True when the interface of a router at `address` with subnet `prefix` gives
+/// `link`. For a point-to-point, transit or virtual link, the link data equals
+/// `address`. For a stub link, the link prefix equals `prefix`.
 fn link_of_interface(link: &RouterLink, address: Ipv4Addr, prefix: Option<Prefix>) -> bool {
     if link.kind == LinkKind::Stub {
         prefix.is_some() && v2_prefix(link.id, link.data) == prefix
@@ -50,8 +50,8 @@ fn router_key(area: AreaId, router: RouterId) -> LsaKey {
 
 /// The stub link that a router advertises for a segment on which it has
 /// no adjacency (RFC 2328 12.4.1.2), in place of its transit link to the
-/// network. The second element is true if a transit link could not be
-/// converted because `net` had no usable mask.
+/// network. The second element is true when `net` has no usable mask for a
+/// matching transit link.
 fn restubbed(links: &[RouterLink], net: &Lsa) -> (Vec<RouterLink>, bool) {
     let mask = match &net.body {
         Body::Network { mask, .. } => *mask,
@@ -88,11 +88,25 @@ fn restubbed(links: &[RouterLink], net: &Lsa) -> (Vec<RouterLink>, bool) {
 
 impl Database {
     fn router_lsas(&self, router: RouterId) -> Vec<Lsa> {
-        self.lsas
-            .values()
+        self.iter_lsas()
             .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == router)
             .cloned()
             .collect()
+    }
+
+    fn freshest_network_lsa(&self, area: AreaId, lsid: Ipv4Addr) -> Option<&Lsa> {
+        let mut best: Option<&Lsa> = None;
+        for lsa in self.iter_lsas() {
+            if lsa.lsa_type == LsaType::Network
+                && lsa.area == Some(area)
+                && lsa.lsid == lsid
+                && !lsa.expired()
+                && best.is_none_or(|held| lsa.fresher(held))
+            {
+                best = Some(lsa);
+            }
+        }
+        best
     }
 
     fn interface_prefix(&self, lsa: &Lsa, address: Ipv4Addr) -> Option<Prefix> {
@@ -108,9 +122,7 @@ impl Database {
             for l in links(lsa) {
                 if l.kind == LinkKind::Transit
                     && l.data == Some(address)
-                    && let Some(net) = self.lsas.values().find(|n| {
-                        n.lsa_type == LsaType::Network && n.area == Some(area) && n.lsid == l.id
-                    })
+                    && let Some(net) = self.freshest_network_lsa(area, l.id)
                     && let Body::Network { mask, .. } = &net.body
                     && let Some(p) = v2_prefix(net.lsid, *mask)
                 {
@@ -187,9 +199,10 @@ impl Database {
             return (self.clone(), false);
         }
         let mut new = self.clone();
+        new.materialize_lsas();
         let mut changed = false;
-        for lsa in self.router_lsas(router) {
-            let prefix = self.interface_prefix(&lsa, address);
+        for lsa in new.router_lsas(router) {
+            let prefix = new.interface_prefix(&lsa, address);
             if !links(&lsa)
                 .iter()
                 .any(|l| link_of_interface(l, address, prefix))
@@ -229,15 +242,16 @@ impl Database {
             return (self.clone(), false);
         }
         let mut new = self.clone();
+        new.materialize_lsas();
         let mut changed = false;
-        for area in self.areas() {
+        for area in new.areas() {
             let (Some(la), Some(lb)) = (
-                self.lsas.get(&router_key(area, a)),
-                self.lsas.get(&router_key(area, b)),
+                new.lsas.get(&router_key(area, a)).cloned(),
+                new.lsas.get(&router_key(area, b)).cloned(),
             ) else {
                 continue;
             };
-            for (lsa, other) in [(la, b), (lb, a)] {
+            for (lsa, other) in [(&la, b), (&lb, a)] {
                 let kept: Vec<RouterLink> = links(lsa)
                     .iter()
                     .filter(|l| {
@@ -251,7 +265,7 @@ impl Database {
                     changed = true;
                 }
             }
-            let nets: Vec<Lsa> = self
+            let nets: Vec<Lsa> = new
                 .lsas
                 .values()
                 .filter(|l| l.lsa_type == LsaType::Network && l.area == Some(area))
@@ -332,13 +346,15 @@ impl Database {
             return (self.clone(), false);
         }
         let mut new = self.clone();
+        new.materialize_lsas();
+        let snapshot = new.clone();
         let mut moved: Vec<RouterLink> = Vec::new();
         let mut template: Option<Lsa> = None;
-        for lsa in self.router_lsas(router) {
+        for lsa in snapshot.router_lsas(router) {
             if lsa.area == Some(area) {
                 continue;
             }
-            let prefix = self.interface_prefix(&lsa, address);
+            let prefix = snapshot.interface_prefix(&lsa, address);
             let (mut taken, stay): (Vec<RouterLink>, Vec<RouterLink>) = links(&lsa)
                 .iter()
                 .cloned()
@@ -358,22 +374,13 @@ impl Database {
                     .map(|l| l.id)
                     .collect();
                 for net_id in transit_ids {
-                    let Some(net) = self
-                        .lsas
-                        .values()
-                        .find(|l| {
-                            l.lsa_type == LsaType::Network
-                                && l.area == Some(old_area)
-                                && l.lsid == net_id
-                        })
-                        .cloned()
-                    else {
+                    let Some(net) = snapshot.freshest_network_lsa(old_area, net_id).cloned() else {
                         continue;
                     };
                     let (converted, missing) = restubbed(&taken, &net);
                     taken = converted;
                     if missing {
-                        new.missing_mask_gap(&net, area);
+                        new.missing_mask_gap(&net, old_area);
                     }
                     let Body::Network { mask, attached } = &net.body else {
                         continue;

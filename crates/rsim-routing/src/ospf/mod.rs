@@ -16,6 +16,7 @@ mod spf;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
@@ -287,6 +288,9 @@ pub struct Interface {
     pub address: Option<(IpAddr, Option<u8>)>,
     /// The global prefixes of the interface.
     pub prefixes: Vec<Prefix>,
+    /// Additional interface addresses beyond `address`, including OSPFv3
+    /// global addresses and OSPFv2 secondary addresses.
+    pub extra_addresses: Vec<IpAddr>,
     /// The OSPFv3 interface ID.
     pub interface_id: Option<u32>,
     pub cost: Option<u32>,
@@ -341,6 +345,8 @@ pub struct Database {
     pub interfaces: Vec<Interface>,
     pub neighbors: Vec<Neighbor>,
     pub lsas: BTreeMap<LsaKey, Lsa>,
+    /// Immutable shared area and AS link-state stores from [`build::build`].
+    pub shared: Vec<Arc<BTreeMap<LsaKey, Lsa>>>,
     /// The LSAs that the build of the twin leaves out in the flooding scope
     /// of the database. [`compute`] adds these gaps to the gaps of the
     /// calculation.
@@ -363,9 +369,35 @@ impl Database {
             interfaces: Vec::new(),
             neighbors: Vec::new(),
             lsas: BTreeMap::new(),
+            shared: Vec::new(),
             gaps: Vec::new(),
             own_gaps: Vec::new(),
             notes: Vec::new(),
+        }
+    }
+
+    /// All LSAs in the database, across `lsas` and `shared`.
+    pub fn iter_lsas(&self) -> impl Iterator<Item = &Lsa> {
+        self.lsas
+            .values()
+            .chain(self.shared.iter().flat_map(|s| s.values()))
+    }
+
+    /// True when the database holds no LSAs.
+    pub fn is_empty_lsas(&self) -> bool {
+        self.lsas.is_empty() && self.shared.iter().all(|s| s.is_empty())
+    }
+
+    /// Moves all LSAs from `shared` into `lsas` for mutation.
+    pub fn materialize_lsas(&mut self) {
+        if self.shared.is_empty() {
+            return;
+        }
+        let stores = std::mem::take(&mut self.shared);
+        for store in stores {
+            for lsa in store.values() {
+                self.insert(lsa.clone());
+            }
         }
     }
 
@@ -386,7 +418,7 @@ impl Database {
 
     /// The areas of the area-scoped LSAs, in order.
     pub fn areas(&self) -> Vec<AreaId> {
-        let mut out: Vec<AreaId> = self.lsas.values().filter_map(|l| l.area).collect();
+        let mut out: Vec<AreaId> = self.iter_lsas().filter_map(|l| l.area).collect();
         out.sort();
         out.dedup();
         out
@@ -396,8 +428,7 @@ impl Database {
     /// stated type, else normal.
     pub fn area_type(&self, area: AreaId) -> AreaType {
         if self
-            .lsas
-            .values()
+            .iter_lsas()
             .any(|l| l.area == Some(area) && l.lsa_type == LsaType::NssaExternal)
         {
             return AreaType::Nssa;
