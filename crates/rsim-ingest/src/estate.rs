@@ -18,11 +18,14 @@ use crate::facts::{self, DeviceFacts};
 use crate::links::{BgpPeerFact, PortAddress, Summary};
 use crate::ospf::inputs as ospf_inputs;
 use crate::route_tables::RouteTables;
+use crate::scenario::patch;
+use crate::scenario::preview::{self, ImpactDomain, ImpactTable, Preview, UnhandledLine};
 use crate::scenario::{
-    Adjacency, BaseVrf, DeviceScenario, Layer, Pass, SourcePatch, StateOp, is_down,
+    Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Pass, SourcePatch, StateOp, is_down,
 };
+use crate::session_check::{Changed, FilterRules};
 use crate::source::SourceFile;
-use crate::stanza::{Document, read_json};
+use crate::stanza::{Document, Stanza, read_json};
 use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
 /// The twin builder of a snapshot, with the coverage, the unread handled
@@ -46,7 +49,7 @@ pub struct Estate {
     /// One row for each NIC of each guest of each Proxmox VE cluster.
     pub guests: Vec<pve::lower::GuestRow>,
     /// The MTU of the interfaces of the IOS-XR, IOS-XE, UniFi and VeloCloud
-    /// devices.
+    /// devices, and of the 2 ends of each link with a link-override layer.
     pub mtu: crate::mtu::Mtus,
     /// The RIB guard rows of each device with collected route rows, by
     /// twin device.
@@ -56,8 +59,13 @@ pub struct Estate {
     pub ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
     /// The far ends of each port with a link, by device and port.
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// The OSPFv2 interfaces that are up and not passive.
+    pub ospf_ports: Vec<crate::session_check::OspfPort>,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
+    /// The preview of each source layer of a scenario, in the order of the
+    /// layers.
+    pub previews: Vec<Preview>,
     /// The tables of each VRF with a guard of each device, in the base of a
     /// scenario; empty for a snapshot twin.
     pub base: BTreeMap<String, BTreeMap<String, BaseVrf>>,
@@ -103,6 +111,18 @@ struct OspfEdit {
     layer: String,
     ends: [(String, String); 2],
     up: bool,
+    /// True for an adjacency that the filter check takes down.
+    check: bool,
+}
+
+/// An OSPF process whose LSAs the filter check makes unknown.
+struct OspfGap {
+    device: String,
+    /// The interface of an OSPFv2 process. `None` for each OSPFv3 process
+    /// of the device.
+    interface: Option<String>,
+    text: String,
+    span: SourceSpan,
 }
 
 /// The inputs of the pass of a scenario.
@@ -115,7 +135,12 @@ struct ScenarioPlan {
     /// The devices that a layer takes down.
     off: BTreeSet<String>,
     ospf: Vec<OspfEdit>,
+    ospf_gaps: Vec<OspfGap>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
+    filters: Vec<crate::session_check::FilterCheck>,
+    /// With a filter check: the span of a changed filter and the OSPFv2
+    /// interfaces of the base that are up and not passive.
+    checked: Option<(SourceSpan, Vec<crate::session_check::OspfPort>)>,
     routes: Vec<crate::bgp_build::RouteEdit>,
     /// The BGP calculation of the base.
     base_bgp: Option<crate::bgp_build::BgpBuild>,
@@ -595,62 +620,137 @@ pub fn assemble_scenario(
     let mut inputs = inputs;
     let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &Patches::new());
     let mut patches = Patches::new();
+    let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
+    let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
+    // The devices with a layer that changes a filter.
+    let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
     for (n, l) in layers.iter().enumerate() {
-        if let Layer::Source(SourcePatch::ReplaceSection {
-            device,
-            section,
-            base_blob_hash,
-            text,
-        }) = l
-        {
-            vendor_of(&base, l, device)?;
-            if section != CONFIG {
-                return Err(format!("{l}: a layer replaces only the section {CONFIG}"));
+        let Layer::Source(patch) = l else {
+            continue;
+        };
+        let (device, section) = patch.target();
+        vendor_of(&base, l, device)?;
+        if section != CONFIG {
+            return Err(format!(
+                "{l}: a source layer changes only the section {CONFIG}"
+            ));
+        }
+        let stack = match stacks.get_mut(device) {
+            Some(s) => s,
+            None => {
+                let s = inputs
+                    .iter()
+                    .find_map(|i| Stack::of(i, device))
+                    .ok_or_else(|| format!("{l}: no config of {device}"))?;
+                stacks.entry(device.to_string()).or_insert(s)
             }
-            match hashes.get(&(device.clone(), section.clone())) {
-                Some(h) if h == base_blob_hash => {}
-                Some(_) => {
+        };
+        let now = stack.texts.last().expect("a stack has the base config");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let candidate = match patch {
+            SourcePatch::ReplaceSection {
+                base_blob_hash,
+                text,
+                ..
+            } => {
+                match hashes.get(&(device.to_string(), section.to_string())) {
+                    Some(h) if h == base_blob_hash => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "{l}: the base hash of the layer is not the hash of the section"
+                        ));
+                    }
+                    None => return Err(format!("{l}: no hash of the section")),
+                }
+                if stack.replaced {
+                    return Err(format!("{l}: 2 layers replace the section"));
+                }
+                if !stack.layers.is_empty() {
                     return Err(format!(
-                        "{l}: the base hash of the layer is not the hash of the section"
+                        "{l}: a source layer of {device} is before the layer"
                     ));
                 }
-                None => return Err(format!("{l}: no hash of the section")),
+                stack.replaced = true;
+                text.as_bytes().to_vec()
             }
-            if patches.contains_key(device) {
-                return Err(format!("{l}: 2 layers replace the section"));
+            SourcePatch::MergeSnippet { text: snippet, .. } => match stack.rules {
+                Some((read, rules)) => {
+                    patch::merge_text(&text(now), snippet, read, rules).map(String::into_bytes)
+                }
+                None => patch::merge_json(now, snippet),
             }
-            type Reader = fn(&[u8]) -> Result<Document, String>;
-            let (config, file, format, read): (_, _, _, Reader) = inputs
-                .iter_mut()
-                .find_map(|i| match i {
-                    Input::Vyos {
-                        name, config, file, ..
-                    } if name == device => Some((config, file, Format::Json, read_json as Reader)),
-                    Input::Nxos {
-                        name, config, file, ..
-                    } if name == device => {
-                        Some((config, file, Format::Text, |b| Ok(nxos::read_text(b))))
-                    }
-                    Input::Iosxr {
-                        name, config, file, ..
-                    } if name == device => {
-                        Some((config, file, Format::Text, |b| Ok(iosxr::read_text(b))))
-                    }
-                    Input::Iosxe {
-                        name, config, file, ..
-                    } if name == device => {
-                        Some((config, file, Format::Text, |b| Ok(iosxe::read_text(b))))
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| format!("{l}: no config of {device}"))?;
-            let candidate =
-                rsim_store::canonical(format, text.as_bytes()).map_err(|e| format!("{l}: {e}"))?;
-            let read = |bytes: &[u8]| read(bytes).map_err(|e| format!("{l}: {e}"));
-            let map = crate::source::line_map(file, &read(config)?.root, &read(&candidate)?.root);
-            patches.insert(device.clone(), map);
-            *config = candidate;
-            *file = l.file(n + 1);
+            .map_err(|e| format!("{l}: {e}"))?,
+            SourcePatch::PatchStanza { path, op, .. } => match stack.rules {
+                Some((read, rules)) => {
+                    patch::patch_text(&text(now), path, op, read, rules).map(String::into_bytes)
+                }
+                None => patch::patch_json(now, path, op),
+            }
+            .map_err(|e| format!("{l}: {e}"))?,
+        };
+        let candidate =
+            rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
+        stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
+        stack.texts.push(candidate);
+        stack.layers.push((n, l.file(n + 1)));
+    }
+    for (device, stack) in &stacks {
+        let docs: Vec<Document> = stack
+            .texts
+            .iter()
+            .map(|t| stack.read(t))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("the config of {device}: {e}"))?;
+        let roots: Vec<&Stanza> = docs.iter().map(|d| &d.root).collect();
+        let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
+        let last = files.last().expect("a stack has a layer").clone();
+        for (i, (n, _)) in stack.layers.iter().enumerate() {
+            let d = preview::diff(roots[i], roots[i + 1]);
+            let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
+                paths.iter().map(|p| stack.mask.path(p)).collect()
+            };
+            let domains: BTreeSet<ImpactDomain> = d
+                .leaves
+                .iter()
+                .flat_map(|p| preview::domains(stack.impact, p))
+                .collect();
+            if domains.contains(&ImpactDomain::Filter) {
+                let has =
+                    |paths: &[&str], root: &Stanza| paths.iter().any(|p| preview::has(root, p));
+                let rules = stack.filters;
+                let own = d
+                    .leaves
+                    .iter()
+                    .any(|leaf| rules.own_packets.iter().any(|p| preview::under(p, leaf)))
+                    && (rules.own_packets_with.is_empty()
+                        || has(rules.own_packets_with, roots[i])
+                        || has(rules.own_packets_with, roots[i + 1]));
+                let c = filters.entry(device.clone()).or_default();
+                c.spans.push(layers[*n].span(n + 1));
+                c.own |= own;
+            }
+            previews.insert(
+                *n,
+                Preview {
+                    layer: n + 1,
+                    device: device.clone(),
+                    stanzas_added: masked(&d.added),
+                    stanzas_modified: masked(&d.modified),
+                    stanzas_removed: masked(&d.removed),
+                    unhandled_lines: Vec::new(),
+                    impact_domains: domains,
+                },
+            );
+        }
+        patches.insert(
+            device.clone(),
+            crate::source::stacked_map(&stack.file, files, &roots),
+        );
+        for i in inputs.iter_mut() {
+            if let Some((config, file)) = config_of(i, device) {
+                *config = stack.texts.last().expect("a stack has a config").clone();
+                *file = last.clone();
+            }
         }
     }
     let (downs, far) = layer_downs(&base, layers)?;
@@ -664,10 +764,114 @@ pub fn assemble_scenario(
         base_bgp: base.bgp_routing.take(),
         ..ScenarioPlan::default()
     };
+    let mut filter_notes: Vec<(String, String)> = Vec::new();
+    if !filters.is_empty() {
+        let build = |b: TwinBuilder, what: &str| {
+            b.build().map_err(|errors| {
+                let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                format!("the twin {what} does not build: {}", text.join("; "))
+            })
+        };
+        let twin = build(std::mem::take(&mut base.builder), "of the base")?;
+        let (source, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &patches);
+        let now = build(source.builder, "with the source layers")?;
+        let rules = |d: &str| base.vendors.get(d).and_then(|v| filter_rules(v));
+        let word = |d: &str, word: &str| {
+            let doc = inputs
+                .iter()
+                .find_map(|i| Stack::of(i, d))
+                .and_then(|s| s.read(&s.texts[0]).ok());
+            doc.is_none_or(|doc| preview::has_word(&doc.root, word))
+        };
+        let no_tables = BTreeMap::new();
+        let check = crate::session_check::Check {
+            base: &twin,
+            now: &now,
+            changed: &filters,
+            igp: plan.base_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
+            rules: &rules,
+            word: &word,
+        };
+        let sessions = plan.base_bgp.as_ref().map(|b| &b.input.sessions[..]);
+        let checked = check.sessions(sessions.unwrap_or_default());
+        plan.filters = checked;
+        plan.checked = filters
+            .values()
+            .find_map(|c| c.spans.first().cloned())
+            .map(|span| (span, base.ospf_ports.clone()));
+        for a in check.adjacencies(&base.ospf_ports) {
+            if a.down {
+                for (device, interface) in &a.ends {
+                    filter_notes.push((
+                        device.clone(),
+                        format!("ospf adjacency on {interface}: the filters of the scenario take it down"),
+                    ));
+                }
+                plan.ospf.push(OspfEdit {
+                    layer: String::new(),
+                    ends: a.ends,
+                    up: false,
+                    check: true,
+                });
+                continue;
+            }
+            let Some(span) = a.spans.first() else {
+                continue;
+            };
+            for (device, interface) in a.ends {
+                plan.ospf_gaps.push(OspfGap {
+                    text: format!(
+                        "adjacency on {interface}: session filters not decided: {}",
+                        a.text
+                    ),
+                    device,
+                    interface: Some(interface),
+                    span: span.clone(),
+                });
+            }
+        }
+        for (device, c) in &filters {
+            plan.ospf_gaps.push(OspfGap {
+                device: device.clone(),
+                interface: None,
+                text: "session filters not decided: the OSPFv3 packets are not evaluated".into(),
+                span: c.spans[0].clone(),
+            });
+        }
+    }
+    let mut overrides = crate::mtu::Mtus::new();
     for (l, span) in layers.iter().zip(&spans) {
         match l {
-            Layer::Source(SourcePatch::ReplaceSection { .. }) => {}
+            Layer::Source(_) => {}
             Layer::State(StateOp::LinkDown { .. }) => {}
+            Layer::State(StateOp::LinkOverride {
+                device,
+                interface,
+                attribute,
+            }) => {
+                let key = (device.clone(), interface.clone());
+                let far = far_ends(&base, &key);
+                if far.is_empty() {
+                    return Err(format!("{l}: the interface has no link in the twin"));
+                }
+                let LinkAttribute::Mtu(bytes) = attribute;
+                for end in std::iter::once(key).chain(far) {
+                    overrides.insert(
+                        end,
+                        crate::mtu::InterfaceMtu {
+                            bytes: u64::from(*bytes),
+                            span: span.clone(),
+                            layer: true,
+                        },
+                    );
+                }
+            }
+            Layer::State(StateOp::HaActive { device }) => {
+                if !base.vendors.contains_key(device) {
+                    return Err(format!("{l}: no device {device} in the twin"));
+                }
+                return Err(format!("{l}: no HA pair of {device} in the twin"));
+            }
             Layer::State(StateOp::DeviceDown { device }) => {
                 plan.off.insert(device.clone());
             }
@@ -692,6 +896,7 @@ pub fn assemble_scenario(
                         layer: l.summary(),
                         ends: ospf_ends(&base, l, device, interface)?,
                         up,
+                        check: false,
                     }),
                 }
             }
@@ -730,7 +935,165 @@ pub fn assemble_scenario(
     }
     e.guard = base.guard;
     e.ospf_guard = base.ospf_guard;
+    e.mtu.extend(overrides);
+    for (device, note) in filter_notes {
+        e.notes.entry(device).or_default().push(note);
+    }
+    for (device, stack) in &stacks {
+        let (Some(map), Some(cov)) = (patches.get(device), e.coverage.get(device)) else {
+            continue;
+        };
+        for (first, last, path) in &cov.at {
+            let owner = (*first..=*last).filter_map(|n| map.owner.get(&n)).max();
+            let layer = owner.and_then(|i| stack.layers.get(*i));
+            if let Some(p) = layer.and_then(|(n, _)| previews.get_mut(n)) {
+                p.unhandled_lines.push(UnhandledLine {
+                    line: *first,
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+    e.previews = previews.into_values().collect();
     Ok(e)
+}
+
+/// The config and the file of the config of the input of `device`, of a
+/// vendor with source layers.
+fn config_of<'a>(i: &'a mut Input, device: &str) -> Option<(&'a mut Vec<u8>, &'a mut String)> {
+    match i {
+        Input::Vyos {
+            name, config, file, ..
+        }
+        | Input::Nxos {
+            name, config, file, ..
+        }
+        | Input::Iosxr {
+            name, config, file, ..
+        }
+        | Input::Iosxe {
+            name, config, file, ..
+        } if name == device => Some((config, file)),
+        _ => None,
+    }
+}
+
+/// The rules of the filters of a vendor with source layers.
+fn filter_rules(vendor: &str) -> Option<&'static FilterRules> {
+    match vendor {
+        "vyos" => Some(&vyos::profile::FILTERS),
+        "nxos" => Some(&nxos::profile::FILTERS),
+        "iosxr" => Some(&iosxr::profile::FILTERS),
+        "iosxe" => Some(&iosxe::profile::FILTERS),
+        _ => None,
+    }
+}
+
+/// The mask of the path of a stanza.
+#[derive(Clone, Copy)]
+enum Mask {
+    /// The mask of each key, a line of an indented config.
+    Line(fn(&str) -> String),
+    Path(fn(&[String]) -> Vec<String>),
+}
+
+impl Mask {
+    fn path(self, keys: &[String]) -> Vec<String> {
+        match self {
+            Mask::Line(m) => keys.iter().map(|k| m(k)).collect(),
+            Mask::Path(m) => m(keys),
+        }
+    }
+}
+
+/// The config of a device after each of its source layers.
+struct Stack {
+    format: Format,
+    /// The reader and the merge rules of an indented config. A JSON config
+    /// has none.
+    rules: Option<(patch::Reader, &'static patch::MergeRules)>,
+    mask: Mask,
+    impact: &'static ImpactTable,
+    filters: &'static FilterRules,
+    /// The file of the base config.
+    file: String,
+    /// The base config, then the config after each layer.
+    texts: Vec<Vec<u8>>,
+    /// The position in the scenario, from 0, and the file of each layer.
+    layers: Vec<(usize, String)>,
+    /// True after a replace-section layer.
+    replaced: bool,
+}
+
+impl Stack {
+    /// The stack of the input of `device`, with its base config.
+    fn of(i: &Input, device: &str) -> Option<Stack> {
+        let (format, rules, mask, impact, filters, config, file) = match i {
+            Input::Vyos {
+                name, config, file, ..
+            } if name == device => (
+                Format::Json,
+                None,
+                Mask::Path(vyos::mask::path),
+                vyos::profile::IMPACT,
+                &vyos::profile::FILTERS,
+                config,
+                file,
+            ),
+            Input::Nxos {
+                name, config, file, ..
+            } if name == device => (
+                Format::Text,
+                Some((nxos::read_text as patch::Reader, &nxos::profile::MERGE)),
+                Mask::Line(nxos::mask),
+                nxos::profile::IMPACT,
+                &nxos::profile::FILTERS,
+                config,
+                file,
+            ),
+            Input::Iosxr {
+                name, config, file, ..
+            } if name == device => (
+                Format::Text,
+                Some((iosxr::read_text as patch::Reader, &iosxr::profile::MERGE)),
+                Mask::Line(iosxr::mask),
+                iosxr::profile::IMPACT,
+                &iosxr::profile::FILTERS,
+                config,
+                file,
+            ),
+            Input::Iosxe {
+                name, config, file, ..
+            } if name == device => (
+                Format::Text,
+                Some((iosxe::read_text as patch::Reader, &iosxe::profile::MERGE)),
+                Mask::Line(iosxe::mask),
+                iosxe::profile::IMPACT,
+                &iosxe::profile::FILTERS,
+                config,
+                file,
+            ),
+            _ => return None,
+        };
+        Some(Stack {
+            format,
+            rules,
+            mask,
+            impact,
+            filters,
+            file: file.clone(),
+            texts: vec![config.clone()],
+            layers: Vec::new(),
+            replaced: false,
+        })
+    }
+
+    fn read(&self, bytes: &[u8]) -> Result<Document, String> {
+        match self.rules {
+            Some((read, _)) => Ok(read(bytes)),
+            None => read_json(bytes),
+        }
+    }
 }
 
 /// Refuses a layer on a device that is not in the twin or whose vendor has
@@ -884,6 +1247,7 @@ fn assemble_pass(
     let mut e = Estate {
         builder: TwinBuilder::new(),
         coverage: BTreeMap::new(),
+        previews: Vec::new(),
         unread: BTreeMap::new(),
         notes: BTreeMap::new(),
         bgp: BTreeMap::new(),
@@ -894,6 +1258,7 @@ fn assemble_pass(
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
+        ospf_ports: Vec::new(),
         links: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
@@ -1283,7 +1648,7 @@ fn assemble_pass(
                 }
             }
         }
-        for edit in &sc.ospf {
+        for edit in sc.ospf.iter().filter(|e| !e.check) {
             for (d, i) in edit.ends.iter().filter(|e| !ospf_seen.contains_key(*e)) {
                 missing.push(format!(
                     "{}: no OSPF interface {i} in the config of {d}",
@@ -1311,6 +1676,61 @@ fn assemble_pass(
         .collect();
     for (d, input) in ospf_in.iter_mut() {
         input.bgp = bgp_routes(&crate::bgp_build::Rounds::new(), d, bgp_vrfs.get(d));
+    }
+    {
+        use rsim_routing::ospf::Version;
+        for (d, input) in &ospf_in {
+            for p in input
+                .config
+                .processes
+                .iter()
+                .filter(|p| p.version == Version::V2)
+            {
+                for i in p.interfaces.iter().filter(|i| i.up && !i.passive) {
+                    if let Some((address, len)) = i.address {
+                        e.ospf_ports.push(crate::session_check::OspfPort {
+                            device: d.clone(),
+                            interface: i.name.clone(),
+                            address,
+                            len,
+                        });
+                    }
+                }
+            }
+        }
+        if let Plan::Scenario(sc) = &plan {
+            let new = sc.checked.iter().flat_map(|(span, was)| {
+                e.ospf_ports
+                    .iter()
+                    .filter(|p| !was.contains(p))
+                    .map(|p| OspfGap {
+                        device: p.device.clone(),
+                        interface: Some(p.interface.clone()),
+                        text: format!(
+                            "adjacency on {}: session filters not decided: the base does not have the OSPF interface",
+                            p.interface
+                        ),
+                        span: span.clone(),
+                    })
+            });
+            let new: Vec<OspfGap> = new.collect();
+            for g in sc.ospf_gaps.iter().chain(&new) {
+                let Some(input) = ospf_in.get_mut(&g.device) else {
+                    continue;
+                };
+                for p in &mut input.config.processes {
+                    let hit = match &g.interface {
+                        Some(i) => {
+                            p.version == Version::V2 && p.interfaces.iter().any(|x| &x.name == i)
+                        }
+                        None => p.version == Version::V3 && !p.interfaces.is_empty(),
+                    };
+                    if hit {
+                        p.unhandled.push((g.text.clone(), g.span.clone()));
+                    }
+                }
+            }
+        }
     }
     let mut collected_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
     for (device, r) in &routers {
@@ -1555,6 +1975,7 @@ fn assemble_pass(
                     crate::mtu::InterfaceMtu {
                         bytes,
                         span: s.span,
+                        layer: false,
                     },
                 );
             }
@@ -1735,6 +2156,8 @@ fn assemble_pass(
             base: sc.base_bgp.as_ref(),
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
+            filters: &sc.filters,
+            checked: sc.checked.is_some(),
             routes: &sc.routes,
             spans: &sc.spans,
         }),

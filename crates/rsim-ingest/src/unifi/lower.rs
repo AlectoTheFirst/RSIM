@@ -1130,6 +1130,7 @@ pub fn mtus(site: &Site, files: &Files) -> crate::mtu::Mtus {
                         FRAME_BYTES
                     } - FRAME_OVERHEAD_BYTES,
                     span: span.clone(),
+                    layer: false,
                 },
             );
         }

@@ -4,6 +4,10 @@ use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
 use crate::nxos::names::Types;
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, LinkAttributes};
+use crate::scenario::ImpactTable;
+use crate::scenario::{LineRule, MergeRules};
+use crate::session_check::FilterRules;
 
 /// The VRF of an interface with no `vrf` line, and the VRF name of the
 /// global table in `show route vrf all ipv4`.
@@ -131,3 +135,89 @@ pub const DOT1Q_TAG_BYTES: u64 = 4;
 /// The encapsulation words of `show interfaces`.
 pub const ENCAP_ARPA: &str = "ARPA";
 pub const ENCAP_DOT1Q: &str = "802.1Q Virtual LAN";
+
+/// The merge rules of an IOS-XR running config for a `merge-snippet` layer.
+///
+/// - A running config holds no negated line.
+/// - An entry of an ACL starts with its sequence number.
+pub const MERGE: MergeRules = MergeRules {
+    negation: "no",
+    indent: 1,
+    last_line: Some("end"),
+    lines: &[
+        ("description ..", LineRule::Replace(1)),
+        ("mtu ..", LineRule::Replace(1)),
+        ("ip mtu ..", LineRule::Replace(2)),
+        ("hostname ..", LineRule::Replace(1)),
+        ("interface */ipv4 address * * secondary", LineRule::Add),
+        ("interface */ipv4 address ..", LineRule::Replace(2)),
+        ("interface */ipv6 address ..", LineRule::Add),
+        ("interface */vrf ..", LineRule::Replace(1)),
+        ("interface */ipv4 access-group * ingress", LineRule::Same),
+        ("interface */ipv4 access-group * egress", LineRule::Same),
+        ("interface */cost ..", LineRule::Replace(1)),
+        ("interface */network ..", LineRule::Replace(1)),
+        ("interface */priority ..", LineRule::Replace(1)),
+        ("interface */passive ..", LineRule::Replace(1)),
+        ("ipv4 access-list ../* permit ..", LineRule::Ordered),
+        ("ipv4 access-list ../* deny ..", LineRule::Ordered),
+        ("ipv4 access-list ../* remark ..", LineRule::Ordered),
+        ("ipv6 access-list ../* permit ..", LineRule::Ordered),
+        ("ipv6 access-list ../* deny ..", LineRule::Ordered),
+        ("router bgp ..", LineRule::Single(2)),
+        ("router-id ..", LineRule::Replace(1)),
+        ("bgp router-id ..", LineRule::Replace(2)),
+        ("remote-as ..", LineRule::Replace(1)),
+        ("update-source ..", LineRule::Replace(1)),
+        ("local-as ..", LineRule::Replace(1)),
+        ("route-policy * in", LineRule::Same),
+        ("route-policy * out", LineRule::Same),
+        ("address-family */network ..", LineRule::Add),
+        ("set local-preference ..", LineRule::Replace(2)),
+        ("set med ..", LineRule::Replace(2)),
+        ("set weight ..", LineRule::Replace(2)),
+    ],
+    kept_negations: &[],
+};
+
+/// The impact domains of the stanzas of IOS-XR.
+pub const IMPACT: &ImpactTable = &[
+    ("router bgp ..", &[Bgp]),
+    ("router ospf ..", &[Igp]),
+    ("router ospfv3 ..", &[Igp]),
+    ("router static ..", &[ForwardingOnly, Igp, Bgp]),
+    ("route-policy ..", &[Igp, Bgp]),
+    ("prefix-set ..", &[Igp, Bgp]),
+    ("community-set ..", &[Bgp]),
+    ("as-path-set ..", &[Bgp]),
+    ("ipv4 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv4 access-group ..", &[Filter]),
+    ("interface */ipv6 access-group ..", &[Filter]),
+    ("interface */mtu ..", &[LinkAttributes]),
+    ("interface */bandwidth ..", &[LinkAttributes]),
+    ("interface */ipv4 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */vrf ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */shutdown", &[ForwardingOnly, Igp, Bgp]),
+    ("vrf ..", &[ForwardingOnly, Igp, Bgp]),
+    ("hostname ..", &[]),
+    ("banner ..", &[]),
+    ("logging ..", &[]),
+    ("ntp ..", &[]),
+    ("snmp-server ..", &[]),
+    ("username ..", &[]),
+    ("line ..", &[]),
+    ("aaa ..", &[]),
+    ("clock ..", &[]),
+    ("interface */description ..", &[]),
+];
+
+/// The rules of the filters of IOS-XR for the check of the sessions.
+pub const FILTERS: FilterRules = FilterRules {
+    stateless: true,
+    before_route: true,
+    own_packets: &[],
+    own_packets_with: &[],
+    open_mode: "session-open-mode",
+};

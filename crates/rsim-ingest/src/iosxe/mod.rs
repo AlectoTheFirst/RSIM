@@ -8,7 +8,7 @@ mod layer2;
 pub mod lower;
 mod mask;
 pub mod ospf_config;
-mod profile;
+pub(crate) mod profile;
 pub mod state;
 mod table;
 

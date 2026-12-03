@@ -527,6 +527,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
                 InterfaceMtu {
                     bytes,
                     span: i.span.clone(),
+                    layer: false,
                 },
             );
         }
@@ -902,6 +903,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
                     InterfaceMtu {
                         bytes,
                         span: p.nic.span.clone(),
+                        layer: false,
                     },
                 );
             }

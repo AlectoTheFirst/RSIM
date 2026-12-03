@@ -1,5 +1,9 @@
 //! The vendor behaviour profile of NX-OS.
 
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
+use crate::scenario::ImpactTable;
+use crate::scenario::{LineRule, MergeRules};
+use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
@@ -123,3 +127,142 @@ pub fn protocol_word(clientname: &str) -> &str {
 /// resolution, such a route is unknown. A collected route resolves the way
 /// the device shows it.
 pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+
+/// The merge rules of an NX-OS running config for a `merge-snippet` layer.
+///
+/// - A running config holds the lines of `kept_negations` as lines.
+/// - An entry of an IP ACL starts with its sequence number.
+pub const MERGE: MergeRules = MergeRules {
+    negation: "no",
+    indent: 2,
+    last_line: None,
+    lines: &[
+        ("description ..", LineRule::Replace(1)),
+        ("mtu ..", LineRule::Replace(1)),
+        ("ip mtu ..", LineRule::Replace(2)),
+        ("hostname ..", LineRule::Replace(1)),
+        ("interface */ip address * secondary", LineRule::Add),
+        ("interface */ip address ..", LineRule::Replace(2)),
+        ("interface */ipv6 address ..", LineRule::Add),
+        ("interface */vrf member ..", LineRule::Replace(2)),
+        ("interface */ip router ospf ..", LineRule::Replace(3)),
+        ("interface */ip ospf cost ..", LineRule::Replace(3)),
+        ("interface */ip ospf network ..", LineRule::Replace(3)),
+        ("interface */ip ospf priority ..", LineRule::Replace(3)),
+        ("interface */ip ospf passive-interface", LineRule::Same),
+        ("interface */ip access-group * in", LineRule::Same),
+        ("interface */ip access-group * out", LineRule::Same),
+        ("interface */switchport mode ..", LineRule::Replace(2)),
+        (
+            "interface */switchport access vlan ..",
+            LineRule::Replace(3),
+        ),
+        (
+            "interface */switchport trunk native vlan ..",
+            LineRule::Replace(4),
+        ),
+        (
+            "interface */switchport trunk allowed vlan add ..",
+            LineRule::Add,
+        ),
+        (
+            "interface */switchport trunk allowed vlan ..",
+            LineRule::Group(4),
+        ),
+        ("ip access-list ../* permit ..", LineRule::Ordered),
+        ("ip access-list ../* deny ..", LineRule::Ordered),
+        ("ip access-list ../* remark ..", LineRule::Ordered),
+        ("ipv6 access-list ../* permit ..", LineRule::Ordered),
+        ("ipv6 access-list ../* deny ..", LineRule::Ordered),
+        ("ip prefix-list * seq * ..", LineRule::Replace(5)),
+        ("ip route ..", LineRule::Add),
+        ("ipv6 route ..", LineRule::Add),
+        ("feature ..", LineRule::Add),
+        ("router bgp ..", LineRule::Single(2)),
+        ("router-id ..", LineRule::Replace(1)),
+        ("remote-as ..", LineRule::Replace(1)),
+        ("update-source ..", LineRule::Replace(1)),
+        ("local-as ..", LineRule::Replace(1)),
+        ("route-map * in", LineRule::Same),
+        ("route-map * out", LineRule::Same),
+        ("prefix-list * in", LineRule::Same),
+        ("prefix-list * out", LineRule::Same),
+        ("network ..", LineRule::Add),
+        ("route-map */set local-preference ..", LineRule::Replace(2)),
+        ("route-map */set metric ..", LineRule::Replace(2)),
+        ("route-map */set weight ..", LineRule::Replace(2)),
+    ],
+    kept_negations: &[
+        "no shutdown",
+        "no switchport",
+        "no ip redirects",
+        "no ipv6 redirects",
+    ],
+};
+
+/// The impact domains of the stanzas of NX-OS.
+pub const IMPACT: &ImpactTable = &[
+    ("router bgp ..", &[Bgp]),
+    ("router ospf ..", &[Igp]),
+    ("router ospfv3 ..", &[Igp]),
+    ("interface */ip router ospf ..", &[Igp]),
+    ("interface */ip ospf ..", &[Igp]),
+    ("interface */ipv6 router ospfv3 ..", &[Igp]),
+    ("interface */ospfv3 ..", &[Igp]),
+    ("route-map ..", &[ForwardingOnly, Igp, Bgp]),
+    ("ip prefix-list ..", &[Igp, Bgp]),
+    ("ipv6 prefix-list ..", &[Igp, Bgp]),
+    ("ip community-list ..", &[Bgp]),
+    ("ip as-path access-list ..", &[Bgp]),
+    ("ip access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
+    ("interface */ip access-group ..", &[Filter]),
+    ("interface */ipv6 traffic-filter ..", &[Filter]),
+    ("vlan ..", &[L2Topology]),
+    ("interface */switchport ..", &[L2Topology]),
+    ("spanning-tree ..", &[L2Topology]),
+    ("interface */spanning-tree ..", &[L2Topology]),
+    ("interface */channel-group ..", &[L2Topology]),
+    ("interface */vpc ..", &[L2Topology]),
+    (
+        "interface */no switchport",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
+    ("interface */mtu ..", &[LinkAttributes]),
+    ("interface */speed ..", &[LinkAttributes]),
+    ("interface */duplex ..", &[LinkAttributes]),
+    ("interface */bandwidth ..", &[LinkAttributes]),
+    ("interface */ip address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */vrf member ..", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interface */shutdown",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "interface */no shutdown",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    ("ip route ..", &[ForwardingOnly, Igp, Bgp]),
+    ("ipv6 route ..", &[ForwardingOnly, Igp, Bgp]),
+    ("vrf context ..", &[ForwardingOnly, Igp, Bgp]),
+    ("hostname ..", &[]),
+    ("banner ..", &[]),
+    ("logging ..", &[]),
+    ("ntp ..", &[]),
+    ("snmp-server ..", &[]),
+    ("username ..", &[]),
+    ("line ..", &[]),
+    ("aaa ..", &[]),
+    ("clock ..", &[]),
+    ("interface */description ..", &[]),
+];
+
+/// The rules of the filters of NX-OS for the check of the sessions.
+pub const FILTERS: FilterRules = FilterRules {
+    stateless: true,
+    before_route: true,
+    own_packets: &[],
+    own_packets_with: &[],
+    open_mode: "connection-mode",
+};

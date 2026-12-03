@@ -11,6 +11,9 @@ use rsim_core::SourceSpan;
 pub struct InterfaceMtu {
     pub bytes: u64,
     pub span: SourceSpan,
+    /// True for the value of a link-override layer. It takes the place of
+    /// the collected value.
+    pub layer: bool,
 }
 
 /// The MTU of each interface, by twin device and interface.

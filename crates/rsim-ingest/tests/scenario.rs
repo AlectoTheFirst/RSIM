@@ -11,7 +11,7 @@ use rsim_core::{Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
-use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch};
+use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch, StanzaOp, Step};
 
 fn inputs(mismatch: bool) -> Vec<Input> {
     triangle::devices(mismatch)
@@ -493,6 +493,109 @@ fn an_unhandled_line_of_a_replaced_nxos_config_is_unknown_and_in_the_coverage() 
             .any(|s| s.contains("options not lowered: rsim test-line 1")),
         "{:#?}",
         text(&a)
+    );
+}
+
+fn merge(device: &str, text: &str) -> Layer {
+    Layer::Source(SourcePatch::MergeSnippet {
+        device: device.into(),
+        section: "config".into(),
+        text: text.into(),
+    })
+}
+
+#[test]
+fn a_merged_snippet_and_a_patch_on_one_switch_move_the_path_and_keep_their_spans() {
+    // Layer 1 sets the cost 100 on the link to r2. Layer 3 sets the cost
+    // 200 on the link to r3, so the path to the LAN of r2 is the link to r2.
+    let cost = |n: u32| {
+        Layer::Source(SourcePatch::PatchStanza {
+            device: "r1".into(),
+            section: "config".into(),
+            path: vec![
+                Step::new("interface Ethernet1/2"),
+                Step::new("ip ospf cost 10"),
+            ],
+            op: StanzaOp::Set(format!("ip ospf cost {n}")),
+        })
+    };
+    let snippet = merge("r1", "interface Ethernet1/1\n    ip ospf cost 100\n");
+    let build = |layers: &[Layer]| {
+        twin(
+            assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .expect("the scenario builds"),
+        )
+    };
+    let one = build(std::slice::from_ref(&snippet));
+    assert_eq!(path(&run(&one, "203.0.113.74")).0, ["r1", "r3", "r2"]);
+    let down = Layer::parse("link-down r3:Ethernet1/3").unwrap();
+    let layers = [snippet, down, cost(200)];
+    let t = build(&layers);
+    assert_eq!(path(&run(&t, "203.0.113.74")).0, ["r1", "r2"]);
+    let to_r2 = step(&run(&t, "198.51.100.2"), "r1/out/Ethernet1/1");
+    assert!(
+        to_r2.contains("[layer 1: merge-snippet r1/config:3-9,"),
+        "{to_r2}"
+    );
+    let to_r3 = step(&run(&t, "198.51.100.6"), "r1/out/Ethernet1/2");
+    assert!(
+        to_r3.contains("[layer 3: patch-stanza r1/config:10-16,"),
+        "{to_r3}"
+    );
+    // The stanza of Ethernet1/3 is the same in each config.
+    let lan = step(&run(&t, "203.0.113.74"), "r1/in/Ethernet1/3");
+    assert!(lan.ends_with("[r1/config:17-22]"), "{lan}");
+    for d in ["203.0.113.74", "198.51.100.2", "198.51.100.6"] {
+        assert_eq!(text(&run(&build(&layers), d)), text(&run(&t, d)));
+    }
+}
+
+#[test]
+fn a_link_override_layer_sets_the_mtu_of_the_2_ends_of_the_link() {
+    let layers = [Layer::parse("link-override r1:Ethernet1/1 mtu 1400").unwrap()];
+    let e = assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let rows: Vec<String> = e
+        .mtu
+        .iter()
+        .map(|((d, i), m)| {
+            format!(
+                "{d}:{i} {} {} {}:{}",
+                m.bytes, m.layer, m.span.file, m.span.first_line
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "r1:Ethernet1/1 1400 true layer 1: link-override r1:Ethernet1/1 mtu 1400:1",
+            "r2:Ethernet1/1 1400 true layer 1: link-override r1:Ethernet1/1 mtu 1400:1"
+        ]
+    );
+    let none = [Layer::parse("link-override r1:Ethernet1/9 mtu 1400").unwrap()];
+    assert_eq!(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &none).err(),
+        Some(
+            "link-override r1:Ethernet1/9 mtu 1400: the interface has no link in the twin"
+                .to_string()
+        )
+    );
+    let pair = [Layer::parse("ha-active r1").unwrap()];
+    assert_eq!(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &pair).err(),
+        Some("ha-active r1: no HA pair of r1 in the twin".to_string())
+    );
+}
+
+#[test]
+fn a_replace_section_layer_after_another_source_layer_of_the_device_is_refused() {
+    let layers = [
+        merge("r1", "interface Ethernet1/1\n  ip ospf cost 100\n"),
+        replace("r1", "hash-r1", &candidate()),
+    ];
+    assert_eq!(
+        assemble_scenario(inputs(false), &BTreeMap::new(), &hashes(), &layers).err(),
+        Some("replace-section r1/config: a source layer of r1 is before the layer".to_string())
     );
 }
 
