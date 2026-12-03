@@ -85,15 +85,30 @@ pub struct Estate {
 #[derive(Debug)]
 pub enum ScenarioError {
     Store(StoreError),
-    Layer(String),
+    Layer(Refused),
 }
 
 impl std::fmt::Display for ScenarioError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ScenarioError::Store(e) => write!(f, "{e}"),
-            ScenarioError::Layer(e) => f.write_str(e),
+            ScenarioError::Layer(e) => f.write_str(&e.text),
         }
+    }
+}
+
+/// A scenario that does not build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The position from 0 of the layer that is refused. `None` for an
+    /// error of no one layer.
+    pub layer: Option<usize>,
+    pub text: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
@@ -112,6 +127,9 @@ enum Plan {
 
 /// An OSPF adjacency layer with the 2 ends of its link.
 struct OspfEdit {
+    /// The position of the layer in the scenario, from 0. `None` for an
+    /// adjacency that the filter check takes down.
+    index: Option<usize>,
     /// The text of the layer.
     layer: String,
     ends: [(String, String); 2],
@@ -144,6 +162,8 @@ struct ScenarioPlan {
     sessions: Vec<crate::bgp_build::SessionEdit>,
     /// The VLANs whose spanning tree the layers change.
     stp: crate::scenario::StpChange,
+    /// The position of the link-down layer of each device and interface.
+    named: BTreeMap<(String, String), usize>,
     filters: Vec<crate::session_check::FilterCheck>,
     /// With a filter check: the span of a changed filter and the OSPFv2
     /// interfaces of the base that are up and not passive.
@@ -525,6 +545,23 @@ pub fn build_scenario(
     snap: &Snapshot,
     layers: &[Layer],
 ) -> Result<Estate, ScenarioError> {
+    build_scenario_as(store, snap, layers, &positions(layers))
+}
+
+/// The labels of the layers of a scenario with no label: the positions
+/// from 1.
+fn positions(layers: &[Layer]) -> Vec<String> {
+    (1..=layers.len()).map(|n| n.to_string()).collect()
+}
+
+/// [`build_scenario`] with the label of each layer for the files of its
+/// spans. The labels are unique.
+pub fn build_scenario_as(
+    store: &Store,
+    snap: &Snapshot,
+    layers: &[Layer],
+    labels: &[String],
+) -> Result<Estate, ScenarioError> {
     let (inputs, skipped, sessions) = read(store, snap)?;
     let hashes: SectionHashes = snap
         .devices
@@ -534,8 +571,8 @@ pub fn build_scenario(
             Some(((d.clone(), CONFIG.to_string()), blob.to_string()))
         })
         .collect();
-    let mut e =
-        assemble_scenario(inputs, &sessions, &hashes, layers).map_err(ScenarioError::Layer)?;
+    let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
+        .map_err(ScenarioError::Layer)?;
     e.facts = facts::of_snapshot(store, snap)?;
     for s in skipped {
         e.notes.entry("estate".into()).or_default().push(s);
@@ -620,10 +657,48 @@ pub fn assemble_scenario(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<Estate, String> {
+    assemble_scenario_as(inputs, sessions, hashes, layers, &positions(layers)).map_err(|r| r.text)
+}
+
+/// [`assemble_scenario`] with the label of each layer for the files of its
+/// spans. The labels are unique. The error has the position of the layer
+/// that is refused.
+pub fn assemble_scenario_as(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    labels: &[String],
+) -> Result<Estate, Refused> {
+    let unique: BTreeSet<&String> = labels.iter().collect();
+    if labels.len() != layers.len() || unique.len() != labels.len() {
+        return Err(Refused {
+            layer: None,
+            text: "the layers need one unique label each".into(),
+        });
+    }
+    let at = std::cell::Cell::new(None);
+    assemble_layers(inputs, sessions, hashes, layers, labels, &at).map_err(|text| Refused {
+        layer: at.get(),
+        text,
+    })
+}
+
+/// The build of [`assemble_scenario_as`]. `at` holds the position of the
+/// layer that the build reads.
+fn assemble_layers(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    labels: &[String],
+    at: &std::cell::Cell<Option<usize>>,
+) -> Result<Estate, String> {
     if layers.is_empty() {
         return Ok(assemble_with(inputs, sessions));
     }
-    for l in layers {
+    for (n, l) in layers.iter().enumerate() {
+        at.set(Some(n));
         l.check()?;
     }
     let mut inputs = inputs;
@@ -635,6 +710,7 @@ pub fn assemble_scenario(
     let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
     let mut stp = crate::scenario::StpChange::default();
     for (n, l) in layers.iter().enumerate() {
+        at.set(Some(n));
         let Layer::Source(patch) = l else {
             continue;
         };
@@ -702,7 +778,7 @@ pub fn assemble_scenario(
             rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
         stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
         stack.texts.push(candidate);
-        stack.layers.push((n, l.file(n + 1)));
+        stack.layers.push((n, l.file(&labels[n])));
     }
     for (device, stack) in &stacks {
         let docs: Vec<Document> = stack
@@ -739,7 +815,7 @@ pub fn assemble_scenario(
                         || has(rules.own_packets_with, roots[i])
                         || has(rules.own_packets_with, roots[i + 1]));
                 let c = filters.entry(device.clone()).or_default();
-                c.spans.push(layers[*n].span(n + 1));
+                c.spans.push(layers[*n].span(&labels[*n]));
                 c.own |= own;
             }
             previews.insert(
@@ -766,11 +842,12 @@ pub fn assemble_scenario(
             }
         }
     }
-    let (downs, far) = layer_downs(&base, layers)?;
+    let (downs, far) = layer_downs(&base, layers, at)?;
+    at.set(None);
     let spans: Vec<SourceSpan> = layers
         .iter()
-        .enumerate()
-        .map(|(n, l)| l.span(n + 1))
+        .zip(labels)
+        .map(|(l, label)| l.span(label))
         .collect();
     for (device, ports) in &downs {
         for port in ports {
@@ -797,8 +874,19 @@ pub fn assemble_scenario(
             }
         }
     }
+    let named = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(n, l)| match l {
+            Layer::State(StateOp::LinkDown { device, interface }) => {
+                Some(((device.clone(), interface.clone()), n))
+            }
+            _ => None,
+        })
+        .collect();
     let mut plan = ScenarioPlan {
         stp,
+        named,
         spans: spans.clone(),
         base_bgp: base.bgp_routing.take(),
         ..ScenarioPlan::default()
@@ -847,6 +935,7 @@ pub fn assemble_scenario(
                     ));
                 }
                 plan.ospf.push(OspfEdit {
+                    index: None,
                     layer: String::new(),
                     ends: a.ends,
                     up: false,
@@ -879,7 +968,8 @@ pub fn assemble_scenario(
         }
     }
     let mut overrides = crate::mtu::Mtus::new();
-    for (l, span) in layers.iter().zip(&spans) {
+    for (n, (l, span)) in layers.iter().zip(&spans).enumerate() {
+        at.set(Some(n));
         match l {
             Layer::Source(_) => {}
             Layer::State(StateOp::LinkDown { .. }) => {}
@@ -929,9 +1019,11 @@ pub fn assemble_scenario(
                             neighbor: *neighbor,
                             up,
                             layer: l.summary(),
+                            index: n,
                         });
                     }
                     Adjacency::Ospf { device, interface } => plan.ospf.push(OspfEdit {
+                        index: Some(n),
                         layer: l.summary(),
                         ends: ospf_ends(&base, l, device, interface)?,
                         up,
@@ -944,12 +1036,14 @@ pub fn assemble_scenario(
                 plan.routes.push(crate::bgp_build::RouteEdit {
                     route: r.clone(),
                     layer: l.summary(),
+                    index: n,
                     span: span.clone(),
                 });
             }
             Layer::Semantic(p) => match *p {},
         }
     }
+    at.set(None);
     let mut tables = std::mem::take(&mut base.base);
     plan.devices = base
         .vendors
@@ -971,7 +1065,9 @@ pub fn assemble_scenario(
     let (mut e, missing) =
         assemble_pass(inputs, sessions, Plan::Scenario(Box::new(plan)), &patches);
     if !missing.is_empty() {
-        return Err(missing.join("; "));
+        at.set(missing.iter().find_map(|m| m.0));
+        let texts: Vec<String> = missing.into_iter().map(|m| m.1).collect();
+        return Err(texts.join("; "));
     }
     e.guard = base.guard;
     e.ospf_guard = base.ospf_guard;
@@ -1203,6 +1299,7 @@ fn ospf_ends(
 fn layer_downs(
     base: &Estate,
     layers: &[Layer],
+    at: &std::cell::Cell<Option<usize>>,
 ) -> Result<
     (
         BTreeMap<String, BTreeSet<String>>,
@@ -1218,7 +1315,8 @@ fn layer_downs(
         far
     };
     let mut named: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for l in layers {
+    for (n, l) in layers.iter().enumerate() {
+        at.set(Some(n));
         match l {
             Layer::State(StateOp::LinkDown { device, interface }) => {
                 named.insert((device, interface));
@@ -1275,7 +1373,7 @@ fn assemble_pass(
     sessions: &BTreeMap<String, SessionSections>,
     mut plan: Plan,
     patches: &Patches,
-) -> (Estate, Vec<String>) {
+) -> (Estate, Vec<(Option<usize>, String)>) {
     // The interfaces of the layers that a config has.
     let mut found: BTreeSet<(String, String)> = BTreeSet::new();
     // The ends of the OSPF adjacency layers that a config has, with true
@@ -1681,24 +1779,30 @@ fn assemble_pass(
             }
         }
     }
-    let mut missing = Vec::new();
+    let mut missing: Vec<(Option<usize>, String)> = Vec::new();
     if let Plan::Scenario(sc) = &plan {
         for (d, s) in &sc.devices {
             for i in &s.down {
                 if !found.contains(&(d.clone(), i.clone())) && !s.far.contains(i) {
-                    missing.push(format!("no interface {i} in the config of {d}"));
+                    missing.push((
+                        sc.named.get(&(d.clone(), i.clone())).copied(),
+                        format!("no interface {i} in the config of {d}"),
+                    ));
                 }
             }
         }
         for edit in sc.ospf.iter().filter(|e| !e.check) {
             for (d, i) in edit.ends.iter().filter(|e| !ospf_seen.contains_key(*e)) {
-                missing.push(format!(
-                    "{}: no OSPF interface {i} in the config of {d}",
-                    edit.layer
+                missing.push((
+                    edit.index,
+                    format!("{}: no OSPF interface {i} in the config of {d}", edit.layer),
                 ));
             }
             if edit.up && !edit.ends.iter().any(|e| ospf_seen.get(e) == Some(&true)) {
-                missing.push(format!("{}: the adjacency is not passive", edit.layer));
+                missing.push((
+                    edit.index,
+                    format!("{}: the adjacency is not passive", edit.layer),
+                ));
             }
         }
     }
@@ -2404,7 +2508,7 @@ fn assemble_pass(
     e.ospf_guard = ospf_rows;
     let mut bgp_vrfs = BTreeMap::new();
     if let Some(b) = &mut bgp_build {
-        missing.extend(b.refused.iter().cloned());
+        missing.extend(b.refused.iter().map(|(n, text)| (Some(*n), text.clone())));
         for (d, n) in b.notes.iter().chain(&b.gaps) {
             e.notes
                 .entry(d.clone())
@@ -3613,9 +3717,13 @@ mod layer_tests {
     }
 
     fn down(e: &Estate, layer: &str) -> BTreeMap<String, BTreeSet<String>> {
-        layer_downs(e, &[Layer::link_down(layer).unwrap()])
-            .unwrap()
-            .0
+        layer_downs(
+            e,
+            &[Layer::link_down(layer).unwrap()],
+            &std::cell::Cell::new(None),
+        )
+        .unwrap()
+        .0
     }
 
     fn set(items: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
@@ -3649,14 +3757,19 @@ mod layer_tests {
             down(&e, "r1:eth1.10"),
             set(&[("r1", &["eth1.10"]), ("r2", &["eth3.10"])])
         );
-        let (_, far) = layer_downs(&e, &[Layer::link_down("r1:eth1.10").unwrap()]).unwrap();
+        let (_, far) = layer_downs(
+            &e,
+            &[Layer::link_down("r1:eth1.10").unwrap()],
+            &std::cell::Cell::new(None),
+        )
+        .unwrap();
         assert_eq!(far, set(&[("r2", &["eth3.10"])]));
         // A layer on the far sub-interface too makes it a named interface.
         let both = [
             Layer::link_down("r1:eth1.10").unwrap(),
             Layer::link_down("r2:eth3.10").unwrap(),
         ];
-        let (downs, far) = layer_downs(&e, &both).unwrap();
+        let (downs, far) = layer_downs(&e, &both, &std::cell::Cell::new(None)).unwrap();
         assert_eq!(downs, set(&[("r1", &["eth1.10"]), ("r2", &["eth3.10"])]));
         assert!(far.values().all(BTreeSet::is_empty), "{far:?}");
         // A port with a link keeps its own far end.

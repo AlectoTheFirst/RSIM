@@ -526,15 +526,16 @@ impl Layer {
         }
     }
 
-    /// The file of the spans of the layer at the position `n` of the
-    /// scenario, from 1: `layer <n>: <summary>`.
-    pub fn file(&self, n: usize) -> String {
+    /// The file of the spans of the layer with the label `n`, which is its
+    /// position in the scenario from 1 or a label of the caller:
+    /// `layer <n>: <summary>`.
+    pub fn file(&self, n: impl fmt::Display) -> String {
         format!("layer {n}: {}", self.summary())
     }
 
-    /// The span of the layer at the position `n` of the scenario, from 1:
-    /// the line 1 of [`Layer::file`].
-    pub fn span(&self, n: usize) -> SourceSpan {
+    /// The span of the layer with the label `n`: the line 1 of
+    /// [`Layer::file`].
+    pub fn span(&self, n: impl fmt::Display) -> SourceSpan {
         SourceSpan::line(self.file(n), 1)
     }
 }
