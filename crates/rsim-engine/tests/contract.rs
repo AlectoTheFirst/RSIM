@@ -337,7 +337,8 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
     let wan1 = BTreeSet::from(["WAN1".to_string()]);
     let sel = OverlaySelect {
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
-        far: DeviceId::new("hub1"),
+        far: "hub1".to_string(),
+        segment: 0,
         tunnels: vec![
             OverlayTunnel {
                 link: "WAN1".into(),
@@ -516,13 +517,13 @@ fn overlapping_connected_networks_return_ambiguous_owner_and_not_confirmed() {
     b.add(rsim_functions::DeviceDelivery {
         meta: Meta::new("r2/deliver", "r2", &generic_router()),
     });
-    b.edge(EdgeInterface {
+    b.edge_interface(EdgeInterface {
         device: "r1".into(),
         interface: "eth0".into(),
         networks: vec!["10.0.0.0/16".parse().unwrap()],
         provenance: vec![SourceSpan::line("r1.cfg", 1)],
     });
-    b.edge(EdgeInterface {
+    b.edge_interface(EdgeInterface {
         device: "r2".into(),
         interface: "eth0".into(),
         networks: vec!["10.0.1.0/24".parse().unwrap()],
