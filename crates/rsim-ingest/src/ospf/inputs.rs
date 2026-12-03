@@ -7,6 +7,7 @@ use std::net::IpAddr;
 
 use rsim_core::Prefix;
 use rsim_routing::Platform;
+use rsim_routing::ospf::Version;
 use rsim_routing::ospf::build::{Address, RouterInput};
 use rsim_routing::ospf::config::RouterConfig;
 
@@ -36,14 +37,14 @@ pub fn loopback_name(name: &str) -> bool {
 }
 
 /// The builder input of one router. `statics` holds the prefixes of the
-/// static routes of the config by VRF. `defaults` holds the VRFs whose
-/// route table has a default route that is not from OSPF.
+/// static routes of the config by VRF. `defaults` holds the VRFs and OSPF
+/// versions whose route table has a default route that is not from OSPF.
 pub fn router_input(
     config: RouterConfig,
     platform: Platform,
     ifaces: &[Iface],
     statics: &[(String, Prefix)],
-    defaults: BTreeSet<String>,
+    defaults: BTreeSet<(String, Version)>,
 ) -> RouterInput {
     let mut input = RouterInput::new(config, platform);
     for i in ifaces {
@@ -74,7 +75,12 @@ pub fn router_input(
     let mut default_vrfs = defaults;
     for (vrf, p) in statics {
         if p.len() == 0 {
-            default_vrfs.insert(vrf.clone());
+            let version = if p.addr().is_ipv4() {
+                Version::V2
+            } else {
+                Version::V3
+            };
+            default_vrfs.insert((vrf.clone(), version));
         }
         static_map.entry(vrf.clone()).or_default().push(*p);
     }

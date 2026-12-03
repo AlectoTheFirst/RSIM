@@ -356,6 +356,8 @@ pub(crate) struct RawLsa {
     pub metric: Option<String>,
     pub metric_type: Option<String>,
     pub forwarding: Option<String>,
+    pub tag: Option<String>,
+    pub p_bit: bool,
     pub router: Option<String>,
     pub link_local: Option<String>,
     pub interface: Option<String>,
@@ -384,6 +386,8 @@ impl RawLsa {
             metric: None,
             metric_type: None,
             forwarding: None,
+            tag: None,
+            p_bit: false,
             router: None,
             link_local: None,
             interface: None,
@@ -650,6 +654,11 @@ pub(crate) fn to_lsa(version: Version, lsa_type: LsaType, raw: &RawLsa) -> Resul
                 ),
                 None => None,
             },
+            tag: match &raw.tag {
+                Some(t) => Some(num(t).ok_or_else(|| format!("route tag {t} not a number"))?),
+                None => None,
+            },
+            p_bit: lsa_type == LsaType::NssaExternal && raw.p_bit,
         },
         LsaType::Link => Body::Link {
             address: match &raw.link_local {

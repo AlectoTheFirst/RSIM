@@ -95,6 +95,8 @@ fn external(
             metric,
             metric_type: Some(metric_type),
             forwarding: fwd.map(|f| f.parse().unwrap()),
+            tag: None,
+            p_bit: false,
         },
         30,
     )

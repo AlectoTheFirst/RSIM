@@ -2333,12 +2333,15 @@ fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix)> 
 
 /// The VRFs whose collected route table has a selected default route that
 /// is not from OSPF.
-fn collected_defaults(col: &Collected) -> BTreeSet<String> {
+fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
     col.routes
         .iter()
-        .filter(|r| r.selected && (r.prefix == "0.0.0.0/0" || r.prefix == "::/0"))
-        .filter(|r| !r.protocol.starts_with("ospf"))
-        .map(|r| r.vrf.clone())
+        .filter(|r| r.selected && !r.protocol.starts_with("ospf"))
+        .filter_map(|r| match r.prefix.as_str() {
+            "0.0.0.0/0" => Some((r.vrf.clone(), rsim_routing::ospf::Version::V2)),
+            "::/0" => Some((r.vrf.clone(), rsim_routing::ospf::Version::V3)),
+            _ => None,
+        })
         .collect()
 }
 

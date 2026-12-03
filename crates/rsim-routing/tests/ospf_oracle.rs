@@ -277,6 +277,8 @@ fn random_case(rng: &mut Rng, externals: bool) -> Case {
                         metric,
                         metric_type,
                         forwarding,
+                        tag: None,
+                        p_bit: false,
                     },
                 ));
             }
@@ -290,6 +292,7 @@ fn random_case(rng: &mut Rng, externals: bool) -> Case {
             name: format!("eth{k}"),
             area: Some(area),
             address: Some((IpAddr::V4(*addr), Some(*len))),
+            prefixes: Vec::new(),
             interface_id: None,
             cost: None,
             span: SourceSpan::line("interfaces", k as u32 + 1),
@@ -713,6 +716,7 @@ fn describe(case: &Case) -> String {
                 metric,
                 metric_type,
                 forwarding,
+                ..
             } => {
                 let _ = writeln!(
                     out,
@@ -878,6 +882,8 @@ fn external_lsa(net: &str, adv: u8, metric: u32, metric_type: u8) -> Lsa {
             metric,
             metric_type: Some(metric_type),
             forwarding: None,
+            tag: None,
+            p_bit: false,
         },
     )
 }

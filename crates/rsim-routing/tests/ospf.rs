@@ -8,8 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::ospf::{
-    AreaType, Body, Calculation, Database, GapReach, Interface, LinkKind, Lsa, LsaType,
-    OspfProfile, PathType, Reference, RouterLink, Version, compute,
+    AreaType, Body, Calculation, Database, Gap, GapReach, Interface, LS_INFINITY, LinkKind, Lsa,
+    LsaType, MAX_AGE, OspfProfile, PathType, Reference, RouterLink, Version, compute,
 };
 
 const AREA_0: &str = "0.0.0.0";
@@ -134,6 +134,8 @@ fn external(prefix: &str, metric: u32, adv: &str, metric_type: u8, fa: Option<&s
             metric,
             metric_type: Some(metric_type),
             forwarding: fa.map(|a| IpAddr::V4(ip(a))),
+            tag: None,
+            p_bit: false,
         },
     )
 }
@@ -294,6 +296,7 @@ fn a_route_keeps_the_spans_of_its_lsas_and_the_interface_of_its_next_hop() {
             name: name.into(),
             area: Some(ip(AREA_0)),
             address: Some((IpAddr::V4(ip(addr)), Some(30))),
+            prefixes: Vec::new(),
             interface_id: None,
             cost: None,
             span: SourceSpan::line("interfaces", 1),
@@ -1170,6 +1173,8 @@ fn ospfv3_externals_and_inter_area_prefixes() {
             metric: 20,
             metric_type: Some(2),
             forwarding: None,
+            tag: None,
+            p_bit: false,
         },
     ));
     lsas.push(lsa(
@@ -1247,5 +1252,390 @@ fn ospfv3_with_no_link_lsa_of_a_neighbour_gives_a_gap() {
                 vec!["fe80::2".to_string()]
             ),
         ]
+    );
+}
+
+#[test]
+fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
+    let make = |seq: Option<u32>, age: Option<u32>| Lsa {
+        seq,
+        age,
+        ..external("203.0.113.0/24", 10, R2, 2, None)
+    };
+    let initial = make(Some(0x8000_0001), Some(10));
+    let wrapped = make(Some(0x0000_0001), Some(10));
+    let none_seq = make(None, Some(10));
+    assert!(wrapped.fresher(&initial));
+    assert!(!initial.fresher(&wrapped));
+    assert!(initial.fresher(&none_seq));
+    assert!(!none_seq.fresher(&initial));
+
+    let max_age = make(Some(0x8000_0005), Some(MAX_AGE));
+    let fresh = make(Some(0x8000_0005), Some(10));
+    let older = make(Some(0x8000_0005), Some(20));
+    assert!(max_age.fresher(&fresh));
+    assert!(!fresh.fresher(&max_age));
+    assert!(fresh.fresher(&older));
+    assert!(!older.fresher(&fresh));
+}
+
+#[test]
+fn interface_cost_does_not_overflow_at_high_bandwidth() {
+    let frr = OspfProfile::of(Platform::FrrTraditional);
+    assert_eq!(frr.interface_cost(u64::MAX), 1);
+    assert_eq!(frr.interface_cost(u64::MAX / 2 + 1), 1);
+}
+
+#[test]
+fn external_ecmp_deduplicates_per_forwarding_address_without_clobbering_other_hops() {
+    let (mut d, _) = db(single_area()).with_interface_cost(ip(R1), ip("192.0.2.5"), 10);
+    for (i, (adv, fa)) in [
+        (R2, "192.0.2.2"),
+        (R3, "192.0.2.6"),
+        ("198.51.100.9", "192.0.2.2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        d.insert(Lsa {
+            lsa_type: LsaType::External,
+            lsid: ip("203.0.113.0"),
+            adv_router: ip(adv),
+            area: None,
+            seq: None,
+            age: None,
+            body: Body::External {
+                prefix: pfx("203.0.113.0/26"),
+                metric: 20,
+                metric_type: Some(2),
+                forwarding: Some(IpAddr::V4(ip(fa))),
+                tag: Some(42),
+                p_bit: false,
+            },
+            span: SourceSpan::line("lsdb", i as u32 + 10),
+        });
+    }
+    let c = run(&d, R1, Platform::Nxos);
+    assert_eq!(gateways(&c, "203.0.113.0/26"), ["192.0.2.2", "192.0.2.6"]);
+    assert_eq!(route(&c, "203.0.113.0/26").tag, Some(42));
+}
+
+#[test]
+fn external_tie_ranks_type7_p_bit_over_type5_over_type7_without_p_bit() {
+    let base = vec![
+        router(
+            R1,
+            vec![
+                p2p(R2, "192.0.2.1", 10),
+                stub("192.0.2.0", MASK_30, 10),
+                stub(R1, MASK_32, 1),
+            ],
+            AREA_1,
+        ),
+        router(
+            R2,
+            vec![
+                p2p(R1, "192.0.2.2", 10),
+                stub("192.0.2.0", MASK_30, 10),
+                stub(R2, MASK_32, 1),
+            ],
+            AREA_1,
+        ),
+    ];
+    let make_ext = |lsa_type: LsaType, adv: &str, p_bit: bool, tag: u32| Lsa {
+        lsa_type,
+        area: (lsa_type == LsaType::NssaExternal).then_some(ip(AREA_1)),
+        lsid: ip("203.0.113.0"),
+        adv_router: ip(adv),
+        seq: None,
+        age: None,
+        body: Body::External {
+            prefix: pfx("203.0.113.0/26"),
+            metric: 20,
+            metric_type: Some(2),
+            forwarding: Some(IpAddr::V4(ip("192.0.2.2"))),
+            tag: Some(tag),
+            p_bit,
+        },
+        span: SourceSpan::line("lsdb", 1),
+    };
+    let mut lsas1 = base.clone();
+    lsas1.push(make_ext(LsaType::NssaExternal, R2, true, 71));
+    lsas1.push(make_ext(LsaType::External, R3, false, 50));
+    let c1 = calc(lsas1, R1);
+    let r1 = route(&c1, "203.0.113.0/26");
+    assert_eq!(r1.lsa_type, Some(LsaType::NssaExternal));
+    assert_eq!(r1.advertising_router, Some(ip(R2)));
+    assert_eq!(r1.tag, Some(71));
+
+    let mut lsas2 = base;
+    lsas2.push(make_ext(LsaType::External, R2, false, 50));
+    lsas2.push(make_ext(LsaType::NssaExternal, R3, false, 70));
+    let c2 = calc(lsas2, R1);
+    let r2 = route(&c2, "203.0.113.0/26");
+    assert_eq!(r2.lsa_type, Some(LsaType::External));
+    assert_eq!(r2.advertising_router, Some(ip(R2)));
+    assert_eq!(r2.tag, Some(50));
+}
+
+#[test]
+fn type5_fa_resolves_through_stub_and_nssa_rejects_self_fa_and_resolves_v3_direct_interface() {
+    let mut d = db(vec![
+        router(
+            R1,
+            vec![
+                p2p(R2, "192.0.2.1", 10),
+                stub("192.0.2.0", MASK_30, 10),
+                stub(R1, MASK_32, 1),
+            ],
+            AREA_1,
+        ),
+        router(
+            R2,
+            vec![
+                p2p(R1, "192.0.2.2", 10),
+                stub("192.0.2.0", MASK_30, 10),
+                stub(R2, MASK_32, 1),
+            ],
+            AREA_1,
+        ),
+        external("203.0.113.0/26", 20, R3, 2, Some("192.0.2.2")),
+        external("203.0.113.64/26", 20, R3, 2, Some("192.0.2.1")),
+    ]);
+    d.area_types.insert(ip(AREA_1), AreaType::Nssa);
+    let c = run(&d, R1, Platform::Nxos);
+    assert_eq!(gateways(&c, "203.0.113.0/26"), ["192.0.2.2"]);
+    assert!(c.route(pfx("203.0.113.64/26")).is_none());
+
+    let mut d3 = v3_db(v3_single_area());
+    d3.interfaces.push(Interface {
+        name: "eth0".into(),
+        area: Some(ip(AREA_0)),
+        address: Some((IpAddr::V6("fe80::1".parse().unwrap()), None)),
+        prefixes: vec![pfx("2001:db8:12::/64")],
+        interface_id: Some(1),
+        cost: Some(10),
+        span: SourceSpan::line("interfaces", 1),
+    });
+    d3.insert(lsa(
+        LsaType::IntraAreaPrefix,
+        "0.0.0.10",
+        R1,
+        Some(AREA_0),
+        Body::IntraAreaPrefix {
+            reference: Reference::Router,
+            router: ip(R1),
+            prefixes: vec![(pfx("2001:db8:12::/64"), 10)],
+        },
+    ));
+    d3.insert(lsa(
+        LsaType::External,
+        "0.0.0.1",
+        R3,
+        None,
+        Body::External {
+            prefix: pfx("2001:db8:99::/64"),
+            metric: 20,
+            metric_type: Some(2),
+            forwarding: Some(IpAddr::V6("2001:db8:12::2".parse().unwrap())),
+            tag: None,
+            p_bit: false,
+        },
+    ));
+    let c3 = run(&d3, R1, Platform::Iosxr);
+    let r = route(&c3, "2001:db8:99::/64");
+    assert_eq!(r.next_hops[0].interface.as_deref(), Some("eth0"));
+}
+
+#[test]
+fn expired_v3_link_lsa_and_expired_self_summary_are_filtered() {
+    let mut lsas = v3_single_area();
+    for l in &mut lsas {
+        if l.lsa_type == LsaType::Link && l.adv_router == ip(R3) {
+            l.age = Some(MAX_AGE);
+        }
+    }
+    let c = run(&v3_db(lsas), R1, Platform::Iosxr);
+    assert!(c.gaps.iter().any(|g| g.lsa_type == LsaType::Link));
+
+    let mut v2 = single_area();
+    let mut expired_own = summary("203.0.113.0/24", 10, R1, AREA_0);
+    expired_own.age = Some(MAX_AGE);
+    v2.push(expired_own);
+    v2.push(summary("203.0.113.0/24", 15, R2, AREA_0));
+    v2.push(summary("203.0.113.128/25", LS_INFINITY, R1, AREA_0));
+    v2.push(summary("203.0.113.128/25", 15, R2, AREA_0));
+    let c2 = calc(v2, R1);
+    assert_eq!(route(&c2, "203.0.113.0/24").metric, 25);
+    assert_eq!(route(&c2, "203.0.113.128/25").metric, 25);
+}
+
+#[test]
+fn unnumbered_v2_p2p_emits_gap_and_v3_p2p_does_not_fall_back_to_other_link() {
+    let unnumbered = db(vec![
+        router(
+            R1,
+            vec![p2p(R2, "0.0.0.5", 10), stub(R1, MASK_32, 1)],
+            AREA_0,
+        ),
+        router(
+            R2,
+            vec![p2p(R1, "0.0.0.7", 10), stub(R2, MASK_32, 1)],
+            AREA_0,
+        ),
+    ]);
+    let c = run(&unnumbered, R1, Platform::Nxos);
+    assert!(c.notes.iter().any(|n| n.kind == "ospf-unnumbered-link"));
+    assert!(!c.gaps.is_empty());
+    assert!(c.route(pfx("198.51.100.2/32")).is_none());
+    assert!(c.absent_gap(pfx("198.51.100.2/32")).is_some());
+
+    let mut v3 = v3_single_area();
+    for l in &mut v3 {
+        if l.lsa_type == LsaType::Router
+            && l.adv_router == ip(R1)
+            && let Body::Router { links } = &mut l.body
+        {
+            for lk in links {
+                if lk.id == ip(R3) {
+                    lk.neighbor_interface_id = Some(99);
+                }
+            }
+        }
+    }
+    let c3 = run(&v3_db(v3), R1, Platform::Iosxr);
+    assert_eq!(gateways(&c3, "2001:db8:ff::3/128"), ["fe80::2"]);
+}
+
+#[test]
+fn prefix_gap_applies_to_intra_area_routes() {
+    let mut d = db(single_area());
+    d.gaps.push(Gap {
+        lsa_type: LsaType::Router,
+        lsid: ip("198.51.100.99"),
+        area: Some(ip(AREA_0)),
+        detail: "left out router".into(),
+        reach: GapReach::Prefixes(vec![pfx("198.51.100.128/26")]),
+    });
+    let c = run(&d, R1, Platform::Nxos);
+    assert!(route(&c, "198.51.100.128/26").unknown.is_some());
+    assert!(route(&c, "198.51.100.2/32").unknown.is_none());
+}
+
+#[test]
+fn change_matches_exact_stub_prefix_guards_v3_handles_missing_mask_dr_and_stale_lsas() {
+    let mut lsas = single_area();
+    if let Some(r1) = lsas
+        .iter_mut()
+        .find(|l| l.lsa_type == LsaType::Router && l.adv_router == ip(R1))
+        && let Body::Router { links } = &mut r1.body
+    {
+        links.push(stub("192.0.2.0", "255.255.255.0", 50));
+    }
+    let (changed, touched) = db(lsas).with_interface_cost(ip(R1), ip("192.0.2.1"), 33);
+    assert!(touched);
+    let r1 = changed
+        .lsas
+        .values()
+        .find(|l| l.lsa_type == LsaType::Router && l.adv_router == ip(R1))
+        .unwrap();
+    let Body::Router { links } = &r1.body else {
+        unreachable!()
+    };
+    let slash30 = links
+        .iter()
+        .find(|l| l.kind == LinkKind::Stub && l.data == Some(ip(MASK_30)))
+        .unwrap();
+    let slash24 = links
+        .iter()
+        .find(|l| l.kind == LinkKind::Stub && l.data == Some(ip("255.255.255.0")))
+        .unwrap();
+    assert_eq!(slash30.metric, 33);
+    assert_eq!(slash24.metric, 50);
+
+    let d3 = v3_db(v3_single_area());
+    assert!(
+        !d3.with_interface_in_area(ip(R1), ip("192.0.2.1"), ip(AREA_1))
+            .1
+    );
+
+    let mut aged = db(single_area());
+    for l in aged.lsas.values_mut() {
+        if l.lsa_type == LsaType::Router && l.adv_router == ip(R3) {
+            l.age = Some(MAX_AGE);
+        }
+    }
+    let (moved, touched) = aged.with_interface_in_area(ip(R3), ip("198.51.100.129"), ip(AREA_1));
+    assert!(touched);
+    let new_r3 = moved
+        .lsas
+        .values()
+        .find(|l| {
+            l.lsa_type == LsaType::Router && l.adv_router == ip(R3) && l.area == Some(ip(AREA_1))
+        })
+        .unwrap();
+    assert_eq!(new_r3.age, None);
+
+    let mut no_mask = db(single_area());
+    for l in no_mask.lsas.values_mut() {
+        if l.lsa_type == LsaType::Network
+            && let Body::Network { mask, .. } = &mut l.body
+        {
+            *mask = None;
+        }
+    }
+    let (detached, touched) = no_mask.without_adjacency(ip(R2), ip(R3));
+    assert!(touched);
+    assert!(detached.gaps.iter().any(|g| g.lsa_type == LsaType::Network));
+
+    let (dr_moved, touched) =
+        db(single_area()).with_interface_in_area(ip(R3), ip("192.0.2.67"), ip(AREA_1));
+    assert!(touched);
+    assert!(
+        dr_moved
+            .lsas
+            .values()
+            .all(|l| l.lsa_type != LsaType::Network)
+    );
+    let r3_a1 = dr_moved
+        .lsas
+        .values()
+        .find(|l| {
+            l.lsa_type == LsaType::Router && l.adv_router == ip(R3) && l.area == Some(ip(AREA_1))
+        })
+        .unwrap();
+    let Body::Router { links } = &r3_a1.body else {
+        unreachable!()
+    };
+    assert!(
+        links
+            .iter()
+            .any(|l| l.kind == LinkKind::Stub && l.id == ip("192.0.2.64"))
+    );
+    assert!(
+        links
+            .iter()
+            .any(|l| l.kind == LinkKind::Stub && l.id == ip("192.0.2.64"))
+    );
+
+    let mut with_derived = db(two_areas());
+    with_derived.insert(external("203.0.113.0/24", 20, R3, 2, None));
+    let (invalidated, touched) = with_derived.with_interface_cost(ip(R1), ip("192.0.2.1"), 40);
+    assert!(touched);
+    assert!(invalidated.lsas.values().all(|l| !matches!(
+        l.lsa_type,
+        LsaType::Summary | LsaType::AsbrSummary | LsaType::External | LsaType::NssaExternal
+    )));
+    assert!(
+        invalidated
+            .gaps
+            .iter()
+            .any(|g| g.reach == GapReach::InterArea)
+    );
+    assert!(
+        invalidated
+            .gaps
+            .iter()
+            .any(|g| g.reach == GapReach::External)
     );
 }
