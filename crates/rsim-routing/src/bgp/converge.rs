@@ -2171,6 +2171,35 @@ fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
     out
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecNetwork {
+    proc_idx: usize,
+    policy: Option<String>,
+    has_route: Option<bool>,
+    spans: Vec<SourceSpan>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecIgp {
+    proc_idx: usize,
+    source: super::IgpSource,
+    metric: u32,
+    tag: Option<u32>,
+    next_hop: Option<IpAddr>,
+    unknown: Option<String>,
+    spans: Vec<SourceSpan>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecSeed {
+    proc_idx: usize,
+    neighbor: IpAddr,
+    family: Family,
+    rd: Option<super::RouteDistinguisher>,
+    received: bool,
+    path: BgpPath,
+}
+
 /// Equivalence signature of a single-prefix group without aggregates or
 /// observed selections.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -2178,24 +2207,9 @@ struct PecSig {
     is_ipv4: bool,
     key_shape: Vec<(Family, Option<super::RouteDistinguisher>)>,
     policy_bits: Vec<bool>,
-    networks: Vec<(usize, Option<String>, Option<bool>, Vec<SourceSpan>)>,
-    igp_routes: Vec<(
-        usize,
-        super::IgpSource,
-        u32,
-        Option<u32>,
-        Option<IpAddr>,
-        Option<String>,
-        Vec<SourceSpan>,
-    )>,
-    seeds: Vec<(
-        usize,
-        IpAddr,
-        Family,
-        Option<super::RouteDistinguisher>,
-        bool,
-        BgpPath,
-    )>,
+    networks: Vec<PecNetwork>,
+    igp_routes: Vec<PecIgp>,
+    seeds: Vec<PecSeed>,
 }
 
 fn pec_signature(
@@ -2220,23 +2234,28 @@ fn pec_signature(
         for &(pi, ni) in ns {
             let p = net.procs[pi];
             let n = &p.networks[ni];
-            let has = net.igp.has_route(&p.device, &p.vrf, prefix);
-            networks.push((pi, n.policy.clone(), has, n.spans.clone()));
+            let has_route = net.igp.has_route(&p.device, &p.vrf, prefix);
+            networks.push(PecNetwork {
+                proc_idx: pi,
+                policy: n.policy.clone(),
+                has_route,
+                spans: n.spans.clone(),
+            });
         }
     }
     let mut igp_routes = Vec::new();
     if let Some(ps) = net.igp_by_prefix.get(&prefix) {
         for &pi in ps {
             if let Some(r) = net.igp_routes.get(&(pi, prefix)) {
-                igp_routes.push((
-                    pi,
-                    r.source.clone(),
-                    r.metric,
-                    r.tag,
-                    r.next_hop,
-                    r.unknown.clone(),
-                    r.spans.clone(),
-                ));
+                igp_routes.push(PecIgp {
+                    proc_idx: pi,
+                    source: r.source.clone(),
+                    metric: r.metric,
+                    tag: r.tag,
+                    next_hop: r.next_hop,
+                    unknown: r.unknown.clone(),
+                    spans: r.spans.clone(),
+                });
             }
         }
     }
@@ -2250,14 +2269,14 @@ fn pec_signature(
                     (p.device.as_str(), p.vrf.as_str()).cmp(&(s.device.as_str(), s.vrf.as_str()))
                 })
                 .ok()?;
-            seeds.push((
-                pi,
-                s.neighbor,
-                s.key.family,
-                s.key.rd,
-                s.received,
-                s.path.clone(),
-            ));
+            seeds.push(PecSeed {
+                proc_idx: pi,
+                neighbor: s.neighbor,
+                family: s.key.family,
+                rd: s.key.rd,
+                received: s.received,
+                path: s.path.clone(),
+            });
         }
     }
     Some((
