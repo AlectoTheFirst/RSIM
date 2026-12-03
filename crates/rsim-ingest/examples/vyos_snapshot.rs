@@ -49,7 +49,7 @@ fn main() {
     let file = format!("{device}/config@{}", &blob.to_string()[..12]);
     let low = vyos::lower(
         device,
-        &file,
+        (&file).into(),
         &vyos::profile(),
         &cfg,
         &col,

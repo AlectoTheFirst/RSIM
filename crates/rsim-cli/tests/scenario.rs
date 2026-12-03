@@ -1,7 +1,8 @@
-//! The link-down layers of `--down` on a store twin of the OSPF triangle of
-//! the NX-OS switches r1, r2 and r3.
+//! The layers of a scenario on a store twin of the OSPF triangle of the
+//! NX-OS switches r1, r2 and r3.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -122,7 +123,10 @@ fn a_bgp_route_is_unknown_with_a_layer_and_the_claim_and_the_table_take_the_laye
     let v = json_of(&o);
     assert_eq!(devices(&v), ["r1"]);
     let text = v.to_string();
-    assert!(text.contains("routing not recomputed"), "{v:#}");
+    assert!(
+        text.contains("bgp route not computed: no bgp process of the vrf"),
+        "{v:#}"
+    );
 
     let claim = |down: &[&str]| {
         let mut a: Vec<String> = [topology.as_str(), "claim", "run", "no-unknown"]
@@ -205,4 +209,100 @@ fn a_layer_is_refused_on_a_missing_interface_and_on_a_hand_built_twin() {
     assert_eq!(json_of(&o)["error"]["code"], "invalid_query");
     let o = path(&topology, "203.0.113.74", &["r1-Ethernet1/1"]);
     assert_eq!(json_of(&o)["error"]["code"], "invalid_query");
+}
+
+/// Each file below `dir` with its bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path, bytes);
+            }
+        }
+    }
+    out
+}
+
+/// The folder of a topology `store:<folder>`.
+fn folder(topology: &str) -> &str {
+    topology.strip_prefix("store:").unwrap()
+}
+
+#[test]
+fn a_scenario_writes_no_file_in_the_data_folder() {
+    let topology = store("rsim-cli-scenario-no-write");
+    let before = files(Path::new(folder(&topology)));
+    assert!(before.len() > 3, "{:?}", before.keys());
+    let o = path(&topology, "203.0.113.74", &["r1:Ethernet1/1"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let o = path(&topology, "192.0.2.130", &["r2:Ethernet1/2"]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(files(Path::new(folder(&topology))), before);
+}
+
+#[test]
+fn a_replace_section_layer_needs_the_hash_of_the_config_of_the_snapshot() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    let topology = store("rsim-cli-scenario-replace");
+    let dir = folder(&topology);
+    let before = files(Path::new(dir));
+    let store = rsim_cli::commands::open_store(dir).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let blob = snap.devices["r1"].section("config").unwrap().blob.unwrap();
+    let config = String::from_utf8(store.read_blob(&blob).unwrap()).unwrap();
+    let cost = "ip ospf cost 10";
+    assert!(config.contains(cost));
+    let layer = |hash: String| {
+        Layer::Source(SourcePatch::ReplaceSection {
+            device: "r1".into(),
+            section: "config".into(),
+            base_blob_hash: hash,
+            text: config.replacen(cost, "ip ospf cost 100", 1),
+        })
+    };
+    let devices = |layers: &[Layer]| {
+        let loaded = rsim_cli::commands::load_store_at(dir, None, layers)?;
+        let mut out: Vec<String> = Vec::new();
+        let h = rsim_core::Header::request(
+            "203.0.113.10".parse().unwrap(),
+            "203.0.113.74".parse().unwrap(),
+            rsim_core::PROTO_TCP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(22);
+        let q = rsim_engine::Query::path(&loaded.twin, &h)
+            .with_ingress("r1", "Ethernet1/3")
+            .without_reply();
+        let a = rsim_engine::Executor::new(&loaded.twin).run(&q).unwrap();
+        for s in &a.branches()[0].steps {
+            let f = s.function.to_string();
+            let d = f.split('/').next().unwrap().to_string();
+            if out.last() != Some(&d) {
+                out.push(d);
+            }
+        }
+        Ok::<_, rsim_cli::error::QueryError>(out)
+    };
+    assert_eq!(devices(&[]).unwrap(), ["r1", "r2"]);
+    // The cost 100 on the link to r2 moves the path through r3.
+    assert_eq!(
+        devices(&[layer(blob.to_string())]).unwrap(),
+        ["r1", "r3", "r2"]
+    );
+    // The 12 characters of the file name are not the hash.
+    let short: String = blob.to_string().chars().take(12).collect();
+    for hash in [short, "0".repeat(64)] {
+        let err = devices(&[layer(hash)]).err().expect("the layer is refused");
+        assert_eq!(
+            err.detail,
+            "replace-section r1/config: the base hash of the layer is not the hash of the section"
+        );
+    }
+    assert_eq!(files(Path::new(dir)), before);
 }

@@ -693,7 +693,7 @@ impl L<'_> {
             .collect();
         for v in unlisted {
             let f = format!("vlan{v}/unknown");
-            let span = SourceSpan::new(self.file_name(), 1, 1);
+            let span = self.first_line();
             let sink = self.sink(&f, format!("VLAN {v} has no vlan line"), span);
             self.add(sink);
             flood
@@ -1134,7 +1134,7 @@ impl L<'_> {
     /// known. The flood `flood-<x>` has the function `mac-miss-<x>`.
     pub(super) fn mac_miss(&mut self, flood: &str) -> FunctionId {
         let f = &format!("mac-miss{}", flood.strip_prefix("flood").unwrap_or(""));
-        let span = SourceSpan::new(self.file_name(), 1, 1);
+        let span = self.first_line();
         let broadcast = FRule::new(
             "broadcast flood",
             RulePredicate::exact(Match {

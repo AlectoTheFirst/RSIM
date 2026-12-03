@@ -309,7 +309,8 @@ fn the_underlay_route_with_2_uplinks_matches_its_computed_route_in_the_base() {
 #[test]
 fn a_tunnel_route_takes_the_other_uplink_when_a_layer_takes_one_down() {
     let layers = [Layer::link_down("leaf1:Ethernet1/49").unwrap()];
-    let e = assemble_scenario(inputs(), &BTreeMap::new(), &layers).expect("the scenario builds");
+    let e = assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
     let t = e.builder.build().expect("the twin builds");
     let branches = show(&run(&t));
     assert_eq!(branches.len(), 1, "{branches:#?}");

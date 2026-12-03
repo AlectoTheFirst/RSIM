@@ -23,7 +23,7 @@ fn ospf(text: &str) -> RouterConfig {
         let table = table(rib, &doc);
         let cfg = iosxr::read(&doc, &table);
         assert_eq!(iosxr::unread(&doc, &table, &cfg.read), Vec::<String>::new());
-        out.push(iosxr::ospf_router_config(&cfg, FILE));
+        out.push(iosxr::ospf_router_config(&cfg, FILE.into()));
     }
     assert_eq!(out[0], out[1], "the OSPF config depends on the route rows");
     out.remove(0)

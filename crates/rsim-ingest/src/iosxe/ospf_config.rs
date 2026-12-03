@@ -21,6 +21,7 @@
 //!   reader does not read goes to the unhandled lines of the process of the
 //!   interface in the same version.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -162,22 +163,27 @@ pub fn push_entries(t: &mut Table, tables: &RouteTables) {
 
 /// The OSPF config of a router. `file` is the name of the running config
 /// in the spans, and `table` is the table of [`super::table`].
-pub fn router_config(file: &str, doc: &Document, cfg: &Config, table: &Table) -> RouterConfig {
+pub fn router_config(
+    file: SourceFile<'_>,
+    doc: &Document,
+    cfg: &Config,
+    table: &Table,
+) -> RouterConfig {
     run(file, doc, cfg, table).0
 }
 
 /// The first lines of the lines of the OSPF stanzas that the reader reads.
 /// The reader of the interfaces marks the OSPF lines of an interface.
 pub(super) fn read_lines(doc: &Document, cfg: &Config, table: &Table) -> BTreeSet<u32> {
-    run("", doc, cfg, table).1
+    run("".into(), doc, cfg, table).1
 }
 
 fn words(s: &str) -> Vec<&str> {
     s.split_whitespace().collect()
 }
 
-fn span(file: &str, s: &Stanza) -> SourceSpan {
-    SourceSpan::new(file, s.first_line, s.last_line.max(s.first_line))
+fn span(file: SourceFile<'_>, s: &Stanza) -> SourceSpan {
+    file.span(s.first_line, s.last_line.max(s.first_line))
 }
 
 /// An area ID as a decimal number or in the dotted form.
@@ -245,7 +251,7 @@ impl Building {
 }
 
 struct Reader<'a> {
-    file: &'a str,
+    file: SourceFile<'a>,
     table: &'a Table,
     read: BTreeSet<u32>,
 }
@@ -650,7 +656,12 @@ fn global_ipv6(i: &Interface) -> Vec<(IpAddr, u8)> {
         .collect()
 }
 
-fn run(file: &str, doc: &Document, cfg: &Config, table: &Table) -> (RouterConfig, BTreeSet<u32>) {
+fn run(
+    file: SourceFile<'_>,
+    doc: &Document,
+    cfg: &Config,
+    table: &Table,
+) -> (RouterConfig, BTreeSet<u32>) {
     let mut r = Reader {
         file,
         table,
@@ -714,7 +725,7 @@ fn run(file: &str, doc: &Document, cfg: &Config, table: &Table) -> (RouterConfig
                             Some(x) => secs.push(x),
                             None => b.process.unhandled.push((
                                 format!("{key}/ip address {} secondary", a.prefix),
-                                SourceSpan::new(file, a.lines.first, a.lines.last),
+                                file.span(a.lines.first, a.lines.last),
                             )),
                         }
                     }
@@ -819,7 +830,7 @@ mod tests {
             super::super::unread(&doc, &table, &cfg.read),
             Vec::<String>::new()
         );
-        router_config("r1", &doc, &cfg, &table)
+        router_config("r1".into(), &doc, &cfg, &table)
     }
 
     /// The OSPF config, which is the same with and without route rows.

@@ -25,6 +25,7 @@
 //! vpn` and `route-target vpn`. `advertise-all-vni` of the main process is a gap of
 //! each VRF with a `vni`.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -498,7 +499,7 @@ fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
 
 /// The route maps of `policy route-map`. A node of a rule that is not read
 /// is an unknown match term below `match` and an unknown action otherwise.
-fn route_maps(policy: &Stanza, file: &str, set: &mut PolicySet) {
+fn route_maps(policy: &Stanza, file: SourceFile<'_>, set: &mut PolicySet) {
     for map in policy
         .get("route-map")
         .map(Stanza::children)
@@ -567,7 +568,7 @@ fn route_maps(policy: &Stanza, file: &str, set: &mut PolicySet) {
 
 /// The route policies and the lists of `policy`. Each node below them goes
 /// into `read`.
-pub fn policies(root: &Stanza, file: &str, read: &mut BTreeSet<u32>) -> PolicySet {
+pub fn policies(root: &Stanza, file: SourceFile<'_>, read: &mut BTreeSet<u32>) -> PolicySet {
     let mut set = PolicySet::default();
     let Some(policy) = root.get("policy") else {
         return set;
@@ -620,7 +621,12 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
 /// Reads the BGP processes of the config with the policies and the gaps.
 /// `bgp` is the BGP config after the inheritance. Each node that the
 /// reader lowers goes into `read`.
-pub fn read(root: &Stanza, bgp: &BgpConfig, file: &str, read: &mut BTreeSet<u32>) -> DeviceBgp {
+pub fn read(
+    root: &Stanza,
+    bgp: &BgpConfig,
+    file: SourceFile<'_>,
+    read: &mut BTreeSet<u32>,
+) -> DeviceBgp {
     let mut out = DeviceBgp::default();
     let policy = policies(root, file, read);
     vni_gaps(root, file, &mut out);
@@ -788,7 +794,7 @@ fn evpn_gaps(f: &Stanza, main: bool, gaps: &mut Vec<GapLine>) {
 
 /// The gaps of the VRFs of `vrf name` with a `vni`: the `vni` node, and
 /// `advertise-all-vni` of the `l2vpn-evpn` family of the main process.
-fn vni_gaps(root: &Stanza, file: &str, out: &mut DeviceBgp) {
+fn vni_gaps(root: &Stanza, file: SourceFile<'_>, out: &mut DeviceBgp) {
     let all_vni = root.at(&[
         "protocols",
         "bgp",
@@ -829,7 +835,7 @@ fn process(
     vrf: &str,
     bgp: &BgpConfig,
     policy: &PolicySet,
-    file: &str,
+    file: SourceFile<'_>,
     read: &mut BTreeSet<u32>,
     out: &mut DeviceBgp,
 ) {
@@ -1160,7 +1166,7 @@ mod tests {
         let doc = crate::stanza::read_json(CONFIG.as_bytes()).unwrap();
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
-        let out = super::read(&doc.root, &bgp, "v1/config", &mut read);
+        let out = super::read(&doc.root, &bgp, "v1/config".into(), &mut read);
         (out, read)
     }
 
@@ -1297,7 +1303,7 @@ mod tests {
         let doc = crate::stanza::read_json(config.as_bytes()).unwrap();
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
-        super::read(&doc.root, &bgp, "v1/config", &mut read)
+        super::read(&doc.root, &bgp, "v1/config".into(), &mut read)
     }
 
     #[test]
@@ -1390,7 +1396,7 @@ mod tests {
         .unwrap();
         let mut read = BTreeSet::new();
         let bgp = super::super::bgp::read(&doc.root, &mut read);
-        let d = super::read(&doc.root, &bgp, "v1/config", &mut read);
+        let d = super::read(&doc.root, &bgp, "v1/config".into(), &mut read);
         assert_eq!(d.processes[0].options.ebgp_requires_policy, Some(false));
     }
 

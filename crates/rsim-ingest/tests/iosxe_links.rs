@@ -569,7 +569,7 @@ fn summary_of(name: &str, config: &[u8], sections: &Sections) -> Summary {
     );
     let (_, sum) = iosxe::lower(
         name,
-        &format!("{name}/config"),
+        format!("{name}/config").as_str().into(),
         &iosxe::profile(),
         &cfg,
         sections,
@@ -1083,7 +1083,7 @@ fn a_flood_copy_toward_the_trunk_is_unknown() {
     );
     let (low, _) = iosxe::lower(
         "acc1",
-        "acc1/config",
+        "acc1/config".into(),
         &iosxe::profile(),
         &cfg,
         &fixtures("acc1", "switch-"),
@@ -1560,7 +1560,7 @@ fn flood_of(config: &[u8], extra: &[(&str, &str)]) -> (Vec<String>, Vec<String>,
     );
     let (low, _) = iosxe::lower(
         "acc1",
-        "acc1/config",
+        "acc1/config".into(),
         &iosxe::profile(),
         &cfg,
         &acc1_sections(extra),

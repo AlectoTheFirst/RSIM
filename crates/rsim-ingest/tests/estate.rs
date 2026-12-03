@@ -9,7 +9,8 @@ use rsim_core::{
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::State;
 use rsim_ingest::collected::{AddressRow, Collected, LinkRow, RouteRow, SpeedRow, row_span};
-use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
+use rsim_ingest::scenario::{Layer, SourcePatch};
 
 const VYOS: &[u8] = include_bytes!("fixtures/vyos/r1-config.json");
 
@@ -70,6 +71,16 @@ fn estate_from(
     extra: Vec<RouteRow>,
     more: Vec<Input>,
 ) -> Estate {
+    assemble(inputs_from(config, change, extra, more))
+}
+
+/// The inputs with the router config `config`.
+fn inputs_from(
+    config: &[u8],
+    change: impl Fn(&str, Vec<u8>) -> Vec<u8>,
+    extra: Vec<RouteRow>,
+    more: Vec<Input>,
+) -> Vec<Input> {
     let collected = Collected {
         addresses: vec![AddressRow {
             interface: "pppoe0".into(),
@@ -122,7 +133,7 @@ fn estate_from(
         },
     ];
     inputs.extend(more);
-    assemble(inputs)
+    inputs
 }
 
 fn twin() -> Twin {
@@ -1107,5 +1118,81 @@ fn a_pve_cluster_gives_its_node_device_and_each_other_device_keeps_its_functions
     assert!(
         t.functions()
             .any(|f| f.id().as_str() == "pve-lab/node/pve1/mac")
+    );
+}
+
+/// The functions, reasons and provenance of the steps of r1 in the one
+/// branch.
+fn router_steps(a: &Answer) -> Vec<String> {
+    let branches = a.branches();
+    assert_eq!(branches.len(), 1);
+    branches[0]
+        .steps
+        .iter()
+        .filter(|s| s.function.to_string().starts_with("r1/"))
+        .map(|s| {
+            let spans: Vec<String> = s
+                .provenance
+                .iter()
+                .map(|p| format!("{}:{}-{}", p.file, p.first_line, p.last_line))
+                .collect();
+            format!("{} {} [{}]", s.function, s.reason.detail, spans.join(", "))
+        })
+        .collect()
+}
+
+#[test]
+fn a_replaced_vyos_config_changes_the_path_and_the_spans_of_its_changed_stanzas() {
+    let base = router_steps(&run(&twin(), "192.0.2.70", "192.0.2.50", 22));
+    assert!(
+        base.last()
+            .unwrap()
+            .starts_with("r1/policy denied, policy r1:firewall:zone rule GUEST-LAN/default"),
+        "{base:#?}"
+    );
+    // The candidate has the new rule 5 of GUEST-LAN after the rule 30, which
+    // moves each line after it.
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["5"] = serde_json::json!({
+        "action": "accept", "destination": {"port": "22"}, "protocol": "tcp"
+    });
+    let scenario = || {
+        let layer = Layer::Source(SourcePatch::ReplaceSection {
+            device: "r1".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text: v.to_string(),
+        });
+        let hashes =
+            BTreeMap::from([(("r1".to_string(), "config".to_string()), "base".to_string())]);
+        let inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        assemble_scenario(inputs, &BTreeMap::new(), &hashes, &[layer])
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds")
+    };
+    let steps = router_steps(&run(&scenario(), "192.0.2.70", "192.0.2.50", 22));
+    // The stanzas of the interface and of the zones are the same, so their
+    // spans have the lines of the base config.
+    let at = |steps: &[String], f: &str| {
+        steps
+            .iter()
+            .find(|s| s.starts_with(f))
+            .cloned()
+            .unwrap_or_else(|| panic!("no step {f} in {steps:#?}"))
+    };
+    for f in ["r1/in/eth0.110 ", "r1/zone-src ", "r1/pbr "] {
+        assert_eq!(at(&steps, f), at(&base, f));
+    }
+    // The new rule has the lines of the candidate config.
+    assert_eq!(
+        at(&steps, "r1/policy "),
+        "r1/policy permitted, policy r1:firewall:zone rule GUEST-LAN/5, line 58 [r1/config:145-169, r1/config:170-200, r1/config:201-221, r1/config:222-248, layer 1: replace-section r1/config:58-64]"
+    );
+    assert!(steps.len() > base.len(), "{steps:#?}");
+    assert_eq!(
+        router_steps(&run(&scenario(), "192.0.2.70", "192.0.2.50", 22)),
+        steps
     );
 }

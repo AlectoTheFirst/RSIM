@@ -7,6 +7,7 @@
 //! line is read unless the reader puts it into `Process::unhandled`.
 //! `log-adjacency-changes` is known-irrelevant.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -239,7 +240,7 @@ fn walk<'s>(
 /// Marks the read lines of each OSPF process in `read`. A read line is a
 /// handled line with no line of an entry of `Process::unhandled`.
 pub(crate) fn mark(root: &Stanza, read: &mut BTreeSet<u32>) {
-    build(root, "", read);
+    build(root, "".into(), read);
 }
 
 /// An address source of an interface whose address the config does not
@@ -495,14 +496,14 @@ struct Network {
 
 /// The reader of one process.
 struct Reader<'a> {
-    file: &'a str,
+    file: SourceFile<'a>,
     version: Version,
     unhandled: Vec<(String, SourceSpan)>,
 }
 
 impl Reader<'_> {
     fn span(&self, s: &Stanza) -> SourceSpan {
-        SourceSpan::new(self.file, s.first_line, s.last_line)
+        self.file.span(s.first_line, s.last_line)
     }
 
     fn bad(&mut self, words: String, s: &Stanza) {
@@ -674,19 +675,14 @@ fn global_ipv6(link: &Link) -> Option<(IpAddr, u8)> {
 /// The unhandled entries of the address sources of a link whose address
 /// the config does not hold, for a process of `version`. A disabled link
 /// has no entries.
-fn unheld(link: &Link, version: Version, file: &str) -> Vec<(String, SourceSpan)> {
+fn unheld(link: &Link, version: Version, file: SourceFile<'_>) -> Vec<(String, SourceSpan)> {
     if link.disabled {
         return Vec::new();
     }
     link.unheld
         .iter()
         .filter(|u| u.version == version)
-        .map(|u| {
-            (
-                u.words.clone(),
-                SourceSpan::new(file, u.first_line, u.last_line),
-            )
-        })
+        .map(|u| (u.words.clone(), file.span(u.first_line, u.last_line)))
         .collect()
 }
 
@@ -719,7 +715,7 @@ fn process(
     vrf: &str,
     s: &Stanza,
     links: &[Link],
-    file: &str,
+    file: SourceFile<'_>,
     walked: Vec<(String, u32, u32)>,
 ) -> Process {
     let mut r = Reader {
@@ -727,7 +723,7 @@ fn process(
         version,
         unhandled: walked
             .into_iter()
-            .map(|(w, f, l)| (w, SourceSpan::new(file, f, l)))
+            .map(|(w, f, l)| (w, file.span(f, l)))
             .collect(),
     };
     let router_id = s
@@ -946,7 +942,7 @@ fn process(
         default_originate,
         passive_default,
         unhandled,
-        span: SourceSpan::new(file, s.first_line, s.last_line),
+        span: file.span(s.first_line, s.last_line),
     }
 }
 
@@ -954,13 +950,13 @@ fn process(
 /// the source spans. The address, the VRF, the admin state and the default
 /// network type of each interface come from `interfaces`. The bandwidth of
 /// an interface is the `bandwidth` line of the process, else `None`.
-pub fn read(doc: &Document, file: &str) -> RouterConfig {
+pub fn read(doc: &Document, file: SourceFile<'_>) -> RouterConfig {
     build(&doc.root, file, &mut BTreeSet::new())
 }
 
 /// The OSPF config of `root`. Adds the read lines of each process to
 /// `read`.
-fn build(root: &Stanza, file: &str, read: &mut BTreeSet<u32>) -> RouterConfig {
+fn build(root: &Stanza, file: SourceFile<'_>, read: &mut BTreeSet<u32>) -> RouterConfig {
     let links = links(root);
     let tables = [process_table(Version::V2), process_table(Version::V3)];
     let mut processes_out = Vec::new();
@@ -1005,7 +1001,7 @@ mod tests {
     }
 
     fn one(json: &str) -> Process {
-        let mut cfg = read(&doc(json), FILE);
+        let mut cfg = read(&doc(json), FILE.into());
         assert_eq!(cfg.processes.len(), 1);
         cfg.processes.remove(0)
     }
@@ -1048,7 +1044,7 @@ mod tests {
         mark(&d.root, &mut read_lines);
         let cfg = super::super::read(&d);
         assert!(read_lines.is_subset(&cfg.read));
-        let procs = read(&d, FILE).processes;
+        let procs = read(&d, FILE.into()).processes;
         let tables = [process_table(Version::V2), process_table(Version::V3)];
         for ((version, _, s), p) in processes(&d.root).into_iter().zip(&procs) {
             let t = &tables[usize::from(version == Version::V3)];
@@ -1430,7 +1426,7 @@ mod tests {
                     "area": {"0": {"network": "192.0.2.0/24"}}
                   }}}}}
                 }"#),
-            FILE,
+            FILE.into(),
         );
         let names: Vec<(&str, Vec<&str>)> = cfg
             .processes
@@ -1489,7 +1485,7 @@ mod tests {
                 "ospfv3": {"interface": {"eth1": {"area": "0"}}}
               }
             }"#;
-        let cfg = read(&doc(json), FILE);
+        let cfg = read(&doc(json), FILE.into());
         for (p, words) in cfg.processes.iter().zip([
             "interfaces ethernet eth1 address dhcp",
             "interfaces ethernet eth1 address dhcpv6",
@@ -1707,7 +1703,7 @@ mod tests {
                 }}
               }
             }"#),
-            FILE,
+            FILE.into(),
         );
         assert_eq!(
             unhandled(&cfg.processes[0]),

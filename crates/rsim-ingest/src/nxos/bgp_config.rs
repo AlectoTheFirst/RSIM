@@ -25,6 +25,7 @@
 //! `address-family l2vpn evpn` stanza of a `vrf` of `router bgp` are gaps of
 //! their VRF. An `export vrf default` line is a gap of the default VRF too.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -161,7 +162,7 @@ pub fn push_entries(t: &mut Table) {
 /// action otherwise. Each line goes into `read`.
 pub fn policies(
     doc: &Document,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
 ) -> PolicySet {
@@ -748,7 +749,7 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
 pub fn read(
     doc: &Document,
     bgp: &BgpConfig,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
 ) -> DeviceBgp {
@@ -913,7 +914,7 @@ impl VrfContext {
 /// that it does not read are gaps.
 fn vrf_contexts(
     doc: &Document,
-    file: &str,
+    file: SourceFile<'_>,
     mask: &dyn Fn(&str) -> String,
     read: &mut BTreeSet<u32>,
     out: &mut DeviceBgp,
@@ -1044,7 +1045,7 @@ struct Scope<'a, 'b> {
     r: &'a Reader<'b>,
     bgp: &'a BgpConfig,
     policy: &'a PolicySet,
-    file: &'a str,
+    file: SourceFile<'a>,
 }
 
 impl Scope<'_, '_> {
@@ -1344,7 +1345,13 @@ vrf context RED
             &mut read,
             &|k| k.to_string(),
         );
-        let out = super::read(&doc, &bgp, "n1/config", &|k| k.to_string(), &mut read);
+        let out = super::read(
+            &doc,
+            &bgp,
+            "n1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         (out, read)
     }
 
@@ -1488,7 +1495,13 @@ vrf context RED
             &mut read,
             &|k| k.to_string(),
         );
-        let d = super::read(&doc, &bgp, "n1/config", &|k| k.to_string(), &mut read);
+        let d = super::read(
+            &doc,
+            &bgp,
+            "n1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         let texts: Vec<(&str, &str)> = d
             .gaps
             .iter()
@@ -1555,7 +1568,13 @@ router bgp 64500
             &mut read,
             &|k| k.to_string(),
         );
-        let d = super::read(&doc, &bgp, "n1/config", &|k| k.to_string(), &mut read);
+        let d = super::read(
+            &doc,
+            &bgp,
+            "n1/config".into(),
+            &|k| k.to_string(),
+            &mut read,
+        );
         assert!(d.gaps.is_empty(), "{:?}", d.gaps);
         let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
         let rd: AdminValue = "192.0.2.11:4".parse().unwrap();

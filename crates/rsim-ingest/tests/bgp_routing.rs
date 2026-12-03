@@ -24,7 +24,7 @@ use rsim_guard::Category;
 use rsim_ingest::bgp::Collected as Section;
 use rsim_ingest::collected::{Collected, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario, assemble_with};
-use rsim_ingest::scenario::{GUARD_MISMATCH, Layer};
+use rsim_ingest::scenario::{GUARD_MISMATCH, Layer, SourcePatch};
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/bgp/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -282,7 +282,7 @@ fn scenario_of(
     texts: &[&str],
 ) -> Result<Estate, String> {
     let layers: Vec<Layer> = texts.iter().map(|t| Layer::parse(t).unwrap()).collect();
-    assemble_scenario(inputs, sessions, &layers)
+    assemble_scenario(inputs, sessions, &BTreeMap::new(), &layers)
 }
 
 fn scenario(texts: &[&str]) -> Estate {
@@ -627,6 +627,78 @@ fn a_scenario_with_bgp_is_the_same_in_2_builds() {
         (state, lookup(s, "x3", "TenGigE0/0/0/0", "203.0.113.130"))
     };
     assert_eq!(run(), run());
+}
+
+/// The steps of the one branch of a packet to `dst` that enters `device` on
+/// `ingress`, each with its function, its reason and its provenance.
+fn steps(e: Estate, device: &str, ingress: &str, dst: &str) -> Vec<String> {
+    let t = e.builder.build().expect("the twin builds");
+    let h = Header::request(ip("198.51.100.200"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(22);
+    let q = Query::path(&t, &h)
+        .with_ingress(device, ingress)
+        .without_reply();
+    let a: Answer = Executor::new(&t).run(&q).expect("the query runs");
+    a.branches()[0]
+        .steps
+        .iter()
+        .map(|s| {
+            let spans: Vec<String> = s
+                .provenance
+                .iter()
+                .map(|p| format!("{}:{}-{}", p.file, p.first_line, p.last_line))
+                .collect();
+            format!("{} {} [{}]", s.function, s.reason.detail, spans.join(", "))
+        })
+        .collect()
+}
+
+#[test]
+fn a_replaced_iosxr_config_with_no_local_preference_moves_the_route_and_keeps_the_other_spans() {
+    // The candidate has a comment line at the top and no local preference
+    // in the policy FROM-N1, so the shorter AS path of x2 wins at x1.
+    let line = "    set local-preference 200\n";
+    let x1 = fixture("x1-config.txt");
+    assert!(x1.contains(line));
+    let candidate = format!("! candidate\n{}", x1.replace(line, ""));
+    let build = || {
+        let layer = Layer::Source(SourcePatch::ReplaceSection {
+            device: "x1".into(),
+            section: "config".into(),
+            base_blob_hash: "base".into(),
+            text: candidate.clone(),
+        });
+        let hashes =
+            BTreeMap::from([(("x1".to_string(), "config".to_string()), "base".to_string())]);
+        assemble_scenario(inputs(), &BTreeMap::new(), &hashes, &[layer])
+            .expect("the scenario builds")
+    };
+    let find = |steps: &[String], f: &str| {
+        steps
+            .iter()
+            .find(|s| s.starts_with(f))
+            .cloned()
+            .unwrap_or_else(|| panic!("no step {f} in {steps:#?}"))
+    };
+    let base = steps(assemble(inputs()), "x1", "TenGigE0/0/0/2", "203.0.113.130");
+    let now = steps(build(), "x1", "TenGigE0/0/0/2", "203.0.113.130");
+    let route = find(&now, "x1/route ");
+    assert!(
+        route.contains("via 198.51.100.6 on TenGigE0/0/0/1"),
+        "{route}"
+    );
+    assert!(
+        route.contains("layer 1: replace-section x1/config:1-1"),
+        "{route}"
+    );
+    assert!(find(&base, "x1/route ").contains("via 198.51.100.1 on TenGigE0/0/0/0"));
+    // The interface stanza is the same, so its span has the lines of the
+    // base config.
+    let ingress = find(&now, "x1/in/TenGigE0/0/0/2 ");
+    assert_eq!(ingress, find(&base, "x1/in/TenGigE0/0/0/2 "));
+    assert!(ingress.contains("[x1/config:13-15"), "{ingress}");
+    assert_eq!(steps(build(), "x1", "TenGigE0/0/0/2", "203.0.113.130"), now);
 }
 
 #[test]

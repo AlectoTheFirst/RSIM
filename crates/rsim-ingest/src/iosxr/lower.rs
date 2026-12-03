@@ -5,6 +5,7 @@
 //! and the egress of each port with a link. Gives the summary of the router
 //! for the link join too.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -256,7 +257,7 @@ pub fn interface_states(
 /// the estate. Gives the summary of the router for the estate too.
 pub fn lower(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     sections: &BTreeMap<String, (Vec<u8>, String)>,

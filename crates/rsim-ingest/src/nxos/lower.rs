@@ -1,6 +1,7 @@
 //! Lowering of an NX-OS running config and its collected state into the
 //! function instances of a switch.
 
+use crate::source::SourceFile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -53,7 +54,7 @@ pub(super) struct Vx<'a> {
 /// and notes so far.
 pub(crate) struct L<'a> {
     pub(crate) dev: &'a str,
-    file: &'a str,
+    file: SourceFile<'a>,
     profile: &'a VendorProfile,
     pub(super) cfg: &'a Config,
     pub(crate) out: Lowered,
@@ -62,7 +63,7 @@ pub(crate) struct L<'a> {
 impl<'a> L<'a> {
     pub(crate) fn new(
         dev: &'a str,
-        file: &'a str,
+        file: SourceFile<'a>,
         profile: &'a VendorProfile,
         cfg: &'a Config,
     ) -> L<'a> {
@@ -77,11 +78,12 @@ impl<'a> L<'a> {
     pub(crate) fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
-    pub(super) fn file_name(&self) -> &str {
-        self.file
+    /// The span of line 1 of the config.
+    pub(super) fn first_line(&self) -> SourceSpan {
+        self.file.span(1, 1)
     }
     pub(crate) fn span(&self, l: Lines) -> SourceSpan {
-        SourceSpan::new(self.file, l.first.max(1), l.last.max(l.first).max(1))
+        self.file.span(l.first.max(1), l.last.max(l.first).max(1))
     }
     pub(crate) fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
@@ -112,7 +114,7 @@ pub(crate) fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
 /// estate too.
 pub fn lower(
     device: &str,
-    file: &str,
+    file: SourceFile<'_>,
     profile: &VendorProfile,
     cfg: &Config,
     col: &Collected,

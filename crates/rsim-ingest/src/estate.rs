@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan};
 use rsim_engine::TwinBuilder;
-use rsim_store::{Hash, Snapshot, Store, StoreError};
+use rsim_store::{Format, Hash, Snapshot, Store, StoreError};
 use serde_json::Value;
 
 use crate::bgp::{self, SessionSections};
@@ -21,6 +21,7 @@ use crate::route_tables::RouteTables;
 use crate::scenario::{
     Adjacency, BaseVrf, DeviceScenario, Layer, Pass, SourcePatch, StateOp, is_down,
 };
+use crate::source::SourceFile;
 use crate::stanza::{Document, read_json};
 use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
@@ -211,6 +212,21 @@ impl Plan {
             _ => f,
         }
     }
+}
+
+/// The section of the config of a VyOS, NX-OS, IOS-XR or IOS-XE device.
+const CONFIG: &str = "config";
+
+/// The hash of each section in the manifest of the snapshot, in hex, by
+/// device and section.
+pub type SectionHashes = BTreeMap<(String, String), String>;
+
+/// The line map of each device with a candidate config.
+type Patches = BTreeMap<String, crate::source::LineMap>;
+
+/// The config file of a device for the spans of its lines.
+fn source<'a>(patches: &'a Patches, device: &str, file: &'a str) -> SourceFile<'a> {
+    SourceFile::patched(file, patches.get(device))
 }
 
 fn short(h: &Hash) -> String {
@@ -476,7 +492,16 @@ pub fn build_scenario(
     layers: &[Layer],
 ) -> Result<Estate, ScenarioError> {
     let (inputs, skipped, sessions) = read(store, snap)?;
-    let mut e = assemble_scenario(inputs, &sessions, layers).map_err(ScenarioError::Layer)?;
+    let hashes: SectionHashes = snap
+        .devices
+        .iter()
+        .filter_map(|(d, m)| {
+            let blob = m.section(CONFIG).and_then(|s| s.blob)?;
+            Some(((d.clone(), CONFIG.to_string()), blob.to_string()))
+        })
+        .collect();
+    let mut e =
+        assemble_scenario(inputs, &sessions, &hashes, layers).map_err(ScenarioError::Layer)?;
     e.facts = facts::of_snapshot(store, snap)?;
     for s in skipped {
         e.notes.entry("estate".into()).or_default().push(s);
@@ -529,7 +554,7 @@ pub fn assemble(inputs: Vec<Input>) -> Estate {
 /// NX-OS switch, each IOS-XR router, each IOS-XE device and each VeloCloud
 /// edge is lowered with its links.
 pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSections>) -> Estate {
-    assemble_pass(inputs, sessions, Plan::Snapshot).0
+    assemble_pass(inputs, sessions, Plan::Snapshot, &Patches::new()).0
 }
 
 /// Builds the twin of a scenario on the inputs with the BGP session
@@ -547,12 +572,18 @@ pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSect
 /// - A session layer of a BGP session and an external-route layer go to the
 ///   BGP calculation of [`crate::bgp_build::build`].
 ///
+/// - A replace-section layer puts its text in place of the config of its
+///   device. Its base hash must be the hash of the config in `hashes`. A
+///   span of a stanza that the base config has too is a span of the base
+///   config, and each other span of the config has the file of the layer.
+///
 /// Each device of a layer must be a router or a switch of a vendor of
 /// [`crate::scenario::VENDORS`], and each named interface must be in its
 /// config.
 pub fn assemble_scenario(
     inputs: Vec<Input>,
     sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<Estate, String> {
     if layers.is_empty() {
@@ -561,7 +592,69 @@ pub fn assemble_scenario(
     for l in layers {
         l.check()?;
     }
-    let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base);
+    let mut inputs = inputs;
+    let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &Patches::new());
+    let mut patches = Patches::new();
+    for (n, l) in layers.iter().enumerate() {
+        if let Layer::Source(SourcePatch::ReplaceSection {
+            device,
+            section,
+            base_blob_hash,
+            text,
+        }) = l
+        {
+            vendor_of(&base, l, device)?;
+            if section != CONFIG {
+                return Err(format!("{l}: a layer replaces only the section {CONFIG}"));
+            }
+            match hashes.get(&(device.clone(), section.clone())) {
+                Some(h) if h == base_blob_hash => {}
+                Some(_) => {
+                    return Err(format!(
+                        "{l}: the base hash of the layer is not the hash of the section"
+                    ));
+                }
+                None => return Err(format!("{l}: no hash of the section")),
+            }
+            if patches.contains_key(device) {
+                return Err(format!("{l}: 2 layers replace the section"));
+            }
+            let (config, file, json) = inputs
+                .iter_mut()
+                .find_map(|i| match i {
+                    Input::Vyos {
+                        name, config, file, ..
+                    } if name == device => Some((config, file, true)),
+                    Input::Nxos {
+                        name, config, file, ..
+                    }
+                    | Input::Iosxr {
+                        name, config, file, ..
+                    }
+                    | Input::Iosxe {
+                        name, config, file, ..
+                    } if name == device => Some((config, file, false)),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("{l}: no config of {device}"))?;
+            let format = if json { Format::Json } else { Format::Text };
+            let candidate =
+                rsim_store::canonical(format, text.as_bytes()).map_err(|e| format!("{l}: {e}"))?;
+            let read = |bytes: &[u8]| {
+                if json {
+                    read_json(bytes).map_err(|e| format!("{l}: {e}"))
+                } else {
+                    Ok(crate::stanza::read_indented(&String::from_utf8_lossy(
+                        bytes,
+                    )))
+                }
+            };
+            let map = crate::source::line_map(file, &read(config)?.root, &read(&candidate)?.root);
+            patches.insert(device.clone(), map);
+            *config = candidate;
+            *file = l.file(n + 1);
+        }
+    }
     let (downs, far) = layer_downs(&base, layers)?;
     let spans: Vec<SourceSpan> = layers
         .iter()
@@ -632,7 +725,8 @@ pub fn assemble_scenario(
             )
         })
         .collect();
-    let (mut e, missing) = assemble_pass(inputs, sessions, Plan::Scenario(Box::new(plan)));
+    let (mut e, missing) =
+        assemble_pass(inputs, sessions, Plan::Scenario(Box::new(plan)), &patches);
     if !missing.is_empty() {
         return Err(missing.join("; "));
     }
@@ -779,6 +873,7 @@ fn assemble_pass(
     inputs: Vec<Input>,
     sessions: &BTreeMap<String, SessionSections>,
     mut plan: Plan,
+    patches: &Patches,
 ) -> (Estate, Vec<String>) {
     // The interfaces of the layers that a config has.
     let mut found: BTreeSet<(String, String)> = BTreeSet::new();
@@ -884,7 +979,7 @@ fn assemble_pass(
                     plan.add_down(&name, gone);
                 }
                 let down = plan.down(&name);
-                let mut ospf_cfg = vyos::ospf_config::read(&doc, &file);
+                let mut ospf_cfg = vyos::ospf_config::read(&doc, source(patches, &name, &file));
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
@@ -927,8 +1022,12 @@ fn assemble_pass(
                 e.unread
                     .insert(name.clone(), vyos::unread(&doc, &table, &cfg.read));
                 e.vendors.insert(name.clone(), "vyos".into());
-                let bgp_dev =
-                    vyos::bgp_config::read(&doc.root, &cfg.bgp, &file, &mut BTreeSet::new());
+                let bgp_dev = vyos::bgp_config::read(
+                    &doc.root,
+                    &cfg.bgp,
+                    source(patches, &name, &file),
+                    &mut BTreeSet::new(),
+                );
                 bgp_in.insert(
                     name.clone(),
                     (
@@ -967,7 +1066,8 @@ fn assemble_pass(
                         }
                     }
                 }
-                let mut ospf_cfg = nxos::ospf_config::read(&doc, &cfg, &file);
+                let mut ospf_cfg =
+                    nxos::ospf_config::read(&doc, &cfg, source(patches, &name, &file));
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
@@ -993,7 +1093,7 @@ fn assemble_pass(
                 let bgp_dev = nxos::bgp_config::read(
                     &doc,
                     &cfg.bgp,
-                    &file,
+                    source(patches, &name, &file),
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
@@ -1040,7 +1140,7 @@ fn assemble_pass(
                         }
                     }
                 }
-                let mut ospf_cfg = iosxr::ospf_router_config(&cfg, &file);
+                let mut ospf_cfg = iosxr::ospf_router_config(&cfg, source(patches, &name, &file));
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
@@ -1066,7 +1166,7 @@ fn assemble_pass(
                 let bgp_dev = iosxr::bgp_config::read(
                     &doc,
                     &cfg.bgp,
-                    &file,
+                    source(patches, &name, &file),
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
@@ -1113,7 +1213,8 @@ fn assemble_pass(
                         }
                     }
                 }
-                let mut ospf_cfg = iosxe::router_config(&file, &doc, &cfg, &table);
+                let mut ospf_cfg =
+                    iosxe::router_config(source(patches, &name, &file), &doc, &cfg, &table);
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
@@ -1143,7 +1244,7 @@ fn assemble_pass(
                 let bgp_dev = iosxe::bgp_config::read(
                     &doc,
                     &cfg.bgp,
-                    &file,
+                    source(patches, &name, &file),
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
@@ -1254,7 +1355,13 @@ fn assemble_pass(
         if let Some(r) = routers.get(&device) {
             igp_fibs.insert(
                 device.clone(),
-                vyos::lower::igp_tables(&device, &r.file, &vyos::profile(), &r.cfg, &r.col),
+                vyos::lower::igp_tables(
+                    &device,
+                    source(patches, &device, &r.file),
+                    &vyos::profile(),
+                    &r.cfg,
+                    &r.col,
+                ),
             );
         }
         bgp_devices.insert(
@@ -1298,7 +1405,7 @@ fn assemble_pass(
     for (d, (cfg, col, file, sections)) in &switches {
         let (low, sum) = nxos::lower(
             d,
-            file,
+            source(patches, d, file),
             &nx_profile,
             cfg,
             col,
@@ -1319,7 +1426,14 @@ fn assemble_pass(
             ospf: ios_ospf.get(d).cloned(),
             ..Default::default()
         };
-        let (low, sum) = iosxr::lower(d, file, &xr_profile, cfg, sections, &ext);
+        let (low, sum) = iosxr::lower(
+            d,
+            source(patches, d, file),
+            &xr_profile,
+            cfg,
+            sections,
+            &ext,
+        );
         igp_fibs.insert(d.clone(), low.igp);
         summaries.insert(d.clone(), sum);
     }
@@ -1331,7 +1445,14 @@ fn assemble_pass(
             ospf: ios_ospf.get(d).cloned(),
             ..Default::default()
         };
-        let (low, sum) = iosxe::lower(d, file, &xe_profile, cfg, sections, &ext);
+        let (low, sum) = iosxe::lower(
+            d,
+            source(patches, d, file),
+            &xe_profile,
+            cfg,
+            sections,
+            &ext,
+        );
         igp_fibs.insert(d.clone(), low.igp);
         summaries.insert(d.clone(), sum);
     }
@@ -1404,7 +1525,10 @@ fn assemble_pass(
     // The VyOS routers give their summaries too: the ports that can end a
     // link.
     for (d, r) in &routers {
-        summaries.insert(d.clone(), vyos::link_summary(d, &r.file, &r.cfg, &r.col));
+        summaries.insert(
+            d.clone(),
+            vyos::link_summary(d, source(patches, d, &r.file), &r.cfg, &r.col),
+        );
     }
     // The MACs of the collected devices: the interfaces of the routers and
     // of the switches, and the UniFi devices. None of them is an endpoint.
@@ -1535,6 +1659,7 @@ fn assemble_pass(
         summaries: &mut summaries,
         hidden: &bgp_hidden,
         unread: &e.unread,
+        patches,
     };
     for (d, r) in &routers {
         let i = r.cfg.interfaces.iter().map(|i| {
@@ -1669,6 +1794,7 @@ fn assemble_pass(
                 &xe,
                 &ios_ospf,
                 &ospf_in,
+                patches,
             );
             last = crate::bgp_build::build(&bgp_devices, &e.bgp, state, scenario.as_ref());
             last.installed.clone()
@@ -1705,6 +1831,7 @@ fn assemble_pass(
                     &xe,
                     &ios_ospf,
                     &ospf_in,
+                    patches,
                 );
                 last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled, scenario.as_ref());
                 mark_oscillating(&mut last, &bgp_devices, &ospf_in, &oscillating, &why);
@@ -1739,6 +1866,7 @@ fn assemble_pass(
                     &xe,
                     &ios_ospf,
                     &ospf_in,
+                    patches,
                 );
                 last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled, scenario.as_ref());
                 mark_oscillating(&mut last, &bgp_devices, &ospf_in, &oscillating, &why);
@@ -1925,7 +2053,7 @@ fn assemble_pass(
         let bgp_routes = bgp_vrfs.remove(device).unwrap_or_default();
         let low = vyos::lower_in(
             device,
-            &r.file,
+            source(patches, device, &r.file),
             &profile,
             &r.cfg,
             &col,
@@ -1955,7 +2083,15 @@ fn assemble_pass(
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        let (low, _) = nxos::lower(device, file, &nx_profile, cfg, col, sections, &ext);
+        let (low, _) = nxos::lower(
+            device,
+            source(patches, device, file),
+            &nx_profile,
+            cfg,
+            col,
+            sections,
+            &ext,
+        );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
         if !low.guard.is_empty() {
             e.guard.insert(device.clone(), low.guard);
@@ -1984,7 +2120,14 @@ fn assemble_pass(
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        let (low, _) = iosxr::lower(device, file, &xr_profile, cfg, sections, &ext);
+        let (low, _) = iosxr::lower(
+            device,
+            source(patches, device, file),
+            &xr_profile,
+            cfg,
+            sections,
+            &ext,
+        );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
         if !low.guard.is_empty() {
             e.guard.insert(device.clone(), low.guard);
@@ -2007,7 +2150,14 @@ fn assemble_pass(
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        let (low, _) = iosxe::lower(device, file, &xe_profile, cfg, sections, &ext);
+        let (low, _) = iosxe::lower(
+            device,
+            source(patches, device, file),
+            &xe_profile,
+            cfg,
+            sections,
+            &ext,
+        );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
         if !low.guard.is_empty() {
             e.guard.insert(device.clone(), low.guard);
@@ -2417,6 +2567,7 @@ fn bgp_igp(
     xe: &BTreeMap<String, (iosxe::Config, String, Sections)>,
     ios_ospf: &BTreeMap<String, crate::ospf::DeviceOspf>,
     ospf_in: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
+    patches: &Patches,
 ) {
     for (device, x) in bgp_devices.iter_mut() {
         let ext = || crate::links::External {
@@ -2425,18 +2576,46 @@ fn bgp_igp(
         };
         let (fibs, ospf) = if let Some(r) = routers.get(device) {
             (
-                vyos::lower::igp_tables(device, &r.file, &vyos::profile(), &r.cfg, &r.col),
+                vyos::lower::igp_tables(
+                    device,
+                    source(patches, device, &r.file),
+                    &vyos::profile(),
+                    &r.cfg,
+                    &r.col,
+                ),
                 r.col.ospf.as_ref(),
             )
         } else if let Some((cfg, col, file, sections)) = switches.get(device) {
             let ext = crate::links::External::default();
-            let (low, _) = nxos::lower(device, file, &nxos::profile(), cfg, col, sections, &ext);
+            let (low, _) = nxos::lower(
+                device,
+                source(patches, device, file),
+                &nxos::profile(),
+                cfg,
+                col,
+                sections,
+                &ext,
+            );
             (low.igp, col.ospf.as_ref())
         } else if let Some((cfg, file, sections)) = xr.get(device) {
-            let (low, _) = iosxr::lower(device, file, &iosxr::profile(), cfg, sections, &ext());
+            let (low, _) = iosxr::lower(
+                device,
+                source(patches, device, file),
+                &iosxr::profile(),
+                cfg,
+                sections,
+                &ext(),
+            );
             (low.igp, ios_ospf.get(device))
         } else if let Some((cfg, file, sections)) = xe.get(device) {
-            let (low, _) = iosxe::lower(device, file, &iosxe::profile(), cfg, sections, &ext());
+            let (low, _) = iosxe::lower(
+                device,
+                source(patches, device, file),
+                &iosxe::profile(),
+                cfg,
+                sections,
+                &ext(),
+            );
             (low.igp, ios_ospf.get(device))
         } else {
             (Vec::new(), None)
@@ -2675,6 +2854,7 @@ struct Peers<'a> {
     /// not handled.
     hidden: &'a BTreeMap<String, bool>,
     unread: &'a BTreeMap<String, Vec<String>>,
+    patches: &'a Patches,
 }
 
 impl Peers<'_> {
@@ -2688,7 +2868,13 @@ impl Peers<'_> {
     ) {
         let none = SessionSections::new();
         let s = bgp::read(vendor, self.sessions.get(device).unwrap_or(&none));
-        let mut facts = crate::bgp_peers::facts(device, file, cfg, &s, &interfaces);
+        let mut facts = crate::bgp_peers::facts(
+            device,
+            source(self.patches, device, file),
+            cfg,
+            &s,
+            &interfaces,
+        );
         let sum = self.summaries.entry(device.to_string()).or_default();
         let routes = std::mem::take(&mut sum.routes);
         crate::bgp_peers::lookup_sources(&mut facts, &routes, &interfaces);
@@ -2811,7 +2997,13 @@ mod layer_tests {
     type Ends<'a> = &'a [(&'a str, &'a str)];
 
     fn estate(links: &[((&str, &str), Ends)]) -> Estate {
-        let mut e = assemble_pass(Vec::new(), &BTreeMap::new(), Plan::Snapshot).0;
+        let mut e = assemble_pass(
+            Vec::new(),
+            &BTreeMap::new(),
+            Plan::Snapshot,
+            &Patches::new(),
+        )
+        .0;
         for ((d, p), ends) in links {
             e.links
                 .insert(end(d, p), ends.iter().map(|(a, b)| end(a, b)).collect());
