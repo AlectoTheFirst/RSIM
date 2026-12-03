@@ -82,6 +82,16 @@ impl Port {
     }
 }
 
+impl Port {
+    /// True if only the STP state keeps the port from forwarding.
+    pub fn blocked(&self) -> bool {
+        self.up
+            && self.enabled
+            && self.forward != Forward::Disabled
+            && self.stp_state.as_deref().is_some_and(|s| s != "forwarding")
+    }
+}
+
 /// The kind of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DeviceKind {

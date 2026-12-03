@@ -57,6 +57,7 @@ Complete:
 - the unnamed scenario of a snapshot with the layer `link-down`, and the option `--down` of `rsim-cli`, the argument `down` of `rsim-mcp` and the query parameter `down` of `rsim-api`
 - part W1: the 3 planes of a layer, the OSPF and BGP calculation of a scenario, the layers `device-down`, `session-down`, `session-up` and `external-route`, and the layer `replace-section` on VyOS, NX-OS, IOS-XR and IOS-XE
 - part W2: the layers `merge-snippet` and `patch-stanza` on VyOS, NX-OS, IOS-XR and IOS-XE with the stack of the source layers of a device, the preview of each source layer with its impact domains, the layer `link-override` with the MTU, and the filter check of the BGP sessions, the OSPFv2 adjacencies and BFD. The layer `ha-active` is refused, because the twin holds no HA pair.
+- rule S4 of the spanning tree: in a scenario, a port that does not forward gives `Unknown` in the VLANs of a port that a layer takes down
 
 `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` take only the layer `link-down`.
 

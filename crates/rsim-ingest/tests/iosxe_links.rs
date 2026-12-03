@@ -13,9 +13,10 @@ use rsim_core::{TriePrefixTable, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_functions::{HostMac, HostResolution, Meta};
 use rsim_ingest::collected::Collected;
-use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
 use rsim_ingest::links::{PortVlans, Summary};
 use rsim_ingest::route_tables::RouteTables;
+use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};
 use rsim_ingest::{iosxe, iosxr};
 
 type Sections = BTreeMap<String, (Vec<u8>, String)>;
@@ -1669,6 +1670,162 @@ fn the_spanning_tree_gives_the_flood_copy_of_each_forwarding_port() {
     assert!(
         !contains(&next, "acc1/port/GigabitEthernet1/0/2/out"),
         "{next:?}"
+    );
+}
+
+/// The config and the spanning tree section of acc1 with the trunk
+/// GigabitEthernet1/0/20 of the VLANs 10, 20 and 100, which does not forward
+/// in each of them.
+fn second_trunk() -> (Vec<u8>, String) {
+    let config = String::from_utf8(acc1_clean()).unwrap().replace(
+        "interface GigabitEthernet1/0/3\n",
+        "interface GigabitEthernet1/0/20\n switchport trunk allowed vlan 10,20,100\n switchport mode trunk\n!\ninterface GigabitEthernet1/0/3\n",
+    );
+    let row = "Gi1/0/20            Altn BLK 4         128.20   P2p\n";
+    let po1 = "Po1                 Root FWD 3         128.25   P2p\n";
+    let stp = format!(
+        "{}\nVLAN0100\n  Spanning tree enabled protocol rstp\nInterface           Role Sts Cost      Prio.Nbr Type\n------------------- ---- --- --------- -------- --------------------------------\n{row}",
+        ACC1_STP.replace(po1, &format!("{po1}{row}"))
+    );
+    (config.into_bytes(), stp)
+}
+
+/// The campus with the second trunk of acc1 and the layers `layers`.
+fn ring(layers: &[&str]) -> Estate {
+    let (config, stp) = second_trunk();
+    // The MAC table has no row of the host, so the twin places no endpoint.
+    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
+    let inputs = vec![
+        xe(
+            "acc1",
+            &config,
+            acc1_sections(&[("mac_table", &macs), ("spanning_tree", &stp)]),
+        ),
+        dist1(),
+    ];
+    let layers: Vec<Layer> = layers.iter().map(|t| Layer::parse(t).unwrap()).collect();
+    assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds")
+}
+
+/// The flood copies of a frame of the host on GigabitEthernet1/0/2 of acc1
+/// to a MAC that the MAC table does not have: the port, the verdict, the
+/// reason of the last step and the files of its provenance.
+fn flood_copies(e: Estate) -> BTreeMap<String, (VerdictKind, String, Vec<String>)> {
+    let t = with_host_to(e, "00:00:5e:00:53:99");
+    let a = query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    );
+    let mut out = BTreeMap::new();
+    for b in a.branches() {
+        let copy = b
+            .steps
+            .iter()
+            .find(|s| s.function.to_string() == "acc1/flood")
+            .expect("a flood step");
+        let port = copy
+            .reason
+            .detail
+            .strip_prefix("flood copy to port ")
+            .and_then(|r| r.split(',').next())
+            .expect("a port");
+        let last = b.steps.last().unwrap();
+        out.insert(
+            port.to_string(),
+            (
+                b.verdict.kind(),
+                last.reason.detail.clone(),
+                last.provenance.iter().map(|p| p.file.to_string()).collect(),
+            ),
+        );
+    }
+    out
+}
+
+#[test]
+fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlans_of_the_downed_port() {
+    let trunk = "GigabitEthernet1/0/20";
+    // In the base, the trunk gets no copy.
+    let base = flood_copies(ring(&[]));
+    assert!(!base.contains_key(trunk), "{base:#?}");
+    // Port-channel1 has the VLANs 10, 20 and 99. The trunk blocks in the
+    // VLANs 10, 20 and 100.
+    let down = flood_copies(ring(&["link-down acc1:Port-channel1"]));
+    let (verdict, reason, files) = &down[trunk];
+    assert_eq!(*verdict, VerdictKind::Unknown);
+    assert!(
+        reason.contains(&format!("{trunk}: {STP_AFTER_LINK_DOWN} in VLAN 10, 20,")),
+        "{reason}"
+    );
+    let files: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    assert_eq!(
+        files,
+        BTreeSet::from([
+            "acc1/spanning_tree",
+            "layer 1: link-down acc1:Port-channel1"
+        ])
+    );
+    // The ports that forward keep their copies.
+    for port in ["GigabitEthernet1/0/1", "svi/Vlan10"] {
+        assert_eq!(down[port], base[port], "{port}");
+    }
+    // A member port has the VLANs of its port channel.
+    let member = flood_copies(ring(&["link-down acc1:GigabitEthernet1/0/47"]));
+    assert_eq!(member[trunk].1, *reason);
+    // An edge port is not a port toward another bridge.
+    let edge = flood_copies(ring(&["link-down acc1:GigabitEthernet1/0/1"]));
+    assert!(!edge.contains_key(trunk), "{edge:#?}");
+    // A routed port has no VLAN.
+    let routed = flood_copies(ring(&["link-down acc1:GigabitEthernet0/0"]));
+    assert_eq!(routed, base);
+}
+
+#[test]
+fn a_source_layer_of_the_layer_2_topology_makes_a_blocked_port_unknown_in_each_vlan() {
+    let (config, stp) = second_trunk();
+    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
+    let inputs = vec![
+        xe(
+            "acc1",
+            &config,
+            acc1_sections(&[("mac_table", &macs), ("spanning_tree", &stp)]),
+        ),
+        dist1(),
+    ];
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: "interface GigabitEthernet1/0/1\n shutdown\n".into(),
+    });
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer])
+        .expect("the scenario builds");
+    let copies = flood_copies(e);
+    let (verdict, reason, _) = &copies["GigabitEthernet1/0/20"];
+    assert_eq!(*verdict, VerdictKind::Unknown);
+    assert!(
+        reason.contains(&format!("{STP_AFTER_LINK_DOWN} in VLAN 10, 20, 100,")),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_frame_to_a_mac_on_a_downed_port_is_unknown() {
+    let t = with_host(ring(&["link-down acc1:Port-channel1"]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(&steps, "no egress function of port Port-channel1"),
+        "{steps:#?}"
     );
 }
 
