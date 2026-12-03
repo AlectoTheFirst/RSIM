@@ -372,6 +372,14 @@ impl Db {
 
     /// The whole inventory at one version, read in one transaction. It
     /// gives no secret.
+    /// Reads the current inventory version.
+    pub async fn version(&self) -> Result<u64> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        check_schema(client).await?;
+        read_version(client).await
+    }
+
     pub async fn load(&self) -> Result<Inventory> {
         Ok(self.read(false).await?.0)
     }
@@ -510,6 +518,8 @@ impl Db {
             )
             .await?;
         }
+        tx.batch_execute(&format!("NOTIFY {COLLECT_CHANNEL}"))
+            .await?;
         tx.commit().await?;
         Ok(next as u64)
     }

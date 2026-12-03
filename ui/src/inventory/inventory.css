@@ -140,6 +140,7 @@
   justify-self: stretch;
   display: flex;
   justify-content: flex-end;
+  gap: var(--button-gap);
   padding-left: var(--button-gap);
   background: inherit;
 }
@@ -232,6 +233,16 @@
   display: flex;
   flex-direction: column;
   gap: var(--button-pad);
+}
+
+.inv-toggle {
+  align-self: flex-start;
+  padding: 0;
+  height: auto;
+  color: var(--ink-muted);
+  font-family: var(--label-family);
+  font-size: var(--label-size);
+  font-weight: var(--weight-control);
 }
 
 .inv-setting {

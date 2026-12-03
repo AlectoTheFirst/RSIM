@@ -546,6 +546,8 @@ export interface SettingField {
   notVendors?: readonly string[];
   /** True for a setting that the collector does not read. */
   unread?: boolean;
+  /** True for a tuning setting shown under the advanced toggle. */
+  advanced?: boolean;
 }
 
 /** The largest number that the inventory database stores. */
@@ -557,25 +559,25 @@ export const SETTING_FIELDS: readonly SettingField[] = [
   { key: "route", label: "route", kind: "route", fallback: "direct", transport: null },
   { key: "ssh_algorithms", label: "SSH algorithms", kind: "choice", choices: ["modern", "legacy"], fallback: "modern", transport: "ssh" },
   { key: "ssh_mode", label: "SSH mode", kind: "choice", choices: ["exec", "shell", "connection"], fallback: "exec", transport: "ssh" },
-  { key: "ssh_channels", label: "SSH channels", kind: "number", min: 1, max: I32_MAX, fallback: "1", transport: "ssh", vendors: ["nxos", "iosxr", "iosxe"] },
-  { key: "nxos_json", label: "NX-OS JSON", kind: "choice", choices: ["plain", "native"], fallback: "plain", transport: "ssh", vendors: ["nxos"] },
+  { key: "ssh_channels", label: "SSH channels", kind: "number", min: 1, max: I32_MAX, fallback: "1", transport: "ssh", vendors: ["nxos", "iosxr", "iosxe"], advanced: true },
+  { key: "nxos_json", label: "NX-OS JSON", kind: "choice", choices: ["plain", "native"], fallback: "plain", transport: "ssh", vendors: ["nxos"], advanced: true },
   { key: "tls_trust", label: "TLS trust", kind: "choice", choices: ["pin", "ca", "public", "none"], fallback: "pin", vendorFallback: { velocloud: "public", equinix: "public" }, transport: "https" },
   { key: "tls_ca_file", label: "TLS CA file", kind: "text", fallback: "none", transport: "https" },
-  { key: "capture_bgp", label: "BGP sections", kind: "choice", choices: ["off", "sessions", "all"], fallback: "sessions", transport: null },
+  { key: "capture_bgp", label: "BGP sections", kind: "choice", choices: ["off", "sessions", "all"], fallback: "sessions", transport: "ssh" },
   { key: "collection", label: "collection", kind: "choice", choices: ["auto", "manual"], fallback: "auto", transport: null },
   { key: "interval_seconds", label: "interval", kind: "number", min: 60, max: 86400, unit: "s", fallback: "60", vendorFallback: { equinix: "900" }, transport: null },
-  { key: "timeout_seconds", label: "device time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "45", vendorFallback: { equinix: "900" }, transport: null },
-  { key: "section_timeout_seconds", label: "section time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "20", transport: null, notVendors: ["equinix"] },
-  { key: "request_timeout_seconds", label: "request time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "60", transport: "https" },
-  { key: "paged_section_timeout_seconds", label: "paged section time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "300", transport: "https", vendors: ["equinix"] },
-  { key: "retries", label: "retries", kind: "number", min: 0, max: 10, fallback: "0", transport: "https", vendors: ["velocloud", "equinix"] },
+  { key: "timeout_seconds", label: "device time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "45", vendorFallback: { equinix: "900" }, transport: null, advanced: true },
+  { key: "section_timeout_seconds", label: "section time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "20", transport: null, notVendors: ["equinix"], advanced: true },
+  { key: "request_timeout_seconds", label: "request time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "60", transport: "https", advanced: true },
+  { key: "paged_section_timeout_seconds", label: "paged section time limit", kind: "number", min: 1, max: 86400, unit: "s", fallback: "300", transport: "https", vendors: ["equinix"], advanced: true },
+  { key: "retries", label: "retries", kind: "number", min: 0, max: 10, fallback: "0", transport: "https", vendors: ["velocloud", "equinix"], advanced: true },
   { key: "ha", label: "HA", kind: "choice", choices: ["none", "all", "one"], fallback: "none", transport: null, unread: true },
   { key: "orchestrator_release", label: "orchestrator release", kind: "text", fallback: "none", transport: "https", vendors: ["velocloud"] },
   { key: "api_base", label: "API base path", kind: "text", fallback: "/api/sdwan/v2", transport: "https", vendors: ["velocloud"] },
-  { key: "concurrency", label: "concurrency", kind: "number", min: 1, max: 16, fallback: "4", transport: "https", vendors: ["velocloud"] },
-  { key: "refresh_seconds", label: "module refresh", kind: "number", min: 0, max: 86400, unit: "s", fallback: "1800", transport: "https", vendors: ["velocloud"] },
+  { key: "concurrency", label: "concurrency", kind: "number", min: 1, max: 16, fallback: "4", transport: "https", vendors: ["velocloud"], advanced: true },
+  { key: "refresh_seconds", label: "module refresh", kind: "number", min: 0, max: 86400, unit: "s", fallback: "1800", transport: "https", vendors: ["velocloud"], advanced: true },
   { key: "network_edge", label: "Network Edge", kind: "choice", choices: ["off", "on"], fallback: "off", transport: "https", vendors: ["equinix"] },
-  { key: "page_size", label: "page size", kind: "number", min: 1, max: 1000, fallback: "100", transport: "https", vendors: ["equinix"] },
+  { key: "page_size", label: "page size", kind: "number", min: 1, max: 1000, fallback: "100", transport: "https", vendors: ["equinix"], advanced: true },
 ];
 
 /** The text of the default of a setting for a vendor. */
@@ -613,6 +615,60 @@ export function usedSetting(f: SettingField, vendors: Vendors | null, vendor: st
   if (f.transport !== null && f.transport !== t) return false;
   if (f.notVendors?.includes(vendor)) return false;
   return !f.vendors || f.vendors.includes(vendor);
+}
+
+/** Whether a vendor uses the device `console_site` field. */
+export function usesConsoleSite(vendor: string): boolean {
+  return vendor === "unifi" || vendor === "velocloud";
+}
+
+/** The label of the `console_site` field for a vendor. */
+export function consoleSiteLabel(vendor: string): string {
+  if (vendor === "unifi") return "UniFi site";
+  if (vendor === "velocloud") return "enterprise ID";
+  return "console site";
+}
+
+/** Credentials compatible with a group or device of `vendor`; excludes proxy URL credentials. */
+export function compatibleCredentials(credentials: readonly Credential[], vendors: Vendors | null, vendor: string): Credential[] {
+  const t = transportOf(vendors, vendor);
+  return credentials.filter((c) => {
+    if (c.source === "env-url") return false;
+    if (c.source !== "managed" || t === null) return true;
+    if (t === "ssh") return c.kind === "password" || c.kind === "ssh-key";
+    if (vendor === "velocloud" || vendor === "pve") return c.kind === "api-key";
+    if (vendor === "equinix") return c.kind === "password";
+    return c.kind === "password" || c.kind === "api-key";
+  });
+}
+
+/** Whether a setting is shown given the current draft and group values. */
+export function visibleSetting(
+  f: SettingField,
+  vendors: Vendors | null,
+  vendor: string,
+  draft: Draft,
+  group: Settings | null,
+  defaults: SettingDefaults = {},
+): boolean {
+  if (!usedSetting(f, vendors, vendor)) return false;
+  if ((draft[f.key] ?? "").trim() !== "") return true;
+  if (f.key === "tls_ca_file") {
+    const trustField = SETTING_FIELDS.find((x) => x.key === "tls_trust")!;
+    const eff = (draft.tls_trust ?? "").trim() || inherited(trustField, group, defaults, vendor).text;
+    return eff === "ca";
+  }
+  if (f.key === "interval_seconds") {
+    const colField = SETTING_FIELDS.find((x) => x.key === "collection")!;
+    const eff = (draft.collection ?? "").trim() || inherited(colField, group, defaults, vendor).text;
+    return eff !== "manual";
+  }
+  return true;
+}
+
+/** The text of the empty (inherited) option in a setting select. */
+export function inheritedChoiceText(from: "group" | "default", text: string): string {
+  return from === "group" ? `inherit (${text})` : `default (${text})`;
 }
 
 /** The default value of a setting as text, by setting. */

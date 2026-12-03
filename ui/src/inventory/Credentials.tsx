@@ -132,21 +132,29 @@ function CredentialRow(props: { inv: Inventory; c: Credential; keyPresent: boole
         </>
       )}
       <span class="group">
-        <button
-          type="button"
-          aria-pressed={props.editing}
-          onClick={() => {
-            if (props.editing) save();
-            else {
-              setF(credentialFields(c));
-              props.onEdit(true);
-            }
-          }}
-          onKeyDown={(e) => props.editing && e.key === "Escape" && cancel()}
-        >
-          Edit
-        </button>
-        <DeleteButton name={c.name} onDelete={() => props.write(() => deleteCredential(c.name))} />
+        {props.editing ? (
+          <>
+            <button type="button" class="primary" onClick={save}>
+              Save
+            </button>
+            <button type="button" onClick={cancel}>
+              Cancel
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                setF(credentialFields(c));
+                props.onEdit(true);
+              }}
+            >
+              Edit
+            </button>
+            <DeleteButton name={c.name} onDelete={() => props.write(() => deleteCredential(c.name))} />
+          </>
+        )}
       </span>
     </div>
   );
@@ -183,9 +191,11 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
       head={key && !keyPresent ? <HatchMark title="rsim-api has no RSIM_SECRET_KEY">no secret key</HatchMark> : undefined}
       flush
       foot={
-        <button type="button" aria-pressed={props.adding} onClick={() => (props.adding ? add() : props.onAdding())}>
-          Add credential
-        </button>
+        !props.adding ? (
+          <button type="button" onClick={props.onAdding}>
+            Add credential
+          </button>
+        ) : undefined
       }
     >
       <div class="inv-table cred" role="table" aria-label="Credentials">
@@ -208,7 +218,20 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
               <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
             </span>
             <CredentialEdit f={f} keyPresent={keyPresent} onChange={(x) => setF({ ...f, ...x })} keys={keys} />
-            <span />
+            <span class="group">
+              <button type="button" class="primary" onClick={add}>
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setF(empty());
+                  props.onClose();
+                }}
+              >
+                Cancel
+              </button>
+            </span>
           </div>
         ) : null}
       </div>

@@ -15,6 +15,7 @@ import {
   type Problem,
   type SettingDefaults,
   type Vendors,
+  consoleSiteLabel,
   deviceBody,
   deviceDraft,
   groupBody,
@@ -22,6 +23,7 @@ import {
   newDeviceBody,
   newGroupBody,
   sameRecord,
+  usesConsoleSite,
 } from "./model";
 import { DeleteButton, type Refuse, type Write, problemOf, useDraft } from "./parts";
 import { type FieldHandlers, PickField, SettingsEditor, TextField } from "./SettingsEditor";
@@ -146,7 +148,7 @@ export function DevicePanel(props: {
         <PickField id={id} k="group" label="device group" draft={draft} h={h} options={inv.groups.map((g) => ({ value: g.name, text: g.name }))} />
         <TextField id={id} k="site" label="site" draft={draft} h={h} />
         <TextField id={id} k="location" label="location" draft={draft} h={h} mono={false} />
-        <TextField id={id} k="console_site" label="console site" draft={draft} h={h} />
+        {usesConsoleSite(vendor) || stored.console_site ? <TextField id={id} k="console_site" label={consoleSiteLabel(vendor)} draft={draft} h={h} /> : null}
       </div>
       <div class="inv-part">
         <span class="t-section">Asset facts</span>
@@ -156,7 +158,6 @@ export function DevicePanel(props: {
         </div>
       </div>
       <div class="inv-part">
-        <span class="t-section">Settings</span>
         <SettingsEditor id={id} inv={inv} draft={draft} group={group?.settings ?? null} defaults={props.defaults} own="device" vendor={vendor} vendors={props.vendors} h={h} />
       </div>
     </Panel>
@@ -226,16 +227,18 @@ export function NewDevicePanel(props: {
   vendors: Vendors | null;
   defaults: SettingDefaults;
   name?: string;
+  group?: string;
   onAdd: (f: DeviceFields, draft: Draft) => Promise<boolean>;
   onClose: () => void;
   returnFocus?: Focus;
 }) {
-  const [f, setF] = useState<DeviceFields & Draft>({ name: props.name ?? "", address: "", group: props.inv.groups[0]?.name ?? "", site: "", location: "" });
+  const [f, setF] = useState<DeviceFields & Draft>({ name: props.name ?? "", address: "", group: props.group ?? props.inv.groups[0]?.name ?? "", site: "", location: "" });
   const [draft, setDraft] = useState<Draft>({});
   const add = () => void props.onAdd(f, draft).then((ok) => ok && props.onClose());
   const record = panelHandlers((k, v) => setF((x) => ({ ...x, [k]: v })), add, () => {});
   const settings = panelHandlers((k, v) => setDraft((x) => ({ ...x, [k]: v })), add, () => {});
   const group = props.inv.groups.find((g) => g.name === f.group) ?? null;
+  const vendor = group?.vendor ?? "";
   return (
     <Panel
       title="New device"
@@ -259,11 +262,10 @@ export function NewDevicePanel(props: {
         <PickField id="new-device" k="group" label="device group" draft={f} h={record} options={props.inv.groups.map((g) => ({ value: g.name, text: g.name }))} />
         <TextField id="new-device" k="site" label="site" draft={f} h={record} />
         <TextField id="new-device" k="location" label="location" draft={f} h={record} mono={false} />
-        <TextField id="new-device" k="console_site" label="console site" draft={draft} h={settings} />
+        {usesConsoleSite(vendor) ? <TextField id="new-device" k="console_site" label={consoleSiteLabel(vendor)} draft={draft} h={settings} /> : null}
       </div>
       <div class="inv-part">
-        <span class="t-section">Settings</span>
-        <SettingsEditor id="new-device" inv={props.inv} draft={draft} group={group?.settings ?? null} defaults={props.defaults} own="device" vendor={group?.vendor ?? ""} vendors={props.vendors} h={settings} />
+        <SettingsEditor id="new-device" inv={props.inv} draft={draft} group={group?.settings ?? null} defaults={props.defaults} own="device" vendor={vendor} vendors={props.vendors} h={settings} />
       </div>
     </Panel>
   );
@@ -278,11 +280,14 @@ export function NewGroupPanel(props: {
   onClose: () => void;
   returnFocus?: Focus;
 }) {
-  const [f, setF] = useState<GroupFields & Draft>({ name: "", vendor: "", credential: "", route: "" });
+  const known = props.vendors?.vendors.map((v) => v.vendor) ?? [];
+  const [f, setF] = useState<GroupFields & Draft>({ name: "", vendor: known[0] ?? "", credential: "", route: "" });
+  const [customVendor, setCustomVendor] = useState(false);
   const [draft, setDraft] = useState<Draft>({});
   const add = () => void props.onAdd(f, draft).then((ok) => ok && props.onClose());
   const record = panelHandlers((k, v) => setF((x) => ({ ...x, [k]: v })), add, () => {});
   const settings = panelHandlers((k, v) => setDraft((x) => ({ ...x, [k]: v })), add, () => {});
+  const vendor = f.vendor.trim();
   return (
     <Panel
       title="New device group"
@@ -302,15 +307,41 @@ export function NewGroupPanel(props: {
     >
       <div class="inv-fields">
         <TextField id="new-group" k="name" label="name" draft={f} h={record} autoFocus />
-        <TextField id="new-group" k="vendor" label="vendor" draft={f} h={record} list={VENDOR_LIST} />
-        <PickField id="new-group" k="credential" label="credential" draft={f} h={record} options={[{ value: "", text: "none" }, ...props.inv.credentials.map((c) => ({ value: c.name, text: c.name }))]} />
-        <PickField id="new-group" k="route" label="route" draft={f} h={record} options={[{ value: "", text: "direct" }, ...props.inv.routes.map((x) => ({ value: x.name, text: x.name }))]} />
+        {known.length && !customVendor ? (
+          <label class="inv-field" for="new-group-vendor">
+            <span class="t-label muted">vendor</span>
+            <select
+              id="new-group-vendor"
+              class="t-value"
+              value={f.vendor}
+              onChange={(e) => {
+                const v = e.currentTarget.value;
+                if (v === "__other__") {
+                  setCustomVendor(true);
+                  setF((x) => ({ ...x, vendor: "" }));
+                } else {
+                  setF((x) => ({ ...x, vendor: v }));
+                }
+              }}
+              onKeyDown={record.keys("vendor")}
+            >
+              {known.map((v) => (
+                <option value={v}>{v}</option>
+              ))}
+              <option value="__other__">other</option>
+            </select>
+          </label>
+        ) : (
+          <TextField id="new-group" k="vendor" label="vendor" draft={f} h={record} list={VENDOR_LIST} />
+        )}
         <TextField id="new-group" k="description" label="description" draft={draft} h={settings} mono={false} />
       </div>
-      <div class="inv-part">
-        <span class="t-section">Settings</span>
-        <SettingsEditor id="new-group" inv={props.inv} draft={draft} group={null} defaults={props.defaults} own="group" vendor={f.vendor.trim()} vendors={props.vendors} omit={["credential", "route"]} h={settings} />
-      </div>
+      {vendor ? (
+        <div class="inv-part">
+          <span class="t-section">Settings</span>
+          <SettingsEditor id="new-group" inv={props.inv} draft={draft} group={null} defaults={props.defaults} own="group" vendor={vendor} vendors={props.vendors} h={settings} />
+        </div>
+      ) : null}
     </Panel>
   );
 }

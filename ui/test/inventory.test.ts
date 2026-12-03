@@ -13,6 +13,8 @@ import {
   trustState,
   trustText,
   collectionChecked,
+  compatibleCredentials,
+  consoleSiteLabel,
   credentialGroups,
   credentialBody,
   credentialFields,
@@ -34,6 +36,7 @@ import {
   groupBody,
   groupDraft,
   inherited,
+  inheritedChoiceText,
   settingDefaults,
   jumpHostBody,
   jumpHostRoutes,
@@ -41,6 +44,8 @@ import {
   newGroupChecked,
   newJumpHostBody,
   usedSetting,
+  usesConsoleSite,
+  visibleSetting,
   fallbackOf,
   parseSetting,
   rebase,
@@ -607,5 +612,40 @@ describe("origins of the settings in a panel", () => {
   it("gives the group for a set text of a group, else the default", () => {
     expect(draftOrigin(field("interval_seconds"), { interval_seconds: "300" }, null, "group")).toBe("group");
     expect(draftOrigin(field("interval_seconds"), { interval_seconds: "" }, null, "group")).toBe("default");
+  });
+
+  it("hides BGP on HTTPS, TLS CA file unless trust is ca, and interval when manual", () => {
+    expect(usedSetting(field("capture_bgp"), VENDORS, "vyos")).toBe(true);
+    expect(usedSetting(field("capture_bgp"), VENDORS, "unifi")).toBe(false);
+    expect(visibleSetting(field("tls_ca_file"), VENDORS, "unifi", {}, null)).toBe(false);
+    expect(visibleSetting(field("tls_ca_file"), VENDORS, "unifi", { tls_trust: "ca" }, null)).toBe(true);
+    expect(visibleSetting(field("tls_ca_file"), VENDORS, "unifi", { tls_ca_file: "/ca.pem" }, null)).toBe(true);
+    expect(visibleSetting(field("interval_seconds"), VENDORS, "vyos", { collection: "manual" }, null)).toBe(false);
+    expect(visibleSetting(field("interval_seconds"), VENDORS, "vyos", {}, { collection: "manual" })).toBe(false);
+    expect(visibleSetting(field("interval_seconds"), VENDORS, "vyos", { collection: "auto" }, { collection: "manual" })).toBe(true);
+  });
+
+  it("filters credentials by vendor compatibility and excludes env-url", () => {
+    const creds: Inventory["credentials"] = [
+      { name: "ssh-pw", source: "managed", kind: "password", user: "ro" },
+      { name: "ssh-k", source: "managed", kind: "ssh-key", user: "ro" },
+      { name: "api", source: "managed", kind: "api-key" },
+      { name: "env-c", source: "env", key: "VYOS" },
+      { name: "proxy", source: "env-url", key: "PROXY" },
+    ];
+    expect(compatibleCredentials(creds, VENDORS, "vyos").map((c) => c.name)).toEqual(["ssh-pw", "ssh-k", "env-c"]);
+    expect(compatibleCredentials(creds, VENDORS, "unifi").map((c) => c.name)).toEqual(["ssh-pw", "api", "env-c"]);
+    expect(compatibleCredentials(creds, VENDORS, "equinix").map((c) => c.name)).toEqual(["ssh-pw", "env-c"]);
+    expect(compatibleCredentials(creds, { vendors: [{ vendor: "velocloud", transport: "https" }] }, "velocloud").map((c) => c.name)).toEqual(["api", "env-c"]);
+  });
+
+  it("shows console_site only for UniFi and VeloCloud and formats inherited choice labels", () => {
+    expect(usesConsoleSite("unifi")).toBe(true);
+    expect(usesConsoleSite("velocloud")).toBe(true);
+    expect(usesConsoleSite("vyos")).toBe(false);
+    expect(consoleSiteLabel("unifi")).toBe("UniFi site");
+    expect(consoleSiteLabel("velocloud")).toBe("enterprise ID");
+    expect(inheritedChoiceText("group", "vyos")).toBe("inherit (vyos)");
+    expect(inheritedChoiceText("default", "exec")).toBe("default (exec)");
   });
 });
