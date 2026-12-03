@@ -2,7 +2,7 @@
 //! product of field values. The members are disjoint, and they are in a
 //! fixed order that comes from the bit table.
 
-use rsim_dd::{DdError, Edge};
+use rsim_dd::{Dd, DdError, Edge};
 
 use crate::addr::Prefix;
 use crate::bits::{self, Bank, FieldBits, level};
@@ -156,7 +156,8 @@ impl PacketSet {
 }
 
 /// Precomputed cubes for `decompose` over `VALUE_FIELDS`.
-struct DescCubes {
+#[derive(Debug)]
+pub(crate) struct DescCubes {
     f_levels: Vec<Vec<u32>>,
     f_cubes: Vec<Edge>,
     rest_cubes: Vec<Edge>,
@@ -171,7 +172,7 @@ struct DescCubes {
 }
 
 impl DescCubes {
-    fn build(ops: &mut Ops<'_>, inner: bool) -> Result<Self, DdError> {
+    fn build(dd: &mut Dd, inner: bool) -> Result<Self, DdError> {
         let n = VALUE_FIELDS.len();
         let f_levels: Vec<Vec<u32>> = VALUE_FIELDS
             .iter()
@@ -179,11 +180,11 @@ impl DescCubes {
             .collect();
         let mut f_cubes = Vec::with_capacity(n);
         for ls in &f_levels {
-            f_cubes.push(ops.dd.cube(ls)?);
+            f_cubes.push(dd.cube(ls)?);
         }
         let mut rest_cubes = vec![Edge::TRUE; n];
         for i in (0..n.saturating_sub(1)).rev() {
-            rest_cubes[i] = ops.dd.and(f_cubes[i + 1], rest_cubes[i + 1])?;
+            rest_cubes[i] = dd.and(f_cubes[i + 1], rest_cubes[i + 1])?;
         }
         let mut orig_levels = Vec::with_capacity(n);
         let mut cur_levels = Vec::with_capacity(n);
@@ -197,13 +198,14 @@ impl DescCubes {
             let bits: Vec<u32> = f.value_bits().collect();
             let orig: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Original)).collect();
             let cur: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Current)).collect();
-            let e_co = ops.cube(&bits, Bank::Original)?;
-            let e_cc = ops.cube(&bits, Bank::Current)?;
+            let e_co = dd.cube(&orig)?;
+            let e_cc = dd.cube(&cur)?;
             let (e_ci, e_cci, e_coi, e_coc) = if inner && has_inner(f) {
-                let e_ci = ops.cube(&bits, Bank::Inner)?;
-                let e_cci = ops.dd.and(e_cc, e_ci)?;
-                let e_coi = ops.dd.and(e_co, e_ci)?;
-                let e_coc = ops.dd.and(e_co, e_cc)?;
+                let inner_ls: Vec<u32> = bits.iter().map(|&b| level(b, Bank::Inner)).collect();
+                let e_ci = dd.cube(&inner_ls)?;
+                let e_cci = dd.and(e_cc, e_ci)?;
+                let e_coi = dd.and(e_co, e_ci)?;
+                let e_coc = dd.and(e_co, e_cc)?;
                 (e_ci, e_cci, e_coi, e_coc)
             } else {
                 (Edge::TRUE, Edge::TRUE, Edge::TRUE, Edge::TRUE)
@@ -233,33 +235,51 @@ impl DescCubes {
     }
 }
 
-fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
+/// Precomputes the flag cubes and `DescCubes` stored in [`crate::SetBase`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_desc_base(
+    dd: &mut Dd,
+) -> Result<(Vec<u32>, Vec<u32>, Edge, Edge, DescCubes, DescCubes), DdError> {
     let flags = flag_bits();
     let mut plain_levels = Vec::new();
     for &b in &flags {
         plain_levels.push(level(b, Bank::Original));
         plain_levels.push(level(b, Bank::Current));
     }
-    // An encapsulated member has the flags of its inner header too.
     let mut encap_levels = plain_levels.clone();
     encap_levels.extend((0..=bits::LAST_FLAG).map(|b| level(b, Bank::Inner)));
-    let plain_cube = ops.dd.cube(&plain_levels)?;
-    let encap_cube = ops.dd.cube(&encap_levels)?;
-    let mut plain_cubes: Option<DescCubes> = None;
-    let mut encap_cubes: Option<DescCubes> = None;
+    let plain_cube = dd.cube(&plain_levels)?;
+    let encap_cube = dd.cube(&encap_levels)?;
+    let plain_cubes = DescCubes::build(dd, false)?;
+    let encap_cubes = DescCubes::build(dd, true)?;
+    Ok((
+        plain_levels,
+        encap_levels,
+        plain_cube,
+        encap_cube,
+        plain_cubes,
+        encap_cubes,
+    ))
+}
+
+fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
     let mut out = Vec::new();
     let mut rest = s;
     while rest != Edge::FALSE {
         let Some(path) = ops.dd.pick_one(rest)? else {
             break;
         };
-        let value = |l: u32| path.iter().find(|(x, _)| *x == l).is_some_and(|(_, v)| *v);
+        let value = |l: u32| {
+            path.binary_search_by_key(&l, |&(x, _)| x)
+                .ok()
+                .is_some_and(|i| path[i].1)
+        };
         let flag = |b: u32, bank: Bank| value(level(b, bank));
         let inner = encap_kind(&flag, Bank::Current) != bits::ENCAP_NONE;
         let (flag_levels, flag_cube) = if inner {
-            (&encap_levels, encap_cube)
+            (&ops.base.encap_flag_levels, ops.base.encap_flag_cube)
         } else {
-            (&plain_levels, plain_cube)
+            (&ops.base.plain_flag_levels, ops.base.plain_flag_cube)
         };
         let lits: Vec<(u32, bool)> = flag_levels.iter().map(|&l| (l, value(l))).collect();
         let a = ops.dd.literals(&lits)?;
@@ -279,15 +299,9 @@ fn describe_edge(ops: &mut Ops<'_>, s: Edge) -> Result<Vec<Member>, DdError> {
             })
             .collect();
         let cubes = if inner {
-            if encap_cubes.is_none() {
-                encap_cubes = Some(DescCubes::build(ops, true)?);
-            }
-            encap_cubes.as_ref().expect("built")
+            &ops.base.desc_encap
         } else {
-            if plain_cubes.is_none() {
-                plain_cubes = Some(DescCubes::build(ops, false)?);
-            }
-            plain_cubes.as_ref().expect("built")
+            &ops.base.desc_plain
         };
         for row in decompose(ops, cubes, r, 0, inner, &absent)? {
             let mut current = header(&row, Bank::Current, &flag);

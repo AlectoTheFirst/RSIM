@@ -53,7 +53,7 @@ pub enum Resolution {
 /// A next hop that resolves only through a BGP route gives
 /// `Resolution::Unknown`. `Resolution::Unresolved` removes the path as a
 /// candidate.
-pub trait IgpView {
+pub trait IgpView: Sync {
     fn resolve(&self, device: &str, vrf: &str, next_hop: IpAddr) -> Resolution;
 
     /// True if the route table holds `prefix` exactly. `None` when it is
@@ -458,29 +458,53 @@ pub(crate) struct LeakLink {
 pub(crate) struct Net<'a> {
     pub procs: Vec<&'a BgpProcess>,
     pub links: Vec<Link>,
+    /// Indices into `links` where `link.to == i`, per process `i`.
+    pub links_in: Vec<Vec<usize>>,
+    /// Indices into `links` where `link.from == i`, per process `i`.
+    pub links_out: Vec<Vec<usize>>,
     /// The seeds in the order of device, VRF, neighbour and key.
     pub seeds: Vec<&'a Seed>,
+    /// Indices into `seeds` grouped by `(proc_index, key)`.
+    pub seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>>,
+    /// True if process `i` has at least one seed.
+    pub has_seed: Vec<bool>,
     /// The leaks in the order of the processes.
     pub leaks: Vec<LeakLink>,
+    /// Indices into `leaks` where `leak.to == i`, per process `i`.
+    pub leaks_in: Vec<Vec<usize>>,
     /// The installed route of each process and prefix.
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
-    /// The component over the sessions of each process that holds the EVPN
-    /// IP prefix keys, `None` for another process.
-    pub evpn: Vec<Option<usize>>,
+    /// Prefixes of `igp_routes` per process `i`.
+    pub igp_prefixes: Vec<Vec<rsim_core::Prefix>>,
+    /// Process indices with an `igp_route` for each prefix, in ascending order.
+    pub igp_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>>,
+    /// `(proc_index, network_index)` for each `network` statement prefix.
+    pub networks_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, usize)>>,
+    /// Seed indices for each prefix, in ascending order.
+    pub seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>>,
+    /// Prefixes that have at least one `aggregate` statement.
+    pub aggregate_prefixes: BTreeSet<rsim_core::Prefix>,
+    /// Prefixes that have at least one `observed` entry.
+    pub observed_prefixes: BTreeSet<rsim_core::Prefix>,
+    /// Process indices in each EVPN component, in ascending order.
+    pub evpn_components: BTreeMap<usize, Vec<usize>>,
+    /// All process indices with `evpn[i].is_some()`, in ascending order.
+    pub evpn_procs: Vec<usize>,
     /// The components of the processes of the default VRF of each route
     /// distinguisher of an EVPN export or seed.
     pub rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
     /// The known EVPN export route targets for each route distinguisher, or
-    /// `None` if an EVPN policy or uncollected seed can add arbitrary route
-    /// targets.
+    /// `None` if an uncollected EVPN seed can carry arbitrary route targets.
     pub rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>>,
-    /// The `(device, vrf)` originators of each route distinguisher.
+    /// The process indices that originate each route distinguisher.
     pub rd_originators: BTreeMap<RouteDistinguisher, BTreeSet<usize>>,
-    /// True if any policy on an EVPN-holding process can add a route target or
-    /// has an unhandled set action.
+    /// True if any policy in the input can add a route target or has an
+    /// unhandled set action, or any unicast seed has uncollected attributes.
     pub evpn_policy_adds_rt: bool,
-    /// True for a process that holds the unicast keys.
-    pub unicast: Vec<bool>,
+    /// Route targets carried by unicast seeds in the input.
+    pub unicast_seed_rts: BTreeSet<super::AdminValue>,
+    /// Process indices that hold unicast keys, in ascending order.
+    pub unicast_procs: Vec<usize>,
     /// The collected selection of each process and key of
     /// [`BgpInput::observed`].
     pub observed: BTreeMap<(usize, RouteKey), &'a Observed>,
@@ -546,43 +570,81 @@ impl<'a> Net<'a> {
                 .ok()
         };
         let mut leaks = BTreeSet::new();
-        for (i, p) in procs.iter().enumerate() {
-            if p.vrf != DEFAULT_VRF
-                && let Some(d) = index_of(&p.device, DEFAULT_VRF)
-            {
-                if p.targets.advertise_evpn && p.targets.rd.is_some() {
-                    leaks.insert(LeakLink {
-                        from: i,
-                        to: d,
-                        kind: LeakKind::EvpnExport,
-                    });
-                }
-                if !p.targets.evpn_import.is_empty() {
-                    leaks.insert(LeakLink {
-                        from: d,
-                        to: i,
-                        kind: LeakKind::EvpnImport,
-                    });
-                }
+        let mut dev_start = 0;
+        while dev_start < procs.len() {
+            let dev = procs[dev_start].device.as_str();
+            let mut dev_end = dev_start + 1;
+            while dev_end < procs.len() && procs[dev_end].device == dev {
+                dev_end += 1;
             }
-            for (j, q) in procs.iter().enumerate() {
-                if i != j
-                    && p.device == q.device
-                    && !p.targets.export.is_disjoint(&q.targets.import)
+            let default_idx = (dev_start..dev_end).find(|&idx| procs[idx].vrf == DEFAULT_VRF);
+            for i in dev_start..dev_end {
+                let p = procs[i];
+                if p.vrf != DEFAULT_VRF
+                    && let Some(d) = default_idx
                 {
-                    leaks.insert(LeakLink {
-                        from: i,
-                        to: j,
-                        kind: LeakKind::Vrf,
-                    });
+                    if p.targets.advertise_evpn && p.targets.rd.is_some() {
+                        leaks.insert(LeakLink {
+                            from: i,
+                            to: d,
+                            kind: LeakKind::EvpnExport,
+                        });
+                    }
+                    if !p.targets.evpn_import.is_empty() {
+                        leaks.insert(LeakLink {
+                            from: d,
+                            to: i,
+                            kind: LeakKind::EvpnImport,
+                        });
+                    }
+                }
+                if !p.targets.export.is_empty() {
+                    for (j, q) in procs.iter().enumerate().take(dev_end).skip(dev_start) {
+                        if i != j && !p.targets.export.is_disjoint(&q.targets.import) {
+                            leaks.insert(LeakLink {
+                                from: i,
+                                to: j,
+                                kind: LeakKind::Vrf,
+                            });
+                        }
+                    }
                 }
             }
+            dev_start = dev_end;
         }
         let leaks: Vec<LeakLink> = leaks.into_iter().collect();
+        let mut leaks_in: Vec<Vec<usize>> = vec![Vec::new(); procs.len()];
+        let mut leaks_out: Vec<Vec<usize>> = vec![Vec::new(); procs.len()];
+        for (li, l) in leaks.iter().enumerate() {
+            leaks_out[l.from].push(li);
+            leaks_in[l.to].push(li);
+        }
         let mut igp_routes = BTreeMap::new();
+        let mut igp_prefixes: Vec<Vec<rsim_core::Prefix>> = vec![Vec::new(); procs.len()];
+        let mut igp_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         for r in &input.igp_routes {
-            if let Some(i) = index_of(&r.device, &r.vrf) {
-                igp_routes.insert((i, r.prefix), r);
+            if let Some(i) = index_of(&r.device, &r.vrf)
+                && igp_routes.insert((i, r.prefix), r).is_none()
+            {
+                igp_prefixes[i].push(r.prefix);
+                igp_by_prefix.entry(r.prefix).or_default().push(i);
+            }
+        }
+        for ps in igp_by_prefix.values_mut() {
+            ps.sort_unstable();
+        }
+        let mut networks_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, usize)>> =
+            BTreeMap::new();
+        let mut aggregate_prefixes: BTreeSet<rsim_core::Prefix> = BTreeSet::new();
+        for (i, p) in procs.iter().enumerate() {
+            for (ni, n) in p.networks.iter().enumerate() {
+                networks_by_prefix
+                    .entry(n.key.prefix)
+                    .or_default()
+                    .push((i, ni));
+            }
+            for a in &p.aggregates {
+                aggregate_prefixes.insert(a.key.prefix);
             }
         }
         let holds: Vec<bool> = procs
@@ -594,10 +656,27 @@ impl<'a> Net<'a> {
                         .neighbors
                         .values()
                         .any(|n| n.activated.contains(&Family::EvpnIpPrefix))
-                        || leaks.iter().any(|l| l.from == i || l.to == i))
+                        || !leaks_in[i].is_empty()
+                        || !leaks_out[i].is_empty())
             })
             .collect();
         let links: Vec<Link> = links.into_iter().collect();
+        let mut links_in: Vec<Vec<usize>> = vec![Vec::new(); procs.len()];
+        let mut links_out: Vec<Vec<usize>> = vec![Vec::new(); procs.len()];
+        for (l, link) in links.iter().enumerate() {
+            links_out[link.from].push(l);
+            links_in[link.to].push(l);
+        }
+        let mut seeds_by_proc_key: BTreeMap<(usize, RouteKey), Vec<usize>> = BTreeMap::new();
+        let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
+        let mut has_seed = vec![false; procs.len()];
+        for (si, s) in seeds.iter().enumerate() {
+            if let Some(i) = index_of(&s.device, &s.vrf) {
+                has_seed[i] = true;
+                seeds_by_proc_key.entry((i, s.key)).or_default().push(si);
+                seeds_by_prefix.entry(s.key.prefix).or_default().push(si);
+            }
+        }
         let mut parent: Vec<usize> = (0..procs.len()).collect();
         fn root(parent: &mut [usize], mut i: usize) -> usize {
             while parent[i] != i {
@@ -615,6 +694,14 @@ impl<'a> Net<'a> {
         let evpn: Vec<Option<usize>> = (0..procs.len())
             .map(|i| holds[i].then(|| root(&mut parent, i)))
             .collect();
+        let mut evpn_components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut evpn_procs = Vec::new();
+        for (i, c) in evpn.iter().enumerate() {
+            if let Some(c) = *c {
+                evpn_components.entry(c).or_default().push(i);
+                evpn_procs.push(i);
+            }
+        }
         let mut rd_component: BTreeMap<RouteDistinguisher, BTreeSet<usize>> = BTreeMap::new();
         let mut rd_targets: BTreeMap<RouteDistinguisher, Option<BTreeSet<super::AdminValue>>> =
             BTreeMap::new();
@@ -631,6 +718,8 @@ impl<'a> Net<'a> {
                 }
             }
         }
+        let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
+        let mut unicast_seed_uncollected = false;
         for s in &seeds {
             if s.key.family == Family::EvpnIpPrefix
                 && let (Some(rd), Some(i)) = (s.key.rd, index_of(&s.device, &s.vrf))
@@ -646,9 +735,15 @@ impl<'a> Net<'a> {
                 {
                     set.extend(s.path.route_targets());
                 }
+            } else if s.key.family != Family::EvpnIpPrefix {
+                if !s.path.attributes_collected {
+                    unicast_seed_uncollected = true;
+                } else {
+                    unicast_seed_rts.extend(s.path.route_targets());
+                }
             }
         }
-        let evpn_policy_adds_rt = {
+        let evpn_policy_adds_rt = unicast_seed_uncollected || {
             use super::policy::{PolicyBody, SetAction, Statement};
             fn has_rt_set(stmts: &[Statement]) -> bool {
                 stmts.iter().any(|s| match s {
@@ -661,26 +756,22 @@ impl<'a> Net<'a> {
                     _ => false,
                 })
             }
-            procs
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| evpn[*i].is_some())
-                .any(|(_, p)| {
-                    p.policy.policies.values().any(|pol| match &pol.body {
-                        PolicyBody::RouteMap(clauses) => clauses.iter().any(|c| {
-                            c.sets.iter().any(|a| {
-                                matches!(a, SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
-                            })
-                        }),
-                        PolicyBody::Rpl(stmts) => has_rt_set(stmts),
-                    })
+            procs.iter().any(|p| {
+                p.policy.policies.values().any(|pol| match &pol.body {
+                    PolicyBody::RouteMap(clauses) => clauses.iter().any(|c| {
+                        c.sets.iter().any(|a| {
+                            matches!(a, SetAction::RouteTargetAdd(_) | SetAction::Unhandled(_))
+                        })
+                    }),
+                    PolicyBody::Rpl(stmts) => has_rt_set(stmts),
                 })
+            })
         };
-        let unicast = procs
+        let unicast_procs: Vec<usize> = procs
             .iter()
             .enumerate()
-            .map(|(i, p)| {
-                p.vrf != DEFAULT_VRF
+            .filter_map(|(i, p)| {
+                let has = p.vrf != DEFAULT_VRF
                     || p.neighbors.values().any(|n| {
                         p.families(n)
                             .is_none_or(|f| f.iter().any(|x| *x != Family::EvpnIpPrefix))
@@ -688,39 +779,49 @@ impl<'a> Net<'a> {
                     || !p.networks.is_empty()
                     || !p.aggregates.is_empty()
                     || !p.redistributions.is_empty()
-                    || seeds.iter().any(|s| s.device == p.device && s.vrf == p.vrf)
-                    || leaks
+                    || has_seed[i]
+                    || leaks_in[i]
                         .iter()
-                        .any(|l| l.to == i && l.kind != LeakKind::EvpnExport)
+                        .any(|&li| leaks[li].kind != LeakKind::EvpnExport);
+                has.then_some(i)
             })
             .collect();
         let mut observed = BTreeMap::new();
+        let mut observed_prefixes = BTreeSet::new();
         for o in &input.observed {
             if let Some(i) = index_of(&o.device, &o.vrf) {
                 observed.insert((i, o.key), o);
+                observed_prefixes.insert(o.key.prefix);
             }
         }
         Ok(Net {
             procs,
             links,
+            links_in,
+            links_out,
             seeds,
+            seeds_by_proc_key,
+            has_seed,
             leaks,
+            leaks_in,
             igp_routes,
-            evpn,
+            igp_prefixes,
+            igp_by_prefix,
+            networks_by_prefix,
+            seeds_by_prefix,
+            aggregate_prefixes,
+            observed_prefixes,
+            evpn_components,
+            evpn_procs,
             rd_component,
             rd_targets,
             rd_originators,
             evpn_policy_adds_rt,
-            unicast,
+            unicast_seed_rts,
+            unicast_procs,
             observed,
             igp,
         })
-    }
-
-    pub fn proc_index(&self, device: &str, vrf: &str) -> Option<usize> {
-        self.procs
-            .binary_search_by(|p| (p.device.as_str(), p.vrf.as_str()).cmp(&(device, vrf)))
-            .ok()
     }
 
     /// The keys of the originations, the installed routes of the processes
@@ -757,99 +858,65 @@ impl<'a> Net<'a> {
             let Some(rd) = p.targets.rd else {
                 continue;
             };
-            let open = self.links.iter().any(|x| x.to == i)
-                || self
-                    .seeds
+            let open = !self.links_in[i].is_empty()
+                || self.has_seed[i]
+                || self.leaks_in[i]
                     .iter()
-                    .any(|s| s.device == p.device && s.vrf == p.vrf)
-                || self
-                    .leaks
-                    .iter()
-                    .any(|x| x.to == i && x.kind == LeakKind::Vrf);
+                    .any(|&li| self.leaks[li].kind == LeakKind::Vrf);
+            if open {
+                out.extend(
+                    unicast
+                        .iter()
+                        .map(|k| RouteKey::evpn_ip_prefix(rd, k.prefix)),
+                );
+                continue;
+            }
             let own: BTreeSet<rsim_core::Prefix> = p
                 .networks
                 .iter()
                 .map(|n| n.key.prefix)
                 .chain(p.aggregates.iter().map(|a| a.key.prefix))
                 .chain(
-                    self.igp_routes
-                        .keys()
-                        .filter(|(x, _)| *x == i && !p.redistributions.is_empty())
-                        .map(|(_, q)| *q),
+                    if !p.redistributions.is_empty() {
+                        self.igp_prefixes[i].as_slice()
+                    } else {
+                        &[]
+                    }
+                    .iter()
+                    .copied(),
                 )
                 .collect();
-            out.extend(
-                unicast
-                    .iter()
-                    .filter(|k| open || own.contains(&k.prefix))
-                    .map(|k| RouteKey::evpn_ip_prefix(rd, k.prefix)),
-            );
+            for prefix in own {
+                if out.contains(&RouteKey::unicast(prefix)) {
+                    out.insert(RouteKey::evpn_ip_prefix(rd, prefix));
+                }
+            }
         }
         out
     }
 
-    /// True if process `i` has a variable of `key`.
-    pub fn holds(&self, i: usize, key: &RouteKey) -> bool {
+    /// Process indices that hold `key`, in ascending order.
+    pub fn holders(&self, key: &RouteKey) -> Vec<usize> {
         if key.family != Family::EvpnIpPrefix {
-            return self.unicast[i];
+            return self.unicast_procs.clone();
         }
-        match (
-            self.evpn[i],
-            key.rd.and_then(|rd| self.rd_component.get(&rd)),
-        ) {
-            (Some(c), Some(rs)) => rs.contains(&c),
-            (Some(_), None) => true,
-            (None, _) => false,
-        }
-    }
-
-    /// The addresses that can be a next hop: the session addresses, the
-    /// next hops of the seeds and the next hops that a policy sets.
-    pub fn next_hop_addresses(&self) -> BTreeSet<IpAddr> {
-        use super::policy::{NextHopSet, PolicyBody, SetAction, Statement};
-        let mut out = BTreeSet::new();
-        for l in &self.links {
-            out.insert(l.to_neighbor);
-            out.insert(l.from_neighbor);
-        }
-        out.extend(self.seeds.iter().filter_map(|s| s.path.next_hop));
-        out.extend(self.procs.iter().filter_map(|p| p.targets.evpn_next_hop));
-        fn stmts(s: &[Statement], out: &mut BTreeSet<IpAddr>) {
-            for st in s {
-                match st {
-                    Statement::Set(SetAction::NextHop(NextHopSet::Address(a))) => {
-                        out.insert(*a);
-                    }
-                    Statement::If {
-                        branches,
-                        otherwise,
-                    } => {
-                        for (_, b) in branches {
-                            stmts(b, out);
-                        }
-                        stmts(otherwise, out);
-                    }
-                    _ => {}
-                }
+        match key.rd.and_then(|rd| self.rd_component.get(&rd)) {
+            Some(cs) if cs.len() == 1 => {
+                let c = *cs.iter().next().unwrap();
+                self.evpn_components.get(&c).cloned().unwrap_or_default()
             }
-        }
-        for p in &self.procs {
-            for policy in p.policy.policies.values() {
-                match &policy.body {
-                    PolicyBody::RouteMap(clauses) => {
-                        for c in clauses {
-                            for a in &c.sets {
-                                if let SetAction::NextHop(NextHopSet::Address(x)) = a {
-                                    out.insert(*x);
-                                }
-                            }
-                        }
+            Some(cs) => {
+                let mut out = Vec::new();
+                for c in cs {
+                    if let Some(ps) = self.evpn_components.get(c) {
+                        out.extend(ps.iter().copied());
                     }
-                    PolicyBody::Rpl(s) => stmts(s, &mut out),
                 }
+                out.sort_unstable();
+                out
             }
+            None => self.evpn_procs.clone(),
         }
-        out
     }
 }
 
@@ -941,10 +1008,8 @@ impl<'n, 'a> Group<'n, 'a> {
     pub fn new(net: &'n Net<'a>, keys: &BTreeSet<RouteKey>) -> Group<'n, 'a> {
         let mut vars = Vec::new();
         for &k in keys {
-            for i in 0..net.procs.len() {
-                if net.holds(i, &k) {
-                    vars.push((i, k));
-                }
+            for i in net.holders(&k) {
+                vars.push((i, k));
             }
         }
         let index: BTreeMap<(usize, RouteKey), usize> =
@@ -971,36 +1036,42 @@ impl<'n, 'a> Group<'n, 'a> {
         for v in 0..g.vars.len() {
             let (i, k) = g.vars[v];
             let p = net.procs[i];
-            for (l, link) in net.links.iter().enumerate() {
-                if link.to == i
-                    && let Some(&w) = g.index.get(&(link.from, k))
-                {
+            for &l in &net.links_in[i] {
+                let link = &net.links[l];
+                if let Some(&w) = g.index.get(&(link.from, k)) {
                     g.inlinks[v].push((l, w));
                 }
-                if link.from == i {
-                    g.outlinks[v].push(l);
-                }
             }
-            for (li, lk) in net.leaks.iter().enumerate().filter(|(_, l)| l.to == i) {
+            g.outlinks[v].extend_from_slice(&net.links_out[i]);
+            for &li in &net.leaks_in[i] {
+                let lk = &net.leaks[li];
                 let from = net.procs[lk.from];
-                let sources: Vec<RouteKey> = match lk.kind {
-                    LeakKind::EvpnExport => match (k.family, from.targets.rd) {
-                        (Family::EvpnIpPrefix, Some(rd)) if k.rd == Some(rd) => {
-                            vec![RouteKey::unicast(k.prefix)]
+                match lk.kind {
+                    LeakKind::EvpnExport => {
+                        if k.family == Family::EvpnIpPrefix
+                            && let Some(rd) = from.targets.rd
+                            && k.rd == Some(rd)
+                            && let Some(&w) = g.index.get(&(lk.from, RouteKey::unicast(k.prefix)))
+                        {
+                            g.inleaks[v].push((li, w));
                         }
-                        _ => Vec::new(),
-                    },
+                    }
                     LeakKind::EvpnImport if k.family != Family::EvpnIpPrefix => {
-                        evpn_keys.get(&k.prefix).cloned().unwrap_or_default()
+                        if let Some(sks) = evpn_keys.get(&k.prefix) {
+                            for &sk in sks {
+                                if let Some(&w) = g.index.get(&(lk.from, sk)) {
+                                    g.inleaks[v].push((li, w));
+                                }
+                            }
+                        }
                     }
-                    LeakKind::EvpnImport => Vec::new(),
-                    LeakKind::Vrf if k.family != Family::EvpnIpPrefix => vec![k],
-                    LeakKind::Vrf => Vec::new(),
-                };
-                for sk in sources {
-                    if let Some(&w) = g.index.get(&(lk.from, sk)) {
-                        g.inleaks[v].push((li, w));
+                    LeakKind::EvpnImport => {}
+                    LeakKind::Vrf if k.family != Family::EvpnIpPrefix => {
+                        if let Some(&w) = g.index.get(&(lk.from, k)) {
+                            g.inleaks[v].push((li, w));
+                        }
                     }
+                    LeakKind::Vrf => {}
                 }
             }
             if let Some(route) = net.igp_routes.get(&(i, k.prefix))
@@ -1031,9 +1102,9 @@ impl<'n, 'a> Group<'n, 'a> {
                 .filter(|a| a.summary_only && inside(&k, &a.key))
                 .filter_map(|a| g.index.get(&(i, a.key)).copied())
                 .collect();
-            for (si, s) in net.seeds.iter().enumerate() {
-                if net.proc_index(&s.device, &s.vrf) == Some(i) && s.key == k {
-                    let offer = g.seed_offer(i, s);
+            if let Some(sis) = net.seeds_by_proc_key.get(&(i, k)) {
+                for &si in sis {
+                    let offer = g.seed_offer(i, net.seeds[si]);
                     g.seeds[v].push((si, offer));
                 }
             }
@@ -1123,6 +1194,10 @@ impl<'n, 'a> Group<'n, 'a> {
                         let rt_disjoint = !self.net.evpn_policy_adds_rt
                             && self
                                 .net
+                                .unicast_seed_rts
+                                .is_disjoint(&to.targets.evpn_import)
+                            && self
+                                .net
                                 .rd_targets
                                 .get(&rd)
                                 .and_then(|t| t.as_ref())
@@ -1210,7 +1285,14 @@ impl<'n, 'a> Group<'n, 'a> {
         let key = self.vars[w].1;
         let rn = &receiver.neighbors[&link.to_neighbor];
         let offer = match self.sent(l, w, best) {
-            Offer::Path(p) => receive(receiver, rn, sender.router_id, &key, &p),
+            Offer::Path(p) => super::session::receive_with_local(
+                receiver,
+                rn,
+                Some(link.from_neighbor),
+                sender.router_id,
+                &key,
+                &p,
+            ),
             Offer::Unknown(u) => {
                 if rn.shutdown {
                     Offer::None

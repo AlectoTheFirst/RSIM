@@ -2,10 +2,12 @@
 //! candidates by the administrative distance, and it resolves the next hops
 //! of the candidates over the routes that it installs.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 
-use rsim_core::Prefix;
+use rsim_core::{Prefix, PrefixTable, TriePrefixTable};
 use rsim_functions::{Fib, Route, RouteKind, RouteNextHop, RouteProtocol};
 
 /// A candidate route of one prefix and its administrative distance.
@@ -86,9 +88,72 @@ enum Resolved {
 type Installed = (Route, BTreeSet<Prefix>);
 type Priority = (u8, (u8, u8));
 
-/// The installed routes, with the longest prefix match.
+fn addr_bit(addr: IpAddr, bit: u8) -> usize {
+    match addr {
+        IpAddr::V4(v4) => ((u32::from(v4) >> (31 - bit)) & 1) as usize,
+        IpAddr::V6(v6) => ((u128::from(v6) >> (127 - bit)) & 1) as usize,
+    }
+}
+
+fn max_bits(addr: IpAddr) -> u8 {
+    if addr.is_ipv4() { 32 } else { 128 }
+}
+
+/// The longest prefix in `trie` whose value satisfies `accept` that contains
+/// `gw`, excluding `own` and excluding `/0` unless `through_default` is true.
+fn trie_longest_other<V>(
+    trie: &TriePrefixTable<V>,
+    gw: IpAddr,
+    own: Prefix,
+    through_default: bool,
+    accept: impl Fn(&V) -> bool,
+) -> Option<(Prefix, &V)> {
+    let mut node = trie.walk_root(gw.is_ipv6())?;
+    let mut best: Option<(Prefix, &V)> = None;
+    let limit = max_bits(gw);
+    loop {
+        let wn = trie.walk_node(node);
+        if wn.depth > 0 && !Prefix::new(wn.key, wn.depth).contains(gw) {
+            break;
+        }
+        if let Some((_, p, v)) = wn.entry
+            && p != own
+            && (through_default || p.len() > 0)
+            && accept(v)
+        {
+            best = Some((p, v));
+        }
+        if wn.depth >= limit {
+            break;
+        }
+        let bit = addr_bit(gw, wn.depth);
+        match wn.children[bit] {
+            Some(child) => node = child,
+            None => break,
+        }
+    }
+    best
+}
+
+fn hash_installed(prefix: Prefix, (route, deps): &Installed) -> u64 {
+    let mut h = DefaultHasher::new();
+    prefix.hash(&mut h);
+    route.next_hops().len().hash(&mut h);
+    for hop in route.next_hops() {
+        hop.interface.as_str().hash(&mut h);
+        hop.gateway.hash(&mut h);
+        hop.next.as_str().hash(&mut h);
+    }
+    route.unknown_reason().hash(&mut h);
+    route.spans.len().hash(&mut h);
+    deps.hash(&mut h);
+    h.finish()
+}
+
+/// The installed routes, with the longest prefix match over a prefix trie.
 struct Table<'a> {
     routes: &'a BTreeMap<Prefix, Installed>,
+    trie: &'a TriePrefixTable<bool>,
     through_default: bool,
 }
 
@@ -98,43 +163,38 @@ impl Table<'_> {
     /// not resolve it, and a default route resolves it only with
     /// `through_default`.
     fn resolve(&self, gw: IpAddr, own: Prefix) -> Resolved {
-        let max = if gw.is_ipv4() { 32 } else { 128 };
-        let min = if self.through_default { 0 } else { 1 };
-        for len in (min..=max).rev() {
-            let p = Prefix::new(gw, len);
-            if p == own {
-                continue;
-            }
-            let Some((r, deps)) = self.routes.get(&p) else {
-                continue;
-            };
-            if deps.contains(&own) {
-                return Resolved::No;
-            }
-            if matches!(r.kind, RouteKind::Local | RouteKind::Null) {
-                return Resolved::No;
-            }
-            let mut next_deps = deps.clone();
-            next_deps.insert(p);
-            if r.next_hops().is_empty() {
-                let why = r.unknown_reason().unwrap_or("a route with no next hop");
-                return Resolved::Unknown(
-                    format!("next hop {gw} resolves through {p}: {why}"),
-                    next_deps,
-                );
-            }
-            let hops = r
-                .next_hops()
-                .iter()
-                .map(|h| RouteNextHop {
-                    interface: h.interface.clone(),
-                    gateway: h.gateway.or(Some(gw)),
-                    next: h.next.clone(),
-                })
-                .collect();
-            return Resolved::Hops(hops, r.spans.clone(), next_deps);
+        let Some((p, _)) = trie_longest_other(self.trie, gw, own, self.through_default, |&on| on)
+        else {
+            return Resolved::No;
+        };
+        let Some((r, deps)) = self.routes.get(&p) else {
+            return Resolved::No;
+        };
+        if deps.contains(&own) {
+            return Resolved::No;
         }
-        Resolved::No
+        if matches!(r.kind, RouteKind::Local | RouteKind::Null) {
+            return Resolved::No;
+        }
+        let mut next_deps = deps.clone();
+        next_deps.insert(p);
+        if r.next_hops().is_empty() {
+            let why = r.unknown_reason().unwrap_or("a route with no next hop");
+            return Resolved::Unknown(
+                format!("next hop {gw} resolves through {p}: {why}"),
+                next_deps,
+            );
+        }
+        let hops = r
+            .next_hops()
+            .iter()
+            .map(|h| RouteNextHop {
+                interface: h.interface.clone(),
+                gateway: h.gateway.or(Some(gw)),
+                next: h.next.clone(),
+            })
+            .collect();
+        Resolved::Hops(hops, r.spans.clone(), next_deps)
     }
 }
 
@@ -268,29 +328,15 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)
 }
 
 /// True if `gw` of a candidate for `own` matches a prefix in `unsettled`
-/// before any settled installed route in `routes`.
+/// before any settled installed route in `closure_trie`.
 fn gateway_touches_unsettled(
     gw: IpAddr,
     own: Prefix,
-    routes: &BTreeMap<Prefix, Installed>,
-    unsettled: &BTreeSet<Prefix>,
+    closure_trie: &TriePrefixTable<bool>,
     through_default: bool,
 ) -> bool {
-    let max = if gw.is_ipv4() { 32 } else { 128 };
-    let min = if through_default { 0 } else { 1 };
-    for len in (min..=max).rev() {
-        let p = Prefix::new(gw, len);
-        if p == own {
-            continue;
-        }
-        if unsettled.contains(&p) {
-            return true;
-        }
-        if routes.contains_key(&p) {
-            return false;
-        }
-    }
-    false
+    trie_longest_other(closure_trie, gw, own, through_default, |_| true)
+        .is_some_and(|(_, &is_unsettled)| is_unsettled)
 }
 
 /// The candidates of a prefix in the order of the selection: by distance,
@@ -312,56 +358,126 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
     for c in candidates {
         by_prefix.entry(c.prefix).or_default().push(c);
     }
-    for list in by_prefix.values_mut() {
+    let mut by_gateway: BTreeMap<IpAddr, Vec<Prefix>> = BTreeMap::new();
+    for (&prefix, list) in &mut by_prefix {
         order(list);
+        let mut gws = BTreeSet::new();
+        for c in list.iter() {
+            gws.extend(c.gateways.iter().copied());
+        }
+        for gw in gws {
+            by_gateway.entry(gw).or_default().push(prefix);
+        }
     }
     let mut routes: BTreeMap<Prefix, Installed> = BTreeMap::new();
     let mut priority: BTreeMap<Prefix, Priority> = BTreeMap::new();
-    let mut history: Vec<BTreeMap<Prefix, Installed>> = vec![routes.clone()];
+    let mut trie: TriePrefixTable<bool> = TriePrefixTable::new();
+    let mut state_hashes: Vec<u64> = vec![0];
+    let mut pass_undo: Vec<Vec<(Prefix, Option<Installed>)>> = Vec::new();
+    let mut current_hash: u64 = 0;
+    let mut dirty: Vec<Prefix> = by_prefix.keys().copied().collect();
     let mut unsettled: BTreeSet<Prefix> = BTreeSet::new();
-    for _ in 0..PASSES {
+
+    for pass in 0..PASSES {
         let table = Table {
             routes: &routes,
+            trie: &trie,
             through_default,
         };
-        let mut next: BTreeMap<Prefix, Installed> = BTreeMap::new();
-        let mut next_priority: BTreeMap<Prefix, Priority> = BTreeMap::new();
-        for (prefix, list) in &by_prefix {
-            if let Some((inst, prio)) = select(list, &table) {
-                next.insert(*prefix, inst);
-                next_priority.insert(*prefix, prio);
+        let mut updates: Vec<(Prefix, Option<(Installed, Priority)>)> = Vec::new();
+        for &prefix in &dirty {
+            let next_val = select(&by_prefix[&prefix], &table);
+            let same = match (next_val.as_ref().map(|(i, _)| i), routes.get(&prefix)) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                updates.push((prefix, next_val));
             }
         }
-        if next == routes {
-            priority = next_priority;
+        if updates.is_empty() {
             break;
         }
-        if let Some(first) = history.iter().position(|h| h == &next) {
-            let cycle = &history[first..];
-            for prefix in by_prefix.keys() {
-                let base = cycle[0].get(prefix);
-                if cycle.iter().skip(1).any(|s| s.get(prefix) != base) || next.get(prefix) != base {
-                    unsettled.insert(*prefix);
+        let mut undo: Vec<(Prefix, Option<Installed>)> = Vec::with_capacity(updates.len());
+        let mut changed_trie: TriePrefixTable<()> = TriePrefixTable::new();
+        let mut changed_prefixes: Vec<Prefix> = Vec::with_capacity(updates.len());
+        for (prefix, next_val) in updates {
+            let old = routes.remove(&prefix);
+            if let Some(ref o) = old {
+                current_hash ^= hash_installed(prefix, o);
+            }
+            match next_val {
+                Some((inst, prio)) => {
+                    current_hash ^= hash_installed(prefix, &inst);
+                    routes.insert(prefix, inst);
+                    priority.insert(prefix, prio);
+                    trie.insert(prefix, true);
+                }
+                None => {
+                    priority.remove(&prefix);
+                    trie.insert(prefix, false);
                 }
             }
-            routes = next;
-            priority = next_priority;
-            break;
+            undo.push((prefix, old));
+            changed_prefixes.push(prefix);
+            if through_default || prefix.len() > 0 {
+                changed_trie.insert(prefix, ());
+            }
         }
-        routes = next;
-        priority = next_priority;
-        if history.len() == PASSES {
-            let prev = history.last().expect("history is non-empty");
-            for prefix in by_prefix.keys() {
-                if routes.get(prefix) != prev.get(prefix) {
-                    unsettled.insert(*prefix);
+        pass_undo.push(undo);
+
+        let mut cycled = false;
+        for (first, &h) in state_hashes.iter().enumerate() {
+            if h != current_hash {
+                continue;
+            }
+            let mut first_old: BTreeMap<Prefix, &Option<Installed>> = BTreeMap::new();
+            for step in &pass_undo[first..] {
+                for (prefix, old) in step {
+                    first_old.entry(*prefix).or_insert(old);
                 }
             }
+            if first_old
+                .iter()
+                .all(|(p, old)| routes.get(p) == old.as_ref())
+            {
+                unsettled.extend(first_old.keys().copied());
+                cycled = true;
+                break;
+            }
+        }
+        if cycled {
             break;
         }
-        history.push(routes.clone());
+        if pass + 1 == PASSES {
+            unsettled.extend(changed_prefixes.iter().copied());
+            break;
+        }
+        state_hashes.push(current_hash);
+
+        let mut next_dirty = BTreeSet::new();
+        if !changed_trie.is_empty() {
+            for (&gw, ps) in &by_gateway {
+                if changed_trie.longest_match(gw).is_some() {
+                    next_dirty.extend(ps.iter().copied());
+                }
+            }
+        }
+        dirty = next_dirty.into_iter().collect();
+        if dirty.is_empty() {
+            break;
+        }
     }
+
     if !unsettled.is_empty() {
+        let mut closure_trie: TriePrefixTable<bool> = TriePrefixTable::new();
+        for &p in routes.keys() {
+            closure_trie.insert(p, false);
+        }
+        for &p in &unsettled {
+            closure_trie.insert(p, true);
+        }
         loop {
             let mut grew = false;
             for (prefix, list) in &by_prefix {
@@ -376,17 +492,12 @@ pub fn install(candidates: Vec<Candidate>, through_default: bool) -> Fib {
                     let cand_prio = (c.distance, rank(c.route.kind));
                     installed_prio.is_none_or(|ip| cand_prio <= ip)
                         && c.gateways.iter().any(|gw| {
-                            gateway_touches_unsettled(
-                                *gw,
-                                *prefix,
-                                &routes,
-                                &unsettled,
-                                through_default,
-                            )
+                            gateway_touches_unsettled(*gw, *prefix, &closure_trie, through_default)
                         })
                 });
                 if dep_hit || cand_hit {
                     unsettled.insert(*prefix);
+                    closure_trie.insert(*prefix, true);
                     grew = true;
                 }
             }

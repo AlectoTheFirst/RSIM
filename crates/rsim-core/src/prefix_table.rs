@@ -76,9 +76,21 @@ fn same_bits(a: IpAddr, b: IpAddr, len: u8) -> bool {
 /// The first bit from `from` where 2 addresses differ, or `to` if they are
 /// equal up to `to`.
 fn first_difference(a: IpAddr, b: IpAddr, from: u8, to: u8) -> u8 {
-    (from..to)
-        .find(|&i| addr_bit(a, i) != addr_bit(b, i))
-        .unwrap_or(to)
+    if from >= to {
+        return to;
+    }
+    let diff = match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => {
+            let xor = (u32::from(x) ^ u32::from(y)) << from;
+            from.saturating_add(xor.leading_zeros() as u8)
+        }
+        (IpAddr::V6(x), IpAddr::V6(y)) => {
+            let xor = (u128::from(x) ^ u128::from(y)) << from;
+            from.saturating_add(xor.leading_zeros() as u8)
+        }
+        _ => return from,
+    };
+    diff.min(to)
 }
 
 impl<V> TriePrefixTable<V> {

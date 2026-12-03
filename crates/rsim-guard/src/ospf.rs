@@ -137,7 +137,7 @@ impl<'a> Index<'a> {
     }
 
     fn lsas(&self) -> impl Iterator<Item = &Lsa> {
-        self.db.lsas.values().filter(|l| !l.expired())
+        self.db.iter_lsas().filter(|l| !l.expired())
     }
 
     /// The subnet of an OSPFv2 network LSA, else `None` for a mask that is

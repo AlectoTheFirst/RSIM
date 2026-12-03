@@ -402,35 +402,125 @@ pub fn combine_flood(copies: &[Summary]) -> Summary {
 /// The summary parts of the nodes of one run, from the end of each path
 /// back to the start. Each part holds original requests.
 pub fn aggregate(nodes: &[ExecNode]) -> Result<Vec<Part>, String> {
-    // A child has a larger index than its parent, so the reverse order
-    // handles each node after all of its children.
-    let mut parts: Vec<Option<Vec<Part>>> = vec![None; nodes.len()];
-    for i in (0..nodes.len()).rev() {
-        let p = aggregate_node(&nodes[i], &mut parts)?;
-        parts[i] = Some(p);
+    if nodes.is_empty() {
+        return Err("the run has no node".to_string());
     }
-    parts
-        .into_iter()
-        .next()
-        .flatten()
+    let mut parts: Vec<Option<Vec<Part>>> = vec![None; nodes.len()];
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((i, ready)) = stack.pop() {
+        if parts[i].is_some() {
+            continue;
+        }
+        if ready {
+            let p = aggregate_node(&nodes[i], &parts)?;
+            parts[i] = Some(p);
+            continue;
+        }
+        stack.push((i, true));
+        for e in &nodes[i].edges {
+            if let Some(child) = e.next
+                && parts[child].is_none()
+            {
+                stack.push((child, false));
+            }
+        }
+    }
+    parts[0]
+        .take()
         .ok_or_else(|| "the run has no node".to_string())
 }
 
-/// The parts of one alternative or one copy, combined with the parts of the
-/// others by intersection. The parts of each group are disjoint, so a part
-/// that is equal to a part of the next group meets no other part of that
-/// group.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Acc {
+    Sum(Summary),
+    CandForcedUnknown,
+}
+
+enum CombineMode<'a> {
+    Paths,
+    Candidates(&'a FunctionId),
+    Flood,
+}
+
+impl CombineMode<'_> {
+    fn step(&self, cur: &Acc, next: &Summary) -> Acc {
+        match self {
+            CombineMode::Paths => match cur {
+                Acc::Sum(a) => Acc::Sum(combine_paths(&[a.clone(), next.clone()])),
+                Acc::CandForcedUnknown => unreachable!("paths mode uses Acc::Sum"),
+            },
+            CombineMode::Flood => match cur {
+                Acc::Sum(a) => Acc::Sum(combine_flood(&[a.clone(), next.clone()])),
+                Acc::CandForcedUnknown => unreachable!("flood mode uses Acc::Sum"),
+            },
+            CombineMode::Candidates(_) => match cur {
+                Acc::CandForcedUnknown => Acc::CandForcedUnknown,
+                Acc::Sum(a) => {
+                    if matches!(a, Summary::DependsOnPath(_))
+                        || matches!(next, Summary::DependsOnPath(_))
+                    {
+                        Acc::CandForcedUnknown
+                    } else if a == next {
+                        Acc::Sum(a.clone())
+                    } else if let Some(k) = a.kind()
+                        && next.kind() == Some(k)
+                    {
+                        Acc::Sum(Summary::SameKind(k))
+                    } else {
+                        Acc::CandForcedUnknown
+                    }
+                }
+            },
+        }
+    }
+
+    fn finish(&self, acc: Acc) -> Summary {
+        match (self, acc) {
+            (_, Acc::Sum(s)) => s,
+            (CombineMode::Candidates(choice), Acc::CandForcedUnknown) => {
+                Summary::Same(Verdict::Unknown(Reason::new(
+                    ReasonCode::SelectionNotCollected,
+                    format!("the candidates of {choice} end differently"),
+                )))
+            }
+            (_, Acc::CandForcedUnknown) => unreachable!("CandForcedUnknown is candidates-only"),
+        }
+    }
+}
+
+fn merge_acc(items: Vec<(PacketSet, Acc)>) -> Vec<(PacketSet, Acc)> {
+    let mut out: Vec<(PacketSet, Acc)> = Vec::new();
+    let mut at: BTreeMap<Acc, usize> = BTreeMap::new();
+    for (packets, acc) in items {
+        if packets.is_empty() {
+            continue;
+        }
+        match at.get(&acc).copied() {
+            Some(i) => out[i].0 = out[i].0.union(&packets),
+            None => {
+                at.insert(acc.clone(), out.len());
+                out.push((packets, acc));
+            }
+        }
+    }
+    out
+}
+
+/// The parts of one alternative or one copy, combined incrementally with the
+/// parts of the others by intersection and merged after each group.
 #[allow(
     clippy::mutable_key_type,
     reason = "the order of a packet set uses its edge and its arena address, which do not change"
 )]
-fn refine(groups: Vec<Vec<Part>>, combine: &dyn Fn(&[Summary]) -> Summary) -> Vec<Part> {
-    let mut acc: Vec<(PacketSet, Vec<Summary>)> = Vec::new();
+fn refine(groups: Vec<Vec<Part>>, mode: CombineMode<'_>) -> Vec<Part> {
+    let mut acc: Vec<(PacketSet, Acc)> = Vec::new();
     for (i, g) in groups.into_iter().enumerate() {
+        let g = merge(g);
         if i == 0 {
             acc = g
                 .into_iter()
-                .map(|p| (p.packets, vec![p.summary]))
+                .filter(|p| !p.packets.is_empty())
+                .map(|p| (p.packets, Acc::Sum(p.summary)))
                 .collect();
             continue;
         }
@@ -445,11 +535,9 @@ fn refine(groups: Vec<Vec<Part>>, combine: &dyn Fn(&[Summary]) -> Summary) -> Ve
             .filter_map(|(s, _)| index.get(s).copied())
             .collect();
         let mut next = Vec::new();
-        for (s, sums) in &acc {
+        for (s, cur) in &acc {
             if let Some(&j) = index.get(s) {
-                let mut v = sums.clone();
-                v.push(g[j].summary.clone());
-                next.push((s.clone(), v));
+                next.push((s.clone(), mode.step(cur, &g[j].summary)));
                 continue;
             }
             for (j, p) in g.iter().enumerate() {
@@ -458,18 +546,16 @@ fn refine(groups: Vec<Vec<Part>>, combine: &dyn Fn(&[Summary]) -> Summary) -> Ve
                 }
                 let inter = s.intersect(&p.packets);
                 if !inter.is_empty() {
-                    let mut v = sums.clone();
-                    v.push(p.summary.clone());
-                    next.push((inter, v));
+                    next.push((inter, mode.step(cur, &p.summary)));
                 }
             }
         }
-        acc = next;
+        acc = merge_acc(next);
     }
     acc.into_iter()
-        .map(|(packets, sums)| Part {
+        .map(|(packets, a)| Part {
             packets,
-            summary: combine(&sums),
+            summary: mode.finish(a),
         })
         .collect()
 }
@@ -494,8 +580,8 @@ pub fn merge(parts: Vec<Part>) -> Vec<Part> {
 /// The parts of each alternative or copy of one decision point, by index.
 type Groups = BTreeMap<u32, Vec<Part>>;
 
-/// The parts of one node. It takes the parts of each child from `done`.
-fn aggregate_node(node: &ExecNode, done: &mut [Option<Vec<Part>>]) -> Result<Vec<Part>, String> {
+/// The parts of one node. It reads the parts of each child from `done`.
+fn aggregate_node(node: &ExecNode, done: &[Option<Vec<Part>>]) -> Result<Vec<Part>, String> {
     let mut plain = Vec::new();
     let mut choices: BTreeMap<(FunctionId, String), (AlternativeKind, Groups)> = BTreeMap::new();
     let mut floods: BTreeMap<(FunctionId, String), Groups> = BTreeMap::new();
@@ -506,7 +592,8 @@ fn aggregate_node(node: &ExecNode, done: &mut [Option<Vec<Part>>]) -> Result<Vec
                 summary: Summary::Same(end.verdict.clone()),
             }],
             (None, Some(n)) => done[n]
-                .take()
+                .as_ref()
+                .cloned()
                 .ok_or_else(|| format!("the child of {} has no summary", node.function))?,
             (None, None) => return Err(format!("an edge of {} has no end", node.function)),
         };
@@ -542,14 +629,12 @@ fn aggregate_node(node: &ExecNode, done: &mut [Option<Vec<Part>>]) -> Result<Vec
     for ((choice, _), (kind, alts)) in choices {
         let groups = alts.into_values().collect();
         all.extend(match kind {
-            AlternativeKind::Choice => refine(groups, &combine_paths),
-            AlternativeKind::Candidate => {
-                refine(groups, &|s: &[Summary]| combine_candidates(&choice, s))
-            }
+            AlternativeKind::Choice => refine(groups, CombineMode::Paths),
+            AlternativeKind::Candidate => refine(groups, CombineMode::Candidates(&choice)),
         });
     }
     for copies in floods.into_values() {
-        all.extend(refine(copies.into_values().collect(), &combine_flood));
+        all.extend(refine(copies.into_values().collect(), CombineMode::Flood));
     }
     Ok(merge(all))
 }

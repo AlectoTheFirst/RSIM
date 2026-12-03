@@ -31,8 +31,8 @@ use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::bgp::{
     AdminValue, Asn, BgpInput, BgpProcess, ConvergenceKind, Event, Family, IgpRoute, IgpSource,
-    IgpView, Neighbor, RedistSource, Redistribution, Resolution, RouteDistinguisher, Session,
-    SessionEnd, compute,
+    IgpView, Neighbor, Network, RedistSource, Redistribution, Resolution, RouteDistinguisher,
+    RouteKey, Session, SessionEnd, compute, install_candidates,
 };
 use rsim_routing::ospf::build::{RouterInput, build};
 use rsim_routing::ospf::config::{Area, NetworkType, OspfInterface, Process, RouterConfig};
@@ -111,7 +111,7 @@ fn span() -> SourceSpan {
     SourceSpan::new("bench", 1, 1)
 }
 
-fn name(site: u8, i: u8) -> String {
+fn name(site: u16, i: u8) -> String {
     match i {
         1 | 2 => format!("s{site}-spine{i}"),
         19 | 20 => format!("s{site}-bl{}", i - 18),
@@ -120,33 +120,39 @@ fn name(site: u8, i: u8) -> String {
 }
 
 /// The router ID and the address of loopback 0.
-fn lo0(site: u8, i: u8) -> Ipv4Addr {
-    v4(10, 255, site, i)
+fn lo0(site: u16, i: u8) -> Ipv4Addr {
+    v4(10, 255 - (site >> 8) as u8, (site & 0xff) as u8, i)
 }
 
 /// The tunnel end address of loopback 1.
-fn lo1(site: u8, i: u8) -> Ipv4Addr {
-    v4(10, 254, site, i)
+fn lo1(site: u16, i: u8) -> Ipv4Addr {
+    v4(10, 250 - (site >> 8) as u8, (site & 0xff) as u8, i)
 }
 
 /// The addresses of the link of spine `k` to the device `j`: the spine end
 /// and the device end of a /31.
-fn link(site: u8, k: u8, j: u8) -> (Ipv4Addr, Ipv4Addr) {
-    (
-        v4(10, 100 + k, site, 2 * j),
-        v4(10, 100 + k, site, 2 * j + 1),
-    )
+fn link(site: u16, k: u8, j: u8) -> (Ipv4Addr, Ipv4Addr) {
+    let b = 100 + 2 * (site >> 8) as u8 + k;
+    let c = (site & 0xff) as u8;
+    (v4(10, b, c, 2 * j), v4(10, b, c, 2 * j + 1))
 }
 
 /// The addresses of the link of border leaf `k` of a site to hub `k`: the
 /// hub end and the border leaf end of a /31.
-fn hub_link(site: u8, k: u8) -> (Ipv4Addr, Ipv4Addr) {
-    (v4(100, 63 + k, site, 0), v4(100, 63 + k, site, 1))
+fn hub_link(site: u16, k: u8) -> (Ipv4Addr, Ipv4Addr) {
+    let b = 63 + 2 * (site >> 8) as u8 + k;
+    let c = (site & 0xff) as u8;
+    (v4(100, b, c, 0), v4(100, b, c, 1))
 }
 
-fn tenant(site: u8, leaf: u8, t: u8) -> Prefix {
+fn tenant(site: u16, leaf: u8, t: u8) -> Prefix {
     Prefix::new(
-        IpAddr::V4(v4(172, 16 + site / 16, (site % 16) * 16 + leaf, 64 * t)),
+        IpAddr::V4(v4(
+            172,
+            16 + (site / 16) as u8,
+            ((site % 16) * 16 + u16::from(leaf)) as u8,
+            64 * t,
+        )),
         26,
     )
 }
@@ -168,7 +174,7 @@ fn ospf_if(n: &str, addr: Ipv4Addr, len: u8, network: NetworkType, cost: u32) ->
 }
 
 /// The OSPF input of device `i` of a site.
-fn ospf_router(site: u8, i: u8) -> RouterInput {
+fn ospf_router(site: u16, i: u8) -> RouterInput {
     let mut interfaces = vec![
         ospf_if("loopback0", lo0(site, i), 32, NetworkType::Loopback, 1),
         ospf_if("loopback1", lo1(site, i), 32, NetworkType::Loopback, 1),
@@ -216,7 +222,7 @@ fn ospf_router(site: u8, i: u8) -> RouterInput {
     )
 }
 
-fn site_as(site: u8) -> u32 {
+fn site_as(site: u16) -> u32 {
     64512 + u32::from(site)
 }
 
@@ -265,18 +271,14 @@ impl IgpView for View {
     }
 }
 
-fn main() {
-    let sites = env_num("RSIM_ROUTING_SITES", 50).min(255) as u8;
-    let tenants = env_num("RSIM_ROUTING_TENANTS", 4).min(4) as u8;
-    let cap = env_num("RSIM_ROUTING_CAP_GIB", 12);
-    CAP.store((cap as isize) << 30, Ordering::Relaxed);
-
+fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
     let start = reset_peak();
     let t = Instant::now();
     let mut ospf_in: BTreeMap<String, RouterInput> = BTreeMap::new();
     let mut input = BgpInput::default();
     let mut view = View::default();
     let hubs = ["hub1", "hub2"];
+    let default_prefix = Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     for (k, h) in hubs.iter().enumerate() {
         let k = k as u8 + 1;
         let mut p = BgpProcess::new(
@@ -286,6 +288,14 @@ fn main() {
             Asn(HUB_AS),
             v4(10, 253, 0, k),
         );
+        if with_default {
+            p.options.network_import_check = Some(false);
+            p.networks.push(Network {
+                key: RouteKey::unicast(default_prefix),
+                policy: None,
+                spans: Vec::new(),
+            });
+        }
         let mut connected = Vec::new();
         for s in 0..sites {
             let (hub, bl) = hub_link(s, k);
@@ -396,7 +406,7 @@ fn main() {
     }
     let devices = usize::from(sites) * usize::from(DEVICES) + hubs.len();
     out(format!(
-        "estate: {sites} sites, {devices} devices, {} processes, {} sessions, {} tenant networks, generated in {:.2} s, {:.1} MiB",
+        "[{label}] estate: {sites} sites, {devices} devices, {} processes, {} sessions, {} tenant networks, default={with_default}, generated in {:.2} s, {:.1} MiB",
         input.processes.len(),
         input.sessions.len(),
         input.igp_routes.len(),
@@ -408,7 +418,7 @@ fn main() {
     let t = Instant::now();
     let built = build(&ospf_in);
     out(format!(
-        "ospf build: {} databases in {:.2} s, peak {:.1} MiB",
+        "[{label}] ospf build: {} databases in {:.2} s, peak {:.1} MiB",
         built.databases.len(),
         t.elapsed().as_secs_f64(),
         peak_above(start)
@@ -430,7 +440,7 @@ fn main() {
         }
     }
     out(format!(
-        "ospf shortest paths: {} routers, {routes} routes in {:.2} s, peak {:.1} MiB",
+        "[{label}] ospf shortest paths: {} routers, {routes} routes in {:.2} s, peak {:.1} MiB",
         built.databases.len(),
         t.elapsed().as_secs_f64(),
         peak_above(start)
@@ -466,9 +476,55 @@ fn main() {
     }
     let largest = r.groups.iter().map(|g| g.keys.len()).max().unwrap_or(0);
     out(format!(
-        "bgp: {} prefix groups, largest {largest} keys, {} routes, {rounds} rounds with a change, {searches} searches, {kinds:?} in {secs:.2} s, peak {:.1} MiB",
+        "[{label}] bgp: {} prefix groups, largest {largest} keys, {} routes, {rounds} rounds with a change, {searches} searches, {kinds:?} in {secs:.2} s, peak {:.1} MiB",
         r.groups.len(),
         r.routes.len(),
         peak_above(start)
     ));
+
+    let start = reset_peak();
+    let t = Instant::now();
+    let cands = install_candidates(&r, &input.processes);
+    let mut installed = 0usize;
+    for ((device, vrf), mut list) in cands {
+        if let Some(conn) = view.connected.get(&(device.clone(), vrf.clone())) {
+            for &p in conn {
+                list.push(rsim_routing::Candidate::new(
+                    p,
+                    0,
+                    rsim_functions::Route::new(
+                        rsim_functions::RouteKind::Connected,
+                        vec![rsim_functions::RouteNextHop {
+                            interface: rsim_core::InterfaceId::new("eth0"),
+                            gateway: None,
+                            next: rsim_core::FunctionId::new(format!("{device}/out/eth0")),
+                        }],
+                        Vec::new(),
+                    ),
+                ));
+            }
+        }
+        let fib = rsim_routing::install(list, false);
+        installed += fib.entries().len();
+    }
+    out(format!(
+        "[{label}] install: {installed} FIB entries in {:.2} s, peak {:.1} MiB",
+        t.elapsed().as_secs_f64(),
+        peak_above(start)
+    ));
+}
+
+fn main() {
+    let sites = env_num("RSIM_ROUTING_SITES", 50).min(1000) as u16;
+    let default_sites = env_num("RSIM_ROUTING_DEFAULT_SITES", 5).min(1000) as u16;
+    let tenants = env_num("RSIM_ROUTING_TENANTS", 4).min(4) as u8;
+    let cap = env_num("RSIM_ROUTING_CAP_GIB", 12);
+    CAP.store((cap as isize) << 30, Ordering::Relaxed);
+
+    if sites > 0 {
+        run_case("evpn", sites, tenants, false);
+    }
+    if default_sites > 0 {
+        run_case("evpn+default", default_sites, tenants, true);
+    }
 }

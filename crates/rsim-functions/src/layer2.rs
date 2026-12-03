@@ -106,13 +106,6 @@ fn any_tag() -> RulePredicate {
     })
 }
 
-fn dst_mac_is(m: Mac) -> RulePredicate {
-    exact(Match {
-        dst_mac: MacCond::In(BTreeSet::from([m])),
-        ..Match::any()
-    })
-}
-
 /// The branches of a layer 2 function: the function runs on the frames
 /// with no inner VLAN tag, and a frame with an inner tag is unknown.
 pub(crate) fn with_inner_tag(
@@ -254,22 +247,40 @@ impl NetFunction for HostResolution {
             let (sources, src_none, src_unc) = self.by_address(AddrField::Src, input);
             unknown(src_none, "no MAC of the source address".into(), &mut out);
             unknown(src_unc, "source address not known".into(), &mut out);
+            let local_trie: Option<TriePrefixTable<()>> = (self.local.len() > 1).then(|| {
+                let mut t = TriePrefixTable::new();
+                for p in &self.local {
+                    t.insert(*p, ());
+                }
+                t
+            });
             for (src_mac, src_spans, set) in sources {
-                let local: TriePrefixTable<()> = {
-                    let mut t = TriePrefixTable::new();
-                    for p in &self.local {
-                        t.insert(*p, ());
+                let (on_links, unmatched, unc) = match self.local.as_slice() {
+                    [] => (Vec::new(), set, input.empty()),
+                    [only] => {
+                        let s = set.split_prefix(AddrField::Dst, *only);
+                        let matched = if s.matched.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![s.matched]
+                        };
+                        (matched, s.unmatched, s.uncertain)
                     }
-                    t
+                    _ => {
+                        let part = set.partition_by_prefix(
+                            AddrField::Dst,
+                            local_trie.as_ref().expect("built for len > 1"),
+                        );
+                        (
+                            part.matched.into_iter().map(|(_, _, s)| s).collect(),
+                            part.unmatched,
+                            part.uncertain,
+                        )
+                    }
                 };
-                let part = set.partition_by_prefix(AddrField::Dst, &local);
-                unknown(
-                    part.uncertain,
-                    "destination address not known".into(),
-                    &mut out,
-                );
+                unknown(unc, "destination address not known".into(), &mut out);
                 let mut targets: Vec<(Mac, Vec<SourceSpan>, PacketSet, String)> = Vec::new();
-                for (_, _, on_link) in part.matched {
+                for on_link in on_links {
                     let (dst, none, unc) = self.by_address(AddrField::Dst, &on_link);
                     unknown(none, "no MAC of the local destination".into(), &mut out);
                     unknown(unc, "destination address not known".into(), &mut out);
@@ -279,13 +290,10 @@ impl NetFunction for HostResolution {
                     );
                 }
                 match &self.gateway {
-                    Some(g) => targets.push((
-                        g.mac,
-                        g.spans.clone(),
-                        part.unmatched,
-                        "the gateway".to_string(),
-                    )),
-                    None => unknown(part.unmatched, "no gateway".into(), &mut out),
+                    Some(g) => {
+                        targets.push((g.mac, g.spans.clone(), unmatched, "the gateway".to_string()))
+                    }
+                    None => unknown(unmatched, "no gateway".into(), &mut out),
                 }
                 for (dst_mac, dst_spans, set, what) in targets {
                     let rw = Rewrite {
@@ -583,28 +591,21 @@ impl NetFunction for MacLookup {
                 )];
             };
             let mut out = Vec::new();
-            let mut rest = input.clone();
-            let mut unclear = input.empty();
-            if let Some(table) = self.tables.get(bd) {
-                for (mac, e) in table {
-                    if rest.is_empty() {
-                        break;
-                    }
-                    let s = rest.split(&dst_mac_is(*mac));
-                    rest = s.unmatched;
-                    unclear = unclear.union(&s.uncertain);
-                    if s.matched.is_empty() {
+            let (rest, unclear) = if let Some(table) = self.tables.get(bd) {
+                let mp = input.partition_by_dst_mac(table);
+                for (mac, e, matched) in mp.matched {
+                    if matched.is_empty() {
                         continue;
                     }
                     let inport = ctx.ingress_port.known();
                     let isolated = inport
                         .and_then(|p| self.blocked.get(p))
-                        .is_some_and(|m| m.contains(mac));
+                        .is_some_and(|m| m.contains(&mac));
                     let b = if matches!(ctx.ingress_port, Attr::Unknown)
                         && (!self.blocked.is_empty() || !self.hairpin.contains(&e.port))
                     {
                         self.meta.unknown(
-                            s.matched,
+                            matched,
                             ReasonCode::UnknownAttribute,
                             "ingress port not known",
                             ctx,
@@ -612,7 +613,7 @@ impl NetFunction for MacLookup {
                         )
                     } else if isolated {
                         self.meta.drop(
-                            s.matched,
+                            matched,
                             ReasonCode::Denied,
                             format!(
                                 "{mac:?} isolated from port {}",
@@ -623,7 +624,7 @@ impl NetFunction for MacLookup {
                         )
                     } else if inport == Some(&e.port) && !self.hairpin.contains(&e.port) {
                         self.meta.drop(
-                            s.matched,
+                            matched,
                             ReasonCode::Denied,
                             format!("{mac:?} on ingress port {}", e.port),
                             ctx,
@@ -631,7 +632,7 @@ impl NetFunction for MacLookup {
                         )
                     } else if let Some(next) = self.egress.get(&e.port) {
                         self.meta.forward(
-                            s.matched,
+                            matched,
                             next,
                             ReasonCode::Resolved,
                             format!("{mac:?} on port {}, bridge domain {bd}", e.port),
@@ -640,7 +641,7 @@ impl NetFunction for MacLookup {
                         )
                     } else {
                         self.meta.unknown(
-                            s.matched,
+                            matched,
                             ReasonCode::IncompleteTable,
                             format!("no egress function of port {}", e.port),
                             ctx,
@@ -649,7 +650,10 @@ impl NetFunction for MacLookup {
                     };
                     push_nonempty(&mut out, b.with_spans(e.spans.clone()));
                 }
-            }
+                (mp.unmatched, mp.uncertain)
+            } else {
+                (input.clone(), input.empty())
+            };
             push_nonempty(
                 &mut out,
                 self.meta.forward(
@@ -926,24 +930,31 @@ impl NetFunction for PortEgress {
             delivered.device = Attr::Known(self.meta.device.clone());
             delivered.egress_interface = Attr::Known(InterfaceId::new(self.port.to_string()));
             let mut out = Vec::new();
-            let mut rest = set;
-            for (mac, e) in &self.hosts {
-                let s = rest.split(&dst_mac_is(*mac));
-                rest = s.unmatched.union(&s.uncertain);
-                push_nonempty(
-                    &mut out,
-                    self.meta.branch(
-                        s.matched,
-                        Outcome::Deliver(Destination::Endpoint(e.clone())),
-                        Reason::new(
-                            ReasonCode::Delivered,
-                            format!("deliver to {e} on port {} {shown}", self.port),
+            let rest = if self.hosts.is_empty() {
+                set
+            } else {
+                let mp = set.partition_by_dst_mac(&self.hosts);
+                for (_, e, matched) in mp.matched {
+                    push_nonempty(
+                        &mut out,
+                        self.meta.branch(
+                            matched,
+                            Outcome::Deliver(Destination::Endpoint(e.clone())),
+                            Reason::new(
+                                ReasonCode::Delivered,
+                                format!("deliver to {e} on port {} {shown}", self.port),
+                            ),
+                            delivered.clone(),
+                            state,
                         ),
-                        delivered.clone(),
-                        state,
-                    ),
-                );
-            }
+                    );
+                }
+                if mp.uncertain.is_empty() {
+                    mp.unmatched
+                } else {
+                    mp.unmatched.union(&mp.uncertain)
+                }
+            };
             push_nonempty(
                 &mut out,
                 self.meta.unknown(
