@@ -245,7 +245,7 @@ pub const MERGE: MergeRules = MergeRules {
         ),
         (
             "interface */switchport trunk allowed vlan ..",
-            LineRule::Replace(4),
+            LineRule::Group(4),
         ),
         ("ip access-list ../* permit ..", LineRule::Ordered),
         ("ip access-list ../* deny ..", LineRule::Ordered),

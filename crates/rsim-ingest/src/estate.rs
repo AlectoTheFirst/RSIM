@@ -138,6 +138,9 @@ struct ScenarioPlan {
     ospf_gaps: Vec<OspfGap>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
     filters: Vec<crate::session_check::FilterCheck>,
+    /// With a filter check: the span of a changed filter and the OSPFv2
+    /// interfaces of the base that are up and not passive.
+    checked: Option<(SourceSpan, Vec<crate::session_check::OspfPort>)>,
     routes: Vec<crate::bgp_build::RouteEdit>,
     /// The BGP calculation of the base.
     base_bgp: Option<crate::bgp_build::BgpBuild>,
@@ -761,6 +764,7 @@ pub fn assemble_scenario(
         base_bgp: base.bgp_routing.take(),
         ..ScenarioPlan::default()
     };
+    let mut filter_notes: Vec<(String, String)> = Vec::new();
     if !filters.is_empty() {
         let build = |b: TwinBuilder, what: &str| {
             b.build().map_err(|errors| {
@@ -791,8 +795,18 @@ pub fn assemble_scenario(
         let sessions = plan.base_bgp.as_ref().map(|b| &b.input.sessions[..]);
         let checked = check.sessions(sessions.unwrap_or_default());
         plan.filters = checked;
+        plan.checked = filters
+            .values()
+            .find_map(|c| c.spans.first().cloned())
+            .map(|span| (span, base.ospf_ports.clone()));
         for a in check.adjacencies(&base.ospf_ports) {
             if a.down {
+                for (device, interface) in &a.ends {
+                    filter_notes.push((
+                        device.clone(),
+                        format!("ospf adjacency on {interface}: the filters of the scenario take it down"),
+                    ));
+                }
                 plan.ospf.push(OspfEdit {
                     layer: String::new(),
                     ends: a.ends,
@@ -922,6 +936,9 @@ pub fn assemble_scenario(
     e.guard = base.guard;
     e.ospf_guard = base.ospf_guard;
     e.mtu.extend(overrides);
+    for (device, note) in filter_notes {
+        e.notes.entry(device).or_default().push(note);
+    }
     for (device, stack) in &stacks {
         let (Some(map), Some(cov)) = (patches.get(device), e.coverage.get(device)) else {
             continue;
@@ -1662,24 +1679,6 @@ fn assemble_pass(
     }
     {
         use rsim_routing::ospf::Version;
-        if let Plan::Scenario(sc) = &plan {
-            for g in &sc.ospf_gaps {
-                let Some(input) = ospf_in.get_mut(&g.device) else {
-                    continue;
-                };
-                for p in &mut input.config.processes {
-                    let hit = match &g.interface {
-                        Some(i) => {
-                            p.version == Version::V2 && p.interfaces.iter().any(|x| &x.name == i)
-                        }
-                        None => p.version == Version::V3 && !p.interfaces.is_empty(),
-                    };
-                    if hit {
-                        p.unhandled.push((g.text.clone(), g.span.clone()));
-                    }
-                }
-            }
-        }
         for (d, input) in &ospf_in {
             for p in input
                 .config
@@ -1695,6 +1694,39 @@ fn assemble_pass(
                             address,
                             len,
                         });
+                    }
+                }
+            }
+        }
+        if let Plan::Scenario(sc) = &plan {
+            let new = sc.checked.iter().flat_map(|(span, was)| {
+                e.ospf_ports
+                    .iter()
+                    .filter(|p| !was.contains(p))
+                    .map(|p| OspfGap {
+                        device: p.device.clone(),
+                        interface: Some(p.interface.clone()),
+                        text: format!(
+                            "adjacency on {}: session filters not decided: the base does not have the OSPF interface",
+                            p.interface
+                        ),
+                        span: span.clone(),
+                    })
+            });
+            let new: Vec<OspfGap> = new.collect();
+            for g in sc.ospf_gaps.iter().chain(&new) {
+                let Some(input) = ospf_in.get_mut(&g.device) else {
+                    continue;
+                };
+                for p in &mut input.config.processes {
+                    let hit = match &g.interface {
+                        Some(i) => {
+                            p.version == Version::V2 && p.interfaces.iter().any(|x| &x.name == i)
+                        }
+                        None => p.version == Version::V3 && !p.interfaces.is_empty(),
+                    };
+                    if hit {
+                        p.unhandled.push((g.text.clone(), g.span.clone()));
                     }
                 }
             }
@@ -2125,6 +2157,7 @@ fn assemble_pass(
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
             filters: &sc.filters,
+            checked: sc.checked.is_some(),
             routes: &sc.routes,
             spans: &sc.spans,
         }),

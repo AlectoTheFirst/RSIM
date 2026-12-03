@@ -934,6 +934,117 @@ fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
     );
 }
 
+fn snippet(device: &str, text: &str) -> Layer {
+    Layer::Source(SourcePatch::MergeSnippet {
+        device: device.into(),
+        section: "config".into(),
+        text: text.into(),
+    })
+}
+
+#[test]
+fn an_acl_that_blocks_ospf_takes_the_adjacency_down_on_a_router_with_a_default_route() {
+    let mut inputs = inputs();
+    for i in &mut inputs {
+        if let Input::Iosxr { name, sections, .. } = i
+            && name == "x1"
+        {
+            let rib = fixture("x1-rib.txt").replace(
+                "L    192.0.2.1/32",
+                "S*   0.0.0.0/0 [1/0] via 198.51.100.1, 1d00h\nL    192.0.2.1/32",
+            );
+            sections.insert("rib".into(), (rib.into_bytes(), "x1/rib".into()));
+        }
+    }
+    let layer = snippet(
+        "x1",
+        "ipv4 access-list NO-OSPF\n 10 deny ospf any any\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/1\n ipv4 access-group NO-OSPF ingress\n",
+    );
+    let s = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer])
+        .expect("the scenario builds");
+    assert_eq!(gaps(&s), Vec::<String>::new());
+    assert_eq!(installed(&s, "x2"), Vec::<String>::new());
+    assert!(s.notes["x1"].contains(
+        &"ospf adjacency on TenGigE0/0/0/1: the filters of the scenario take it down".to_string()
+    ));
+}
+
+#[test]
+fn a_session_that_the_base_does_not_have_is_a_gap_with_a_filter_layer() {
+    let neighbor = |a: &str| {
+        format!(
+            "router bgp 64502\n neighbor {a}\n  remote-as 64502\n  update-source Loopback0\n  address-family ipv4 unicast\n"
+        )
+    };
+    let acl = "ipv4 access-list T\n 10 permit ipv4 any any\n";
+    let build = |x2: &str| {
+        let layers = [snippet("x2", x2), snippet("x3", &neighbor("192.0.2.2"))];
+        assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds")
+    };
+    assert_eq!(gaps(&build(&neighbor("192.0.2.3"))), Vec::<String>::new());
+    assert_eq!(
+        gaps(&build(&format!("{acl}{}", neighbor("192.0.2.3")))),
+        [
+            "x2: bgp gap: neighbor 192.0.2.3: session filters not decided: the base does not have the session on x2",
+            "x3: bgp gap: neighbor 192.0.2.2: session filters not decided: the base does not have the session on x3"
+        ]
+    );
+}
+
+#[test]
+fn a_class_with_no_step_at_a_device_with_a_changed_filter_is_not_decided() {
+    use rsim_ingest::session_check::{Changed, Check};
+    let e = assemble(inputs());
+    let bgp = e.bgp_routing.as_ref().expect("a BGP calculation");
+    // This twin has no interface Ethernet1/1 of n1, so no packet starts there.
+    let n1 = fixture("n1-config.txt").replace(
+        "interface Ethernet1/1\n  description x1\n  no switchport\n  ip address 198.51.100.1/30\n  no shutdown\n",
+        "",
+    );
+    let other = assemble(inputs_with(&n1, &fixture("x1-config.txt")));
+    let twin = other.builder.build().expect("the twin builds");
+    let check = |device: &str| {
+        let changed = BTreeMap::from([(
+            device.to_string(),
+            Changed {
+                spans: vec![row_span(device, "config", "b1", 0)],
+                own: false,
+            },
+        )]);
+        let found = Check {
+            base: &twin,
+            now: &twin,
+            changed: &changed,
+            igp: &bgp.igp,
+            rules: &|_: &str| None,
+            word: &|_: &str, _: &str| false,
+        }
+        .sessions(&bgp.input.sessions);
+        found
+            .iter()
+            .map(|f| {
+                (
+                    f.session.a.device.clone(),
+                    f.session.b.device.clone(),
+                    f.down,
+                    f.text.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        check("n1"),
+        [(
+            "n1".to_string(),
+            "x1".to_string(),
+            false,
+            "the result of the filters is not known".to_string()
+        )]
+    );
+    assert_eq!(check("x3").iter().filter(|f| f.0 == "n1").count(), 0);
+}
+
 #[test]
 fn an_acl_that_blocks_bfd_on_a_device_with_a_bfd_line_is_a_gap() {
     let x1 = fixture("x1-config.txt").replace("hostname x1\n", "hostname x1\nbfd\n!\n");

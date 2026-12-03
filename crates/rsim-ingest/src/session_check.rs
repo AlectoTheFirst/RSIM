@@ -20,7 +20,8 @@
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
 //! in each other case. A packet to 224.0.0.5 arrives when it gets to the
-//! route lookup of the device.
+//! route lookup of the device. A class with no step, for example at an
+//! interface with no ingress function, is not known.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -252,8 +253,10 @@ impl Check<'_> {
                 let on = |s: &&rsim_core::TraceStep| s.device.as_ref().map(ToString::to_string);
                 seen.devices.extend(b.steps.iter().filter_map(on));
                 let last = b.steps.last();
-                let lookup = last.is_some_and(|s| s.kind == FunctionKind::RouteLookup)
-                    && last.and_then(on).as_deref() == Some(to);
+                let lookup = b
+                    .steps
+                    .iter()
+                    .any(|s| s.kind == FunctionKind::RouteLookup && on(s).as_deref() == Some(to));
                 kinds.insert(match b.verdict {
                     _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
                     Verdict::Deliver(Destination::Device(d))
@@ -335,9 +338,14 @@ impl Check<'_> {
     fn class(&self, at: &[(String, String)], spec: &SetSpec, to: &str, arrival: Arrival) -> Class {
         let base = self.run(self.base, at, spec, to, arrival);
         let now = self.run(self.now, at, spec, to, arrival);
+        // The devices of the steps, the devices of the interfaces and the
+        // device of the other end, with a changed filter.
+        let to = to.to_string();
         let devices: BTreeSet<String> = base
             .devices
             .union(&now.devices)
+            .chain(at.iter().map(|(d, _)| d))
+            .chain(std::iter::once(&to))
             .filter(|d| self.changed.contains_key(*d))
             .cloned()
             .collect();

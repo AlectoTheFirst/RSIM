@@ -19,6 +19,9 @@ pub enum LineRule {
     /// The line takes the place of the sibling with the same rule. With no
     /// such sibling, it is the last child.
     Same,
+    /// The line takes the place of each sibling with the same first `n`
+    /// words. With no such sibling, it is the last child.
+    Group(usize),
     /// The line is the last child.
     Add,
     /// The first word is a sequence number. The line takes the place of the
@@ -256,6 +259,21 @@ fn merge_stanza(
             n => return Err(err(&format!("the config has {n} stanzas with this line"))),
         }
     } else if !same.is_empty() {
+        if let Some((_, LineRule::Group(n))) = rules.rule(path, &s.key) {
+            let id = first_words(&s.key, n);
+            let others: Vec<(u32, u32)> = parent
+                .children()
+                .iter()
+                .filter(|c| c.key != s.key && first_words(&c.key, n) == id)
+                .map(|c| (c.first_line, c.last_line))
+                .collect();
+            for (first, last) in others.iter().rev() {
+                text.remove(*first, *last);
+            }
+            if !others.is_empty() {
+                text.again(read);
+            }
+        }
         return Ok(());
     }
     let negated = s
@@ -349,7 +367,23 @@ fn merge_stanza(
             ))),
         }
     };
+    // The other lines that the new lines replace, in the order of the config.
+    let mut more: Vec<(u32, u32)> = Vec::new();
     let (replace, after): (Option<(u32, u32)>, u32) = match found.map(|f| f.1) {
+        Some(LineRule::Group(n)) => {
+            let id = first_words(&s.key, n);
+            let hits = siblings()
+                .filter(|c| first_words(&c.key, n) == id)
+                .map(leaf)
+                .collect::<Result<Vec<_>, _>>()?;
+            match hits.split_first() {
+                Some((first, rest)) => {
+                    more = rest.to_vec();
+                    (Some(*first), first.0 - 1)
+                }
+                None => (None, end),
+            }
+        }
         Some(LineRule::Same) => one(siblings()
             .filter(|c| rules.rule(path, &c.key).map(|f| f.0) == found.map(|f| f.0))
             .collect())?,
@@ -404,6 +438,9 @@ fn merge_stanza(
             (None, end)
         }
     };
+    for (first, last) in more.iter().rev() {
+        text.remove(*first, *last);
+    }
     if let Some((first, last)) = replace {
         text.remove(first, last);
     }
@@ -599,6 +636,8 @@ mod tests {
             ("ip access-group * out", LineRule::Same),
             ("router ospf */network ..", LineRule::Add),
             ("interface */network ..", LineRule::Replace(1)),
+            ("interface */allowed vlan add ..", LineRule::Add),
+            ("interface */allowed vlan ..", LineRule::Group(2)),
         ],
         kept_negations: &["no shutdown", "no switchport"],
     };
@@ -621,6 +660,56 @@ end
 
     fn merge(snippet: &str) -> Result<String, String> {
         merge_text(BASE, snippet, read, &RULES)
+    }
+
+    #[test]
+    fn a_line_of_a_group_takes_the_place_of_each_line_of_its_group() {
+        let base = "interface Ethernet1/3\n  allowed vlan 10,20\n  description a\n  allowed vlan add 21\n  allowed vlan add 22\nend\n";
+        let merge = |snippet: &str| merge_text(base, snippet, read, &RULES).unwrap();
+        assert_eq!(
+            merge("interface Ethernet1/3\n  allowed vlan 30\n"),
+            "interface Ethernet1/3\n  allowed vlan 30\n  description a\nend\n"
+        );
+        // The line of the config takes out the other lines of its group too.
+        assert_eq!(
+            merge("interface Ethernet1/3\n  allowed vlan 10,20\n"),
+            "interface Ethernet1/3\n  allowed vlan 10,20\n  description a\nend\n"
+        );
+        assert_eq!(
+            merge("interface Ethernet1/3\n  allowed vlan add 23\n"),
+            base.replace("add 22\n", "add 22\n  allowed vlan add 23\n")
+        );
+    }
+
+    #[test]
+    fn a_line_and_its_kept_negation_take_the_place_of_each_other() {
+        let up = merge("interface Ethernet1/2\n  no shutdown\n").unwrap();
+        assert_eq!(
+            up,
+            BASE.replace(
+                "interface Ethernet1/2\n  shutdown\n",
+                "interface Ethernet1/2\n  no shutdown\n"
+            )
+        );
+        let down = merge_text(&up, "interface Ethernet1/2\n  shutdown\n", read, &RULES).unwrap();
+        assert_eq!(down, BASE);
+        // A negation that is not kept leaves no line.
+        let rules = MergeRules {
+            kept_negations: &[],
+            ..RULES
+        };
+        let out = merge_text(BASE, "interface Ethernet1/2\n  no shutdown\n", read, &rules).unwrap();
+        assert_eq!(
+            out,
+            BASE.replace(
+                "interface Ethernet1/2\n  shutdown\n",
+                "interface Ethernet1/2\n"
+            )
+        );
+        assert_eq!(
+            merge_text(&out, "interface Ethernet1/2\n  shutdown\n", read, &rules).unwrap(),
+            BASE
+        );
     }
 
     #[test]

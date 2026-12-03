@@ -380,6 +380,9 @@ pub struct Scenario<'a> {
     /// The sessions that the filters of the scenario take down, and the
     /// sessions whose state the filter check does not decide.
     pub filters: &'a [crate::session_check::FilterCheck],
+    /// True if the filter check ran. A session that the base does not have
+    /// is then a gap.
+    pub checked: bool,
     pub routes: &'a [RouteEdit],
     /// The spans of the layers of the scenario.
     pub spans: &'a [SourceSpan],
@@ -1261,6 +1264,8 @@ pub fn build(
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));
         t.install(&set);
     }
+    // The ends whose session the filters of the scenario take down.
+    let mut filtered: Vec<SessionEnd> = Vec::new();
     if let Some(sc) = scenario {
         let dead = |d: &str, a: IpAddr| sc.down_addresses.get(d).is_some_and(|s| s.contains(&a));
         let base_igp = sc.base.map(|b| &b.igp);
@@ -1348,6 +1353,7 @@ pub fn build(
             };
             match sc.filters.iter().find(same) {
                 Some(f) if f.down => {
+                    filtered.extend([s.a.clone(), s.b.clone()]);
                     down.extend([s.a.clone(), s.b.clone()]);
                     continue;
                 }
@@ -1363,6 +1369,22 @@ pub fn build(
                                     x.neighbor, f.text
                                 ),
                                 spans: f.spans.clone(),
+                            },
+                        ));
+                    }
+                }
+                None if sc.checked && !was_sessions.contains(s) => {
+                    for x in [&s.a, &s.b] {
+                        gaps.push((
+                            x.device.clone(),
+                            Gap {
+                                vrf: x.vrf.clone(),
+                                families: UNICAST.into_iter().collect(),
+                                text: format!(
+                                    "neighbor {}: session filters not decided: the base does not have the session",
+                                    x.neighbor
+                                ),
+                                spans: sc.spans.to_vec(),
                             },
                         ));
                     }
@@ -1618,6 +1640,12 @@ pub fn build(
         }
     }
     let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for x in &filtered {
+        notes.entry(x.device.clone()).or_default().push(format!(
+            "bgp neighbor {}: the filters of the scenario take the session down",
+            x.neighbor
+        ));
+    }
     for (d, x) in devices {
         for t in x.tables.iter().filter(|t| !t.complete()) {
             notes.entry(d.clone()).or_default().push(format!(
