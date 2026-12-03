@@ -18,7 +18,7 @@ use rsim_ingest::collected::Collected;
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
 use rsim_ingest::links::{External, Peer};
 use rsim_ingest::route_tables::RouteTables;
-use rsim_ingest::scenario::{Layer, SourcePatch};
+use rsim_ingest::scenario::{Layer, SourcePatch, StanzaOp, Step};
 use rsim_ingest::{classify, iosxe};
 
 const CONFIG: &[u8] = include_bytes!("fixtures/iosxe/running-config.txt");
@@ -1164,6 +1164,110 @@ fn provenance(a: &Answer) -> Vec<String> {
         .collect()
 }
 
+/// The scenario of the fixture with the layers.
+fn layered(
+    hashes: &rsim_ingest::estate::SectionHashes,
+    layers: &[Layer],
+) -> Result<Estate, String> {
+    assemble_scenario(
+        vec![Input::Iosxe {
+            name: "edge1".into(),
+            config: CONFIG.to_vec(),
+            file: "edge1/config".into(),
+            collected: Collected::default(),
+            sections: sections(),
+        }],
+        &BTreeMap::new(),
+        hashes,
+        layers,
+    )
+}
+
+fn merge(text: &str) -> Layer {
+    Layer::Source(SourcePatch::MergeSnippet {
+        device: "edge1".into(),
+        section: "config".into(),
+        text: text.into(),
+    })
+}
+
+fn patch(path: &[&str], op: StanzaOp) -> Layer {
+    Layer::Source(SourcePatch::PatchStanza {
+        device: "edge1".into(),
+        section: "config".into(),
+        path: path.iter().map(|k| Step::new(*k)).collect(),
+        op,
+    })
+}
+
+#[test]
+fn a_merged_snippet_and_a_patch_change_the_path_and_each_has_its_own_spans() {
+    let flow = |t: &Twin, port: u16| {
+        run(
+            t,
+            "GigabitEthernet0/0/4",
+            "198.51.100.77",
+            "203.0.113.20",
+            port,
+        )
+    };
+    let base = provenance(&flow(&twin(), 22));
+    // Layer 1 permits the port 22, with 3 spaces in the snippet. Layer 2
+    // denies the port 443 in the entry 20.
+    let layers = [
+        merge("ip access-list extended WAN2-IN\n   10 permit tcp any host 203.0.113.20 eq 22\n"),
+        patch(
+            &[
+                "ip access-list extended WAN2-IN",
+                "20 permit tcp any host 203.0.113.20 eq 443",
+            ],
+            StanzaOp::Set("20 deny tcp any host 203.0.113.20 eq 443".into()),
+        ),
+    ];
+    let build = || {
+        layered(&BTreeMap::new(), &layers)
+            .unwrap()
+            .builder
+            .build()
+            .unwrap()
+    };
+    let t = build();
+    let ssh = provenance(&flow(&t, 22));
+    assert_eq!(ssh[0], base[0]);
+    assert_eq!(
+        ssh[1],
+        "edge1/acl-in/GigabitEthernet0/0/4 permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 301 [edge1/config:207-207, layer 1: merge-snippet edge1/config:301-301]"
+    );
+    let https = provenance(&flow(&t, 443));
+    assert_eq!(
+        https.last().unwrap(),
+        "edge1/acl-in/GigabitEthernet0/0/4 denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/20, line 302 [edge1/config:207-207, layer 2: patch-stanza edge1/config:302-302]"
+    );
+    assert_eq!(provenance(&flow(&build(), 22)), ssh);
+}
+
+#[test]
+fn a_snippet_with_a_line_that_negates_2_lines_or_no_line_is_refused() {
+    let refused = |text: &str| layered(&BTreeMap::new(), &[merge(text)]).err().unwrap();
+    assert_eq!(
+        refused("ip access-list extended WAN2-IN\n no 20\n no 99 permit ip any any\n"),
+        "merge-snippet edge1/config: line 3 of the snippet: the config has no line that this line negates"
+    );
+    assert_eq!(
+        refused("no ip access-list extended\n"),
+        "merge-snippet edge1/config: line 1 of the snippet: this line negates 3 lines of the config"
+    );
+    assert_eq!(
+        layered(
+            &BTreeMap::new(),
+            &[patch(&["ip access-list extended NONE"], StanzaOp::Delete)]
+        )
+        .err()
+        .unwrap(),
+        "patch-stanza edge1/config: no stanza at level 1 of the path"
+    );
+}
+
 /// The scenario of the fixture with the config replaced by `candidate`.
 fn replaced(candidate: &str) -> Result<Estate, String> {
     let layer = Layer::Source(SourcePatch::ReplaceSection {
@@ -1176,18 +1280,7 @@ fn replaced(candidate: &str) -> Result<Estate, String> {
         ("edge1".to_string(), "config".to_string()),
         "base".to_string(),
     )]);
-    assemble_scenario(
-        vec![Input::Iosxe {
-            name: "edge1".into(),
-            config: CONFIG.to_vec(),
-            file: "edge1/config".into(),
-            collected: Collected::default(),
-            sections: sections(),
-        }],
-        &BTreeMap::new(),
-        &hashes,
-        &[layer],
-    )
+    layered(&hashes, &[layer])
 }
 
 /// The config with a line at the top, the entry 10 of the access list
@@ -1300,7 +1393,7 @@ fn a_replace_section_layer_with_another_base_hash_or_section_is_refused() {
     );
     assert_eq!(
         build(&[layer("rib", "base")], &known),
-        "replace-section edge1/rib: a layer replaces only the section config"
+        "replace-section edge1/rib: a source layer changes only the section config"
     );
     assert_eq!(
         build(&[layer("config", "base"), layer("config", "base")], &known),

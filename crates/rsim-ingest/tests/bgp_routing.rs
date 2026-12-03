@@ -848,6 +848,46 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
 }
 
 #[test]
+fn a_patch_that_deletes_a_line_of_an_iosxr_policy_moves_the_route() {
+    use rsim_ingest::scenario::{StanzaOp, Step};
+    let layer = Layer::Source(SourcePatch::PatchStanza {
+        device: "x1".into(),
+        section: "config".into(),
+        path: vec![
+            Step::new("route-policy FROM-N1"),
+            Step::new("if destination in ANYCAST then"),
+            Step::new("set local-preference 200"),
+        ],
+        op: StanzaOp::Delete,
+    });
+    let build = || {
+        assemble_scenario(
+            inputs(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[layer.clone()],
+        )
+        .expect("the scenario builds")
+    };
+    let now = steps(build(), "x1", "TenGigE0/0/0/2", "203.0.113.130");
+    let route = now.iter().find(|s| s.starts_with("x1/route ")).unwrap();
+    assert!(
+        route.contains("via 198.51.100.6 on TenGigE0/0/0/1"),
+        "{route}"
+    );
+    assert!(
+        route.contains("layer 1: patch-stanza x1/config:1-1"),
+        "{route}"
+    );
+    let ingress = now
+        .iter()
+        .find(|s| s.starts_with("x1/in/TenGigE0/0/0/2 "))
+        .unwrap();
+    assert!(ingress.contains("[x1/config:13-15"), "{ingress}");
+    assert_eq!(steps(build(), "x1", "TenGigE0/0/0/2", "203.0.113.130"), now);
+}
+
+#[test]
 fn a_reflected_route_of_a_client_with_no_router_id_makes_its_group_not_computed() {
     let mut inputs = inputs();
     for i in &mut inputs {

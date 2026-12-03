@@ -1142,6 +1142,59 @@ fn router_steps(a: &Answer) -> Vec<String> {
 }
 
 #[test]
+fn a_merged_json_snippet_and_a_json_patch_change_the_vyos_policy() {
+    use rsim_ingest::scenario::{StanzaOp, Step};
+    // Layer 1 adds the rule 5 of GUEST-LAN. Layer 2 sets its action to drop.
+    let snippet = serde_json::json!({"firewall": {"ipv4": {"name": {"GUEST-LAN": {"rule": {"5": {
+        "action": "accept", "destination": {"port": "22"}, "protocol": "tcp"
+    }}}}}}});
+    let merge = Layer::Source(SourcePatch::MergeSnippet {
+        device: "r1".into(),
+        section: "config".into(),
+        text: snippet.to_string(),
+    });
+    let keys = [
+        "firewall",
+        "ipv4",
+        "name",
+        "GUEST-LAN",
+        "rule",
+        "5",
+        "action",
+    ];
+    let drop = Layer::Source(SourcePatch::PatchStanza {
+        device: "r1".into(),
+        section: "config".into(),
+        path: keys.iter().map(|k| Step::new(*k)).collect(),
+        op: StanzaOp::Set("\"drop\"".into()),
+    });
+    let steps_of = |layers: &[Layer]| {
+        let inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        let t = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds");
+        router_steps(&run(&t, "192.0.2.70", "192.0.2.50", 22))
+    };
+    let one = steps_of(std::slice::from_ref(&merge));
+    assert_eq!(
+        one.iter().find(|s| s.starts_with("r1/policy ")).unwrap(),
+        "r1/policy permitted, policy r1:firewall:zone rule GUEST-LAN/5, line 58 [r1/config:145-169, r1/config:170-200, r1/config:201-221, r1/config:222-248, layer 1: merge-snippet r1/config:58-64]"
+    );
+    let two = steps_of(&[merge, drop]);
+    let last = two.last().unwrap();
+    assert!(
+        last.starts_with("r1/policy denied, policy r1:firewall:zone rule GUEST-LAN/5"),
+        "{two:#?}"
+    );
+    assert!(
+        last.ends_with("layer 2: patch-stanza r1/config:58-64]"),
+        "{last}"
+    );
+}
+
+#[test]
 fn an_unhandled_stanza_of_a_replaced_vyos_config_is_in_the_coverage() {
     let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
     v["firewall"]["ipv4"]["name"]["GUEST-LAN"]["rule"]["5"] = serde_json::json!({
