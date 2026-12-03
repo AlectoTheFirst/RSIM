@@ -619,7 +619,9 @@ impl<'t> Executor<'t> {
             &mut nodes,
             &mut visited,
         )?];
-        while let Some(top) = stack.last_mut() {
+        while !stack.is_empty() {
+            let depth = stack.len();
+            let top = stack.last_mut().expect("stack is non-empty");
             let Some(b) = top.pending.next() else {
                 let done = stack.pop().expect("top exists");
                 if let Some(list) = visited.get_mut(&done.key) {
@@ -661,7 +663,6 @@ impl<'t> Executor<'t> {
             let parent = top.node;
             let step = trace_step(top.f.as_ref(), &top.packets, &b);
             fault_of(&top.packets)?;
-            let depth = stack.len();
             match &b.outcome {
                 Outcome::Forward(next) => {
                     let next_key = LoopKey {
