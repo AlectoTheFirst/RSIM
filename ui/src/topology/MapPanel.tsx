@@ -120,6 +120,7 @@ interface Page {
 function Endpoints(props: { twin: string; device: string }) {
   const [page, setPage] = useState<Page>({ device: "", rows: [], cursor: null, busy: false });
   const [current, setCurrent] = useState<number | null>(null);
+  const [query, setQuery] = useState("");
 
   const load = (device: string, cursor: string | null, rows: EndpointRow[]) => {
     setPage({ device, rows, cursor, busy: true });
@@ -130,14 +131,27 @@ function Endpoints(props: { twin: string; device: string }) {
 
   useEffect(() => {
     setCurrent(null);
+    setQuery("");
     load(props.device, null, []);
   }, [props.twin, props.device]);
 
   const rows = page.device === props.device ? page.rows : [];
-  const items = endpointItems(rows);
+  const needle = query.trim().toLowerCase();
+  const filtered = needle
+    ? rows.filter((r) => [r.host, r.address, r.interface].some((v) => v !== null && v.toLowerCase().includes(needle)))
+    : rows;
+  const items = endpointItems(filtered);
   return (
     <section class="map-section fill">
       <h3 class="t-section">Endpoints</h3>
+      <input
+        type="search"
+        class="t-value map-endpoints-filter"
+        value={query}
+        placeholder="Filter endpoints"
+        aria-label="Filter endpoints"
+        onInput={(e) => setQuery(e.currentTarget.value)}
+      />
       <VirtualRows
         id="map-endpoints"
         label="Endpoints"
@@ -146,7 +160,7 @@ function Endpoints(props: { twin: string; device: string }) {
         estimate={SIZE.button}
         current={current}
         onCurrent={setCurrent}
-        resetKey={props.device}
+        resetKey={`${props.device}\u0000${needle}`}
         onEnd={page.cursor && !page.busy ? () => load(page.device, page.cursor, page.rows) : undefined}
         headHeight={SIZE.button}
         head={
@@ -161,6 +175,7 @@ function Endpoints(props: { twin: string; device: string }) {
             <div class="map-row map-endpoint-group">
               <span class="t-label">interface</span>
               <Value v={item.interface} />
+              <span class="t-index muted">{item.count}</span>
             </div>
           ) : (
             <div class="map-row map-endpoint">

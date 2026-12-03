@@ -26,6 +26,7 @@ function PickField(props: {
   id: string;
   label: string;
   listLabel: string;
+  placeholder: string;
   class: string;
   columns: "one" | "two";
   text: string;
@@ -57,6 +58,7 @@ function PickField(props: {
         <input
           class="t-value"
           value={props.text}
+          placeholder={props.placeholder}
           autoFocus={props.autoFocus}
           spellcheck={false}
           autoComplete="off"
@@ -147,6 +149,7 @@ export function DeviceField(props: { twin: string; device: string; onDevice: (na
       id="map-device-list"
       label="Device"
       listLabel="Devices"
+      placeholder="Jump to device"
       class="map-device"
       columns="two"
       text={text}
@@ -177,6 +180,7 @@ export function SiteField(props: { sites: readonly string[]; site: string; onSit
       id="map-site-list"
       label="Site"
       listLabel="Sites"
+      placeholder="All sites"
       class="map-device"
       columns="one"
       text={text}

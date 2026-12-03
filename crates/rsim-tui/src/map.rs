@@ -138,7 +138,13 @@ fn draw_card(
     let local = Rect::new(0, 0, w, h);
     let mut tmp = Buffer::empty(local);
     let bg = if selected { t.selected } else { t.surface };
-    let border = if marked { t.action } else { t.rule };
+    let border = if marked {
+        t.action
+    } else if selected {
+        t.action_ink
+    } else {
+        t.rule
+    };
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(border))
@@ -225,13 +231,20 @@ impl App {
                 f64::from(cy - py) * 4.0 + 2.0,
             )
         };
+        let is_active = |k: &crate::layout::Link| {
+            v.selected
+                .is_some_and(|s| k.kind == LinkKind::Plain && (k.a == s || k.b == s))
+        };
         let mut order: Vec<&crate::layout::Link> = l.links.iter().collect();
-        order.sort_by_key(|k| k.kind);
+        order.sort_by_key(|k| (k.kind, is_active(k)));
         let wires: Vec<Wire> = order
             .iter()
             .filter_map(|k| {
                 let (a, b) = (l.cards.get(k.a)?, l.cards.get(k.b)?);
-                let (color, dashed) = link_style(k.kind, &t);
+                let (mut color, dashed) = link_style(k.kind, &t);
+                if is_active(k) {
+                    color = t.action_ink;
+                }
                 Some(Wire {
                     from: dot(a),
                     to: dot(b),

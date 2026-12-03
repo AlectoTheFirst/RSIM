@@ -3,7 +3,6 @@
 import { type ComponentChildren, Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import type { Level } from "../ladder/layout";
-import { SIZE } from "../theme";
 import {
   BASE_FIELDS,
   FIELD_CHARS,
@@ -18,7 +17,6 @@ import {
   valueToken,
   valuesOf,
 } from "./fields";
-import { Hatch } from "./Hatch";
 import { Icon } from "./Icon";
 import { OptionList, useAsk, useEndpoints, useEntryList } from "./Picker";
 import { PICKER_CLOSED, type PickerState, ingressStage, pickerKey } from "./pick";
@@ -40,10 +38,12 @@ function usePages(reset: unknown): [number, (more: boolean, held: number) => voi
   return [pages, more];
 }
 
+/** The placeholder of an empty field of the query card. */
+const placeholderOf = (k: QueryField) => (PICKED.has(k) ? "IP or CIDR" : "any");
+
 /**
- * One field of the query card: its name above its input, and the message
- * of a wrong value below it. A base field that the query does not state
- * has the hatch mark "not stated". An address field proposes the endpoints
+ * One field of the query card: its label beside its input on one row, and the
+ * message of a wrong value below it. An address field proposes the endpoints
  * of the twin while it is edited, a field with names proposes its names
  * while it has the focus, and the ingress field proposes the devices of
  * the twin, with `found` first, then the entry interfaces of the chosen
@@ -94,9 +94,8 @@ function QueryValue(props: {
     }
   };
   const stage = entry ? ingressStage(props.value) : null;
-  const base = BASE_FIELDS.has(props.name);
-  const unstated = base && props.value.trim() === "";
-  const box = ["qinput", unstated ? "unstated" : "", props.error ? "invalid" : ""].filter(Boolean).join(" ");
+  const placeholder = placeholderOf(props.name);
+  const box = ["qinput", props.error ? "invalid" : ""].filter(Boolean).join(" ");
   const errorId = `${inputId(props.name)}-error`;
   let list: ComponentChildren = null;
   if (open && endpoints) {
@@ -164,20 +163,20 @@ function QueryValue(props: {
   }
   return (
     <div class="qfield">
-      <label class="t-label" for={inputId(props.name)}>
-        {props.name}
-      </label>
-      <span class={box}>
-        {unstated ? <Hatch w={SIZE.hatchSquare} h={SIZE.hatchSquare} /> : null}
-        <span class="autosize t-query" data-value={props.value || (unstated ? "not stated" : "")} style={{ "--chars": String(FIELD_CHARS[props.name] ?? 8) }}>
-          <input
-            ref={props.inputRef}
-            id={inputId(props.name)}
-            class="t-query"
-            size={1}
-            value={props.value}
-            placeholder={unstated ? "not stated" : undefined}
-            title={formOf(props.name)}
+      <div class="qfield-row">
+        <label class="t-label" for={inputId(props.name)}>
+          {props.name}
+        </label>
+        <span class={box}>
+          <span class="autosize t-query" data-value={props.value || placeholder} style={{ "--chars": String(FIELD_CHARS[props.name] ?? 8) }}>
+            <input
+              ref={props.inputRef}
+              id={inputId(props.name)}
+              class="t-query"
+              size={1}
+              value={props.value}
+              placeholder={placeholder}
+              title={formOf(props.name)}
             spellcheck={false}
             autocomplete="off"
             aria-invalid={props.error ? true : undefined}
@@ -221,8 +220,9 @@ function QueryValue(props: {
               }
             }}
           />
+          </span>
         </span>
-      </span>
+      </div>
       {props.error ? (
         <span class="qerror t-label" id={errorId}>
           {props.error}

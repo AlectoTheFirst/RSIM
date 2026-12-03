@@ -46,11 +46,18 @@ export interface Line {
   mid: { x: number; y: number; horizontal: boolean };
 }
 
+export interface TierBand {
+  label: string;
+  y: number;
+  h: number;
+}
+
 export interface MapLayout {
   cards: Card[];
   card: Map<string, Card>;
   lines: Line[];
   line: Map<string, Line>;
+  bands: TierBand[];
   width: number;
   height: number;
   /** The number of ranks of devices and outside cards. */
@@ -58,12 +65,14 @@ export interface MapLayout {
 }
 
 const W = SIZE.mapCard;
+const W_MAX = SIZE.mapCardMax;
 const H = SIZE.mapCardHeight;
 const GAP_X = SIZE.mapColGap;
 const GAP_Y = SIZE.mapRowGap;
-const PITCH = W + GAP_X;
 const STACK_GAP = SIZE.mapStackGap;
 const MARGIN = SIZE.mapMargin;
+const BAND_PAD = SIZE.mapBandPad;
+const BAND_LABEL = SIZE.mapBandLabel;
 const TRACK = SIZE.mapTrack;
 /** The tracks of a channel or a gutter on each side of its middle. */
 const TRACKS_Y = Math.max(0, Math.floor(GAP_Y / 4 / TRACK));
@@ -73,6 +82,42 @@ const isStack = (n: MapNode) => n.kind === "endpoint" || n.kind === "endpoints";
 
 /** Whether a pair places its cards: a physical pair, or a pair with a tunnel peer card. */
 const places = (p: Pair) => p.layer === "physical" || p.a.startsWith("p:") || p.b.startsWith("p:");
+
+/** The card width for a layout: fits the longest non-endpoints label up to `mapCardMax`. */
+function cardWidth(nodes: readonly MapNode[]): number {
+  let need: number = W;
+  for (const n of nodes) {
+    if (n.kind === "endpoints") continue;
+    const inset = SIZE.mapCardPad + (n.hatch ? SIZE.hatchSquare : 0);
+    const w = Math.ceil(n.label.length * SIZE.valueChar) + inset + SIZE.mapCardPad;
+    if (w > need) need = w;
+  }
+  return Math.min(W_MAX, need);
+}
+
+/** Filters a graph to the nodes and pairs that belong to the active layer. */
+function graphForLayer(g: MapGraph, layer?: Layer): MapGraph {
+  if (layer !== "physical") return g;
+  const physicalNodes = new Set<string>();
+  const pairs: Pair[] = [];
+  for (const p of g.pairs) {
+    if (p.layer === "physical") {
+      physicalNodes.add(p.a);
+      physicalNodes.add(p.b);
+      pairs.push(p);
+    }
+  }
+  const nodes = g.nodes.filter((n) => !n.id.startsWith("p:") || physicalNodes.has(n.id));
+  if (nodes.length === g.nodes.length && pairs.length === g.pairs.length) return g;
+  const node = new Map(nodes.map((n) => [n.id, n]));
+  const pair = new Map(pairs.map((p) => [p.key, p]));
+  const pairsOf = new Map<string, string[]>();
+  for (const p of pairs) {
+    (pairsOf.get(p.a) ?? pairsOf.set(p.a, []).get(p.a)!).push(p.key);
+    (pairsOf.get(p.b) ?? pairsOf.set(p.b, []).get(p.b)!).push(p.key);
+  }
+  return { nodes, node, pairs, pair, pairsOf };
+}
 
 /** The offset of track `i` from the middle, in the order 0, +1, -1, +2, -2, with `n` tracks on each side. */
 function track(i: number, n: number): number {
@@ -117,9 +162,18 @@ export function ranksOf(g: MapGraph, hosts: ReadonlySet<string> = new Set()): { 
     sources.delete(h);
     for (const m of up) sources.add(m);
   }
-  // A device with the same neighbours as a device with endpoints is in the same rank.
+  // A device with endpoints that serves 2 or more degree-1 devices with endpoints is a distribution uplink.
+  for (const u of [...sources]) {
+    const neighbours = adj.get(u) ?? [];
+    const leafCount = neighbours.filter((m) => sources.has(m) && (adj.get(m)?.length ?? 0) === 1).length;
+    if (leafCount >= 2) sources.delete(u);
+  }
+  // A multi-homed device with the same neighbours as a device with endpoints is in the same rank.
   const walked = ranked.filter((n) => !below.has(n.id));
-  const neighbourKey = (id: string) => [...adj.get(id)!].sort().join("\u0000");
+  const neighbourKey = (id: string) => {
+    const ns = adj.get(id)!;
+    return ns.length >= 2 ? [...ns].sort().join("\u0000") : "";
+  };
   const sourceKeys = new Set([...sources].map(neighbourKey).filter((k) => k !== ""));
   for (const n of walked) if (n.kind === "device" && !sources.has(n.id) && sourceKeys.has(neighbourKey(n.id))) sources.add(n.id);
   const dist = new Map<string, number>();
@@ -218,10 +272,37 @@ function orderRanks(g: MapGraph, rank: Map<string, number>, ranks: number): stri
   return rows;
 }
 
+/** The tier label of each rank: wan for leading outside/peer ranks, then edge, core and access. */
+function tierLabels(order: string[][], g: MapGraph): string[] {
+  const n = order.length;
+  if (n === 0) return [];
+  const isExternal = (ids: string[]) => ids.length > 0 && ids.every((id) => g.node.get(id)!.kind !== "device");
+  const hasWan = isExternal(order[0]!);
+  const devStart = hasWan ? 1 : 0;
+  const devCount = n - devStart;
+  const labels = new Array<string>(n).fill("core");
+  if (hasWan) labels[0] = "wan";
+  if (devCount === 1) {
+    labels[devStart] = "core";
+  } else if (devCount === 2) {
+    labels[devStart] = "edge";
+    labels[devStart + 1] = "access";
+  } else if (devCount >= 3) {
+    labels[devStart] = "edge";
+    for (let i = devStart + 1; i < n - 1; i++) labels[i] = "core";
+    labels[n - 1] = "access";
+  }
+  return labels;
+}
+
 /** The layout of a map graph: the cards and one line for each pair of both layers. `hosts` holds the hypervisor devices. */
-export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): MapLayout {
+export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(), layer?: Layer): MapLayout {
+  const g = graphForLayer(input, layer);
   const { rank, ranks } = ranksOf(g, hosts);
   const order = orderRanks(g, rank, ranks);
+  const cw = cardWidth(g.nodes);
+  const pitch = cw + GAP_X;
+  const x0 = MARGIN + BAND_LABEL;
   // The stack of each device: its endpoint cards by name, then its endpoints card.
   const stacks = new Map<string, MapNode[]>();
   for (const n of g.nodes) {
@@ -235,6 +316,8 @@ export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): 
   const widest = Math.min(ROW_MAX, Math.max(1, ...order.map((r) => r.length)));
   const cards: Card[] = [];
   const card = new Map<string, Card>();
+  const rowLabels: string[] = [];
+  const rankLabels = tierLabels(order, g);
   const isHost = (id: string) => {
     const n = g.node.get(id)!;
     return n.kind === "device" && n.device !== null && hosts.has(n.device);
@@ -274,22 +357,24 @@ export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): 
       let deepest = 0;
       chunk.forEach((id, i) => {
         const col = cols?.get(id) ?? offset + i;
-        const c: Card = { id, node: g.node.get(id)!, x: MARGIN + col * PITCH, y, w: W, h: H, rank: r, row, col, stack: 0 };
+        const c: Card = { id, node: g.node.get(id)!, x: x0 + col * pitch, y, w: cw, h: H, rank: r, row, col, stack: 0 };
         cards.push(c);
         card.set(id, c);
         deepest = Math.max(deepest, stacks.get(id)?.length ?? 0);
       });
+      rowLabels[row] = rankLabels[r] ?? "core";
       y += H + GAP_Y;
       row++;
       if (deepest === 0) continue;
       for (const id of chunk) {
         const owner = card.get(id)!;
         (stacks.get(id) ?? []).forEach((n, k) => {
-          const c: Card = { id: n.id, node: n, x: owner.x, y: y + k * (H + STACK_GAP), w: W, h: H, rank: r, row, col: owner.col, stack: k };
+          const c: Card = { id: n.id, node: n, x: owner.x, y: y + k * (H + STACK_GAP), w: cw, h: H, rank: r, row, col: owner.col, stack: k };
           cards.push(c);
           card.set(n.id, c);
         });
       }
+      rowLabels[row] = "endpoints";
       y += deepest * H + (deepest - 1) * STACK_GAP + GAP_Y;
       row++;
     }
@@ -299,14 +384,16 @@ export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): 
   loose.forEach((n, i) => {
     const col = i % widest;
     if (i > 0 && col === 0) {
+      rowLabels[row] = "endpoints";
       y += H + GAP_Y;
       row++;
     }
-    const c: Card = { id: n.id, node: n, x: MARGIN + col * PITCH, y, w: W, h: H, rank: ranks, row, col, stack: 0 };
+    const c: Card = { id: n.id, node: n, x: x0 + col * pitch, y, w: cw, h: H, rank: ranks, row, col, stack: 0 };
     cards.push(c);
     card.set(n.id, c);
   });
   if (loose.length > 0) {
+    rowLabels[row] = "endpoints";
     y += H + GAP_Y;
     row++;
   }
@@ -316,10 +403,24 @@ export function layoutMap(g: MapGraph, hosts: ReadonlySet<string> = new Set()): 
     rowTop[c.row] = Math.min(rowTop[c.row] ?? c.y, c.y);
     rowBottom[c.row] = Math.max(rowBottom[c.row] ?? c.y + c.h, c.y + c.h);
   }
-  const lines = routeAll(g, card, rowTop, rowBottom);
-  const width = cards.length === 0 ? 2 * MARGIN : MARGIN * 2 + widest * PITCH - GAP_X;
+  const bands: TierBand[] = [];
+  for (let r = 0; r < row; r++) {
+    const top = rowTop[r];
+    const bottom = rowBottom[r];
+    const label = rowLabels[r];
+    if (top === undefined || bottom === undefined || !label) continue;
+    const prev = bands[bands.length - 1];
+    if (prev && prev.label === label) {
+      prev.h = bottom + BAND_PAD - prev.y;
+    } else {
+      const by = Math.max(prev ? prev.y + prev.h + SIZE.cardGap : 0, top - BAND_PAD);
+      bands.push({ label, y: by, h: bottom + BAND_PAD - by });
+    }
+  }
+  const lines = routeAll(g, card, rowTop, rowBottom, x0, pitch);
+  const width = cards.length === 0 ? 2 * MARGIN : x0 + widest * pitch - GAP_X + MARGIN;
   const height = cards.length === 0 ? 2 * MARGIN : y - GAP_Y + MARGIN;
-  return { cards, card, lines, line: new Map(lines.map((l) => [l.key, l])), width, height, ranks };
+  return { cards, card, lines, line: new Map(lines.map((l) => [l.key, l])), bands, width, height, ranks };
 }
 
 interface Plan {
@@ -335,7 +436,7 @@ interface Plan {
   kind: "side" | "stack" | "column" | "route";
 }
 
-function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBottom: number[]): Line[] {
+function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBottom: number[], x0: number, pitch: number): Line[] {
   const plans: Plan[] = [];
   for (const p of g.pairs) {
     const a = card.get(p.a);
@@ -448,8 +549,8 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
         run("y", ch1, i, [3, 5], xa, xb);
       } else {
         const ch2 = above(low.row);
-        const gutter = Math.max(0, Math.round((xb - MARGIN + GAP_X / 2) / PITCH));
-        const gx = MARGIN + gutter * PITCH - GAP_X / 2;
+        const gutter = Math.max(0, Math.round((xb - x0 + GAP_X / 2) / pitch));
+        const gx = x0 + gutter * pitch - GAP_X / 2;
         pts = [xa, up.y + up.h, xa, ch1, gx, ch1, gx, ch2, xb, ch2, xb, low.y];
         run("y", ch1, i, [3, 5], xa, gx);
         run("x", gx, i, [4, 6], ch1, ch2);

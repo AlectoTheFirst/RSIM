@@ -52,12 +52,12 @@ export const CARD_LINES = Math.floor(SIZE.mapCardHeight / SIZE.mapCardLine);
  * of a device when the lines leave room for it; the number of an
  * `endpoints` card with the word endpoints.
  */
-export function cardLines(node: MapNode, vendor: string | null): CardLine[] {
+export function cardLines(node: MapNode, vendor: string | null, width: number = SIZE.mapCard): CardLine[] {
   if (node.kind === "endpoints") {
     const n = node.count ?? 0;
     return [{ text: `${n} ${n === 1 ? "endpoint" : "endpoints"}`, kind: "name" }];
   }
-  const inner = SIZE.mapCard - textInset(node) - SIZE.mapCardPad;
+  const inner = width - textInset(node) - SIZE.mapCardPad;
   const lines: CardLine[] = wrapName(node.label, Math.floor(inner / SIZE.valueChar)).map((text) => ({ text, kind: "name" }));
   if (vendor && node.kind === "device" && lines.length < CARD_LINES) lines.push({ text: vendor, kind: "sub" });
   return lines;
@@ -98,9 +98,9 @@ export function countBox(line: Line, count: number): Box {
   return { x: line.mid.x - w / 2, y: line.mid.y - SIZE.mapTag / 2, w, h: SIZE.mapTag };
 }
 
-/** The box of the speed text at the middle of a line: above a horizontal segment, at the right of a vertical one, after the box of the number. */
+/** The box of the speed pill at the middle of a line: above a horizontal segment, at the right of a vertical one, after the box of the number. */
 export function speedBox(line: Line, text: string, count: Box | null): Box {
-  const w = text.length * SIZE.indexChar;
+  const w = text === "" ? 0 : tagWidth(text);
   const h = SIZE.mapTag;
   const g = SIZE.mapTagGap;
   if (line.mid.horizontal) return { x: line.mid.x - w / 2, y: line.mid.y - h / 2 - g - h, w, h };
@@ -198,14 +198,19 @@ export function endpointRowsOf(t: { columns: string[]; rows: unknown[][] }): End
   return t.rows.map((r) => ({ host: h < 0 ? null : text(r[h]), address: a < 0 ? null : text(r[a]), interface: i < 0 ? null : text(r[i]) }));
 }
 
-/** One line of the endpoint list: the head of a group of one interface, or an endpoint. */
-export type EndpointItem = { kind: "interface"; interface: string | null } | { kind: "endpoint"; row: EndpointRow };
+/** One line of the endpoint list: the head of a group of one interface with its count, or an endpoint. */
+export type EndpointItem = { kind: "interface"; interface: string | null; count: number } | { kind: "endpoint"; row: EndpointRow };
 
-/** The lines of the endpoint list from rows sorted by interface: a head before each run of rows of one interface. */
+/** The lines of the endpoint list from rows sorted by interface: a head with its count before each run of rows of one interface. */
 export function endpointItems(rows: EndpointRow[]): EndpointItem[] {
   const out: EndpointItem[] = [];
+  let head: { kind: "interface"; interface: string | null; count: number } | null = null;
   rows.forEach((row, i) => {
-    if (i === 0 || rows[i - 1]!.interface !== row.interface) out.push({ kind: "interface", interface: row.interface });
+    if (i === 0 || rows[i - 1]!.interface !== row.interface) {
+      head = { kind: "interface", interface: row.interface, count: 0 };
+      out.push(head);
+    }
+    head!.count++;
     out.push({ kind: "endpoint", row });
   });
   return out;
