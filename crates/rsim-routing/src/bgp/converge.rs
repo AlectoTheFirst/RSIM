@@ -684,9 +684,13 @@ fn possible(
     }
     for (pos, &(li, w)) in g.inleaks[v].iter().enumerate() {
         match &fixed[w] {
+            Some(BestPath::None) => {}
             Some(x) => push(None, Source::Leak(pos), g.leak(li, w, x)),
             None => {
                 for x in values(w) {
+                    if matches!(x, BestPath::None) {
+                        continue;
+                    }
                     push(Some(w), Source::Leak(pos), g.leak(li, w, &x));
                 }
             }
@@ -763,6 +767,9 @@ fn possible(
             .all(|&s| values(s).iter().any(|b| matches!(b, BestPath::None)));
         let mut any_non_none = false;
         for x in values(w) {
+            if matches!(x, BestPath::None) {
+                continue;
+            }
             let o = g.transfer(l, w, &x);
             if !matches!(o, Offer::None) {
                 any_non_none = true;
@@ -2111,6 +2118,237 @@ pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputEr
     compute_with_limit(input, igp, SEARCH_STEP_LIMIT)
 }
 
+/// Collects all prefix lists and inline prefix sets across all processes in
+/// `net`. Two prefixes with identical permit results on every matcher in this
+/// list cannot be distinguished by any policy term.
+fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
+    use super::policy::{Guard, MatchTerm, PolicyBody, Statement};
+    fn collect_guard<'a>(g: &'a Guard, out: &mut Vec<&'a super::lists::PrefixList>) {
+        match g {
+            Guard::Term(MatchTerm::PrefixSet(pl)) => out.push(pl),
+            Guard::Term(_) => {}
+            Guard::Not(inner) => collect_guard(inner, out),
+            Guard::And(gs) | Guard::Or(gs) => {
+                for sub in gs {
+                    collect_guard(sub, out);
+                }
+            }
+        }
+    }
+    fn collect_stmts<'a>(stmts: &'a [Statement], out: &mut Vec<&'a super::lists::PrefixList>) {
+        for s in stmts {
+            if let Statement::If {
+                branches,
+                otherwise,
+            } = s
+            {
+                for (guard, body) in branches {
+                    collect_guard(guard, out);
+                    collect_stmts(body, out);
+                }
+                collect_stmts(otherwise, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for p in &net.procs {
+        out.extend(p.policy.prefix_lists.values());
+        for pol in p.policy.policies.values() {
+            match &pol.body {
+                PolicyBody::RouteMap(clauses) => {
+                    for c in clauses {
+                        for t in &c.matches {
+                            if let MatchTerm::PrefixSet(pl) = t {
+                                out.push(pl);
+                            }
+                        }
+                    }
+                }
+                PolicyBody::Rpl(stmts) => collect_stmts(stmts, &mut out),
+            }
+        }
+    }
+    out
+}
+
+/// Equivalence signature of a single-prefix group without aggregates or
+/// observed selections.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecSig {
+    is_ipv4: bool,
+    key_shape: Vec<(Family, Option<super::RouteDistinguisher>)>,
+    policy_bits: Vec<bool>,
+    networks: Vec<(usize, Option<String>, Option<bool>, Vec<SourceSpan>)>,
+    igp_routes: Vec<(
+        usize,
+        super::IgpSource,
+        u32,
+        Option<u32>,
+        Option<IpAddr>,
+        Option<String>,
+        Vec<SourceSpan>,
+    )>,
+    seeds: Vec<(
+        usize,
+        IpAddr,
+        Family,
+        Option<super::RouteDistinguisher>,
+        bool,
+        BgpPath,
+    )>,
+}
+
+fn pec_signature(
+    net: &Net<'_>,
+    keys: &BTreeSet<RouteKey>,
+    matchers: &[&super::lists::PrefixList],
+) -> Option<(Prefix, PecSig)> {
+    let first = *keys.iter().next()?;
+    let prefix = first.prefix;
+    if prefix.len() == 0
+        || !keys.iter().all(|k| k.prefix == prefix)
+        || net.aggregate_prefixes.contains(&prefix)
+        || net.observed_prefixes.contains(&prefix)
+    {
+        return None;
+    }
+    let key_shape: Vec<(Family, Option<super::RouteDistinguisher>)> =
+        keys.iter().map(|k| (k.family, k.rd)).collect();
+    let policy_bits: Vec<bool> = matchers.iter().map(|m| m.permits(prefix)).collect();
+    let mut networks = Vec::new();
+    if let Some(ns) = net.networks_by_prefix.get(&prefix) {
+        for &(pi, ni) in ns {
+            let p = net.procs[pi];
+            let n = &p.networks[ni];
+            let has = net.igp.has_route(&p.device, &p.vrf, prefix);
+            networks.push((pi, n.policy.clone(), has, n.spans.clone()));
+        }
+    }
+    let mut igp_routes = Vec::new();
+    if let Some(ps) = net.igp_by_prefix.get(&prefix) {
+        for &pi in ps {
+            if let Some(r) = net.igp_routes.get(&(pi, prefix)) {
+                igp_routes.push((
+                    pi,
+                    r.source.clone(),
+                    r.metric,
+                    r.tag,
+                    r.next_hop,
+                    r.unknown.clone(),
+                    r.spans.clone(),
+                ));
+            }
+        }
+    }
+    let mut seeds = Vec::new();
+    if let Some(sis) = net.seeds_by_prefix.get(&prefix) {
+        for &si in sis {
+            let s = net.seeds[si];
+            let pi = net
+                .procs
+                .binary_search_by(|p| {
+                    (p.device.as_str(), p.vrf.as_str()).cmp(&(s.device.as_str(), s.vrf.as_str()))
+                })
+                .ok()?;
+            seeds.push((
+                pi,
+                s.neighbor,
+                s.key.family,
+                s.key.rd,
+                s.received,
+                s.path.clone(),
+            ));
+        }
+    }
+    Some((
+        prefix,
+        PecSig {
+            is_ipv4: prefix.is_ipv4(),
+            key_shape,
+            policy_bits,
+            networks,
+            igp_routes,
+            seeds,
+        },
+    ))
+}
+
+fn remap_key(k: RouteKey, to: Prefix) -> RouteKey {
+    RouteKey { prefix: to, ..k }
+}
+
+fn remap_group(
+    gi: usize,
+    to: Prefix,
+    rep_res: &GroupResult,
+    rep_routes: &BTreeMap<RouteAt, RouteState>,
+    rep_events: &[Event],
+) -> (GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>) {
+    let keys: BTreeSet<RouteKey> = rep_res.keys.iter().map(|&k| remap_key(k, to)).collect();
+    let parts: Vec<PartResult> = rep_res
+        .parts
+        .iter()
+        .map(|p| PartResult {
+            keys: p.keys.iter().map(|&k| remap_key(k, to)).collect(),
+            observed: p
+                .observed
+                .iter()
+                .map(|a| RouteAt {
+                    device: a.device.clone(),
+                    vrf: a.vrf.clone(),
+                    key: remap_key(a.key, to),
+                })
+                .collect(),
+            ..p.clone()
+        })
+        .collect();
+    let res = GroupResult {
+        keys,
+        convergence: rep_res.convergence.clone(),
+        rounds: rep_res.rounds,
+        fixed_point: rep_res.fixed_point,
+        parts,
+    };
+    let routes: BTreeMap<RouteAt, RouteState> = rep_routes
+        .iter()
+        .map(|(a, s)| {
+            (
+                RouteAt {
+                    device: a.device.clone(),
+                    vrf: a.vrf.clone(),
+                    key: remap_key(a.key, to),
+                },
+                s.clone(),
+            )
+        })
+        .collect();
+    let events: Vec<Event> = rep_events
+        .iter()
+        .map(|e| match e {
+            Event::Round { round, changed, .. } => Event::Round {
+                group: gi,
+                round: *round,
+                changed: changed
+                    .iter()
+                    .map(|a| RouteAt {
+                        device: a.device.clone(),
+                        vrf: a.vrf.clone(),
+                        key: remap_key(a.key, to),
+                    })
+                    .collect(),
+            },
+            Event::Search {
+                outcomes, result, ..
+            } => Event::Search {
+                group: gi,
+                outcomes: *outcomes,
+                result: *result,
+            },
+        })
+        .collect();
+    (res, routes, events)
+}
+
 /// [`compute`] with `limit` steps for the search of each component.
 pub fn compute_with_limit(
     input: &BgpInput,
@@ -2118,13 +2356,110 @@ pub fn compute_with_limit(
     limit: usize,
 ) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
+    let groups_keys = key_groups(&net);
+    let total = groups_keys.len();
+    let matchers = prefix_matchers(&net);
+
+    let mut pec_map: BTreeMap<PecSig, Vec<(usize, Prefix)>> = BTreeMap::new();
+    let mut work_units: Vec<Vec<(usize, Option<Prefix>)>> = Vec::new();
+    for (gi, keys) in groups_keys.iter().enumerate() {
+        match pec_signature(&net, keys, &matchers) {
+            Some((prefix, sig)) => {
+                pec_map.entry(sig).or_default().push((gi, prefix));
+            }
+            None => {
+                work_units.push(vec![(gi, None)]);
+            }
+        }
+    }
+    for members in pec_map.into_values() {
+        work_units.push(members.into_iter().map(|(gi, p)| (gi, Some(p))).collect());
+    }
+
+    type Slot = Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)>;
+    let solve_unit = |unit: &[(usize, Option<Prefix>)]| -> Vec<(usize, Slot)> {
+        let (rep_gi, _) = unit[0];
+        let mut rep_events = Vec::new();
+        let (rep_res, rep_routes) =
+            run_group(&net, rep_gi, &groups_keys[rep_gi], limit, &mut rep_events);
+        let reusable = unit.len() > 1
+            && rep_res.convergence == Convergence::Converged { note: None }
+            && rep_routes
+                .values()
+                .all(|s| matches!(s, RouteState::Selected(_)))
+            && rep_res.parts.iter().all(|p| p.observed.is_empty());
+        let mut out = Vec::with_capacity(unit.len());
+        if reusable {
+            for &(gi, p) in &unit[1..] {
+                let to = p.expect("PEC member has a single prefix");
+                let (r, rs, ev) = remap_group(gi, to, &rep_res, &rep_routes, &rep_events);
+                out.push((gi, Some((r, rs, ev))));
+            }
+            out.push((rep_gi, Some((rep_res, rep_routes, rep_events))));
+        } else {
+            out.push((rep_gi, Some((rep_res, rep_routes, rep_events))));
+            for &(gi, _) in &unit[1..] {
+                let mut ev = Vec::new();
+                let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
+                out.push((gi, Some((r, rs, ev))));
+            }
+        }
+        out
+    };
+
+    let mut slots: Vec<Slot> = (0..total).map(|_| None).collect();
+    let num_threads = if work_units.len() >= 4 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(work_units.len())
+    } else {
+        1
+    };
+    if num_threads <= 1 {
+        for unit in &work_units {
+            for (gi, slot) in solve_unit(unit) {
+                slots[gi] = slot;
+            }
+        }
+    } else {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let chunks: Vec<Vec<(usize, Slot)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..num_threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(unit) = work_units.get(idx) else {
+                                break;
+                            };
+                            local.extend(solve_unit(unit));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("BGP worker thread panicked"))
+                .collect()
+        });
+        for chunk in chunks {
+            for (gi, slot) in chunk {
+                slots[gi] = slot;
+            }
+        }
+    }
+
     let mut routes = BTreeMap::new();
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(total);
     let mut events = Vec::new();
-    for (gi, keys) in key_groups(&net).iter().enumerate() {
-        let (r, rs) = run_group(&net, gi, keys, limit, &mut events);
+    for slot in slots {
+        let (r, rs, ev) = slot.expect("every prefix group ran");
         routes.extend(rs);
         groups.push(r);
+        events.extend(ev);
     }
     let worst = groups
         .iter()
