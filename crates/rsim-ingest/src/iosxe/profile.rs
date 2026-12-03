@@ -342,6 +342,7 @@ pub const IMPACT: &ImpactTable = &[
 /// The rules of the filters of IOS-XE for the check of the sessions.
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
+    before_route: true,
     own_packets: &[],
     own_packets_with: &[],
     open_mode: "connection-mode",

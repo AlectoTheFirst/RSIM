@@ -122,6 +122,7 @@ pub const IMPACT: &ImpactTable = &[
 /// The rules of the filters of VyOS for the check of the sessions.
 pub const FILTERS: FilterRules = FilterRules {
     stateless: false,
+    before_route: false,
     own_packets: &["firewall"],
     own_packets_with: &[
         "firewall/ipv4/output",

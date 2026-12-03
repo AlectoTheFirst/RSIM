@@ -59,6 +59,8 @@ pub struct Estate {
     pub ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
     /// The far ends of each port with a link, by device and port.
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// The OSPFv2 interfaces that are up and not passive.
+    pub ospf_ports: Vec<crate::session_check::OspfPort>,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
     /// The preview of each source layer of a scenario, in the order of the
@@ -109,6 +111,18 @@ struct OspfEdit {
     layer: String,
     ends: [(String, String); 2],
     up: bool,
+    /// True for an adjacency that the filter check takes down.
+    check: bool,
+}
+
+/// An OSPF process whose LSAs the filter check makes unknown.
+struct OspfGap {
+    device: String,
+    /// The interface of an OSPFv2 process. `None` for each OSPFv3 process
+    /// of the device.
+    interface: Option<String>,
+    text: String,
+    span: SourceSpan,
 }
 
 /// The inputs of the pass of a scenario.
@@ -121,6 +135,7 @@ struct ScenarioPlan {
     /// The devices that a layer takes down.
     off: BTreeSet<String>,
     ospf: Vec<OspfEdit>,
+    ospf_gaps: Vec<OspfGap>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
     filters: Vec<crate::session_check::FilterCheck>,
     routes: Vec<crate::bgp_build::RouteEdit>,
@@ -746,7 +761,7 @@ pub fn assemble_scenario(
         base_bgp: base.bgp_routing.take(),
         ..ScenarioPlan::default()
     };
-    if let (false, Some(bgp)) = (filters.is_empty(), plan.base_bgp.as_ref()) {
+    if !filters.is_empty() {
         let build = |b: TwinBuilder, what: &str| {
             b.build().map_err(|errors| {
                 let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
@@ -757,26 +772,58 @@ pub fn assemble_scenario(
         let (source, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &patches);
         let now = build(source.builder, "with the source layers")?;
         let rules = |d: &str| base.vendors.get(d).and_then(|v| filter_rules(v));
-        let open_mode = |d: &str| {
-            let word = rules(d).map(|r| r.open_mode);
+        let word = |d: &str, word: &str| {
             let doc = inputs
                 .iter()
                 .find_map(|i| Stack::of(i, d))
                 .and_then(|s| s.read(&s.texts[0]).ok());
-            match (word, doc) {
-                (Some(word), Some(doc)) => preview::has_word(&doc.root, word),
-                _ => true,
-            }
+            doc.is_none_or(|doc| preview::has_word(&doc.root, word))
         };
-        plan.filters = crate::session_check::Check {
+        let no_tables = BTreeMap::new();
+        let check = crate::session_check::Check {
             base: &twin,
             now: &now,
             changed: &filters,
-            igp: &bgp.igp,
+            igp: plan.base_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
             rules: &rules,
-            open_mode: &open_mode,
+            word: &word,
+        };
+        let sessions = plan.base_bgp.as_ref().map(|b| &b.input.sessions[..]);
+        let checked = check.sessions(sessions.unwrap_or_default());
+        plan.filters = checked;
+        for a in check.adjacencies(&base.ospf_ports) {
+            if a.down {
+                plan.ospf.push(OspfEdit {
+                    layer: String::new(),
+                    ends: a.ends,
+                    up: false,
+                    check: true,
+                });
+                continue;
+            }
+            let Some(span) = a.spans.first() else {
+                continue;
+            };
+            for (device, interface) in a.ends {
+                plan.ospf_gaps.push(OspfGap {
+                    text: format!(
+                        "adjacency on {interface}: session filters not decided: {}",
+                        a.text
+                    ),
+                    device,
+                    interface: Some(interface),
+                    span: span.clone(),
+                });
+            }
         }
-        .sessions(&bgp.input.sessions);
+        for (device, c) in &filters {
+            plan.ospf_gaps.push(OspfGap {
+                device: device.clone(),
+                interface: None,
+                text: "session filters not decided: the OSPFv3 packets are not evaluated".into(),
+                span: c.spans[0].clone(),
+            });
+        }
     }
     let mut overrides = crate::mtu::Mtus::new();
     for (l, span) in layers.iter().zip(&spans) {
@@ -833,6 +880,7 @@ pub fn assemble_scenario(
                         layer: l.summary(),
                         ends: ospf_ends(&base, l, device, interface)?,
                         up,
+                        check: false,
                     }),
                 }
             }
@@ -1191,6 +1239,7 @@ fn assemble_pass(
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
+        ospf_ports: Vec::new(),
         links: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
@@ -1580,7 +1629,7 @@ fn assemble_pass(
                 }
             }
         }
-        for edit in &sc.ospf {
+        for edit in sc.ospf.iter().filter(|e| !e.check) {
             for (d, i) in edit.ends.iter().filter(|e| !ospf_seen.contains_key(*e)) {
                 missing.push(format!(
                     "{}: no OSPF interface {i} in the config of {d}",
@@ -1608,6 +1657,46 @@ fn assemble_pass(
         .collect();
     for (d, input) in ospf_in.iter_mut() {
         input.bgp = bgp_routes(&crate::bgp_build::Rounds::new(), d, bgp_vrfs.get(d));
+    }
+    {
+        use rsim_routing::ospf::Version;
+        if let Plan::Scenario(sc) = &plan {
+            for g in &sc.ospf_gaps {
+                let Some(input) = ospf_in.get_mut(&g.device) else {
+                    continue;
+                };
+                for p in &mut input.config.processes {
+                    let hit = match &g.interface {
+                        Some(i) => {
+                            p.version == Version::V2 && p.interfaces.iter().any(|x| &x.name == i)
+                        }
+                        None => p.version == Version::V3 && !p.interfaces.is_empty(),
+                    };
+                    if hit {
+                        p.unhandled.push((g.text.clone(), g.span.clone()));
+                    }
+                }
+            }
+        }
+        for (d, input) in &ospf_in {
+            for p in input
+                .config
+                .processes
+                .iter()
+                .filter(|p| p.version == Version::V2)
+            {
+                for i in p.interfaces.iter().filter(|i| i.up && !i.passive) {
+                    if let Some((address, len)) = i.address {
+                        e.ospf_ports.push(crate::session_check::OspfPort {
+                            device: d.clone(),
+                            interface: i.name.clone(),
+                            address,
+                            len,
+                        });
+                    }
+                }
+            }
+        }
     }
     let mut collected_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
     for (device, r) in &routers {

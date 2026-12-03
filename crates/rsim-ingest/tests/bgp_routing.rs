@@ -935,6 +935,49 @@ fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
 }
 
 #[test]
+fn an_acl_that_blocks_ospf_takes_the_adjacency_down() {
+    let build = || {
+        merged_x1(
+            "ipv4 access-list NO-OSPF\n 10 deny ospf any any\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/1\n ipv4 access-group NO-OSPF ingress\n",
+        )
+    };
+    let s = build();
+    assert_eq!(gaps(&s), Vec::<String>::new());
+    // The loopbacks of x1 and x2 have no route to each other, so their
+    // session is down and the network of x2 is at no other device.
+    assert_eq!(installed(&s, "x2"), Vec::<String>::new());
+    for d in ["n1", "x1", "x3"] {
+        assert!(
+            !installed(&s, d).contains(&"192.0.2.64/27".to_string()),
+            "{d}"
+        );
+    }
+    assert!(installed(&s, "x3").contains(&"203.0.113.64/26".to_string()));
+    assert_eq!(all_installed(&build()), all_installed(&s));
+}
+
+#[test]
+fn a_filter_with_an_unknown_result_on_an_adjacency_makes_the_lsas_of_its_2_routers_unknown() {
+    let s = merged_x1("interface TenGigE0/0/0/1\n rsim test-line 1\n");
+    for (d, port) in [("x1", "TenGigE0/0/0/1"), ("x2", "TenGigE0/0/0/0")] {
+        let note = format!(
+            "ospf-unhandled-line default/ospfv2/CORE: the line `adjacency on {port}: session filters not decided: the result of the filters is not known` at layer 1: merge-snippet x1/config line 1 is not handled, and each LSA of the process is left out"
+        );
+        assert!(s.notes[d].contains(&note), "{:#?}", s.notes[d]);
+    }
+    // No route of OSPF is known, so no session over the loopbacks is known.
+    assert_eq!(all_installed(&s), vec![Vec::<String>::new(); 4]);
+    assert!(
+        gaps(&s).contains(
+            &"x3: bgp gap: neighbor 192.0.2.1: session transport not known: ospfv2 database gap: router LSA 192.0.2.1 in area 0.0.0.0, named by a point-to-point link of router 192.0.2.3 on x3"
+                .to_string()
+        ),
+        "{:#?}",
+        gaps(&s)
+    );
+}
+
+#[test]
 fn a_patch_that_deletes_a_line_of_an_iosxr_policy_moves_the_route() {
     use rsim_ingest::scenario::{StanzaOp, Step};
     let layer = Layer::Source(SourcePatch::PatchStanza {

@@ -1,26 +1,33 @@
 //! The check of the filters of a scenario on the packets of the BGP
-//! sessions with both ends in the twin.
+//! sessions and the OSPF adjacencies between devices of the twin.
 //!
 //! The check runs the packets of a session on 2 twins with the collected
 //! route tables: the twin of the base and the twin with the source layers.
 //! A packet starts at the interface that receives it from its sender, and
-//! the twin starts no packet at a device. A connection that one end opens
-//! has 2 classes of packets:
+//! the twin starts no packet at a device.
+//!
+//! A BGP connection that one end opens has 2 classes of packets:
 //!
 //! - the packets of the end that opens it, to the port 179, with the flag
 //!   SYN
 //! - the packets of the other end, from the port 179, with the flags SYN and
 //!   ACK
 //!
+//! An OSPFv2 adjacency has 2 classes of packets in each direction: the
+//! packets to 224.0.0.5 and the packets to the address of the neighbour.
+//! BFD has the packets to the UDP ports 3784 and 3785.
+//!
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
-//! in each other case.
+//! in each other case. A packet to 224.0.0.5 arrives when it gets to the
+//! route lookup of the device.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{
-    Destination, Fragment, PROTO_TCP, PacketSet, Prefix, SetSpec, SourceSpan, Verdict,
+    Destination, Fragment, FunctionKind, PROTO_TCP, PROTO_UDP, PacketSet, Prefix, SetSpec,
+    SourceSpan, Verdict,
 };
 use rsim_engine::{Executor, Query, Twin};
 use rsim_functions::RouteKind;
@@ -34,6 +41,16 @@ const BGP: u16 = 179;
 const CLIENT: (u16, u16) = (1024, 65535);
 const SYN: u8 = 0x02;
 const SYN_ACK: u8 = 0x12;
+const PROTO_OSPF: u8 = 89;
+/// The address of all OSPF routers.
+const ALL_OSPF: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 5);
+/// The ports of the BFD control packets and the BFD echo packets.
+const BFD: [u16; 2] = [3784, 3785];
+/// The source ports of BFD.
+const BFD_SOURCE: (u16, u16) = (49152, 65535);
+
+const NOT_KNOWN: &str = "the result of the filters is not known";
+const BFD_NOT_READ: &str = "the use of BFD is not read";
 
 /// The rules of the filters of a vendor for the check.
 #[derive(Debug)]
@@ -42,6 +59,9 @@ pub struct FilterRules {
     /// drop of a packet from the port 179 is then a drop of each such
     /// packet.
     pub stateless: bool,
+    /// True if the filters of a packet to the device are before its route
+    /// lookup. The check then evaluates them on a packet to 224.0.0.5.
+    pub before_route: bool,
     /// The paths of the stanzas that can filter the packets of the device
     /// itself, as paths of [`crate::coverage::Entry`]. The twin does not
     /// evaluate them on those packets.
@@ -63,7 +83,7 @@ pub struct Changed {
     pub own: bool,
 }
 
-/// The result of the check of a session.
+/// The result of the check of a BGP session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterCheck {
     pub session: Session,
@@ -74,6 +94,28 @@ pub struct FilterCheck {
     pub text: String,
     /// The spans of the layers that change a filter on the packets of the
     /// session.
+    pub spans: Vec<SourceSpan>,
+}
+
+/// An OSPFv2 interface of the base that is up and not passive.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OspfPort {
+    pub device: String,
+    pub interface: String,
+    pub address: IpAddr,
+    pub len: u8,
+}
+
+/// The result of the check of an OSPF adjacency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdjacencyCheck {
+    /// The device and the interface of each end.
+    pub ends: [(String, String); 2],
+    /// True for an adjacency that the filters take down. False for an
+    /// adjacency whose state the check does not decide.
+    pub down: bool,
+    /// The reason of an adjacency that is not decided.
+    pub text: String,
     pub spans: Vec<SourceSpan>,
 }
 
@@ -88,9 +130,8 @@ pub struct Check<'a> {
     pub igp: &'a BTreeMap<(String, String), IgpTable>,
     /// The rules of the vendor of a device.
     pub rules: &'a dyn Fn(&str) -> Option<&'static FilterRules>,
-    /// True if the config of a device has a line with the word
-    /// [`FilterRules::open_mode`].
-    pub open_mode: &'a dyn Fn(&str) -> bool,
+    /// True if a key of the config of a device has the word.
+    pub word: &'a dyn Fn(&str, &str) -> bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,6 +139,15 @@ enum Kind {
     Deliver,
     Drop,
     Other,
+}
+
+/// Where a packet of a class arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    /// The delivery to the device.
+    Device,
+    /// The route lookup of the device.
+    RouteLookup,
 }
 
 /// The result of a class of packets on one twin.
@@ -115,9 +165,9 @@ struct Class {
     now: Kind,
     /// True if a step of the class is on a device with a changed filter.
     touched: bool,
-    /// True if the twin with the source layers drops each packet of the
-    /// class, also with the state of a connection.
-    dropped: bool,
+    /// True if each device that drops a packet in the twin with the source
+    /// layers has filters with no state.
+    stateless: bool,
     /// The devices with a changed filter on the steps.
     devices: BTreeSet<String>,
 }
@@ -128,8 +178,61 @@ impl Class {
     }
 }
 
+fn host(a: IpAddr) -> Prefix {
+    Prefix::host(a)
+}
+
+/// The packets of a BGP connection from `from` to `to`: of the end that
+/// opens it, or of the other end.
+fn tcp(from: IpAddr, to: IpAddr, opens: bool) -> SetSpec {
+    let (src_port, dst_port, flags) = if opens {
+        (CLIENT, (BGP, BGP), SYN)
+    } else {
+        ((BGP, BGP), CLIENT, SYN_ACK)
+    };
+    SetSpec {
+        src_ip: Some(vec![host(from)]),
+        dst_ip: Some(vec![host(to)]),
+        protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+        src_port: Some(vec![src_port]),
+        dst_port: Some(vec![dst_port]),
+        tcp_flags: Some(vec![(flags, flags)]),
+        fragment: Some(vec![Fragment::Unfragmented]),
+        ..SetSpec::default()
+    }
+}
+
+fn ospf(from: IpAddr, to: IpAddr) -> SetSpec {
+    SetSpec {
+        src_ip: Some(vec![host(from)]),
+        dst_ip: Some(vec![host(to)]),
+        protocol: Some(vec![(PROTO_OSPF, PROTO_OSPF)]),
+        fragment: Some(vec![Fragment::Unfragmented]),
+        ..SetSpec::default()
+    }
+}
+
+fn bfd(from: IpAddr, to: IpAddr, port: u16) -> SetSpec {
+    SetSpec {
+        src_ip: Some(vec![host(from)]),
+        dst_ip: Some(vec![host(to)]),
+        protocol: Some(vec![(PROTO_UDP, PROTO_UDP)]),
+        src_port: Some(vec![BFD_SOURCE]),
+        dst_port: Some(vec![(port, port)]),
+        fragment: Some(vec![Fragment::Unfragmented]),
+        ..SetSpec::default()
+    }
+}
+
 impl Check<'_> {
-    fn run(&self, twin: &Twin, at: &[(String, String)], spec: &SetSpec, to: &str) -> Seen {
+    fn run(
+        &self,
+        twin: &Twin,
+        at: &[(String, String)],
+        spec: &SetSpec,
+        to: &str,
+        arrival: Arrival,
+    ) -> Seen {
         let mut kinds = BTreeSet::new();
         let mut seen = Seen {
             kind: Kind::Other,
@@ -148,11 +251,17 @@ impl Check<'_> {
             for b in a.branches() {
                 let on = |s: &&rsim_core::TraceStep| s.device.as_ref().map(ToString::to_string);
                 seen.devices.extend(b.steps.iter().filter_map(on));
+                let last = b.steps.last();
+                let lookup = last.is_some_and(|s| s.kind == FunctionKind::RouteLookup)
+                    && last.and_then(on).as_deref() == Some(to);
                 kinds.insert(match b.verdict {
-                    Verdict::Deliver(Destination::Device(d)) if d.to_string() == to => {
+                    _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
+                    Verdict::Deliver(Destination::Device(d))
+                        if arrival == Arrival::Device && d.to_string() == to =>
+                    {
                         Kind::Deliver
                     }
-                    Verdict::Drop(_) => match b.steps.last().and_then(on) {
+                    Verdict::Drop(_) => match last.and_then(on) {
                         Some(d) => {
                             seen.drops.insert(d);
                             Kind::Drop
@@ -221,32 +330,11 @@ impl Check<'_> {
         (out.into_iter().collect(), false)
     }
 
-    /// The class of the packets from `from` to `to` at the interfaces `at`.
-    fn class(
-        &self,
-        at: &[(String, String)],
-        from: IpAddr,
-        to: (&str, IpAddr),
-        opens: bool,
-    ) -> Class {
-        let host = |a: IpAddr| Prefix::new(a, if a.is_ipv4() { 32 } else { 128 });
-        let (src_port, dst_port, flags) = if opens {
-            (CLIENT, (BGP, BGP), SYN)
-        } else {
-            ((BGP, BGP), CLIENT, SYN_ACK)
-        };
-        let spec = SetSpec {
-            src_ip: Some(vec![host(from)]),
-            dst_ip: Some(vec![host(to.1)]),
-            protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
-            src_port: Some(vec![src_port]),
-            dst_port: Some(vec![dst_port]),
-            tcp_flags: Some(vec![(flags, flags)]),
-            fragment: Some(vec![Fragment::Unfragmented]),
-            ..SetSpec::default()
-        };
-        let base = self.run(self.base, at, &spec, to.0);
-        let now = self.run(self.now, at, &spec, to.0);
+    /// The class of the packets `spec` to the device `to` at the interfaces
+    /// `at`.
+    fn class(&self, at: &[(String, String)], spec: &SetSpec, to: &str, arrival: Arrival) -> Class {
+        let base = self.run(self.base, at, spec, to, arrival);
+        let now = self.run(self.now, at, spec, to, arrival);
         let devices: BTreeSet<String> = base
             .devices
             .union(&now.devices)
@@ -255,12 +343,44 @@ impl Check<'_> {
             .collect();
         let stateless = |d: &String| (self.rules)(d).is_some_and(|r| r.stateless);
         Class {
-            dropped: now.kind == Kind::Drop && (opens || now.drops.iter().all(stateless)),
+            stateless: now.drops.iter().all(stateless),
             base: base.kind,
             now: now.kind,
             touched: at.is_empty() || !devices.is_empty(),
             devices,
         }
+    }
+
+    /// The spans of the layers of the devices.
+    fn spans(&self, devices: &BTreeSet<String>) -> Vec<SourceSpan> {
+        devices
+            .iter()
+            .filter_map(|d| self.changed.get(d))
+            .flat_map(|c| c.spans.clone())
+            .collect()
+    }
+
+    /// True if a BFD class between the 2 ends changes. `at` holds the
+    /// interfaces that receive the packets of each end.
+    fn bfd_changed(
+        &self,
+        ends: [(&str, IpAddr); 2],
+        at: [&[(String, String)]; 2],
+        devices: &mut BTreeSet<String>,
+    ) -> bool {
+        if !ends.iter().any(|(d, _)| (self.word)(d, "bfd")) {
+            return false;
+        }
+        let mut changed = false;
+        for (from, to) in [(0, 1), (1, 0)] {
+            for port in BFD {
+                let spec = bfd(ends[from].1, ends[to].1, port);
+                let c = self.class(at[from], &spec, ends[to].0, Arrival::Device);
+                changed |= c.changed();
+                devices.extend(c.devices);
+            }
+        }
+        changed
     }
 
     /// The check of one session. `None` for a session with no change.
@@ -271,67 +391,163 @@ impl Check<'_> {
         let (at_b, direct_a) = self.hops(a, &b.device, addr_b);
         let (at_a, direct_b) = self.hops(b, &a.device, addr_a);
         let ends = [&a.device, &b.device];
-        if direct_a && direct_b && !ends.iter().any(|d| self.changed.contains_key(*d)) {
+        let direct = direct_a && direct_b;
+        if direct && !ends.iter().any(|d| self.changed.contains_key(*d)) {
             return None;
         }
+        let class = |at: &[(String, String)], from: IpAddr, to: (&String, IpAddr), opens: bool| {
+            self.class(at, &tcp(from, to.1, opens), to.0, Arrival::Device)
+        };
         // The connection that `a` opens, then the connection that `b` opens.
         let opened = [
             [
-                self.class(&at_b, addr_a, (&b.device, addr_b), true),
-                self.class(&at_a, addr_b, (&a.device, addr_a), false),
+                class(&at_b, addr_a, (&b.device, addr_b), true),
+                class(&at_a, addr_b, (&a.device, addr_a), false),
             ],
             [
-                self.class(&at_a, addr_b, (&a.device, addr_a), true),
-                self.class(&at_b, addr_a, (&b.device, addr_b), false),
+                class(&at_a, addr_b, (&a.device, addr_a), true),
+                class(&at_b, addr_a, (&b.device, addr_b), false),
             ],
         ];
         let own = ends
             .iter()
             .any(|d| self.changed.get(*d).is_some_and(|c| c.own));
         let classes = || opened.iter().flatten();
-        if !own && !classes().any(Class::changed) {
-            return None;
-        }
-        let mut devices: BTreeSet<&String> = classes().flat_map(|c| &c.devices).collect();
-        devices.extend(ends.iter().filter(|d| self.changed.contains_key(**d)));
-        let spans: Vec<SourceSpan> = devices
-            .iter()
-            .filter_map(|d| self.changed.get(*d))
-            .flat_map(|c| c.spans.clone())
-            .collect();
-        let check = |down: bool, text: &str| {
+        let mut devices: BTreeSet<String> = classes().flat_map(|c| c.devices.clone()).collect();
+        devices.extend(
+            ends.iter()
+                .filter(|d| self.changed.contains_key(**d))
+                .map(|d| (*d).clone()),
+        );
+        let check = |down: bool, text: &str, devices: &BTreeSet<String>| {
             Some(FilterCheck {
                 session: s.clone(),
                 down,
                 text: text.to_string(),
-                spans: spans.clone(),
+                spans: self.spans(devices),
             })
         };
-        let open = |c: &[Class; 2]| c.iter().all(|x| x.now == Kind::Deliver);
-        let shut = |c: &[Class; 2]| c.iter().any(|x| x.dropped);
-        if opened.iter().all(shut) {
+        // The packets of the end that opens a connection have no state. A
+        // drop of the packets of the other end is a drop of each such
+        // packet only with no state in the filters.
+        let shut =
+            |c: &[Class; 2]| c[0].now == Kind::Drop || (c[1].now == Kind::Drop && c[1].stateless);
+        let changed = classes().any(Class::changed);
+        if (own || changed) && opened.iter().all(shut) {
             return if opened.iter().any(|c| c[0].base == Kind::Deliver) {
-                check(true, "")
+                check(true, "", &devices)
             } else {
-                check(false, "the twin of the base does not deliver the packets")
+                let text = "the twin of the base does not deliver the packets";
+                check(false, text, &devices)
             };
         }
         if own {
-            return check(
-                false,
-                "the filters of the packets of the device itself changed",
+            let text = "the filters of the packets of the device itself changed";
+            return check(false, text, &devices);
+        }
+        if changed {
+            let open = |c: &&[Class; 2]| c.iter().all(|x| x.now == Kind::Deliver);
+            let one_end = |d: &String| (self.rules)(d).is_none_or(|r| (self.word)(d, r.open_mode));
+            match opened.iter().filter(open).count() {
+                2 => {}
+                1 if !ends.iter().any(|d| one_end(d)) => {}
+                1 => {
+                    let text = "the end that opens the connection is not read";
+                    return check(false, text, &devices);
+                }
+                _ => return check(false, NOT_KNOWN, &devices),
+            }
+        }
+        let bfd = direct
+            && self.bfd_changed(
+                [(&a.device, addr_a), (&b.device, addr_b)],
+                [&at_b, &at_a],
+                &mut devices,
             );
+        if bfd {
+            return check(false, BFD_NOT_READ, &devices);
         }
-        match opened.iter().filter(|c| open(c)).count() {
-            2 => None,
-            1 if !ends.iter().any(|d| (self.open_mode)(d)) => None,
-            1 => check(false, "the end that opens the connection is not read"),
-            _ => check(false, "the result of the filters is not known"),
-        }
+        None
     }
 
     /// The check of each session, in the order of the sessions.
     pub fn sessions(&self, sessions: &[Session]) -> Vec<FilterCheck> {
         sessions.iter().filter_map(|s| self.session(s)).collect()
+    }
+
+    /// The check of the adjacency of 2 ports of one network. `pair` is true
+    /// if the network has no other port.
+    fn adjacency(&self, x: &OspfPort, y: &OspfPort, pair: bool) -> Option<AdjacencyCheck> {
+        if ![x, y].iter().any(|p| self.changed.contains_key(&p.device)) {
+            return None;
+        }
+        let mut devices: BTreeSet<String> = BTreeSet::new();
+        let (mut blocked, mut changed) = (false, false);
+        let at = |p: &OspfPort| vec![(p.device.clone(), p.interface.clone())];
+        for (from, to) in [(x, y), (y, x)] {
+            let at = at(to);
+            let hello = ospf(from.address, IpAddr::V4(ALL_OSPF));
+            let hello = self.class(&at, &hello, &to.device, Arrival::RouteLookup);
+            let unicast = ospf(from.address, to.address);
+            let unicast = self.class(&at, &unicast, &to.device, Arrival::Device);
+            // A device whose filters are after the route lookup gives no
+            // result for a packet to 224.0.0.5.
+            let evaluated = (self.rules)(&to.device).is_some_and(|r| r.before_route);
+            let own = self.changed.contains_key(&to.device) && !evaluated;
+            blocked |= evaluated && hello.base == Kind::Deliver && hello.now == Kind::Drop;
+            changed |= own || hello.changed() || unicast.changed();
+            devices.extend(hello.devices);
+            devices.extend(unicast.devices);
+            if own {
+                devices.insert(to.device.clone());
+            }
+        }
+        let check = |down: bool, text: &str, devices: &BTreeSet<String>| {
+            Some(AdjacencyCheck {
+                ends: [x, y].map(|p| (p.device.clone(), p.interface.clone())),
+                down,
+                text: text.to_string(),
+                spans: self.spans(devices),
+            })
+        };
+        if blocked && pair {
+            return check(true, "", &devices);
+        }
+        if blocked || changed {
+            return check(false, NOT_KNOWN, &devices);
+        }
+        let (at_x, at_y) = (at(x), at(y));
+        let bfd = self.bfd_changed(
+            [(&x.device, x.address), (&y.device, y.address)],
+            [&at_y, &at_x],
+            &mut devices,
+        );
+        if bfd {
+            return check(false, BFD_NOT_READ, &devices);
+        }
+        None
+    }
+
+    /// The check of the adjacency of each 2 ports of a network, in the
+    /// order of the networks and the ports.
+    pub fn adjacencies(&self, ports: &[OspfPort]) -> Vec<AdjacencyCheck> {
+        let mut networks: BTreeMap<Prefix, Vec<&OspfPort>> = BTreeMap::new();
+        for p in ports.iter().filter(|p| p.address.is_ipv4()) {
+            networks
+                .entry(Prefix::new(p.address, p.len))
+                .or_default()
+                .push(p);
+        }
+        let mut out = Vec::new();
+        for members in networks.values_mut() {
+            members.sort();
+            members.dedup();
+            for (i, x) in members.iter().enumerate() {
+                for y in members[i + 1..].iter().filter(|y| y.device != x.device) {
+                    out.extend(self.adjacency(x, y, members.len() == 2));
+                }
+            }
+        }
+        out
     }
 }
