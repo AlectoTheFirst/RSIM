@@ -377,6 +377,9 @@ pub struct Scenario<'a> {
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
     pub sessions: &'a [SessionEdit],
+    /// The sessions that the filters of the scenario take down, and the
+    /// sessions whose state the filter check does not decide.
+    pub filters: &'a [crate::session_check::FilterCheck],
     pub routes: &'a [RouteEdit],
     /// The spans of the layers of the scenario.
     pub spans: &'a [SourceSpan],
@@ -1338,6 +1341,33 @@ pub fn build(
             if dead(&s.a.device, s.b.neighbor) || dead(&s.b.device, s.a.neighbor) {
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
+            }
+            let same = |f: &&crate::session_check::FilterCheck| {
+                (f.session.a == s.a && f.session.b == s.b)
+                    || (f.session.a == s.b && f.session.b == s.a)
+            };
+            match sc.filters.iter().find(same) {
+                Some(f) if f.down => {
+                    down.extend([s.a.clone(), s.b.clone()]);
+                    continue;
+                }
+                Some(f) => {
+                    for x in [&s.a, &s.b] {
+                        gaps.push((
+                            x.device.clone(),
+                            Gap {
+                                vrf: x.vrf.clone(),
+                                families: UNICAST.into_iter().collect(),
+                                text: format!(
+                                    "neighbor {}: session filters not decided: {}",
+                                    x.neighbor, f.text
+                                ),
+                                spans: f.spans.clone(),
+                            },
+                        ));
+                    }
+                }
+                None => {}
             }
             let (Some(a), Some(b)) = (new(&processes, &s.a), new(&processes, &s.b)) else {
                 continue;

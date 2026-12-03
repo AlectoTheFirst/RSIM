@@ -3,6 +3,7 @@
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
+use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
@@ -256,3 +257,11 @@ pub const IMPACT: &ImpactTable = &[
     ("clock ..", &[]),
     ("interface */description ..", &[]),
 ];
+
+/// The rules of the filters of NX-OS for the check of the sessions.
+pub const FILTERS: FilterRules = FilterRules {
+    stateless: true,
+    own_packets: &[],
+    own_packets_with: &[],
+    open_mode: "connection-mode",
+};

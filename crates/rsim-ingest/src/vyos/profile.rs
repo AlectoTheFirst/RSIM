@@ -2,6 +2,7 @@
 
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
+use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
@@ -117,3 +118,15 @@ pub const IMPACT: &ImpactTable = &[
     ("interfaces/*/*/vif/*/description", &[]),
     ("system", &[]),
 ];
+
+/// The rules of the filters of VyOS for the check of the sessions.
+pub const FILTERS: FilterRules = FilterRules {
+    stateless: false,
+    own_packets: &["firewall"],
+    own_packets_with: &[
+        "firewall/ipv4/output",
+        "firewall/ipv6/output",
+        "firewall/zone/*/local-zone",
+    ],
+    open_mode: "passive",
+};

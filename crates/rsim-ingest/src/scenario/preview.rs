@@ -70,6 +70,34 @@ pub fn domains(table: &ImpactTable, path: &[String]) -> BTreeSet<ImpactDomain> {
         )
 }
 
+/// True if the path of [`crate::coverage::Entry`] `pattern` matches the
+/// first keys of `path`.
+pub fn under(pattern: &str, path: &[String]) -> bool {
+    let segments: Vec<&str> = pattern.split('/').collect();
+    segments.len() <= path.len() && segments.iter().zip(path).all(|(s, k)| matches(s, k))
+}
+
+/// True if the config with the root `root` has a stanza at the path
+/// `pattern` of [`crate::coverage::Entry`].
+pub fn has(root: &Stanza, pattern: &str) -> bool {
+    fn walk(s: &Stanza, segments: &[&str]) -> bool {
+        let Some((first, rest)) = segments.split_first() else {
+            return true;
+        };
+        s.children()
+            .iter()
+            .any(|c| matches(first, &c.key) && walk(c, rest))
+    }
+    walk(root, &pattern.split('/').collect::<Vec<_>>())
+}
+
+/// True if a key of the config with the root `root` has the word `word`.
+pub fn has_word(root: &Stanza, word: &str) -> bool {
+    root.children()
+        .iter()
+        .any(|c| c.key.split_whitespace().any(|w| w == word) || has_word(c, word))
+}
+
 /// An unhandled line of the config of a device after a layer.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnhandledLine {

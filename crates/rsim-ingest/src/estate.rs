@@ -19,10 +19,11 @@ use crate::links::{BgpPeerFact, PortAddress, Summary};
 use crate::ospf::inputs as ospf_inputs;
 use crate::route_tables::RouteTables;
 use crate::scenario::patch;
-use crate::scenario::preview::{self, ImpactTable, Preview, UnhandledLine};
+use crate::scenario::preview::{self, ImpactDomain, ImpactTable, Preview, UnhandledLine};
 use crate::scenario::{
     Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Pass, SourcePatch, StateOp, is_down,
 };
+use crate::session_check::{Changed, FilterRules};
 use crate::source::SourceFile;
 use crate::stanza::{Document, Stanza, read_json};
 use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
@@ -121,6 +122,7 @@ struct ScenarioPlan {
     off: BTreeSet<String>,
     ospf: Vec<OspfEdit>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
+    filters: Vec<crate::session_check::FilterCheck>,
     routes: Vec<crate::bgp_build::RouteEdit>,
     /// The BGP calculation of the base.
     base_bgp: Option<crate::bgp_build::BgpBuild>,
@@ -602,6 +604,8 @@ pub fn assemble_scenario(
     let mut patches = Patches::new();
     let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
     let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
+    // The devices with a layer that changes a filter.
+    let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
     for (n, l) in layers.iter().enumerate() {
         let Layer::Source(patch) = l else {
             continue;
@@ -687,6 +691,26 @@ pub fn assemble_scenario(
             let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
                 paths.iter().map(|p| stack.mask.path(p)).collect()
             };
+            let domains: BTreeSet<ImpactDomain> = d
+                .leaves
+                .iter()
+                .flat_map(|p| preview::domains(stack.impact, p))
+                .collect();
+            if domains.contains(&ImpactDomain::Filter) {
+                let has =
+                    |paths: &[&str], root: &Stanza| paths.iter().any(|p| preview::has(root, p));
+                let rules = stack.filters;
+                let own = d
+                    .leaves
+                    .iter()
+                    .any(|leaf| rules.own_packets.iter().any(|p| preview::under(p, leaf)))
+                    && (rules.own_packets_with.is_empty()
+                        || has(rules.own_packets_with, roots[i])
+                        || has(rules.own_packets_with, roots[i + 1]));
+                let c = filters.entry(device.clone()).or_default();
+                c.spans.push(layers[*n].span(n + 1));
+                c.own |= own;
+            }
             previews.insert(
                 *n,
                 Preview {
@@ -696,11 +720,7 @@ pub fn assemble_scenario(
                     stanzas_modified: masked(&d.modified),
                     stanzas_removed: masked(&d.removed),
                     unhandled_lines: Vec::new(),
-                    impact_domains: d
-                        .leaves
-                        .iter()
-                        .flat_map(|p| preview::domains(stack.impact, p))
-                        .collect(),
+                    impact_domains: domains,
                 },
             );
         }
@@ -726,6 +746,38 @@ pub fn assemble_scenario(
         base_bgp: base.bgp_routing.take(),
         ..ScenarioPlan::default()
     };
+    if let (false, Some(bgp)) = (filters.is_empty(), plan.base_bgp.as_ref()) {
+        let build = |b: TwinBuilder, what: &str| {
+            b.build().map_err(|errors| {
+                let text: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                format!("the twin {what} does not build: {}", text.join("; "))
+            })
+        };
+        let twin = build(std::mem::take(&mut base.builder), "of the base")?;
+        let (source, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &patches);
+        let now = build(source.builder, "with the source layers")?;
+        let rules = |d: &str| base.vendors.get(d).and_then(|v| filter_rules(v));
+        let open_mode = |d: &str| {
+            let word = rules(d).map(|r| r.open_mode);
+            let doc = inputs
+                .iter()
+                .find_map(|i| Stack::of(i, d))
+                .and_then(|s| s.read(&s.texts[0]).ok());
+            match (word, doc) {
+                (Some(word), Some(doc)) => preview::has_word(&doc.root, word),
+                _ => true,
+            }
+        };
+        plan.filters = crate::session_check::Check {
+            base: &twin,
+            now: &now,
+            changed: &filters,
+            igp: &bgp.igp,
+            rules: &rules,
+            open_mode: &open_mode,
+        }
+        .sessions(&bgp.input.sessions);
+    }
     let mut overrides = crate::mtu::Mtus::new();
     for (l, span) in layers.iter().zip(&spans) {
         match l {
@@ -859,6 +911,17 @@ fn config_of<'a>(i: &'a mut Input, device: &str) -> Option<(&'a mut Vec<u8>, &'a
     }
 }
 
+/// The rules of the filters of a vendor with source layers.
+fn filter_rules(vendor: &str) -> Option<&'static FilterRules> {
+    match vendor {
+        "vyos" => Some(&vyos::profile::FILTERS),
+        "nxos" => Some(&nxos::profile::FILTERS),
+        "iosxr" => Some(&iosxr::profile::FILTERS),
+        "iosxe" => Some(&iosxe::profile::FILTERS),
+        _ => None,
+    }
+}
+
 /// The mask of the path of a stanza.
 #[derive(Clone, Copy)]
 enum Mask {
@@ -884,6 +947,7 @@ struct Stack {
     rules: Option<(patch::Reader, &'static patch::MergeRules)>,
     mask: Mask,
     impact: &'static ImpactTable,
+    filters: &'static FilterRules,
     /// The file of the base config.
     file: String,
     /// The base config, then the config after each layer.
@@ -897,7 +961,7 @@ struct Stack {
 impl Stack {
     /// The stack of the input of `device`, with its base config.
     fn of(i: &Input, device: &str) -> Option<Stack> {
-        let (format, rules, mask, impact, config, file) = match i {
+        let (format, rules, mask, impact, filters, config, file) = match i {
             Input::Vyos {
                 name, config, file, ..
             } if name == device => (
@@ -905,6 +969,7 @@ impl Stack {
                 None,
                 Mask::Path(vyos::mask::path),
                 vyos::profile::IMPACT,
+                &vyos::profile::FILTERS,
                 config,
                 file,
             ),
@@ -915,6 +980,7 @@ impl Stack {
                 Some((nxos::read_text as patch::Reader, &nxos::profile::MERGE)),
                 Mask::Line(nxos::mask),
                 nxos::profile::IMPACT,
+                &nxos::profile::FILTERS,
                 config,
                 file,
             ),
@@ -925,6 +991,7 @@ impl Stack {
                 Some((iosxr::read_text as patch::Reader, &iosxr::profile::MERGE)),
                 Mask::Line(iosxr::mask),
                 iosxr::profile::IMPACT,
+                &iosxr::profile::FILTERS,
                 config,
                 file,
             ),
@@ -935,6 +1002,7 @@ impl Stack {
                 Some((iosxe::read_text as patch::Reader, &iosxe::profile::MERGE)),
                 Mask::Line(iosxe::mask),
                 iosxe::profile::IMPACT,
+                &iosxe::profile::FILTERS,
                 config,
                 file,
             ),
@@ -945,6 +1013,7 @@ impl Stack {
             rules,
             mask,
             impact,
+            filters,
             file: file.clone(),
             texts: vec![config.clone()],
             layers: Vec::new(),
@@ -1964,6 +2033,7 @@ fn assemble_pass(
             base: sc.base_bgp.as_ref(),
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
+            filters: &sc.filters,
             routes: &sc.routes,
             spans: &sc.spans,
         }),

@@ -7,6 +7,7 @@ use crate::nxos::names::Types;
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
+use crate::session_check::FilterRules;
 
 /// The VRF of an interface with no `vrf forwarding` line, and of the global
 /// table of `show ip route vrf *`.
@@ -337,3 +338,11 @@ pub const IMPACT: &ImpactTable = &[
     ("clock ..", &[]),
     ("interface */description ..", &[]),
 ];
+
+/// The rules of the filters of IOS-XE for the check of the sessions.
+pub const FILTERS: FilterRules = FilterRules {
+    stateless: true,
+    own_packets: &[],
+    own_packets_with: &[],
+    open_mode: "connection-mode",
+};

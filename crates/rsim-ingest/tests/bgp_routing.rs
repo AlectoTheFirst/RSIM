@@ -847,6 +847,93 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
     );
 }
 
+/// The scenario with `text` merged into the config of x1.
+fn merged_x1(text: &str) -> Estate {
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "x1".into(),
+        section: "config".into(),
+        text: text.into(),
+    });
+    assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &[layer])
+        .expect("the scenario builds")
+}
+
+/// The gaps of the BGP calculation of each device.
+fn gaps(e: &Estate) -> Vec<String> {
+    let b = e.bgp_routing.as_ref().expect("a BGP calculation");
+    b.gaps
+        .iter()
+        .flat_map(|(d, g)| g.iter().map(move |t| format!("{d}: {t}")))
+        .collect()
+}
+
+/// The BGP prefixes that each device installs.
+fn all_installed(e: &Estate) -> Vec<Vec<String>> {
+    ["n1", "x1", "x2", "x3"]
+        .iter()
+        .map(|d| installed(e, d))
+        .collect()
+}
+
+#[test]
+fn an_acl_that_blocks_the_port_179_both_ways_takes_the_session_down() {
+    let base = assemble(inputs());
+    assert!(installed(&base, "x3").contains(&"203.0.113.64/26".to_string()));
+    let build = || {
+        merged_x1(
+            "ipv4 access-list NO-BGP\n 10 deny tcp any any eq 179\n 20 deny tcp any eq 179 any\n 30 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-BGP ingress\n",
+        )
+    };
+    let s = build();
+    assert_eq!(gaps(&s), Vec::<String>::new());
+    let b = s.bgp_routing.as_ref().unwrap();
+    for (d, a) in [("x1", "198.51.100.1"), ("n1", "198.51.100.2")] {
+        let p = b.input.processes.iter().find(|p| p.device == d).unwrap();
+        assert!(p.neighbors[&ip(a)].shutdown, "{d} {a}");
+    }
+    // The routes of n1 are at no router, and n1 has no route of x2.
+    for d in ["x1", "x2", "x3"] {
+        assert!(
+            !installed(&s, d).contains(&"203.0.113.64/26".to_string()),
+            "{d}"
+        );
+    }
+    assert!(!installed(&s, "n1").contains(&"192.0.2.64/27".to_string()));
+    // The sessions over the loopbacks stay.
+    assert!(installed(&s, "x3").contains(&"192.0.2.64/27".to_string()));
+    assert_eq!(all_installed(&build()), all_installed(&s));
+}
+
+#[test]
+fn an_acl_that_blocks_only_the_packets_to_the_port_179_keeps_the_session() {
+    let s = merged_x1(
+        "ipv4 access-list TO-BGP\n 10 deny tcp any any eq 179\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group TO-BGP ingress\n",
+    );
+    assert_eq!(gaps(&s), Vec::<String>::new());
+    assert_eq!(all_installed(&s), all_installed(&assemble(inputs())));
+}
+
+#[test]
+fn an_acl_that_does_not_match_the_packets_of_a_session_changes_no_route() {
+    let s = merged_x1(
+        "ipv4 access-list NO-SSH\n 10 deny tcp any any eq 22\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-SSH ingress\ninterface TenGigE0/0/0/2\n ipv4 access-group NO-SSH ingress\n",
+    );
+    assert_eq!(gaps(&s), Vec::<String>::new());
+    assert_eq!(all_installed(&s), all_installed(&assemble(inputs())));
+}
+
+#[test]
+fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
+    let s = merged_x1("interface TenGigE0/0/0/0\n rsim test-line 1\n");
+    assert_eq!(
+        gaps(&s),
+        [
+            "n1: bgp gap: neighbor 198.51.100.2: session filters not decided: the result of the filters is not known on n1",
+            "x1: bgp gap: neighbor 198.51.100.1: session filters not decided: the result of the filters is not known on x1"
+        ]
+    );
+}
+
 #[test]
 fn a_patch_that_deletes_a_line_of_an_iosxr_policy_moves_the_route() {
     use rsim_ingest::scenario::{StanzaOp, Step};
