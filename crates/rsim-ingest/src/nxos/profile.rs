@@ -1,5 +1,6 @@
 //! The vendor behaviour profile of NX-OS.
 
+use crate::scenario::{LineRule, MergeRules};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
@@ -123,3 +124,75 @@ pub fn protocol_word(clientname: &str) -> &str {
 /// resolution, such a route is unknown. A collected route resolves the way
 /// the device shows it.
 pub const COMPUTED_THROUGH_DEFAULT: bool = false;
+
+/// The merge rules of an NX-OS running config for a `merge-snippet` layer.
+///
+/// - A running config holds the lines of `kept_negations` as lines.
+/// - An entry of an IP ACL starts with its sequence number.
+pub const MERGE: MergeRules = MergeRules {
+    negation: "no",
+    indent: 2,
+    last_line: None,
+    lines: &[
+        ("description ..", LineRule::Replace(1)),
+        ("mtu ..", LineRule::Replace(1)),
+        ("ip mtu ..", LineRule::Replace(2)),
+        ("hostname ..", LineRule::Replace(1)),
+        ("interface */ip address * secondary", LineRule::Add),
+        ("interface */ip address ..", LineRule::Replace(2)),
+        ("interface */ipv6 address ..", LineRule::Add),
+        ("interface */vrf member ..", LineRule::Replace(2)),
+        ("interface */ip router ospf ..", LineRule::Replace(3)),
+        ("interface */ip ospf cost ..", LineRule::Replace(3)),
+        ("interface */ip ospf network ..", LineRule::Replace(3)),
+        ("interface */ip ospf priority ..", LineRule::Replace(3)),
+        ("interface */ip ospf passive-interface", LineRule::Same),
+        ("interface */ip access-group * in", LineRule::Same),
+        ("interface */ip access-group * out", LineRule::Same),
+        ("interface */switchport mode ..", LineRule::Replace(2)),
+        (
+            "interface */switchport access vlan ..",
+            LineRule::Replace(3),
+        ),
+        (
+            "interface */switchport trunk native vlan ..",
+            LineRule::Replace(4),
+        ),
+        (
+            "interface */switchport trunk allowed vlan add ..",
+            LineRule::Add,
+        ),
+        (
+            "interface */switchport trunk allowed vlan ..",
+            LineRule::Replace(4),
+        ),
+        ("ip access-list */* permit ..", LineRule::Ordered),
+        ("ip access-list */* deny ..", LineRule::Ordered),
+        ("ip access-list */* remark ..", LineRule::Ordered),
+        ("ipv6 access-list */* permit ..", LineRule::Ordered),
+        ("ipv6 access-list */* deny ..", LineRule::Ordered),
+        ("ip prefix-list * seq * ..", LineRule::Replace(5)),
+        ("ip route ..", LineRule::Add),
+        ("ipv6 route ..", LineRule::Add),
+        ("feature ..", LineRule::Add),
+        ("router bgp ..", LineRule::Single(2)),
+        ("router-id ..", LineRule::Replace(1)),
+        ("remote-as ..", LineRule::Replace(1)),
+        ("update-source ..", LineRule::Replace(1)),
+        ("local-as ..", LineRule::Replace(1)),
+        ("route-map * in", LineRule::Same),
+        ("route-map * out", LineRule::Same),
+        ("prefix-list * in", LineRule::Same),
+        ("prefix-list * out", LineRule::Same),
+        ("network ..", LineRule::Add),
+        ("route-map */set local-preference ..", LineRule::Replace(2)),
+        ("route-map */set metric ..", LineRule::Replace(2)),
+        ("route-map */set weight ..", LineRule::Replace(2)),
+    ],
+    kept_negations: &[
+        "no shutdown",
+        "no switchport",
+        "no ip redirects",
+        "no ipv6 redirects",
+    ],
+};

@@ -143,7 +143,7 @@ impl Table {
 }
 
 /// True if the segment of an entry matches a key.
-fn matches(segment: &str, key: &str) -> bool {
+pub(crate) fn matches(segment: &str, key: &str) -> bool {
     if segment == "*" || segment == key {
         return true;
     }

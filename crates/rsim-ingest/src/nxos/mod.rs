@@ -9,7 +9,7 @@ mod mask;
 mod mcast;
 pub mod names;
 pub mod ospf_config;
-mod profile;
+pub(crate) mod profile;
 pub mod state;
 mod table;
 mod vxlan;

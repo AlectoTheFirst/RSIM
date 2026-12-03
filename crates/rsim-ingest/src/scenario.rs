@@ -12,11 +12,13 @@ use rsim_guard::{Category, Class, CollectedRoute, Row, View};
 use rsim_routing::ospf::config::RouterConfig;
 
 mod layer;
+pub mod patch;
 
 pub use layer::{
-    Adjacency, ExternalRoute, Layer, RouteAttributes, RouteChange, SemanticPatch, SourcePatch,
-    StateOp,
+    Adjacency, ExternalRoute, Layer, LinkAttribute, RouteAttributes, RouteChange, SemanticPatch,
+    SourcePatch, StateOp,
 };
+pub use patch::{LineRule, MergeRules, StanzaOp, Step};
 
 /// The reason of a collected route of a protocol that the engine does not
 /// compute, in a scenario.

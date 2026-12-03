@@ -9,6 +9,8 @@ use std::net::IpAddr;
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::bgp::{BgpOrigin, Community};
 
+use super::patch::{StanzaOp, Step};
+
 /// A what-if layer.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
@@ -28,6 +30,71 @@ pub enum SourcePatch {
         base_blob_hash: String,
         text: String,
     },
+    /// The lines or the JSON object `text` merged into the section
+    /// `section` of `device`, by [`super::patch::merge_text`] or
+    /// [`super::patch::merge_json`].
+    MergeSnippet {
+        device: String,
+        section: String,
+        text: String,
+    },
+    /// The edit `op` on the stanza at `path` of the section `section` of
+    /// `device`.
+    PatchStanza {
+        device: String,
+        section: String,
+        path: Vec<Step>,
+        op: StanzaOp,
+    },
+}
+
+impl SourcePatch {
+    /// The device and the section of the patch.
+    pub fn target(&self) -> (&str, &str) {
+        match self {
+            SourcePatch::ReplaceSection {
+                device, section, ..
+            }
+            | SourcePatch::MergeSnippet {
+                device, section, ..
+            }
+            | SourcePatch::PatchStanza {
+                device, section, ..
+            } => (device, section),
+        }
+    }
+
+    /// The word of the patch in the text of its layer.
+    fn word(&self) -> &'static str {
+        match self {
+            SourcePatch::ReplaceSection { .. } => "replace-section",
+            SourcePatch::MergeSnippet { .. } => "merge-snippet",
+            SourcePatch::PatchStanza { .. } => "patch-stanza",
+        }
+    }
+
+    /// The BLAKE3 hash of the content of the patch, in hex.
+    fn hash(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        let mut put = |bytes: &[u8]| {
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        };
+        match self {
+            SourcePatch::ReplaceSection { text, .. } | SourcePatch::MergeSnippet { text, .. } => {
+                return blake3::hash(text.as_bytes()).to_hex().to_string();
+            }
+            SourcePatch::PatchStanza { path, op, .. } => {
+                for step in path {
+                    put(step.key.as_bytes());
+                    put(&(step.index as u64).to_le_bytes());
+                }
+                put(op.word().as_bytes());
+                put(op.text().as_bytes());
+            }
+        }
+        h.finalize().to_hex().to_string()
+    }
 }
 
 /// An edit of the operational or external state.
@@ -50,6 +117,23 @@ pub enum StateOp {
     /// The adjacency is administratively up.
     SessionUp(Adjacency),
     ExternalRoute(ExternalRoute),
+    /// The interface and the far end of its link have the attribute.
+    LinkOverride {
+        device: String,
+        interface: String,
+        attribute: LinkAttribute,
+    },
+    /// The device is the active node of its HA pair.
+    HaActive {
+        device: String,
+    },
+}
+
+/// An attribute of a link that a [`StateOp::LinkOverride`] sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkAttribute {
+    /// The layer 3 MTU in bytes.
+    Mtu(u32),
 }
 
 /// A routing adjacency of a device.
@@ -336,9 +420,25 @@ impl Layer {
             ["session-down", rest @ ..] => StateOp::SessionDown(Adjacency::parse(rest)?),
             ["session-up", rest @ ..] => StateOp::SessionUp(Adjacency::parse(rest)?),
             ["external-route", rest @ ..] => StateOp::ExternalRoute(ExternalRoute::parse(rest)?),
+            ["link-override", target, "mtu", mtu] => {
+                let (device, interface) = pair(target, ':', "<device>:<interface>")?;
+                let mtu = mtu
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|m| (68..=65535).contains(m))
+                    .ok_or_else(|| format!("{mtu:?} is not an MTU from 68 to 65535"))?;
+                StateOp::LinkOverride {
+                    device,
+                    interface,
+                    attribute: LinkAttribute::Mtu(mtu),
+                }
+            }
+            ["ha-active", device] => StateOp::HaActive {
+                device: (*device).to_string(),
+            },
             _ => {
                 return Err(format!(
-                    "{text:?} is not a layer: link-down, device-down, session-down, session-up or external-route"
+                    "{text:?} is not a layer: link-down, device-down, session-down, session-up, external-route, link-override or ha-active"
                 ));
             }
         };
@@ -347,19 +447,15 @@ impl Layer {
 
     /// The text of the layer in the identity of a twin, for example
     /// `link-down r1:eth1`. 2 layers with the same text are the same layer:
-    /// the text of a source patch holds the hash of the base and the BLAKE3
-    /// hash of the text of the patch.
+    /// the text of a source patch holds the BLAKE3 hash of the content of
+    /// the patch, and for a replace-section layer the hash of the base
+    /// before it.
     pub fn text(&self) -> String {
         match self {
-            Layer::Source(SourcePatch::ReplaceSection {
-                base_blob_hash,
-                text,
-                ..
-            }) => format!(
-                "{} {base_blob_hash} {}",
-                self.summary(),
-                blake3::hash(text.as_bytes()).to_hex()
-            ),
+            Layer::Source(p @ SourcePatch::ReplaceSection { base_blob_hash, .. }) => {
+                format!("{} {base_blob_hash} {}", self.summary(), p.hash())
+            }
+            Layer::Source(p) => format!("{} {}", self.summary(), p.hash()),
             _ => self.summary(),
         }
     }
@@ -367,12 +463,19 @@ impl Layer {
     /// The text of the layer in a span: [`Layer::text`] with no hash.
     pub fn summary(&self) -> String {
         match self {
-            Layer::Source(SourcePatch::ReplaceSection {
-                device, section, ..
-            }) => format!("replace-section {device}/{section}"),
+            Layer::Source(p) => {
+                let (device, section) = p.target();
+                format!("{} {device}/{section}", p.word())
+            }
             Layer::State(StateOp::LinkDown { device, interface }) => {
                 format!("link-down {device}:{interface}")
             }
+            Layer::State(StateOp::LinkOverride {
+                device,
+                interface,
+                attribute: LinkAttribute::Mtu(mtu),
+            }) => format!("link-override {device}:{interface} mtu {mtu}"),
+            Layer::State(StateOp::HaActive { device }) => format!("ha-active {device}"),
             Layer::State(StateOp::DeviceDown { device }) => format!("device-down {device}"),
             Layer::State(StateOp::SessionDown(a)) => format!("session-down {}", a.text()),
             Layer::State(StateOp::SessionUp(a)) => format!("session-up {}", a.text()),
@@ -390,8 +493,19 @@ impl Layer {
                 base_blob_hash,
                 ..
             }) => vec![device, section, base_blob_hash],
-            Layer::State(StateOp::LinkDown { device, interface }) => vec![device, interface],
-            Layer::State(StateOp::DeviceDown { device }) => vec![device],
+            Layer::Source(p) => {
+                let (device, section) = p.target();
+                vec![device, section]
+            }
+            Layer::State(
+                StateOp::LinkDown { device, interface }
+                | StateOp::LinkOverride {
+                    device, interface, ..
+                },
+            ) => vec![device, interface],
+            Layer::State(StateOp::DeviceDown { device } | StateOp::HaActive { device }) => {
+                vec![device]
+            }
             Layer::State(StateOp::SessionDown(a) | StateOp::SessionUp(a)) => match a {
                 Adjacency::Bgp { device, vrf, .. } => vec![device, vrf],
                 Adjacency::Ospf { device, interface } => vec![device, interface],

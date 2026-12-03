@@ -18,11 +18,12 @@ use crate::facts::{self, DeviceFacts};
 use crate::links::{BgpPeerFact, PortAddress, Summary};
 use crate::ospf::inputs as ospf_inputs;
 use crate::route_tables::RouteTables;
+use crate::scenario::patch;
 use crate::scenario::{
     Adjacency, BaseVrf, DeviceScenario, Layer, Pass, SourcePatch, StateOp, is_down,
 };
 use crate::source::SourceFile;
-use crate::stanza::{Document, read_json};
+use crate::stanza::{Document, Stanza, read_json};
 use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
 /// The twin builder of a snapshot, with the coverage, the unread handled
@@ -595,62 +596,96 @@ pub fn assemble_scenario(
     let mut inputs = inputs;
     let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &Patches::new());
     let mut patches = Patches::new();
+    let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
     for (n, l) in layers.iter().enumerate() {
-        if let Layer::Source(SourcePatch::ReplaceSection {
-            device,
-            section,
-            base_blob_hash,
-            text,
-        }) = l
-        {
-            vendor_of(&base, l, device)?;
-            if section != CONFIG {
-                return Err(format!("{l}: a layer replaces only the section {CONFIG}"));
+        let Layer::Source(patch) = l else {
+            continue;
+        };
+        let (device, section) = patch.target();
+        vendor_of(&base, l, device)?;
+        if section != CONFIG {
+            return Err(format!(
+                "{l}: a source layer changes only the section {CONFIG}"
+            ));
+        }
+        let stack = match stacks.get_mut(device) {
+            Some(s) => s,
+            None => {
+                let s = inputs
+                    .iter()
+                    .find_map(|i| Stack::of(i, device))
+                    .ok_or_else(|| format!("{l}: no config of {device}"))?;
+                stacks.entry(device.to_string()).or_insert(s)
             }
-            match hashes.get(&(device.clone(), section.clone())) {
-                Some(h) if h == base_blob_hash => {}
-                Some(_) => {
+        };
+        let now = stack.texts.last().expect("a stack has the base config");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let candidate = match patch {
+            SourcePatch::ReplaceSection {
+                base_blob_hash,
+                text,
+                ..
+            } => {
+                match hashes.get(&(device.to_string(), section.to_string())) {
+                    Some(h) if h == base_blob_hash => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "{l}: the base hash of the layer is not the hash of the section"
+                        ));
+                    }
+                    None => return Err(format!("{l}: no hash of the section")),
+                }
+                if stack.replaced {
+                    return Err(format!("{l}: 2 layers replace the section"));
+                }
+                if !stack.layers.is_empty() {
                     return Err(format!(
-                        "{l}: the base hash of the layer is not the hash of the section"
+                        "{l}: a source layer of {device} is before the layer"
                     ));
                 }
-                None => return Err(format!("{l}: no hash of the section")),
+                stack.replaced = true;
+                text.as_bytes().to_vec()
             }
-            if patches.contains_key(device) {
-                return Err(format!("{l}: 2 layers replace the section"));
+            SourcePatch::MergeSnippet { text: snippet, .. } => match stack.rules {
+                Some((read, rules)) => {
+                    patch::merge_text(&text(now), snippet, read, rules).map(String::into_bytes)
+                }
+                None => patch::merge_json(now, snippet),
             }
-            type Reader = fn(&[u8]) -> Result<Document, String>;
-            let (config, file, format, read): (_, _, _, Reader) = inputs
-                .iter_mut()
-                .find_map(|i| match i {
-                    Input::Vyos {
-                        name, config, file, ..
-                    } if name == device => Some((config, file, Format::Json, read_json as Reader)),
-                    Input::Nxos {
-                        name, config, file, ..
-                    } if name == device => {
-                        Some((config, file, Format::Text, |b| Ok(nxos::read_text(b))))
-                    }
-                    Input::Iosxr {
-                        name, config, file, ..
-                    } if name == device => {
-                        Some((config, file, Format::Text, |b| Ok(iosxr::read_text(b))))
-                    }
-                    Input::Iosxe {
-                        name, config, file, ..
-                    } if name == device => {
-                        Some((config, file, Format::Text, |b| Ok(iosxe::read_text(b))))
-                    }
-                    _ => None,
-                })
-                .ok_or_else(|| format!("{l}: no config of {device}"))?;
-            let candidate =
-                rsim_store::canonical(format, text.as_bytes()).map_err(|e| format!("{l}: {e}"))?;
-            let read = |bytes: &[u8]| read(bytes).map_err(|e| format!("{l}: {e}"));
-            let map = crate::source::line_map(file, &read(config)?.root, &read(&candidate)?.root);
-            patches.insert(device.clone(), map);
-            *config = candidate;
-            *file = l.file(n + 1);
+            .map_err(|e| format!("{l}: {e}"))?,
+            SourcePatch::PatchStanza { path, op, .. } => match stack.rules {
+                Some((read, rules)) => {
+                    patch::patch_text(&text(now), path, op, read, rules).map(String::into_bytes)
+                }
+                None => patch::patch_json(now, path, op),
+            }
+            .map_err(|e| format!("{l}: {e}"))?,
+        };
+        let candidate =
+            rsim_store::canonical(stack.format, &candidate).map_err(|e| format!("{l}: {e}"))?;
+        stack.read(&candidate).map_err(|e| format!("{l}: {e}"))?;
+        stack.texts.push(candidate);
+        stack.layers.push((n, l.file(n + 1)));
+    }
+    for (device, stack) in &stacks {
+        let docs: Vec<Document> = stack
+            .texts
+            .iter()
+            .map(|t| stack.read(t))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("the config of {device}: {e}"))?;
+        let roots: Vec<&Stanza> = docs.iter().map(|d| &d.root).collect();
+        let files: Vec<String> = stack.layers.iter().map(|(_, f)| f.clone()).collect();
+        let last = files.last().expect("a stack has a layer").clone();
+        patches.insert(
+            device.clone(),
+            crate::source::stacked_map(&stack.file, files, &roots),
+        );
+        for i in inputs.iter_mut() {
+            if let Some((config, file)) = config_of(i, device) {
+                *config = stack.texts.last().expect("a stack has a config").clone();
+                *file = last.clone();
+            }
         }
     }
     let (downs, far) = layer_downs(&base, layers)?;
@@ -666,8 +701,13 @@ pub fn assemble_scenario(
     };
     for (l, span) in layers.iter().zip(&spans) {
         match l {
-            Layer::Source(SourcePatch::ReplaceSection { .. }) => {}
+            Layer::Source(_) => {}
             Layer::State(StateOp::LinkDown { .. }) => {}
+            Layer::State(StateOp::LinkOverride { .. }) => {}
+            Layer::State(StateOp::HaActive { device }) => {
+                vendor_of(&base, l, device)?;
+                return Err(format!("{l}: no HA pair of {device} in the twin"));
+            }
             Layer::State(StateOp::DeviceDown { device }) => {
                 plan.off.insert(device.clone());
             }
@@ -735,6 +775,93 @@ pub fn assemble_scenario(
 
 /// Refuses a layer on a device that is not in the twin or whose vendor has
 /// no route calculation.
+/// The config and the file of the config of the input of `device`, of a
+/// vendor with source layers.
+fn config_of<'a>(i: &'a mut Input, device: &str) -> Option<(&'a mut Vec<u8>, &'a mut String)> {
+    match i {
+        Input::Vyos {
+            name, config, file, ..
+        }
+        | Input::Nxos {
+            name, config, file, ..
+        }
+        | Input::Iosxr {
+            name, config, file, ..
+        }
+        | Input::Iosxe {
+            name, config, file, ..
+        } if name == device => Some((config, file)),
+        _ => None,
+    }
+}
+
+/// The config of a device after each of its source layers.
+struct Stack {
+    format: Format,
+    /// The reader and the merge rules of an indented config. A JSON config
+    /// has none.
+    rules: Option<(patch::Reader, &'static patch::MergeRules)>,
+    /// The file of the base config.
+    file: String,
+    /// The base config, then the config after each layer.
+    texts: Vec<Vec<u8>>,
+    /// The position in the scenario, from 0, and the file of each layer.
+    layers: Vec<(usize, String)>,
+    /// True after a replace-section layer.
+    replaced: bool,
+}
+
+impl Stack {
+    /// The stack of the input of `device`, with its base config.
+    fn of(i: &Input, device: &str) -> Option<Stack> {
+        let (format, rules, config, file) = match i {
+            Input::Vyos {
+                name, config, file, ..
+            } if name == device => (Format::Json, None, config, file),
+            Input::Nxos {
+                name, config, file, ..
+            } if name == device => (
+                Format::Text,
+                Some((nxos::read_text as patch::Reader, &nxos::profile::MERGE)),
+                config,
+                file,
+            ),
+            Input::Iosxr {
+                name, config, file, ..
+            } if name == device => (
+                Format::Text,
+                Some((iosxr::read_text as patch::Reader, &iosxr::profile::MERGE)),
+                config,
+                file,
+            ),
+            Input::Iosxe {
+                name, config, file, ..
+            } if name == device => (
+                Format::Text,
+                Some((iosxe::read_text as patch::Reader, &iosxe::profile::MERGE)),
+                config,
+                file,
+            ),
+            _ => return None,
+        };
+        Some(Stack {
+            format,
+            rules,
+            file: file.clone(),
+            texts: vec![config.clone()],
+            layers: Vec::new(),
+            replaced: false,
+        })
+    }
+
+    fn read(&self, bytes: &[u8]) -> Result<Document, String> {
+        match self.rules {
+            Some((read, _)) => Ok(read(bytes)),
+            None => read_json(bytes),
+        }
+    }
+}
+
 fn vendor_of(base: &Estate, l: &Layer, d: &str) -> Result<(), String> {
     match base.vendors.get(d) {
         None => Err(format!("{l}: no device {d} in the twin")),

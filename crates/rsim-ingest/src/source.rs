@@ -18,6 +18,12 @@ pub struct LineMap {
     /// The line of the key, and the last line with no child on it, of each
     /// stanza with the same key and another body.
     pub keys: BTreeMap<u32, u32>,
+    /// The files of the source layers of the device, in the order of the
+    /// layers.
+    pub layers: Vec<String>,
+    /// The position in `layers` of the last layer that changed a line. A
+    /// line of `lines` has no entry.
+    pub owner: BTreeMap<u32, usize>,
 }
 
 /// The file of a config. With a line map, the file is a candidate config.
@@ -47,6 +53,9 @@ impl<'a> SourceFile<'a> {
     /// - Each line is a line of [`LineMap::lines`], and their lines of the
     ///   base config are consecutive.
     /// - The range is one line of [`LineMap::keys`].
+    ///
+    /// Each other range has the file of the last layer of
+    /// [`LineMap::owner`] of its lines, else the file of the config.
     pub fn span(&self, first: u32, last: u32) -> SourceSpan {
         let Some(m) = self.base else {
             return SourceSpan::new(self.file, first, last);
@@ -56,10 +65,16 @@ impl<'a> SourceFile<'a> {
         {
             return SourceSpan::new(&m.file, start, start + (last - first));
         }
-        match m.keys.get(&first) {
-            Some(&line) if first == last => SourceSpan::line(&m.file, line),
-            _ => SourceSpan::new(self.file, first, last),
+        if let Some(&line) = m.keys.get(&first).filter(|_| first == last) {
+            return SourceSpan::line(&m.file, line);
         }
+        // The file of the last layer that changed a line of the range.
+        let file = (first..=last)
+            .filter_map(|n| m.owner.get(&n))
+            .max()
+            .and_then(|i| m.layers.get(*i))
+            .map_or(self.file, String::as_str);
+        SourceSpan::new(file, first, last)
     }
 }
 
@@ -192,6 +207,39 @@ pub fn line_map(file: &str, base: &Stanza, candidate: &Stanza) -> LineMap {
     out
 }
 
+/// The line map of a candidate config that the source layers of a device
+/// make, to the base config `file`. `roots` holds the root of the base
+/// config and then the root of the config after each layer, and `layers`
+/// holds the file of each layer.
+///
+/// The owner of a line that the base config does not have is the last layer
+/// whose config before it does not have the line in a stanza with the same
+/// key and the same body.
+pub fn stacked_map(file: &str, layers: Vec<String>, roots: &[&Stanza]) -> LineMap {
+    let (Some(base), Some(last)) = (roots.first(), roots.last()) else {
+        return LineMap::default();
+    };
+    let mut out = line_map(file, base, last);
+    let steps: Vec<LineMap> = roots.windows(2).map(|w| line_map("", w[0], w[1])).collect();
+    for line in 1..=last.last_line {
+        if out.lines.contains_key(&line) {
+            continue;
+        }
+        let mut at = line;
+        for (n, step) in steps.iter().enumerate().rev() {
+            match step.lines.get(&at) {
+                Some(before) => at = *before,
+                None => {
+                    out.owner.insert(line, n);
+                    break;
+                }
+            }
+        }
+    }
+    out.layers = layers;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +329,35 @@ mod tests {
         assert_eq!(m.keys, map(&[(1, 1), (2, 2), (5, 5), (8, 7)]));
         let s = SourceFile::patched(LAYER, Some(&m));
         assert_eq!(s.span(2, 5), SourceSpan::new(LAYER, 2, 5));
+    }
+
+    #[test]
+    fn a_line_has_the_file_of_the_last_layer_that_changed_it() {
+        let base = "interface eth1\n mtu 1500\ninterface eth2\n mtu 1500\nhostname r1\n";
+        let one = "interface eth1\n mtu 9000\ninterface eth2\n mtu 1500\nhostname r1\n";
+        let two =
+            "interface eth1\n mtu 9000\ninterface eth2\n mtu 1400\n description b\nhostname r1\n";
+        let roots = [base, one, two].map(|t| read_indented(t).root);
+        let m = stacked_map(
+            "r1/config",
+            vec!["layer 1".into(), "layer 3".into()],
+            &roots.iter().collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            m.owner,
+            map(&[(1, 0), (2, 0), (3, 1), (4, 1), (5, 1)])
+                .into_iter()
+                .map(|(a, b)| (a, b as usize))
+                .collect()
+        );
+        let s = SourceFile::patched("layer 3", Some(&m));
+        assert_eq!(s.span(1, 2), SourceSpan::new("layer 1", 1, 2));
+        assert_eq!(s.span(2, 2), SourceSpan::new("layer 1", 2, 2));
+        assert_eq!(s.span(3, 5), SourceSpan::new("layer 3", 3, 5));
+        assert_eq!(s.span(6, 6), SourceSpan::new("r1/config", 5, 5));
+        // The key line of a stanza with a changed child is a line of the
+        // base config.
+        assert_eq!(s.span(1, 1), SourceSpan::new("r1/config", 1, 1));
     }
 
     #[test]
