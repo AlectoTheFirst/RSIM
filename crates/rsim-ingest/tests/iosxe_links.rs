@@ -1785,6 +1785,40 @@ fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlans_of_the_downed_por
 }
 
 #[test]
+fn a_device_down_layer_has_the_vlans_of_the_ports_of_the_device_and_of_the_far_ends() {
+    let trunk = "GigabitEthernet1/0/20";
+    // The far end of the link of dist1 is Port-channel1 of acc1.
+    let far = flood_copies(ring(&["device-down dist1"]));
+    assert!(
+        far[trunk]
+            .1
+            .contains(&format!("{STP_AFTER_LINK_DOWN} in VLAN 10, 20,")),
+        "{}",
+        far[trunk].1
+    );
+    // The switch acc2 has the same ports as acc1. Its trunk has the VLAN 100.
+    let (config, stp) = second_trunk();
+    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
+    let sections = acc1_sections(&[("mac_table", &macs), ("spanning_tree", &stp)]);
+    let inputs = vec![
+        xe("acc1", &config, sections.clone()),
+        xe("acc2", &config, sections),
+        dist1(),
+    ];
+    let layers = [Layer::parse("device-down acc2").unwrap()];
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let own = flood_copies(e);
+    assert!(
+        own[trunk]
+            .1
+            .contains(&format!("{STP_AFTER_LINK_DOWN} in VLAN 10, 20, 100,")),
+        "{}",
+        own[trunk].1
+    );
+}
+
+#[test]
 fn a_source_layer_of_the_layer_2_topology_makes_a_blocked_port_unknown_in_each_vlan() {
     let (config, stp) = second_trunk();
     let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");

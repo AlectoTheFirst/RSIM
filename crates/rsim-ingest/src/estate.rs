@@ -786,6 +786,17 @@ pub fn assemble_scenario(
             }
         }
     }
+    for l in layers {
+        if let Layer::State(StateOp::DeviceDown { device }) = l {
+            for ((d, _), vlans) in &base.bridge_ports {
+                match vlans {
+                    Some(vlans) if d == device => stp.vlans.extend(vlans),
+                    None if d == device => stp.all = true,
+                    _ => {}
+                }
+            }
+        }
+    }
     let mut plan = ScenarioPlan {
         stp,
         spans: spans.clone(),
