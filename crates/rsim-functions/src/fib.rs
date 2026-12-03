@@ -392,7 +392,8 @@ impl Fib {
                 out.push((p, id));
             }
         };
-        let mut stack: Vec<(u32, PacketSet, Option<(Prefix, u32)>)> = vec![(root, initial, None)];
+        type WalkFrame = (u32, PacketSet, Option<(Prefix, u32)>);
+        let mut stack: Vec<WalkFrame> = vec![(root, initial, None)];
         while let Some((n, set, best)) = stack.pop() {
             if out.len() >= max || set.is_empty() {
                 continue;

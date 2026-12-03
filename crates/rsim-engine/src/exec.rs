@@ -533,7 +533,8 @@ impl<'t> Executor<'t> {
     ) -> Result<Frame, Stop> {
         let f = self
             .twin
-            .function_arc(id)
+            .function(id)
+            .cloned()
             .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?;
         let branches = f.apply(&packets, &ctx, &state);
         fault_of(&packets)?;

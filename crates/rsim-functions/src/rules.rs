@@ -110,10 +110,7 @@ pub fn evaluate<A: Clone + Eq>(
             u_unmatched: PacketSet,
             action: &'a A,
         },
-        Unhandled {
-            rule: usize,
-            u_packets: PacketSet,
-        },
+        Unhandled,
     }
 
     let mut out = Vec::new();
@@ -140,11 +137,8 @@ pub fn evaluate<A: Clone + Eq>(
                         },
                     ));
                 }
-                if any_uncertain {
-                    let u_packets = reach.difference(&definite);
-                    if !u_packets.is_empty() {
-                        steps.push(Step::Unhandled { rule: i, u_packets });
-                    }
+                if any_uncertain && !reach.difference(&definite).is_empty() {
+                    steps.push(Step::Unhandled);
                 }
                 definite = input.empty();
                 reach = input.empty();
@@ -229,7 +223,7 @@ pub fn evaluate<A: Clone + Eq>(
     let mut emitted_uncertain: Vec<(PacketSet, Decision<A>)> = Vec::new();
     for step in steps.into_iter().rev() {
         match step {
-            Step::Unhandled { .. } => {
+            Step::Unhandled => {
                 by_action.clear();
             }
             Step::Handled {

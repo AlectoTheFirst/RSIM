@@ -125,6 +125,7 @@ impl OverlaySelect {
     /// The branches of the packets `set`, which the steering rule `rule`
     /// pins to `links`. With no rule or an empty `links`, each tunnel is
     /// kept.
+    #[allow(clippy::too_many_arguments)]
     fn select(
         &self,
         set: PacketSet,
