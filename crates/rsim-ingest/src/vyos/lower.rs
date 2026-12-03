@@ -1071,9 +1071,7 @@ impl L<'_> {
     /// The RIB guard of the main VRF: the computed route table of the
     /// connected, static, local, OSPF and BGP routes against the collected
     /// route table `t`, whose routes it marks. The notes of the static
-    /// routes are not kept, as the device forwards on `t`. In a scenario
-    /// each BGP route of the computed table of the base is an unknown
-    /// candidate.
+    /// routes are not kept, as the device forwards on `t`.
     fn guard(&mut self, t: &mut Fib, col: &Collected, addrs: &Addrs, locals: &[(Prefix, Route)]) {
         let notes = self.out.notes.len();
         let mut cands = self.config_candidates(addrs);
@@ -1092,15 +1090,7 @@ impl L<'_> {
             }),
         );
         let igp = cands.clone();
-        let bgp = match self.pass {
-            crate::scenario::Pass::Scenario(s) => s.base.get(VRF).map(|b| {
-                crate::bgp_build::VrfBgp::scenario(
-                    &b.computed,
-                    crate::bgp_build::unknown_distance(PLATFORM),
-                )
-            }),
-            _ => self.bgp.get(VRF).cloned(),
-        };
+        let bgp = self.bgp.get(VRF).cloned();
         if let Some(b) = &bgp {
             cands.extend(b.candidates.iter().cloned());
         }

@@ -3298,6 +3298,7 @@ name = "rsim-ingest"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "blake3",
  "rsim-core",
  "rsim-engine",
  "rsim-functions",

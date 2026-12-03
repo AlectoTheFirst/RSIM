@@ -1,5 +1,5 @@
-//! The link-down scenarios on the synthetic OSPF triangle of the NX-OS
-//! switches r1, r2 and r3.
+//! The scenarios on the synthetic OSPF triangle of the NX-OS switches r1,
+//! r2 and r3.
 
 #[path = "support/triangle.rs"]
 mod triangle;
@@ -11,7 +11,7 @@ use rsim_core::{Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
-use rsim_ingest::scenario::{GUARD_MISMATCH, Layer, NOT_RECOMPUTED};
+use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer};
 
 fn inputs(mismatch: bool) -> Vec<Input> {
     triangle::devices(mismatch)
@@ -239,7 +239,7 @@ fn a_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
 }
 
 #[test]
-fn a_bgp_route_is_unknown_in_a_scenario_and_definite_in_the_base() {
+fn a_bgp_route_of_a_device_with_no_bgp_process_is_unknown_in_a_scenario_and_definite_in_the_base() {
     let base = twin(assemble(inputs(false)));
     let a = run(&base, "192.0.2.130");
     let (devices, verdict) = path(&a);
@@ -248,7 +248,9 @@ fn a_bgp_route_is_unknown_in_a_scenario_and_definite_in_the_base() {
     let t = twin(scenario(false, &["r2:Ethernet1/2"]));
     let a = run(&t, "192.0.2.130");
     assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
-    assert!(last_reason(&a).contains(NOT_RECOMPUTED), "{:#?}", text(&a));
+    let reason = last_reason(&a);
+    assert!(reason.contains(BGP_NOT_COMPUTED), "{:#?}", text(&a));
+    assert!(reason.contains("no bgp process of the vrf"), "{reason}");
 }
 
 #[test]
@@ -287,4 +289,61 @@ fn the_guard_rows_of_a_scenario_are_the_rows_of_the_base() {
     let base = assemble(inputs(false));
     let e = scenario(false, &["r1:Ethernet1/1"]);
     assert_eq!(e.guard, base.guard);
+}
+
+/// The scenario of the layers of `texts`.
+fn scenario_of(texts: &[&str]) -> Result<Estate, String> {
+    let layers: Vec<Layer> = texts.iter().map(|t| Layer::parse(t).unwrap()).collect();
+    assemble_scenario(inputs(false), &BTreeMap::new(), &layers)
+}
+
+#[test]
+fn an_ospf_session_down_layer_moves_the_path_and_keeps_the_interface_up() {
+    let layer = "session-down ospf r1:Ethernet1/1";
+    let t = twin(scenario_of(&[layer]).expect("the scenario builds"));
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert!(names_layer(&a, &format!("layer 1: {layer}")));
+    // The far end r2 has no adjacency on the link, and the connected
+    // network of the link stays at r1.
+    let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.10");
+    assert_eq!(path(&back).0, ["r2", "r3", "r1"], "{:#?}", text(&back));
+    let link = run(&t, "198.51.100.2");
+    assert_eq!(path(&link).0, ["r1", "r2"], "{:#?}", text(&link));
+    // The same layer from the far end gives the same answers.
+    let other = twin(scenario_of(&["session-down ospf r2:Ethernet1/1"]).unwrap());
+    assert_eq!(path(&run(&other, "203.0.113.74")).0, ["r1", "r3", "r2"]);
+}
+
+#[test]
+fn an_ospf_session_layer_on_an_interface_with_no_link_or_no_passive_end_is_refused() {
+    let err = |text: &str| scenario_of(&[text]).err().expect("the layer is refused");
+    assert_eq!(
+        err("session-down ospf r1:Ethernet1/3"),
+        "session-down ospf r1:Ethernet1/3: the interface has 0 far ends, and the layer needs 1"
+    );
+    assert_eq!(
+        err("session-up ospf r1:Ethernet1/1"),
+        "session-up ospf r1:Ethernet1/1: the adjacency is not passive"
+    );
+    assert_eq!(
+        err("session-down ospf r9:Ethernet1/1"),
+        "session-down ospf r9:Ethernet1/1: no device r9 in the twin"
+    );
+}
+
+#[test]
+fn a_device_down_layer_removes_the_routes_through_the_device() {
+    let t = twin(scenario_of(&["device-down r2"]).expect("the scenario builds"));
+    // The LAN of r2 has no route at r1, and the LAN of r3 keeps its path.
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1"], "{:#?}", text(&a));
+    assert!(last_reason(&a).contains("no route"), "{:#?}", text(&a));
+    let other = run(&t, "203.0.113.138");
+    assert_eq!(path(&other).0, ["r1", "r3"], "{:#?}", text(&other));
+    assert_eq!(last_reason(&other), LAN_EGRESS);
+    assert_eq!(
+        scenario_of(&["device-down r9"]).err().as_deref(),
+        Some("device-down r9: no device r9 in the twin")
+    );
 }

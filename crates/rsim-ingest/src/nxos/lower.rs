@@ -1586,8 +1586,7 @@ impl L<'_> {
     /// The RIB guard of a VRF: the computed route table of the connected,
     /// static, local, OSPFv2 and BGP routes against the collected route
     /// table `t`, whose routes it marks. The notes of the static routes are
-    /// not kept, as the device forwards on `t`. In a scenario each BGP route
-    /// of the computed table of the base is an unknown candidate. A VRF with
+    /// not kept, as the device forwards on `t`. A VRF with
     /// no BGP routes from the calculation keeps its collected BGP routes not
     /// computed. An EVPN IP prefix route that the VRF imports goes through
     /// the NVE interface to each tunnel end of its paths, and is unknown when
@@ -1604,16 +1603,7 @@ impl L<'_> {
         next: &str,
         vx: &Vx<'_>,
     ) {
-        let (pass, bgp) = (vx.pass, vx.bgp);
-        let bgp = match pass {
-            crate::scenario::Pass::Scenario(s) => s.base.get(vrf).map(|b| {
-                crate::bgp_build::VrfBgp::scenario(
-                    &b.computed,
-                    crate::bgp_build::unknown_distance(PLATFORM),
-                )
-            }),
-            _ => bgp.get(vrf).cloned(),
-        };
+        let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
         let mut cands = self.config_candidates(vrf, active, names, next);
         self.out.notes.truncate(notes);

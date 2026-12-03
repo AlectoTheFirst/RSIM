@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 arrow-array = "60.1.0"
+blake3 = { version = "1.8.7", features = ["pure"] }
 rsim-core.workspace = true
 rsim-engine.workspace = true
 rsim-functions.workspace = true

@@ -18,7 +18,9 @@ use crate::facts::{self, DeviceFacts};
 use crate::links::{BgpPeerFact, PortAddress, Summary};
 use crate::ospf::inputs as ospf_inputs;
 use crate::route_tables::RouteTables;
-use crate::scenario::{BaseVrf, DeviceScenario, Layer, Pass, is_down};
+use crate::scenario::{
+    Adjacency, BaseVrf, DeviceScenario, Layer, Pass, SourcePatch, StateOp, is_down,
+};
 use crate::stanza::{Document, read_json};
 use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
@@ -60,8 +62,7 @@ pub struct Estate {
     pub base: BTreeMap<String, BTreeMap<String, BaseVrf>>,
     /// The BGP calculation of the VyOS routers, the NX-OS switches and the
     /// IOS-XR and IOS-XE devices with its input and the convergence result
-    /// of each prefix group. `None` for a twin with no such device; a
-    /// scenario holds the one of its base.
+    /// of each prefix group. `None` for a twin with no such device.
     pub bgp_routing: Option<crate::bgp_build::BgpBuild>,
 }
 
@@ -92,18 +93,39 @@ impl From<StoreError> for ScenarioError {
 enum Plan {
     Snapshot,
     Base,
-    /// A scenario, with the inputs of each router and switch.
-    Scenario {
-        devices: BTreeMap<String, DeviceScenario>,
-        spans: Vec<SourceSpan>,
-    },
+    Scenario(Box<ScenarioPlan>),
+}
+
+/// An OSPF adjacency layer with the 2 ends of its link.
+struct OspfEdit {
+    /// The text of the layer.
+    layer: String,
+    ends: [(String, String); 2],
+    up: bool,
+}
+
+/// The inputs of the pass of a scenario.
+#[derive(Default)]
+struct ScenarioPlan {
+    /// The inputs of each router and switch.
+    devices: BTreeMap<String, DeviceScenario>,
+    /// The spans of the layers.
+    spans: Vec<SourceSpan>,
+    /// The devices that a layer takes down.
+    off: BTreeSet<String>,
+    ospf: Vec<OspfEdit>,
+    sessions: Vec<crate::bgp_build::SessionEdit>,
+    routes: Vec<crate::bgp_build::RouteEdit>,
+    /// The BGP calculation of the base.
+    base_bgp: Option<crate::bgp_build::BgpBuild>,
 }
 
 impl Plan {
     /// The interfaces of a device that a layer takes down.
     fn down(&self, device: &str) -> Option<BTreeSet<String>> {
         match self {
-            Plan::Scenario { devices, .. } => devices
+            Plan::Scenario(sc) => sc
+                .devices
                 .get(device)
                 .map(|s| s.down.clone())
                 .filter(|d| !d.is_empty()),
@@ -113,10 +135,55 @@ impl Plan {
 
     /// Adds interfaces to the down interfaces of a device.
     fn add_down(&mut self, device: &str, more: BTreeSet<String>) {
-        if let Plan::Scenario { devices, .. } = self
-            && let Some(s) = devices.get_mut(device)
+        if let Plan::Scenario(sc) = self
+            && let Some(s) = sc.devices.get_mut(device)
         {
             s.down.extend(more);
+        }
+    }
+
+    /// True if a layer takes the device down.
+    fn off(&self, device: &str) -> bool {
+        matches!(self, Plan::Scenario(sc) if sc.off.contains(device))
+    }
+
+    /// Adds each interface of `names` to the down interfaces of a device
+    /// that a layer takes down.
+    fn all_down<'a>(&mut self, device: &str, names: impl Iterator<Item = &'a String>) {
+        if self.off(device) {
+            self.add_down(device, names.cloned().collect());
+        }
+    }
+
+    /// Sets the passive state of the OSPF adjacency layers on the
+    /// interfaces of a device. `seen` gets each end that the config has,
+    /// with true for an interface that was passive.
+    fn passive(
+        &self,
+        device: &str,
+        cfg: &mut rsim_routing::ospf::config::RouterConfig,
+        seen: &mut BTreeMap<(String, String), bool>,
+    ) {
+        let Plan::Scenario(sc) = self else {
+            return;
+        };
+        for edit in &sc.ospf {
+            for end in edit.ends.iter().filter(|e| e.0 == device) {
+                if let Some(was) = crate::scenario::set_passive(cfg, &end.1, !edit.up) {
+                    let entry = seen.entry(end.clone()).or_insert(was);
+                    *entry = *entry || was;
+                }
+            }
+        }
+    }
+
+    /// The BGP config of a device: none for a device that a layer takes
+    /// down.
+    fn bgp(&self, device: &str, bgp: crate::bgp_config::DeviceBgp) -> crate::bgp_config::DeviceBgp {
+        if self.off(device) {
+            crate::bgp_config::DeviceBgp::default()
+        } else {
+            bgp
         }
     }
 
@@ -125,9 +192,9 @@ impl Plan {
         match self {
             Plan::Snapshot => Pass::Snapshot,
             Plan::Base => Pass::Base,
-            Plan::Scenario { devices, spans } => {
-                Pass::Scenario(devices.remove(device).unwrap_or_else(|| DeviceScenario {
-                    spans: spans.clone(),
+            Plan::Scenario(sc) => {
+                Pass::Scenario(sc.devices.remove(device).unwrap_or_else(|| DeviceScenario {
+                    spans: sc.spans.clone(),
                     ..DeviceScenario::default()
                 }))
             }
@@ -140,7 +207,7 @@ impl Plan {
         f: std::sync::Arc<dyn rsim_core::NetFunction>,
     ) -> std::sync::Arc<dyn rsim_core::NetFunction> {
         match self {
-            Plan::Scenario { spans, .. } => crate::scenario::not_recomputed(f, spans),
+            Plan::Scenario(sc) => crate::scenario::not_recomputed(f, &sc.spans),
             _ => f,
         }
     }
@@ -467,11 +534,22 @@ pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSect
 
 /// Builds the twin of a scenario on the inputs with the BGP session
 /// sections of each device: the base is the twin of [`assemble_with`], and
-/// the layers apply in order. A link-down layer takes down the interface
-/// and the far end of each link of the interface in the base. Each device
-/// must be a router or a switch of a vendor of [`crate::scenario::VENDORS`],
-/// and each named interface must be in its config. With no layer, it is
-/// the twin of [`assemble_with`]. The guard rows are the rows of the base.
+/// the layers apply in order. With no layer, it is the twin of
+/// [`assemble_with`]. The guard rows are the rows of the base.
+///
+/// - A link-down layer takes down the interface and the far end of each
+///   link of the interface in the base.
+/// - A device-down layer takes down each interface of the device with the
+///   far end of each of its links, and the device has no BGP process.
+/// - A session layer of an OSPF adjacency sets the passive state of the
+///   interface and of the far end of its link. The interface must have one
+///   link with one far end.
+/// - A session layer of a BGP session and an external-route layer go to the
+///   BGP calculation of [`crate::bgp_build::build`].
+///
+/// Each device of a layer must be a router or a switch of a vendor of
+/// [`crate::scenario::VENDORS`], and each named interface must be in its
+/// config.
 pub fn assemble_scenario(
     inputs: Vec<Input>,
     sessions: &BTreeMap<String, SessionSections>,
@@ -480,6 +558,9 @@ pub fn assemble_scenario(
     if layers.is_empty() {
         return Ok(assemble_with(inputs, sessions));
     }
+    for l in layers {
+        l.check()?;
+    }
     let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base);
     let (downs, far) = layer_downs(&base, layers)?;
     let spans: Vec<SourceSpan> = layers
@@ -487,8 +568,55 @@ pub fn assemble_scenario(
         .enumerate()
         .map(|(n, l)| l.span(n + 1))
         .collect();
+    let mut plan = ScenarioPlan {
+        spans: spans.clone(),
+        base_bgp: base.bgp_routing.take(),
+        ..ScenarioPlan::default()
+    };
+    for (l, span) in layers.iter().zip(&spans) {
+        match l {
+            Layer::Source(SourcePatch::ReplaceSection { .. }) => {}
+            Layer::State(StateOp::LinkDown { .. }) => {}
+            Layer::State(StateOp::DeviceDown { device }) => {
+                plan.off.insert(device.clone());
+            }
+            Layer::State(StateOp::SessionDown(a) | StateOp::SessionUp(a)) => {
+                let up = matches!(l, Layer::State(StateOp::SessionUp(_)));
+                match a {
+                    Adjacency::Bgp {
+                        device,
+                        vrf,
+                        neighbor,
+                    } => {
+                        vendor_of(&base, l, device)?;
+                        plan.sessions.push(crate::bgp_build::SessionEdit {
+                            device: device.clone(),
+                            vrf: vrf.clone(),
+                            neighbor: *neighbor,
+                            up,
+                            layer: l.summary(),
+                        });
+                    }
+                    Adjacency::Ospf { device, interface } => plan.ospf.push(OspfEdit {
+                        layer: l.summary(),
+                        ends: ospf_ends(&base, l, device, interface)?,
+                        up,
+                    }),
+                }
+            }
+            Layer::State(StateOp::ExternalRoute(r)) => {
+                vendor_of(&base, l, &r.device)?;
+                plan.routes.push(crate::bgp_build::RouteEdit {
+                    route: r.clone(),
+                    layer: l.summary(),
+                    span: span.clone(),
+                });
+            }
+            Layer::Semantic(p) => match *p {},
+        }
+    }
     let mut tables = std::mem::take(&mut base.base);
-    let devices: BTreeMap<String, DeviceScenario> = base
+    plan.devices = base
         .vendors
         .iter()
         .filter(|(_, v)| crate::scenario::VENDORS.contains(&v.as_str()))
@@ -504,23 +632,78 @@ pub fn assemble_scenario(
             )
         })
         .collect();
-    let (mut e, missing) = assemble_pass(inputs, sessions, Plan::Scenario { devices, spans });
+    let (mut e, missing) = assemble_pass(inputs, sessions, Plan::Scenario(Box::new(plan)));
     if !missing.is_empty() {
         return Err(missing.join("; "));
     }
     e.guard = base.guard;
     e.ospf_guard = base.ospf_guard;
-    e.bgp_routing = base.bgp_routing;
     Ok(e)
 }
 
-/// The down interfaces of each device of the layers: the named interface,
-/// and the far end of each link of the interface in the base, with the
-/// links that name the interface as their far end. A sub-interface with no
-/// link of its own, for example `eth1.10`, takes down the sub-interface
-/// with the same number of the far end of each link of its interface, for
-/// example `eth3.10`. The second map holds these far sub-interfaces, other
-/// than the interfaces that a layer names.
+/// Refuses a layer on a device that is not in the twin or whose vendor has
+/// no route calculation.
+fn vendor_of(base: &Estate, l: &Layer, d: &str) -> Result<(), String> {
+    match base.vendors.get(d) {
+        None => Err(format!("{l}: no device {d} in the twin")),
+        Some(v) if !crate::scenario::VENDORS.contains(&v.as_str()) => Err(format!(
+            "{l}: the vendor {v} of {d} has no route calculation"
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// The far ends of the links of a port in the base, with the ports that
+/// have the port as their far end.
+fn far_ends(base: &Estate, key: &(String, String)) -> BTreeSet<(String, String)> {
+    let mut far: BTreeSet<(String, String)> =
+        base.links.get(key).into_iter().flatten().cloned().collect();
+    for (end, ends) in &base.links {
+        if ends.contains(key) {
+            far.insert(end.clone());
+        }
+    }
+    far
+}
+
+/// The 2 ends of the link of the interface of an OSPF adjacency layer. The
+/// interface must have one link, and its far end one link.
+fn ospf_ends(
+    base: &Estate,
+    l: &Layer,
+    device: &str,
+    interface: &str,
+) -> Result<[(String, String); 2], String> {
+    vendor_of(base, l, device)?;
+    let near = (device.to_string(), interface.to_string());
+    let far = far_ends(base, &near);
+    let mut ends = far.iter();
+    let (Some(end), None) = (ends.next(), ends.next()) else {
+        return Err(format!(
+            "{l}: the interface has {} far ends, and the layer needs 1",
+            far.len()
+        ));
+    };
+    vendor_of(base, l, &end.0)?;
+    let back = far_ends(base, end).len();
+    if back != 1 {
+        return Err(format!(
+            "{l}: the far end {}:{} has {back} far ends, and the layer needs 1",
+            end.0, end.1
+        ));
+    }
+    Ok([near, end.clone()])
+}
+
+/// The down interfaces of each device of the layers: the interface of a
+/// link-down layer, and the far end of each link of the interface in the
+/// base, with the links that name the interface as their far end. A
+/// sub-interface with no link of its own, for example `eth1.10`, takes down
+/// the sub-interface with the same number of the far end of each link of
+/// its interface, for example `eth3.10`. The second map holds these far
+/// sub-interfaces, other than the interfaces that a layer names. A
+/// device-down layer gives the far end of each link of the device. A far
+/// port with 2 or more peers stays up through the other peers.
 #[allow(clippy::type_complexity)]
 fn layer_downs(
     base: &Estate,
@@ -534,58 +717,58 @@ fn layer_downs(
 > {
     let mut downs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut derived: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let vendor = |l: &Layer, d: &str| -> Result<(), String> {
-        match base.vendors.get(d) {
-            None => Err(format!("{l}: no device {d} in the twin")),
-            Some(v) if !crate::scenario::VENDORS.contains(&v.as_str()) => Err(format!(
-                "{l}: the vendor {v} of {d} has no route calculation"
-            )),
-            Some(_) => Ok(()),
-        }
-    };
-    // The far ends of the links of a port. A far port with 2 or more peers
-    // stays up through the other peers.
     let far_of = |key: &(String, String)| -> BTreeSet<(String, String)> {
-        let mut far: BTreeSet<(String, String)> =
-            base.links.get(key).into_iter().flatten().cloned().collect();
-        for (end, ends) in &base.links {
-            if ends.contains(key) {
-                far.insert(end.clone());
-            }
-        }
+        let mut far = far_ends(base, key);
         far.retain(|f| base.links.get(f).is_none_or(|ends| ends.len() <= 1));
         far
     };
+    let mut named: BTreeSet<(&str, &str)> = BTreeSet::new();
     for l in layers {
-        let Layer::LinkDown { device, interface } = l;
-        vendor(l, device)?;
-        let key = (device.clone(), interface.clone());
-        let mut far = far_of(&key);
-        if far.is_empty()
-            && let Some((port, number)) = interface.rsplit_once('.')
-        {
-            for (d, p) in far_of(&(device.clone(), port.to_string())) {
-                let sub = format!("{p}.{number}");
-                derived.entry(d.clone()).or_default().insert(sub.clone());
-                far.insert((d, sub));
+        match l {
+            Layer::State(StateOp::LinkDown { device, interface }) => {
+                named.insert((device, interface));
+                vendor_of(base, l, device)?;
+                let key = (device.clone(), interface.clone());
+                let mut far = far_of(&key);
+                if far.is_empty()
+                    && let Some((port, number)) = interface.rsplit_once('.')
+                {
+                    for (d, p) in far_of(&(device.clone(), port.to_string())) {
+                        let sub = format!("{p}.{number}");
+                        derived.entry(d.clone()).or_default().insert(sub.clone());
+                        far.insert((d, sub));
+                    }
+                }
+                downs
+                    .entry(device.clone())
+                    .or_default()
+                    .insert(interface.clone());
+                for (d, port) in far {
+                    vendor_of(base, l, &d)?;
+                    downs.entry(d).or_default().insert(port);
+                }
             }
-        }
-        downs
-            .entry(device.clone())
-            .or_default()
-            .insert(interface.clone());
-        for (d, port) in far {
-            vendor(l, &d)?;
-            downs.entry(d).or_default().insert(port);
+            Layer::State(StateOp::DeviceDown { device }) => {
+                vendor_of(base, l, device)?;
+                let ports: BTreeSet<(String, String)> = base
+                    .links
+                    .iter()
+                    .flat_map(|(end, ends)| std::iter::once(end).chain(ends))
+                    .filter(|end| &end.0 == device)
+                    .cloned()
+                    .collect();
+                for port in ports {
+                    for (d, far) in far_of(&port) {
+                        vendor_of(base, l, &d)?;
+                        downs.entry(d).or_default().insert(far);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     for (d, subs) in &mut derived {
-        subs.retain(|s| {
-            !layers.iter().any(|l| {
-                let Layer::LinkDown { device, interface } = l;
-                device == d && interface == s
-            })
-        });
+        subs.retain(|s| !named.contains(&(d.as_str(), s.as_str())));
     }
     Ok((downs, derived))
 }
@@ -599,6 +782,9 @@ fn assemble_pass(
 ) -> (Estate, Vec<String>) {
     // The interfaces of the layers that a config has.
     let mut found: BTreeSet<(String, String)> = BTreeSet::new();
+    // The ends of the OSPF adjacency layers that a config has, with true
+    // for an interface that was passive.
+    let mut ospf_seen: BTreeMap<(String, String), bool> = BTreeMap::new();
     // The OSPF databases of each IOS-XR and IOS-XE device, for its final
     // lowering.
     let mut ios_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
@@ -679,6 +865,7 @@ fn assemble_pass(
                 let bare = vyos::table(&RouteTables::uniform(false, vyos::dynamic_vrfs(&doc)));
                 bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
                 let mut cfg = vyos::read(&doc);
+                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(down) = &down {
                     // A PPPoE interface goes down with its underlay.
@@ -701,6 +888,7 @@ fn assemble_pass(
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
+                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
                 let ifaces: Vec<ospf_inputs::Iface> = cfg
                     .interfaces
                     .iter()
@@ -745,7 +933,7 @@ fn assemble_pass(
                     name.clone(),
                     (
                         rsim_routing::Platform::FrrTraditional,
-                        bgp_dev,
+                        plan.bgp(&name, bgp_dev),
                         vyos::bgp_config::collected(&col),
                     ),
                 );
@@ -767,6 +955,7 @@ fn assemble_pass(
                 let bare = nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc)));
                 bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
                 let mut cfg = nxos::read(&doc, &table);
+                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(down) = &down {
                     for i in &mut cfg.interfaces {
@@ -782,6 +971,7 @@ fn assemble_pass(
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
+                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -811,7 +1001,7 @@ fn assemble_pass(
                     name.clone(),
                     (
                         rsim_routing::Platform::Nxos,
-                        bgp_dev,
+                        plan.bgp(&name, bgp_dev),
                         nxos::bgp_config::collected(&col),
                     ),
                 );
@@ -838,6 +1028,7 @@ fn assemble_pass(
                 let bare = iosxr::table(&RouteTables::uniform(false, iosxr::dynamic_vrfs(&doc)));
                 bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
                 let mut cfg = iosxr::read(&doc, &table);
+                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(down) = &down {
                     for i in &mut cfg.interfaces {
@@ -853,6 +1044,7 @@ fn assemble_pass(
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
+                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -882,7 +1074,7 @@ fn assemble_pass(
                     name.clone(),
                     (
                         rsim_routing::Platform::Iosxr,
-                        bgp_dev,
+                        plan.bgp(&name, bgp_dev),
                         iosxr::bgp_config::collected(&cfg, &sections),
                     ),
                 );
@@ -909,6 +1101,7 @@ fn assemble_pass(
                 let bare = iosxe::table(&RouteTables::uniform(false, iosxe::dynamic_vrfs(&doc)));
                 bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
                 let mut cfg = iosxe::read(&doc, &table);
+                plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(down) = &down {
                     for i in &mut cfg.interfaces {
@@ -924,6 +1117,7 @@ fn assemble_pass(
                 if let Some(down) = &down {
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
+                plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -957,7 +1151,7 @@ fn assemble_pass(
                     name.clone(),
                     (
                         rsim_routing::Platform::Iosxe,
-                        bgp_dev,
+                        plan.bgp(&name, bgp_dev),
                         iosxe::bgp_config::collected(&cfg, &sections),
                     ),
                 );
@@ -982,12 +1176,23 @@ fn assemble_pass(
         }
     }
     let mut missing = Vec::new();
-    if let Plan::Scenario { devices, .. } = &plan {
-        for (d, s) in devices {
+    if let Plan::Scenario(sc) = &plan {
+        for (d, s) in &sc.devices {
             for i in &s.down {
                 if !found.contains(&(d.clone(), i.clone())) && !s.far.contains(i) {
                     missing.push(format!("no interface {i} in the config of {d}"));
                 }
+            }
+        }
+        for edit in &sc.ospf {
+            for (d, i) in edit.ends.iter().filter(|e| !ospf_seen.contains_key(*e)) {
+                missing.push(format!(
+                    "{}: no OSPF interface {i} in the config of {d}",
+                    edit.layer
+                ));
+            }
+            if edit.up && !edit.ends.iter().any(|e| ospf_seen.get(e) == Some(&true)) {
+                missing.push(format!("{}: the adjacency is not passive", edit.layer));
             }
         }
     }
@@ -1308,6 +1513,22 @@ fn assemble_pass(
         summaries.extend(pve::link_summary(&cluster, &pve_profile));
         pve_clusters.push(cluster);
     }
+    // The addresses of the interfaces of each device that a layer takes
+    // down.
+    let mut down_addresses: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let mut gone = |d: &str, all: &InterfaceAddresses| {
+        let Some(down) = plan.down(d) else {
+            return;
+        };
+        let set: BTreeSet<IpAddr> = all
+            .iter()
+            .filter(|(name, _)| is_down(&down, name))
+            .flat_map(|(_, (_, addrs))| addrs.iter().copied())
+            .collect();
+        if !set.is_empty() {
+            down_addresses.insert(d.to_string(), set);
+        }
+    };
     // The BGP peers and the local addresses of each router and switch.
     let mut peers = Peers {
         sessions,
@@ -1320,7 +1541,9 @@ fn assemble_pass(
             let addrs = i.addresses.iter().filter_map(|a| address_of(a)).collect();
             (i.name.clone(), i.vrf.clone(), addrs)
         });
-        peers.add(d, "vyos", &r.file, &r.cfg.bgp, interfaces(i));
+        let all = interfaces(i);
+        gone(d, &all);
+        peers.add(d, "vyos", &r.file, &r.cfg.bgp, all);
     }
     for (d, (cfg, _, file, _)) in &switches {
         let i = cfg.interfaces.iter().map(|i| {
@@ -1329,7 +1552,9 @@ fn assemble_pass(
             let addrs = v4.chain(v6).filter_map(address_of).collect();
             (i.name.clone(), i.vrf.clone(), addrs)
         });
-        peers.add(d, "nxos", file, &cfg.bgp, interfaces(i));
+        let all = interfaces(i);
+        gone(d, &all);
+        peers.add(d, "nxos", file, &cfg.bgp, all);
     }
     for (d, (cfg, file, _)) in &xr {
         let i = cfg.interfaces.iter().map(|i| {
@@ -1338,7 +1563,9 @@ fn assemble_pass(
             let addrs = v4.chain(v6).filter_map(address_of).collect();
             (i.name.clone(), i.vrf.as_ref().map(|v| v.0.clone()), addrs)
         });
-        peers.add(d, "iosxr", file, &cfg.bgp, interfaces(i));
+        let all = interfaces(i);
+        gone(d, &all);
+        peers.add(d, "iosxr", file, &cfg.bgp, all);
     }
     for (d, (cfg, file, _)) in &xe {
         let i = cfg.interfaces.iter().map(|i| {
@@ -1347,7 +1574,9 @@ fn assemble_pass(
             let addrs = v4.chain(v6).filter_map(address_of).collect();
             (i.name.clone(), i.vrf.as_ref().map(|v| v.0.clone()), addrs)
         });
-        peers.add(d, "iosxe", file, &cfg.bgp, interfaces(i));
+        let all = interfaces(i);
+        gone(d, &all);
+        peers.add(d, "iosxe", file, &cfg.bgp, all);
     }
     // The VRFs of the next hops of the collected route tables.
     for (d, r) in &routers {
@@ -1369,8 +1598,8 @@ fn assemble_pass(
         }
     }
     // A port that a layer takes down ends no link.
-    if let Plan::Scenario { devices, .. } = &plan {
-        for (d, s) in devices {
+    if let Plan::Scenario(sc) = &plan {
+        for (d, s) in &sc.devices {
             if let Some(sum) = summaries.get_mut(d) {
                 sum.entries.retain(|p, _| !is_down(&s.down, p));
                 sum.port_macs.retain(|p, _| !is_down(&s.down, p));
@@ -1378,6 +1607,16 @@ fn assemble_pass(
             }
         }
     }
+    let scenario = match &plan {
+        Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
+            base: sc.base_bgp.as_ref(),
+            down_addresses: &down_addresses,
+            sessions: &sc.sessions,
+            routes: &sc.routes,
+            spans: &sc.spans,
+        }),
+        _ => None,
+    };
     let mut joined = crate::links::join(&summaries, &next_hops, &device_macs);
     for (d, ext) in &joined.devices {
         for (port, peers) in &ext.peers {
@@ -1394,16 +1633,13 @@ fn assemble_pass(
     // router, not an endpoint.
     e.bgp = std::mem::take(&mut joined.bgp);
     e.seen = std::mem::take(&mut joined.seen);
-    // The BGP calculation over the sessions of the join. A scenario keeps
-    // each BGP route unknown and runs no calculation.
-    let mut bgp_build = match &plan {
-        Plan::Scenario { .. } => None,
-        _ => Some(crate::bgp_build::build(
-            &bgp_devices,
-            &e.bgp,
-            &crate::bgp_build::Rounds::new(),
-        )),
-    };
+    // The BGP calculation over the sessions of the join.
+    let mut bgp_build = Some(crate::bgp_build::build(
+        &bgp_devices,
+        &e.bgp,
+        &crate::bgp_build::Rounds::new(),
+        scenario.as_ref(),
+    ));
     // The rounds of the routing calculation: OSPF with the BGP routes that
     // the round before installs, the IGP views of the devices with BGP, and
     // BGP over them, until a round installs the BGP routes of the round
@@ -1434,7 +1670,7 @@ fn assemble_pass(
                 &ios_ospf,
                 &ospf_in,
             );
-            last = crate::bgp_build::build(&bgp_devices, &e.bgp, state);
+            last = crate::bgp_build::build(&bgp_devices, &e.bgp, state, scenario.as_ref());
             last.installed.clone()
         });
         let note = match rounds {
@@ -1470,7 +1706,7 @@ fn assemble_pass(
                     &ios_ospf,
                     &ospf_in,
                 );
-                last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled);
+                last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled, scenario.as_ref());
                 mark_oscillating(&mut last, &bgp_devices, &ospf_in, &oscillating, &why);
                 why
             }
@@ -1504,7 +1740,7 @@ fn assemble_pass(
                     &ios_ospf,
                     &ospf_in,
                 );
-                last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled);
+                last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled, scenario.as_ref());
                 mark_oscillating(&mut last, &bgp_devices, &ospf_in, &oscillating, &why);
                 why
             }
@@ -1536,6 +1772,7 @@ fn assemble_pass(
     e.ospf_guard = ospf_rows;
     let mut bgp_vrfs = BTreeMap::new();
     if let Some(b) = &mut bgp_build {
+        missing.extend(b.refused.iter().cloned());
         for (d, n) in b.notes.iter().chain(&b.gaps) {
             e.notes
                 .entry(d.clone())
@@ -2770,6 +3007,7 @@ mod layer_tests {
             gaps: BTreeMap::new(),
             notes: BTreeMap::new(),
             installed: s0,
+            refused: Vec::new(),
         };
         let why = "routing rounds: a cycle of 2 rounds from round 1";
         mark_oscillating(&mut build, &bgp_devices, &ospf_in, &osc, why);
