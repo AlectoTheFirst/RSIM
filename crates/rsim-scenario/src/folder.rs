@@ -3,7 +3,7 @@
 //! `.<name>.tmp` and renames it.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::is_scenario_name;
@@ -20,22 +20,32 @@ fn error(detail: impl Into<String>) -> QueryError {
     QueryError::new(ErrorCode::ScenarioStore, detail)
 }
 
-/// The path with each link of its part that exists resolved.
-fn real(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut at = path.to_path_buf();
-    loop {
-        if let Ok(p) = at.canonicalize() {
-            return rest.iter().rev().fold(p, |p, name| p.join(name));
-        }
-        match (at.parent(), at.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                at = parent.to_path_buf();
+/// The path `path` with `~/` replaced by the home folder `home`.
+fn expand(path: &str, home: Option<&str>) -> PathBuf {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => Path::new(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// The absolute path of `path`, which is relative to the folder `current`,
+/// with no `.`, no `..` and each link of its part that exists resolved.
+fn real(path: &Path, current: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in current.join(path).components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => out.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
             }
-            _ => return path.to_path_buf(),
+            Component::Normal(name) => {
+                let next = out.join(name);
+                out = next.canonicalize().unwrap_or(next);
+            }
         }
     }
+    out
 }
 
 /// A file that only its owner reads and writes.
@@ -51,9 +61,22 @@ impl Folder {
     /// The scenario folder `path`. `data` is the data folder of the store.
     /// A folder in the data folder is refused.
     pub fn open(path: &str, data: Option<&str>) -> Result<Folder, QueryError> {
-        let folder = real(Path::new(path));
+        let current = std::env::current_dir().map_err(|e| error(format!("{path}: {e}")))?;
+        let home = std::env::var("HOME").ok();
+        Folder::open_from(path, data, &current, home.as_deref())
+    }
+
+    /// [`Folder::open`] with the folder `current` of the relative paths and
+    /// the home folder `home` of `~/`.
+    fn open_from(
+        path: &str,
+        data: Option<&str>,
+        current: &Path,
+        home: Option<&str>,
+    ) -> Result<Folder, QueryError> {
+        let folder = real(&expand(path, home), current);
         if let Some(data) = data
-            && folder.starts_with(real(Path::new(data)))
+            && folder.starts_with(real(&expand(data, home), current))
         {
             return Err(error(format!(
                 "the scenario folder {path} is in the data folder {data}"
@@ -254,6 +277,45 @@ mod tests {
             assert_eq!(e.code, ErrorCode::ScenarioStore, "{inside}");
         }
         assert!(Folder::open(&format!("{d}-scenarios"), Some(d)).is_ok());
+        // A folder that leaves the data folder through a folder that does
+        // not exist, and one that enters it through such a folder.
+        assert!(Folder::open(&format!("{d}/new/../../outside"), Some(d)).is_ok());
+        let e = Folder::open(
+            &format!("{d}-other/new/../../{}/x", name_of(&data)),
+            Some(d),
+        );
+        assert_eq!(e.unwrap_err().code, ErrorCode::ScenarioStore);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    fn name_of(path: &Path) -> &str {
+        path.file_name().unwrap().to_str().unwrap()
+    }
+
+    #[test]
+    fn a_relative_folder_and_a_home_folder_are_checked_as_absolute_paths() {
+        let data = dir("relative");
+        std::fs::create_dir_all(data.join("store")).unwrap();
+        let d = data.to_str().unwrap();
+        let parent = data.parent().unwrap();
+        let home = parent.to_str().unwrap();
+        let name = name_of(&data);
+        let refused = |path: &str, of: &str, current: &Path| {
+            let e = Folder::open_from(path, Some(of), current, Some(home)).unwrap_err();
+            assert_eq!(e.code, ErrorCode::ScenarioStore, "{path} {of}");
+        };
+        // A relative folder that does not exist, from the data folder.
+        refused("scen", d, &data);
+        refused("./a/b", d, &data);
+        refused("scen", ".", &data);
+        refused(&format!("{name}/scen"), name, parent);
+        // A data folder and a scenario folder below the home folder.
+        refused(&format!("{d}/scen"), &format!("~/{name}"), parent);
+        refused(&format!("~/{name}/scen"), d, parent);
+        let f = Folder::open_from("scen", Some(d), parent, Some(home)).unwrap();
+        assert_eq!(f.path, real(parent, parent).join("scen"));
+        let f = Folder::open_from("~/scen", Some(d), &data, Some(home)).unwrap();
+        assert_eq!(f.path, real(parent, parent).join("scen"));
         std::fs::remove_dir_all(&data).unwrap();
     }
 

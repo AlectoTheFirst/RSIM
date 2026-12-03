@@ -155,7 +155,10 @@ fn etag(scenario: &Value, layer: usize) -> String {
         .to_string()
 }
 
+/// A text of a secret line of a config edit.
 const MARK: &str = "secret-marker-7f3";
+/// A text of a line of a config edit that is not a secret.
+const PLAIN: &str = "plain-marker-9c1";
 
 #[test]
 fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
@@ -208,7 +211,7 @@ fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
     // A layer with an edit on each of 2 devices.
     let cost = |d: &str| {
         let text = format!(
-            "snmp-server community {MARK} group network-operator\ninterface Ethernet1/1\n  ip ospf cost 100\n"
+            "snmp-server community {MARK} group network-operator\ninterface Ethernet1/1\n  description {PLAIN}\n  ip ospf cost 100\n"
         );
         snippet(d, &text)
     };
@@ -291,7 +294,7 @@ fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
         answer.contains("layer 2.1: merge-snippet r1/config"),
         "{answer}"
     );
-    assert!(!answer.contains(MARK));
+    assert!(!answer.contains(MARK) && !answer.contains(PLAIN));
 
     // The difference of the query between 2 revisions.
     let body = json!({
@@ -385,9 +388,17 @@ fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
     );
     assert_eq!(expect(r, 422)["code"], "invalid_query");
 
-    // No response has the text of a config edit, and the store has the
-    // bytes of the start.
+    // No response has a secret of a config edit. A stanza key of an edit
+    // is only in the previews. The store has the bytes of the start.
     assert!(bodies.iter().all(|b| !b.contains(MARK)));
+    let mut in_previews = 0;
+    for b in &bodies {
+        let mut v: Value = serde_json::from_str(b).unwrap();
+        let previews = v.as_object_mut().unwrap().remove("previews");
+        assert!(!v.to_string().contains(PLAIN), "{v:#}");
+        in_previews += usize::from(previews.is_some_and(|p| p.to_string().contains(PLAIN)));
+    }
+    assert!(in_previews > 0);
     assert_eq!(files(&data), before);
     let written: Vec<String> = files(&folder)
         .keys()

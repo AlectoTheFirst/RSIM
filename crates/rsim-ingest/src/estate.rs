@@ -701,6 +701,7 @@ fn assemble_layers(
         at.set(Some(n));
         l.check()?;
     }
+    at.set(None);
     let mut inputs = inputs;
     let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &Patches::new());
     let mut patches = Patches::new();
@@ -780,6 +781,7 @@ fn assemble_layers(
         stack.texts.push(candidate);
         stack.layers.push((n, l.file(&labels[n])));
     }
+    at.set(None);
     for (device, stack) in &stacks {
         let docs: Vec<Document> = stack
             .texts

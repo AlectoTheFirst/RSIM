@@ -509,5 +509,16 @@ fn the_scenario_commands_write_a_scenario_file_and_the_queries_run_on_it() {
         data,
     ]);
     assert_eq!(o.status.code(), Some(1));
+    // A relative scenario folder from the data folder.
+    for store in [data, "."] {
+        let o = Command::new(env!("CARGO_BIN_EXE_rsim"))
+            .args(["scenario", "create", "x", "--scenarios", "scen"])
+            .args(["--store", store, "--format", "json"])
+            .current_dir(data)
+            .output()
+            .expect("rsim runs");
+        assert_eq!(o.status.code(), Some(1), "{store}");
+        assert_eq!(json_of(&o)["error"]["code"], "scenario_store", "{store}");
+    }
     assert_eq!(files(Path::new(data)), before);
 }

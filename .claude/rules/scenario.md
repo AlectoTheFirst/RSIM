@@ -8,7 +8,7 @@ paths:
 
 # `rsim-scenario` and the named scenarios
 
-`rsim-scenario` holds the scenario file (`file.rs`), the layers of a revision for a build (`layers.rs`) and the scenario folder (`folder.rs`). Only the module `folder` writes files, and it writes only in the scenario folder. `Folder::open` refuses a scenario folder in the data folder of the store.
+`rsim-scenario` holds the scenario file (`file.rs`), the layers of a revision for a build (`layers.rs`) and the scenario folder (`folder.rs`). Only the module `folder` writes files, and it writes only in the scenario folder. `Folder::open` refuses a scenario folder in the data folder of the store. It compares the absolute paths, with `~/` as the home folder, a relative path from the current folder, and each link resolved.
 
 A scenario file `<name>.json` holds `rsim_scenario` with the value 1, the name, the pool of the layers by the hash of their content, the revisions and the idempotency keys. A name has 1 to 63 lower-case letters, digits and `-`. A layer has a title, an author and 1 to 256 edits. An edit is a state layer text, a section replacement, a config snippet or a stanza patch (`rsim_contract::scenario::EditIn`). A revision has an action, an author, the snapshot of the base and the layers with their toggles. Each change adds a revision and removes nothing. The revision `r1` of a new scenario has no layer. The file holds the config text of its edits and has the mode 0600.
 
@@ -28,7 +28,7 @@ A scenario file `<name>.json` holds `rsim_scenario` with the value 1, the name, 
 | Clone | The revision `r1` of the new scenario has the base and the layers of one revision of the source. |
 | Idempotency key | A key with the request of its first use gives the answer of that request and writes nothing. A key with another request is refused. |
 
-`layers::out` gives a scenario with each edit as the text of its layer, which holds the hash of a config text and no config text. The previews of a write hold the stanza paths through the mask of the vendor.
+`layers::out` gives a scenario with each edit as the text of its layer, which holds the hash of a config text and no config text. The previews of a write hold the stanza keys of each source edit through the mask of the vendor: a key that is not a secret is in clear, and a secret is masked.
 
 ## Commands
 
