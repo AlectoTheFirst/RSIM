@@ -1440,9 +1440,13 @@ impl Dd {
             return Ok(true);
         }
         let mut seen: Map<Edge, ()> = Map::default();
+        let mut branched = false;
         let mut stack: Vec<(Edge, usize)> = vec![(f, 0)];
         while let Some((e, ci)) = stack.pop() {
             if ci == ls.len() {
+                continue;
+            }
+            if e == Edge::FALSE {
                 continue;
             }
             if e == Edge::TRUE {
@@ -1452,7 +1456,7 @@ impl Dd {
             if top > ls[ci].0 {
                 return Ok(false);
             }
-            if seen.insert(e, ()).is_some() {
+            if branched && seen.insert(e, ()).is_some() {
                 continue;
             }
             if top == ls[ci].0 {
@@ -1466,6 +1470,9 @@ impl Dd {
                 }
             } else {
                 let (lo, hi) = self.cofactors(e, top);
+                if lo != Edge::FALSE && hi != Edge::FALSE {
+                    branched = true;
+                }
                 if hi != Edge::FALSE {
                     stack.push((hi, ci));
                 }
@@ -1494,6 +1501,7 @@ impl Dd {
             return Ok(true);
         }
         let mut seen: Map<Edge, ()> = Map::default();
+        let mut branched = false;
         let mut stack: Vec<(Edge, usize)> = vec![(f, 0)];
         while let Some((e, mut ci)) = stack.pop() {
             if e == Edge::FALSE {
@@ -1506,7 +1514,7 @@ impl Dd {
             if ci == ls.len() || e == Edge::TRUE {
                 return Ok(true);
             }
-            if seen.insert(e, ()).is_some() {
+            if branched && seen.insert(e, ()).is_some() {
                 continue;
             }
             if top == ls[ci].0 {
@@ -1517,6 +1525,9 @@ impl Dd {
                 }
             } else {
                 let (lo, hi) = self.cofactors(e, top);
+                if lo != Edge::FALSE && hi != Edge::FALSE {
+                    branched = true;
+                }
                 if hi != Edge::FALSE {
                     stack.push((hi, ci));
                 }
@@ -1575,7 +1586,7 @@ impl Dd {
                 continue;
             }
             let (lo, hi) = self.cofactors(e, l);
-            if l >= offset && (l - offset) % stride == 0 {
+            if l >= offset && (l - offset).is_multiple_of(stride) {
                 let slot = ((l - offset) / stride) as usize;
                 if lo != Edge::FALSE {
                     can_zero[slot] = true;

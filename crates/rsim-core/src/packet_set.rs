@@ -1201,6 +1201,12 @@ impl PacketSet {
     pub fn set_vlan(&self, tag: Option<u16>) -> PacketSet {
         self.op(&[], |ops| match tag {
             None => {
+                if ops
+                    .dd
+                    .all_satisfy_lits(self.edge, &[(level(bits::P_VLAN, Bank::Current), false)])?
+                {
+                    return Ok(self.edge);
+                }
                 let mut s = self.edge;
                 for f in bits::OUTER_TAG.into_iter().chain(bits::INNER_TAG) {
                     s = force_field(ops, s, f, FieldValue::Absent)?;
@@ -1304,6 +1310,12 @@ impl PacketSet {
     /// Splits the set into the frames with an inner VLAN tag and the rest.
     pub fn split_inner_vlan(&self) -> (PacketSet, PacketSet) {
         let r = self.run(&[], |ops| {
+            if ops.dd.all_satisfy_lits(
+                self.edge,
+                &[(level(bits::P_INNER_VLAN, Bank::Current), false)],
+            )? {
+                return Ok((Edge::FALSE, self.edge));
+            }
             let pv = ops.builder().var(bits::P_INNER_VLAN, Bank::Current)?;
             Ok((ops.dd.and(self.edge, pv)?, ops.dd.diff(self.edge, pv)?))
         });

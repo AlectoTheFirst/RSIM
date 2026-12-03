@@ -610,6 +610,7 @@ impl<'t> Executor<'t> {
         let mut nodes = Vec::new();
         let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
         let mut memo: BTreeMap<MemoKey, MemoEntry> = BTreeMap::new();
+        let start_branches = *branches;
         *branches += 1;
         let mut stack = vec![self.open(
             start,
@@ -630,7 +631,8 @@ impl<'t> Executor<'t> {
                         visited.remove(&done.key);
                     }
                 }
-                if done.clean && done.subtree_keys.len() <= 256 {
+                let branched = *branches > start_branches + 1;
+                if branched && done.clean && done.subtree_keys.len() <= 256 {
                     memo.insert(
                         MemoKey {
                             function: done.key.function.clone(),
@@ -650,7 +652,7 @@ impl<'t> Executor<'t> {
                     parent.clean &= done.clean;
                     parent.max_depth = parent.max_depth.max(done.max_depth + 1);
                     parent.paths += done.paths.max(1);
-                    if parent.clean {
+                    if branched && parent.clean {
                         parent.subtree_keys.extend(done.subtree_keys);
                     }
                 }
