@@ -637,6 +637,7 @@ fn database(o: &Ospf) -> rsim_routing::ospf::Database {
             name: i.name.clone(),
             area: Some(BACKBONE),
             address: Some((std::net::IpAddr::V4(i.addr), Some(i.len))),
+            prefixes: Vec::new(),
             interface_id: None,
             cost: Some(i.cost),
             span: span.clone(),
@@ -700,6 +701,8 @@ fn database(o: &Ospf) -> rsim_routing::ospf::Database {
                 metric: x.metric,
                 metric_type: Some(2),
                 forwarding: None,
+                tag: None,
+                p_bit: false,
             },
         ));
     }

@@ -319,6 +319,7 @@ impl<'a> Index<'a> {
                 metric,
                 metric_type,
                 forwarding,
+                ..
             } => {
                 let forwarding = forwarding.filter(|f| !f.is_unspecified());
                 (

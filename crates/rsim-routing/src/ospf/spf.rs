@@ -18,8 +18,7 @@
 //!   router originates into the same area for the same prefix is an active
 //!   area range, and the copy of another border router is ignored.
 //! - RFC 2328 16.4 and RFC 3101 2.5 give the external routes from the
-//!   AS-external LSAs and, in each attached NSSA, the NSSA LSAs. The
-//!   calculation does not read the P bit of an NSSA LSA.
+//!   AS-external LSAs and, in each attached NSSA, the NSSA LSAs.
 //! - A virtual link of the calculating router is not computed (16.3). It
 //!   is a gap of the backbone from the cost of the link.
 
@@ -116,7 +115,7 @@ impl<'a> Index<'a> {
                         ix.networks.insert((area, key), lsa);
                     }
                 }
-                (Body::Link { .. }, LsaType::Link) => {
+                (Body::Link { .. }, LsaType::Link) if !lsa.expired() => {
                     ix.links
                         .insert((area, lsa.adv_router, u32::from(lsa.lsid)), lsa);
                 }
@@ -135,6 +134,7 @@ struct Cx<'a> {
     profile: OspfProfile,
     by_address: BTreeMap<IpAddr, &'a str>,
     by_id: BTreeMap<u32, &'a str>,
+    own_addresses: BTreeSet<IpAddr>,
 }
 
 impl Cx<'_> {
@@ -165,11 +165,36 @@ impl Cx<'_> {
 
     /// The interface of the calculating router in a prefix.
     fn interface_in(&self, prefix: Prefix) -> Option<String> {
-        self.db
+        let matches =
+            |p: Prefix| p == prefix || (p.len() >= prefix.len() && prefix.contains(p.addr()));
+        if let Some(name) = self
+            .db
             .interfaces
             .iter()
-            .find(|i| i.address.is_some_and(|(a, _)| prefix.contains(a)))
+            .find(|i| {
+                i.address.is_some_and(|(a, _)| prefix.contains(a))
+                    || i.prefixes.iter().any(|p| matches(*p))
+            })
             .map(|i| i.name.clone())
+        {
+            return Some(name);
+        }
+        if self.version() == Version::V3 {
+            return self.db.lsas.values().find_map(|l| {
+                if l.lsa_type != LsaType::Link || l.adv_router != self.root || l.expired() {
+                    return None;
+                }
+                match &l.body {
+                    Body::Link {
+                        prefixes,
+                        interface: Some(name),
+                        ..
+                    } if prefixes.iter().any(|p| matches(*p)) => Some(name.clone()),
+                    _ => None,
+                }
+            });
+        }
+        None
     }
 
     fn rfc1583(&self) -> bool {
@@ -363,6 +388,28 @@ fn p2p_hops(
     let interface = cx.own_interface(link);
     match version {
         Version::V2 => {
+            if let Some(own) = link.data
+                && own.octets()[0] == 0
+            {
+                out.note(
+                    "ospf-unnumbered-link",
+                    format!("{area}/{far}"),
+                    format!(
+                        "the link from {root} to {far} in area {area} is unnumbered, and its link data {own} is an interface index"
+                    ),
+                );
+                out.gap(
+                    version,
+                    LsaType::Router,
+                    far,
+                    Some(area),
+                    &format!(
+                        "the link from {root} to {far} is unnumbered, and its link data {own} is an interface index"
+                    ),
+                    Reach::Cost(bound),
+                );
+                return Hops::new();
+            }
             let mut addrs: Vec<Ipv4Addr> = backs
                 .iter()
                 .filter_map(|b| b.data)
@@ -414,8 +461,9 @@ fn p2p_hops(
                     );
                 }
             }
-            for a in &addrs {
-                if a.octets()[..3] == [0, 0, 0] {
+            let mut numbered = Vec::new();
+            for a in addrs {
+                if a.octets()[0] == 0 {
                     out.note(
                         "ospf-unnumbered-link",
                         format!("{area}/{far}"),
@@ -423,9 +471,21 @@ fn p2p_hops(
                             "the link from {root} to {far} in area {area} is unnumbered, and its link data {a} is an interface index"
                         ),
                     );
+                    out.gap(
+                        version,
+                        LsaType::Router,
+                        far,
+                        Some(area),
+                        &format!(
+                            "the link back of router {far} to {root} is unnumbered, and its link data {a} is an interface index"
+                        ),
+                        Reach::Cost(bound),
+                    );
+                } else {
+                    numbered.push(a);
                 }
             }
-            addrs
+            numbered
                 .into_iter()
                 .map(|a| NextHop {
                     gateway: IpAddr::V4(a),
@@ -440,14 +500,12 @@ fn p2p_hops(
                     .copied()
                     .filter(|b| b.interface_id == Some(n))
                     .collect(),
-                None => Vec::new(),
+                None => backs.to_vec(),
             };
-            let backs: Vec<&RouterLink> = if paired.is_empty() {
-                backs.to_vec()
-            } else {
-                paired
-            };
-            v3_hops(cx, out, area, far, &backs, interface, bound)
+            if paired.is_empty() {
+                return Hops::new();
+            }
+            v3_hops(cx, out, area, far, &paired, interface, bound)
         }
     }
 }
@@ -867,6 +925,8 @@ struct NetEntry {
     area: Option<AreaId>,
     advertising_router: Option<RouterId>,
     lsa_type: Option<LsaType>,
+    tag: Option<u32>,
+    p_bit: bool,
     forward_cost: Option<u32>,
     direct: bool,
     /// The intra-area path in each area, for RFC 2328 16.4.1.
@@ -877,6 +937,7 @@ struct NetEntry {
     /// backbone, 1 for each other path.
     asbr_class: u8,
     spans: BTreeSet<SourceSpan>,
+    advertisers: BTreeSet<RouterId>,
 }
 
 impl NetEntry {
@@ -888,12 +949,15 @@ impl NetEntry {
             area: Some(area),
             advertising_router: None,
             lsa_type: None,
+            tag: None,
+            p_bit: false,
             forward_cost: None,
             direct: entry.direct,
             by_area: BTreeMap::from([(area, entry.clone())]),
             forwarding: None,
             asbr_class: 1,
             spans: entry.spans.clone(),
+            advertisers: BTreeSet::new(),
         }
     }
 }
@@ -958,9 +1022,9 @@ fn inter_area(
         .collect();
     let own: BTreeSet<Prefix> = lsas
         .iter()
-        .filter(|l| l.adv_router == root)
+        .filter(|l| l.adv_router == root && !l.expired())
         .filter_map(|l| match &l.body {
-            Body::Summary { prefix, .. } => Some(*prefix),
+            Body::Summary { prefix, metric } if *metric < LS_INFINITY => Some(*prefix),
             _ => None,
         })
         .collect();
@@ -1022,12 +1086,15 @@ fn inter_area(
                                 area: Some(area),
                                 advertising_router: Some(adv),
                                 lsa_type: Some(LsaType::Summary),
+                                tag: None,
+                                p_bit: false,
                                 forward_cost: None,
                                 direct: false,
                                 by_area: BTreeMap::new(),
                                 forwarding: None,
                                 asbr_class: 1,
                                 spans: BTreeSet::from([lsa.span.clone()]),
+                                advertisers: BTreeSet::new(),
                             },
                         );
                     }
@@ -1163,6 +1230,9 @@ fn external_path(
         }
         return Some(pick(&paths, cx.rfc1583()));
     };
+    if cx.own_addresses.contains(&fa) {
+        return None;
+    }
     let found = resolver.lookup(fa);
     for (key, gap_prefixes) in prefix_gaps {
         let covers = gap_prefixes.iter().any(|m| {
@@ -1180,13 +1250,7 @@ fn external_path(
         let paths: Vec<RouterPath> = entry
             .by_area
             .iter()
-            .filter(|(a, _)| {
-                if nssa {
-                    Some(**a) == lsa.area
-                } else {
-                    db.area_type(**a) == AreaType::Normal
-                }
-            })
+            .filter(|(a, _)| !nssa || Some(**a) == lsa.area)
             .map(|(a, e)| RouterPath {
                 cost: e.cost,
                 hops: if e.direct {
@@ -1207,7 +1271,7 @@ fn external_path(
         return Some(pick(&paths, cx.rfc1583()));
     }
     let area = entry.area?;
-    if nssa || db.area_type(area) != AreaType::Normal {
+    if nssa {
         return None;
     }
     Some(pick(
@@ -1256,13 +1320,16 @@ fn compare_external(new: &NetEntry, held: &NetEntry, rfc1583: bool) -> i8 {
 }
 
 /// The rank of an LSA among LSAs of the same destination, cost and
-/// forwarding address (RFC 3101 2.5 step 6e): an NSSA LSA first, then the
-/// higher advertising router. The lower rank is preferred.
+/// forwarding address (RFC 3101 2.5 step 6e): an NSSA LSA with the P bit
+/// set, then an AS-external LSA, then an NSSA LSA with the P bit clear, then
+/// the higher advertising router. The lower rank is preferred.
 fn lsa_rank(e: &NetEntry) -> (u8, Reverse<u32>) {
-    (
-        u8::from(e.lsa_type != Some(LsaType::NssaExternal)),
-        Reverse(e.advertising_router.map_or(0, u32::from)),
-    )
+    let tier = match (e.lsa_type, e.p_bit) {
+        (Some(LsaType::NssaExternal), true) => 0,
+        (Some(LsaType::External), _) => 1,
+        _ => 2,
+    };
+    (tier, Reverse(e.advertising_router.map_or(0, u32::from)))
 }
 
 /// RFC 2328 16.4 and RFC 3101 2.5.
@@ -1289,12 +1356,15 @@ fn externals(
                 .filter(|l| l.lsa_type == LsaType::NssaExternal && l.area == Some(*a)),
         );
     }
+    let mut best_by_prefix: BTreeMap<Prefix, Vec<NetEntry>> = BTreeMap::new();
     for lsa in candidates {
         let Body::External {
             prefix,
             metric,
             metric_type,
             forwarding,
+            tag,
+            p_bit,
         } = &lsa.body
         else {
             continue;
@@ -1318,6 +1388,12 @@ fn externals(
                 ),
             );
         }
+        if table
+            .get(prefix)
+            .is_some_and(|h| matches!(h.path_type, PathType::IntraArea | PathType::InterArea))
+        {
+            continue;
+        }
         let type1 = *metric_type == Some(1);
         let new = NetEntry {
             path_type: if type1 {
@@ -1334,35 +1410,134 @@ fn externals(
             area: None,
             advertising_router: Some(lsa.adv_router),
             lsa_type: Some(lsa.lsa_type),
+            tag: *tag,
+            p_bit: *p_bit,
             forward_cost: Some(distance),
             direct: false,
             by_area: BTreeMap::new(),
             forwarding: fa,
             asbr_class,
             spans: BTreeSet::from([lsa.span.clone()]),
+            advertisers: BTreeSet::from([lsa.adv_router]),
         };
-        let Some(held) = table.get_mut(prefix) else {
-            table.insert(*prefix, new);
-            continue;
-        };
-        if matches!(held.path_type, PathType::IntraArea | PathType::InterArea) {
-            continue;
-        }
-        match compare_external(&new, held, cx.rfc1583()) {
-            v if v < 0 => *held = new,
-            0 => {
-                if new.forwarding.is_some() && new.forwarding == held.forwarding {
-                    if lsa_rank(&new) < lsa_rank(held) {
-                        *held = new;
-                    }
-                } else {
-                    held.hops.extend(new.hops);
-                    held.spans.extend(new.spans);
+        let list = best_by_prefix.entry(*prefix).or_default();
+        if let Some(first) = list.first() {
+            match compare_external(&new, first, cx.rfc1583()) {
+                v if v < 0 => {
+                    list.clear();
+                    list.push(new);
                 }
+                0 => list.push(new),
+                _ => {}
             }
-            _ => {}
+        } else {
+            list.push(new);
         }
     }
+    for (prefix, entries) in best_by_prefix {
+        let mut by_fa: BTreeMap<IpAddr, NetEntry> = BTreeMap::new();
+        let mut no_fa: Vec<NetEntry> = Vec::new();
+        for e in entries {
+            if let Some(fa) = e.forwarding {
+                match by_fa.get_mut(&fa) {
+                    Some(held) if lsa_rank(&e) < lsa_rank(held) => *held = e,
+                    Some(_) => {}
+                    None => {
+                        by_fa.insert(fa, e);
+                    }
+                }
+            } else {
+                no_fa.push(e);
+            }
+        }
+        let mut survivors: Vec<NetEntry> = no_fa;
+        survivors.extend(by_fa.into_values());
+        survivors.sort_by_key(lsa_rank);
+        let Some(mut merged) = survivors.into_iter().reduce(|mut acc, e| {
+            if acc.tag != e.tag {
+                acc.tag = None;
+            }
+            acc.hops.extend(e.hops);
+            acc.spans.extend(e.spans);
+            acc.advertisers.extend(e.advertisers);
+            acc
+        }) else {
+            continue;
+        };
+        if let Some(adv) = merged.advertising_router {
+            merged.advertisers.insert(adv);
+        }
+        table.insert(prefix, merged);
+    }
+}
+
+/// The own interface addresses of `router_id` known from `db.interfaces` and
+/// from its own non-expired LSAs.
+fn own_addresses(db: &Database, index: &Index<'_>, router_id: RouterId) -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    for i in &db.interfaces {
+        if let Some((a, _)) = i.address {
+            out.insert(a);
+        }
+        for p in &i.prefixes {
+            let max = if p.addr().is_ipv4() { 32 } else { 128 };
+            if p.len() == max {
+                out.insert(p.addr());
+            }
+        }
+    }
+    match db.version {
+        Version::V2 => {
+            for ((_, rid), rv) in &index.routers {
+                if *rid != router_id || rv.expired {
+                    continue;
+                }
+                for l in &rv.links {
+                    match l.kind {
+                        LinkKind::PointToPoint | LinkKind::Transit | LinkKind::Virtual => {
+                            if let Some(d) = l.data
+                                && d.octets()[0] != 0
+                            {
+                                out.insert(IpAddr::V4(d));
+                            }
+                        }
+                        LinkKind::Stub => {
+                            if l.data == Some(Ipv4Addr::BROADCAST) {
+                                out.insert(IpAddr::V4(l.id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Version::V3 => {
+            for lsa in db.lsas.values() {
+                if lsa.expired() {
+                    continue;
+                }
+                match &lsa.body {
+                    Body::Link {
+                        address: Some(a), ..
+                    } if lsa.adv_router == router_id => {
+                        out.insert(IpAddr::V6(*a));
+                    }
+                    Body::IntraAreaPrefix {
+                        reference: Reference::Router,
+                        router,
+                        prefixes,
+                    } if *router == router_id => {
+                        for (p, _) in prefixes {
+                            if p.len() == 128 {
+                                out.insert(p.addr());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The OSPF routes that the router `router_id` computes from its database
@@ -1370,9 +1545,11 @@ fn externals(
 /// the router gives no route and a gap. The gaps of the calculation include
 /// the gaps of the database.
 pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    let index = Index::new(db);
+    let own = own_addresses(db, &index, router_id);
     let cx = Cx {
         db,
-        index: Index::new(db),
+        index,
         root: router_id,
         profile: *profile,
         by_address: db
@@ -1385,6 +1562,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             .iter()
             .filter_map(|i| i.interface_id.map(|id| (id, i.name.as_str())))
             .collect(),
+        own_addresses: own,
     };
     let mut out = Out::default();
     let root = router_id;
@@ -1401,6 +1579,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         gaps: Vec::new(),
         notes: Vec::new(),
         area_border_router: false,
+        external_advertisers: BTreeMap::new(),
     };
     if attached.is_empty() {
         out.gap(
@@ -1465,7 +1644,16 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             continue;
         }
         let gap = all.or_else(|| match e.path_type {
-            PathType::IntraArea => bound.filter(|(b, _)| e.cost >= *b).map(|(_, g)| g),
+            PathType::IntraArea => {
+                bound
+                    .filter(|(b, _)| e.cost >= *b)
+                    .map(|(_, g)| g)
+                    .or_else(|| {
+                        gaps.iter().find(
+                            |g| matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&prefix)),
+                        )
+                    })
+            }
             path_type => bound.map(|(_, g)| g).or_else(|| {
                 gaps.iter().find(|g| match &g.reach {
                     GapReach::Prefixes(p) => p.contains(&prefix),
@@ -1475,6 +1663,10 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                 })
             }),
         });
+        if !e.advertisers.is_empty() {
+            calc.external_advertisers
+                .insert(prefix, e.advertisers.into_iter().collect());
+        }
         calc.routes.push(Route {
             prefix,
             path_type: e.path_type,
@@ -1483,6 +1675,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             area: e.area,
             advertising_router: e.advertising_router,
             lsa_type: e.lsa_type,
+            tag: e.tag,
             next_hops: e.hops.into_iter().collect(),
             spans: e.spans.into_iter().collect(),
             unknown: gap.map(|g| format!("database gap: {}", g.detail)),

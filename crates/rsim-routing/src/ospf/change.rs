@@ -5,15 +5,20 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::spf::v2_prefix;
-use super::{AreaId, Body, Database, LinkKind, Lsa, LsaKey, LsaType, RouterId, RouterLink};
+use rsim_core::Prefix;
 
-/// True if the interface of a router at `address` gives the link: the
-/// interface address is the link data of a point-to-point, transit or
-/// virtual link, and the subnet of a stub link holds the address.
-fn link_of_interface(link: &RouterLink, address: Ipv4Addr) -> bool {
+use super::spf::v2_prefix;
+use super::{
+    AreaId, Body, Database, Gap, GapReach, LinkKind, Lsa, LsaKey, LsaType, RouterId, RouterLink,
+    Version,
+};
+
+/// True if the interface of a router at `address` with subnet `prefix` gives
+/// the link: the interface address is the link data of a point-to-point,
+/// transit or virtual link, and a stub link matches `prefix` exactly.
+fn link_of_interface(link: &RouterLink, address: Ipv4Addr, prefix: Option<Prefix>) -> bool {
     if link.kind == LinkKind::Stub {
-        v2_prefix(link.id, link.data).is_some_and(|p| p.contains(IpAddr::V4(address)))
+        prefix.is_some() && v2_prefix(link.id, link.data) == prefix
     } else {
         link.data == Some(address)
     }
@@ -45,18 +50,24 @@ fn router_key(area: AreaId, router: RouterId) -> LsaKey {
 
 /// The stub link that a router advertises for a segment on which it has
 /// no adjacency (RFC 2328 12.4.1.2), in place of its transit link to the
-/// network.
-fn restubbed(links: &[RouterLink], net: &Lsa) -> Vec<RouterLink> {
+/// network. The second element is true if a transit link could not be
+/// converted because `net` had no usable mask.
+fn restubbed(links: &[RouterLink], net: &Lsa) -> (Vec<RouterLink>, bool) {
     let mask = match &net.body {
         Body::Network { mask, .. } => *mask,
         _ => None,
     };
-    links
+    let mut missing_mask = false;
+    let out = links
         .iter()
         .filter_map(|l| {
             if l.kind == LinkKind::Transit && l.id == net.lsid {
-                let p = v2_prefix(net.lsid, mask)?;
+                let Some(p) = v2_prefix(net.lsid, mask) else {
+                    missing_mask = true;
+                    return None;
+                };
                 let IpAddr::V4(id) = p.addr() else {
+                    missing_mask = true;
                     return None;
                 };
                 Some(RouterLink {
@@ -71,7 +82,8 @@ fn restubbed(links: &[RouterLink], net: &Lsa) -> Vec<RouterLink> {
                 Some(l.clone())
             }
         })
-        .collect()
+        .collect();
+    (out, missing_mask)
 }
 
 impl Database {
@@ -81,6 +93,84 @@ impl Database {
             .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == router)
             .cloned()
             .collect()
+    }
+
+    fn interface_prefix(&self, lsa: &Lsa, address: Ipv4Addr) -> Option<Prefix> {
+        if let Some(p) = self.interfaces.iter().find_map(|i| match i.address {
+            Some((IpAddr::V4(a), Some(len))) if a == address && len <= 32 => {
+                Some(Prefix::new(IpAddr::V4(a), len))
+            }
+            _ => None,
+        }) {
+            return Some(p);
+        }
+        if let Some(area) = lsa.area {
+            for l in links(lsa) {
+                if l.kind == LinkKind::Transit
+                    && l.data == Some(address)
+                    && let Some(net) = self.lsas.values().find(|n| {
+                        n.lsa_type == LsaType::Network && n.area == Some(area) && n.lsid == l.id
+                    })
+                    && let Body::Network { mask, .. } = &net.body
+                    && let Some(p) = v2_prefix(net.lsid, *mask)
+                {
+                    return Some(p);
+                }
+            }
+        }
+        links(lsa)
+            .iter()
+            .filter(|l| l.kind == LinkKind::Stub)
+            .filter_map(|l| v2_prefix(l.id, l.data))
+            .filter(|p| p.contains(IpAddr::V4(address)))
+            .max_by_key(|p| p.len())
+    }
+
+    fn missing_mask_gap(&mut self, net: &Lsa, area: AreaId) {
+        self.gaps.push(Gap {
+            lsa_type: LsaType::Network,
+            lsid: net.lsid,
+            area: Some(area),
+            detail: format!(
+                "network LSA {} in area {area} has no usable mask for stub conversion",
+                net.lsid
+            ),
+            reach: GapReach::FromCost(0),
+        });
+    }
+
+    fn invalidate_derived(&mut self) {
+        let mut had_summary = false;
+        let mut had_external = false;
+        self.lsas.retain(|_, l| match l.lsa_type {
+            LsaType::Summary | LsaType::AsbrSummary => {
+                had_summary = true;
+                false
+            }
+            LsaType::External | LsaType::NssaExternal => {
+                had_external = true;
+                false
+            }
+            _ => true,
+        });
+        if had_summary {
+            self.gaps.push(Gap {
+                lsa_type: LsaType::Summary,
+                lsid: Ipv4Addr::UNSPECIFIED,
+                area: None,
+                detail: "summary LSAs are stale after a topology change".to_string(),
+                reach: GapReach::InterArea,
+            });
+        }
+        if had_external {
+            self.gaps.push(Gap {
+                lsa_type: LsaType::External,
+                lsid: Ipv4Addr::UNSPECIFIED,
+                area: None,
+                detail: "external LSAs are stale after a topology change".to_string(),
+                reach: GapReach::External,
+            });
+        }
     }
 
     /// The database in which the links that `router` originates from its
@@ -93,10 +183,17 @@ impl Database {
         address: Ipv4Addr,
         cost: u32,
     ) -> (Database, bool) {
+        if self.version != Version::V2 {
+            return (self.clone(), false);
+        }
         let mut new = self.clone();
         let mut changed = false;
         for lsa in self.router_lsas(router) {
-            if !links(&lsa).iter().any(|l| link_of_interface(l, address)) {
+            let prefix = self.interface_prefix(&lsa, address);
+            if !links(&lsa)
+                .iter()
+                .any(|l| link_of_interface(l, address, prefix))
+            {
                 continue;
             }
             changed = true;
@@ -104,13 +201,16 @@ impl Database {
                 .iter()
                 .map(|l| {
                     let mut l = l.clone();
-                    if link_of_interface(&l, address) {
+                    if link_of_interface(&l, address, prefix) {
                         l.metric = cost;
                     }
                     l
                 })
                 .collect();
             new.lsas.insert(lsa.key(), with_links(&lsa, links));
+        }
+        if changed {
+            new.invalidate_derived();
         }
         (new, changed)
     }
@@ -125,6 +225,9 @@ impl Database {
     /// transit network on which neither router is the designated router
     /// stays the same.
     pub fn without_adjacency(&self, a: RouterId, b: RouterId) -> (Database, bool) {
+        if self.version != Version::V2 {
+            return (self.clone(), false);
+        }
         let mut new = self.clone();
         let mut changed = false;
         for area in self.areas() {
@@ -172,13 +275,19 @@ impl Database {
                 changed = true;
             }
         }
+        if changed {
+            new.invalidate_derived();
+        }
         (new, changed)
     }
 
     /// Detaches `leaving` from the network LSA `net` in this database.
     fn detach(&mut self, net: &Lsa, area: AreaId, leaving: RouterId) {
         if let Some(leaver) = self.lsas.get(&router_key(area, leaving)).cloned() {
-            let links = restubbed(links(&leaver), net);
+            let (links, missing) = restubbed(links(&leaver), net);
+            if missing {
+                self.missing_mask_gap(net, area);
+            }
             self.lsas.insert(leaver.key(), with_links(&leaver, links));
         }
         let Body::Network { mask, attached } = &net.body else {
@@ -198,7 +307,10 @@ impl Database {
         }
         self.lsas.remove(&net.key());
         if let Some(dr) = self.lsas.get(&router_key(area, net.adv_router)).cloned() {
-            let links = restubbed(links(&dr), net);
+            let (links, missing) = restubbed(links(&dr), net);
+            if missing {
+                self.missing_mask_gap(net, area);
+            }
             self.lsas.insert(dr.key(), with_links(&dr, links));
         }
     }
@@ -207,14 +319,18 @@ impl Database {
     /// `area`. The links of the interface move from the router LSA of their
     /// area to the router LSA of `area`, which the change makes when the
     /// router has none there. A router LSA with no link left is removed. A
-    /// network LSA that the router originates for the segment moves with the
-    /// links. Each far end of the segment moves with its own change.
+    /// moved transit link becomes a stub link in `area`, and `router` is
+    /// detached from the network LSA of the old area. Each far end of the
+    /// segment moves with its own change.
     pub fn with_interface_in_area(
         &self,
         router: RouterId,
         address: Ipv4Addr,
         area: AreaId,
     ) -> (Database, bool) {
+        if self.version != Version::V2 {
+            return (self.clone(), false);
+        }
         let mut new = self.clone();
         let mut moved: Vec<RouterLink> = Vec::new();
         let mut template: Option<Lsa> = None;
@@ -222,38 +338,95 @@ impl Database {
             if lsa.area == Some(area) {
                 continue;
             }
-            let (taken, stay): (Vec<RouterLink>, Vec<RouterLink>) = links(&lsa)
+            let prefix = self.interface_prefix(&lsa, address);
+            let (mut taken, stay): (Vec<RouterLink>, Vec<RouterLink>) = links(&lsa)
                 .iter()
                 .cloned()
-                .partition(|l| link_of_interface(l, address));
+                .partition(|l| link_of_interface(l, address, prefix));
             if taken.is_empty() {
                 continue;
             }
-            moved.extend(taken);
             if stay.is_empty() {
                 new.lsas.remove(&lsa.key());
             } else {
                 new.lsas.insert(lsa.key(), with_links(&lsa, stay));
             }
-            let nets: Vec<Lsa> = self
-                .lsas
-                .values()
-                .filter(|l| {
-                    l.lsa_type == LsaType::Network
-                        && l.area == lsa.area
-                        && l.lsid == address
-                        && l.adv_router == router
-                })
-                .cloned()
-                .collect();
-            for net in nets {
-                new.lsas.remove(&net.key());
-                let relocated = Lsa {
-                    area: Some(area),
-                    ..net
-                };
-                new.lsas.insert(relocated.key(), relocated);
+            if let Some(old_area) = lsa.area {
+                let transit_ids: Vec<Ipv4Addr> = taken
+                    .iter()
+                    .filter(|l| l.kind == LinkKind::Transit)
+                    .map(|l| l.id)
+                    .collect();
+                for net_id in transit_ids {
+                    let Some(net) = self
+                        .lsas
+                        .values()
+                        .find(|l| {
+                            l.lsa_type == LsaType::Network
+                                && l.area == Some(old_area)
+                                && l.lsid == net_id
+                        })
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let (converted, missing) = restubbed(&taken, &net);
+                    taken = converted;
+                    if missing {
+                        new.missing_mask_gap(&net, area);
+                    }
+                    let Body::Network { mask, attached } = &net.body else {
+                        continue;
+                    };
+                    let remaining: Vec<RouterId> =
+                        attached.iter().copied().filter(|r| *r != router).collect();
+                    if net.adv_router == router {
+                        new.lsas.remove(&net.key());
+                        if remaining.len() == 1 {
+                            if let Some(peer) =
+                                new.lsas.get(&router_key(old_area, remaining[0])).cloned()
+                            {
+                                let (peer_links, peer_missing) = restubbed(links(&peer), &net);
+                                if peer_missing {
+                                    new.missing_mask_gap(&net, old_area);
+                                }
+                                new.lsas.insert(peer.key(), with_links(&peer, peer_links));
+                            }
+                        } else if remaining.len() >= 2 {
+                            new.gaps.push(Gap {
+                                lsa_type: LsaType::Network,
+                                lsid: net.lsid,
+                                area: Some(old_area),
+                                detail: format!(
+                                    "designated router {router} moved interface {address} out of area {old_area}"
+                                ),
+                                reach: GapReach::FromCost(0),
+                            });
+                        }
+                    } else if remaining.len() >= 2 {
+                        let kept = Lsa {
+                            body: Body::Network {
+                                mask: *mask,
+                                attached: remaining,
+                            },
+                            ..net
+                        };
+                        new.lsas.insert(kept.key(), kept);
+                    } else {
+                        new.lsas.remove(&net.key());
+                        if let Some(dr) =
+                            new.lsas.get(&router_key(old_area, net.adv_router)).cloned()
+                        {
+                            let (dr_links, dr_missing) = restubbed(links(&dr), &net);
+                            if dr_missing {
+                                new.missing_mask_gap(&net, old_area);
+                            }
+                            new.lsas.insert(dr.key(), with_links(&dr, dr_links));
+                        }
+                    }
+                }
             }
+            moved.extend(taken);
             template.get_or_insert(lsa);
         }
         let Some(template) = template else {
@@ -265,6 +438,7 @@ impl Database {
             .cloned()
             .unwrap_or_else(|| Lsa {
                 area: Some(area),
+                age: None,
                 body: Body::Router { links: Vec::new() },
                 ..template
             });
@@ -272,6 +446,7 @@ impl Database {
         all.extend(moved);
         new.lsas
             .insert(router_key(area, router), with_links(&target, all));
+        new.invalidate_derived();
         (new, true)
     }
 }

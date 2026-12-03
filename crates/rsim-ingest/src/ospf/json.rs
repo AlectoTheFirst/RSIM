@@ -143,6 +143,10 @@ fn nx_lsa(lsa: &Stanza, vrf: &str, process: &str, area: Option<String>, file: &s
     r.metric = first(lsa, &["metric", "cost", "tos0_metric"]);
     r.metric_type = first(lsa, &["metrictype", "metric_type", "ext_type"]);
     r.forwarding = first(lsa, &["fwdaddr", "fwd_addr", "forwarding_address"]);
+    r.tag = first(lsa, &["tag", "route_tag", "ext_tag", "external_tag"]);
+    r.p_bit = first(lsa, &["p_bit", "propagate"]).is_some_and(|x| truthy(&x))
+        || first(lsa, &["options", "lsa_options"])
+            .is_some_and(|o| o.contains("NP") || o.contains("N/P"));
     r.router = first(
         lsa,
         &["dest_rid", "dest_router_id", "destination_router_id"],
@@ -229,6 +233,7 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
                     name,
                     area: nx_area(row).as_deref().and_then(dotted),
                     address,
+                    prefixes: Vec::new(),
                     interface_id: first(row, &["if_id", "ifid", "intf_id", "interface_id"])
                         .as_deref()
                         .and_then(num),
@@ -409,6 +414,10 @@ fn frr_lsa(
             r.metric = first(lsa, &["metric", "tos0Metric"]);
             r.metric_type = first(lsa, &["metricType"]);
             r.forwarding = first(lsa, &["forwardAddress", "forwardingAddress"]);
+            r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
+            r.p_bit = first(lsa, &["propagate", "pBit"]).is_some_and(|x| truthy(&x))
+                || first(lsa, &["options", "lsaOptions"])
+                    .is_some_and(|o| o.contains("NP") || o.contains("N/P"));
         }
         Version::V3 => {
             r.lsid = first(lsa, &["linkStateId"]);
@@ -419,6 +428,9 @@ fn frr_lsa(
             r.metric_type =
                 scalar(lsa, "bits").map(|b| (if b.contains('E') { "2" } else { "1" }).to_string());
             r.forwarding = first(lsa, &["forwardingAddress"]);
+            r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
+            r.p_bit = scalar(lsa, "prefixOptions").is_some_and(|o| o.contains('P'))
+                || first(lsa, &["propagate", "pBit"]).is_some_and(|x| truthy(&x));
             r.router = first(lsa, &["destinationRouterId"]);
             r.link_local = first(lsa, &["linkLocalAddress"]);
             r.reference = first(lsa, &["reference"]);
@@ -528,10 +540,32 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
                         })
                     }),
                 };
+                let prefixes = match version {
+                    Version::V2 => Vec::new(),
+                    Version::V3 => row
+                        .get("internetAddress")
+                        .map(|list| {
+                            list.children()
+                                .iter()
+                                .filter_map(|x| {
+                                    let p = scalar(x, "address")?;
+                                    let pf = prefix(&p, None)?;
+                                    match pf.addr() {
+                                        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 != 0xfe80 => {
+                                            Some(pf)
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                };
                 let interface = Interface {
                     name: row.key.clone(),
                     area: dotted(&area),
                     address,
+                    prefixes,
                     interface_id: first(row, &["interfaceId", "ifIndex"])
                         .as_deref()
                         .and_then(num),

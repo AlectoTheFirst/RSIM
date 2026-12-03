@@ -176,6 +176,8 @@ pub enum Body {
         metric: u32,
         metric_type: Option<u8>,
         forwarding: Option<IpAddr>,
+        tag: Option<u32>,
+        p_bit: bool,
     },
     /// The OSPFv3 link LSA: the link-local address of the advertising router
     /// on the link, its prefixes on the link and the interface of the
@@ -242,9 +244,16 @@ impl Lsa {
     }
 
     /// True if this LSA is a newer instance than `other` (RFC 2328 13.1):
-    /// the higher sequence number, then the lower age.
+    /// the higher signed sequence number, then `MAX_AGE` over a non-expired
+    /// age, then the lower age.
     pub fn fresher(&self, other: &Lsa) -> bool {
-        let rank = |l: &Lsa| (l.seq.map_or(-1, i64::from), -i64::from(l.age.unwrap_or(0)));
+        let rank = |l: &Lsa| {
+            (
+                l.seq.map_or(i64::MIN, |s| i64::from(s as i32)),
+                l.expired(),
+                -i64::from(l.age.unwrap_or(0)),
+            )
+        };
         rank(self) > rank(other)
     }
 }
@@ -276,6 +285,8 @@ pub struct Interface {
     /// The address and the prefix length. OSPFv3 gives the link-local
     /// address with no length.
     pub address: Option<(IpAddr, Option<u8>)>,
+    /// The global prefixes of the interface.
+    pub prefixes: Vec<Prefix>,
     /// The OSPFv3 interface ID.
     pub interface_id: Option<u32>,
     pub cost: Option<u32>,
@@ -441,13 +452,14 @@ impl OspfProfile {
         if bandwidth_kbps == 0 {
             return MAX_LINK_COST;
         }
-        let reference = u64::from(self.reference_bandwidth_mbps) * 1000;
+        let reference = u128::from(self.reference_bandwidth_mbps) * 1000;
+        let bw = u128::from(bandwidth_kbps);
         let cost = if self.cost_rounds {
-            (2 * reference + bandwidth_kbps) / (2 * bandwidth_kbps)
+            (2 * reference + bw) / (2 * bw)
         } else {
-            reference / bandwidth_kbps
+            reference / bw
         };
-        cost.clamp(1, u64::from(MAX_LINK_COST)) as u32
+        cost.clamp(1, u128::from(MAX_LINK_COST)) as u32
     }
 }
 
@@ -503,6 +515,7 @@ pub struct Route {
     pub area: Option<AreaId>,
     pub advertising_router: Option<RouterId>,
     pub lsa_type: Option<LsaType>,
+    pub tag: Option<u32>,
     pub next_hops: Vec<NextHop>,
     /// The spans of the LSAs that give the prefix.
     pub spans: Vec<SourceSpan>,
@@ -524,8 +537,7 @@ pub enum GapReach {
     /// a virtual link of the calculating router, the bound is the cost of
     /// the link.
     FromCost(u32),
-    /// The inter-area and external routes of the prefixes, and the
-    /// prefixes with no route.
+    /// The routes of the prefixes, and the prefixes with no route.
     Prefixes(Vec<Prefix>),
     /// Each inter-area and external route, and each prefix with no route.
     /// The prefixes of the left-out summary LSAs are not known.
@@ -562,6 +574,9 @@ pub struct Calculation {
     pub gaps: Vec<Gap>,
     pub notes: Vec<Note>,
     pub area_border_router: bool,
+    /// The advertising routers of the tied external LSAs for each external
+    /// route.
+    pub(crate) external_advertisers: BTreeMap<Prefix, Vec<RouterId>>,
 }
 
 impl Calculation {

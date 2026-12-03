@@ -162,6 +162,7 @@ fn interfaces(text: &str, file: &str) -> Vec<Iface> {
                         name: name.to_string(),
                         area: None,
                         address: None,
+                        prefixes: Vec::new(),
                         interface_id: None,
                         cost: None,
                         span: SourceSpan::line(file, n),
@@ -295,7 +296,11 @@ fn lsas(text: &str, file: &str, routers: &mut BTreeMap<String, RouterId>) -> Vec
 /// Reads one line of an LSA.
 fn line_of_lsa(t: &str, r: &mut RawLsa) {
     let first = |s: &str| s.split_whitespace().next().map(str::to_string);
-    if let Some(v) = field(t, "LS Type:") {
+    if let Some(v) = field(t, "Options:") {
+        if v.contains("Type 7/5 translation") || v.contains("NP") || v.contains("N/P") {
+            r.p_bit = true;
+        }
+    } else if let Some(v) = field(t, "LS Type:") {
         if let Some(i) = inside(v, "(Interface: ") {
             r.interface = Some(i.to_string());
         }
@@ -356,6 +361,8 @@ fn line_of_lsa(t: &str, r: &mut RawLsa) {
     } else if let Some(v) = field(t, "Forward Address:").or_else(|| field(t, "Forwarding Address:"))
     {
         r.forwarding = first(v);
+    } else if let Some(v) = field(t, "External Route Tag:").or_else(|| field(t, "Route Tag:")) {
+        r.tag = first(v);
     } else if let Some(v) = field(t, "Prefix Address:") {
         r.prefixes.push(RawPrefix {
             prefix: v.to_string(),
@@ -365,6 +372,9 @@ fn line_of_lsa(t: &str, r: &mut RawLsa) {
     } else if let Some(v) = field(t, "Prefix Length:") {
         let len = first(v).map(|l| l.trim_end_matches(',').to_string());
         let metric = after(v, "Metric: ").map(str::to_string);
+        if after(v, "Options:").is_some_and(|o| o.split(',').any(|w| w.trim() == "P")) {
+            r.p_bit = true;
+        }
         if r.prefixes.len() <= 1 {
             r.prefix_len = len.clone();
         }

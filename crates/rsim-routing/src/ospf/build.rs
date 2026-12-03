@@ -44,6 +44,7 @@
 //!   leaves them out, they are in `Database::own_gaps`.
 //! - The LSAs have no sequence number and no age.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -83,9 +84,9 @@ pub struct RouterInput {
     /// By VRF: the installed BGP routes for redistribution. A VRF with no
     /// entry has BGP routes that are not known.
     pub bgp: BTreeMap<String, BgpRoutes>,
-    /// The VRFs whose route table has a default route that is not from
-    /// OSPF.
-    pub default_route: BTreeSet<String>,
+    /// The VRFs and OSPF versions whose route table has a default route
+    /// that is not from OSPF.
+    pub default_route: BTreeSet<(String, Version)>,
     /// By VRF: the IPv4 addresses of the interfaces for the router ID rule.
     /// The rule also reads the addresses of the OSPF interfaces.
     pub addresses: BTreeMap<String, Vec<Address>>,
@@ -262,9 +263,14 @@ impl Proc<'_> {
         self.area(area).is_some_and(|a| a.no_summary)
     }
 
+    fn active_backbone(&self) -> bool {
+        self.ifs
+            .iter()
+            .any(|f| f.cfg.area == BACKBONE && !matches!(f.link, Link::Stub))
+    }
+
     fn abr(&self) -> bool {
-        let areas = self.areas();
-        self.originates() && areas.contains(&BACKBONE) && areas.len() > 1
+        self.originates() && self.active_backbone() && self.areas().len() > 1
     }
 }
 
@@ -333,9 +339,21 @@ struct Builder<'a> {
     /// The gaps of each area instance and of each AS.
     area_gaps: BTreeMap<usize, Vec<Gap>>,
     as_gaps: BTreeMap<usize, Vec<Gap>>,
-    /// The NSSA LSAs with the P bit, by area instance, advertising router and
-    /// prefix.
-    p_bit: BTreeSet<(usize, RouterId, Prefix)>,
+}
+
+fn secondary_prefixes(version: Version, cfg: &OspfInterface) -> Vec<Prefix> {
+    let loopback = cfg.network == NetworkType::Loopback;
+    cfg.secondaries
+        .iter()
+        .filter(|(a, l)| family_ok(version, *a) && *l <= max_len(*a))
+        .map(|(a, l)| {
+            if loopback {
+                Prefix::host(*a)
+            } else {
+                Prefix::new(*a, *l)
+            }
+        })
+        .collect()
 }
 
 fn family_ok(version: Version, a: IpAddr) -> bool {
@@ -397,30 +415,50 @@ fn new_lsa(
 
 /// Adds a summary, an ASBR-summary or an external LSA. The OSPFv2
 /// link-state ID of a prefix is its network address, with the host bits
-/// set when another prefix of the router has that address (RFC 2328
-/// appendix E). The OSPFv3 link-state ID of a prefix is the count of the
-/// LSAs of that type of the router in the scope. Returns false when the
-/// link-state ID is taken.
+/// set on the less specific prefix when 2 prefixes of the router share that
+/// network address (RFC 2328 appendix E). The OSPFv3 link-state ID of a
+/// prefix is the count of the LSAs of that type of the router in the scope.
+/// Returns false when the link-state ID is taken.
 fn add_prefix_lsa(store: &mut Store, version: Version, mut lsa: Lsa) -> bool {
-    let same = |s: &Store, lsid: Ipv4Addr, l: &Lsa| {
-        s.get(&LsaKey {
-            no_area: l.area.is_none(),
-            area: l.area.unwrap_or(BACKBONE),
-            lsa_type: l.lsa_type,
-            lsid,
-            adv_router: l.adv_router,
-        })
-        .is_some()
+    let key_of = |lsid: Ipv4Addr, l: &Lsa| LsaKey {
+        no_area: l.area.is_none(),
+        area: l.area.unwrap_or(BACKBONE),
+        lsa_type: l.lsa_type,
+        lsid,
+        adv_router: l.adv_router,
     };
+    let same = |s: &Store, lsid: Ipv4Addr, l: &Lsa| s.contains_key(&key_of(lsid, l));
     if let Some(prefix) = prefix_of(&lsa.body) {
         match version {
             Version::V2 => {
                 let net = v4(prefix.addr()).unwrap_or(Ipv4Addr::UNSPECIFIED);
                 let host = Ipv4Addr::from(u32::from(net) | !u32::from(mask(prefix.len())));
-                let Some(lsid) = [net, host].into_iter().find(|id| !same(store, *id, &lsa)) else {
-                    return false;
-                };
-                lsa.lsid = lsid;
+                if !same(store, net, &lsa) {
+                    lsa.lsid = net;
+                } else {
+                    let net_key = key_of(net, &lsa);
+                    let displace = store.get(&net_key).and_then(|held| {
+                        let old_p = prefix_of(&held.body)?;
+                        if old_p.len() < prefix.len() {
+                            let old_net = v4(old_p.addr()).unwrap_or(Ipv4Addr::UNSPECIFIED);
+                            let old_host =
+                                Ipv4Addr::from(u32::from(old_net) | !u32::from(mask(old_p.len())));
+                            (!same(store, old_host, held)).then_some(old_host)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(old_host) = displace {
+                        let mut held = store.remove(&net_key).expect("key exists");
+                        held.lsid = old_host;
+                        store.insert(held.key(), held);
+                        lsa.lsid = net;
+                    } else if !same(store, host, &lsa) {
+                        lsa.lsid = host;
+                    } else {
+                        return false;
+                    }
+                }
             }
             Version::V3 => {
                 let count = store
@@ -457,7 +495,6 @@ impl<'a> Builder<'a> {
             asbrs: BTreeSet::new(),
             area_gaps: BTreeMap::new(),
             as_gaps: BTreeMap::new(),
-            p_bit: BTreeSet::new(),
         };
         for (device, input) in routers {
             for cfg in &input.config.processes {
@@ -956,11 +993,7 @@ impl<'a> Builder<'a> {
                     });
                 }
             }
-            for (a, l) in &f.cfg.secondaries {
-                if a.is_ipv4() != (version == Version::V2) {
-                    continue;
-                }
-                let p = Prefix::new(*a, *l);
+            for p in secondary_prefixes(version, f.cfg) {
                 match version {
                     Version::V2 => links.push(stub(p, f.cost)),
                     Version::V3 => prefixes.push((p, f.cost)),
@@ -1101,7 +1134,7 @@ impl<'a> Builder<'a> {
             .cfg
             .interfaces
             .iter()
-            .filter_map(|f| f.address)
+            .flat_map(|f| f.address.into_iter().chain(f.secondaries.iter().copied()))
             .filter(|(a, len)| family_ok(version, *a) && *len <= max_len(*a))
             .flat_map(|(a, len)| [Prefix::new(a, len), Prefix::host(a)])
             .collect();
@@ -1209,7 +1242,7 @@ impl<'a> Builder<'a> {
                         "the external LSA of the default route with the route-map {map} by {rid} is left out"
                     ),
                 ));
-            } else if d.always || p.input.default_route.contains(vrf) {
+            } else if d.always || p.input.default_route.contains(&(vrf.clone(), version)) {
                 out.insert(
                     default_prefix(version),
                     Ext {
@@ -1257,7 +1290,15 @@ impl<'a> Builder<'a> {
             }
             let version = p.version();
             let vrf = &p.cfg.vrf;
-            let mut prefixes: BTreeSet<Prefix> = p.ifs.iter().filter_map(|f| f.prefix).collect();
+            let mut prefixes: BTreeSet<Prefix> = p
+                .ifs
+                .iter()
+                .flat_map(|f| {
+                    f.prefix
+                        .into_iter()
+                        .chain(secondary_prefixes(version, f.cfg))
+                })
+                .collect();
             let mut external = p.cfg.default_originate.is_some();
             for r in &p.cfg.redistribute {
                 let list = match &r.source {
@@ -1357,7 +1398,12 @@ impl<'a> Builder<'a> {
                 );
                 continue;
             }
-            let lsa = |lsa_type, area, prefix: Prefix, e: &Ext, forwarding: Option<IpAddr>| {
+            let lsa = |lsa_type,
+                       area,
+                       prefix: Prefix,
+                       e: &Ext,
+                       forwarding: Option<IpAddr>,
+                       p_bit: bool| {
                 new_lsa(
                     lsa_type,
                     area,
@@ -1368,23 +1414,30 @@ impl<'a> Builder<'a> {
                         metric: e.metric,
                         metric_type: Some(e.metric_type),
                         forwarding,
+                        tag: Some(0),
+                        p_bit,
                     },
                     e.span.clone(),
                 )
             };
+            let mut ordered_exts: Vec<(Prefix, &Ext)> =
+                exts.iter().map(|(prefix, e)| (*prefix, e)).collect();
+            if version == Version::V2 {
+                ordered_exts.sort_by_key(|(prefix, _)| (Reverse(prefix.len()), *prefix));
+            }
             let mut lost = Vec::new();
             if normal {
                 self.asbrs.insert(pi);
                 let as_id = self.as_of(pi);
                 let store = self.as_store.entry(as_id).or_default();
                 let mut as_lost = Vec::new();
-                for (prefix, e) in &exts {
+                for &(prefix, e) in &ordered_exts {
                     if !add_prefix_lsa(
                         store,
                         version,
-                        lsa(LsaType::External, None, *prefix, e, None),
+                        lsa(LsaType::External, None, prefix, e, None, false),
                     ) {
-                        as_lost.push(*prefix);
+                        as_lost.push(prefix);
                     }
                 }
                 if !as_lost.is_empty() {
@@ -1442,20 +1495,17 @@ impl<'a> Builder<'a> {
                 let store = self.area_store.entry(inst).or_default();
                 let mut area_lost = Vec::new();
                 let mut fa_unknown = Vec::new();
-                for (prefix, e) in &exts {
+                for &(prefix, e) in &ordered_exts {
                     if !add_prefix_lsa(
                         store,
                         version,
-                        lsa(LsaType::NssaExternal, Some(a), *prefix, e, forwarding),
+                        lsa(LsaType::NssaExternal, Some(a), prefix, e, forwarding, p_bit),
                     ) {
-                        area_lost.push(*prefix);
+                        area_lost.push(prefix);
                         continue;
                     }
-                    if p_bit {
-                        self.p_bit.insert((inst, rid, *prefix));
-                        if !e.connected && prefix.len() > 0 {
-                            fa_unknown.push(*prefix);
-                        }
+                    if p_bit && !e.connected && prefix.len() > 0 {
+                        fa_unknown.push(prefix);
                     }
                 }
                 if !area_lost.is_empty() {
@@ -1503,7 +1553,7 @@ impl<'a> Builder<'a> {
         for (pi, p) in self.procs.iter().enumerate() {
             let Some(rid) = p.rid else { continue };
             let areas = p.areas();
-            if !areas.contains(&BACKBONE) || areas.len() < 2 {
+            if !p.active_backbone() || areas.len() < 2 {
                 continue;
             }
             for a in areas {
@@ -1621,28 +1671,41 @@ impl<'a> Builder<'a> {
                 {
                     continue;
                 }
-                let Some(adv) = r.advertising_router else {
+                let tied: BTreeSet<RouterId> = calc
+                    .external_advertisers
+                    .get(&r.prefix)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .chain(r.advertising_router)
+                    .collect();
+                let Some(source) = self.area_store.get(&inst).and_then(|s| {
+                    s.values()
+                        .filter(|l| {
+                            l.lsa_type == LsaType::NssaExternal
+                                && tied.contains(&l.adv_router)
+                                && matches!(
+                                    l.body,
+                                    Body::External {
+                                        prefix,
+                                        p_bit: true,
+                                        forwarding: Some(fa),
+                                        ..
+                                    } if prefix == r.prefix && !fa.is_unspecified()
+                                )
+                        })
+                        .max_by_key(|l| l.adv_router)
+                }) else {
                     continue;
                 };
-                if !self.p_bit.contains(&(inst, adv, r.prefix)) {
-                    continue;
-                }
                 if originated.contains(&(as_id, r.prefix)) {
                     prefixes.insert(r.prefix);
                     continue;
                 }
-                let Some(source) = self.area_store.get(&inst).and_then(|s| {
-                    s.values().find(|l| {
-                        l.lsa_type == LsaType::NssaExternal
-                            && l.adv_router == adv
-                            && prefix_of(&l.body) == Some(r.prefix)
-                    })
-                }) else {
-                    continue;
-                };
                 let mut body = source.body.clone();
-                if let Body::External { prefix, .. } = &mut body {
+                if let Body::External { prefix, p_bit, .. } = &mut body {
                     *prefix = r.prefix;
+                    *p_bit = false;
                 }
                 lsas.push(new_lsa(
                     LsaType::External,
@@ -1652,6 +1715,12 @@ impl<'a> Builder<'a> {
                     body,
                     source.span.clone(),
                 ));
+            }
+            if version == Version::V2 {
+                lsas.sort_by_key(|l| {
+                    let p = prefix_of(&l.body);
+                    (Reverse(p.map_or(0, |x| x.len())), p)
+                });
             }
             let mut lost = Vec::new();
             if !lsas.is_empty() {
@@ -1721,10 +1790,16 @@ impl<'a> Builder<'a> {
                     .map(|(a, l)| (a, Some(l))),
                 Version::V3 => link_local((pi, ii)).map(|a| (IpAddr::V6(a), None)),
             };
+            let mut prefixes = Vec::new();
+            if let Some(prefix) = f.prefix {
+                prefixes.push(prefix);
+            }
+            prefixes.extend(secondary_prefixes(version, f.cfg));
             db.interfaces.push(Interface {
                 name: f.cfg.name.clone(),
                 area: Some(f.cfg.area),
                 address,
+                prefixes,
                 interface_id: (version == Version::V3).then_some(f.id),
                 cost: Some(f.cost),
                 span: f.cfg.span.clone(),
@@ -1872,15 +1947,21 @@ impl<'a> Builder<'a> {
                 intra.insert(r.prefix, r.metric);
             }
             for f in p.ifs.iter().filter(|f| f.cfg.area == area) {
-                if let Some(prefix) = f.prefix {
+                for prefix in f
+                    .prefix
+                    .into_iter()
+                    .chain(secondary_prefixes(p.version(), f.cfg))
+                {
                     let c = intra.entry(prefix).or_insert(f.cost);
                     *c = (*c).min(f.cost);
                 }
             }
-            let asbrs = view.asbrs.entry(area).or_default();
-            for ((a, r), c) in &calc.router_costs {
-                if *a == area && asbr_ids.contains(r) {
-                    asbrs.insert(*r, *c);
+            if p.area_type(area) == AreaType::Normal {
+                let asbrs = view.asbrs.entry(area).or_default();
+                for ((a, r), c) in &calc.router_costs {
+                    if *a == area && asbr_ids.contains(r) {
+                        asbrs.insert(*r, *c);
+                    }
                 }
             }
         }
@@ -1919,11 +2000,17 @@ impl<'a> Builder<'a> {
         )
     }
 
-    fn add_summaries(&mut self, pi: usize, area: AreaId, lsas: Vec<Lsa>) {
+    fn add_summaries(&mut self, pi: usize, area: AreaId, mut lsas: Vec<Lsa>) {
         let Some(inst) = self.inst(pi, area) else {
             return;
         };
         let version = self.procs[pi].version();
+        if version == Version::V2 {
+            lsas.sort_by_key(|l| {
+                let p = prefix_of(&l.body);
+                (Reverse(p.map_or(0, |x| x.len())), p)
+            });
+        }
         let store = self.area_store.entry(inst).or_default();
         let mut lost = Vec::new();
         for l in lsas {
@@ -2010,7 +2097,7 @@ impl<'a> Builder<'a> {
                     let mut routers: BTreeMap<RouterId, u32> = BTreeMap::new();
                     let in_b = view.asbrs.get(&b);
                     for (a, m) in &view.asbrs {
-                        if *a == b {
+                        if *a == b || p.area_type(*a) != AreaType::Normal {
                             continue;
                         }
                         for (r, c) in m {
