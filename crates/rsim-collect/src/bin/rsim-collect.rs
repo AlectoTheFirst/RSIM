@@ -1314,6 +1314,7 @@ fn inventory_route(
 /// its credential; a device with no credential, or a credential whose
 /// secret is not given or does not open, is an error, so that a cycle does
 /// not remove a device for a typing error.
+#[cfg(test)]
 fn setup_from_inventory(
     inv: &Inventory,
     secrets: &Secrets,
