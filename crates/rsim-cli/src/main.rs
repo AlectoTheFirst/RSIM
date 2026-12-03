@@ -762,6 +762,7 @@ fn impact_text(o: &ImpactOut) -> String {
         Some(RouteSide {
             unknown: Some(why), ..
         }) => format!("unknown ({why})"),
+        Some(s) if s.next_hops.is_empty() => s.kind.clone(),
         Some(s) => format!("{} {}", s.kind, s.next_hops.join(",")),
     };
     let routes = |t: &mut String, list: &[RouteChange], total: usize| {
