@@ -252,19 +252,6 @@ pub fn swap_pairs() -> Vec<(u32, u32)> {
     v
 }
 
-/// The pairs of flow bits that a reply swaps: addresses and ports, with their
-/// unknown bits.
-pub fn swap_flow_pairs() -> Vec<(u32, u32)> {
-    let mut v = Vec::new();
-    for (a, b) in [(SRC_IP, DST_IP), (SRC_PORT, DST_PORT)] {
-        v.extend(a.value_bits().zip(b.value_bits()));
-        if let (Some(x), Some(y)) = (a.unknown, b.unknown) {
-            v.push((x, y));
-        }
-    }
-    v
-}
-
 /// The bits that a reply can leave unconstrained per forward request: TCP
 /// flags, ICMP type and code, DSCP and ECN (with their unknown bits).
 pub fn reply_varied_bits() -> Vec<u32> {

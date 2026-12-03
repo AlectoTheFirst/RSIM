@@ -1294,7 +1294,7 @@ impl PacketSet {
                 let outer = ops.dd.and(outer, z)?;
                 e = ops.dd.or(plain, outer)?;
             }
-            let sw = ops.map(MapKind::ReplySwap)?;
+            let sw = ops.map(MapKind::ReplySwapBoth)?;
             e = ops.dd.rename(e, sw)?;
             let c = Bank::Current;
             // TCP flags.
@@ -1467,7 +1467,7 @@ impl PacketSet {
             let (lookup_side, target_side) = match dir {
                 SessionDirection::Forward => (entry_flow.edge, commit_flow.edge),
                 SessionDirection::Reply => {
-                    let m = ops.map(MapKind::ReplySwapFlow)?;
+                    let m = ops.map(MapKind::ReplySwapBoth)?;
                     (
                         ops.dd.rename(commit_flow.edge, m)?,
                         ops.dd.rename(entry_flow.edge, m)?,

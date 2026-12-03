@@ -190,8 +190,9 @@ fn guest_to_dns_through_firewall_snat_ips_and_acl_and_back() {
     assert_eq!(end.current.src_port, FieldValue::Known(53));
     assert_eq!(end.current.dst_ip, FieldValue::Known(ip("172.31.10.20")));
     assert_eq!(end.current.dst_port, FieldValue::Known(40000));
-    // The original request of the reply is the reply as the server sent it.
-    assert_eq!(end.original.dst_ip, FieldValue::Known(ip("10.20.0.254")));
+    // The original request of the reply is the un-NATed reply correlated to the forward request.
+    assert_eq!(end.original.src_ip, FieldValue::Known(ip("10.20.0.53")));
+    assert_eq!(end.original.dst_ip, FieldValue::Known(ip("172.31.10.20")));
 }
 
 #[test]

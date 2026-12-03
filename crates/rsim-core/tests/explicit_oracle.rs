@@ -381,6 +381,9 @@ proptest! {
                 rep.icmp_code = FieldValue::Known(0);
             }
             let mut orig = p.original.clone();
+            std::mem::swap(&mut orig.src_ip, &mut orig.dst_ip);
+            std::mem::swap(&mut orig.src_port, &mut orig.dst_port);
+            std::mem::swap(&mut orig.src_mac, &mut orig.dst_mac);
             orig.dscp = rep.dscp;
             orig.ecn = rep.ecn;
             if orig.tcp_flags.is_present() && rep.tcp_flags.is_present() {

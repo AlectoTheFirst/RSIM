@@ -860,7 +860,9 @@ mod tests {
         let z = PacketSet::single(&a, &h().with_src_port(1).with_dst_port(80));
         let m = y.union(&z).describe();
         assert_eq!(m.len(), 2);
-        assert_eq!(m[0].original.get(HeaderField::DstPort).single(), Some(22));
-        assert_eq!(m[1].original.get(HeaderField::DstPort).single(), Some(80));
+        // Destination and source ports are interleaved MSB first, so src_port 1
+        // (MSB 0) precedes src_port 40000 (MSB 1).
+        assert_eq!(m[0].original.get(HeaderField::DstPort).single(), Some(80));
+        assert_eq!(m[1].original.get(HeaderField::DstPort).single(), Some(22));
     }
 }

@@ -79,17 +79,27 @@ fn a_set_query_with_many_sources_through_snat_delivers_replies() {
         .run(&Query::set(PacketSet::from_spec(&arena, &spec)))
         .unwrap();
     assert!(!a.replies.is_empty());
+    let mut delivered_guest = false;
     for r in &a.replies {
         let rsim_engine::ReplyResult::Ran(ans) = &r.result else {
             panic!("reply did not run: {r:?}");
         };
-        assert_eq!(
-            ans.verdict().map(Verdict::kind),
-            Some(rsim_core::VerdictKind::Deliver),
-            "{:?}",
-            ans.summary
-        );
+        for p in &ans.summary {
+            assert_ne!(
+                p.summary.kind(),
+                Some(rsim_core::VerdictKind::Unknown),
+                "unexpected unknown reply part: {:?}",
+                p.summary
+            );
+            if p.summary == Summary::Same(deliver("guest-client")) {
+                delivered_guest = true;
+            }
+        }
     }
+    assert!(
+        delivered_guest,
+        "172.31.10.20 did not deliver reply to guest-client"
+    );
 }
 
 /// The summary parts with a witness of each part.

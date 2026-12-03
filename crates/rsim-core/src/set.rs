@@ -250,10 +250,8 @@ pub(crate) enum MapKind {
     /// A flow relation in the reverse direction: source and destination
     /// swap, and the two banks swap.
     ReverseFlow,
-    /// The source and destination fields of the current bank swap.
-    ReplySwap,
-    /// The source and destination addresses and ports of the current bank swap.
-    ReplySwapFlow,
+    /// The source and destination fields of both the original and current banks swap.
+    ReplySwapBoth,
     /// The current and the inner levels of the header bits below the
     /// encapsulation fields swap.
     CurrentInner,
@@ -506,18 +504,12 @@ impl Ops<'_> {
                     })
                     .collect()
             }
-            MapKind::ReplySwap => bits::swap_pairs()
+            MapKind::ReplySwapBoth => bits::swap_pairs()
                 .into_iter()
                 .flat_map(|(a, b)| {
-                    let (a, b) = (level(a, Bank::Current), level(b, Bank::Current));
-                    [(a, b), (b, a)]
-                })
-                .collect(),
-            MapKind::ReplySwapFlow => bits::swap_flow_pairs()
-                .into_iter()
-                .flat_map(|(a, b)| {
-                    let (a, b) = (level(a, Bank::Current), level(b, Bank::Current));
-                    [(a, b), (b, a)]
+                    let (ao, bo) = (level(a, Bank::Original), level(b, Bank::Original));
+                    let (ac, bc) = (level(a, Bank::Current), level(b, Bank::Current));
+                    [(ao, bo), (bo, ao), (ac, bc), (bc, ac)]
                 })
                 .collect(),
         };
