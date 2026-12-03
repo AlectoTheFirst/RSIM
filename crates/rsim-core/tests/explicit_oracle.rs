@@ -390,10 +390,11 @@ proptest! {
                 orig.icmp_type = rep.icmp_type;
                 orig.icmp_code = rep.icmp_code;
             }
-            prop_assert!(r.contains(&PacketPair {
+            let pair = PacketPair {
                 original: orig,
                 current: rep,
-            }));
+            };
+            prop_assert!(r.contains(&pair));
         }
         prop_assert!(r.has_free_levels() && r.has_valid_tags());
     }
