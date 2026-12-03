@@ -361,21 +361,17 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
             },
         ],
         steering: vec![
-            Rule::handled(
+            Rule::new(
                 "r_mand",
                 RulePredicate::exact(Match {
                     dscp: ValueCond::one(46),
                     ..Match::any()
                 }),
                 wan1.clone(),
-                vec![SourceSpan::line("edge1.cfg", 10)],
-            ),
-            Rule::handled(
-                "r_pref",
-                RulePredicate::exact(Match::any()),
-                wan1,
-                vec![SourceSpan::line("edge1.cfg", 20)],
-            ),
+            )
+            .with_span(SourceSpan::line("edge1.cfg", 10)),
+            Rule::new("r_pref", RulePredicate::exact(Match::any()), wan1)
+                .with_span(SourceSpan::line("edge1.cfg", 20)),
         ],
         mandatory: BTreeSet::from(["r_mand".to_string()]),
     };

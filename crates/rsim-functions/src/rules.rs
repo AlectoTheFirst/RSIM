@@ -416,7 +416,7 @@ mod tests {
         let p2 = PacketSet::single(&arena, &h2);
         let input = p1.union(&p2);
         let rules = vec![
-            Rule::handled(
+            Rule::new(
                 "r0",
                 RulePredicate::exact(Match {
                     protocol: ValueCond::one(PROTO_UDP),
@@ -424,9 +424,8 @@ mod tests {
                     ..Match::any()
                 }),
                 true,
-                Vec::new(),
             ),
-            Rule::handled(
+            Rule::new(
                 "r1",
                 RulePredicate::exact(Match {
                     protocol: ValueCond::one(PROTO_TCP),
@@ -434,25 +433,22 @@ mod tests {
                     ..Match::any()
                 }),
                 true,
-                Vec::new(),
             ),
-            Rule::handled(
+            Rule::new(
                 "r2",
                 RulePredicate::exact(Match {
                     src_ip: AddrCond::prefixes(&["10.0.0.2/32"]),
                     ..Match::any()
                 }),
                 true,
-                Vec::new(),
             ),
-            Rule::handled(
+            Rule::new(
                 "r3",
                 RulePredicate::exact(Match {
                     src_ip: AddrCond::prefixes(&["10.0.0.1/32"]),
                     ..Match::any()
                 }),
                 true,
-                Vec::new(),
             ),
         ];
         let parts = evaluate(&rules, &false, &input, &|_| Tri::True);
