@@ -821,7 +821,24 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
         &x1.replace(line, &format!("{line} rsim test-line 1\n")),
     );
     assert_eq!(s.coverage["x1"].unhandled[path], (1, 1));
-    let steps = steps(s, "x1", "TenGigE0/0/0/2", "203.0.113.130");
+    let t = s.builder.build().expect("the twin builds");
+    let h = Header::request(ip("198.51.100.200"), ip("203.0.113.130"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(22);
+    let q = Query::path(&t, &h)
+        .with_ingress("x1", "TenGigE0/0/0/2")
+        .without_reply();
+    let a: Answer = Executor::new(&t).run(&q).expect("the query runs");
+    assert!(
+        matches!(a.verdict(), Some(rsim_core::Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+    let steps: Vec<String> = a.branches()[0]
+        .steps
+        .iter()
+        .map(|s| s.reason.detail.clone())
+        .collect();
     assert!(
         steps
             .iter()

@@ -413,7 +413,8 @@ struct EndAs {
 ///   is up.
 /// - A peer outside the twin on a connected route of the base and on
 ///   another route in the scenario is unknown.
-/// - A VRF with a view in only one of the 2 is unknown.
+/// - A VRF with a view in only one of the 2 is unknown. A VRF with no view
+///   is unknown, and up for a session of the base.
 /// - Each other peer is up.
 fn transport(
     base: Option<&IgpTable>,
@@ -424,7 +425,7 @@ fn transport(
 ) -> Transport {
     let (base, now) = match (base, now) {
         (Some(b), Some(n)) => (b, n),
-        (None, None) => return Transport::Up,
+        (None, None) if was_up => return Transport::Up,
         _ => return Transport::Unknown("no computed route table of the VRF".to_string()),
     };
     if now.no_route(peer) {
@@ -1836,6 +1837,47 @@ mod tests {
 
     fn unknown(r: Resolution) -> bool {
         matches!(r, Resolution::Unknown(_))
+    }
+
+    #[test]
+    fn a_session_that_the_base_does_not_have_needs_a_known_route_of_its_peer() {
+        // 198.51.100.9 has no route, and the OSPF route of 192.0.2.9 has no
+        // metric.
+        let t = || {
+            view(
+                vec![
+                    connected("192.0.2.0/30", "eth1"),
+                    ospf("192.0.2.9/32", "192.0.2.2"),
+                ],
+                &[],
+                &[],
+            )
+        };
+        let (base, now) = (t(), t());
+        let state =
+            |peer: &str, was_up: bool| transport(Some(&base), Some(&now), ip(peer), false, was_up);
+        assert_eq!(state("198.51.100.9", true), Transport::Up);
+        assert_eq!(state("198.51.100.9", false), Transport::Down);
+        assert_eq!(state("192.0.2.9", true), Transport::Up);
+        assert_eq!(
+            state("192.0.2.9", false),
+            Transport::Unknown("no OSPF metric of route 192.0.2.9/32".into())
+        );
+        assert_eq!(state("192.0.2.2", false), Transport::Up);
+        // A VRF with no route table.
+        let none = "no computed route table of the VRF";
+        assert_eq!(
+            transport(None, None, ip("192.0.2.2"), false, true),
+            Transport::Up
+        );
+        assert_eq!(
+            transport(None, None, ip("192.0.2.2"), false, false),
+            Transport::Unknown(none.into())
+        );
+        assert_eq!(
+            transport(None, Some(&now), ip("192.0.2.2"), false, true),
+            Transport::Unknown(none.into())
+        );
     }
 
     #[test]

@@ -1164,12 +1164,18 @@ fn an_unhandled_stanza_of_a_replaced_vyos_config_is_in_the_coverage() {
         .filter(|k| !base.coverage["r1"].unhandled.contains_key(*k))
         .collect();
     assert_eq!(new, ["firewall/ipv4/name/*/rule/*/rsim-test"]);
-    let steps = router_steps(&run(
+    let a = run(
         &e.builder.build().expect("the twin builds"),
         "192.0.2.70",
         "192.0.2.50",
         22,
-    ));
+    );
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+    let steps = router_steps(&a);
     let last = steps.last().unwrap();
     assert!(
         last.starts_with(
