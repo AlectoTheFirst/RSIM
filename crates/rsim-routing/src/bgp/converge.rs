@@ -405,10 +405,32 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
 /// cycle and the states of the cycle.
 type PartCycle = Option<(usize, Vec<Vec<BestPath>>)>;
 
+/// For each variable `w`, the sorted unique variables `v` whose candidates read
+/// `w`.
+fn readers_graph(g: &Group<'_, '_>) -> Vec<Vec<usize>> {
+    let n = g.vars.len();
+    let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for v in 0..n {
+        for w in dependencies(g, v) {
+            readers[w].push(v);
+        }
+    }
+    for rs in &mut readers {
+        rs.sort_unstable();
+        rs.dedup();
+    }
+    readers
+}
+
+fn has_local_source(g: &Group<'_, '_>, v: usize) -> bool {
+    g.network[v].is_some() || !g.redistributed[v].is_empty() || !g.seeds[v].is_empty()
+}
+
 fn forward(
     g: &Group<'_, '_>,
     gi: usize,
     parts: &[Vec<usize>],
+    readers: &[Vec<usize>],
     events: &mut Vec<Event>,
 ) -> (Vec<PartCycle>, usize) {
     let n = g.vars.len();
@@ -416,7 +438,7 @@ fn forward(
         return (Vec::new(), 0);
     }
     if parts.len() == 1 {
-        let (cycle, rounds) = forward_full(g, gi, events);
+        let (cycle, rounds) = forward_full(g, gi, readers, events);
         return (vec![cycle], rounds);
     }
     let mut max_rounds = 0usize;
@@ -428,7 +450,25 @@ fn forward(
         for (idx, &v) in part.iter().enumerate() {
             pos_of[v] = idx;
         }
-        let step_part = |s: &[BestPath]| -> Vec<BestPath> {
+        let step_part =
+            |s: &[BestPath], dirty: &[usize]| -> (Vec<BestPath>, Vec<usize>, Vec<usize>) {
+                let get = |w: usize| Some(s[pos_of[w]].clone());
+                let mut next = s.to_vec();
+                let mut changed = Vec::new();
+                let mut next_dirty = BTreeSet::new();
+                for &v in dirty {
+                    let idx = pos_of[v];
+                    let cands = g.candidates(v, &get).expect("component is closed");
+                    let pick = g.choose(v, &cands).pick();
+                    if pick != next[idx] {
+                        next[idx] = pick;
+                        changed.push(v);
+                        next_dirty.extend(readers[v].iter().copied());
+                    }
+                }
+                (next, changed, next_dirty.into_iter().collect())
+            };
+        let step_part_full = |s: &[BestPath]| -> Vec<BestPath> {
             let get = |w: usize| Some(s[pos_of[w]].clone());
             part.iter()
                 .map(|&v| {
@@ -438,42 +478,51 @@ fn forward(
                 .collect()
         };
         let x0 = vec![BestPath::None; m];
+        let init_dirty: Vec<usize> = part
+            .iter()
+            .copied()
+            .filter(|&v| has_local_source(g, v))
+            .collect();
         let mut rounds = 0usize;
-        let mut step = |s: &[BestPath]| {
-            let next = step_part(s);
+        let mut step = |s: &[BestPath], dirty: &[usize]| {
+            let (next, changed, next_dirty) = step_part(s, dirty);
             rounds += 1;
             let entry = round_changed.entry(rounds).or_default();
-            for (idx, &v) in part.iter().enumerate() {
-                if s[idx] != next[idx] {
-                    entry.insert(route_at(g, v));
-                }
+            for &v in &changed {
+                entry.insert(route_at(g, v));
             }
-            next
+            (next, changed.is_empty(), next_dirty)
         };
         let mut power = 1usize;
         let mut lam = 1usize;
         let mut tortoise = x0.clone();
-        let mut hare = step(&x0);
-        while tortoise != hare {
+        let (mut hare, mut same, mut dirty) = step(&x0, &init_dirty);
+        while !same && tortoise != hare {
             if power == lam {
                 tortoise = hare.clone();
                 power *= 2;
                 lam = 0;
             }
-            hare = step(&hare);
+            let (next_hare, is_same, next_dirty) = step(&hare, &dirty);
+            hare = next_hare;
+            same = is_same;
+            dirty = next_dirty;
             lam += 1;
+        }
+        if same {
+            lam = 1;
         }
         max_rounds = max_rounds.max(rounds);
         if lam > 1 {
             let mut t = x0.clone();
             let mut h = x0;
             for _ in 0..lam {
-                h = step_part(&h);
+                h = step_part_full(&h);
             }
             let mut mu = 0usize;
             while t != h {
-                t = step_part(&t);
-                h = step_part(&h);
+                t = step_part_full(&t);
+                h = step_part_full(&h);
                 mu += 1;
             }
             let mut states = Vec::with_capacity(lam);
@@ -483,7 +532,7 @@ fn forward(
                     full[v] = t[idx].clone();
                 }
                 states.push(full);
-                t = step_part(&t);
+                t = step_part_full(&t);
             }
             cycles[pi] = Some((mu, states));
         }
@@ -498,38 +547,56 @@ fn forward(
     (cycles, max_rounds)
 }
 
-fn forward_full(g: &Group<'_, '_>, gi: usize, events: &mut Vec<Event>) -> (PartCycle, usize) {
+fn forward_full(
+    g: &Group<'_, '_>,
+    gi: usize,
+    readers: &[Vec<usize>],
+    events: &mut Vec<Event>,
+) -> (PartCycle, usize) {
     let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
+    let init_dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
     let mut rounds = 0;
-    let mut step = |s: &[BestPath], events: &mut Vec<Event>| {
-        let next = g.round(s);
+    let mut step = |s: &[BestPath], dirty: &[usize], events: &mut Vec<Event>| {
+        let get = |w: usize| Some(s[w].clone());
+        let mut next = s.to_vec();
+        let mut changed = Vec::new();
+        let mut next_dirty = BTreeSet::new();
+        for &v in dirty {
+            let cands = g.candidates(v, &get).expect("a full state");
+            let pick = g.choose(v, &cands).pick();
+            if pick != next[v] {
+                next[v] = pick;
+                changed.push(v);
+                next_dirty.extend(readers[v].iter().copied());
+            }
+        }
         rounds += 1;
-        let changed = (0..n)
-            .filter(|&v| s[v] != next[v])
-            .map(|v| route_at(g, v))
-            .collect();
+        let same = changed.is_empty();
         events.push(Event::Round {
             group: gi,
             round: rounds,
-            changed,
+            changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
         });
-        next
+        (next, same, next_dirty.into_iter().collect::<Vec<usize>>())
     };
     let mut power = 1usize;
     let mut lam = 1usize;
     let mut tortoise = x0.clone();
-    let mut hare = step(&x0, events);
-    while tortoise != hare {
+    let (mut hare, mut same, mut dirty) = step(&x0, &init_dirty, events);
+    while !same && tortoise != hare {
         if power == lam {
             tortoise = hare.clone();
             power *= 2;
             lam = 0;
         }
-        hare = step(&hare, events);
+        let (next_hare, is_same, next_dirty) = step(&hare, &dirty, events);
+        hare = next_hare;
+        same = is_same;
+        dirty = next_dirty;
         lam += 1;
     }
-    if lam == 1 {
+    if same || lam == 1 {
         return (None, rounds);
     }
     let mut t = x0.clone();
@@ -729,25 +796,38 @@ fn possible(
 /// The possible best paths of each variable: `BestPath::None` and each
 /// possible candidate, from a closure over the possible candidates of the
 /// other variables.
-fn domains(g: &Group<'_, '_>) -> Vec<BTreeSet<BestPath>> {
+fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>> {
     let n = g.vars.len();
     let none = vec![None; n];
     let mut dom: Vec<BTreeSet<BestPath>> = vec![BTreeSet::from([BestPath::None]); n];
-    loop {
-        let mut changed = false;
-        for v in 0..n {
-            for (_, c) in possible(g, v, &dom, &none) {
-                let b = match c.offer {
-                    Ok(p) => BestPath::Path(p),
-                    Err(u) => BestPath::Unknown(u),
-                };
-                changed |= dom[v].insert(b);
-            }
-        }
-        if !changed {
-            return dom;
+    let mut queue = std::collections::VecDeque::new();
+    let mut in_queue = vec![false; n];
+    for v in 0..n {
+        if has_local_source(g, v) {
+            in_queue[v] = true;
+            queue.push_back(v);
         }
     }
+    while let Some(v) = queue.pop_front() {
+        in_queue[v] = false;
+        let mut grew = false;
+        for (_, c) in possible(g, v, &dom, &none) {
+            let b = match c.offer {
+                Ok(p) => BestPath::Path(p),
+                Err(u) => BestPath::Unknown(u),
+            };
+            grew |= dom[v].insert(b);
+        }
+        if grew {
+            for &r in &readers[v] {
+                if !in_queue[r] {
+                    in_queue[r] = true;
+                    queue.push_back(r);
+                }
+            }
+        }
+    }
+    dom
 }
 
 /// `Ok` if the uniqueness check applies to the variables `part` of the
@@ -948,52 +1028,60 @@ fn greedy(
     g: &Group<'_, '_>,
     dom: &[BTreeSet<BestPath>],
     part: &[usize],
+    readers: &[Vec<usize>],
     fixed: &mut [Option<BestPath>],
 ) -> Option<Vec<WheelSpoke>> {
+    let m = part.len();
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
-    let mut blocks: Vec<Option<(usize, BgpPath)>> = vec![None; part.len()];
-    loop {
-        let mut progress = false;
-        for (idx, &v) in part.iter().enumerate() {
-            if fixed[v].is_some() {
-                continue;
-            }
-            blocks[idx] = None;
-            let all = possible(g, v, dom, fixed);
-            let definite: Vec<Cand> = all
-                .iter()
-                .filter(|(d, _)| d.is_none())
-                .map(|(_, c)| c.clone())
-                .collect();
-            if all.iter().any(|(_, c)| c.offer.is_err()) {
-                continue;
-            }
-            let base = g.choose(v, &definite);
-            if matches!(base, Choice::Tie(_) | Choice::Unknown(_)) {
-                continue;
-            }
-            let block = all.iter().find_map(|(d, c)| {
-                let d = (*d)?;
-                let mut with = definite.clone();
-                with.push(c.clone());
-                let changed = match (g.choose(v, &with), &base) {
-                    (Choice::Best(_, a), Choice::Best(_, b)) => a != *b,
-                    (Choice::None, Choice::None) => false,
-                    _ => true,
-                };
-                changed.then(|| (d, c.offer.clone().expect("a path")))
-            });
-            match block {
-                Some(b) => blocks[idx] = Some(b),
-                None => {
-                    fixed[v] = Some(base.pick());
-                    progress = true;
+    let mut blocks: Vec<Option<(usize, BgpPath)>> = vec![None; m];
+    let mut queue: std::collections::VecDeque<usize> = (0..m).collect();
+    let mut in_queue = vec![true; m];
+    while let Some(idx) = queue.pop_front() {
+        in_queue[idx] = false;
+        let v = part[idx];
+        if fixed[v].is_some() {
+            continue;
+        }
+        blocks[idx] = None;
+        let all = possible(g, v, dom, fixed);
+        let definite: Vec<Cand> = all
+            .iter()
+            .filter(|(d, _)| d.is_none())
+            .map(|(_, c)| c.clone())
+            .collect();
+        if all.iter().any(|(_, c)| c.offer.is_err()) {
+            continue;
+        }
+        let base = g.choose(v, &definite);
+        if matches!(base, Choice::Tie(_) | Choice::Unknown(_)) {
+            continue;
+        }
+        let block = all.iter().find_map(|(d, c)| {
+            let d = (*d)?;
+            let mut with = definite.clone();
+            with.push(c.clone());
+            let changed = match (g.choose(v, &with), &base) {
+                (Choice::Best(_, a), Choice::Best(_, b)) => a != *b,
+                (Choice::None, Choice::None) => false,
+                _ => true,
+            };
+            changed.then(|| (d, c.offer.clone().expect("a path")))
+        });
+        match block {
+            Some(b) => blocks[idx] = Some(b),
+            None => {
+                fixed[v] = Some(base.pick());
+                for &r in &readers[v] {
+                    if let Some(&r_idx) = pos_of.get(&r)
+                        && fixed[r].is_none()
+                        && !in_queue[r_idx]
+                    {
+                        in_queue[r_idx] = true;
+                        queue.push_back(r_idx);
+                    }
                 }
             }
-        }
-        if !progress {
-            break;
         }
     }
     for &start in part {
@@ -1683,8 +1771,9 @@ fn run_group(
     let g = Group::new(net, keys);
     let n = g.vars.len();
     let parts = components(&g, &vec![None; n]);
-    let (cycles, rounds) = forward(&g, gi, &parts, events);
-    let dom = domains(&g);
+    let readers = readers_graph(&g);
+    let (cycles, rounds) = forward(&g, gi, &parts, &readers, events);
+    let dom = domains(&g, &readers);
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
     // applies.
@@ -1708,6 +1797,13 @@ fn run_group(
         });
         if !checked {
             let e = searched.last_mut().expect("just pushed");
+            if !part
+                .iter()
+                .any(|&v| g.net.observed.contains_key(&g.vars[v]))
+            {
+                e.unconfirmed = Some("no variable has a collected selection".to_string());
+                continue;
+            }
             let check = collected_pass(&g, part)
                 .and_then(|state| confirmed(&g, part, &state).map(|()| state));
             match check {
@@ -1721,7 +1817,7 @@ fn run_group(
             }
             continue;
         }
-        let w = greedy(&g, &dom, part, &mut fixed);
+        let w = greedy(&g, &dom, part, &readers, &mut fixed);
         if wheel.is_none() {
             wheel = w;
         }
