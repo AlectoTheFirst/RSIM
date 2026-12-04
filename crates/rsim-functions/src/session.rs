@@ -48,7 +48,7 @@ impl Default for StateActions {
 /// it again. The action of the state established then applies to the
 /// matched packets. Packets with no match are new; their flow key is kept in
 /// the context for the commit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionLookup {
     pub meta: Meta,
     pub next: FunctionId,
@@ -56,6 +56,9 @@ pub struct SessionLookup {
 }
 
 impl NetFunction for SessionLookup {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -201,7 +204,7 @@ impl NetFunction for SessionLookup {
 }
 
 /// Creates the session of new packets, with the NAT binding of the device.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionCommit {
     pub meta: Meta,
     pub next: FunctionId,
@@ -212,6 +215,9 @@ pub struct SessionCommit {
 }
 
 impl NetFunction for SessionCommit {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -297,7 +303,7 @@ impl NetFunction for SessionCommit {
 
 /// Sends the packets of a session to `established` and the other packets
 /// to `next`, for example past the rules of a stateful firewall.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionBypass {
     pub meta: Meta,
     /// The function of the packets of a session.
@@ -306,6 +312,9 @@ pub struct SessionBypass {
 }
 
 impl NetFunction for SessionBypass {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {

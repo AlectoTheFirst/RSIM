@@ -13,7 +13,11 @@ use rsim_core::{TriePrefixTable, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_functions::{HostMac, HostResolution, Meta};
 use rsim_ingest::collected::Collected;
-use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
+use rsim_ingest::estate::{Estate, Input, assemble};
+
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::links::{PortVlans, Summary};
 use rsim_ingest::route_tables::RouteTables;
 use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};

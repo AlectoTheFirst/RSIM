@@ -43,7 +43,7 @@ const NONE: u32 = u32::MAX;
 
 /// A node of the trie. Its key is the first `len` bits of the prefix of the
 /// entry `rep`, which is an entry at or below the node.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Node {
     child: [u32; 2],
     value: u32,
@@ -56,7 +56,7 @@ struct Node {
 /// where a prefix ends, so the trie has at most 2 nodes for each entry
 /// besides the roots. The structure has no hashing, so its behaviour is
 /// deterministic.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TriePrefixTable<V> {
     nodes: Vec<Node>,
     values: Vec<(Prefix, V)>,

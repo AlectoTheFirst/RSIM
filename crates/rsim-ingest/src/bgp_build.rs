@@ -401,18 +401,33 @@ pub struct RouteEdit {
     pub span: SourceSpan,
 }
 
-/// What one BGP calculation reads other than the collected selection.
-#[derive(Clone, Debug, PartialEq)]
+/// What one BGP calculation reads, with its result.
+#[derive(Clone, Debug)]
 pub struct Read {
     /// The input with no collected selection.
     pub input: BgpInput,
     pub igp: BTreeMap<(String, String), IgpTable>,
+    /// The collected selection and the result of the calculation. `None`
+    /// for a pass that does not keep them.
+    pub result: Option<Computed>,
+}
+
+/// The collected selection of a BGP calculation and its result.
+#[derive(Clone, Debug)]
+pub struct Computed {
+    pub observed: Vec<rsim_routing::bgp::Observed>,
+    pub result: Option<Result<BgpResult, String>>,
 }
 
 impl BgpBuild {
-    /// What the calculation reads other than the collected selection.
-    pub fn read(&self) -> Read {
+    /// What the calculation reads other than the collected selection. With
+    /// `result`, also the collected selection and the result.
+    pub fn read(&self, result: bool) -> Read {
         Read {
+            result: result.then(|| Computed {
+                observed: self.input.observed.clone(),
+                result: self.result.clone(),
+            }),
             input: BgpInput {
                 processes: self.input.processes.clone(),
                 sessions: self.input.sessions.clone(),
@@ -432,6 +447,9 @@ pub struct Scenario<'a> {
     pub base: Option<&'a BgpBuild>,
     /// The position of the calculation in the pass, from 0.
     pub call: usize,
+    /// True if a calculation takes the result of the calculation of the
+    /// base at the same position when the 2 read the same input.
+    pub reuse: bool,
     /// The addresses of the interfaces of each device that the scenario
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
@@ -1706,6 +1724,7 @@ pub fn build(
     };
     // A calculation of a scenario takes the collected selection only when
     // it reads what the calculation of the base at the same position reads.
+    let mut held = None;
     if let Some(sc) = scenario {
         let base = sc.base.and_then(|b| b.reads.get(sc.call));
         let same = base.is_some_and(|r| {
@@ -1717,11 +1736,19 @@ pub fn build(
         });
         if !same {
             input.observed.clear();
+        } else if sc.reuse {
+            held = base
+                .and_then(|r| r.result.as_ref())
+                .filter(|c| c.observed == input.observed)
+                .map(|c| c.result.clone());
         }
     }
-    let result = (!input.processes.is_empty()).then(|| {
-        rsim_routing::bgp::compute(&input, &Igp { tables: &igp }).map_err(|e| e.to_string())
-    });
+    let result = match held {
+        Some(result) => result,
+        None => (!input.processes.is_empty()).then(|| {
+            rsim_routing::bgp::compute(&input, &Igp { tables: &igp }).map_err(|e| e.to_string())
+        }),
+    };
     let mut vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>> = BTreeMap::new();
     if let Some(Ok(r)) = &result {
         for ((d, v), cands) in overlay_candidates(r, &input.processes) {

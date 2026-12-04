@@ -10,7 +10,11 @@ use rsim_core::{
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::State;
 use rsim_ingest::collected::{AddressRow, Collected, LinkRow, RouteRow, SpeedRow, row_span};
-use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
+use rsim_ingest::estate::{Estate, Input, assemble};
+
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};
 
 const VYOS: &[u8] = include_bytes!("fixtures/vyos/r1-config.json");

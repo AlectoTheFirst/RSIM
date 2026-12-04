@@ -102,7 +102,7 @@ impl OverlayTunnel {
 /// overlay. The device sends a flow on one or more of the tunnels that are
 /// up, and the selection is not collected, so each such tunnel is a
 /// candidate. A steering rule keeps only the tunnels of its local links.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OverlaySelect {
     pub meta: Meta,
     /// The far edge or gateway of the tunnels.
@@ -236,6 +236,9 @@ impl OverlaySelect {
 }
 
 impl NetFunction for OverlaySelect {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -356,7 +359,7 @@ impl NetFunction for OverlaySelect {
 /// Puts the packets of a segment into the VCMP tunnel of one pair of WAN
 /// links. The encapsulated packets leave on the WAN interface of the local
 /// link, in the VRF of the underlay.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VcmpEncap {
     pub meta: Meta,
     /// The address of the local WAN link.
@@ -402,6 +405,9 @@ impl VcmpEncap {
 }
 
 impl NetFunction for VcmpEncap {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     vcmp_methods!(FunctionKind::Encapsulation);
     fn requires(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Vrf]
@@ -493,7 +499,7 @@ impl NetFunction for VcmpEncap {
 /// Takes the VCMP packets to a WAN link of the device out of the tunnel.
 /// The segment selects the VRF. Packets with no VCMP encapsulation are for
 /// the device itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VcmpDecap {
     pub meta: Meta,
     /// The VRF and the next function of each segment.
@@ -504,6 +510,9 @@ pub struct VcmpDecap {
 }
 
 impl NetFunction for VcmpDecap {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     vcmp_methods!(FunctionKind::Decapsulation);
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
@@ -619,12 +628,15 @@ impl NetFunction for VcmpDecap {
 /// the internet or the private network of a carrier. Each branch to an
 /// egress interface has the assumption that the network carries the VCMP
 /// packets between the ingress and the egress interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransportLookup {
     pub lookup: RouteLookup,
 }
 
 impl NetFunction for TransportLookup {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         self.lookup.id()
     }

@@ -148,7 +148,7 @@ pub struct HostMac {
 /// MAC from the source address and the destination MAC from the destination
 /// address: the MAC of a host on a local network, or else the MAC of the
 /// gateway. The frame leaves the host without a tag.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostResolution {
     pub meta: Meta,
     /// The attachment point, for example `port/15` or `wlan/office`.
@@ -179,6 +179,9 @@ impl HostResolution {
 }
 
 impl NetFunction for HostResolution {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -321,7 +324,7 @@ impl NetFunction for HostResolution {
 /// The attachment point of a host whose place is not known, for example a
 /// client of the controller whose network is not the network of its port.
 /// Each packet from the host is unknown.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Unplaced {
     pub meta: Meta,
     /// The attachment point, for example `unplaced/h1-005351`.
@@ -331,6 +334,9 @@ pub struct Unplaced {
 }
 
 impl NetFunction for Unplaced {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::Ingress);
 
     fn ingress_interface(&self) -> Option<&InterfaceId> {
@@ -370,7 +376,7 @@ impl NetFunction for Unplaced {
 
 /// A frame enters a switch port. It sets the ingress port and the bridge
 /// domain from the tag of the frame.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PortIngress {
     pub meta: Meta,
     pub port: PortId,
@@ -382,6 +388,9 @@ pub struct PortIngress {
 }
 
 impl NetFunction for PortIngress {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::PortIngress);
 
     fn enters_device(&self) -> bool {
@@ -472,7 +481,7 @@ impl NetFunction for PortIngress {
 }
 
 /// A wireless client joins the bridge domain of its SSID.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WirelessAttachment {
     pub meta: Meta,
     /// The SSID as a port, for example `wlan/office`.
@@ -482,6 +491,9 @@ pub struct WirelessAttachment {
 }
 
 impl NetFunction for WirelessAttachment {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::WirelessAttachment);
 
     fn enters_device(&self) -> bool {
@@ -532,7 +544,7 @@ pub struct MacEntry {
 /// unknown MAC goes to the flood. A frame to its own ingress port is
 /// dropped, except on a hairpin port such as an SSID, where the clients
 /// share one port.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MacLookup {
     pub meta: Meta,
     pub tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>,
@@ -547,6 +559,9 @@ pub struct MacLookup {
 }
 
 impl NetFunction for MacLookup {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::MacLookup);
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
@@ -682,7 +697,7 @@ impl NetFunction for MacLookup {
 
 /// Sends one copy of the frames to each forwarding port of the bridge
 /// domain, except the ingress port.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Flood {
     pub meta: Meta,
     /// The forwarding ports of each bridge domain with their egress
@@ -691,6 +706,9 @@ pub struct Flood {
 }
 
 impl NetFunction for Flood {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::Flood);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -793,7 +811,7 @@ pub struct PortPeer {
 /// A port with more than one peer, for example a port channel to 2 switches,
 /// is a forwarding choice: one alternative for each peer, in the order of
 /// the target.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PortEgress {
     pub meta: Meta,
     pub port: PortId,
@@ -807,6 +825,9 @@ pub struct PortEgress {
 }
 
 impl NetFunction for PortEgress {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -972,7 +993,7 @@ impl NetFunction for PortEgress {
 
 /// The router side of a link to a switch. A frame to a MAC of the router
 /// goes to the ingress of the router interface of its tag.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Layer3HandOff {
     pub meta: Meta,
     /// The MACs of the router on the link.
@@ -984,6 +1005,9 @@ pub struct Layer3HandOff {
 }
 
 impl NetFunction for Layer3HandOff {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }

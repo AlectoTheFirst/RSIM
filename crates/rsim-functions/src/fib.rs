@@ -28,14 +28,14 @@ const NONE: u32 = u32::MAX;
 
 /// The provenance of a route: an interned file and a line range. A route
 /// with more spans keeps the others in a side map.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     file: u32,
     first: u32,
     last: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Entry {
     group: u32,
     span: Span,
@@ -45,7 +45,7 @@ struct Entry {
 
 /// The summary of a trie node: the number of entries in its subtree and
 /// the group of each of them, if they all have one group.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Summary {
     count: u32,
     uniform: u32,
@@ -63,6 +63,20 @@ pub struct Fib {
     file_ids: BTreeMap<Arc<str>, u32>,
     extra_spans: BTreeMap<u32, Vec<SourceSpan>>,
     summary: OnceLock<Vec<Summary>>,
+}
+
+impl PartialEq for Fib {
+    /// The equality of the routes and of their order of insertion. The
+    /// summary is not compared.
+    fn eq(&self, other: &Self) -> bool {
+        self.trie == other.trie
+            && self.entries == other.entries
+            && self.groups == other.groups
+            && self.group_ids == other.group_ids
+            && self.files == other.files
+            && self.file_ids == other.file_ids
+            && self.extra_spans == other.extra_spans
+    }
 }
 
 impl Clone for Fib {

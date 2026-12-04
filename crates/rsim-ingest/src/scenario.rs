@@ -78,7 +78,7 @@ pub enum Pass {
 #[derive(Clone, Debug, Default)]
 pub struct DeviceScenario {
     /// The tables of the base of each VRF with a guard.
-    pub base: BTreeMap<String, BaseVrf>,
+    pub base: std::sync::Arc<BTreeMap<String, BaseVrf>>,
     /// The interfaces of the device that a layer takes down.
     pub down: BTreeSet<String>,
     /// The interfaces of `down` that a layer on a sub-interface of another

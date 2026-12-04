@@ -295,6 +295,7 @@ fn main() {
             source: None,
             previews: Vec::new(),
             control: Default::default(),
+            scenario_base: Default::default(),
         };
         let page = Selection {
             limit: Some(100),

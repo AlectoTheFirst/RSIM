@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan};
-use rsim_engine::TwinBuilder;
+use rsim_engine::{Functions, Twin, TwinBuilder};
 use rsim_store::{Format, Hash, Snapshot, Store, StoreError};
 use serde_json::Value;
 
@@ -73,7 +73,7 @@ pub struct Estate {
     pub previews: Vec<Preview>,
     /// The tables of each VRF with a guard of each device, in the base of a
     /// scenario; empty for a snapshot twin.
-    pub base: BTreeMap<String, BTreeMap<String, BaseVrf>>,
+    pub base: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
     /// The BGP calculation of the VyOS routers, the NX-OS switches and the
     /// IOS-XR and IOS-XE devices with its input and the convergence result
     /// of each prefix group. `None` for a twin with no such device.
@@ -133,7 +133,26 @@ struct BgpCalls<'a> {
     scenario: Option<crate::bgp_build::Scenario<'a>>,
     /// True if the pass keeps what each calculation reads.
     keep: bool,
+    /// True if the pass also keeps the collected selection and the result
+    /// of each calculation.
+    results: bool,
     reads: Vec<crate::bgp_build::Read>,
+}
+
+/// What a pass takes from the base of a scenario, and what it keeps for
+/// the passes of later scenarios.
+#[derive(Clone, Default)]
+struct Reuse {
+    /// The functions of the twin of the base. A function of the pass with
+    /// the identifier and the content of one of them gives place to it.
+    share: Option<std::sync::Arc<Functions>>,
+    /// True if a BGP calculation of the pass takes the result of the
+    /// calculation of the base at the same position when the 2 read the
+    /// same input.
+    bgp: bool,
+    /// True if the pass keeps the collected selection and the result of
+    /// each BGP calculation.
+    keep: bool,
 }
 
 impl BgpCalls<'_> {
@@ -149,7 +168,7 @@ impl BgpCalls<'_> {
             s.call += 1;
         }
         if self.keep {
-            self.reads.push(built.read());
+            self.reads.push(built.read(self.results));
         }
         built
     }
@@ -200,7 +219,7 @@ struct ScenarioPlan {
     checked: Option<(SourceSpan, Vec<crate::session_check::OspfPort>)>,
     routes: Vec<crate::bgp_build::RouteEdit>,
     /// The BGP calculation of the base.
-    base_bgp: Option<crate::bgp_build::BgpBuild>,
+    base_bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
 }
 
 impl Plan {
@@ -593,14 +612,7 @@ pub fn build_scenario_as(
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
     let (inputs, skipped, sessions) = read(store, snap)?;
-    let hashes: SectionHashes = snap
-        .devices
-        .iter()
-        .filter_map(|(d, m)| {
-            let blob = m.section(CONFIG).and_then(|s| s.blob)?;
-            Some(((d.clone(), CONFIG.to_string()), blob.to_string()))
-        })
-        .collect();
+    let hashes = section_hashes(snap);
     let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
         .map_err(ScenarioError::Layer)?;
     e.facts = facts::of_snapshot(store, snap)?;
@@ -655,7 +667,14 @@ pub fn assemble(inputs: Vec<Input>) -> Estate {
 /// NX-OS switch, each IOS-XR router, each IOS-XE device and each VeloCloud
 /// edge is lowered with its links.
 pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSections>) -> Estate {
-    assemble_pass(inputs, sessions, Plan::Snapshot, &Patches::new()).0
+    assemble_pass(
+        inputs,
+        sessions,
+        Plan::Snapshot,
+        &Patches::new(),
+        Reuse::default(),
+    )
+    .0
 }
 
 /// Builds the twin of a scenario on the inputs with the BGP session
@@ -700,6 +719,19 @@ pub fn assemble_scenario_as(
     layers: &[Layer],
     labels: &[String],
 ) -> Result<Estate, Refused> {
+    assemble_on(inputs, sessions, hashes, layers, labels, None)
+}
+
+/// [`assemble_scenario_as`] on the base `held` with the twin of the base,
+/// or on a base that it builds.
+fn assemble_on(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    labels: &[String],
+    held: Option<(&Base, &Twin)>,
+) -> Result<Estate, Refused> {
     let unique: BTreeSet<&String> = labels.iter().collect();
     if labels.len() != layers.len() || unique.len() != labels.len() {
         return Err(Refused {
@@ -708,10 +740,132 @@ pub fn assemble_scenario_as(
         });
     }
     let at = std::cell::Cell::new(None);
-    assemble_layers(inputs, sessions, hashes, layers, labels, &at).map_err(|text| Refused {
+    assemble_layers(inputs, sessions, hashes, layers, labels, &at, held).map_err(|text| Refused {
         layer: at.get(),
         text,
     })
+}
+
+/// The base of the scenarios of a snapshot: the base pass with no
+/// function.
+pub struct Base {
+    /// The cycle of the snapshot of a base of a store.
+    cycle: Option<u64>,
+    parts: BaseParts,
+    facts: BTreeMap<String, DeviceFacts>,
+}
+
+/// The base pass of a scenario with its BGP calculation.
+struct BaseParts {
+    /// The pass with no function and no BGP calculation.
+    estate: Estate,
+    bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
+}
+
+impl BaseParts {
+    /// The parts of a base pass, and its functions.
+    fn of(mut estate: Estate) -> (BaseParts, TwinBuilder) {
+        let builder = std::mem::take(&mut estate.builder);
+        let bgp = estate.bgp_routing.take().map(std::sync::Arc::new);
+        (BaseParts { estate, bgp }, builder)
+    }
+}
+
+/// Builds the base of the scenarios of a snapshot. `twin` is the twin of
+/// [`build`] on the snapshot.
+pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
+    let (inputs, _, sessions) = read(store, snap)?;
+    let mut base = assemble_base(inputs, &sessions, twin);
+    base.cycle = Some(snap.manifest.cycle);
+    base.facts = facts::of_snapshot(store, snap)?;
+    Ok(base)
+}
+
+/// Builds the base of the scenarios of the inputs. `twin` is the twin of
+/// [`assemble_with`] on the inputs.
+pub fn assemble_base(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    twin: &Twin,
+) -> Base {
+    let reuse = Reuse {
+        share: Some(twin.shared_functions()),
+        bgp: false,
+        keep: true,
+    };
+    let (estate, _) = assemble_pass(inputs, sessions, Plan::Base, &Patches::new(), reuse);
+    Base {
+        cycle: None,
+        parts: BaseParts::of(estate).0,
+        facts: BTreeMap::new(),
+    }
+}
+
+/// [`build_scenario_as`] on the base `base` of the snapshot, which
+/// [`base`] gives with the twin `twin`. The twin has the functions of
+/// `twin` in place of its functions with the same identifier and content.
+/// With no labels, the labels are the positions of the layers from 1.
+pub fn build_scenario_on(
+    base: &Base,
+    twin: &Twin,
+    store: &Store,
+    snap: &Snapshot,
+    layers: &[Layer],
+    labels: Option<&[String]>,
+) -> Result<Estate, ScenarioError> {
+    let positions = positions(layers);
+    let labels = labels.unwrap_or(&positions);
+    if base.cycle != Some(snap.manifest.cycle) {
+        return Err(ScenarioError::Layer(Refused {
+            layer: None,
+            text: "the base is of another snapshot".into(),
+        }));
+    }
+    let (inputs, skipped, sessions) = read(store, snap)?;
+    let hashes = section_hashes(snap);
+    let held = Some((base, twin));
+    let mut e = assemble_on(inputs, &sessions, &hashes, layers, labels, held)
+        .map_err(ScenarioError::Layer)?;
+    e.facts = base.facts.clone();
+    for s in skipped {
+        e.notes.entry("estate".into()).or_default().push(s);
+    }
+    Ok(e)
+}
+
+/// [`assemble_scenario`] on the base `base` of the inputs, which
+/// [`assemble_base`] gives with the twin `twin`. The twin has the functions
+/// of `twin` in place of its functions with the same identifier and
+/// content.
+pub fn assemble_scenario_on(
+    base: &Base,
+    twin: &Twin,
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+) -> Result<Estate, String> {
+    let labels = positions(layers);
+    assemble_on(
+        inputs,
+        sessions,
+        hashes,
+        layers,
+        &labels,
+        Some((base, twin)),
+    )
+    .map_err(|r| r.text)
+}
+
+/// The hash of the config of each device in the manifest of a snapshot.
+fn section_hashes(snap: &Snapshot) -> SectionHashes {
+    snap.devices
+        .iter()
+        .filter_map(|(d, m)| {
+            let blob = m.section(CONFIG).and_then(|s| s.blob)?;
+            Some(((d.clone(), CONFIG.to_string()), blob.to_string()))
+        })
+        .collect()
 }
 
 /// The build of [`assemble_scenario_as`]. `at` holds the position of the
@@ -723,9 +877,18 @@ fn assemble_layers(
     layers: &[Layer],
     labels: &[String],
     at: &std::cell::Cell<Option<usize>>,
+    held: Option<(&Base, &Twin)>,
 ) -> Result<Estate, String> {
+    // The pass of the scenario takes the functions and the BGP results of
+    // a held base.
+    let reuse = Reuse {
+        share: held.map(|(_, twin)| twin.shared_functions()),
+        bgp: held.is_some(),
+        keep: false,
+    };
     if layers.is_empty() {
-        return Ok(assemble_with(inputs, sessions));
+        let plan = Plan::Snapshot;
+        return Ok(assemble_pass(inputs, sessions, plan, &Patches::new(), reuse).0);
     }
     for (n, l) in layers.iter().enumerate() {
         at.set(Some(n));
@@ -733,7 +896,24 @@ fn assemble_layers(
     }
     at.set(None);
     let mut inputs = inputs;
-    let (mut base, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &Patches::new());
+    let mut own = None;
+    let mut own_builder = None;
+    let parts: &BaseParts = match held {
+        Some((b, _)) => &b.parts,
+        None => {
+            let pass = assemble_pass(
+                inputs.clone(),
+                sessions,
+                Plan::Base,
+                &Patches::new(),
+                Reuse::default(),
+            );
+            let (parts, builder) = BaseParts::of(pass.0);
+            own_builder = Some(builder);
+            own.insert(parts)
+        }
+    };
+    let base = &parts.estate;
     let mut patches = Patches::new();
     let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
     let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
@@ -746,7 +926,7 @@ fn assemble_layers(
             continue;
         };
         let (device, section) = patch.target();
-        vendor_of(&base, l, device)?;
+        vendor_of(base, l, device)?;
         if section != CONFIG {
             return Err(format!(
                 "{l}: a source layer changes only the section {CONFIG}"
@@ -874,7 +1054,7 @@ fn assemble_layers(
             }
         }
     }
-    let (downs, far) = layer_downs(&base, layers, at)?;
+    let (downs, far) = layer_downs(base, layers, at)?;
     at.set(None);
     let spans: Vec<SourceSpan> = layers
         .iter()
@@ -920,7 +1100,7 @@ fn assemble_layers(
         stp,
         named,
         spans: spans.clone(),
-        base_bgp: base.bgp_routing.take(),
+        base_bgp: parts.bgp.clone(),
         ..ScenarioPlan::default()
     };
     let mut filter_notes: Vec<(String, String)> = Vec::new();
@@ -931,9 +1111,25 @@ fn assemble_layers(
                 format!("the twin {what} does not build: {}", text.join("; "))
             })
         };
-        let twin = build(std::mem::take(&mut base.builder), "of the base")?;
-        let (source, _) = assemble_pass(inputs.clone(), sessions, Plan::Base, &patches);
-        let now = build(source.builder, "with the source layers")?;
+        let own_twin;
+        let twin: &Twin = match (held, own_builder.take()) {
+            (Some((_, twin)), _) => twin,
+            (None, builder) => {
+                own_twin = build(builder.unwrap_or_default(), "of the base")?;
+                &own_twin
+            }
+        };
+        let source = assemble_pass(
+            inputs.clone(),
+            sessions,
+            Plan::Base,
+            &patches,
+            Reuse {
+                keep: false,
+                ..reuse.clone()
+            },
+        );
+        let now = build(source.0.builder, "with the source layers")?;
         let rules = |d: &str| base.vendors.get(d).and_then(|v| filter_rules(v));
         let word = |d: &str, word: &str| {
             let doc = inputs
@@ -944,7 +1140,7 @@ fn assemble_layers(
         };
         let no_tables = BTreeMap::new();
         let check = crate::session_check::Check {
-            base: &twin,
+            base: twin,
             now: &now,
             changed: &filters,
             igp: plan.base_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
@@ -1011,7 +1207,7 @@ fn assemble_layers(
                 attribute,
             }) => {
                 let key = (device.clone(), interface.clone());
-                let far = far_ends(&base, &key);
+                let far = far_ends(base, &key);
                 if far.is_empty() {
                     return Err(format!("{l}: the interface has no link in the twin"));
                 }
@@ -1044,7 +1240,7 @@ fn assemble_layers(
                         vrf,
                         neighbor,
                     } => {
-                        vendor_of(&base, l, device)?;
+                        vendor_of(base, l, device)?;
                         plan.sessions.push(crate::bgp_build::SessionEdit {
                             device: device.clone(),
                             vrf: vrf.clone(),
@@ -1057,14 +1253,14 @@ fn assemble_layers(
                     Adjacency::Ospf { device, interface } => plan.ospf.push(OspfEdit {
                         index: Some(n),
                         layer: l.summary(),
-                        ends: ospf_ends(&base, l, device, interface)?,
+                        ends: ospf_ends(base, l, device, interface)?,
                         up,
                         check: false,
                     }),
                 }
             }
             Layer::State(StateOp::ExternalRoute(r)) => {
-                vendor_of(&base, l, &r.device)?;
+                vendor_of(base, l, &r.device)?;
                 plan.routes.push(crate::bgp_build::RouteEdit {
                     route: r.clone(),
                     layer: l.summary(),
@@ -1076,7 +1272,6 @@ fn assemble_layers(
         }
     }
     at.set(None);
-    let mut tables = std::mem::take(&mut base.base);
     plan.devices = base
         .vendors
         .iter()
@@ -1085,7 +1280,7 @@ fn assemble_layers(
             (
                 d.clone(),
                 DeviceScenario {
-                    base: tables.remove(d).unwrap_or_default(),
+                    base: base.base.get(d).cloned().unwrap_or_default(),
                     down: downs.get(d).cloned().unwrap_or_default(),
                     far: far.get(d).cloned().unwrap_or_default(),
                     spans: spans.clone(),
@@ -1094,15 +1289,26 @@ fn assemble_layers(
             )
         })
         .collect();
-    let (mut e, missing) =
-        assemble_pass(inputs, sessions, Plan::Scenario(Box::new(plan)), &patches);
+    let (mut e, missing) = assemble_pass(
+        inputs,
+        sessions,
+        Plan::Scenario(Box::new(plan)),
+        &patches,
+        reuse,
+    );
     if !missing.is_empty() {
         at.set(missing.iter().find_map(|m| m.0));
         let texts: Vec<String> = missing.into_iter().map(|m| m.1).collect();
         return Err(texts.join("; "));
     }
-    e.guard = base.guard;
-    e.ospf_guard = base.ospf_guard;
+    (e.guard, e.ospf_guard) = match (held, own) {
+        (Some((b, _)), _) => {
+            let base = &b.parts.estate;
+            (base.guard.clone(), base.ospf_guard.clone())
+        }
+        (None, Some(parts)) => (parts.estate.guard, parts.estate.ospf_guard),
+        (None, None) => Default::default(),
+    };
     e.mtu.extend(overrides);
     for (device, note) in filter_notes {
         e.notes.entry(device).or_default().push(note);
@@ -1405,6 +1611,7 @@ fn assemble_pass(
     sessions: &BTreeMap<String, SessionSections>,
     mut plan: Plan,
     patches: &Patches,
+    reuse: Reuse,
 ) -> (Estate, Vec<(Option<usize>, String)>) {
     // The devices that a layer takes down.
     let off: BTreeSet<String> = match &plan {
@@ -1419,8 +1626,12 @@ fn assemble_pass(
     // The OSPF databases of each IOS-XR and IOS-XE device, for its final
     // lowering.
     let mut ios_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
+    let mut builder = TwinBuilder::new();
+    if let Some(functions) = reuse.share {
+        builder.share(functions);
+    }
     let mut e = Estate {
-        builder: TwinBuilder::new(),
+        builder,
         coverage: BTreeMap::new(),
         previews: Vec::new(),
         unread: BTreeMap::new(),
@@ -2337,8 +2548,9 @@ fn assemble_pass(
     }
     let scenario = match &plan {
         Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
-            base: sc.base_bgp.as_ref(),
+            base: sc.base_bgp.as_deref(),
             call: 0,
+            reuse: reuse.bgp,
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
             filters: &sc.filters,
@@ -2384,6 +2596,7 @@ fn assemble_pass(
     let mut calls = BgpCalls {
         scenario,
         keep: matches!(plan, Plan::Base),
+        results: reuse.keep,
         reads: Vec::new(),
     };
     let mut bgp_build = Some(calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new()));
@@ -2739,8 +2952,8 @@ fn assemble_pass(
             e.guard.insert(device.clone(), low.guard);
         }
         if !low.base.is_empty() {
-            e.base
-                .insert(device.clone(), low.base.into_iter().collect());
+            let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
+            e.base.insert(device.clone(), std::sync::Arc::new(tables));
         }
         for f in low.functions {
             e.builder.add_arc(f);
@@ -2769,8 +2982,8 @@ fn assemble_pass(
             e.guard.insert(device.clone(), low.guard);
         }
         if !low.base.is_empty() {
-            e.base
-                .insert(device.clone(), low.base.into_iter().collect());
+            let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
+            e.base.insert(device.clone(), std::sync::Arc::new(tables));
         }
         for f in low.functions {
             e.builder.add_arc(f);
@@ -2805,8 +3018,8 @@ fn assemble_pass(
             e.guard.insert(device.clone(), low.guard);
         }
         if !low.base.is_empty() {
-            e.base
-                .insert(device.clone(), low.base.into_iter().collect());
+            let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
+            e.base.insert(device.clone(), std::sync::Arc::new(tables));
         }
         for f in low.functions {
             e.builder.add_arc(f);
@@ -2835,8 +3048,8 @@ fn assemble_pass(
             e.guard.insert(device.clone(), low.guard);
         }
         if !low.base.is_empty() {
-            e.base
-                .insert(device.clone(), low.base.into_iter().collect());
+            let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
+            e.base.insert(device.clone(), std::sync::Arc::new(tables));
         }
         for f in low.functions {
             e.builder.add_arc(f);
@@ -3772,6 +3985,7 @@ mod layer_tests {
             &BTreeMap::new(),
             Plan::Snapshot,
             &Patches::new(),
+            Reuse::default(),
         )
         .0;
         for ((d, p), ends) in links {

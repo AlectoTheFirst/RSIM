@@ -76,7 +76,7 @@ fn branches_of(
 }
 
 /// A stateless ACL with ordered rules.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AclMatch {
     pub meta: Meta,
     pub acl: ObjectId,
@@ -87,6 +87,9 @@ pub struct AclMatch {
 }
 
 impl NetFunction for AclMatch {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -216,7 +219,7 @@ impl ZoneScope {
 /// packets of an untracked flow are new or established: the policy gives
 /// the result of both, and the packets for which the two differ are
 /// unknown.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FirewallPolicy {
     pub meta: Meta,
     pub policy: ObjectId,
@@ -338,6 +341,9 @@ impl FirewallPolicy {
 }
 
 impl NetFunction for FirewallPolicy {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }

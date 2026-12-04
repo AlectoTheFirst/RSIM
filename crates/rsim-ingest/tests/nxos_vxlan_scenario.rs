@@ -12,7 +12,11 @@ use std::net::IpAddr;
 use rsim_core::{Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
-use rsim_ingest::estate::{Input, assemble, assemble_scenario};
+use rsim_ingest::estate::{Input, assemble};
+
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::scenario::Layer;
 
 const HOST1: &str = "00:00:5e:00:53:11";

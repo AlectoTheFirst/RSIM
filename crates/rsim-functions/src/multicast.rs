@@ -32,7 +32,7 @@ pub struct McastRoute {
 /// state that changes with the traffic, so a packet with no route, or a
 /// packet that only a (*,G) route matches and that fails its reverse path
 /// check, is `Unknown`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MulticastLookup {
     pub meta: Meta,
     /// The routes of each VRF, the (S,G) routes before the (*,G) routes.
@@ -89,6 +89,9 @@ impl McastRoute {
 }
 
 impl NetFunction for MulticastLookup {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::MulticastLookup);
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {

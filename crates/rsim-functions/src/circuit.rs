@@ -134,7 +134,7 @@ pub struct CircuitLeg {
 /// near end of a circuit leaves the far end with the tags of the far end,
 /// or goes to the sink of the far end. Each other frame is unknown. The
 /// circuit gives no link delay.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Circuit {
     pub meta: Meta,
     /// The port where the frames enter.
@@ -143,6 +143,9 @@ pub struct Circuit {
 }
 
 impl NetFunction for Circuit {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -300,7 +303,7 @@ pub enum TagOp {
 
 /// Pushes or pops one VLAN tag on a port, for example the service tag of
 /// a QinQ port. A frame that the change does not fit is unknown.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TagStack {
     pub meta: Meta,
     pub port: PortId,
@@ -309,6 +312,9 @@ pub struct TagStack {
 }
 
 impl NetFunction for TagStack {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }

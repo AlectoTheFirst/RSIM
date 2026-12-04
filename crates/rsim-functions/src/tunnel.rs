@@ -96,7 +96,7 @@ impl OuterFields {
 
 /// Puts the packets of a segment into a VXLAN tunnel to a peer tunnel end.
 /// The encapsulated packets continue in the VRF of the underlay.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VxlanEncap {
     pub meta: Meta,
     /// The local tunnel end.
@@ -126,6 +126,9 @@ impl VxlanEncap {
 }
 
 impl NetFunction for VxlanEncap {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     tunnel_methods!(FunctionKind::Encapsulation);
     fn requires(&self) -> Vec<ContextAttr> {
         let mut v = Vec::new();
@@ -236,7 +239,7 @@ impl NetFunction for VxlanEncap {
 /// Takes the VXLAN packets to a local tunnel end out of the tunnel. The VNI
 /// selects the segment. Packets with no encapsulation are for the device
 /// itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VxlanDecap {
     pub meta: Meta,
     /// The segment and the next function of each VNI.
@@ -264,6 +267,9 @@ pub enum Unmatched {
 }
 
 impl NetFunction for VxlanDecap {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     tunnel_methods!(FunctionKind::Decapsulation);
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
@@ -442,7 +448,7 @@ pub struct WireguardPeer {
 /// the device itself: they continue at the route lookup of the underlay
 /// with the source zone of the device, and the inner header stays as the
 /// inner level.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WireguardEncap {
     pub meta: Meta,
     pub interface: InterfaceId,
@@ -464,7 +470,7 @@ pub struct WireguardEncap {
 }
 
 /// The settings of a WireGuard encapsulation other than its peers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WireguardSettings {
     pub listen_port: Option<u16>,
     pub unknown: Option<String>,
@@ -616,6 +622,9 @@ impl WireguardEncap {
 }
 
 impl NetFunction for WireguardEncap {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     tunnel_methods!(FunctionKind::Encapsulation);
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()

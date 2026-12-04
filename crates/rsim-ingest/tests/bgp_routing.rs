@@ -23,7 +23,11 @@ use rsim_engine::{Answer, Executor, Query};
 use rsim_guard::Category;
 use rsim_ingest::bgp::Collected as Section;
 use rsim_ingest::collected::{Collected, RouteRow, row_span};
-use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario, assemble_with};
+use rsim_ingest::estate::{Estate, Input, assemble, assemble_with};
+
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::scenario::{GUARD_MISMATCH, Layer, SourcePatch};
 
 fn fixture(name: &str) -> String {

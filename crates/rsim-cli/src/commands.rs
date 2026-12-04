@@ -60,6 +60,9 @@ pub struct Loaded {
     /// The BGP sessions, the OSPF adjacencies and the convergence of the
     /// route calculation of a store twin.
     pub control: rsim_ingest::control::Control,
+    /// The base of the scenarios of a store twin, built when a scenario is
+    /// first built on the twin. An error is the text of a store error.
+    pub scenario_base: std::sync::OnceLock<Result<rsim_ingest::estate::Base, String>>,
 }
 
 impl std::ops::Deref for Loaded {
@@ -195,6 +198,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         source: None,
         previews: Vec::new(),
         control: Default::default(),
+        scenario_base: Default::default(),
     })
 }
 
@@ -301,6 +305,64 @@ fn load_layers(
         }
         None => rsim_ingest::estate::build_scenario(&store, &snap, layers),
     };
+    loaded(built, store, snap, layers, named)
+}
+
+/// The twin of [`load_store_at`] or of [`load_scenario_at`] on the
+/// snapshot of the store twin `base`, built on that twin: each function
+/// that the layers do not change is the function of `base`. `folder` is
+/// the data folder of the store of `base`. It reads the store and writes
+/// nothing.
+pub fn load_on(
+    base: &Loaded,
+    folder: &str,
+    layers: &[rsim_ingest::scenario::Layer],
+    named: Option<(&str, &rsim_scenario::Plan)>,
+) -> Result<Loaded, QueryError> {
+    let err = |d: String| QueryError::new(ErrorCode::Store, d);
+    let Some(source) = base
+        .source
+        .as_ref()
+        .filter(|_| base.identity.layers.is_empty())
+    else {
+        return Err(QueryError::new(
+            ErrorCode::InvalidQuery,
+            format!("{} is not a snapshot of a store", base.identity.id),
+        ));
+    };
+    let held = base.scenario_base.get_or_init(|| {
+        rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
+            .map_err(|e| e.to_string())
+    });
+    let held = held.as_ref().map_err(|e| err(e.clone()))?;
+    let labels = named.map(|(_, plan)| plan.labels.as_slice());
+    let built = rsim_ingest::estate::build_scenario_on(
+        held,
+        &base.twin,
+        &source.store,
+        &source.snapshot,
+        layers,
+        labels,
+    );
+    loaded(
+        built,
+        open_store(folder)?,
+        source.snapshot.clone(),
+        layers,
+        named,
+    )
+}
+
+/// The twin of the estate of a build on a snapshot. A layer of a named
+/// scenario that the build refuses is a layer conflict.
+fn loaded(
+    built: Result<rsim_ingest::estate::Estate, rsim_ingest::estate::ScenarioError>,
+    store: rsim_store::Store,
+    snap: rsim_store::Snapshot,
+    layers: &[rsim_ingest::scenario::Layer],
+    named: Option<(&str, &rsim_scenario::Plan)>,
+) -> Result<Loaded, QueryError> {
+    let err = |d: String| QueryError::new(ErrorCode::Store, d);
     let estate = match (built, named) {
         (Ok(e), _) => e,
         (Err(rsim_ingest::estate::ScenarioError::Store(e)), _) => return Err(err(e.to_string())),
@@ -354,6 +416,7 @@ fn load_layers(
         source: Some(crate::sources::SourceStore::new(store, snap)),
         previews,
         control,
+        scenario_base: Default::default(),
     })
 }
 

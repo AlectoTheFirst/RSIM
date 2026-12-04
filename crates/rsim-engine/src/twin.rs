@@ -174,12 +174,17 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
+/// The functions of a twin by their identifier.
+pub type Functions = BTreeMap<FunctionId, Arc<dyn NetFunction>>;
+
 #[derive(Default)]
 pub struct TwinBuilder {
     functions: Vec<Arc<dyn NetFunction>>,
     endpoints: Vec<Endpoint>,
     attachments: Vec<AttachmentRecord>,
     edges: Vec<EdgeInterface>,
+    /// The functions of another twin, for [`TwinBuilder::share`].
+    shared: Option<Arc<Functions>>,
 }
 
 impl TwinBuilder {
@@ -187,12 +192,24 @@ impl TwinBuilder {
         Self::default()
     }
 
-    pub fn add(&mut self, f: impl NetFunction + 'static) -> &mut Self {
-        self.functions.push(Arc::new(f));
+    /// Shares the functions of another twin: a function that the builder
+    /// gets after this call, and that has the identifier and the content
+    /// of a function of `functions`, gives place to that function.
+    pub fn share(&mut self, functions: Arc<Functions>) -> &mut Self {
+        self.shared = Some(functions);
         self
     }
 
+    pub fn add(&mut self, f: impl NetFunction + 'static) -> &mut Self {
+        self.add_arc(Arc::new(f))
+    }
+
     pub fn add_arc(&mut self, f: Arc<dyn NetFunction>) -> &mut Self {
+        let held = self.shared.as_ref().and_then(|s| s.get(f.id()));
+        let f = match held {
+            Some(old) if old.same(f.as_ref()) => old.clone(),
+            _ => f,
+        };
         self.functions.push(f);
         self
     }
@@ -215,7 +232,7 @@ impl TwinBuilder {
     /// Builds the twin. All errors are reported, in a fixed order.
     pub fn build(self) -> Result<Twin, Vec<BuildError>> {
         let mut errors = Vec::new();
-        let mut functions: BTreeMap<FunctionId, Arc<dyn NetFunction>> = BTreeMap::new();
+        let mut functions = Functions::new();
         for f in self.functions {
             let id = f.id().clone();
             if functions.insert(id.clone(), f).is_some() {
@@ -288,7 +305,7 @@ impl TwinBuilder {
             let ingress_table = ingress_table(&attachments, &edges, &ingress);
             Ok(Twin {
                 ingress_table,
-                functions,
+                functions: Arc::new(functions),
                 endpoints,
                 ingress,
                 attachments,
@@ -430,7 +447,7 @@ fn validate_composition(
 /// The compiled twin of one version. It is immutable, so queries can run in
 /// parallel on many threads.
 pub struct Twin {
-    functions: BTreeMap<FunctionId, Arc<dyn NetFunction>>,
+    functions: Arc<Functions>,
     endpoints: BTreeMap<EndpointId, Endpoint>,
     ingress: BTreeMap<(DeviceId, InterfaceId), FunctionId>,
     attachments: Vec<AttachmentRecord>,
@@ -577,6 +594,26 @@ impl Twin {
 
     pub fn functions(&self) -> impl Iterator<Item = &Arc<dyn NetFunction>> {
         self.functions.values()
+    }
+
+    /// The functions of the twin, for [`TwinBuilder::share`].
+    pub fn shared_functions(&self) -> Arc<Functions> {
+        self.functions.clone()
+    }
+
+    /// The identifiers of the functions that `other` does not hold as the
+    /// same allocation, in order.
+    pub fn not_shared_with(&self, other: &Twin) -> Vec<FunctionId> {
+        self.functions
+            .iter()
+            .filter(|(id, f)| {
+                other
+                    .functions
+                    .get(*id)
+                    .is_none_or(|o| !std::ptr::addr_eq(Arc::as_ptr(f), Arc::as_ptr(o)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// The device identifiers, in identifier order.

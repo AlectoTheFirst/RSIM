@@ -146,7 +146,7 @@ fn in_scope(set: Option<&BTreeSet<InterfaceId>>, attr: &Attr<InterfaceId>) -> Tr
 }
 
 /// Source NAT. A rule can be limited to ingress and egress interfaces.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SourceNat {
     pub meta: Meta,
     pub table: ObjectId,
@@ -197,6 +197,9 @@ impl SourceNat {
 }
 
 impl NetFunction for SourceNat {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -260,7 +263,7 @@ impl NetFunction for SourceNat {
 }
 
 /// Destination NAT. A rule can be limited to ingress interfaces.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DestinationNat {
     pub meta: Meta,
     pub table: ObjectId,
@@ -272,6 +275,9 @@ pub struct DestinationNat {
 }
 
 impl NetFunction for DestinationNat {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
