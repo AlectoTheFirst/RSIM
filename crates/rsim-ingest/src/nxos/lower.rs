@@ -131,11 +131,38 @@ pub fn lower(
     };
     let names = Names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read(sections, &names);
+    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+    let col_owned;
+    let col = if added && col.links.is_empty() {
+        let mut c = col.clone();
+        for i in &cfg.interfaces {
+            if i.admin_up == Some(false) {
+                continue;
+            }
+            c.links.push(crate::collected::LinkRow {
+                interface: i.name.clone(),
+                mac: Some(format!(
+                    "{:?}",
+                    crate::scenario::synthetic_mac(device, &i.name)
+                )),
+                parent: None,
+                vlan: None,
+                span: l.span(i.lines),
+            });
+        }
+        col_owned = c;
+        &col_owned
+    } else {
+        col
+    };
     st.no_mac_table = !super::state::mac_table_collected(sections, !col.macs.is_empty());
     let mut active: Vec<Interface> = Vec::new();
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
-        let admin = i.admin_up.or(collected.and_then(|s| s.admin_up));
+        let admin = i
+            .admin_up
+            .or(collected.and_then(|s| s.admin_up))
+            .or_else(|| added.then_some(true));
         let oper = collected.and_then(|s| s.oper_up);
         if admin == Some(false)
             || oper == Some(false)
@@ -434,8 +461,25 @@ pub fn lower(
             owner: n.mac.clone().unwrap_or_default(),
             mac: Some(mac),
             spans: vec![n.span.clone()],
+            assumption: None,
         });
         neighbours.insert(p, v);
+    }
+    for an in &ext.added_neighbours {
+        let p = Prefix::host(an.address);
+        let iface = InterfaceId::new(&an.interface);
+        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
+        if !v.iter().any(|n| n.interface == iface) {
+            v.push(Neighbour {
+                interface: iface,
+                target: NeighbourTarget::Link,
+                owner: an.far_device.clone(),
+                mac: Some(an.mac),
+                spans: an.spans.clone(),
+                assumption: Some(an.assumption.clone()),
+            });
+            neighbours.insert(p, v);
+        }
     }
     let filtered_out = |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
     // The next hops of the outer header of a VXLAN packet: no source states
@@ -1319,43 +1363,69 @@ impl L<'_> {
             next: l.id(next),
         };
         let collected = col.routes.iter().any(|r| r.vrf == vrf);
+        let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
         if !collected {
-            t = install(
-                self.config_candidates(vrf, active, names, next),
-                super::profile::COMPUTED_THROUGH_DEFAULT,
-            );
-            if let Some(found) = self.cfg.dynamic_vrfs.get(vrf).cloned() {
-                self.note(format!(
-                    "VRF {vrf}: dynamic routing protocol, no collected route rows, each destination outside the connected and local routes unknown"
-                ));
-                let spans: Vec<SourceSpan> = found
-                    .iter()
-                    .map(|(first, last)| {
-                        self.span(Lines {
-                            first: *first,
-                            last: *last,
+            let mut cands = self.config_candidates(vrf, active, names, next);
+            if added {
+                let ospf = OspfRoutes::of(col.ospf.as_ref(), vrf, PLATFORM);
+                let interface_of = |gw: IpAddr| {
+                    active
+                        .iter()
+                        .filter(|i| vrf_of(i) == vrf)
+                        .find(|i| {
+                            i.addresses.iter().any(|a| {
+                                iface_addr(&a.prefix).is_some_and(|(ip, len)| {
+                                    len < 32 && Prefix::new(ip, len).contains(gw)
+                                })
+                            })
                         })
-                    })
-                    .collect();
-                // A learned route can be more specific than a static route,
-                // so only the connected routes stay definite.
-                let not_collected = |mut s: Vec<SourceSpan>| {
-                    s.extend(spans.iter().cloned());
-                    Route::unknown_with(
-                        RouteKind::Static,
-                        rsim_core::ReasonCode::NotCollected,
-                        TABLE_NOT_COLLECTED,
-                        s,
-                    )
+                        .map(|i| i.name.clone())
                 };
-                for (p, r) in t.entries() {
-                    if r.kind != RouteKind::Connected {
-                        t.insert(p, not_collected(r.spans));
-                    }
+                let nh = |iface: &str, gw: Option<IpAddr>| RouteNextHop {
+                    interface: InterfaceId::new(iface),
+                    gateway: gw,
+                    next: self.id(next),
+                };
+                cands.extend(ospf.candidates(PLATFORM, false, &nh, &interface_of));
+                if let Some(b) = vx.bgp.get(vrf) {
+                    cands.extend(b.candidates.iter().cloned());
                 }
-                let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
-                if t.get(&all).is_none() {
-                    t.insert(all, not_collected(Vec::new()));
+                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+            } else {
+                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                if let Some(found) = self.cfg.dynamic_vrfs.get(vrf).cloned() {
+                    self.note(format!(
+                        "VRF {vrf}: dynamic routing protocol, no collected route rows, each destination outside the connected and local routes unknown"
+                    ));
+                    let spans: Vec<SourceSpan> = found
+                        .iter()
+                        .map(|(first, last)| {
+                            self.span(Lines {
+                                first: *first,
+                                last: *last,
+                            })
+                        })
+                        .collect();
+                    // A learned route can be more specific than a static route,
+                    // so only the connected routes stay definite.
+                    let not_collected = |mut s: Vec<SourceSpan>| {
+                        s.extend(spans.iter().cloned());
+                        Route::unknown_with(
+                            RouteKind::Static,
+                            rsim_core::ReasonCode::NotCollected,
+                            TABLE_NOT_COLLECTED,
+                            s,
+                        )
+                    };
+                    for (p, r) in t.entries() {
+                        if r.kind != RouteKind::Connected {
+                            t.insert(p, not_collected(r.spans));
+                        }
+                    }
+                    let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
+                    if t.get(&all).is_none() {
+                        t.insert(all, not_collected(Vec::new()));
+                    }
                 }
             }
         } else {

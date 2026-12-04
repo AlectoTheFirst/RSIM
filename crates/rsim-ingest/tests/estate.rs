@@ -15,7 +15,7 @@ use rsim_ingest::estate::{Estate, Input, assemble};
 #[path = "support/delta.rs"]
 mod delta;
 use delta::assemble_scenario;
-use rsim_ingest::scenario::{Layer, STP_AFTER_LINK_DOWN, SourcePatch};
+use rsim_ingest::scenario::{Layer, SourcePatch};
 
 const VYOS: &[u8] = include_bytes!("fixtures/vyos/r1-config.json");
 
@@ -1180,7 +1180,7 @@ fn a_blocked_unifi_port_is_unknown_with_a_layer_that_changes_the_layer_2_topolog
             .filter(|f| f.starts_with("sw1/port/2/"))
             .collect();
         let sink = t
-            .function(&FunctionId::new("sw1/port/2/stp-link-down"))
+            .function(&FunctionId::new("sw1/port/2/stp-topology-change"))
             .map_or(String::new(), |f| format!("{f:?}"));
         (to_port, sink)
     };
@@ -1192,10 +1192,11 @@ fn a_blocked_unifi_port_is_unknown_with_a_layer_that_changes_the_layer_2_topolog
         text: snippet.to_string(),
     });
     let (to_port, sink) = copies(&[layer]);
-    assert_eq!(to_port, ["sw1/port/2/stp-link-down"]);
+    assert_eq!(to_port, ["sw1/port/2/stp-topology-change"]);
     assert!(
         sink.contains(&format!(
-            "sw1 port 2: {STP_AFTER_LINK_DOWN} in the network LAN"
+            "sw1 port 2: {} in the network LAN",
+            rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE
         )),
         "{sink}"
     );

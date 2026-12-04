@@ -2,6 +2,8 @@
 //! holds the lock of the file `.<name>.lock`, writes the file
 //! `.<name>.tmp` and renames it.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 

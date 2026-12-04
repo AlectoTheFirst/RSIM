@@ -155,6 +155,7 @@ impl Dev {
                 },
                 mac: None,
                 spans: vec![SourceSpan::line(format!("{}.arp", self.name), i as u32 + 1)],
+                assumption: None,
             };
             let mut v = table.get(&p).cloned().unwrap_or_default();
             v.push(n);

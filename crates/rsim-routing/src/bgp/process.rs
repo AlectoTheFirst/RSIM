@@ -87,6 +87,9 @@ pub struct Neighbor {
     /// The families that the config deactivates (`no neighbor activate`).
     pub deactivated: BTreeSet<Family>,
     pub shutdown: bool,
+    /// RFC 8326 graceful shutdown: tag exported paths with `GRACEFUL_SHUTDOWN`
+    /// (`65535:0`) and lower local preference to 0 on exported/received paths.
+    pub graceful_shutdown: bool,
     pub spans: Vec<SourceSpan>,
 }
 
@@ -108,6 +111,7 @@ impl Neighbor {
             activated: BTreeSet::new(),
             deactivated: BTreeSet::new(),
             shutdown: false,
+            graceful_shutdown: false,
             spans: Vec::new(),
         }
     }

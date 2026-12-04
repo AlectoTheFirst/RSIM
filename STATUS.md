@@ -57,13 +57,13 @@ Complete:
 - the unnamed scenario of a snapshot with the layer `link-down`, and the option `--down` of `rsim-cli`, the argument `down` of `rsim-mcp` and the query parameter `down` of `rsim-api`
 - part W1: the 3 planes of a layer, the OSPF and BGP calculation of a scenario, the layers `device-down`, `session-down`, `session-up` and `external-route`, and the layer `replace-section` on VyOS, NX-OS, IOS-XR and IOS-XE
 - part W2: the layers `merge-snippet` and `patch-stanza` on VyOS, NX-OS, IOS-XR and IOS-XE with the stack of the source layers of a device, the preview of each source layer with its impact domains, the layer `link-override` with the MTU, and the filter check of the BGP sessions, the OSPFv2 adjacencies and BFD. The layer `ha-active` is refused, because the twin holds no HA pair.
-- rule S4 of the spanning tree: in a scenario, a port that does not forward gives `Unknown` in the VLANs of a port that a layer takes down
+- rule S4 of the spanning tree: in a scenario, a port that does not forward gives `Unknown` in the VLANs of a port that a layer takes down, and on `link-add` or an `L2Topology` source edit each bridge-facing port in those VLANs gives `Unknown` with `spanning tree state not known after topology change`
 - part W3: the named scenarios in scenario files of a scenario folder, with layers of 1 or more edits, titles, toggles, revisions, the revert, the clone and the rebase with the layer conflict; the routes `/v1/scenarios` and the scenario twins of `rsim-api`; the scenario tools of `rsim-mcp`; the commands `rsim scenario` and the options `--scenario` and `--scenarios` of `rsim-cli`
 - part W4: the control-plane summary of a twin, the query claims `reachable`, `isolated` and `stateful-symmetry`, the guardrail suites with the command `rsim suite`, the routes `/v1/suites` and the tools `list_suites` and `run_suite`, and the impact report with the buckets confirmed, uncertain by cause and unchanged: the command `rsim impact` with its exit code as a gate, the route `/v1/twins/{twin}/impact` and the tool `impact_report`
-- part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with the functions, the BGP results and the coverage results of the base, and the benchmark `cargo bench -p rsim-collect --bench delta`
-- part W6, the additive layers: the layer `link-add` between 2 ports that can end a link, and the layer `add-device` with the config of a new VyOS, NX-OS, IOS-XR or IOS-XE device and no collected state. An added device has no link to the twin: a routed port with no collected MAC ends no link, and the twin of a switch with no collected port state does not build.
-- part W6, the blast radius and the sweep: the packets of a set query whose result a scenario changes, with the changed paths and the regressions of the stateful symmetry (`rsim blast-radius`, the tool `blast_radius`), and the same difference for the failure of each link of a twin (`rsim sweep`, the tool `sweep`)
-- part W6, the semantic patch and the macros: the layer `ospf-cost` on an OSPF interface, the macro `drain-device` with the cost 65535 on each OSPF interface of a device and each of its BGP sessions down, and the macros `fail-selector devices` and `fail-selector links`
+- part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with shared functions (including NX-OS VXLAN underlay lookups), per-prefix-group BGP reuse (`compute_on`), base host attachment preservation across uplink failures, coverage reuse, and the benchmark `cargo bench -p rsim-collect --bench delta`
+- part W6, the additive layers: the layer `link-add` with synthesized peer neighbour resolution (tagged with an explicit assumption), and `add-device` for VyOS, NX-OS, IOS-XR and IOS-XE with configured admin state, deterministic synthetic MACs, computed FIBs, and full `link-add` connectivity
+- part W6, the blast radius and the sweep: `rsim blast-radius`, `rsim sweep`, the MCP tools `blast_radius` and `sweep`, and the REST routes `POST /v1/twins/{twin}/blast-radius` and `POST /v1/twins/{twin}/sweep` with a server-side cap of 16 default / 32 max members on HTTP and HTTP-MCP
+- part W6, the semantic patch and the macros: `ospf-cost`, `bgp-graceful-shutdown`, the macro `drain-device` (OSPF cost 65535 on up non-passive interfaces plus RFC 8326 graceful shutdown on active BGP sessions), and `fail-selector devices` / `fail-selector links`
 
 A named scenario takes each layer. The unnamed scenario of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` takes only the layer `link-down`.
 
@@ -71,13 +71,11 @@ Not built:
 
 - the macro `fail-site`, because the twin has no sites
 - the semantic patches of a function, which are the parameter edit, the splice and the bypass
-- a semantic patch of a BGP input or of a static route
+- a semantic patch of a static route or general BGP policy attributes beyond `bgp-graceful-shutdown`
 - a selector of sessions and a selector with a name pattern in `fail-selector`
 - the latency and the utilisation of the layer `link-override`, and the attributes of the layer `link-add`
 - the scope of a blast radius from the changed stanzas of a scenario, and its MTU and marking changes
 - the sweep of the device failures and the session failures, and a sweep against a claim or a suite
-- the REST routes of the blast radius and the sweep
-- the BGP calculation of only the changed components of a scenario with a changed routing input
 - the load of an older snapshot from the store for the base of a scenario
 
 ## Other parts

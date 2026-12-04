@@ -14,3 +14,21 @@ spec:
   resources:
     requests:
       storage: {{ .Values.persistence.size }}
+{{- if and .Values.scenarios.enabled (not .Values.scenarios.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "rsim.fullname" . }}-scenarios
+  labels: {{- include "rsim.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [{{ .Values.scenarios.accessMode }}]
+  {{- with .Values.scenarios.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.scenarios.size }}
+{{- end }}

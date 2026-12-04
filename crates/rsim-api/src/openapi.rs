@@ -4,6 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use rsim_contract::args::{PathQueryArgs, SetQueryArgs};
+use rsim_contract::blast::{BlastRadiusArgs, BlastRadiusOut, SweepArgs, SweepOut};
 use rsim_contract::claim::{ClaimOut, ClaimsOut};
 use rsim_contract::diff::{ClaimDiffOut, QueryDiffOut};
 use rsim_contract::impact::ImpactOut;
@@ -43,7 +44,16 @@ const SELECTION: &[(&str, &str)] = &[
 
 /// The first segments after `/v1/twins/{twin}/` of the routes that take
 /// the parameter `down`.
-const LAYERED: [&str; 6] = ["queries", "tables", "claims", "search", "suites", "impact"];
+const LAYERED: [&str; 8] = [
+    "queries",
+    "tables",
+    "claims",
+    "search",
+    "suites",
+    "impact",
+    "blast-radius",
+    "sweep",
+];
 
 /// True if the route of the segments after `/v1/twins/{twin}` reads the
 /// suite folder.
@@ -315,6 +325,24 @@ pub const ROUTES: &[Route] = &[
         ],
         body: &[],
         ok: (200, &[schema::<ImpactOut>]),
+    },
+    Route {
+        method: "post",
+        path: "/v1/twins/{twin}/blast-radius",
+        id: "blastRadius",
+        summary: "Blast radius",
+        query: &[("against", "Compared twin")],
+        body: &[schema::<BlastRadiusArgs>],
+        ok: (200, &[schema::<BlastRadiusOut>]),
+    },
+    Route {
+        method: "post",
+        path: "/v1/twins/{twin}/sweep",
+        id: "sweepLinks",
+        summary: "Link failure sweep",
+        query: &[],
+        body: &[schema::<SweepArgs>],
+        ok: (200, &[schema::<SweepOut>]),
     },
     Route {
         method: "get",

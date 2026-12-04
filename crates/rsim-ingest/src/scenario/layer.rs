@@ -224,6 +224,13 @@ pub enum SemanticPatch {
         interface: String,
         cost: u32,
     },
+    /// RFC 8326 graceful shutdown (`GRACEFUL_SHUTDOWN` community and local
+    /// preference 0) on a BGP neighbour while keeping the session up.
+    BgpGracefulShutdown {
+        device: String,
+        vrf: String,
+        neighbor: IpAddr,
+    },
 }
 
 /// The largest cost of an OSPF interface.
@@ -234,8 +241,8 @@ pub const OSPF_COST_MAX: u32 = 65535;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Macro {
     /// The cost [`OSPF_COST_MAX`] on each OSPF interface of a device that
-    /// is up and not passive, and each BGP session of the device down. The
-    /// links of the device stay up.
+    /// is up and not passive, and RFC 8326 graceful shutdown on each active
+    /// BGP neighbour of the device. The links and sessions stay up.
     DrainDevice { device: String },
     /// Each device of the set down.
     FailDevices { devices: BTreeSet<String> },
@@ -245,7 +252,7 @@ pub enum Macro {
 }
 
 /// The words of the first position of a layer text.
-const WORDS: &str = "link-down, link-add, device-down, session-down, session-up, external-route, link-override, ha-active, ospf-cost, drain-device or fail-selector";
+const WORDS: &str = "link-down, link-add, device-down, session-down, session-up, external-route, link-override, ha-active, ospf-cost, bgp-graceful-shutdown, drain-device or fail-selector";
 
 /// True if `s` cannot be a word of a layer text.
 fn bad(s: &str) -> bool {
@@ -482,6 +489,16 @@ impl Layer {
                     cost,
                 }));
             }
+            ["bgp-graceful-shutdown", device, vrf, neighbor] => {
+                let neighbor = neighbor
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("{neighbor:?} is not an IP address"))?;
+                return Ok(Layer::Semantic(SemanticPatch::BgpGracefulShutdown {
+                    device: (*device).to_string(),
+                    vrf: (*vrf).to_string(),
+                    neighbor,
+                }));
+            }
             ["drain-device", device] => {
                 return Ok(Layer::Macro(Macro::DrainDevice {
                     device: (*device).to_string(),
@@ -595,6 +612,11 @@ impl Layer {
                 interface,
                 cost,
             }) => format!("ospf-cost {device}:{interface} {cost}"),
+            Layer::Semantic(SemanticPatch::BgpGracefulShutdown {
+                device,
+                vrf,
+                neighbor,
+            }) => format!("bgp-graceful-shutdown {device} {vrf} {neighbor}"),
             Layer::Macro(Macro::DrainDevice { device }) => format!("drain-device {device}"),
             Layer::Macro(Macro::FailDevices { devices }) => {
                 let names: Vec<&str> = devices.iter().map(String::as_str).collect();
@@ -651,6 +673,9 @@ impl Layer {
             Layer::Semantic(SemanticPatch::OspfCost {
                 device, interface, ..
             }) => vec![device, interface],
+            Layer::Semantic(SemanticPatch::BgpGracefulShutdown { device, vrf, .. }) => {
+                vec![device, vrf]
+            }
             Layer::Macro(Macro::DrainDevice { device }) => vec![device],
             Layer::Macro(Macro::FailDevices { devices }) => {
                 devices.iter().map(String::as_str).collect()

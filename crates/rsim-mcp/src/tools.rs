@@ -157,6 +157,8 @@ pub struct Tools {
     author: String,
     /// False if a call cannot write a scenario.
     write: bool,
+    /// True when serving over HTTP so `sweep` enforces the lower server cap.
+    server_sweep_cap: bool,
 }
 
 /// The author of a write with no user.
@@ -174,6 +176,7 @@ impl Default for Tools {
             suites: None,
             author: AUTHOR.to_string(),
             write: true,
+            server_sweep_cap: false,
         }
     }
 }
@@ -608,6 +611,17 @@ impl Tools {
         })
     }
 
+    /// Enforces the HTTP server member cap on `sweep` tool calls.
+    pub fn with_server_sweep_cap(mut self) -> Tools {
+        self.server_sweep_cap = true;
+        self
+    }
+
+    /// The configured store data folder, if any.
+    pub fn store_path(&self) -> Option<&str> {
+        self.store.as_deref()
+    }
+
     /// The same tools with the named scenarios of a scenario folder.
     pub fn with_scenarios(mut self, scenarios: Scenarios) -> Tools {
         self.named = Some(scenarios);
@@ -993,8 +1007,24 @@ impl Tools {
                 } else {
                     self.base_of(&twin)?
                 };
-                rsim_cli::blast::sweep(&q, &twin, &base, data, &layers, &select, members, limit)
+                if self.server_sweep_cap {
+                    rsim_cli::blast::sweep_with_cap(
+                        &q,
+                        &twin,
+                        &base,
+                        data,
+                        &layers,
+                        &select,
+                        members,
+                        limit,
+                        rsim_contract::blast::SERVER_MEMBER_LIMIT,
+                        rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
+                    )
                     .map(|o| text(&o))
+                } else {
+                    rsim_cli::blast::sweep(&q, &twin, &base, data, &layers, &select, members, limit)
+                        .map(|o| text(&o))
+                }
             }),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(
                 Value::Object(arguments.clone()),

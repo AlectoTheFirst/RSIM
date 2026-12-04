@@ -224,6 +224,8 @@ pub struct Community(pub u32);
 
 impl Community {
     pub const INTERNET: Community = Community(0);
+    /// RFC 8326 well-known GRACEFUL_SHUTDOWN community (`65535:0`).
+    pub const GRACEFUL_SHUTDOWN: Community = Community(0xFFFF_0000);
     pub const NO_EXPORT: Community = Community(0xFFFF_FF01);
     pub const NO_ADVERTISE: Community = Community(0xFFFF_FF02);
     pub const NO_EXPORT_SUBCONFED: Community = Community(0xFFFF_FF03);
@@ -248,6 +250,7 @@ impl FromStr for Community {
         let err = || ParseAsnError(s.to_string());
         match s.to_ascii_lowercase().as_str() {
             "internet" => return Ok(Community::INTERNET),
+            "gshut" | "graceful-shutdown" => return Ok(Community::GRACEFUL_SHUTDOWN),
             "no-export" => return Ok(Community::NO_EXPORT),
             "no-advertise" => return Ok(Community::NO_ADVERTISE),
             "local-as" | "no-export-subconfed" => return Ok(Community::NO_EXPORT_SUBCONFED),

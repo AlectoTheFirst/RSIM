@@ -39,22 +39,50 @@ pub const GUARD_MISMATCH: &str = "route table guard mismatch";
 /// a port that a layer takes down.
 pub const STP_AFTER_LINK_DOWN: &str = "spanning tree state not known after link down";
 
+/// The reason of a flood copy to a bridge-facing port in a VLAN where a
+/// layer adds a bridge link or changes layer 2 topology.
+pub const STP_AFTER_TOPOLOGY_CHANGE: &str = "spanning tree state not known after topology change";
+
 /// The VLANs whose spanning tree the layers of a scenario change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StpChange {
-    /// True if each VLAN changes.
+    /// True if each VLAN changes due to a link or device down.
     pub all: bool,
     pub vlans: BTreeSet<u16>,
+    /// True if each VLAN changes due to an added bridge link or L2 topology edit.
+    pub all_topology: bool,
+    pub topology_vlans: BTreeSet<u16>,
 }
 
 impl StpChange {
     pub fn has(&self, vlan: u16) -> bool {
-        self.all || self.vlans.contains(&vlan)
+        self.all || self.vlans.contains(&vlan) || self.has_topology(vlan)
+    }
+
+    pub fn has_topology(&self, vlan: u16) -> bool {
+        self.all_topology || self.topology_vlans.contains(&vlan)
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.all && self.vlans.is_empty()
+        !self.all && self.vlans.is_empty() && !self.all_topology && self.topology_vlans.is_empty()
     }
+}
+
+/// Assumption text recorded when a trace traverses a synthesized neighbour
+/// entry for an added link.
+pub const ADDED_LINK_ARP_ASSUMPTION: &str = "added link uses synthetic neighbor resolution";
+
+/// Assumption text recorded when a trace traverses a synthesized neighbour
+/// entry for an added device (whose admin state and MACs are synthesized).
+pub const ADDED_DEVICE_ASSUMPTION: &str =
+    "added device uses configured admin state and synthetic MAC";
+
+/// Deterministic locally-administered unicast MAC synthesized for an interface
+/// of a device added by an `add-device` layer.
+pub fn synthetic_mac(device: &str, interface: &str) -> rsim_core::Mac {
+    let hash = blake3::hash(format!("rsim-added-mac:{device}:{interface}").as_bytes());
+    let b = hash.as_bytes();
+    rsim_core::Mac([(b[0] & 0xfe) | 0x02, b[1], b[2], b[3], b[4], b[5]])
 }
 
 /// The vendors whose routers and switches a layer can change.
@@ -89,6 +117,9 @@ pub struct DeviceScenario {
     pub spans: Vec<SourceSpan>,
     /// The VLANs whose spanning tree the layers change.
     pub stp: StpChange,
+    /// True if this device was added by an `add-device` layer (so it has no
+    /// collected state and uses configured admin state and synthetic MACs).
+    pub added_device: bool,
 }
 
 /// The tables of one VRF of the base with a guard.

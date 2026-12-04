@@ -479,6 +479,17 @@ impl BgpBuild {
     }
 }
 
+/// A graceful-shutdown edit of one BGP neighbour.
+#[derive(Clone, Debug)]
+pub struct GracefulEdit {
+    pub device: String,
+    pub vrf: String,
+    pub neighbor: IpAddr,
+    pub layer: String,
+    pub index: usize,
+    pub span: SourceSpan,
+}
+
 /// The input of the BGP calculation of a scenario.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario<'a> {
@@ -490,6 +501,7 @@ pub struct Scenario<'a> {
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
     pub sessions: &'a [SessionEdit],
+    pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
     /// sessions whose state the filter check does not decide.
     pub filters: &'a [crate::session_check::FilterCheck],
@@ -1045,6 +1057,35 @@ pub fn build(
                     cause: e.layer.clone(),
                 });
             }
+        }
+        for e in sc.graceful {
+            let near = SessionEnd {
+                device: e.device.clone(),
+                vrf: e.vrf.clone(),
+                neighbor: e.neighbor,
+            };
+            let Some(i) = at(&near) else {
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: no bgp process of the vrf {} on {}",
+                        e.layer, e.vrf, e.device
+                    ),
+                ));
+                continue;
+            };
+            let Some(n) = processes[i].neighbors.get_mut(&e.neighbor) else {
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: no neighbor {} in the vrf {} of {}",
+                        e.layer, e.neighbor, e.vrf, e.device
+                    ),
+                ));
+                continue;
+            };
+            n.graceful_shutdown = true;
+            n.spans.push(e.span.clone());
         }
         let was: BTreeMap<(&str, &str), &BgpProcess> = sc
             .base

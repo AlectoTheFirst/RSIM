@@ -102,6 +102,7 @@ pub fn layer2_site() -> TwinBuilder {
                 owner: owner.into(),
                 mac: Some(mac),
                 spans: vec![span("r1.arp", 1)],
+                assumption: None,
             }],
         );
     }

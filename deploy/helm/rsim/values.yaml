@@ -77,6 +77,21 @@ persistence:
   storageClass: ""
   accessMode: ReadWriteOnce
 
+# Optional read-write volume for named scenario files (--scenarios /var/lib/rsim/scenarios).
+scenarios:
+  enabled: false
+  existingClaim: ""
+  size: 1Gi
+  storageClass: ""
+  accessMode: ReadWriteOnce
+
+# Optional read-only volume for guardrail assertion suites (--suites /etc/rsim/suites).
+# Provide either existingConfigMap or existingClaim.
+suites:
+  enabled: false
+  existingConfigMap: ""
+  existingClaim: ""
+
 service:
   port: 8787
 

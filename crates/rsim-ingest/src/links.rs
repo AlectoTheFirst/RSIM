@@ -558,6 +558,17 @@ pub struct Placed {
     pub gateway: Option<HostMac>,
 }
 
+/// A synthetic neighbour entry inferred from the far port of a `link-add` layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedNeighbour {
+    pub interface: String,
+    pub address: IpAddr,
+    pub far_device: String,
+    pub mac: Mac,
+    pub spans: Vec<SourceSpan>,
+    pub assumption: String,
+}
+
 /// The facts from outside a switch for its final lowering.
 #[derive(Clone, Debug, Default)]
 pub struct External {
@@ -589,6 +600,8 @@ pub struct External {
     /// link, where a MAC that the device declares is seen, each with the
     /// span of its row.
     pub seen_elsewhere: BTreeMap<Mac, Vec<(String, String, SourceSpan)>>,
+    /// Synthetic neighbours inferred from `link-add` layers.
+    pub added_neighbours: Vec<AddedNeighbour>,
 }
 
 /// One end of a link: a device and a port.

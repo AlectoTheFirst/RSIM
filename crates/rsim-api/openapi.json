@@ -504,6 +504,339 @@
         "title": "BindingsOut",
         "type": "object"
       },
+      "BlastRadiusArgs": {
+        "description": "Blast radius of a set query",
+        "properties": {
+          "destination.ip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destination addresses"
+          },
+          "destination.mac": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destination MACs"
+          },
+          "destination.port": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destination ports"
+          },
+          "dscp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "DSCP values"
+          },
+          "ecn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ECN values"
+          },
+          "form": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Form"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Answer form"
+          },
+          "fragment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fragments"
+          },
+          "icmp_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ICMP codes"
+          },
+          "icmp_type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ICMP types"
+          },
+          "ingress": {
+            "description": "Ingress",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inner_l2_priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inner layer 2 priorities"
+          },
+          "l2_priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Layer 2 priorities"
+          },
+          "limit": {
+            "description": "Most rows of each list",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "network.iana_number": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Protocol numbers"
+          },
+          "network.inner.vlan.id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inner VLANs"
+          },
+          "network.inner.vlan.tpid": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inner TPIDs"
+          },
+          "network.transport": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Protocols"
+          },
+          "network.vlan.id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "VLANs"
+          },
+          "network.vlan.tpid": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TPIDs"
+          },
+          "reply": {
+            "description": "Replies",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "source.ip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source addresses"
+          },
+          "source.mac": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source MACs"
+          },
+          "source.port": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source ports"
+          },
+          "tcp_flags": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TCP flags"
+          },
+          "topology": {
+            "description": "Topology",
+            "type": "string"
+          }
+        },
+        "required": [
+          "topology"
+        ],
+        "title": "BlastRadiusArgs",
+        "type": "object"
+      },
+      "BlastRadiusOut": {
+        "description": "Blast radius",
+        "properties": {
+          "against": {
+            "$ref": "#/components/schemas/TwinJson",
+            "description": "Compared twin"
+          },
+          "changed": {
+            "description": "Packets with a changed result",
+            "items": {
+              "$ref": "#/components/schemas/ResultChange"
+            },
+            "type": "array"
+          },
+          "changed_total": {
+            "description": "Count of the packet sets with a changed result",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compared": {
+            "$ref": "#/components/schemas/PacketSetJson",
+            "description": "Compared packets"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "paths": {
+            "$ref": "#/components/schemas/PathDiff",
+            "description": "Changed paths"
+          },
+          "query": {
+            "$ref": "#/components/schemas/SetEcho"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "symmetry": {
+            "$ref": "#/components/schemas/SymmetryDiff"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "against",
+          "query",
+          "compared",
+          "changed",
+          "changed_total",
+          "symmetry",
+          "paths"
+        ],
+        "title": "BlastRadiusOut",
+        "type": "object"
+      },
       "BranchBriefJson": {
         "description": "Brief branch",
         "properties": {
@@ -3082,6 +3415,68 @@
         "title": "PathBriefOut",
         "type": "object"
       },
+      "PathChange": {
+        "description": "Changed path",
+        "properties": {
+          "before": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PathSide"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Path in `against`, for a changed path"
+          },
+          "change": {
+            "$ref": "#/components/schemas/RowChange"
+          },
+          "first_step": {
+            "description": "Index of the first step that differs, for a changed path",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "$ref": "#/components/schemas/PathSide",
+            "description": "Path in the twin, or in `against` for a removed path"
+          },
+          "reply_changed": {
+            "description": "True if the reply of a changed path differs",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "change",
+          "path",
+          "reply_changed"
+        ],
+        "type": "object"
+      },
+      "PathDiff": {
+        "description": "Changed paths",
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/DiffCounts",
+            "description": "Counts of all changes"
+          },
+          "paths": {
+            "items": {
+              "$ref": "#/components/schemas/PathChange"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "counts",
+          "paths"
+        ],
+        "type": "object"
+      },
       "PathQueryArgs": {
         "additionalProperties": false,
         "description": "Path query fields",
@@ -3318,6 +3713,44 @@
           "destination.ip"
         ],
         "title": "PathQueryArgs",
+        "type": "object"
+      },
+      "PathSide": {
+        "description": "Path of one twin",
+        "properties": {
+          "devices": {
+            "description": "Devices of the steps, each once in order",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "index": {
+            "description": "Branch index",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StepLineJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The step at `first_step`, if the path has it"
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/VerdictJson"
+          }
+        },
+        "required": [
+          "index",
+          "verdict",
+          "devices"
+        ],
         "type": "object"
       },
       "PathStep": {
@@ -4236,6 +4669,40 @@
           "network_edge",
           "page_size",
           "collection"
+        ],
+        "type": "object"
+      },
+      "ResultChange": {
+        "description": "Packets with a changed result",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SummaryResultJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Result in the twin, or null for packets with no result"
+          },
+          "before": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SummaryResultJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Result in `against`, or null for packets with no result"
+          },
+          "packets": {
+            "$ref": "#/components/schemas/PacketSetJson"
+          }
+        },
+        "required": [
+          "packets"
         ],
         "type": "object"
       },
@@ -6067,6 +6534,420 @@
         ],
         "type": "object"
       },
+      "SweepArgs": {
+        "description": "Sweep of the link failures for a set query",
+        "properties": {
+          "destination.ip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destination addresses"
+          },
+          "destination.mac": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destination MACs"
+          },
+          "destination.port": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destination ports"
+          },
+          "devices": {
+            "description": "Devices whose links fail, each link of the twin with no value",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "dscp": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "DSCP values"
+          },
+          "ecn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ECN values"
+          },
+          "form": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Form"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Answer form"
+          },
+          "fragment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fragments"
+          },
+          "icmp_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ICMP codes"
+          },
+          "icmp_type": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ICMP types"
+          },
+          "ingress": {
+            "description": "Ingress",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inner_l2_priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inner layer 2 priorities"
+          },
+          "l2_priority": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Layer 2 priorities"
+          },
+          "limit": {
+            "description": "Most rows of each list of a link",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "links": {
+            "description": "Links that fail, each as `<device>:<interface>`",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "members": {
+            "description": "Most links",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "network.iana_number": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Protocol numbers"
+          },
+          "network.inner.vlan.id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inner VLANs"
+          },
+          "network.inner.vlan.tpid": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Inner TPIDs"
+          },
+          "network.transport": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Protocols"
+          },
+          "network.vlan.id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "VLANs"
+          },
+          "network.vlan.tpid": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TPIDs"
+          },
+          "reply": {
+            "description": "Replies",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "source.ip": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source addresses"
+          },
+          "source.mac": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source MACs"
+          },
+          "source.port": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source ports"
+          },
+          "tcp_flags": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SetArg"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "TCP flags"
+          },
+          "topology": {
+            "description": "Topology",
+            "type": "string"
+          }
+        },
+        "required": [
+          "topology"
+        ],
+        "title": "SweepArgs",
+        "type": "object"
+      },
+      "SweepMember": {
+        "description": "Link failure of a sweep",
+        "properties": {
+          "changed": {
+            "description": "Packets with a changed result",
+            "items": {
+              "$ref": "#/components/schemas/ResultChange"
+            },
+            "type": "array"
+          },
+          "changed_total": {
+            "description": "Count of the packet sets with a changed result",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "description": "Refusal of the layer or build error of the twin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "type": "string"
+          },
+          "far": {
+            "description": "Other ports of the link, each as `<device>:<interface>`",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "interface": {
+            "type": "string"
+          },
+          "layer": {
+            "description": "Layer text",
+            "type": "string"
+          },
+          "paths": {
+            "$ref": "#/components/schemas/DiffCounts",
+            "description": "Counts of the changed paths"
+          },
+          "result": {
+            "description": "same, changed or refused",
+            "type": "string"
+          },
+          "symmetry": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SymmetryDiff"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "layer",
+          "device",
+          "interface",
+          "far",
+          "result",
+          "changed",
+          "changed_total",
+          "paths"
+        ],
+        "type": "object"
+      },
+      "SweepOut": {
+        "description": "Sweep of the link failures",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "links_total": {
+            "description": "Link count of the twin",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/SweepMember"
+            },
+            "type": "array"
+          },
+          "query": {
+            "$ref": "#/components/schemas/SetEcho"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson",
+            "description": "Twin that each member is compared with"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "query",
+          "links_total",
+          "members"
+        ],
+        "title": "SweepOut",
+        "type": "object"
+      },
       "SymmetryChange": {
         "description": "Changed stateful symmetry of the flow of an assertion",
         "properties": {
@@ -6101,6 +6982,39 @@
           "after",
           "regression",
           "detail"
+        ],
+        "type": "object"
+      },
+      "SymmetryDiff": {
+        "description": "Stateful symmetry in 2 twins",
+        "properties": {
+          "after": {
+            "description": "State in the twin",
+            "type": "string"
+          },
+          "before": {
+            "description": "State in `against`: symmetric, asymmetric, reply fails, not delivered or unknown",
+            "type": "string"
+          },
+          "regressions": {
+            "description": "Refuted rows of the twin that `against` does not have",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "type": "array"
+          },
+          "regressions_total": {
+            "description": "Regression count",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "before",
+          "after",
+          "regressions",
+          "regressions_total"
         ],
         "type": "object"
       },
@@ -10126,6 +11040,87 @@
         "summary": "Batch"
       }
     },
+    "/v1/twins/{twin}/blast-radius": {
+      "post": {
+        "operationId": "blastRadius",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Compared twin",
+            "in": "query",
+            "name": "against",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Links down, each as <device>:<interface>",
+            "in": "query",
+            "name": "down",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BlastRadiusArgs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BlastRadiusOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Blast radius"
+      }
+    },
     "/v1/twins/{twin}/claims/{claim}": {
       "get": {
         "operationId": "runClaim",
@@ -11195,6 +12190,78 @@
           }
         ],
         "summary": "Suite result"
+      }
+    },
+    "/v1/twins/{twin}/sweep": {
+      "post": {
+        "operationId": "sweepLinks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Links down, each as <device>:<interface>",
+            "in": "query",
+            "name": "down",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SweepArgs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SweepOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Link failure sweep"
       }
     },
     "/v1/twins/{twin}/tables/{table}/diff": {

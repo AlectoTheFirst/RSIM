@@ -261,12 +261,11 @@ pub fn lower(
         twin,
         &crate::scenario::Pass::Snapshot,
         &BTreeMap::new(),
+        &[],
     )
 }
 
-/// Lowers one VyOS device in the pass `pass` of a snapshot twin or a
-/// scenario, with the BGP routes `bgp` of each VRF from the BGP
-/// calculation.
+/// [`lower`] with the pass of the estate and the BGP routes of each VRF.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_in(
     device: &str,
@@ -278,6 +277,7 @@ pub fn lower_in(
     twin: &BTreeSet<IpAddr>,
     pass: &crate::scenario::Pass,
     bgp: &BTreeMap<String, crate::bgp_build::VrfBgp>,
+    added_neighbours: &[crate::links::AddedNeighbour],
 ) -> Lowered {
     let mut l = L {
         dev: device,
@@ -618,8 +618,25 @@ pub fn lower_in(
             owner: n.mac.clone().unwrap_or_default(),
             mac: n.mac.as_deref().and_then(|m| m.parse().ok()),
             spans: vec![n.span.clone()],
+            assumption: None,
         });
         neighbours.insert(p, v);
+    }
+    for an in added_neighbours {
+        let p = Prefix::host(an.address);
+        let iface = InterfaceId::new(&an.interface);
+        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
+        if !v.iter().any(|n| n.interface == iface) {
+            v.push(Neighbour {
+                interface: iface,
+                target: NeighbourTarget::Link,
+                owner: an.far_device.clone(),
+                mac: Some(an.mac),
+                spans: an.spans.clone(),
+                assumption: Some(an.assumption.clone()),
+            });
+            neighbours.insert(p, v);
+        }
     }
     let qos: BTreeMap<&str, &crate::vyos::config::Qos> = cfg
         .qos
@@ -1173,46 +1190,61 @@ impl L<'_> {
             .filter(|r| r.selected && r.vrf == VRF)
             .collect();
         let collected = col.routes.iter().any(|r| r.vrf == VRF);
+        let added = matches!(self.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
         if !collected {
-            let cands = self.config_candidates(addrs);
-            t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
-            // A routing protocol can add a longer route for each address,
-            // so only the connected and the local routes stay definite.
-            let protocols = self.cfg.routing_protocols.clone();
-            if !protocols.is_empty() {
-                let names: Vec<&str> = protocols.iter().map(|(n, _)| n.as_str()).collect();
-                self.note(format!(
-                    "protocols {} not lowered, no collected RIB, routes other than the connected and local routes unknown",
-                    names.join(", ")
-                ));
-                let spans: Vec<SourceSpan> = protocols.iter().map(|(_, l)| self.span(*l)).collect();
-                for (p, r) in t.entries() {
-                    if r.kind != RouteKind::Connected {
-                        let mut s = r.spans.clone();
-                        s.extend(spans.iter().cloned());
-                        t.insert(
-                            p,
-                            Route::unknown_with(
-                                RouteKind::Static,
-                                rsim_core::ReasonCode::NotCollected,
-                                TABLE_NOT_COLLECTED,
-                                s,
-                            ),
-                        );
-                    }
+            let mut cands = self.config_candidates(addrs);
+            if added {
+                let ospf = crate::ospf::routes::OspfRoutes::of(col.ospf.as_ref(), VRF, PLATFORM);
+                cands.extend(
+                    ospf.candidates(PLATFORM, true, &|i, gw| self.hop(i, gw), &|gw| {
+                        interface_of(addrs, gw)
+                    }),
+                );
+                if let Some(b) = self.bgp.get(VRF) {
+                    cands.extend(b.candidates.iter().cloned());
                 }
-                for all in ["0.0.0.0/0", "::/0"] {
-                    let p: Prefix = all.parse().expect("a valid prefix");
-                    if t.get(&p).is_none() {
-                        t.insert(
-                            p,
-                            Route::unknown_with(
-                                RouteKind::Static,
-                                rsim_core::ReasonCode::NotCollected,
-                                TABLE_NOT_COLLECTED,
-                                spans.clone(),
-                            ),
-                        );
+                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+            } else {
+                t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+                // A routing protocol can add a longer route for each address,
+                // so only the connected and the local routes stay definite.
+                let protocols = self.cfg.routing_protocols.clone();
+                if !protocols.is_empty() {
+                    let names: Vec<&str> = protocols.iter().map(|(n, _)| n.as_str()).collect();
+                    self.note(format!(
+                        "protocols {} not lowered, no collected RIB, routes other than the connected and local routes unknown",
+                        names.join(", ")
+                    ));
+                    let spans: Vec<SourceSpan> =
+                        protocols.iter().map(|(_, l)| self.span(*l)).collect();
+                    for (p, r) in t.entries() {
+                        if r.kind != RouteKind::Connected {
+                            let mut s = r.spans.clone();
+                            s.extend(spans.iter().cloned());
+                            t.insert(
+                                p,
+                                Route::unknown_with(
+                                    RouteKind::Static,
+                                    rsim_core::ReasonCode::NotCollected,
+                                    TABLE_NOT_COLLECTED,
+                                    s,
+                                ),
+                            );
+                        }
+                    }
+                    for all in ["0.0.0.0/0", "::/0"] {
+                        let p: Prefix = all.parse().expect("a valid prefix");
+                        if t.get(&p).is_none() {
+                            t.insert(
+                                p,
+                                Route::unknown_with(
+                                    RouteKind::Static,
+                                    rsim_core::ReasonCode::NotCollected,
+                                    TABLE_NOT_COLLECTED,
+                                    spans.clone(),
+                                ),
+                            );
+                        }
                     }
                 }
             }

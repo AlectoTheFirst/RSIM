@@ -414,7 +414,7 @@ async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
     // A port that does not forward in a VLAN of the new link has a
     // function of the rule for a changed spanning tree.
     assert!(
-        new.contains(&"par-acc1/port/TenGigabitEthernet1/1/2/stp-link-down".to_string()),
+        new.contains(&"par-acc1/port/TenGigabitEthernet1/1/2/stp-topology-change".to_string()),
         "{new:?}"
     );
     // A flow that the base delivers through par-acc4 has the verdict of
@@ -441,24 +441,7 @@ async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_b
     let base = estate::base(&store, &snap, &twin).unwrap();
     let layers = vec![Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
     let labels = vec!["1".to_string()];
-    let t0 = std::time::Instant::now();
     let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
-    let elapsed_on = t0.elapsed();
-    let t1 = std::time::Instant::now();
     let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
-    let elapsed_full = t1.elapsed();
-    let non_conv: Vec<_> = on
-        .control
-        .convergence
-        .iter()
-        .filter(|c| c.state != "converged")
-        .collect();
-    eprintln!(
-        "WAN link-down: held={elapsed_on:?} full={elapsed_full:?} non_conv={}",
-        non_conv.len()
-    );
-    for c in non_conv.iter().take(10) {
-        eprintln!("  non_conv: {c:?}");
-    }
     delta::same(full, on, &twin);
 }

@@ -86,6 +86,7 @@ fn two_owners_behind_one_link_are_two_owners() {
         owner: owner.into(),
         mac: None,
         spans: Vec::new(),
+        assumption: None,
     };
     table.insert(
         Prefix::host(ip("10.0.0.9")),

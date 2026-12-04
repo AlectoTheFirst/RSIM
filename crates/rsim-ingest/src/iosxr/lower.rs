@@ -264,12 +264,35 @@ pub fn lower(
     ext: &External,
 ) -> (Lowered, Summary) {
     let names = super::names(cfg);
-    let st = state::read(sections, &names);
+    let mut st = state::read(sections, &names);
     let shared = nxos::Config {
         acls: acls(cfg),
         ..nxos::Config::default()
     };
     let mut l = L::new(device, file, profile, &shared);
+    if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.interfaces.is_none()
+    {
+        let mut map = BTreeMap::new();
+        for i in &cfg.interfaces {
+            if i.shutdown {
+                continue;
+            }
+            map.insert(
+                i.name.clone(),
+                state::IfState {
+                    oper_up: Some(true),
+                    admin_down: false,
+                    mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                    speed_mbps: None,
+                    full_duplex: None,
+                    mtu: None,
+                    span: l.span(i.lines),
+                },
+            );
+        }
+        st.interfaces = Some(Ok(map));
+    }
     for (name, e) in [
         ("interfaces", error(&st.interfaces)),
         ("vrfs", error(&st.vrfs)),
@@ -1045,8 +1068,25 @@ pub(crate) fn next_hops(
             owner: format!("{:?}", a.mac),
             mac: Some(a.mac),
             spans: vec![a.span.clone()],
+            assumption: None,
         });
         neighbours.insert(p, v);
+    }
+    for an in &ext.added_neighbours {
+        let p = Prefix::host(an.address);
+        let iface = InterfaceId::new(&an.interface);
+        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
+        if !v.iter().any(|n| n.interface == iface) {
+            v.push(Neighbour {
+                interface: iface,
+                target: NeighbourTarget::Link,
+                owner: an.far_device.clone(),
+                mac: Some(an.mac),
+                spans: an.spans.clone(),
+                assumption: Some(an.assumption.clone()),
+            });
+            neighbours.insert(p, v);
+        }
     }
     let filtered_out = |i: &nxos::config::Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
     let meta = l.meta("nexthop", Vec::new());
@@ -1298,7 +1338,102 @@ pub(crate) fn fib(
             )
         })
     };
+    let added = matches!(hops.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     match rib {
+        None if added => {
+            let mine: Vec<&Port> = active
+                .iter()
+                .filter(|p| p.i.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf)
+                .collect();
+            let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {
+                interface: InterfaceId::new(iface),
+                gateway: gw,
+                next: l.id(hops.next),
+            };
+            let mut cands = Vec::new();
+            for p in &mine {
+                for a in &p.i.addresses {
+                    if let Some((ip, len)) = iface_addr(&a.prefix)
+                        && len < 32
+                    {
+                        cands.push(Candidate::new(
+                            Prefix::new(ip, len),
+                            hops.platform.distance(rsim_routing::Origin::Connected),
+                            Route::new(
+                                RouteKind::Connected,
+                                vec![hop(l, &p.i.name, None)],
+                                vec![l.span(a.lines)],
+                            ),
+                        ));
+                    }
+                }
+            }
+            for r in hops.config_statics.iter().filter(|r| r.vrf == vrf) {
+                let Ok(p) = r.prefix.parse::<Prefix>() else {
+                    continue;
+                };
+                let span = vec![l.span(r.lines)];
+                let gw = r.next_hop.as_deref().and_then(|s| s.parse::<IpAddr>().ok());
+                let cand = if r
+                    .interface
+                    .as_deref()
+                    .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
+                {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::new(RouteKind::Null, Vec::new(), span),
+                    )
+                } else if !r.unhandled.is_empty() || (r.interface.is_none() && gw.is_none()) {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::unknown(
+                            RouteKind::Static,
+                            format!("static route {p} in VRF {vrf}, next hop not known"),
+                            span,
+                        ),
+                    )
+                } else if let Some(i) = &r.interface {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::new(RouteKind::Static, vec![hop(l, i, gw)], span),
+                    )
+                } else {
+                    Candidate::via(
+                        p,
+                        r.preference,
+                        RouteKind::Static,
+                        gw.into_iter().collect(),
+                        span,
+                    )
+                };
+                cands.push(cand);
+            }
+            let ospf = crate::ospf::routes::OspfRoutes::of(hops.ospf, vrf, hops.platform);
+            let interface_of = |gw: IpAddr| {
+                mine.iter()
+                    .find(|p| {
+                        p.i.addresses.iter().any(|a| {
+                            iface_addr(&a.prefix).is_some_and(|(ip, len)| {
+                                len < 32 && Prefix::new(ip, len).contains(gw)
+                            })
+                        })
+                    })
+                    .map(|p| p.i.name.clone())
+            };
+            cands.extend(ospf.candidates(
+                hops.platform,
+                false,
+                &|i, gw| hop(l, i, gw),
+                &interface_of,
+            ));
+            if let Some(b) = hops.bgp.get(vrf) {
+                cands.extend(b.candidates.iter().cloned());
+            }
+            t = install(cands, hops.computed_through_default);
+        }
         None => t.insert(
             all,
             not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),

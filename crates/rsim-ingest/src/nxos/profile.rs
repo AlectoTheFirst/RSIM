@@ -202,6 +202,17 @@ pub const MERGE: MergeRules = MergeRules {
 
 /// The impact domains of the stanzas of NX-OS.
 pub const IMPACT: &ImpactTable = &[
+    ("feature ospf", &[Igp]),
+    ("feature ospfv3", &[Igp]),
+    ("feature bgp", &[Bgp]),
+    ("feature interface-vlan", &[L2Topology, ForwardingOnly]),
+    ("feature vpc", &[L2Topology]),
+    ("feature lacp", &[L2Topology]),
+    ("feature nv overlay", &[L2Topology, ForwardingOnly]),
+    (
+        "feature vn-segment-vlan-based",
+        &[L2Topology, ForwardingOnly],
+    ),
     ("router bgp ..", &[Bgp]),
     ("router ospf ..", &[Igp]),
     ("router ospfv3 ..", &[Igp]),

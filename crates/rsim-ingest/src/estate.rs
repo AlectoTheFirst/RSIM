@@ -70,6 +70,8 @@ pub struct Estate {
     pub bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
     /// The port channel of each member port, by device and port.
     pub channels: BTreeMap<(String, String), String>,
+    /// The placed host endpoints of each switch in the base pass.
+    pub(crate) endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
     /// The preview of each source layer of a scenario, in the order of the
@@ -317,6 +319,7 @@ struct ScenarioPlan {
     costs: Vec<CostEdit>,
     ospf_gaps: Vec<OspfGap>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
+    graceful: Vec<crate::bgp_build::GracefulEdit>,
     /// The VLANs whose spanning tree the layers change.
     stp: crate::scenario::StpChange,
     /// The position of the link-down layer of each device and interface.
@@ -328,8 +331,12 @@ struct ScenarioPlan {
     routes: Vec<crate::bgp_build::RouteEdit>,
     /// The BGP calculation of the base.
     base_bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
+    /// The placed host endpoints of the base snapshot.
+    base_endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     /// The links that the layers add.
     added: Vec<AddedLink>,
+    /// The devices added by `add-device` layers.
+    added_devices: BTreeSet<String>,
 }
 
 /// The link of a link-add layer.
@@ -472,6 +479,24 @@ impl Plan {
         }
     }
 
+    /// True if `device` was added by an `add-device` layer.
+    fn is_added_device(&self, device: &str) -> bool {
+        matches!(self, Plan::Scenario(sc) if sc.added_devices.contains(device))
+    }
+
+    /// Pass used during pass 1 (summary lowering) so added devices synthesize
+    /// admin state and MACs.
+    fn summary_pass(&self, device: &str) -> Pass {
+        if self.is_added_device(device) {
+            Pass::Scenario(DeviceScenario {
+                added_device: true,
+                ..DeviceScenario::default()
+            })
+        } else {
+            Pass::Snapshot
+        }
+    }
+
     /// The pass of the lowering of a router or a switch.
     fn pass(&mut self, device: &str) -> Pass {
         match self {
@@ -483,6 +508,7 @@ impl Plan {
                     ..DeviceScenario::default()
                 });
                 d.stp = sc.stp.clone();
+                d.added_device = sc.added_devices.contains(device);
                 Pass::Scenario(d)
             }
         }
@@ -945,6 +971,7 @@ struct BaseParts {
     ospf_active: BTreeSet<(String, String)>,
     bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
     channels: BTreeMap<(String, String), String>,
+    endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     vendors: BTreeMap<String, String>,
     guard: BTreeMap<String, Vec<rsim_guard::Row>>,
     ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
@@ -963,6 +990,7 @@ impl BaseParts {
             ospf_active: e.ospf_active,
             bridge_ports: e.bridge_ports,
             channels: e.channels,
+            endpoints: e.endpoints,
             vendors: e.vendors,
             guard: e.guard,
             ospf_guard: e.ospf_guard,
@@ -1139,6 +1167,7 @@ fn assemble_layers(
     // The devices with a layer that changes a filter.
     let mut filters: BTreeMap<String, Changed> = BTreeMap::new();
     let mut stp = crate::scenario::StpChange::default();
+    let mut added_devices: BTreeSet<String> = BTreeSet::new();
     for (n, l) in layers.iter().enumerate() {
         at.set(Some(n));
         let Layer::Source(patch) = l else {
@@ -1154,6 +1183,7 @@ fn assemble_layers(
             })?;
             inputs.push(input);
             topo.vendors.insert(device.to_string(), vendor.clone());
+            added_devices.insert(device.to_string());
         }
         vendor_of(&topo, l, device)?;
         if section != CONFIG {
@@ -1243,7 +1273,7 @@ fn assemble_layers(
                 .flat_map(|p| preview::domains(stack.impact, p))
                 .collect();
             if domains.contains(&ImpactDomain::L2Topology) {
-                stp.all = true;
+                stp.all_topology = true;
             }
             if domains.contains(&ImpactDomain::Filter) {
                 let has =
@@ -1312,14 +1342,14 @@ fn assemble_layers(
                 return Err(format!("{l}: {}:{} has a link to {d}:{p}", end.0, end.1));
             }
             // The VLANs of an end that is a bridge port of the base are
-            // VLANs of the spanning tree rule.
+            // VLANs of the spanning tree topology-change rule.
             let key = match base.channels.get(end) {
                 Some(channel) => (end.0.clone(), channel.clone()),
                 None => end.clone(),
             };
             match base.bridge_ports.get(&key) {
-                Some(Some(vlans)) => stp.vlans.extend(vlans),
-                Some(None) => stp.all = true,
+                Some(Some(vlans)) => stp.topology_vlans.extend(vlans),
+                Some(None) => stp.all_topology = true,
                 None => {}
             }
         }
@@ -1380,7 +1410,9 @@ fn assemble_layers(
         named,
         spans: spans.clone(),
         base_bgp: parts.bgp.clone(),
+        base_endpoints: parts.endpoints.clone(),
         added,
+        added_devices,
         ..ScenarioPlan::default()
     };
     let mut filter_notes: Vec<(String, String)> = Vec::new();
@@ -1563,6 +1595,21 @@ fn assemble_layers(
                     cost: *cost,
                 });
             }
+            Layer::Semantic(SemanticPatch::BgpGracefulShutdown {
+                device,
+                vrf,
+                neighbor,
+            }) => {
+                vendor_of(&topo, l, device)?;
+                plan.graceful.push(crate::bgp_build::GracefulEdit {
+                    device: device.clone(),
+                    vrf: vrf.clone(),
+                    neighbor: *neighbor,
+                    layer: l.summary(),
+                    index: n,
+                    span: span.clone(),
+                });
+            }
         }
     }
     at.set(None);
@@ -1579,6 +1626,7 @@ fn assemble_layers(
                     far: far.get(d).cloned().unwrap_or_default(),
                     spans: spans.clone(),
                     stp: crate::scenario::StpChange::default(),
+                    added_device: plan.added_devices.contains(d),
                 },
             )
         })
@@ -1897,11 +1945,11 @@ fn expand<'a>(
                     }));
                 }
                 for (vrf, neighbor) in neighbors {
-                    add(Layer::State(StateOp::SessionDown(Adjacency::Bgp {
+                    add(Layer::Semantic(SemanticPatch::BgpGracefulShutdown {
                         device: device.clone(),
                         vrf: vrf.clone(),
                         neighbor,
-                    })));
+                    }));
                 }
             }
             Macro::FailDevices { devices } => {
@@ -2075,11 +2123,12 @@ fn assemble_pass(
         mtu: BTreeMap::new(),
         guard: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
+        links: BTreeMap::new(),
         ospf_ports: Vec::new(),
         ospf_active: BTreeSet::new(),
         bridge_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
-        links: BTreeMap::new(),
+        endpoints: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
         covered: BTreeMap::new(),
@@ -2129,7 +2178,7 @@ fn assemble_pass(
                 name,
                 config,
                 file,
-                collected: col,
+                collected: mut col,
             } => {
                 let doc = match read_json(&config) {
                     Ok(d) => d,
@@ -2155,6 +2204,28 @@ fn assemble_pass(
                 };
                 bgp_hidden.insert(name.clone(), hidden);
                 let mut cfg = vyos::read(&doc);
+                if plan.is_added_device(&name) && col.links.is_empty() {
+                    let src = source(patches, &name, &file);
+                    for i in &cfg.interfaces {
+                        if i.disabled
+                            || i.kind != vyos::config::Kind::Ethernet
+                            || i.name.contains('.')
+                        {
+                            continue;
+                        }
+                        col.links.push(collected::LinkRow {
+                            interface: i.name.clone(),
+                            mac: Some(format!(
+                                "{:?}",
+                                crate::scenario::synthetic_mac(&name, &i.name)
+                            )),
+                            parent: None,
+                            vlan: None,
+                            span: src
+                                .span(i.lines.first.max(1), i.lines.last.max(i.lines.first).max(1)),
+                        });
+                    }
+                }
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if let Some(down) = &down {
@@ -2727,6 +2798,10 @@ fn assemble_pass(
     let nx_profile = nxos::profile();
     let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
     for (d, (cfg, col, file, sections)) in &switches {
+        let ext = crate::links::External {
+            pass: plan.summary_pass(d),
+            ..Default::default()
+        };
         let (low, sum) = nxos::lower(
             d,
             source(patches, d, file),
@@ -2734,7 +2809,7 @@ fn assemble_pass(
             cfg,
             col,
             sections,
-            &crate::links::External::default(),
+            &ext,
         );
         igp_fibs.insert(d.clone(), low.igp);
         if let Some(x) = bgp_devices.get_mut(d) {
@@ -2748,6 +2823,7 @@ fn assemble_pass(
     for (d, (cfg, file, sections)) in &xr {
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
+            pass: plan.summary_pass(d),
             ..Default::default()
         };
         let (low, sum) = iosxr::lower(
@@ -2767,6 +2843,7 @@ fn assemble_pass(
     for (d, (cfg, file, sections)) in &xe {
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
+            pass: plan.summary_pass(d),
             ..Default::default()
         };
         let (low, sum) = iosxe::lower(
@@ -3090,6 +3167,7 @@ fn assemble_pass(
             call: 0,
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
+            graceful: &sc.graceful,
             filters: &sc.filters,
             checked: sc.checked.is_some(),
             routes: &sc.routes,
@@ -3112,7 +3190,118 @@ fn assemble_pass(
                 .insert((d.clone(), member.clone()), channel.clone());
         }
     }
+    // Include synthetic MACs of added devices so they are never placed as host endpoints.
+    for s in summaries.values() {
+        device_macs.extend(s.port_macs.values().copied());
+    }
     let mut joined = crate::links::join(&summaries, &next_hops, &device_macs);
+    // Synthesize peer neighbour entries for each `link-add` layer so paths
+    // over newly added routed links resolve with an explicit assumption.
+    if let Plan::Scenario(sc) = &plan {
+        for a in &sc.added {
+            for ((d1, p1), (d2, p2)) in [(&a.near, &a.far), (&a.far, &a.near)] {
+                let (Some(near_sum), Some(far_sum)) = (summaries.get(d1), summaries.get(d2)) else {
+                    continue;
+                };
+                if !joined
+                    .devices
+                    .get(d1)
+                    .is_some_and(|e| e.peers.contains_key(p1))
+                {
+                    continue;
+                }
+                let Some(&far_mac) = far_sum.port_macs.get(p2) else {
+                    continue;
+                };
+                let assumption = if sc.added_devices.contains(d1) || sc.added_devices.contains(d2) {
+                    format!(
+                        "{}; {}",
+                        crate::scenario::ADDED_LINK_ARP_ASSUMPTION,
+                        crate::scenario::ADDED_DEVICE_ASSUMPTION
+                    )
+                } else {
+                    crate::scenario::ADDED_LINK_ARP_ASSUMPTION.to_string()
+                };
+                for pa in &far_sum.port_addresses {
+                    if pa.port != *p2 {
+                        continue;
+                    }
+                    let local_iface = match pa.vlan {
+                        None => p1.clone(),
+                        Some(v) => {
+                            if let Some(local) = near_sum
+                                .port_addresses
+                                .iter()
+                                .find(|x| x.port == *p1 && x.vlan == Some(v))
+                            {
+                                format!("{}.{v}", local.port)
+                            } else {
+                                continue;
+                            }
+                        }
+                    };
+                    let mut spans = vec![a.span.clone()];
+                    spans.extend(pa.spans.iter().cloned());
+                    joined
+                        .devices
+                        .entry(d1.clone())
+                        .or_default()
+                        .added_neighbours
+                        .push(crate::links::AddedNeighbour {
+                            interface: local_iface,
+                            address: pa.address,
+                            far_device: d2.clone(),
+                            mac: far_mac,
+                            spans,
+                            assumption: assumption.clone(),
+                        });
+                }
+            }
+        }
+    }
+    if matches!(plan, Plan::Base) {
+        for (d, ext) in &joined.devices {
+            if !ext.endpoints.is_empty() {
+                e.endpoints.insert(d.clone(), ext.endpoints.clone());
+            }
+        }
+    }
+    if let Plan::Scenario(sc) = &plan {
+        // Physical host attachment is a property of the base snapshot: keep
+        // base endpoints whose own access port is still up and an unlinked
+        // edge port, even if an upstream trunk failure broke the MAC walk.
+        for (d, eps) in &sc.base_endpoints {
+            if sc.off.contains(d) {
+                continue;
+            }
+            let Some(sum) = summaries.get(d) else {
+                continue;
+            };
+            let ext = joined.devices.entry(d.clone()).or_default();
+            let mut added_any = false;
+            for ep in eps {
+                let port_up_edge = matches!(
+                    sum.ports.get(&ep.port),
+                    Some(Some(pv)) if pv.edge
+                );
+                if !port_up_edge || ext.peers.contains_key(&ep.port) {
+                    continue;
+                }
+                if !ext
+                    .endpoints
+                    .iter()
+                    .any(|x| x.port == ep.port && x.mac == ep.mac)
+                {
+                    ext.endpoints.push(ep.clone());
+                    added_any = true;
+                }
+            }
+            if added_any {
+                ext.endpoints
+                    .sort_by(|a, b| (&a.port, a.mac).cmp(&(&b.port, b.mac)));
+            }
+        }
+    }
     for (d, ext) in &joined.devices {
         for (port, peers) in &ext.peers {
             e.links.insert(
@@ -3475,6 +3664,11 @@ fn assemble_pass(
         }
         let pass = plan.pass(device);
         let bgp_routes = bgp_vrfs.remove(device).unwrap_or_default();
+        let added_neighbours = joined
+            .devices
+            .get(device)
+            .map(|e| e.added_neighbours.as_slice())
+            .unwrap_or(&[]);
         let low = vyos::lower_in(
             device,
             source(patches, device, &r.file),
@@ -3485,6 +3679,7 @@ fn assemble_pass(
             &twin_addresses,
             &pass,
             &bgp_routes,
+            added_neighbours,
         );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
         if !low.guard.is_empty() {

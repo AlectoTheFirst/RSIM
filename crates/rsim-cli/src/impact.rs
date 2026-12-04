@@ -15,15 +15,16 @@ use rsim_core::{Prefix, ReasonCode};
 use rsim_functions::{Route, RouteLookup};
 use rsim_ingest::scenario::{
     BGP_NOT_COMPUTED, GUARD_MISMATCH, NOT_RECOMPUTED, STP_AFTER_LINK_DOWN,
+    STP_AFTER_TOPOLOGY_CHANGE,
 };
 use serde_json::json;
 
 use crate::commands::{self, Loaded};
 use crate::error::{ErrorCode, QueryError};
 
-/// The suffix of the function of a port whose spanning tree state is not
-/// known after a link goes down.
-const STP_PORT: &str = "/stp-link-down";
+/// The suffixes of functions of a port whose spanning tree state is not known
+/// after a link goes down or layer 2 topology changes.
+const STP_PORTS: &[&str] = &["/stp-link-down", "/stp-topology-change"];
 /// The start of the file of a span of a layer.
 const LAYER_FILE: &str = "layer ";
 
@@ -106,7 +107,7 @@ pub fn cause_of(code: Option<ReasonCode>, text: &str) -> Option<&'static Cause> 
         Some(cause("U17"))
     } else if text.contains(NOT_RECOMPUTED) {
         Some(cause("W0"))
-    } else if text.contains(STP_AFTER_LINK_DOWN) {
+    } else if text.contains(STP_AFTER_LINK_DOWN) || text.contains(STP_AFTER_TOPOLOGY_CHANGE) {
         Some(cause("S4"))
     } else if code == Some(ReasonCode::UnhandledStanza) || text.contains("UnhandledStanza") {
         Some(cause("unhandled-stanza"))
@@ -428,7 +429,7 @@ pub fn report(
     // The ports with a spanning tree state that is not known.
     for f in t.functions() {
         let id = f.id().to_string();
-        if let Some(port) = id.strip_suffix(STP_PORT)
+        if let Some(port) = STP_PORTS.iter().find_map(|s| id.strip_suffix(s))
             && against.function(f.id()).is_none()
         {
             groups.of(cause("S4")).ports.push(port.to_string());
