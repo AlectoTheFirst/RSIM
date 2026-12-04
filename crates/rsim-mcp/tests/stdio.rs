@@ -775,6 +775,7 @@ fn the_argument_down_gives_the_scenario_answer_and_its_layers() {
             "table_query",
             "search",
             "run_claim",
+            "impact_report",
         ]
         .contains(&t["name"].as_str().unwrap());
         let p = &t["inputSchema"]["properties"]["down"];

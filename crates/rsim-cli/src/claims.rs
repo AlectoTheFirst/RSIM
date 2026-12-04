@@ -1278,7 +1278,7 @@ mod tests {
         let other = row(ClaimResult::Refuted, "asymmetric");
         let fails = row(ClaimResult::Refuted, "reply_fails");
         assert_eq!(rows_state(&[]), None);
-        assert_eq!(rows_state(&[ok.clone()]), Some("symmetric"));
+        assert_eq!(rows_state(std::slice::from_ref(&ok)), Some("symmetric"));
         assert_eq!(rows_state(&[ok.clone(), unknown.clone()]), Some("unknown"));
         assert_eq!(
             rows_state(&[ok.clone(), unknown.clone(), other.clone()]),

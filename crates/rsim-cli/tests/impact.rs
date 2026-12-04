@@ -258,7 +258,9 @@ fn the_impact_command_reports_the_changes_of_a_link_down_in_3_buckets() {
             "bgp sessions",
             "ospf adjacencies",
             "unhandled config lines",
-            "layer spans of the functions"
+            "function identifiers",
+            "layer spans of the functions",
+            "attachments"
         ])
     );
     assert_eq!(v["unchanged"]["devices"], json!([]));

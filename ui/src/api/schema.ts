@@ -683,6 +683,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/suites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Suites */
+        get: operations["listSuites"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/tables": {
         parameters: {
             query?: never;
@@ -794,6 +811,23 @@ export interface paths {
         };
         /** Coverage report */
         get: operations["getCoverage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/twins/{twin}/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Impact report */
+        get: operations["getImpact"];
         put?: never;
         post?: never;
         delete?: never;
@@ -930,6 +964,23 @@ export interface paths {
         };
         /** Source lines */
         get: operations["getSourceLines"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/twins/{twin}/suites/{suite}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Suite result */
+        get: operations["runSuite"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1118,6 +1169,44 @@ export interface components {
             mode: string;
             replies: components["schemas"]["ReplyJson"][];
             summary: components["schemas"]["PartJson"][];
+        };
+        /** @description Changed assertion */
+        AssertionChange: {
+            /** @description Result of the twin */
+            after: components["schemas"]["SuiteResult"];
+            /** @description Assertion name */
+            assertion: string;
+            /** @description Result of `against` */
+            before: components["schemas"]["SuiteResult"];
+            claim: string;
+            /** @description Claim result of the twin */
+            claim_after: components["schemas"]["ClaimResult"];
+            /** @description Claim result of `against` */
+            claim_before: components["schemas"]["ClaimResult"];
+            /** @description Expected result */
+            expect: components["schemas"]["ClaimResult"];
+            /** @description Changed evidence rows */
+            rows: components["schemas"]["EvidenceChange"][];
+            /** @description Suite name */
+            suite: string;
+        };
+        /** @description Assertion result */
+        AssertionOut: {
+            claim: string;
+            /** @description Claim result */
+            claim_result: components["schemas"]["ClaimResult"];
+            counts: components["schemas"]["Counts"];
+            /** @description Detail */
+            detail?: string;
+            /** @description Evidence rows with a result other than confirmed */
+            evidence: components["schemas"]["Evidence"][];
+            /** @description Expected result */
+            expect: components["schemas"]["ClaimResult"];
+            /** @description Assertion name */
+            name: string;
+            result: components["schemas"]["SuiteResult"];
+            /** @description Scope */
+            scope: string;
         };
         /** @description Context attribute */
         AttrJson: {
@@ -1390,6 +1479,31 @@ export interface components {
         };
         /** @description Column type */
         ColumnType: ("text" | "integer" | "boolean") | "address" | "prefix" | "list";
+        /** @description Confirmed impact */
+        Confirmed: {
+            assertions: components["schemas"]["AssertionChange"][];
+            convergence: components["schemas"]["ConvergenceChange"][];
+            /** @description Changed routes with a known route in the twin */
+            routes: components["schemas"]["RouteChange"][];
+            /**
+             * Format: uint
+             * @description Total of such routes
+             */
+            routes_total: number;
+            sessions: components["schemas"]["SessionChange"][];
+            symmetry: components["schemas"]["SymmetryChange"][];
+        };
+        /** @description Changed convergence */
+        ConvergenceChange: {
+            /** @description State of the twin */
+            after?: string | null;
+            /** @description State of `against` */
+            before?: string | null;
+            change: components["schemas"]["RowChange"];
+            detail: string;
+            /** @description Part of the route calculation */
+            scope: string;
+        };
         /** @description Counts */
         Counts: {
             /** Format: uint */
@@ -1583,7 +1697,7 @@ export interface components {
             vni?: components["schemas"]["Field_uint32"] | null;
         };
         /** @description Error code */
-        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "forbidden";
+        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden";
         /** @description Evidence row */
         Evidence: {
             detail: string;
@@ -1724,6 +1838,25 @@ export interface components {
         IcmpName: "echo-request" | "echo-reply";
         /** @description ICMP type */
         IcmpTypeArg: components["schemas"]["IcmpName"] | number;
+        /**
+         * ImpactOut
+         * @description Impact report
+         */
+        ImpactOut: {
+            /** @description Compared twin */
+            against: components["schemas"]["TwinJson"];
+            confirmed: components["schemas"]["Confirmed"];
+            kind: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            /** @description Suites */
+            suites: string[];
+            topology: string;
+            twin: components["schemas"]["TwinJson"];
+            /** @description Uncertain impact, one entry for each cause */
+            uncertain: components["schemas"]["Uncertain"][];
+            unchanged: components["schemas"]["Unchanged"];
+        };
         /** @description Brief ingress */
         IngressBriefJson: {
             device?: string | null;
@@ -2289,6 +2422,27 @@ export interface components {
             /** @description Proxy credential */
             proxy_credential?: string | null;
         };
+        /** @description Changed route */
+        RouteChange: {
+            /** @description Route of the twin */
+            after?: components["schemas"]["RouteSide"] | null;
+            /** @description Route of `against` */
+            before?: components["schemas"]["RouteSide"] | null;
+            change: components["schemas"]["RowChange"];
+            device: string;
+            /** @description Route lookup function */
+            function: string;
+            prefix: string;
+            vrf: string;
+        };
+        /** @description Route */
+        RouteSide: {
+            /** @description Route kind */
+            kind: string;
+            next_hops: string[];
+            /** @description Reason of an unknown route */
+            unknown?: string | null;
+        };
         /**
          * RoutesOut
          * @description Routes
@@ -2422,6 +2576,30 @@ export interface components {
         SecretKeyOut: {
             /** @description Secret key present */
             present: boolean;
+        };
+        /** @description Changed session */
+        SessionChange: {
+            /** @description State of the twin */
+            after?: components["schemas"]["SessionSide"] | null;
+            /** @description State of `against` */
+            before?: components["schemas"]["SessionSide"] | null;
+            change: components["schemas"]["RowChange"];
+            device: string;
+            /** @description Device of the peer */
+            far?: string | null;
+            /** @description Interface of an OSPF adjacency */
+            interface?: string | null;
+            /** @description Peer address, or router ID of an OSPF neighbour */
+            peer: string;
+            /** @description bgp or ospf */
+            protocol: string;
+            vrf: string;
+        };
+        /** @description Session state */
+        SessionSide: {
+            /** @description Reason of the state */
+            cause: string;
+            state: string;
         };
         /** SetAnswerOut */
         SetAnswerOut: {
@@ -2700,6 +2878,46 @@ export interface components {
             /** Format: uint32 */
             last_line: number;
         };
+        /** @description Suite of a list */
+        SuiteBrief: {
+            /**
+             * Format: uint
+             * @description Assertion count
+             */
+            assertions: number;
+            /** @description Suite name */
+            suite: string;
+        };
+        /**
+         * SuiteOut
+         * @description Suite result
+         */
+        SuiteOut: {
+            assertions: components["schemas"]["AssertionOut"][];
+            kind: string;
+            result: components["schemas"]["SuiteResult"];
+            /** Format: uint32 */
+            rsim_json: number;
+            /** @description Suite name */
+            suite: string;
+            topology: string;
+            twin: components["schemas"]["TwinJson"];
+        };
+        /**
+         * @description Suite result
+         * @enum {string}
+         */
+        SuiteResult: "pass" | "fail" | "unknown";
+        /**
+         * SuitesOut
+         * @description Suites
+         */
+        SuitesOut: {
+            kind: string;
+            /** Format: uint32 */
+            rsim_json: number;
+            suites: components["schemas"]["SuiteBrief"][];
+        };
         /**
          * SummarizeOut
          * @description Table summary
@@ -2720,6 +2938,20 @@ export interface components {
             verdict?: components["schemas"]["VerdictJson"] | null;
             /** @description Verdict */
             verdict_kind?: string | null;
+        };
+        /** @description Changed stateful symmetry of the flow of an assertion */
+        SymmetryChange: {
+            /** @description State of the twin */
+            after: string;
+            /** @description First assertion with the query of the flow */
+            assertion: string;
+            /** @description State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown */
+            before: string;
+            detail: string;
+            /** @description True for a symmetric flow whose reply fails or is asymmetric in the twin */
+            regression: boolean;
+            /** @description Suite name */
+            suite: string;
         };
         /** @description Table */
         TableDef: {
@@ -2912,6 +3144,54 @@ export interface components {
             /** @description Snapshot time */
             snapshot?: string | null;
         };
+        /** @description Uncertain impact of one cause */
+        Uncertain: {
+            assertions: components["schemas"]["AssertionChange"][];
+            /** @description U15, U16, U17, W0, S4, unhandled-stanza, convergence, session or other */
+            cause: string;
+            convergence: components["schemas"]["ConvergenceChange"][];
+            /** @description Data that resolves the cause */
+            needs: string;
+            /** @description Ports with a spanning tree state that is not known */
+            ports: string[];
+            /** @description Reason text */
+            reason: string;
+            /** @description Routes that are unknown in the twin */
+            routes: components["schemas"]["RouteChange"][];
+            /**
+             * Format: uint
+             * @description Total of such routes
+             */
+            routes_total: number;
+            sessions: components["schemas"]["SessionChange"][];
+            symmetry: components["schemas"]["SymmetryChange"][];
+            unhandled: components["schemas"]["UnhandledChange"][];
+        };
+        /** @description Unchanged scope */
+        Unchanged: {
+            /** @description The compared data */
+            compared: string[];
+            /** @description Devices with no difference in the compared data */
+            devices: string[];
+            /** @description VRFs with an equal forwarding table on the devices with a difference */
+            vrfs: components["schemas"]["VrfRef"][];
+        };
+        /** @description Unhandled config lines */
+        UnhandledChange: {
+            device: string;
+            /**
+             * Format: uint
+             * @description Line count
+             */
+            lines: number;
+            /** @description Coverage path */
+            path: string;
+            /**
+             * Format: uint
+             * @description Stanza count
+             */
+            stanzas: number;
+        };
         /** @description Unhandled stanza */
         UnhandledLineOut: {
             /**
@@ -2991,6 +3271,11 @@ export interface components {
             /** @description Verdict */
             kind: string;
             reason?: components["schemas"]["ReasonJson"] | null;
+        };
+        /** @description VRF of a device */
+        VrfRef: {
+            device: string;
+            vrf: string;
         };
         /**
          * WrittenOut
@@ -4767,6 +5052,35 @@ export interface operations {
             };
         };
     };
+    listSuites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuitesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     listTables: {
         parameters: {
             query?: never;
@@ -4994,6 +5308,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TableOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getImpact: {
+        parameters: {
+            query?: {
+                /** @description Compared twin */
+                against?: string;
+                /** @description Suites */
+                suite?: string;
+                /** @description Most route changes of each list */
+                limit?: string;
+                /** @description Links down, each as <device>:<interface> */
+                down?: string[];
+            };
+            header?: never;
+            path: {
+                twin: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImpactOut"];
                 };
             };
             /** @description Problem */
@@ -5294,6 +5648,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SourceLinesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    runSuite: {
+        parameters: {
+            query?: {
+                /** @description Links down, each as <device>:<interface> */
+                down?: string[];
+            };
+            header?: never;
+            path: {
+                twin: string;
+                suite: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuiteOut"];
                 };
             };
             /** @description Problem */
