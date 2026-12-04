@@ -2005,12 +2005,14 @@ fn expand<'a>(
 /// The down interfaces of each device of the layers: the interface of a
 /// link-down layer, and the far end of each link of the interface in the
 /// base, with the links that name the interface as their far end. A
-/// sub-interface with no link of its own, for example `eth1.10`, takes down
-/// the sub-interface with the same number of the far end of each link of
-/// its interface, for example `eth3.10`. The second map holds these far
-/// sub-interfaces, other than the interfaces that a layer names. A
-/// device-down layer gives the far end of each link of the device. A far
-/// port with 2 or more peers stays up through the other peers.
+/// sub-interface, for example `eth1.10`, with no link of its own or with
+/// only the far ends of the links of its interface, is a VLAN on the trunk
+/// of its interface. It takes down the sub-interface with the same number
+/// of each far end on a device of a vendor with a route calculation, for
+/// example `eth3.10`, and no port of another far device. The second map
+/// holds these far sub-interfaces, other than the interfaces that a layer
+/// names. A device-down layer gives the far end of each link of the device.
+/// A far port with 2 or more peers stays up through the other peers.
 #[allow(clippy::type_complexity)]
 fn layer_downs(
     base: &Topology,
@@ -2039,10 +2041,21 @@ fn layer_downs(
                 vendor_of(base, l, device)?;
                 let key = (device.clone(), interface.clone());
                 let mut far = far_of(&key);
-                if far.is_empty()
-                    && let Some((port, number)) = interface.rsplit_once('.')
+                let vlan = interface
+                    .rsplit_once('.')
+                    .map(|(port, number)| (far_of(&(device.clone(), port.to_string())), number));
+                if let Some((trunk, number)) = vlan
+                    && (far.is_empty() || (!trunk.is_empty() && far.is_subset(&trunk)))
                 {
-                    for (d, p) in far_of(&(device.clone(), port.to_string())) {
+                    far.clear();
+                    for (d, p) in trunk {
+                        let routed = base
+                            .vendors
+                            .get(&d)
+                            .is_some_and(|v| crate::scenario::VENDORS.contains(&v.as_str()));
+                        if !routed {
+                            continue;
+                        }
                         let sub = format!("{p}.{number}");
                         derived.entry(d.clone()).or_default().insert(sub.clone());
                         far.insert((d, sub));
@@ -4788,6 +4801,33 @@ mod layer_tests {
             down(&e, "r1:eth1"),
             set(&[("r1", &["eth1"]), ("r2", &["eth3"])])
         );
+    }
+
+    #[test]
+    fn a_layer_on_a_vlan_of_a_trunk_keeps_the_far_port_up() {
+        let mut e = estate(&[
+            (("r1", "eth0"), &[("sw", "port/25")]),
+            (("r1", "eth0.10"), &[("sw", "port/25")]),
+            (("sw", "port/25"), &[("r1", "eth0")]),
+            (("r1", "eth1"), &[("r2", "eth3")]),
+            (("r1", "eth1.20"), &[("r2", "eth3")]),
+            (("r2", "eth3"), &[("r1", "eth1")]),
+        ]);
+        e.vendors.insert("r1".into(), "vyos".into());
+        e.vendors.insert("sw".into(), "unifi".into());
+        assert_eq!(down(&e, "r1:eth0.10"), set(&[("r1", &["eth0.10"])]));
+        assert_eq!(
+            down(&e, "r1:eth1.20"),
+            set(&[("r1", &["eth1.20"]), ("r2", &["eth3.20"])])
+        );
+        // A layer on the physical port refuses a far device of a vendor
+        // with no route calculation.
+        let refused = layer_downs(
+            &e,
+            &[(0, &Layer::link_down("r1:eth0").unwrap())],
+            &std::cell::Cell::new(None),
+        );
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     #[test]
