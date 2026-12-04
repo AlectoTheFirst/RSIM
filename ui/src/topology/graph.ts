@@ -30,6 +30,10 @@ export interface MapNode {
   functions: number | null;
   /** Whether the card has the hatch: a node outside the twin. */
   hatch: boolean;
+  /** Whether the device has an exit interface at the edge of the twin. */
+  edge: boolean;
+  /** Whether the device performs layer 3 routing. */
+  router: boolean;
 }
 
 export interface LinkEnd {
@@ -326,15 +330,21 @@ export function buildGraph(input: GraphInput): MapGraph {
   };
   const devices = input.topology.nodes
     .filter(isTwinDevice)
-    .map((n) => ({ name: n.device ?? n.id, functions: n.functions ?? null, kind: n.kind === "network" ? ("network" as const) : ("device" as const) }))
+    .map((n) => ({
+      name: n.device ?? n.id,
+      functions: n.functions ?? null,
+      kind: n.kind === "network" ? ("network" as const) : ("device" as const),
+      edge: n.edge === true,
+      router: n.router === true,
+    }))
     .sort((x, y) => natural(x.name, y.name));
   for (const d of devices) {
-    add({ id: deviceId(d.name), kind: d.kind, label: d.name, device: d.name, count: null, functions: d.functions, hatch: false });
+    add({ id: deviceId(d.name), kind: d.kind, label: d.name, device: d.name, count: null, functions: d.functions, hatch: false, edge: d.edge, router: d.router });
   }
   const idOf = apiNodeId(input.topology.nodes);
   const peers = input.topology.nodes.filter((n) => n.kind === "peer").sort((x, y) => natural(x.label, y.label) || natural(x.id, y.id));
   for (const n of peers) {
-    add({ id: peerId(n.id), kind: "peer", label: n.label, device: null, count: null, functions: null, hatch: true });
+    add({ id: peerId(n.id), kind: "peer", label: n.label, device: null, count: null, functions: null, hatch: true, edge: false, router: false });
   }
   const pair = new Map<string, Pair>();
   const pairOf = (layer: Layer, x: string, y: string): Pair => {
@@ -368,7 +378,7 @@ export function buildGraph(input: GraphInput): MapGraph {
     .filter((o) => node.has(deviceId(o.device)))
     .sort((x, y) => natural(x.neighbour, y.neighbour) || natural(x.device, y.device) || natural(x.port ?? "", y.port ?? ""));
   for (const o of outside) {
-    add({ id: outsideId(o.neighbour), kind: "outside", label: o.neighbour, device: null, count: null, functions: null, hatch: true });
+    add({ id: outsideId(o.neighbour), kind: "outside", label: o.neighbour, device: null, count: null, functions: null, hatch: true, edge: false, router: false });
   }
   for (const o of outside) {
     const d = deviceId(o.device);
@@ -403,7 +413,7 @@ export function buildGraph(input: GraphInput): MapGraph {
   for (const e of ends) {
     const id = endpointId(e.device, e.label);
     const fresh = !node.has(id);
-    add({ id, kind: "endpoint", label: e.label, device: e.device, count: null, functions: null, hatch: false });
+    add({ id, kind: "endpoint", label: e.label, device: e.device, count: null, functions: null, hatch: false, edge: false, router: false });
     const p = pairOf("physical", deviceId(e.device), id);
     if (!fresh && p.links.some((l) => (p.a === id ? l.b.port : l.a.port) === (e.port === null ? null : basePort(e.port)))) continue;
     const dev = portEnd(e.port);
@@ -414,7 +424,7 @@ export function buildGraph(input: GraphInput): MapGraph {
     const n = input.endpoints?.get(d.name) ?? 0;
     if (n <= 0) continue;
     const id = groupId(d.name);
-    add({ id, kind: "endpoints", label: "", device: d.name, count: n, functions: null, hatch: false });
+    add({ id, kind: "endpoints", label: "", device: d.name, count: n, functions: null, hatch: false, edge: false, router: false });
     pairOf("physical", deviceId(d.name), id);
   }
   const pairs = [...pair.values()].sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));

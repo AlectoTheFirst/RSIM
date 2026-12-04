@@ -220,11 +220,13 @@ export function defaultBy(def: TableDef | null, verb: "unique" | "top"): string[
 }
 
 /** The URL of the API request of a state. */
-export function apiUrl(twin: string, s: TablesState, def: TableDef | null): string | null {
+export function apiUrl(twin: string, s: TablesState, def: TableDef | null, down: readonly string[] = []): string | null {
   const p = verbPath(s.verb);
   if (!p || !s.table) return null;
-  const q = new URLSearchParams(apiParams(s, def)).toString();
-  return `/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(s.table)}/${p}${q ? `?${q}` : ""}`;
+  const q = new URLSearchParams(apiParams(s, def));
+  for (const d of down) q.append("down", d);
+  const qs = q.toString();
+  return `/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(s.table)}/${p}${qs ? `?${qs}` : ""}`;
 }
 
 /** The formats of a table export. */
@@ -235,17 +237,24 @@ export type ExportFormat = (typeof EXPORT_FORMATS)[number];
 export const EXPORT_LABELS: Record<ExportFormat, string> = { csv: "CSV", parquet: "Parquet" };
 
 /** The URL of the export of the filtered rows of a state, in the order of its sort, with the columns that are not hidden. */
-export function exportUrl(twin: string, s: TablesState, def: TableDef | null, format: ExportFormat): string | null {
+export function exportUrl(
+  twin: string,
+  s: TablesState,
+  def: TableDef | null,
+  format: ExportFormat,
+  down: readonly string[] = [],
+): string | null {
   if (!s.table || !def) return null;
   const q = new URLSearchParams(s.filters.map((f) => [filterKey(f), f.value]));
   if (s.sort.length) q.set("sort", s.sort.join(","));
   if (s.hide.length) q.set("columns", def.columns.map((c) => c.name).filter((c) => !s.hide.includes(c)).join(","));
   q.set("format", format);
+  for (const d of down) q.append("down", d);
   return `/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(s.table)}/export?${q.toString()}`;
 }
 
 /** The request of a state as an rsim command. */
-export function tableCommand(topology: string, s: TablesState, def: TableDef | null): string {
+export function tableCommand(topology: string, s: TablesState, def: TableDef | null, down: readonly string[] = []): string {
   const args = ["rsim", topology, shellWord(s.table), s.verb];
   if (s.verb === "describe") return args.join(" ");
   if (s.verb === "lpm") args.push(shellWord(s.address));
@@ -254,6 +263,7 @@ export function tableCommand(topology: string, s: TablesState, def: TableDef | n
     if (k === "ascending") args.push("--ascending");
     else args.push(shellWord(`--${k}`), shellWord(v));
   }
+  for (const d of down) args.push("--down", shellWord(d));
   return args.join(" ");
 }
 

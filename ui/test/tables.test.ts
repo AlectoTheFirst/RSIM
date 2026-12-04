@@ -159,6 +159,19 @@ describe("API parameters", () => {
       "rsim leaf-spine fib show '--x$(touch${IFS}y)' 1 --limit 200",
     );
   });
+
+  it("adds down layers to table URLs, exports and commands", () => {
+    const down = ["core1:pppoe0", "core2:eth1"];
+    expect(apiUrl("snapshot-2026-12-04-120009", base, FIB, down)).toBe(
+      "/v1/twins/snapshot-2026-12-04-120009/tables/fib/rows?device=r1%2Cr2&limit=200&down=core1%3Apppoe0&down=core2%3Aeth1",
+    );
+    expect(exportUrl("snapshot-2026-12-04-120009", base, FIB, "csv", down)).toBe(
+      "/v1/twins/snapshot-2026-12-04-120009/tables/fib/export?device=r1%2Cr2&format=csv&down=core1%3Apppoe0&down=core2%3Aeth1",
+    );
+    expect(tableCommand("store:<data folder>", base, FIB, down)).toBe(
+      "rsim store:<data folder> fib show --device r1,r2 --limit 200 --down core1:pppoe0 --down core2:eth1",
+    );
+  });
 });
 
 describe("filters of a column", () => {

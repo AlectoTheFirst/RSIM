@@ -18,7 +18,7 @@ import { TopologyView } from "./topology/TopologyView";
 import { type Prefs, applyTheme, loadPrefs, savePrefs } from "./theme";
 import { WhatIfBar } from "./whatif/WhatIfBar";
 import { WhatIfView } from "./whatif/WhatIfView";
-import { type EditIn, type WhatIfMode, type WhatIfSession, activeTwinId, enabledLayerCount, parseEditsOverlay } from "./whatif/model";
+import { type EditIn, type WhatIfMode, type WhatIfSession, activeDownTargets, activeTwinId, enabledLayerCount, parseEditsOverlay } from "./whatif/model";
 
 interface Result {
   twin: string;
@@ -27,6 +27,7 @@ interface Result {
   /** The round trip of the query in ms, and the timing that the server gives. */
   ms: number;
   timing: ServerTiming;
+  down: string[];
 }
 
 /** The time between 2 reads of the twin list, for a newer run of the store. */
@@ -85,6 +86,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const state = twinState(listed ? twins : null, twin);
   const usable = state === "ready" ? twin : "";
   const evalTwin = activeTwinId(usable, whatIfSession, whatIfMode);
+  const downTargets = useMemo(() => activeDownTargets(whatIfSession, whatIfMode), [whatIfSession, whatIfMode]);
   const whatIfCount = enabledLayerCount(whatIfSession);
   const whatIfOverlay = useMemo(
     () => (whatIfSession && whatIfMode === "scenario" ? parseEditsOverlay(whatIfSession) : null),
@@ -131,23 +133,23 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       .catch(() => setInfo(null));
   }, [usable]);
 
-  async function load(t: string, qid: string, since: number = performance.now()) {
+  async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
     setBusy(true);
     setProblem(null);
     try {
-      const { out, timing } = await getQuery(t, qid);
-      // The result holds the snapshot that the answer names; its steps and
-      // source lines read that snapshot.
-      setResult({ twin: out.twin.id, qid, out, ms: performance.now() - since, timing });
+      const { out, timing } = await getQuery(t, qid, down);
+      // An unnamed link-down twin is addressed by its base snapshot plus `down`.
+      const resultTwin = down.length > 0 ? out.twin.base : out.twin.id;
+      setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
       // A query on the store pins the page to the run of its answer.
-      if (out.twin.id !== t) {
-        setTwin(out.twin.id);
-        replaceUrlTwin(out.twin.id);
+      if (resultTwin !== t && !whatIfSession) {
+        setTwin(resultTwin);
+        replaceUrlTwin(resultTwin);
       }
       setFields(fieldsOf(out.query as unknown as Record<string, unknown>));
     } catch (e) {
       if (replaced(e) && t !== "store") {
-        await rerun(t, qid, since);
+        await rerun(t, qid, since, down);
         return;
       }
       setResult(null);
@@ -165,13 +167,13 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   }
 
   /** Runs the query again on the newest snapshot after its snapshot is replaced. */
-  async function rerun(old: string, qid: string, since: number = performance.now()) {
+  async function rerun(old: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
     if (rerunning.current) return;
     rerunning.current = true;
     toast(`${old} replaced`);
     refreshTwins();
     try {
-      await load("store", qid, since);
+      await load("store", qid, since, down);
     } finally {
       rerunning.current = false;
     }
@@ -207,7 +209,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setTwin(run);
     if (result && view === "Trace") {
       window.history.pushState(null, "", `?twin=${encodeURIComponent(run)}&q=${encodeURIComponent(result.qid)}`);
-      void load(run, result.qid);
+      void load(run, result.qid, performance.now(), downTargets);
     } else if (view === "Trace") {
       window.history.pushState(null, "", `?twin=${encodeURIComponent(run)}`);
     } else {
@@ -235,13 +237,13 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setProblem(null);
     const since = performance.now();
     try {
-      const made = await createQuery(targetTwin, requestBody(fields));
+      const made = await createQuery(targetTwin, requestBody(fields), downTargets);
       // The answer of a query on the store pins the page to its run.
       if (made.twin !== targetTwin && !whatIfSession) setTwin(made.twin);
       refreshTwins();
       const search = `?twin=${encodeURIComponent(made.twin)}&q=${encodeURIComponent(made.qid)}`;
       window.history.pushState(null, "", search);
-      await load(made.twin, made.qid, since);
+      await load(made.twin, made.qid, since, downTargets);
     } catch (e) {
       setResult(null);
       setProblem(e instanceof ApiProblem ? `query refused: ${e.detail}` : String(e));
@@ -356,6 +358,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         <TopologyView
           twin={evalTwin}
           qid={queryOf(search)}
+          down={downTargets}
           search={search}
           navigate={navigate}
           onFunctions={(device) => navigate(functionsSearch(activeTwin, device))}
@@ -375,6 +378,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <div class="page fill">
         <TablesView
           twin={activeTwin}
+          down={downTargets}
           row={prefs.row}
           catalog={catalog}
           search={search}
@@ -397,6 +401,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <TraceView
         twin={activeTwin}
         baseTwin={traceBaseTwin}
+        down={downTargets}
         fields={fields}
         onFields={setFields}
         result={result}

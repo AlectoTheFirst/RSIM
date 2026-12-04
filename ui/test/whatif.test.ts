@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { stepUrl } from "../src/api/client";
+import { explainCommand, rsimCommand as queryRsimCommand } from "../src/page/query";
 import {
   type ImpactOut,
   type PacketSetJson,
@@ -104,7 +106,20 @@ describe("scenario names and session twin resolution", () => {
       ],
     };
     expect(activeDownTargets(unnamed, "scenario")).toEqual(["core1:eth0"]);
+    expect(activeDownTargets(unnamed, "base")).toEqual([]);
     expect(rsimCommand(unnamed)).toBe("rsim impact store:<data> --down core1:eth0");
+    expect(stepUrl("snapshot-2026-12-04-070000", "q1", 0, 2, null, ["core1:pppoe0"])).toBe(
+      "/v1/twins/snapshot-2026-12-04-070000/queries/q1/branches/0/steps/2?down=core1%3Apppoe0",
+    );
+    expect(stepUrl("snapshot-2026-12-04-070000", "q1", 0, 2, 1, ["core1:pppoe0"])).toBe(
+      "/v1/twins/snapshot-2026-12-04-070000/queries/q1/branches/0/steps/2?reply_of=1&down=core1%3Apppoe0",
+    );
+    expect(queryRsimCommand("path", "snapshot-2026-12-04-070000", { "destination.ip": "1.1.1.1" }, ["core1:pppoe0"])).toBe(
+      "rsim path store:<data folder> --destination.ip 1.1.1.1 --down core1:pppoe0",
+    );
+    expect(explainCommand("path", "snapshot-2026-12-04-070000", { "destination.ip": "1.1.1.1" }, 0, 2, null, ["core1:pppoe0"])).toBe(
+      "rsim explain store:<data folder> --destination.ip 1.1.1.1 --branch 0 --step 2 --down core1:pppoe0",
+    );
   });
 });
 

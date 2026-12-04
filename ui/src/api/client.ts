@@ -193,8 +193,12 @@ export async function getTwin(id: string): Promise<{ twin: Twin; topology: strin
 export async function createQuery(
   twin: string,
   body: Record<string, unknown>,
+  down: readonly string[] = [],
 ): Promise<{ twin: string; qid: string }> {
-  const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries`, {
+  const q = new URLSearchParams();
+  for (const d of down) q.append("down", d);
+  const qs = q.toString();
+  const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries${qs ? `?${qs}` : ""}`, {
     method: "POST",
     headers: JSON_HEADERS,
     body: JSON.stringify(body),
@@ -232,8 +236,14 @@ export function serverTiming(header: string | null): ServerTiming {
 }
 
 /** The full form of a query answer, with the server timing of the response. */
-export async function getQuery(twin: string, qid: string): Promise<{ out: PathAnswer | SetAnswer; timing: ServerTiming }> {
-  const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}?form=full`, {
+export async function getQuery(
+  twin: string,
+  qid: string,
+  down: readonly string[] = [],
+): Promise<{ out: PathAnswer | SetAnswer; timing: ServerTiming }> {
+  const q = new URLSearchParams({ form: "full" });
+  for (const d of down) q.append("down", d);
+  const r = await send(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}?${q.toString()}`, {
     headers: { accept: "application/json" },
   });
   const out = (await r.json()) as PathAnswer | SetAnswer;
@@ -247,9 +257,14 @@ export function stepUrl(
   branch: number,
   step: number,
   replyOf: number | null,
+  down: readonly string[] = [],
 ): string {
   const base = `/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/branches/${branch}/steps/${step}`;
-  return replyOf === null ? base : `${base}?reply_of=${replyOf}`;
+  const q = new URLSearchParams();
+  if (replyOf !== null) q.set("reply_of", String(replyOf));
+  for (const d of down) q.append("down", d);
+  const qs = q.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 /** The URL of the masked source lines of a span of a twin. */
@@ -312,13 +327,18 @@ export function topologyFileUrl(twin: string, params: Record<string, string>): s
 }
 
 /** The drawing of the paths of a query answer. */
-export async function getPathDrawing(twin: string, qid: string): Promise<TopologyOut> {
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/topology`);
+export async function getPathDrawing(twin: string, qid: string, down: readonly string[] = []): Promise<TopologyOut> {
+  const q = new URLSearchParams();
+  for (const d of down) q.append("down", d);
+  const qs = q.toString();
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/topology${qs ? `?${qs}` : ""}`);
 }
 
 /** The brief form `steps` of a query answer: the branches with their steps and verdicts. */
-export async function getQuerySteps(twin: string, qid: string): Promise<PathBrief | SetBrief> {
-  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}?form=steps`);
+export async function getQuerySteps(twin: string, qid: string, down: readonly string[] = []): Promise<PathBrief | SetBrief> {
+  const q = new URLSearchParams({ form: "steps" });
+  for (const d of down) q.append("down", d);
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}?${q.toString()}`);
 }
 
 /** The whole inventory as stored. */
@@ -465,8 +485,14 @@ export async function getImpact(
 }
 
 /** The difference of a query answer between `twin` and `against`. */
-export async function getQueryDiff(twin: string, qid: string, against: string): Promise<QueryDiffOut> {
+export async function getQueryDiff(
+  twin: string,
+  qid: string,
+  against: string,
+  down: readonly string[] = [],
+): Promise<QueryDiffOut> {
   const q = new URLSearchParams({ against });
+  for (const d of down) q.append("down", d);
   return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/diff?${q.toString()}`);
 }
 

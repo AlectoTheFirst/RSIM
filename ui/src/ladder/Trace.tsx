@@ -107,6 +107,7 @@ export interface TraceResult {
   twin: string;
   qid: string;
   out: PathAnswer | SetAnswer;
+  down?: readonly string[];
 }
 
 /** The rows of the ladder: the forward path, the reply, or both one after the other. */
@@ -249,6 +250,7 @@ export function TraceView(props: {
   twin: string;
   /** Base snapshot twin to diff against when a What-If scenario twin is evaluated. */
   baseTwin?: string | null;
+  down?: readonly string[];
   fields: Fields;
   onFields: (f: Fields) => void;
   result: TraceResult | null;
@@ -291,13 +293,14 @@ export function TraceView(props: {
   const setMode = out?.kind === "set_answer";
   const reply = out ? asksReply(out) : true;
 
+  const resultDown = result?.down ?? [];
   const diffBase =
-    result && props.baseTwin && result.twin !== props.baseTwin
+    result && props.baseTwin && (result.twin !== props.baseTwin || resultDown.length > 0)
       ? props.baseTwin
       : result && result.out.twin.base && result.out.twin.base !== result.out.twin.id
         ? result.out.twin.base
         : null;
-  const diffKey = result && diffBase ? `${result.twin}\u0000${result.qid}\u0000${diffBase}` : "";
+  const diffKey = result && diffBase ? `${result.twin}\u0000${result.qid}\u0000${diffBase}\u0000${resultDown.join(",")}` : "";
 
   useEffect(() => {
     if (!result || !diffBase) {
@@ -306,7 +309,7 @@ export function TraceView(props: {
     }
     let live = true;
     setDiffState({ key: diffKey, out: null, err: null, busy: true });
-    getQueryDiff(result.twin, result.qid, diffBase)
+    getQueryDiff(result.twin, result.qid, diffBase, resultDown)
       .then((d) => {
         if (live) setDiffState({ key: diffKey, out: d, err: null, busy: false });
       })
@@ -486,14 +489,14 @@ export function TraceView(props: {
     if (!result) return;
     // The step of an answer opens through the query type of its query.
     const sent = fieldsOf(result.out.query as unknown as Record<string, unknown>);
-    copy(explainCommand(setMode ? "set" : "path", result.twin, sent, row.path.branch, st.index, row.path.replyOf), "rsim explain command");
+    copy(explainCommand(setMode ? "set" : "path", result.twin, sent, row.path.branch, st.index, row.path.replyOf, resultDown), "rsim explain command");
   };
   const copyUrl = (row: StepRow) => {
     if (!result) return;
     const st = row.steps[row.steps.length - 1]!;
-    copy(new URL(stepUrl(result.twin, result.qid, row.path.branch, st.index, row.path.replyOf), window.location.href).href, "step URL");
+    copy(new URL(stepUrl(result.twin, result.qid, row.path.branch, st.index, row.path.replyOf, resultDown), window.location.href).href, "step URL");
   };
-  const copyCommand = () => copy(rsimCommand(queryMode(fields), twin, fields), "rsim command");
+  const copyCommand = () => copy(rsimCommand(queryMode(fields), twin, fields, props.down ?? []), "rsim command");
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
