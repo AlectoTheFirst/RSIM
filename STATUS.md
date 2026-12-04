@@ -62,10 +62,11 @@ Complete:
 - part W4: the control-plane summary of a twin, the query claims `reachable`, `isolated` and `stateful-symmetry`, the guardrail suites with the command `rsim suite`, the routes `/v1/suites` and the tools `list_suites` and `run_suite`, and the impact report with the buckets confirmed, uncertain by cause and unchanged: the command `rsim impact` with its exit code as a gate, the route `/v1/twins/{twin}/impact` and the tool `impact_report`
 - part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with the functions, the BGP results and the coverage results of the base, and the benchmark `cargo bench -p rsim-collect --bench delta`
 - part W6, the additive layers: the layer `link-add` between 2 ports that can end a link, and the layer `add-device` with the config of a new VyOS, NX-OS, IOS-XR or IOS-XE device and no collected state. An added device has no link to the twin: a routed port with no collected MAC ends no link, and the twin of a switch with no collected port state does not build.
+- part W6, the blast radius and the sweep: the packets of a set query whose result a scenario changes, with the changed paths and the regressions of the stateful symmetry (`rsim blast-radius`, the tool `blast_radius`), and the same difference for the failure of each link of a twin (`rsim sweep`, the tool `sweep`)
 
 A named scenario takes each layer. The unnamed scenario of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` takes only the layer `link-down`.
 
-Not started, of part W6: the semantic patches, the macros, the blast-radius difference and the failure sweep.
+Not started, of part W6: the semantic patches and the macros.
 
 ## Other parts
 

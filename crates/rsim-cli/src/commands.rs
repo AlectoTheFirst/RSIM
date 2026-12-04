@@ -60,6 +60,9 @@ pub struct Loaded {
     /// The BGP sessions, the OSPF adjacencies and the convergence of the
     /// route calculation of a store twin.
     pub control: rsim_ingest::control::Control,
+    /// The far ends of each port with a link, by device and port. A
+    /// hand-built topology has none.
+    pub links: BTreeMap<(String, String), Vec<(String, String)>>,
     /// The base of the scenarios of a store twin, built when a scenario is
     /// first built on the twin.
     pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
@@ -170,6 +173,46 @@ pub fn load_base(topology: &str, layers: &LayerOptions) -> Result<Loaded, QueryE
     load_store_at(data, Some(cycle), &[])
 }
 
+/// The twin of `topology` with the layers of `layers`, the snapshot twin
+/// that it is built on, the data folder of the store and the layers. A
+/// twin with no layer is its own base. It writes nothing.
+pub fn load_for_sweep(
+    topology: &str,
+    layers: &LayerOptions,
+) -> Result<(Option<Loaded>, Loaded, String, crate::blast::Layers), QueryError> {
+    let invalid = |d: String| QueryError::new(ErrorCode::InvalidQuery, d);
+    let Some(data) = topology.strip_prefix(STORE_PREFIX) else {
+        return Err(invalid(format!(
+            "{topology} is not a store twin; a sweep needs {STORE_PREFIX}<data folder>"
+        )));
+    };
+    let base = load_base(topology, layers)?;
+    let plan = match (&layers.scenario, &layers.scenarios) {
+        (Some(_), _) if !layers.down.is_empty() => {
+            return Err(invalid("a command takes --down or --scenario".into()));
+        }
+        (Some(_), None) => return Err(invalid("--scenario needs --scenarios <folder>".into())),
+        (Some(name), Some(folder)) => {
+            let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+            crate::blast::Layers {
+                layers: r.plan.layers.clone(),
+                named: Some((r.name, r.plan)),
+            }
+        }
+        (None, _) => crate::blast::Layers {
+            layers: self::layers(&layers.down)?,
+            named: None,
+        },
+    };
+    let twin = if plan.layers.is_empty() {
+        None
+    } else {
+        let named = plan.named.as_ref().map(|(n, p)| (n.as_str(), p));
+        Some(load_on(&base, data, &plan.layers, named)?)
+    };
+    Ok((twin, base, data.to_string(), plan))
+}
+
 /// The link-down layers of `<device>:<interface>` texts, in order.
 pub fn layers(down: &[String]) -> Result<Vec<rsim_ingest::scenario::Layer>, QueryError> {
     down.iter()
@@ -219,6 +262,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         source: None,
         previews: Vec::new(),
         control: Default::default(),
+        links: BTreeMap::new(),
         scenario_base: Default::default(),
     })
 }
@@ -411,6 +455,7 @@ fn loaded(
     };
     let previews = estate.previews.clone();
     let control = estate.control.clone();
+    let links = estate.links.clone();
     let coverage = estate.coverage.clone();
     let bgp = estate.bgp.clone();
     let facts = estate.facts.clone();
@@ -448,6 +493,7 @@ fn loaded(
         source: Some(crate::sources::SourceStore::new(store, snap)),
         previews,
         control,
+        links,
         scenario_base: Default::default(),
     })
 }

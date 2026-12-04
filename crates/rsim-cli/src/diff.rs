@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The JSON value of `v` with each field `provenance` removed.
-fn plain<T: Serialize>(v: &T) -> Value {
+pub(crate) fn plain<T: Serialize>(v: &T) -> Value {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(m) => {

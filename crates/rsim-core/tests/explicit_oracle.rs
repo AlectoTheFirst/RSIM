@@ -669,6 +669,38 @@ fn a_copy_to_another_arena_has_the_same_members() {
 }
 
 #[test]
+fn a_copy_to_an_arena_of_another_base_has_the_same_members() {
+    let port = |p: u16| {
+        RulePredicate::exact(Match {
+            dst_port: PortCond::one(p),
+            ..Match::any()
+        })
+    };
+    let (dns, ssh) = (port(53), port(22));
+    let a = SetArena::new(&SetBase::build([&dns]).unwrap(), None);
+    let b = SetArena::new(&SetBase::build([&ssh]).unwrap(), None);
+    let headers = |arena: &Arc<SetArena>| {
+        [53, 22, 80]
+            .iter()
+            .map(|p| PacketSet::single(arena, &dummy().with_dst_port(*p)))
+            .reduce(|x, y| x.union(&y))
+            .unwrap()
+    };
+    let x = headers(&a).split(&dns).unmatched;
+    let y = x.copy_to(&b);
+    let built = headers(&b).split(&dns).unmatched;
+    assert!(!y.is_empty());
+    assert!(y.is_subset(&built) && built.is_subset(&y));
+    assert_eq!(y.describe(), x.describe());
+    // The copy is a set of the second arena.
+    assert_eq!(
+        y.split(&ssh).matched.describe(),
+        built.split(&ssh).matched.describe()
+    );
+    assert!(a.fault().is_none() && b.fault().is_none());
+}
+
+#[test]
 fn a_set_over_the_budget_gives_the_fault_node_budget() {
     let base = SetBase::build([]).unwrap();
     let a = SetArena::new(&base, Some(100));

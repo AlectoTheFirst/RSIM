@@ -44,6 +44,7 @@ fn loaded() -> Loaded {
         source: None,
         previews: Vec::new(),
         control: Default::default(),
+        links: Default::default(),
         scenario_base: Default::default(),
     }
 }

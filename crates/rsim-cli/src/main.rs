@@ -150,6 +150,36 @@ enum Command {
         #[command(flatten)]
         layers: LayerFlags,
     },
+    /// The packets of a set query whose result the layers of a scenario
+    /// change, with the changed paths and the regressions of the stateful
+    /// symmetry.
+    BlastRadius {
+        #[command(flatten)]
+        query: SetArgs,
+        /// The most rows of each list.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// The blast radius of the failure of each link of a twin for a set
+    /// query.
+    Sweep {
+        #[command(flatten)]
+        query: SetArgs,
+        /// A device whose links fail. The option can repeat. Without it
+        /// and without --link, each link of the twin fails.
+        #[arg(long)]
+        device: Vec<String>,
+        /// A link that fails, as <device>:<interface>. The option can
+        /// repeat.
+        #[arg(long)]
+        link: Vec<String>,
+        /// The most links.
+        #[arg(long)]
+        members: Option<usize>,
+        /// The most rows of each list of a link.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// One trace step of the answer.
     Explain {
         #[command(flatten)]
@@ -687,6 +717,46 @@ fn main() -> ExitCode {
             let code = gate_code(r.as_ref().map(rsim_cli::impact::gate));
             let _ = emit(&cli, r, impact_text);
             code
+        }
+        Command::BlastRadius { query, limit } => {
+            let layers = query.layers();
+            if layers.down.is_empty() && layers.scenario.is_none() {
+                return usage_error("blast-radius needs --down or --scenario");
+            }
+            let input = query.input();
+            let r = commands::load_base(&input.topology, &layers).and_then(|base| {
+                let t = commands::load_layered_on(&input.topology, &layers, &base)?;
+                rsim_cli::blast::radius(&input, &t, &base, *limit)
+            });
+            emit(&cli, r, text::blast_radius)
+        }
+        Command::Sweep {
+            query,
+            device,
+            link,
+            members,
+            limit,
+        } => {
+            let input = query.input();
+            let select = rsim_cli::blast::Selector {
+                devices: device.clone(),
+                links: link.clone(),
+            };
+            let r = commands::load_for_sweep(&input.topology, &query.layers()).and_then(
+                |(twin, base, data, layers)| {
+                    rsim_cli::blast::sweep(
+                        &input,
+                        twin.as_ref().unwrap_or(&base),
+                        &base,
+                        &data,
+                        &layers,
+                        &select,
+                        *members,
+                        *limit,
+                    )
+                },
+            );
+            emit(&cli, r, text::sweep)
         }
         Command::Scenario {
             scenarios,

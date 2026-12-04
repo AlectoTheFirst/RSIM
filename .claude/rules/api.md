@@ -59,6 +59,7 @@ With no inventory database, the server has no sign-in and accepts only a loopbac
 | REST API on a loopback port | `cargo run -p rsim-api -- --listen 127.0.0.1:8787`. Add `--store <data folder>` for the twin `store`, `--scenarios <folder>` for the named scenarios, `--suites <folder>` for the guardrail suites, and `--allow-origin <origin>` for a browser. `rsim-api --openapi` prints the OpenAPI document. |
 | API tests | `cargo test -p rsim-api` |
 | Suite and impact tests of the API | `cargo test -p rsim-api --test impact`. One test seeds a store from the folder `demo` and runs one impact request on a named scenario with 4 layers. |
+| Blast radius and sweep on the demo store | `cargo test -p rsim-api --test blast`. The test seeds a store from the folder `demo` and runs `rsim_cli::blast::radius` and `rsim_cli::blast::sweep` on a scenario with an added trunk. The tools `blast_radius` and `sweep` have no REST route. |
 | REST API with the inventory | `cargo run -p rsim-api -- --inventory <postgres URL>`. It applies the migrations at the start, serves `/v1/inventory`, and has sign-in: while no user exists, the UI shows the one-time setup page that makes the first admin. Add `--listen 0.0.0.0:8787` for a container, `--public-origin https://<host>` for the host behind a proxy, and `--trusted-proxy <address/length>` for the proxy whose `X-Forwarded-For` and `X-Forwarded-Proto` the server reads. |
 | Sign-in tests | `cargo test -p rsim-api --test auth` and `cargo test -p rsim-inventory --test auth` |
 | UI test of the server | `cargo test -p rsim-api --test ui` |

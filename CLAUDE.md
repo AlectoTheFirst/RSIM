@@ -160,6 +160,8 @@ Before a change is done, read each new or changed text of the change against thi
 | Path query on a named scenario | Add `--scenario <name> --scenarios <folder>` to a `path` command on `store:<data folder>`. |
 | Guardrail suite | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>`. The exit code is 0 for pass, 1 for fail and 3 for unknown. |
 | Impact report of a scenario | `cargo run -p rsim-cli -- impact store:<data folder> --scenario <name> --scenarios <folder> --suite <suite file>`, or `--down <device>:<interface>` for an unnamed scenario. The exit code is 0, 1 or 3 as for a suite. |
+| Blast radius of a scenario for a set query | `cargo run -p rsim-cli -- blast-radius store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --scenario <name> --scenarios <folder>`, or `--down <device>:<interface>` for an unnamed scenario. The command takes the flags of `rsim set`. |
+| Sweep of the link failures of a twin | `cargo run -p rsim-cli -- sweep store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --device <device>`. Each selected link fails in turn, and each result is compared with the twin. |
 | Decision diagram tests | `cargo test -p rsim-dd` |
 | Decision diagram tests, release build with the validator | `cargo test -p rsim-dd --release --features dd-check` |
 | Decision diagram benchmark | `cargo bench -p rsim-dd --bench ops` |

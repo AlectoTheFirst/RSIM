@@ -70,6 +70,8 @@ fn golden() -> Vec<(String, String)> {
                 && !n.ends_with(".summary.json")
                 && !n.ends_with(".steps.json")
                 && !n.starts_with("claim-")
+                && !n.starts_with("blast-radius-")
+                && !n.starts_with("sweep-")
         })
         .map(|p| {
             (

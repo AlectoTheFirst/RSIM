@@ -1796,7 +1796,8 @@ impl PacketSet {
         .is_some_and(|e| e != Edge::FALSE)
     }
 
-    /// The same set in another arena of the same base.
+    /// The same set in another arena. The base of the other arena can be
+    /// the base of another twin.
     pub fn copy_to(&self, arena: &Arc<SetArena>) -> PacketSet {
         if Arc::ptr_eq(arena, &self.arena) {
             return self.clone();
