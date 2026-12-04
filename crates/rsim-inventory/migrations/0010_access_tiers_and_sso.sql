@@ -280,3 +280,11 @@ ALTER TABLE auth_events
         'mapping_created', 'mapping_changed', 'mapping_deleted',
         'settings_changed', 'refused'
     ));
+
+CREATE TABLE saml_seen_assertions (
+    provider_id bigint NOT NULL REFERENCES sso_providers (id) ON DELETE CASCADE,
+    assertion_id text NOT NULL CHECK (assertion_id <> '' AND length(assertion_id) <= 512),
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (provider_id, assertion_id)
+);
+CREATE INDEX saml_seen_assertions_expiry ON saml_seen_assertions (expires_at);

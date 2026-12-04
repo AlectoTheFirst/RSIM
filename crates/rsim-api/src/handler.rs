@@ -87,6 +87,7 @@ pub struct State {
     long_queries: Mutex<LongQueries>,
     pub(crate) inventory: Option<crate::inventory::InventoryHandle>,
     pub(crate) rate: crate::auth::Rate,
+    pub(crate) sso: crate::sso::SsoRuntime,
 }
 
 impl State {
@@ -107,6 +108,7 @@ impl State {
             long_queries: Mutex::new(LongQueries::default()),
             inventory: None,
             rate: crate::auth::Rate::default(),
+            sso: crate::sso::SsoRuntime::default(),
         }
     }
 
@@ -462,7 +464,14 @@ pub fn handle(state: &State, req: &Request) -> Response {
     if let Some(p) = check_host(state, req) {
         return p.response();
     }
-    let origin = req.headers.get("origin").cloned();
+    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').skip(1).collect();
+    let is_saml_acs =
+        req.method == "POST" && matches!(segs.as_slice(), ["v1", "auth", "sso", _, "acs"]);
+    let origin = if is_saml_acs {
+        None
+    } else {
+        req.headers.get("origin").cloned()
+    };
     if let Some(o) = &origin
         && !state.settings.allow_origins.contains(o)
         && !own_origin(state, o)
@@ -482,7 +491,6 @@ pub fn handle(state: &State, req: &Request) -> Response {
         )
         .response();
     }
-    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').skip(1).collect();
     let user = if req.method == "OPTIONS" {
         None
     } else {

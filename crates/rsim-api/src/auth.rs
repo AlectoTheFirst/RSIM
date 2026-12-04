@@ -261,7 +261,12 @@ fn session_cookie<'a>(state: &State, req: &'a Request) -> Option<&'a str> {
     })
 }
 
-fn set_cookie(state: &State, req: &Request, value: &str, max_age: u64) -> (String, String) {
+pub(crate) fn set_cookie(
+    state: &State,
+    req: &Request,
+    value: &str,
+    max_age: u64,
+) -> (String, String) {
     let secure = if https(state, req) { "; Secure" } else { "" };
     (
         "set-cookie".into(),
@@ -345,7 +350,8 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
             return Err(r);
         }
     }
-    if let Some(u) = &user
+    if g != Gate::Open
+        && let Some(u) = &user
         && u.via == Via::Session
         && !matches!(req.method.as_str(), "GET" | "HEAD")
         && !req.headers.contains_key("origin")
@@ -1004,6 +1010,7 @@ pub fn route_auth(
             inv.run(db.revoke_token(u, id)).map_err(from_error)?;
             Ok(no_content())
         }
+        ["sso", sso_rest @ ..] => crate::sso::route_sso(state, req, sso_rest),
         _ => Err(problem(
             404,
             "not_found",

@@ -2732,6 +2732,42 @@ impl Db {
         Ok(settings.clone())
     }
 
+    /// Records a SAML assertion ID for replay detection. Returns true if the
+    /// assertion ID has not been seen before for this provider.
+    pub async fn record_saml_assertion(
+        &self,
+        provider_id: i64,
+        assertion_id: &str,
+        ttl_secs: i64,
+    ) -> Result<bool> {
+        let id = assertion_id.trim();
+        if id.is_empty() || id.chars().count() > 512 {
+            return Err(Error::Invalid(
+                "the SAML assertion ID has 1 to 512 characters".into(),
+            ));
+        }
+        let secs = ttl_secs.clamp(60, 86_400) as f64;
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await?;
+        check_schema(&tx).await?;
+        tx.execute(
+            "DELETE FROM saml_seen_assertions WHERE expires_at < now()",
+            &[],
+        )
+        .await?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO saml_seen_assertions (provider_id, assertion_id, expires_at)
+                 VALUES ($1, $2, now() + make_interval(secs => $3::double precision))
+                 ON CONFLICT (provider_id, assertion_id) DO NOTHING",
+                &[&provider_id, &id, &secs],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(inserted == 1)
+    }
+
     /// Records a refused request of a user, or of no user.
     pub async fn refused(
         &self,
