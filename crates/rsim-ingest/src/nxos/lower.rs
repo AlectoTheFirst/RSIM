@@ -1491,10 +1491,11 @@ impl L<'_> {
         }
         let v6: Prefix = "::/0".parse().expect("a valid prefix");
         t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
-        // A scenario pass writes no guard row.
+        // A scenario pass writes no guard row. A table with no guard gets
+        // no guard result from the rows of the base.
         let scenario = matches!(vx.pass, crate::scenario::Pass::Scenario(_));
         if collected && (guard || scenario) {
-            self.guard(&mut t, vrf, active, col, names, next, vx);
+            self.guard(&mut t, vrf, active, col, names, next, vx, guard);
         }
         t
     }
@@ -1604,6 +1605,7 @@ impl L<'_> {
         names: &Names,
         next: &str,
         vx: &Vx<'_>,
+        flags: bool,
     ) {
         let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
@@ -1720,6 +1722,7 @@ impl L<'_> {
             computed,
             &mut self.out.guard,
             &mut self.out.base,
+            flags,
         );
     }
 }

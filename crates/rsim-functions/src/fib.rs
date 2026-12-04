@@ -296,6 +296,19 @@ impl Fib {
         Some((p, &self.groups[self.entries[*id as usize].group as usize]))
     }
 
+    /// True if `other` holds the same prefixes, each with the same route
+    /// and the same RIB guard result. The order of insertion is not
+    /// compared.
+    pub fn same_routes(&self, other: &Fib) -> bool {
+        let (a, b) = (self.trie.entries(), other.trie.entries());
+        a.len() == b.len()
+            && a.iter().zip(&b).all(|((p, x), (q, y))| {
+                p == q
+                    && self.entries[**x as usize].guard == other.entries[**y as usize].guard
+                    && self.route(**x) == other.route(**y)
+            })
+    }
+
     /// All routes in prefix order.
     pub fn entries(&self) -> Vec<(Prefix, Route)> {
         self.trie
