@@ -105,7 +105,7 @@ pub fn lower(
     ext: &External,
 ) -> (Lowered, Summary) {
     let names = super::names(cfg);
-    let st = state::read(sections, &names);
+    let mut st = state::read(sections, &names);
     let mut acls = cfg.acls.clone();
     for acl in acls.values_mut() {
         place_unreadable(acl);
@@ -123,6 +123,29 @@ pub fn lower(
         ..nxos::Config::default()
     };
     let mut l = L::new(device, file, profile, &shared);
+    if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.l3.interfaces.is_none()
+    {
+        let mut map = BTreeMap::new();
+        for i in &cfg.interfaces {
+            if i.admin_up == Some(false) {
+                continue;
+            }
+            map.insert(
+                i.name.clone(),
+                crate::iosxr::state::IfState {
+                    oper_up: Some(true),
+                    admin_down: false,
+                    mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                    speed_mbps: None,
+                    full_duplex: None,
+                    mtu: None,
+                    span: l.span(i.lines),
+                },
+            );
+        }
+        st.l3.interfaces = Some(Ok(map));
+    }
     for (name, e) in [
         ("interfaces", error(&st.l3.interfaces)),
         ("rib", error(&st.l3.rib)),

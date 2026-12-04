@@ -442,7 +442,35 @@ pub fn sweep(
     members: Option<usize>,
     limit: Option<usize>,
 ) -> Result<SweepOut, QueryError> {
-    let members = limit_of(members, MEMBER_LIMIT, MEMBER_LIMIT_MAX)?;
+    sweep_with_cap(
+        input,
+        twin,
+        base,
+        data,
+        layers,
+        select,
+        members,
+        limit,
+        MEMBER_LIMIT,
+        MEMBER_LIMIT_MAX,
+    )
+}
+
+/// [`sweep`] with caller-specified default and maximum member counts.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_with_cap(
+    input: &SetInput,
+    twin: &Loaded,
+    base: &Loaded,
+    data: &str,
+    layers: &Layers,
+    select: &Selector,
+    members: Option<usize>,
+    limit: Option<usize>,
+    default_members: usize,
+    max_members: usize,
+) -> Result<SweepOut, QueryError> {
+    let members = limit_of(members, default_members, max_members)?;
     let limit = limit_of(limit, ROW_LIMIT, ROW_LIMIT_MAX)?;
     let groups = link_groups(&twin.links);
     let mut out = SweepOut::new(&input.topology, twin.identity.clone(), input.echo());

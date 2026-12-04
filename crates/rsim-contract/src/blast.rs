@@ -18,8 +18,12 @@ pub const ROW_LIMIT: usize = 50;
 pub const ROW_LIMIT_MAX: usize = 1000;
 /// The most members of a sweep with no limit in the request.
 pub const MEMBER_LIMIT: usize = 64;
-/// The most members that a request can ask for.
+/// The most members that a local CLI request can ask for.
 pub const MEMBER_LIMIT_MAX: usize = 1024;
+/// The most members of a sweep on the HTTP server with no limit in the request.
+pub const SERVER_MEMBER_LIMIT: usize = 16;
+/// The most members that an HTTP or HTTP-MCP request can ask for.
+pub const SERVER_MEMBER_LIMIT_MAX: usize = 32;
 
 /// Blast radius of a set query
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

@@ -266,6 +266,7 @@ fn add_isp(b: &mut TwinBuilder) {
                 owner: addr.to_string(),
                 mac: Some(mac.parse().unwrap()),
                 spans: Vec::new(),
+                assumption: None,
             }],
         );
     }

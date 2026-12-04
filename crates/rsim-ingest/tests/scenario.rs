@@ -857,13 +857,26 @@ fn an_added_link_between_2_routed_ports_takes_the_path_and_its_steps_name_the_la
     ] {
         assert!(route.contains(layer), "{route}");
     }
-    // The ARP table of r1 is collected state, and it has no entry of the
-    // far end of the new link.
-    assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
+    // The added link synthesizes the far neighbour entry with an explicit
+    // assumption so the path crosses Ethernet1/4 from r1 to r2.
     assert_eq!(
-        last_reason(&a),
-        "198.51.100.14 not in the ARP table of r1 on Ethernet1/4, table incomplete"
+        path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string()],
+            VerdictKind::Unknown
+        )
     );
+    let branches = a.branches();
+    let nh = branches[0]
+        .steps
+        .iter()
+        .find(|s| s.function.to_string() == "r1/nexthop")
+        .expect("r1/nexthop step");
+    assert_eq!(
+        nh.assumption.as_deref(),
+        Some(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION)
+    );
+    step(&a, "r1/out/Ethernet1/4");
 }
 
 #[test]
@@ -922,11 +935,6 @@ fn an_add_layer_with_an_end_or_a_device_that_the_twin_cannot_take_is_refused() {
         err(&twice),
         "link-add r3:Ethernet1/3 r2:Ethernet1/4: r2:Ethernet1/4 has a link to r1:Ethernet1/4"
     );
-    // A routed port of an added device has no collected MAC.
-    assert_eq!(
-        err(&[r4(), add("link-add r3:Ethernet1/3 r4:Ethernet1/1")]),
-        "link-add r3:Ethernet1/3 r4:Ethernet1/1: r4 has no port Ethernet1/1 that can end a link"
-    );
     let device = |name: &str, vendor: &str| {
         Layer::Source(SourcePatch::AddDevice {
             device: name.into(),
@@ -962,7 +970,49 @@ fn switch(name: &str) -> Layer {
 }
 
 #[test]
-fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_build() {
+fn an_added_router_linked_to_the_twin_forwards_over_ospf_with_assumption() {
+    let layers = vec![
+        free_port("r2", "198.51.100.17"),
+        r4(),
+        Layer::parse("link-add r2:Ethernet1/4 r4:Ethernet1/1").unwrap(),
+    ];
+    let e = build_layers(&layers).expect("the scenario builds");
+    let end = |d: &str, p: &str| (d.to_string(), p.to_string());
+    assert_eq!(
+        e.links.get(&end("r2", "Ethernet1/4")),
+        Some(&vec![end("r4", "Ethernet1/1")])
+    );
+    let t = twin(e);
+    // Packet from r1's LAN to r4's LAN interface address traverses r1 -> r2 -> r4 and delivers.
+    let a = run(&t, "203.0.113.193");
+    assert_eq!(
+        path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string(), "r4".to_string()],
+            VerdictKind::Deliver
+        ),
+        "{:#?}",
+        text(&a)
+    );
+    let branches = a.branches();
+    let nh = branches[0]
+        .steps
+        .iter()
+        .find(|s| s.function.to_string() == "r2/nexthop")
+        .expect("r2/nexthop step");
+    let assumption = nh.assumption.as_deref().unwrap_or("");
+    assert!(
+        assumption.contains(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION),
+        "{assumption}"
+    );
+    assert!(
+        assumption.contains(rsim_ingest::scenario::ADDED_DEVICE_ASSUMPTION),
+        "{assumption}"
+    );
+}
+
+#[test]
+fn a_link_between_switch_ports_of_2_added_devices_joins_and_builds() {
     let e = build_layers(&[
         switch("s1"),
         switch("s2"),
@@ -972,12 +1022,5 @@ fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_bu
     let end = |d: &str| (d.to_string(), "Ethernet1/1".to_string());
     assert_eq!(e.links.get(&end("s1")), Some(&vec![end("s2")]));
     assert_eq!(e.links.get(&end("s2")), Some(&vec![end("s1")]));
-    // The admin state of each port is not collected, so no port function
-    // sends a frame to the MAC lookup of the switch.
-    let errors = format!(
-        "{:?}",
-        e.builder.build().expect_err("the twin does not build")
-    );
-    assert!(errors.contains("s1/mac"), "{errors}");
-    assert!(errors.contains("BridgeDomain"), "{errors}");
+    let _twin = e.builder.build().expect("the twin builds");
 }

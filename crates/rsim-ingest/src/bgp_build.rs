@@ -479,6 +479,17 @@ impl BgpBuild {
     }
 }
 
+/// A graceful-shutdown edit of one BGP neighbour.
+#[derive(Clone, Debug)]
+pub struct GracefulEdit {
+    pub device: String,
+    pub vrf: String,
+    pub neighbor: IpAddr,
+    pub layer: String,
+    pub index: usize,
+    pub span: SourceSpan,
+}
+
 /// The input of the BGP calculation of a scenario.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario<'a> {
@@ -490,6 +501,7 @@ pub struct Scenario<'a> {
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
     pub sessions: &'a [SessionEdit],
+    pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
     /// sessions whose state the filter check does not decide.
     pub filters: &'a [crate::session_check::FilterCheck],
@@ -1045,6 +1057,35 @@ pub fn build(
                     cause: e.layer.clone(),
                 });
             }
+        }
+        for e in sc.graceful {
+            let near = SessionEnd {
+                device: e.device.clone(),
+                vrf: e.vrf.clone(),
+                neighbor: e.neighbor,
+            };
+            let Some(i) = at(&near) else {
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: no bgp process of the vrf {} on {}",
+                        e.layer, e.vrf, e.device
+                    ),
+                ));
+                continue;
+            };
+            let Some(n) = processes[i].neighbors.get_mut(&e.neighbor) else {
+                refused.push((
+                    e.index,
+                    format!(
+                        "{}: no neighbor {} in the vrf {} of {}",
+                        e.layer, e.neighbor, e.vrf, e.device
+                    ),
+                ));
+                continue;
+            };
+            n.graceful_shutdown = true;
+            n.spans.push(e.span.clone());
         }
         let was: BTreeMap<(&str, &str), &BgpProcess> = sc
             .base
@@ -1759,8 +1800,14 @@ pub fn build(
         igp_routes,
         observed,
     };
-    // A calculation of a scenario takes the collected selection only when
-    // it reads what the calculation of the base at the same position reads.
+    // A calculation of a scenario takes the collected selection for the
+    // full input when it reads what the base calculation at the same
+    // position reads; otherwise unchanged prefix groups reuse the base
+    // result through `compute_on`.
+    let base_read = scenario.and_then(|sc| {
+        let b = sc.base?;
+        b.reads.get(sc.call).or_else(|| b.reads.last())
+    });
     if let Some(sc) = scenario {
         let base = sc.base.and_then(|b| b.reads.get(sc.call));
         let same = base.is_some_and(|r| {
@@ -1777,7 +1824,22 @@ pub fn build(
     let result = match held.and_then(|r| r.result_of(&input, &igp)) {
         Some(result) => result,
         None => (!input.processes.is_empty()).then(|| {
-            let r = rsim_routing::bgp::compute(&input, &Igp { tables: &igp });
+            let r = match base_read.and_then(|br| {
+                let comp = br.result.as_ref()?;
+                let res = comp.result.as_deref()?.as_ref().ok()?;
+                Some((br, res))
+            }) {
+                Some((br, base_res)) => rsim_routing::bgp::compute_on(
+                    &input,
+                    &Igp { tables: &igp },
+                    &rsim_routing::bgp::BaseBgp {
+                        input: &br.input,
+                        igp: &Igp { tables: &br.igp },
+                        result: base_res,
+                    },
+                ),
+                None => rsim_routing::bgp::compute(&input, &Igp { tables: &igp }),
+            };
             Arc::new(r.map_err(|e| e.to_string()))
         }),
     };

@@ -768,6 +768,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/twins/{twin}/blast-radius": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Blast radius */
+        post: operations["blastRadius"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/twins/{twin}/claims/{claim}": {
         parameters: {
             query?: never;
@@ -983,6 +1000,23 @@ export interface paths {
         get: operations["runSuite"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/twins/{twin}/sweep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link failure sweep */
+        post: operations["sweepLinks"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1292,6 +1326,91 @@ export interface components {
             bindings: components["schemas"]["Bindings"];
             /** Format: uint64 */
             version: number;
+        };
+        /**
+         * BlastRadiusArgs
+         * @description Blast radius of a set query
+         */
+        BlastRadiusArgs: {
+            /** @description Destination addresses */
+            "destination.ip"?: components["schemas"]["SetArg"] | null;
+            /** @description Destination MACs */
+            "destination.mac"?: components["schemas"]["SetArg"] | null;
+            /** @description Destination ports */
+            "destination.port"?: components["schemas"]["SetArg"] | null;
+            /** @description DSCP values */
+            dscp?: components["schemas"]["SetArg"] | null;
+            /** @description ECN values */
+            ecn?: components["schemas"]["SetArg"] | null;
+            /** @description Answer form */
+            form?: components["schemas"]["Form"] | null;
+            /** @description Fragments */
+            fragment?: components["schemas"]["SetArg"] | null;
+            /** @description ICMP codes */
+            icmp_code?: components["schemas"]["SetArg"] | null;
+            /** @description ICMP types */
+            icmp_type?: components["schemas"]["SetArg"] | null;
+            /** @description Ingress */
+            ingress?: string | null;
+            /** @description Inner layer 2 priorities */
+            inner_l2_priority?: components["schemas"]["SetArg"] | null;
+            /** @description Layer 2 priorities */
+            l2_priority?: components["schemas"]["SetArg"] | null;
+            /**
+             * Format: uint
+             * @description Most rows of each list
+             */
+            limit?: number | null;
+            /** @description Protocol numbers */
+            "network.iana_number"?: components["schemas"]["SetArg"] | null;
+            /** @description Inner VLANs */
+            "network.inner.vlan.id"?: components["schemas"]["SetArg"] | null;
+            /** @description Inner TPIDs */
+            "network.inner.vlan.tpid"?: components["schemas"]["SetArg"] | null;
+            /** @description Protocols */
+            "network.transport"?: components["schemas"]["SetArg"] | null;
+            /** @description VLANs */
+            "network.vlan.id"?: components["schemas"]["SetArg"] | null;
+            /** @description TPIDs */
+            "network.vlan.tpid"?: components["schemas"]["SetArg"] | null;
+            /** @description Replies */
+            reply?: boolean | null;
+            /** @description Source addresses */
+            "source.ip"?: components["schemas"]["SetArg"] | null;
+            /** @description Source MACs */
+            "source.mac"?: components["schemas"]["SetArg"] | null;
+            /** @description Source ports */
+            "source.port"?: components["schemas"]["SetArg"] | null;
+            /** @description TCP flags */
+            tcp_flags?: components["schemas"]["SetArg"] | null;
+            /** @description Topology */
+            topology: string;
+        };
+        /**
+         * BlastRadiusOut
+         * @description Blast radius
+         */
+        BlastRadiusOut: {
+            /** @description Compared twin */
+            against: components["schemas"]["TwinJson"];
+            /** @description Packets with a changed result */
+            changed: components["schemas"]["ResultChange"][];
+            /**
+             * Format: uint
+             * @description Count of the packet sets with a changed result
+             */
+            changed_total: number;
+            /** @description Compared packets */
+            compared: components["schemas"]["PacketSetJson"];
+            kind: string;
+            /** @description Changed paths */
+            paths: components["schemas"]["PathDiff"];
+            query: components["schemas"]["SetEcho"];
+            /** Format: uint32 */
+            rsim_json: number;
+            symmetry: components["schemas"]["SymmetryDiff"];
+            topology: string;
+            twin: components["schemas"]["TwinJson"];
         };
         /** @description Brief branch */
         BranchBriefJson: {
@@ -2055,6 +2174,27 @@ export interface components {
             topology: string;
             twin: components["schemas"]["TwinJson"];
         };
+        /** @description Changed path */
+        PathChange: {
+            /** @description Path in `against`, for a changed path */
+            before?: components["schemas"]["PathSide"] | null;
+            change: components["schemas"]["RowChange"];
+            /**
+             * Format: uint
+             * @description Index of the first step that differs, for a changed path
+             */
+            first_step?: number | null;
+            /** @description Path in the twin, or in `against` for a removed path */
+            path: components["schemas"]["PathSide"];
+            /** @description True if the reply of a changed path differs */
+            reply_changed: boolean;
+        };
+        /** @description Changed paths */
+        PathDiff: {
+            /** @description Counts of all changes */
+            counts: components["schemas"]["DiffCounts"];
+            paths: components["schemas"]["PathChange"][];
+        };
         /**
          * PathQueryArgs
          * @description Path query fields
@@ -2146,6 +2286,19 @@ export interface components {
             topology: string;
             /** @description Unstated fields */
             unstated?: components["schemas"]["Unstated"] | null;
+        };
+        /** @description Path of one twin */
+        PathSide: {
+            /** @description Devices of the steps, each once in order */
+            devices: string[];
+            /**
+             * Format: uint
+             * @description Branch index
+             */
+            index: number;
+            /** @description The step at `first_step`, if the path has it */
+            step?: components["schemas"]["StepLineJson"] | null;
+            verdict: components["schemas"]["VerdictJson"];
         };
         /** @description Path step */
         PathStep: {
@@ -2402,6 +2555,14 @@ export interface components {
             timeout_seconds: components["schemas"]["Resolved4"];
             tls_ca_file: components["schemas"]["Resolved"];
             tls_trust: components["schemas"]["Resolved6"];
+        };
+        /** @description Packets with a changed result */
+        ResultChange: {
+            /** @description Result in the twin, or null for packets with no result */
+            after?: components["schemas"]["SummaryResultJson"] | null;
+            /** @description Result in `against`, or null for packets with no result */
+            before?: components["schemas"]["SummaryResultJson"] | null;
+            packets: components["schemas"]["PacketSetJson"];
         };
         /**
          * RevertIn
@@ -2957,6 +3118,116 @@ export interface components {
             /** @description Verdict */
             verdict_kind?: string | null;
         };
+        /**
+         * SweepArgs
+         * @description Sweep of the link failures for a set query
+         */
+        SweepArgs: {
+            /** @description Destination addresses */
+            "destination.ip"?: components["schemas"]["SetArg"] | null;
+            /** @description Destination MACs */
+            "destination.mac"?: components["schemas"]["SetArg"] | null;
+            /** @description Destination ports */
+            "destination.port"?: components["schemas"]["SetArg"] | null;
+            /** @description Devices whose links fail, each link of the twin with no value */
+            devices?: string[] | null;
+            /** @description DSCP values */
+            dscp?: components["schemas"]["SetArg"] | null;
+            /** @description ECN values */
+            ecn?: components["schemas"]["SetArg"] | null;
+            /** @description Answer form */
+            form?: components["schemas"]["Form"] | null;
+            /** @description Fragments */
+            fragment?: components["schemas"]["SetArg"] | null;
+            /** @description ICMP codes */
+            icmp_code?: components["schemas"]["SetArg"] | null;
+            /** @description ICMP types */
+            icmp_type?: components["schemas"]["SetArg"] | null;
+            /** @description Ingress */
+            ingress?: string | null;
+            /** @description Inner layer 2 priorities */
+            inner_l2_priority?: components["schemas"]["SetArg"] | null;
+            /** @description Layer 2 priorities */
+            l2_priority?: components["schemas"]["SetArg"] | null;
+            /**
+             * Format: uint
+             * @description Most rows of each list of a link
+             */
+            limit?: number | null;
+            /** @description Links that fail, each as `<device>:<interface>` */
+            links?: string[] | null;
+            /**
+             * Format: uint
+             * @description Most links
+             */
+            members?: number | null;
+            /** @description Protocol numbers */
+            "network.iana_number"?: components["schemas"]["SetArg"] | null;
+            /** @description Inner VLANs */
+            "network.inner.vlan.id"?: components["schemas"]["SetArg"] | null;
+            /** @description Inner TPIDs */
+            "network.inner.vlan.tpid"?: components["schemas"]["SetArg"] | null;
+            /** @description Protocols */
+            "network.transport"?: components["schemas"]["SetArg"] | null;
+            /** @description VLANs */
+            "network.vlan.id"?: components["schemas"]["SetArg"] | null;
+            /** @description TPIDs */
+            "network.vlan.tpid"?: components["schemas"]["SetArg"] | null;
+            /** @description Replies */
+            reply?: boolean | null;
+            /** @description Source addresses */
+            "source.ip"?: components["schemas"]["SetArg"] | null;
+            /** @description Source MACs */
+            "source.mac"?: components["schemas"]["SetArg"] | null;
+            /** @description Source ports */
+            "source.port"?: components["schemas"]["SetArg"] | null;
+            /** @description TCP flags */
+            tcp_flags?: components["schemas"]["SetArg"] | null;
+            /** @description Topology */
+            topology: string;
+        };
+        /** @description Link failure of a sweep */
+        SweepMember: {
+            /** @description Packets with a changed result */
+            changed: components["schemas"]["ResultChange"][];
+            /**
+             * Format: uint
+             * @description Count of the packet sets with a changed result
+             */
+            changed_total: number;
+            /** @description Refusal of the layer or build error of the twin */
+            detail?: string | null;
+            device: string;
+            /** @description Other ports of the link, each as `<device>:<interface>` */
+            far: string[];
+            interface: string;
+            /** @description Layer text */
+            layer: string;
+            /** @description Counts of the changed paths */
+            paths: components["schemas"]["DiffCounts"];
+            /** @description same, changed or refused */
+            result: string;
+            symmetry?: components["schemas"]["SymmetryDiff"] | null;
+        };
+        /**
+         * SweepOut
+         * @description Sweep of the link failures
+         */
+        SweepOut: {
+            kind: string;
+            /**
+             * Format: uint
+             * @description Link count of the twin
+             */
+            links_total: number;
+            members: components["schemas"]["SweepMember"][];
+            query: components["schemas"]["SetEcho"];
+            /** Format: uint32 */
+            rsim_json: number;
+            topology: string;
+            /** @description Twin that each member is compared with */
+            twin: components["schemas"]["TwinJson"];
+        };
         /** @description Changed stateful symmetry of the flow of an assertion */
         SymmetryChange: {
             /** @description State of the twin */
@@ -2970,6 +3241,20 @@ export interface components {
             regression: boolean;
             /** @description Suite name */
             suite: string;
+        };
+        /** @description Stateful symmetry in 2 twins */
+        SymmetryDiff: {
+            /** @description State in the twin */
+            after: string;
+            /** @description State in `against`: symmetric, asymmetric, reply fails, not delivered or unknown */
+            before: string;
+            /** @description Refuted rows of the twin that `against` does not have */
+            regressions: components["schemas"]["Evidence"][];
+            /**
+             * Format: uint
+             * @description Regression count
+             */
+            regressions_total: number;
         };
         /** @description Table */
         TableDef: {
@@ -5223,6 +5508,46 @@ export interface operations {
             };
         };
     };
+    blastRadius: {
+        parameters: {
+            query?: {
+                /** @description Compared twin */
+                against?: string;
+                /** @description Links down, each as <device>:<interface> */
+                down?: string[];
+            };
+            header?: never;
+            path: {
+                twin: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BlastRadiusArgs"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlastRadiusOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     runClaim: {
         parameters: {
             query?: {
@@ -5701,6 +6026,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SuiteOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    sweepLinks: {
+        parameters: {
+            query?: {
+                /** @description Links down, each as <device>:<interface> */
+                down?: string[];
+            };
+            header?: never;
+            path: {
+                twin: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SweepArgs"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SweepOut"];
                 };
             };
             /** @description Problem */

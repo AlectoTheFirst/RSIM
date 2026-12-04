@@ -99,7 +99,8 @@ impl State {
         let mcp = match &settings.store {
             Some(folder) => rsim_mcp::tools::Tools::with_store(folder.clone()).reload_store(),
             None => rsim_mcp::tools::Tools::default(),
-        };
+        }
+        .with_server_sweep_cap();
         State {
             settings,
             mcp,
@@ -1215,6 +1216,99 @@ fn twin_route(
                 .transpose()?;
             Ok(json_response(
                 &rsim_cli::impact::report(top, l, &other, &suites, limit).map_err(err)?,
+            ))
+        }
+        ["blast-radius"] => {
+            method(req, "POST")?;
+            let body: Value = serde_json::from_slice(&req.body)
+                .map_err(|e| problem(400, "invalid_body", format!("the body is not JSON: {e}")))?;
+            let Value::Object(mut m) = body else {
+                return Err(problem(
+                    400,
+                    "invalid_body",
+                    "the body is not a JSON object".into(),
+                ));
+            };
+            m.insert("topology".into(), Value::String(top.to_string()));
+            let q = args::set_query(&m, &["limit"]).map_err(err)?;
+            let limit = args::count(&m, "limit").map_err(err)?;
+            let other = match p.get("against") {
+                Some(a) => state.held(a)?.1,
+                None => state.mcp.base_of(l).map_err(err)?,
+            };
+            Ok(json_response(
+                &rsim_cli::blast::radius(&q, l, &other, limit).map_err(err)?,
+            ))
+        }
+        ["sweep"] => {
+            method(req, "POST")?;
+            let body: Value = serde_json::from_slice(&req.body)
+                .map_err(|e| problem(400, "invalid_body", format!("the body is not JSON: {e}")))?;
+            let Value::Object(mut m) = body else {
+                return Err(problem(
+                    400,
+                    "invalid_body",
+                    "the body is not a JSON object".into(),
+                ));
+            };
+            m.insert("topology".into(), Value::String(top.to_string()));
+            let q = args::set_query(&m, &args::SWEEP_FIELDS).map_err(err)?;
+            let select = args::selector(&m).map_err(err)?;
+            let members = args::count(&m, "members").map_err(err)?;
+            let limit = args::count(&m, "limit").map_err(err)?;
+            let Some(data) = state
+                .mcp
+                .store_path()
+                .filter(|_| top == rsim_mcp::tools::STORE)
+            else {
+                return Err(problem(
+                    422,
+                    "invalid_query",
+                    "a sweep needs the topology store".into(),
+                ));
+            };
+            let layers = if let Some(sr) = rsim_contract::twin::ScenarioRef::parse(&l.identity.id) {
+                let rev = state
+                    .mcp
+                    .scenarios()
+                    .and_then(|s| s.resolve(&sr))
+                    .map_err(err)?
+                    .ok_or_else(|| {
+                        problem(
+                            404,
+                            "unknown_twin",
+                            format!("{} is not a twin of a scenario", l.identity.id),
+                        )
+                    })?;
+                rsim_cli::blast::Layers {
+                    layers: rev.plan.layers.clone(),
+                    named: Some((rev.name, rev.plan)),
+                }
+            } else {
+                rsim_cli::blast::Layers {
+                    layers: commands::layers(&down(req)).map_err(err)?,
+                    named: None,
+                }
+            };
+            let base = if layers.layers.is_empty() {
+                std::sync::Arc::clone(&t.loaded)
+            } else {
+                state.mcp.base_of(l).map_err(err)?
+            };
+            Ok(json_response(
+                &rsim_cli::blast::sweep_with_cap(
+                    &q,
+                    l,
+                    &base,
+                    data,
+                    &layers,
+                    &select,
+                    members,
+                    limit,
+                    rsim_contract::blast::SERVER_MEMBER_LIMIT,
+                    rsim_contract::blast::SERVER_MEMBER_LIMIT_MAX,
+                )
+                .map_err(err)?,
             ))
         }
         ["claims", claim, "diff"] => {

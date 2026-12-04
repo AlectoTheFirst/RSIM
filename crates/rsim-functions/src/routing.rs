@@ -482,7 +482,8 @@ pub(crate) fn single_destination(set: &PacketSet) -> Option<IpAddr> {
     set.single_address(AddrField::Dst)
 }
 
-/// One neighbour entry, from the collected ARP or neighbour table.
+/// One neighbour entry, from the collected ARP or neighbour table, or
+/// synthesized from a `link-add` layer.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Neighbour {
     pub interface: InterfaceId,
@@ -493,6 +494,9 @@ pub struct Neighbour {
     /// MAC.
     pub mac: Option<Mac>,
     pub spans: Vec<SourceSpan>,
+    /// Optional assumption recorded on the trace step when this neighbour is
+    /// synthesized (e.g. for an added link or added device).
+    pub assumption: Option<String>,
 }
 
 /// Resolves the next-hop address to a neighbour on the egress interface.
@@ -526,13 +530,21 @@ impl NextHopResolution {
     ) {
         let mut entries: Vec<&Neighbour> =
             entries.iter().filter(|n| &n.interface == iface).collect();
-        entries.sort_by(|a, b| (&a.target, &a.owner, &a.mac).cmp(&(&b.target, &b.owner, &b.mac)));
+        entries.sort_by(|a, b| {
+            (&a.target, &a.owner, &a.mac, &a.assumption).cmp(&(
+                &b.target,
+                &b.owner,
+                &b.mac,
+                &b.assumption,
+            ))
+        });
         let mut owners: Vec<Neighbour> = Vec::new();
         for e in entries {
             if let Some(last) = owners.last_mut()
                 && last.target == e.target
                 && last.owner == e.owner
                 && last.mac == e.mac
+                && last.assumption == e.assumption
             {
                 for s in &e.spans {
                     if !last.spans.contains(s) {
@@ -602,12 +614,14 @@ impl NextHopResolution {
                 } else {
                     format!("{addr}, {} on {iface}", one.owner)
                 };
-                push_nonempty(
-                    out,
-                    self.meta
-                        .forward(set, next, ReasonCode::Resolved, detail, c, state)
-                        .with_spans(one.spans.clone()),
-                );
+                let mut branch = self
+                    .meta
+                    .forward(set, next, ReasonCode::Resolved, detail, c, state)
+                    .with_spans(one.spans.clone());
+                if let Some(a) = &one.assumption {
+                    branch = branch.with_assumption(a.clone());
+                }
+                push_nonempty(out, branch);
             }
             many => {
                 let names: Vec<&str> = many.iter().map(|n| n.owner.as_str()).collect();
@@ -680,6 +694,7 @@ impl NetFunction for NextHopResolution {
                 owner: owner.clone(),
                 mac: None,
                 spans: self.meta.provenance.clone(),
+                assumption: None,
             };
             self.resolve(
                 &mut out,

@@ -266,6 +266,12 @@ pub fn export(
     if !neighbor.send_community_extended {
         q.ext_communities.clear();
     }
+    if neighbor.graceful_shutdown {
+        q.communities.insert(Community::GRACEFUL_SHUTDOWN);
+        if out != SessionKind::Ebgp {
+            q.local_pref = Some(0);
+        }
+    }
     q.peer = Peer {
         address: Some(local_address),
         router_id: sender.router_id,
@@ -374,7 +380,16 @@ pub(crate) fn receive_with_local(
         Some(&profile),
         local_address.or(neighbor.local_address),
     );
-    let offer = policy_offer(result);
+    let offer = match policy_offer(result) {
+        Offer::Path(mut path)
+            if neighbor.graceful_shutdown
+                || path.communities.contains(&Community::GRACEFUL_SHUTDOWN) =>
+        {
+            path.local_pref = Some(0);
+            Offer::Path(path)
+        }
+        other => other,
+    };
     match (offer, id_unknown) {
         (Offer::Path(_), Some(why)) => Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why)),
         (offer, _) => offer,

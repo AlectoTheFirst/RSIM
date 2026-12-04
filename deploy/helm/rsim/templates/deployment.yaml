@@ -66,6 +66,14 @@ spec:
             - 0.0.0.0:8787
             - --store
             - /data/rsim
+            {{- if .Values.scenarios.enabled }}
+            - --scenarios
+            - /var/lib/rsim/scenarios
+            {{- end }}
+            {{- if and .Values.suites.enabled (or .Values.suites.existingConfigMap .Values.suites.existingClaim) }}
+            - --suites
+            - /etc/rsim/suites
+            {{- end }}
             {{- range (include "rsim.publicOrigins" . | fromJsonArray) }}
             - --public-origin
             - {{ . | quote }}
@@ -90,6 +98,15 @@ spec:
             - name: data
               mountPath: /data
               readOnly: true
+            {{- if .Values.scenarios.enabled }}
+            - name: scenarios
+              mountPath: /var/lib/rsim/scenarios
+            {{- end }}
+            {{- if and .Values.suites.enabled (or .Values.suites.existingConfigMap .Values.suites.existingClaim) }}
+            - name: suites
+              mountPath: /etc/rsim/suites
+              readOnly: true
+            {{- end }}
         {{- if .Values.collector.enabled }}
         - name: collector
           image: {{ include "rsim.image" (dict "repository" .Values.collector.image.repository "tag" .Values.collector.image.tag "digest" .Values.collector.image.digest "appVersion" .Chart.AppVersion) }}
@@ -122,6 +139,20 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: {{ include "rsim.fullname" . }}-data
+        {{- if .Values.scenarios.enabled }}
+        - name: scenarios
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-scenarios" (include "rsim.fullname" .)) .Values.scenarios.existingClaim }}
+        {{- end }}
+        {{- if and .Values.suites.enabled .Values.suites.existingConfigMap }}
+        - name: suites
+          configMap:
+            name: {{ .Values.suites.existingConfigMap }}
+        {{- else if and .Values.suites.enabled .Values.suites.existingClaim }}
+        - name: suites
+          persistentVolumeClaim:
+            claimName: {{ .Values.suites.existingClaim }}
+        {{- end }}
         {{- if and .Values.collector.enabled .Values.collector.envSecret }}
         - name: collect-env
           secret:

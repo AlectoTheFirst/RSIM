@@ -1845,7 +1845,10 @@ fn a_source_layer_of_the_layer_2_topology_makes_a_blocked_port_unknown_in_each_v
     let (verdict, reason, _) = &copies["GigabitEthernet1/0/20"];
     assert_eq!(*verdict, VerdictKind::Unknown);
     assert!(
-        reason.contains(&format!("{STP_AFTER_LINK_DOWN} in VLAN 10, 20, 100,")),
+        reason.contains(&format!(
+            "{} in VLAN 10, 20, 100,",
+            rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE
+        )),
         "{reason}"
     );
 }

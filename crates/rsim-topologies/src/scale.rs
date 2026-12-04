@@ -285,6 +285,7 @@ impl Node {
             owner: owner.to_string(),
             mac: None,
             spans: vec![span],
+            assumption: None,
         });
         self.neighbours.insert(p, v);
     }

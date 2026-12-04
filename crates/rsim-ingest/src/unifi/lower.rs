@@ -627,6 +627,7 @@ pub fn lower(
                 .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid.to_string())
                 .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
                 .collect();
+            let has_peer = peer.is_some();
             let out_name = format!("port/{}/out", p.idx);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
@@ -646,28 +647,31 @@ pub fn lower(
             let out_id = l.id(d, &out_name);
             egress.insert(pid.clone(), out_id.clone());
             if p.forwarding() {
+                let mut stale_topo: Vec<&Network> = Vec::new();
                 for n in native.into_iter().chain(tagged.iter().copied()) {
-                    flood
-                        .entry(l.bd(n))
-                        .or_default()
-                        .push((pid.clone(), out_id.clone()));
+                    if has_peer
+                        && let Some((stp, _)) = joins.stp
+                        && !stp.is_empty()
+                        && n.vlan.is_none_or(|v| stp.has_topology(v))
+                    {
+                        stale_topo.push(n);
+                    } else {
+                        flood
+                            .entry(l.bd(n))
+                            .or_default()
+                            .push((pid.clone(), out_id.clone()));
+                    }
                 }
-            } else if let Some((stp, layers)) = joins.stp.filter(|_| p.blocked()) {
-                // The networks of the port in which a layer changes the
-                // spanning tree. A network with no VLAN is one of them.
-                let stale: Vec<&Network> = native
-                    .into_iter()
-                    .chain(tagged.iter().copied())
-                    .filter(|n| !stp.is_empty() && n.vlan.is_none_or(|v| stp.has(v)))
-                    .collect();
-                if !stale.is_empty() {
-                    let name = format!("port/{}/stp-link-down", p.idx);
-                    let names: Vec<&str> = stale.iter().map(|n| n.name.as_str()).collect();
+                if !stale_topo.is_empty()
+                    && let Some((_, layers)) = joins.stp
+                {
+                    let name = format!("port/{}/stp-topology-change", p.idx);
+                    let names: Vec<&str> = stale_topo.iter().map(|n| n.name.as_str()).collect();
                     let why = format!(
                         "{} port {}: {} in the network {}",
                         d.name,
                         p.idx,
-                        crate::scenario::STP_AFTER_LINK_DOWN,
+                        crate::scenario::STP_AFTER_TOPOLOGY_CHANGE,
                         names.join(", ")
                     );
                     let span = l.dev_span(d);
@@ -682,11 +686,62 @@ pub fn lower(
                         default: RuleAction::Deny,
                         next: id.clone(),
                     }));
-                    for n in stale {
+                    for n in stale_topo {
                         flood
                             .entry(l.bd(n))
                             .or_default()
                             .push((pid.clone(), id.clone()));
+                    }
+                }
+            } else if let Some((stp, layers)) = joins.stp.filter(|_| p.blocked()) {
+                let mut stale_down: Vec<&Network> = Vec::new();
+                let mut stale_topo: Vec<&Network> = Vec::new();
+                for n in native.into_iter().chain(tagged.iter().copied()) {
+                    if !stp.is_empty() && n.vlan.is_none_or(|v| stp.has_topology(v)) {
+                        stale_topo.push(n);
+                    } else if !stp.is_empty() && n.vlan.is_none_or(|v| stp.has(v)) {
+                        stale_down.push(n);
+                    }
+                }
+                for (stale, suffix, reason) in [
+                    (
+                        &stale_down,
+                        "stp-link-down",
+                        crate::scenario::STP_AFTER_LINK_DOWN,
+                    ),
+                    (
+                        &stale_topo,
+                        "stp-topology-change",
+                        crate::scenario::STP_AFTER_TOPOLOGY_CHANGE,
+                    ),
+                ] {
+                    if !stale.is_empty() {
+                        let name = format!("port/{}/{suffix}", p.idx);
+                        let names: Vec<&str> = stale.iter().map(|n| n.name.as_str()).collect();
+                        let why = format!(
+                            "{} port {}: {reason} in the network {}",
+                            d.name,
+                            p.idx,
+                            names.join(", ")
+                        );
+                        let span = l.dev_span(d);
+                        let spans = std::iter::once(span.clone())
+                            .chain(layers.iter().cloned())
+                            .collect();
+                        let id = l.id(d, &name);
+                        l.out.functions.push(Arc::new(AclMatch {
+                            meta: l.meta(d, &name, spans),
+                            acl: ObjectId::new(id.to_string()),
+                            rules: vec![Rule::unhandled(why, span)],
+                            default: RuleAction::Deny,
+                            next: id.clone(),
+                        }));
+                        for n in stale {
+                            flood
+                                .entry(l.bd(n))
+                                .or_default()
+                                .push((pid.clone(), id.clone()));
+                        }
                     }
                 }
             }

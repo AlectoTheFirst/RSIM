@@ -17,7 +17,7 @@ const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.m
  * The faults of a layout: overlapping cards, a segment that is not horizontal or vertical, a line that does not end at its cards, a segment through a card,
  * and with `shared` a part of a segment that 2 lines share.
  */
-function faults(g: MapGraph, l: MapLayout, shared = true): string[] {
+function faults(g: MapGraph, l: MapLayout, shared = true, layer?: "physical" | "overlay"): string[] {
   const out: string[] = [];
   const byRow = new Map<number, Card[]>();
   for (const c of l.cards) (byRow.get(c.row) ?? byRow.set(c.row, []).get(c.row)!).push(c);
@@ -64,6 +64,9 @@ function faults(g: MapGraph, l: MapLayout, shared = true): string[] {
   for (const line of l.lines) {
     const p = line.pts;
     if (p.length < 4) out.push(`short ${line.key}`);
+    for (let i = 0; i < p.length; i += 2) {
+      if (p[i]! < SIZE.cardGap || p[i]! > l.width - SIZE.cardGap || p[i + 1]! < 0 || p[i + 1]! > l.height) out.push(`outside ${line.key}`);
+    }
     for (let i = 2; i < p.length; i += 2) {
       if (p[i] !== p[i - 2] && p[i + 1] !== p[i - 1]) out.push(`diagonal ${line.key}`);
     }
@@ -95,7 +98,8 @@ function faults(g: MapGraph, l: MapLayout, shared = true): string[] {
       }
     }
   }
-  if (l.lines.length !== g.pairs.length) out.push(`lines ${l.lines.length} pairs ${g.pairs.length}`);
+  const pairCount = layer === "physical" ? g.pairs.filter((p) => p.layer === "physical").length : g.pairs.length;
+  if (l.lines.length !== pairCount) out.push(`lines ${l.lines.length} pairs ${pairCount}`);
   return out;
 }
 
@@ -232,6 +236,60 @@ describe("the layout of a distribution switch with local endpoints and overlay p
 
     const ov = layoutMap(g, new Set(), "overlay");
     expect(ov.card.has("p:vpn-peer")).toBe(true);
+    expect(faults(g, phys, true, "physical")).toEqual([]);
+    expect(faults(g, ov)).toEqual([]);
+  });
+
+  it("keeps straight vertical lines straight and multi-row routes inside the tier bands", () => {
+    const wide: TopologyOut = {
+      ...base,
+      nodes: [
+        { id: "core1", kind: "device", label: "core1", device: "core1", functions: 1 },
+        { id: "swc-01", kind: "device", label: "swc-01", device: "swc-01", functions: 1 },
+        { id: "ap-01", kind: "device", label: "ap-01", device: "ap-01", functions: 1 },
+        { id: "ap-02", kind: "device", label: "ap-02", device: "ap-02", functions: 1 },
+        { id: "swa-01", kind: "device", label: "swa-01", device: "swa-01", functions: 1 },
+        { id: "swa-02", kind: "device", label: "swa-02", device: "swa-02", functions: 1 },
+        { id: "ap-03", kind: "device", label: "ap-03", device: "ap-03", functions: 1 },
+        { id: "pve-main", kind: "device", label: "pve-main/node/pve-main", device: "pve-main", functions: 1 },
+      ],
+      edges: [
+        physical("core1", "swc-01", [["eth0", "25", 10_000]]),
+        physical("swc-01", "ap-01", [["1", "1", 1000]]),
+        physical("swc-01", "ap-02", [["2", "1", 1000]]),
+        physical("swc-01", "swa-01", [["3", "1", 1000]]),
+        physical("swc-01", "swa-02", [["4", "1", 1000]]),
+        physical("swc-01", "ap-03", [["5", "1", 1000]]),
+        physical("swc-01", "pve-main", [["6", "1", 10_000]]),
+      ],
+    };
+    const wg = buildGraph({
+      topology: wide,
+      endpoints: new Map([
+        ["swc-01", 7],
+        ["ap-01", 8],
+        ["ap-02", 28],
+        ["swa-01", 1],
+        ["swa-02", 1],
+        ["ap-03", 15],
+        ["pve-main", 15],
+      ]),
+    });
+    const l = layoutMap(wg, new Set(["pve-main"]), "physical");
+    expect(faults(wg, l)).toEqual([]);
+
+    const coreLine = l.line.get(pairKey("physical", "d:core1", "d:swc-01"))!;
+    expect(coreLine.pts.length).toBe(4);
+    expect(coreLine.pts[0]).toBe(coreLine.pts[2]);
+
+    const swaEnd = l.line.get(pairKey("physical", "d:swa-01", "g:swa-01"))!;
+    expect(swaEnd.pts.length).toBe(4);
+    expect(swaEnd.pts[0]).toBe(swaEnd.pts[2]);
+
+    const pveCard = l.card.get("d:pve-main")!;
+    const pveLine = l.line.get(pairKey("physical", "d:swc-01", "d:pve-main"))!;
+    const xs = pveLine.pts.filter((_, idx) => idx % 2 === 0);
+    expect(Math.max(...xs)).toBeLessThanOrEqual(pveCard.x + pveCard.w);
   });
 });
 

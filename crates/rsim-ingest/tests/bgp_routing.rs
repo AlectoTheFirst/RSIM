@@ -505,38 +505,48 @@ fn a_session_up_layer_to_a_peer_outside_the_twin_is_a_gap() {
 }
 
 #[test]
-fn a_drain_device_layer_takes_down_each_bgp_session_of_the_device_and_keeps_its_process() {
+fn a_drain_device_layer_sets_graceful_shutdown_on_each_bgp_session_and_keeps_sessions_up() {
     let s = scenario(&["drain-device x2"]);
     let b = s.bgp_routing.as_ref().unwrap();
     assert!(b.gaps.is_empty(), "{:?}", b.gaps);
     let process = |d: &str| b.input.processes.iter().find(|p| p.device == d).unwrap();
     let x2 = process("x2");
     assert!(!x2.neighbors.is_empty());
-    assert!(x2.neighbors.values().all(|n| n.shutdown));
-    assert!(process("x1").neighbors[&ip("192.0.2.2")].shutdown);
-    assert!(!process("x1").neighbors[&ip("192.0.2.3")].shutdown);
-    // The cause of each session is its session-down layer.
-    let causes: Vec<&str> = b
-        .changed
-        .iter()
-        .filter(|c| c.end.device == "x2")
-        .map(|c| c.cause.as_str())
-        .collect();
-    assert_eq!(causes, ["session-down bgp x2 default 192.0.2.1"]);
-    // The network 192.0.2.64/27 of x2 is at no other device.
-    assert_eq!(installed(&s, "x2"), Vec::<String>::new());
-    for d in ["n1", "x1", "x3"] {
-        assert!(
-            !installed(&s, d).contains(&"192.0.2.64/27".to_string()),
-            "{d}"
-        );
-    }
-    // The drain of x1 takes down its 3 sessions, also the session to n1.
+    assert!(
+        x2.neighbors
+            .values()
+            .all(|n| !n.shutdown && n.graceful_shutdown)
+    );
+    assert!(!process("x1").neighbors[&ip("192.0.2.2")].shutdown);
+    assert!(!process("x1").neighbors[&ip("192.0.2.3")].graceful_shutdown);
+    // Single-homed prefix 192.0.2.64/27 of x2 remains reachable as fallback with LP 0
+    // and the RFC 8326 GRACEFUL_SHUTDOWN community.
+    assert!(installed(&s, "x1").contains(&"192.0.2.64/27".to_string()));
+    let res = b.result.as_deref().unwrap().as_ref().unwrap();
+    let at = rsim_routing::bgp::RouteAt {
+        device: "x1".into(),
+        vrf: "default".into(),
+        key: rsim_routing::bgp::RouteKey::unicast("192.0.2.64/27".parse().unwrap()),
+    };
+    let rsim_routing::bgp::RouteState::Selected(sel) = &res.routes[&at] else {
+        panic!("expected selected route for 192.0.2.64/27 at x1");
+    };
+    assert_eq!(sel.best.local_pref, Some(0));
+    assert!(
+        sel.best
+            .communities
+            .contains(&rsim_routing::bgp::Community::GRACEFUL_SHUTDOWN)
+    );
+    // The drain of x1 sets graceful shutdown on its 3 sessions, also the session to n1.
     let s = scenario(&["drain-device x1"]);
     let b = s.bgp_routing.as_ref().unwrap();
     let x1 = b.input.processes.iter().find(|p| p.device == "x1").unwrap();
     assert_eq!(x1.neighbors.len(), 3);
-    assert!(x1.neighbors.values().all(|n| n.shutdown));
+    assert!(
+        x1.neighbors
+            .values()
+            .all(|n| !n.shutdown && n.graceful_shutdown)
+    );
     // The macro reads the sessions of the base, so a scenario with a
     // session-up layer has no drain.
     let shut =
