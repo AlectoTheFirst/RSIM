@@ -4,14 +4,22 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { TwinRef } from "../src/api/client";
 import { NAV, ageText, lastCycle, menuMove, ofStore, runOptions, runState, runTime, snapshotTime, utcText } from "../src/page/frame";
 import { dismiss, subscribe, toast, type ToastNote } from "../src/page/notes";
-import { functionsSearch, queryOf, topologySearch, viewOf, viewSearch } from "../src/page/url";
+import { functionsSearch, queryOf, scenarioOf, topologySearch, viewOf, viewSearch, whatIfSearch } from "../src/page/url";
 import { indexAt, measuredWindow, moveCurrent, offsetsOf, rowWindow, scrollForOffsets } from "../src/page/virtual";
 
 const store = (over: Partial<TwinRef> = {}): TwinRef => ({ id: "store", href: "/v1/twins/store", ...over });
 
 describe("the views of the top bar", () => {
-  it("lists Trace, Topology, Tables, Coverage and Inventory", () => {
-    expect(NAV).toEqual(["Trace", "Topology", "Tables", "Coverage", "Inventory"]);
+  it("lists Trace, Topology, What-If, Tables, Coverage and Inventory", () => {
+    expect(NAV).toEqual(["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory"]);
+  });
+
+  it("reads and writes the view whatif", () => {
+    expect(viewOf("?view=whatif&twin=t1")).toBe("What-If");
+    expect(viewSearch("What-If", "t1")).toBe("?view=whatif&twin=t1");
+    expect(whatIfSearch("t1", "isp-failover")).toBe("?view=whatif&twin=t1&scenario=isp-failover");
+    expect(scenarioOf("?view=whatif&twin=t1&scenario=isp-failover")).toBe("isp-failover");
+    expect(scenarioOf("?view=whatif&twin=t1")).toBeNull();
   });
 
   it("keeps the query for the view Trace only", () => {

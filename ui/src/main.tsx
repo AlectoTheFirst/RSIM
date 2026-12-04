@@ -5,6 +5,7 @@ import "./inventory/inventory.css";
 import "./coverage/coverage.css";
 import "./auth/auth.css";
 import "./topology/topology.css";
+import "./whatif/whatif.css";
 import { render } from "preact";
 import { Root } from "./auth/Gate";
 import { applyTheme, loadPrefs } from "./theme";

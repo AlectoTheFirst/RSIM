@@ -3,16 +3,29 @@
 import type { TwinRef } from "../api/client";
 import type { View } from "./frame";
 
-const PARAM: Partial<Record<View, string>> = { Topology: "topology", Tables: "tables", Coverage: "coverage", Inventory: "inventory", Tokens: "tokens" };
+const PARAM: Partial<Record<View, string>> = {
+  Topology: "topology",
+  "What-If": "whatif",
+  Tables: "tables",
+  Coverage: "coverage",
+  Inventory: "inventory",
+  Tokens: "tokens",
+};
 
 export function viewOf(search: string): View {
   const v = new URLSearchParams(search).get("view");
   if (v === "topology") return "Topology";
+  if (v === "whatif") return "What-If";
   if (v === "tables") return "Tables";
   if (v === "coverage") return "Coverage";
   if (v === "inventory") return "Inventory";
   if (v === "tokens") return "Tokens";
   return "Trace";
+}
+
+/** The scenario name of a URL, or null. */
+export function scenarioOf(search: string): string | null {
+  return new URLSearchParams(search).get("scenario");
 }
 
 /** The query id of a URL, or null. */
@@ -25,10 +38,29 @@ export function topologySearch(twin: string, qid: string): string {
   return `?${new URLSearchParams({ view: "topology", twin, q: qid }).toString()}`;
 }
 
+/** The URL of the Topology view focused on one device. */
+export function deviceTopologySearch(twin: string, device: string): string {
+  return `?${new URLSearchParams({ view: "topology", twin, device }).toString()}`;
+}
+
+/** The URL of the What-If view, optionally pinned to a named scenario. */
+export function whatIfSearch(twin: string, scenario?: string | null): string {
+  const u = new URLSearchParams({ view: "whatif" });
+  if (twin) u.set("twin", twin);
+  if (scenario) u.set("scenario", scenario);
+  return `?${u.toString()}`;
+}
+
+/** The URL of the Tables view on a table with optional column filters. */
+export function tableSearch(twin: string, table: string, filters: Record<string, string> = {}): string {
+  const u = new URLSearchParams({ view: "tables", twin, table });
+  for (const [k, v] of Object.entries(filters)) if (v) u.set(`f.${k}`, v);
+  return `?${u.toString()}`;
+}
+
 /** The URL of the Tables view on the table `functions` of a device. */
 export function functionsSearch(twin: string, device: string): string {
-  const u = new URLSearchParams({ view: "tables", twin, table: "functions", "f.device": device });
-  return `?${u.toString()}`;
+  return tableSearch(twin, "functions", { device });
 }
 
 /**

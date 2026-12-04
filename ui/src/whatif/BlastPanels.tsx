@@ -1,0 +1,585 @@
+// Blast radius and N-1 link-failure sweep query form, summary banners, and result tables.
+import { useMemo, useState } from "preact/hooks";
+import { Card, Empty } from "../page/Card";
+import { Pill, type PillTone } from "../page/Pill";
+import { Segmented } from "../page/Segmented";
+import {
+  type BlastQueryDraft,
+  type BlastRadiusOut,
+  type PathChange,
+  type ResultChange,
+  type SweepMember,
+  type SweepOut,
+  filterByQuery,
+  packetSetSummary,
+  summaryResultKind,
+  summaryResultText,
+  sweepCounts,
+} from "./model";
+
+export type BlastSubTab = "changed" | "paths" | "symmetry";
+type SweepFilter = "all" | "changed" | "same" | "refused";
+
+export function verdictTone(kind: string): PillTone {
+  if (kind === "deliver") return "deliver";
+  if (kind === "drop" || kind === "loop" || kind === "blackhole" || kind === "ttl_exceeded") return "drop";
+  if (kind === "exit") return "exit";
+  if (kind === "unknown") return "unknown";
+  if (kind === "depends_on_path") return "parameter";
+  return "muted";
+}
+
+function changeTone(c: string): PillTone {
+  if (c === "added") return "deliver";
+  if (c === "removed") return "drop";
+  return "parameter";
+}
+
+function sweepResultTone(result: string): PillTone {
+  if (result === "changed") return "parameter";
+  if (result === "refused") return "drop";
+  return "deliver";
+}
+
+function pathBeforeVerdict(p: PathChange): string {
+  if (p.change === "removed") return p.path.verdict.kind;
+  return p.before ? p.before.verdict.kind : "none";
+}
+
+function pathAfterVerdict(p: PathChange): string {
+  if (p.change === "removed") return "none";
+  return p.path.verdict.kind;
+}
+
+export function BlastQueryCard(props: {
+  mode: "blast" | "sweep";
+  draft: BlastQueryDraft;
+  onDraft: (next: BlastQueryDraft) => void;
+  busy: boolean;
+  canRun: boolean;
+  formErr: string | null;
+  onRun: () => void;
+  onExport?: () => void;
+}) {
+  const { draft, onDraft, mode } = props;
+  const patch = (next: Partial<BlastQueryDraft>) => onDraft({ ...draft, ...next });
+
+  const submit = (e: Event) => {
+    e.preventDefault();
+    props.onRun();
+  };
+
+  return (
+    <Card label={mode === "blast" ? "Blast radius query" : "N-1 sweep query"}>
+      <form class="whatif-query-form" onSubmit={submit}>
+        <div class="whatif-query-grid">
+          <label class="whatif-field">
+            <span class="t-label">Source IP or prefix</span>
+            <input
+              type="text"
+              class="t-value"
+              value={draft.sourceIp}
+              placeholder="10.0.0.0/24"
+              onInput={(e) => patch({ sourceIp: e.currentTarget.value })}
+            />
+          </label>
+          <label class="whatif-field">
+            <span class="t-label">Destination IP or prefix</span>
+            <input
+              type="text"
+              class="t-value"
+              value={draft.destinationIp}
+              placeholder="10.20.0.0/24"
+              onInput={(e) => patch({ destinationIp: e.currentTarget.value })}
+            />
+          </label>
+          <label class="whatif-field">
+            <span class="t-label">Transport</span>
+            <select class="t-body" value={draft.transport} onChange={(e) => patch({ transport: e.currentTarget.value })}>
+              <option value="">any</option>
+              <option value="tcp">tcp</option>
+              <option value="udp">udp</option>
+              <option value="icmp">icmp</option>
+            </select>
+          </label>
+          <label class="whatif-field">
+            <span class="t-label">Destination port</span>
+            <input
+              type="text"
+              class="t-value"
+              value={draft.destinationPort}
+              placeholder="443 or 80-443"
+              onInput={(e) => patch({ destinationPort: e.currentTarget.value })}
+            />
+          </label>
+          <label class="whatif-field">
+            <span class="t-label">Source port</span>
+            <input
+              type="text"
+              class="t-value"
+              value={draft.sourcePort}
+              placeholder="1024-65535"
+              onInput={(e) => patch({ sourcePort: e.currentTarget.value })}
+            />
+          </label>
+          <label class="whatif-field">
+            <span class="t-label">Ingress</span>
+            <input
+              type="text"
+              class="t-value"
+              value={draft.ingress}
+              placeholder="edge1:eth0"
+              onInput={(e) => patch({ ingress: e.currentTarget.value })}
+            />
+          </label>
+          <label class="whatif-field">
+            <span class="t-label">Row limit</span>
+            <input
+              type="text"
+              class="t-value"
+              value={draft.limit}
+              placeholder="50"
+              onInput={(e) => patch({ limit: e.currentTarget.value })}
+            />
+          </label>
+          {mode === "sweep" ? (
+            <>
+              <label class="whatif-field">
+                <span class="t-label">Devices</span>
+                <input
+                  type="text"
+                  class="t-value"
+                  value={draft.devices}
+                  placeholder="core1,core2"
+                  onInput={(e) => patch({ devices: e.currentTarget.value })}
+                />
+              </label>
+              <label class="whatif-field">
+                <span class="t-label">Links</span>
+                <input
+                  type="text"
+                  class="t-value"
+                  value={draft.links}
+                  placeholder="core1:eth0,core2:eth1"
+                  onInput={(e) => patch({ links: e.currentTarget.value })}
+                />
+              </label>
+              <label class="whatif-field">
+                <span class="t-label">Max links</span>
+                <input
+                  type="text"
+                  class="t-value"
+                  value={draft.members}
+                  placeholder="16"
+                  onInput={(e) => patch({ members: e.currentTarget.value })}
+                />
+              </label>
+            </>
+          ) : null}
+        </div>
+        <div class="whatif-query-actions">
+          <label class="whatif-check-left">
+            <input type="checkbox" checked={draft.reply} onChange={(e) => patch({ reply: e.currentTarget.checked })} />
+            <span class="t-label">Trace reply</span>
+          </label>
+          {props.formErr ? <span class="c-drop t-body">{props.formErr}</span> : null}
+          <span class="whatif-toolbar-end group">
+            <button type="submit" class="primary" disabled={props.busy || !props.canRun}>
+              {props.busy ? "Running" : mode === "blast" ? "Run blast radius" : "Run sweep"}
+            </button>
+            {props.onExport ? (
+              <button type="button" onClick={props.onExport}>
+                Export JSON
+              </button>
+            ) : null}
+          </span>
+        </div>
+      </form>
+    </Card>
+  );
+}
+
+export function BlastReportView(props: {
+  blast: BlastRadiusOut | null;
+  busy: boolean;
+  error: string | null;
+  hasLayers: boolean;
+  selectedResult: ResultChange | null;
+  selectedPath: PathChange | null;
+  onSelectResult: (item: ResultChange) => void;
+  onSelectPath: (item: PathChange) => void;
+}) {
+  const { blast } = props;
+  const [subTab, setSubTab] = useState<BlastSubTab>("changed");
+  const [query, setQuery] = useState("");
+
+  const pathTotal = blast ? blast.paths.counts.added + blast.paths.counts.removed + blast.paths.counts.changed : 0;
+
+  const changedRows = useMemo(
+    () =>
+      filterByQuery(blast?.changed ?? [], query, (r) => [
+        packetSetSummary(r.packets),
+        summaryResultText(r.before),
+        summaryResultText(r.after),
+      ]),
+    [blast, query],
+  );
+
+  const pathRows = useMemo(
+    () =>
+      filterByQuery(blast?.paths.paths ?? [], query, (p) => [
+        p.change,
+        String(p.path.index),
+        pathBeforeVerdict(p),
+        pathAfterVerdict(p),
+        p.path.devices.join(" "),
+        p.before?.devices.join(" "),
+        p.path.step?.device,
+        p.path.step?.function,
+        p.path.step?.reason.detail,
+      ]),
+    [blast, query],
+  );
+
+  const symRows = useMemo(
+    () => filterByQuery(blast?.symmetry.regressions ?? [], query, (e) => [e.subject, e.detail, e.reason]),
+    [blast, query],
+  );
+
+  return (
+    <>
+      {blast ? (
+        <Card label="Blast radius summary">
+          <div class="whatif-summary">
+            <div class="whatif-counts">
+              <button type="button" class="whatif-count-btn" aria-pressed={subTab === "changed"} onClick={() => setSubTab("changed")}>
+                <span class="t-title">{blast.changed_total}</span>
+                <span class="t-label">changed results</span>
+              </button>
+              <button type="button" class="whatif-count-btn" aria-pressed={subTab === "paths"} onClick={() => setSubTab("paths")}>
+                <span class="t-title">{pathTotal}</span>
+                <span class="t-label">changed paths</span>
+              </button>
+              <button type="button" class="whatif-count-btn" aria-pressed={subTab === "symmetry"} onClick={() => setSubTab("symmetry")}>
+                <span class={`t-title${blast.symmetry.regressions_total > 0 ? " c-drop" : ""}`}>{blast.symmetry.regressions_total}</span>
+                <span class="t-label">
+                  symmetry ({blast.symmetry.before} to {blast.symmetry.after})
+                </span>
+              </button>
+            </div>
+            <div class="t-label">
+              compared: <span class="t-value ink">{packetSetSummary(blast.compared)}</span>
+            </div>
+          </div>
+        </Card>
+      ) : null}
+
+      <Card
+        flush
+        fill
+        label="Blast radius details"
+        head={
+          <div class="whatif-toolbar">
+            <Segmented<BlastSubTab>
+              label="Blast radius section"
+              value={subTab}
+              options={["changed", "paths", "symmetry"]}
+              text={(t) =>
+                t === "changed"
+                  ? `results (${blast?.changed_total ?? 0})`
+                  : t === "paths"
+                    ? `paths (${pathTotal})`
+                    : `symmetry (${blast?.symmetry.regressions_total ?? 0})`
+              }
+              onChange={setSubTab}
+            />
+            <input
+              type="search"
+              class="t-value whatif-filter"
+              value={query}
+              placeholder="Filter results"
+              aria-label="Filter blast radius results"
+              onInput={(e) => setQuery(e.currentTarget.value)}
+            />
+          </div>
+        }
+      >
+        {props.error ? (
+          <Empty problem>{props.error}</Empty>
+        ) : props.busy && !blast ? (
+          <Empty>evaluating blast radius</Empty>
+        ) : !blast ? (
+          <Empty>{props.hasLayers ? "enter a set query and run blast radius" : "enable or add a change to run blast radius"}</Empty>
+        ) : subTab === "changed" ? (
+          changedRows.length === 0 ? (
+            <Empty>no changed results</Empty>
+          ) : (
+            <div class="whatif-table-wrap">
+              <table class="whatif-table">
+                <thead>
+                  <tr>
+                    <th>packets</th>
+                    <th>before</th>
+                    <th>after</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {changedRows.map((r, i) => {
+                    const sel = props.selectedResult === r;
+                    return (
+                      <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectResult(r)}>
+                        <td class="t-value">{packetSetSummary(r.packets)}</td>
+                        <td>
+                          <Pill tone={verdictTone(summaryResultKind(r.before))}>{summaryResultText(r.before)}</Pill>
+                        </td>
+                        <td>
+                          <Pill tone={verdictTone(summaryResultKind(r.after))}>{summaryResultText(r.after)}</Pill>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : subTab === "paths" ? (
+          pathRows.length === 0 ? (
+            <Empty>no changed paths</Empty>
+          ) : (
+            <div class="whatif-table-wrap">
+              <table class="whatif-table">
+                <thead>
+                  <tr>
+                    <th>change</th>
+                    <th>branch</th>
+                    <th>before</th>
+                    <th>after</th>
+                    <th>devices</th>
+                    <th>first step</th>
+                    <th>reply</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pathRows.map((p, i) => {
+                    const sel = props.selectedPath === p;
+                    const beforeV = pathBeforeVerdict(p);
+                    const afterV = pathAfterVerdict(p);
+                    const stepText =
+                      p.first_step !== null && p.first_step !== undefined
+                        ? p.path.step
+                          ? `step ${p.first_step}: ${p.path.step.device ? `${p.path.step.device} ` : ""}${p.path.step.function}`
+                          : `step ${p.first_step}`
+                        : "";
+                    return (
+                      <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectPath(p)}>
+                        <td>
+                          <Pill tone={changeTone(p.change)}>{p.change}</Pill>
+                        </td>
+                        <td class="t-index">{p.path.index}</td>
+                        <td>
+                          <Pill tone={verdictTone(beforeV)}>{beforeV}</Pill>
+                        </td>
+                        <td>
+                          <Pill tone={verdictTone(afterV)}>{afterV}</Pill>
+                        </td>
+                        <td class="t-value whatif-path-chain">{p.path.devices.join(" -> ")}</td>
+                        <td class="t-value muted">{stepText || "none"}</td>
+                        <td>{p.reply_changed ? <Pill tone="parameter">changed</Pill> : <span class="t-label muted">same</span>}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : symRows.length === 0 ? (
+          <Empty>
+            symmetry {blast.symmetry.before} to {blast.symmetry.after}, no regressions
+          </Empty>
+        ) : (
+          <div class="whatif-table-wrap">
+            <table class="whatif-table">
+              <thead>
+                <tr>
+                  <th>subject</th>
+                  <th>detail</th>
+                  <th>reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {symRows.map((e, i) => (
+                  <tr key={i}>
+                    <td class="t-value strong">{e.subject}</td>
+                    <td class="t-body">{e.detail}</td>
+                    <td class="t-value muted">{e.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+    </>
+  );
+}
+
+export function SweepReportView(props: {
+  sweep: SweepOut | null;
+  busy: boolean;
+  error: string | null;
+  stageBusy: boolean;
+  selectedMember: SweepMember | null;
+  onSelectMember: (m: SweepMember) => void;
+  onStageLinkDown: (device: string, iface: string) => void;
+}) {
+  const { sweep } = props;
+  const [filter, setFilter] = useState<SweepFilter>("all");
+  const [query, setQuery] = useState("");
+
+  const counts = useMemo(() => sweepCounts(sweep), [sweep]);
+  const rows = useMemo(() => {
+    const base = sweep?.members ?? [];
+    const byResult = filter === "all" ? base : base.filter((m) => m.result === filter);
+    return filterByQuery(byResult, query, (m) => [m.device, m.interface, m.result, m.detail, ...m.far, m.symmetry?.after]);
+  }, [sweep, filter, query]);
+
+  return (
+    <>
+      {sweep ? (
+        <Card label="Sweep summary">
+          <div class="whatif-summary">
+            <div class="whatif-counts">
+              <button type="button" class="whatif-count-btn" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
+                <span class="t-title">{sweep.members.length}</span>
+                <span class="t-label">of {sweep.links_total} links</span>
+              </button>
+              <button type="button" class="whatif-count-btn" aria-pressed={filter === "changed"} onClick={() => setFilter("changed")}>
+                <span class="t-title">{counts.changed}</span>
+                <span class="t-label">changed</span>
+              </button>
+              <button type="button" class="whatif-count-btn" aria-pressed={filter === "same"} onClick={() => setFilter("same")}>
+                <span class="t-title">{counts.same}</span>
+                <span class="t-label">same</span>
+              </button>
+              <button type="button" class="whatif-count-btn" aria-pressed={filter === "refused"} onClick={() => setFilter("refused")}>
+                <span class={`t-title${counts.refused > 0 ? " c-drop" : ""}`}>{counts.refused}</span>
+                <span class="t-label">refused</span>
+              </button>
+              {counts.regressions > 0 ? (
+                <span class="group">
+                  <span class="t-value strong c-drop">{counts.regressions}</span>
+                  <span class="t-label">symmetry regressions</span>
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </Card>
+      ) : null}
+
+      <Card
+        flush
+        fill
+        label="N-1 sweep results"
+        head={
+          <div class="whatif-toolbar">
+            <Segmented<SweepFilter>
+              label="Sweep result filter"
+              value={filter}
+              options={["all", "changed", "same", "refused"]}
+              text={(f) =>
+                f === "all"
+                  ? `all (${sweep?.members.length ?? 0})`
+                  : f === "changed"
+                    ? `changed (${counts.changed})`
+                    : f === "same"
+                      ? `same (${counts.same})`
+                      : `refused (${counts.refused})`
+              }
+              onChange={setFilter}
+            />
+            <input
+              type="search"
+              class="t-value whatif-filter"
+              value={query}
+              placeholder="Filter links"
+              aria-label="Filter sweep links"
+              onInput={(e) => setQuery(e.currentTarget.value)}
+            />
+          </div>
+        }
+      >
+        {props.error ? (
+          <Empty problem>{props.error}</Empty>
+        ) : props.busy && !sweep ? (
+          <Empty>running N-1 link failure sweep</Empty>
+        ) : !sweep ? (
+          <Empty>enter a set query and run sweep</Empty>
+        ) : rows.length === 0 ? (
+          <Empty>no matching links</Empty>
+        ) : (
+          <div class="whatif-table-wrap">
+            <table class="whatif-table">
+              <thead>
+                <tr>
+                  <th>result</th>
+                  <th>link</th>
+                  <th>far</th>
+                  <th>changed packets</th>
+                  <th>paths</th>
+                  <th>symmetry</th>
+                  <th>action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((m, i) => {
+                  const sel = props.selectedMember === m;
+                  const pathSummary =
+                    m.paths.changed + m.paths.added + m.paths.removed === 0
+                      ? "none"
+                      : `${m.paths.changed} chg, ${m.paths.added} add, ${m.paths.removed} rem`;
+                  return (
+                    <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelectMember(m)}>
+                      <td>
+                        <Pill tone={sweepResultTone(m.result)}>{m.result}</Pill>
+                      </td>
+                      <td class="t-value strong">
+                        {m.device}:{m.interface}
+                      </td>
+                      <td class="t-value muted">{m.far.join(", ") || "none"}</td>
+                      <td class="t-index">{m.changed_total}</td>
+                      <td class="t-value muted">{pathSummary}</td>
+                      <td>
+                        {m.detail ? (
+                          <span class="t-body c-drop">{m.detail}</span>
+                        ) : m.symmetry ? (
+                          <span class="group">
+                            <span class="t-value">{m.symmetry.after}</span>
+                            {m.symmetry.regressions_total > 0 ? <Pill tone="drop">{m.symmetry.regressions_total} reg</Pill> : null}
+                          </span>
+                        ) : (
+                          <span class="muted">none</span>
+                        )}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          disabled={props.stageBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onStageLinkDown(m.device, m.interface);
+                          }}
+                        >
+                          Stage link-down
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+    </>
+  );
+}

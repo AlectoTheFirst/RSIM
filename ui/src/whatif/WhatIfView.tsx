@@ -1,0 +1,1763 @@
+// The What-If view: named scenarios (or unnamed link-down session), ordered
+// layers with enable toggles and previews, guardrail suite selection,
+// epistemic impact report, blast radius, N-1 link-failure sweep, and the
+// detail panel of the selected change or preview.
+import { useEffect, useMemo, useState } from "preact/hooks";
+import {
+  ApiProblem,
+  addScenarioLayer,
+  changeScenarioLayer,
+  cloneScenario,
+  createScenario,
+  deleteScenarioLayer,
+  getImpact,
+  getScenario,
+  listScenarios,
+  listSuites,
+  rebaseScenario,
+  revertScenario,
+  runBlastRadius,
+  runSweep,
+} from "../api/client";
+import { Card, Empty, PanelLayout } from "../page/Card";
+import { Hatch } from "../page/Hatch";
+import { Icon } from "../page/Icon";
+import { Panel } from "../page/Panel";
+import { Pill, type PillTone } from "../page/Pill";
+import { Segmented } from "../page/Segmented";
+import { toast } from "../page/notes";
+import { SIZE } from "../theme";
+import { BlastQueryCard, BlastReportView, SweepReportView, verdictTone } from "./BlastPanels";
+import { LayerEditor } from "./LayerEditor";
+import {
+  type AssertionChange,
+  type BlastQueryDraft,
+  type BlastRadiusOut,
+  type ConvergenceChange,
+  type EditIn,
+  type ImpactBucket,
+  type ImpactCategory,
+  type ImpactOut,
+  type LayerOut,
+  type PathChange,
+  type PreviewOut,
+  type ResultChange,
+  type RouteChange,
+  type ScenarioBrief,
+  type ScenarioOut,
+  type SessionChange,
+  type SuiteBrief,
+  type SweepMember,
+  type SweepOut,
+  type SymmetryChange,
+  type WhatIfSession,
+  type WhatIfTab,
+  buildBlastQueryBody,
+  defaultCategory,
+  emptyBlastDraft,
+  enabledLayerCount,
+  filterByQuery,
+  impactCounts,
+  layerKindLabel,
+  packetSetFields,
+  packetSetSummary,
+  routeSideText,
+  scenarioNameError,
+  summaryResultKind,
+  summaryResultText,
+} from "./model";
+
+export interface WhatIfProps {
+  /** Base snapshot or twin selected in the top bar. */
+  twin: string;
+  /** Newer snapshot available for rebase, or null. */
+  latest: string | null;
+  /** Scenario name from the URL to open on initial load, or null. */
+  initialScenario?: string | null;
+  /** Current active what-if session held at the app level. */
+  session: WhatIfSession | null;
+  /** Updates the active session held at the app level. */
+  onSession: (s: WhatIfSession | null) => void;
+  /** Selected suite names held at the app level (shared with CLI copy). */
+  suites: string[];
+  onSuites: (names: string[]) => void;
+  /** Opens Trace with a pre-filled destination prefix on the evaluated twin. */
+  onTracePrefix: (prefix: string) => void;
+  /** Opens Topology focused on a device on the evaluated twin. */
+  onTopologyDevice: (device: string) => void;
+  /** Opens Tables on a table with optional filters on the evaluated twin. */
+  onTables: (table: string, filters?: Record<string, string>) => void;
+}
+
+type Detail =
+  | { kind: "route"; item: RouteChange }
+  | { kind: "session"; item: SessionChange }
+  | { kind: "convergence"; item: ConvergenceChange }
+  | { kind: "assertion"; item: AssertionChange }
+  | { kind: "symmetry"; item: SymmetryChange }
+  | { kind: "blast-result"; item: ResultChange }
+  | { kind: "blast-path"; item: PathChange }
+  | { kind: "sweep"; item: SweepMember }
+  | { kind: "layer"; layer: LayerOut; previews: PreviewOut[] };
+
+function errText(e: unknown): string {
+  return e instanceof ApiProblem ? e.detail : e instanceof Error ? e.message : String(e);
+}
+
+function changeTone(c: string): PillTone {
+  if (c === "added") return "deliver";
+  if (c === "removed") return "drop";
+  return "parameter";
+}
+
+function suiteTone(r: string): PillTone {
+  if (r === "pass" || r === "confirmed") return "deliver";
+  if (r === "fail" || r === "refuted") return "drop";
+  return "unknown";
+}
+
+function downloadJson(name: string, data: unknown) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function WhatIfView(props: WhatIfProps) {
+  const { twin, session, onSession } = props;
+  const [scenarios, setScenarios] = useState<ScenarioBrief[] | null>(null);
+  const [namedSupported, setNamedSupported] = useState<boolean>(true);
+  const [availableSuites, setAvailableSuites] = useState<SuiteBrief[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<WhatIfTab>("impact");
+
+  const [impactBusy, setImpactBusy] = useState(false);
+  const [impact, setImpact] = useState<ImpactOut | null>(null);
+  const [impactErr, setImpactErr] = useState<string | null>(null);
+
+  const [blastDraft, setBlastDraft] = useState<BlastQueryDraft>(emptyBlastDraft);
+  const [blastFormErr, setBlastFormErr] = useState<string | null>(null);
+  const [blastBusy, setBlastBusy] = useState(false);
+  const [blast, setBlast] = useState<BlastRadiusOut | null>(null);
+  const [blastErr, setBlastErr] = useState<string | null>(null);
+
+  const [sweepBusy, setSweepBusy] = useState(false);
+  const [sweep, setSweep] = useState<SweepOut | null>(null);
+  const [sweepErr, setSweepErr] = useState<string | null>(null);
+
+  const [newOpen, setNewOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneName, setCloneName] = useState("");
+  const [editorOpen, setEditorOpen] = useState(false);
+
+  const [bucket, setBucket] = useState<ImpactBucket>("confirmed");
+  const [category, setCategory] = useState<ImpactCategory>("routes");
+  const [query, setQuery] = useState("");
+  const [detail, setDetail] = useState<Detail | null>(null);
+
+  // Load named scenarios and suites once on mount.
+  useEffect(() => {
+    let live = true;
+    listScenarios()
+      .then((res) => {
+        if (!live) return;
+        setNamedSupported(true);
+        setScenarios(res.scenarios);
+        if (!session && res.scenarios.length > 0) {
+          const preferred =
+            props.initialScenario && res.scenarios.some((item) => item.scenario === props.initialScenario)
+              ? props.initialScenario
+              : res.scenarios[0]!.scenario;
+          getScenario(preferred)
+            .then((sc) => live && onSession({ kind: "named", scenario: sc }))
+            .catch(() => undefined);
+        }
+      })
+      .catch((e: unknown) => {
+        if (!live) return;
+        if (e instanceof ApiProblem && (e.code === "scenario_store" || e.status === 404 || e.status === 501)) {
+          setNamedSupported(false);
+          setScenarios([]);
+        } else {
+          setScenarios([]);
+        }
+      });
+    listSuites()
+      .then((res) => {
+        if (!live) return;
+        setAvailableSuites(res.suites);
+      })
+      .catch(() => {
+        if (live) setAvailableSuites([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const refreshScenarios = () => {
+    if (!namedSupported) return;
+    listScenarios()
+      .then((res) => setScenarios(res.scenarios))
+      .catch(() => undefined);
+  };
+
+  const runImpact = async (target: WhatIfSession | null = session, suiteNames: readonly string[] = props.suites) => {
+    if (!target) {
+      setImpact(null);
+      setImpactErr(null);
+      return;
+    }
+    const enabled = enabledLayerCount(target);
+    if (enabled === 0) {
+      setImpact(null);
+      setImpactErr(null);
+      return;
+    }
+    setImpactBusy(true);
+    setImpactErr(null);
+    try {
+      const out =
+        target.kind === "named"
+          ? await getImpact(target.scenario.twin.id, {
+              against: target.scenario.base,
+              suites: suiteNames.length > 0 ? suiteNames : undefined,
+            })
+          : await getImpact(target.base || twin, {
+              against: target.base || twin,
+              suites: suiteNames.length > 0 ? suiteNames : undefined,
+              down: target.downs.filter((d) => d.enabled).map((d) => d.target),
+            });
+      setImpact(out);
+      setCategory(defaultCategory(out));
+      if (
+        out.confirmed.routes_total === 0 &&
+        out.confirmed.sessions.length === 0 &&
+        out.confirmed.assertions.length === 0 &&
+        out.confirmed.symmetry.length === 0 &&
+        out.confirmed.convergence.length === 0 &&
+        out.uncertain.length > 0
+      ) {
+        setBucket("uncertain");
+      }
+    } catch (e: unknown) {
+      setImpact(null);
+      setImpactErr(errText(e));
+    } finally {
+      setImpactBusy(false);
+    }
+  };
+
+  const handleRunBlast = async () => {
+    const built = buildBlastQueryBody(blastDraft, "blast");
+    if ("error" in built) {
+      setBlastFormErr(built.error);
+      return;
+    }
+    setBlastFormErr(null);
+    if (!session || enabledLayerCount(session) === 0) {
+      setBlastErr("enable or add a change to run blast radius");
+      return;
+    }
+    setBlastBusy(true);
+    setBlastErr(null);
+    setDetail(null);
+    try {
+      const out =
+        session.kind === "named"
+          ? await runBlastRadius(session.scenario.twin.id, built.body, { against: session.scenario.base })
+          : await runBlastRadius(session.base || twin, built.body, {
+              against: session.base || twin,
+              down: session.downs.filter((d) => d.enabled).map((d) => d.target),
+            });
+      setBlast(out);
+    } catch (e: unknown) {
+      setBlast(null);
+      setBlastErr(errText(e));
+    } finally {
+      setBlastBusy(false);
+    }
+  };
+
+  const handleRunSweep = async () => {
+    const built = buildBlastQueryBody(blastDraft, "sweep");
+    if ("error" in built) {
+      setBlastFormErr(built.error);
+      return;
+    }
+    setBlastFormErr(null);
+    const targetTwin =
+      session?.kind === "named" ? session.scenario.twin.id : session?.kind === "unnamed" ? session.base || twin : twin;
+    if (!targetTwin) {
+      setSweepErr("select a snapshot to run sweep");
+      return;
+    }
+    const down =
+      session?.kind === "unnamed"
+        ? session.downs.filter((d) => d.enabled).map((d) => d.target)
+        : undefined;
+    setSweepBusy(true);
+    setSweepErr(null);
+    setDetail(null);
+    try {
+      const out = await runSweep(targetTwin, built.body, { down });
+      setSweep(out);
+    } catch (e: unknown) {
+      setSweep(null);
+      setSweepErr(errText(e));
+    } finally {
+      setSweepBusy(false);
+    }
+  };
+
+  // Re-run impact whenever the active session twin / enabled downs or selected suites change.
+  const evalKey =
+    session === null
+      ? `base:${twin}`
+      : session.kind === "named"
+        ? `named:${session.scenario.twin.id}:${props.suites.join(",")}`
+        : `unnamed:${session.base}:${session.downs
+            .filter((d) => d.enabled)
+            .map((d) => d.target)
+            .join(",")}:${props.suites.join(",")}`;
+
+  useEffect(() => {
+    setDetail(null);
+    setBlast(null);
+    setBlastErr(null);
+    setSweep(null);
+    setSweepErr(null);
+    void runImpact(session, props.suites);
+  }, [evalKey]);
+
+  const selectScenario = async (name: string) => {
+    if (!name) return;
+    setBusy(true);
+    try {
+      const sc = await getScenario(name);
+      onSession({ kind: "named", scenario: sc });
+      setEditorOpen(false);
+    } catch (e: unknown) {
+      toast(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreate = async (e: Event) => {
+    e.preventDefault();
+    const err = scenarioNameError(newName);
+    if (err) {
+      toast(err);
+      return;
+    }
+    setBusy(true);
+    try {
+      const sc = await createScenario({ name: newName.trim(), base: twin || null });
+      onSession({ kind: "named", scenario: sc });
+      setNewName("");
+      setNewOpen(false);
+      setEditorOpen(true);
+      refreshScenarios();
+      toast(`scenario ${sc.scenario} created`);
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClone = async (e: Event) => {
+    e.preventDefault();
+    if (!session || session.kind !== "named") return;
+    const err = scenarioNameError(cloneName);
+    if (err) {
+      toast(err);
+      return;
+    }
+    setBusy(true);
+    try {
+      const sc = await cloneScenario(session.scenario.scenario, { name: cloneName.trim() });
+      onSession({ kind: "named", scenario: sc });
+      setCloneName("");
+      setCloneOpen(false);
+      refreshScenarios();
+      toast(`cloned to ${sc.scenario}`);
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRebase = async () => {
+    if (!session || session.kind !== "named" || !props.latest) return;
+    setBusy(true);
+    try {
+      const sc = await rebaseScenario(session.scenario.scenario, { base: props.latest });
+      onSession({ kind: "named", scenario: sc });
+      refreshScenarios();
+      toast(`rebased onto ${props.latest}`);
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevert = async (revision: string) => {
+    if (!session || session.kind !== "named" || !revision) return;
+    setBusy(true);
+    try {
+      const sc = await revertScenario(session.scenario.scenario, { revision });
+      onSession({ kind: "named", scenario: sc });
+      refreshScenarios();
+      toast(`reverted to ${revision}`);
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddNamedLayer = async (title: string | null, edits: EditIn[]) => {
+    if (!session || session.kind !== "named") return;
+    setBusy(true);
+    try {
+      const sc = await addScenarioLayer(session.scenario.scenario, { title, enabled: true, edits });
+      onSession({ kind: "named", scenario: sc });
+      setEditorOpen(false);
+      refreshScenarios();
+      toast(`layer ${sc.layers.length} added`);
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddUnnamedDown = (target: string) => {
+    const base = session?.kind === "unnamed" ? session.base : twin;
+    const prev = session?.kind === "unnamed" ? session.downs : [];
+    const nextId = prev.reduce((m, d) => Math.max(m, d.id), 0) + 1;
+    onSession({ kind: "unnamed", base, downs: [...prev, { id: nextId, target, enabled: true }] });
+    setEditorOpen(false);
+  };
+
+  const stageLinkDown = (device: string, iface: string) => {
+    const target = `${device}:${iface}`;
+    if (session?.kind === "named") {
+      void handleAddNamedLayer(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
+    } else {
+      handleAddUnnamedDown(target);
+      toast(`link-down ${target} staged`);
+    }
+  };
+
+  const handleToggleNamedLayer = async (layer: LayerOut) => {
+    if (!session || session.kind !== "named") return;
+    setBusy(true);
+    try {
+      const sc = await changeScenarioLayer(session.scenario.scenario, layer.layer, layer.etag, { enabled: !layer.enabled });
+      onSession({ kind: "named", scenario: sc });
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteNamedLayer = async (layer: LayerOut) => {
+    if (!session || session.kind !== "named") return;
+    setBusy(true);
+    try {
+      const sc = await deleteScenarioLayer(session.scenario.scenario, layer.layer, layer.etag);
+      onSession({ kind: "named", scenario: sc });
+      refreshScenarios();
+      toast(`layer ${layer.layer} removed`);
+    } catch (ex: unknown) {
+      toast(errText(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleUnnamed = (id: number) => {
+    if (!session || session.kind !== "unnamed") return;
+    onSession({
+      ...session,
+      downs: session.downs.map((d) => (d.id === id ? { ...d, enabled: !d.enabled } : d)),
+    });
+  };
+
+  const handleDeleteUnnamed = (id: number) => {
+    if (!session || session.kind !== "unnamed") return;
+    const downs = session.downs.filter((d) => d.id !== id);
+    onSession(downs.length > 0 ? { ...session, downs } : null);
+  };
+
+  const toggleSuite = (name: string) => {
+    const next = props.suites.includes(name) ? props.suites.filter((s) => s !== name) : [...props.suites, name];
+    props.onSuites(next);
+  };
+
+  const counts = useMemo(() => impactCounts(impact), [impact]);
+  const sc: ScenarioOut | null = session?.kind === "named" ? session.scenario : null;
+  const previewsByLayer = useMemo(() => {
+    const m = new Map<number, PreviewOut[]>();
+    for (const p of sc?.previews ?? []) {
+      const list = m.get(p.layer);
+      if (list) list.push(p);
+      else m.set(p.layer, [p]);
+    }
+    return m;
+  }, [sc]);
+
+  const canRebase = sc !== null && props.latest !== null && props.latest !== sc.base;
+  const activeLayers = enabledLayerCount(session);
+
+  const routes = useMemo(
+    () => filterByQuery(impact?.confirmed.routes ?? [], query, (r) => [r.device, r.vrf, r.prefix, r.change, routeSideText(r.before), routeSideText(r.after)]),
+    [impact, query],
+  );
+  const sessions = useMemo(
+    () => filterByQuery(impact?.confirmed.sessions ?? [], query, (s) => [s.device, s.vrf, s.protocol, s.peer, s.far, s.interface, s.before?.state, s.after?.state]),
+    [impact, query],
+  );
+  const convergence = useMemo(
+    () => filterByQuery(impact?.confirmed.convergence ?? [], query, (c) => [c.scope, c.before, c.after, c.detail]),
+    [impact, query],
+  );
+  const assertions = useMemo(
+    () => filterByQuery(impact?.confirmed.assertions ?? [], query, (a) => [a.suite, a.assertion, a.claim, a.before, a.after]),
+    [impact, query],
+  );
+  const symmetry = useMemo(
+    () => filterByQuery(impact?.confirmed.symmetry ?? [], query, (s) => [s.suite, s.assertion, s.before, s.after, s.detail]),
+    [impact, query],
+  );
+
+  const meterTotal = Math.max(1, counts.regressions + counts.uncertainItems + Math.max(0, counts.confirmedTotal - counts.regressions) + counts.unchangedDevices);
+
+  const detailPanel = detail ? (
+    <DetailPanel
+      detail={detail}
+      stageBusy={busy}
+      onClose={() => setDetail(null)}
+      onTracePrefix={props.onTracePrefix}
+      onTopologyDevice={props.onTopologyDevice}
+      onTables={props.onTables}
+      onStageLinkDown={stageLinkDown}
+    />
+  ) : null;
+
+  return (
+    <div class="whatif-layout">
+      <aside class="whatif-sidebar" aria-label="Scenario and layers">
+        <Card
+          title="Scenario"
+          head={
+            namedSupported ? (
+              <span class="group">
+                <button type="button" onClick={() => setNewOpen((v) => !v)} disabled={busy}>
+                  <Icon name="add" size={SIZE.iconSmall} />
+                  New
+                </button>
+              </span>
+            ) : (
+              <Pill tone="parameter">session</Pill>
+            )
+          }
+        >
+          <div class="whatif-section">
+            {namedSupported ? (
+              <>
+                <div class="whatif-scenario-row">
+                  <select
+                    aria-label="Active scenario"
+                    class="t-value"
+                    value={sc?.scenario ?? ""}
+                    disabled={busy || !scenarios || scenarios.length === 0}
+                    onChange={(e) => void selectScenario(e.currentTarget.value)}
+                  >
+                    <option value="">{scenarios && scenarios.length > 0 ? "Select scenario" : "No scenarios"}</option>
+                    {(scenarios ?? []).map((s) => (
+                      <option key={s.scenario} value={s.scenario}>
+                        {s.scenario} ({s.layers})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {newOpen ? (
+                  <form class="whatif-inline-form" onSubmit={handleCreate}>
+                    <span class="t-label">New scenario on {twin || "store"}</span>
+                    <div class="whatif-scenario-row">
+                      <input
+                        type="text"
+                        class="t-value"
+                        value={newName}
+                        placeholder="isp-failover"
+                        autoFocus
+                        onInput={(e) => setNewName(e.currentTarget.value)}
+                      />
+                      <button type="submit" class="primary" disabled={busy}>
+                        Create
+                      </button>
+                    </div>
+                  </form>
+                ) : null}
+
+                {sc ? (
+                  <>
+                    <div class="whatif-kv">
+                      <span class="t-label">base</span>
+                      <span class="t-value" title={sc.base}>
+                        {sc.base}
+                      </span>
+                      <span class="t-label">revision</span>
+                      <span class="t-value">{sc.revision}</span>
+                    </div>
+                    <div class="group">
+                      {canRebase ? (
+                        <button type="button" onClick={() => void handleRebase()} disabled={busy}>
+                          Rebase
+                        </button>
+                      ) : null}
+                      <button type="button" onClick={() => setCloneOpen((v) => !v)} disabled={busy}>
+                        Clone
+                      </button>
+                      {sc.revisions.length > 1 ? (
+                        <select
+                          aria-label="Revert to revision"
+                          class="t-body"
+                          value=""
+                          disabled={busy}
+                          onChange={(e) => {
+                            const v = e.currentTarget.value;
+                            e.currentTarget.value = "";
+                            if (v) void handleRevert(v);
+                          }}
+                        >
+                          <option value="">Revert</option>
+                          <option value="base">base (no layers)</option>
+                          {sc.revisions
+                            .slice(0, -1)
+                            .reverse()
+                            .map((r) => (
+                              <option key={r.revision} value={r.revision}>
+                                {r.revision} ({r.action})
+                              </option>
+                            ))}
+                        </select>
+                      ) : null}
+                    </div>
+                    {cloneOpen ? (
+                      <form class="whatif-inline-form" onSubmit={handleClone}>
+                        <span class="t-label">Clone {sc.scenario}</span>
+                        <div class="whatif-scenario-row">
+                          <input
+                            type="text"
+                            class="t-value"
+                            value={cloneName}
+                            placeholder={`${sc.scenario}-copy`}
+                            autoFocus
+                            onInput={(e) => setCloneName(e.currentTarget.value)}
+                          />
+                          <button type="submit" class="primary" disabled={busy}>
+                            Clone
+                          </button>
+                        </div>
+                      </form>
+                    ) : null}
+                  </>
+                ) : null}
+              </>
+            ) : (
+              <span class="t-label">Named scenarios disabled on server; using session link-down layers.</span>
+            )}
+          </div>
+        </Card>
+
+        <Card
+          title="Changes"
+          head={
+            <span class="t-label">
+              {activeLayers} of {session ? (session.kind === "named" ? session.scenario.layers.length : session.downs.length) : 0}
+            </span>
+          }
+        >
+          <div class="whatif-section">
+            {sc ? (
+              <div class="whatif-layers">
+                {sc.layers.length === 0 ? (
+                  <Empty>no layers</Empty>
+                ) : (
+                  sc.layers.map((layer) => {
+                    const previews = previewsByLayer.get(layer.layer) ?? [];
+                    const domains = [...new Set(previews.flatMap((p) => p.impact_domains))];
+                    const unhandled = previews.reduce((n, p) => n + p.unhandled_lines.length, 0);
+                    const selected = detail?.kind === "layer" && detail.layer.layer === layer.layer;
+                    return (
+                      <div
+                        key={layer.layer}
+                        class={`whatif-layer${layer.enabled ? "" : " disabled"}${selected ? " selected" : ""}`}
+                        onClick={() => setDetail({ kind: "layer", layer, previews })}
+                      >
+                        <div class="whatif-layer-head">
+                          <input
+                            type="checkbox"
+                            checked={layer.enabled}
+                            aria-label={`Toggle layer ${layer.layer}`}
+                            disabled={busy}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={() => void handleToggleNamedLayer(layer)}
+                          />
+                          <span class="t-index muted">{layer.layer}</span>
+                          <span class="whatif-layer-title strong">{layer.title ?? layerKindLabel(layer.edits)}</span>
+                          <button
+                            type="button"
+                            class="icon small"
+                            aria-label={`Remove layer ${layer.layer}`}
+                            disabled={busy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteNamedLayer(layer);
+                            }}
+                          >
+                            <Icon name="remove" size={SIZE.iconSmall} />
+                          </button>
+                        </div>
+                        <div class="whatif-layer-edits">
+                          {layer.edits.map((ed, i) => (
+                            <span key={i} class="t-value whatif-layer-edit">
+                              {ed}
+                            </span>
+                          ))}
+                        </div>
+                        {domains.length > 0 || unhandled > 0 ? (
+                          <div class="whatif-domains">
+                            {domains.map((dom) => (
+                              <Pill key={dom} tone="parameter">
+                                {dom}
+                              </Pill>
+                            ))}
+                            {unhandled > 0 ? <Pill tone="unknown">{unhandled} unhandled</Pill> : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            ) : session?.kind === "unnamed" ? (
+              <div class="whatif-layers">
+                {session.downs.map((d, i) => (
+                  <div key={d.id} class={`whatif-layer${d.enabled ? "" : " disabled"}`}>
+                    <div class="whatif-layer-head">
+                      <input type="checkbox" checked={d.enabled} aria-label={`Toggle ${d.target}`} onChange={() => handleToggleUnnamed(d.id)} />
+                      <span class="t-index muted">{i + 1}</span>
+                      <span class="whatif-layer-title strong">Link down</span>
+                      <button type="button" class="icon small" aria-label={`Remove ${d.target}`} onClick={() => handleDeleteUnnamed(d.id)}>
+                        <Icon name="remove" size={SIZE.iconSmall} />
+                      </button>
+                    </div>
+                    <div class="whatif-layer-edits">
+                      <span class="t-value whatif-layer-edit">{d.target}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <Empty>{namedSupported ? "create or select a scenario" : "add a link-down layer"}</Empty>
+            )}
+
+            {editorOpen ? (
+              <LayerEditor
+                named={namedSupported && sc !== null}
+                twin={sc ? sc.base : twin}
+                busy={busy}
+                onSubmitNamed={(title, edits) => void handleAddNamedLayer(title, edits)}
+                onSubmitDown={handleAddUnnamedDown}
+                onCancel={() => setEditorOpen(false)}
+              />
+            ) : (
+              <button
+                type="button"
+                class="ghost"
+                disabled={busy || (namedSupported && sc === null)}
+                onClick={() => setEditorOpen(true)}
+              >
+                <Icon name="add" size={SIZE.iconSmall} />
+                Add change
+              </button>
+            )}
+          </div>
+        </Card>
+
+        {availableSuites.length > 0 ? (
+          <Card title="Evaluated against">
+            <div class="whatif-section">
+              {availableSuites.map((s) => (
+                <label key={s.suite} class="whatif-check-row">
+                  <span class="whatif-check-left">
+                    <input type="checkbox" checked={props.suites.includes(s.suite)} onChange={() => toggleSuite(s.suite)} />
+                    <span class="t-value">{s.suite}</span>
+                  </span>
+                  <span class="t-index muted">{s.assertions}</span>
+                </label>
+              ))}
+            </div>
+          </Card>
+        ) : null}
+
+        {impact ? (
+          <Card title="Scope">
+            <div class="whatif-section">
+              <div class="whatif-kv">
+                <span class="t-label">routes changed</span>
+                <span class="t-value">{counts.confirmedRoutes}</span>
+                <span class="t-label">sessions changed</span>
+                <span class="t-value">{counts.confirmedSessions}</span>
+                <span class="t-label">convergence</span>
+                <span class="t-value">{counts.confirmedConvergence}</span>
+                <span class="t-label">uncertain causes</span>
+                <span class="t-value">{counts.uncertainCauses}</span>
+                <span class="t-label">unchanged devices</span>
+                <span class="t-value">{counts.unchangedDevices}</span>
+              </div>
+              <button type="button" onClick={() => props.onTables("fib")}>
+                View RIB / FIB tables
+              </button>
+            </div>
+          </Card>
+        ) : null}
+      </aside>
+
+      <PanelLayout fill panel={detailPanel}>
+        <div class="whatif-main">
+          <div class="whatif-mode-bar">
+            <Segmented<WhatIfTab>
+              label="What-If mode"
+              value={tab}
+              options={["impact", "blast", "sweep"]}
+              text={(t) => (t === "impact" ? "Impact" : t === "blast" ? "Blast radius" : "N-1 Sweep")}
+              onChange={(next) => {
+                setTab(next);
+                setDetail(null);
+                setBlastFormErr(null);
+              }}
+            />
+          </div>
+
+          {tab === "impact" ? (
+            <>
+              <Card label="Impact summary">
+                <div class="whatif-summary">
+                  <div class="whatif-counts">
+                    <button type="button" class="whatif-count-btn" aria-pressed={bucket === "confirmed"} onClick={() => setBucket("confirmed")}>
+                      <span class="t-title">{counts.confirmedTotal}</span>
+                      <span class="t-label">confirmed</span>
+                    </button>
+                    {counts.regressions > 0 ? (
+                      <span class="group">
+                        <span class="t-value strong c-drop">{counts.regressions}</span>
+                        <span class="t-label">regressions</span>
+                      </span>
+                    ) : null}
+                    <button type="button" class="whatif-count-btn" aria-pressed={bucket === "uncertain"} onClick={() => setBucket("uncertain")}>
+                      <span class="t-title">{counts.uncertainItems}</span>
+                      <span class="t-label">uncertain ({counts.uncertainCauses} {counts.uncertainCauses === 1 ? "cause" : "causes"})</span>
+                    </button>
+                    <button type="button" class="whatif-count-btn" aria-pressed={bucket === "unchanged"} onClick={() => setBucket("unchanged")}>
+                      <span class="t-title">{counts.unchangedDevices}</span>
+                      <span class="t-label">unchanged devices</span>
+                    </button>
+                  </div>
+                  <div class="whatif-meter" aria-hidden="true">
+                    {counts.regressions > 0 ? <span class="whatif-meter-seg drop" style={{ width: `${(counts.regressions / meterTotal) * 100}%` }} /> : null}
+                    {counts.uncertainItems > 0 ? (
+                      <span class="whatif-meter-seg parameter" style={{ width: `${(counts.uncertainItems / meterTotal) * 100}%` }} />
+                    ) : null}
+                    {counts.confirmedTotal - counts.regressions > 0 ? (
+                      <span
+                        class="whatif-meter-seg forward"
+                        style={{ width: `${((counts.confirmedTotal - counts.regressions) / meterTotal) * 100}%` }}
+                      />
+                    ) : null}
+                    {counts.unchangedDevices > 0 ? (
+                      <span class="whatif-meter-seg unchanged" style={{ width: `${(counts.unchangedDevices / meterTotal) * 100}%` }} />
+                    ) : null}
+                  </div>
+                </div>
+              </Card>
+
+              <Card
+                flush
+                fill
+                label="Impact report"
+                head={
+                  <div class="whatif-toolbar">
+                    {bucket === "confirmed" ? (
+                      <Segmented<ImpactCategory>
+                        label="Impact category"
+                        value={category}
+                        options={["routes", "sessions", "convergence", "assertions", "symmetry"]}
+                        text={(c) => {
+                          const n =
+                            c === "routes"
+                              ? counts.confirmedRoutes
+                              : c === "sessions"
+                                ? counts.confirmedSessions
+                                : c === "convergence"
+                                  ? counts.confirmedConvergence
+                                  : c === "assertions"
+                                    ? counts.confirmedAssertions
+                                    : counts.confirmedSymmetry;
+                          return `${c} (${n})`;
+                        }}
+                        onChange={(c) => {
+                          setCategory(c);
+                          setDetail(null);
+                        }}
+                      />
+                    ) : (
+                      <span class="t-section">{bucket === "uncertain" ? "Uncertain impact by cause" : "Unchanged scope"}</span>
+                    )}
+                    <input
+                      type="search"
+                      class="t-value whatif-filter"
+                      value={query}
+                      placeholder="Filter changes"
+                      aria-label="Filter changes"
+                      onInput={(e) => setQuery(e.currentTarget.value)}
+                    />
+                    <span class="whatif-toolbar-end group">
+                      <button type="button" class="primary" disabled={impactBusy || activeLayers === 0} onClick={() => void runImpact()}>
+                        {impactBusy ? "Running" : "Run impact"}
+                      </button>
+                      {impact ? (
+                        <button
+                          type="button"
+                          onClick={() => downloadJson(`${sc ? sc.scenario : "session"}-impact.json`, impact)}
+                        >
+                          Export JSON
+                        </button>
+                      ) : null}
+                    </span>
+                  </div>
+                }
+              >
+                {impactErr ? (
+                  <Empty problem>{impactErr}</Empty>
+                ) : impactBusy && !impact ? (
+                  <Empty>evaluating impact</Empty>
+                ) : !impact ? (
+                  <Empty>{activeLayers === 0 ? "enable or add a change to evaluate impact" : "no impact report"}</Empty>
+                ) : bucket === "confirmed" ? (
+                  <ConfirmedTable
+                    category={category}
+                    routes={routes}
+                    sessions={sessions}
+                    convergence={convergence}
+                    assertions={assertions}
+                    symmetry={symmetry}
+                    detail={detail}
+                    onSelect={setDetail}
+                  />
+                ) : bucket === "uncertain" ? (
+                  <UncertainList items={impact.uncertain} query={query} onSelectRoute={(item) => setDetail({ kind: "route", item })} />
+                ) : (
+                  <UnchangedScope impact={impact} query={query} onTopologyDevice={props.onTopologyDevice} />
+                )}
+              </Card>
+            </>
+          ) : tab === "blast" ? (
+            <>
+              <BlastQueryCard
+                mode="blast"
+                draft={blastDraft}
+                onDraft={(next) => {
+                  setBlastDraft(next);
+                  setBlastFormErr(null);
+                }}
+                busy={blastBusy}
+                canRun={activeLayers > 0}
+                formErr={blastFormErr}
+                onRun={() => void handleRunBlast()}
+                onExport={blast ? () => downloadJson(`${sc ? sc.scenario : "session"}-blast-radius.json`, blast) : undefined}
+              />
+              <BlastReportView
+                blast={blast}
+                busy={blastBusy}
+                error={blastErr}
+                hasLayers={activeLayers > 0}
+                selectedResult={detail?.kind === "blast-result" ? detail.item : null}
+                selectedPath={detail?.kind === "blast-path" ? detail.item : null}
+                onSelectResult={(item) => setDetail({ kind: "blast-result", item })}
+                onSelectPath={(item) => setDetail({ kind: "blast-path", item })}
+              />
+            </>
+          ) : (
+            <>
+              <BlastQueryCard
+                mode="sweep"
+                draft={blastDraft}
+                onDraft={(next) => {
+                  setBlastDraft(next);
+                  setBlastFormErr(null);
+                }}
+                busy={sweepBusy}
+                canRun={Boolean(sc ? sc.twin.id : twin)}
+                formErr={blastFormErr}
+                onRun={() => void handleRunSweep()}
+                onExport={sweep ? () => downloadJson(`${sc ? sc.scenario : twin || "session"}-sweep.json`, sweep) : undefined}
+              />
+              <SweepReportView
+                sweep={sweep}
+                busy={sweepBusy}
+                error={sweepErr}
+                stageBusy={busy}
+                selectedMember={detail?.kind === "sweep" ? detail.item : null}
+                onSelectMember={(item) => setDetail({ kind: "sweep", item })}
+                onStageLinkDown={stageLinkDown}
+              />
+            </>
+          )}
+        </div>
+      </PanelLayout>
+    </div>
+  );
+}
+
+function ConfirmedTable(props: {
+  category: ImpactCategory;
+  routes: RouteChange[];
+  sessions: SessionChange[];
+  convergence: ConvergenceChange[];
+  assertions: AssertionChange[];
+  symmetry: SymmetryChange[];
+  detail: Detail | null;
+  onSelect: (d: Detail) => void;
+}) {
+  if (props.category === "routes") {
+    if (props.routes.length === 0) return <Empty>no route changes</Empty>;
+    return (
+      <div class="whatif-table-wrap">
+        <table class="whatif-table">
+          <thead>
+            <tr>
+              <th>change</th>
+              <th>device</th>
+              <th>vrf</th>
+              <th>prefix</th>
+              <th>before</th>
+              <th>after</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.routes.map((r, i) => {
+              const sel = props.detail?.kind === "route" && props.detail.item === r;
+              return (
+                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "route", item: r })}>
+                  <td>
+                    <Pill tone={changeTone(r.change)}>{r.change}</Pill>
+                  </td>
+                  <td class="t-value">{r.device}</td>
+                  <td class="t-value muted">{r.vrf}</td>
+                  <td class="t-value strong">{r.prefix}</td>
+                  <td class="t-value muted">{routeSideText(r.before)}</td>
+                  <td class="t-value">{r.after?.unknown ? <Pill tone="unknown">{r.after.unknown}</Pill> : routeSideText(r.after)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  if (props.category === "sessions") {
+    if (props.sessions.length === 0) return <Empty>no session changes</Empty>;
+    return (
+      <div class="whatif-table-wrap">
+        <table class="whatif-table">
+          <thead>
+            <tr>
+              <th>change</th>
+              <th>protocol</th>
+              <th>device</th>
+              <th>vrf</th>
+              <th>peer</th>
+              <th>before</th>
+              <th>after</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.sessions.map((s, i) => {
+              const sel = props.detail?.kind === "session" && props.detail.item === s;
+              return (
+                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "session", item: s })}>
+                  <td>
+                    <Pill tone={changeTone(s.change)}>{s.change}</Pill>
+                  </td>
+                  <td class="t-value">{s.protocol}</td>
+                  <td class="t-value">{s.device}</td>
+                  <td class="t-value muted">{s.vrf}</td>
+                  <td class="t-value">{s.far ? `${s.peer} (${s.far})` : s.peer}</td>
+                  <td class="t-value muted">{s.before?.state ?? "none"}</td>
+                  <td class="t-value">{s.after?.state ?? "none"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  if (props.category === "convergence") {
+    if (props.convergence.length === 0) return <Empty>no convergence changes</Empty>;
+    return (
+      <div class="whatif-table-wrap">
+        <table class="whatif-table">
+          <thead>
+            <tr>
+              <th>change</th>
+              <th>scope</th>
+              <th>before</th>
+              <th>after</th>
+              <th>detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.convergence.map((c, i) => {
+              const sel = props.detail?.kind === "convergence" && props.detail.item === c;
+              return (
+                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "convergence", item: c })}>
+                  <td>
+                    <Pill tone={changeTone(c.change)}>{c.change}</Pill>
+                  </td>
+                  <td class="t-value">{c.scope}</td>
+                  <td class="t-value muted">{c.before ?? "none"}</td>
+                  <td class="t-value">{c.after ?? "none"}</td>
+                  <td class="t-body muted">{c.detail}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  if (props.category === "assertions") {
+    if (props.assertions.length === 0) return <Empty>no assertion changes</Empty>;
+    return (
+      <div class="whatif-table-wrap">
+        <table class="whatif-table">
+          <thead>
+            <tr>
+              <th>suite</th>
+              <th>assertion</th>
+              <th>claim</th>
+              <th>before</th>
+              <th>after</th>
+              <th>evidence</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.assertions.map((a, i) => {
+              const sel = props.detail?.kind === "assertion" && props.detail.item === a;
+              return (
+                <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "assertion", item: a })}>
+                  <td class="t-value muted">{a.suite}</td>
+                  <td class="t-value strong">{a.assertion}</td>
+                  <td class="t-value">{a.claim}</td>
+                  <td>
+                    <Pill tone={suiteTone(a.before)}>{a.before}</Pill>
+                  </td>
+                  <td>
+                    <Pill tone={suiteTone(a.after)}>{a.after}</Pill>
+                  </td>
+                  <td class="t-index muted">{a.rows.length}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+  if (props.symmetry.length === 0) return <Empty>no symmetry changes</Empty>;
+  return (
+    <div class="whatif-table-wrap">
+      <table class="whatif-table">
+        <thead>
+          <tr>
+            <th>suite</th>
+            <th>assertion</th>
+            <th>before</th>
+            <th>after</th>
+            <th>state</th>
+            <th>detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          {props.symmetry.map((s, i) => {
+            const sel = props.detail?.kind === "symmetry" && props.detail.item === s;
+            return (
+              <tr key={i} class={sel ? "selected" : undefined} onClick={() => props.onSelect({ kind: "symmetry", item: s })}>
+                <td class="t-value muted">{s.suite}</td>
+                <td class="t-value strong">{s.assertion}</td>
+                <td class="t-value muted">{s.before}</td>
+                <td class="t-value">{s.after}</td>
+                <td>{s.regression ? <Pill tone="drop">regression</Pill> : <Pill tone="parameter">changed</Pill>}</td>
+                <td class="t-body muted">{s.detail}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function UncertainList(props: { items: readonly ImpactOut["uncertain"][number][]; query: string; onSelectRoute: (r: RouteChange) => void }) {
+  const filtered = filterByQuery(props.items, props.query, (u) => [u.cause, u.reason, u.needs, ...u.ports, ...u.unhandled.map((x) => `${x.device} ${x.path}`)]);
+  if (filtered.length === 0) return <Empty>no uncertain impact</Empty>;
+  return (
+    <div class="whatif-table-wrap">
+      <div class="whatif-uncertain">
+        {filtered.map((u, i) => (
+          <div key={i} class="whatif-cause">
+            <div class="whatif-cause-head">
+              <Hatch w={SIZE.hatchSquare} h={SIZE.hatchSquare} />
+              <Pill tone="unknown">{u.cause}</Pill>
+              <span class="strong">{u.reason}</span>
+            </div>
+            {u.needs ? (
+              <div class="t-label">
+                needs: <span class="ink">{u.needs}</span>
+              </div>
+            ) : null}
+            {u.ports.length > 0 ? (
+              <div class="whatif-tag-list">
+                {u.ports.map((p) => (
+                  <Pill key={p} tone="muted">
+                    {p}
+                  </Pill>
+                ))}
+              </div>
+            ) : null}
+            {u.unhandled.length > 0 ? (
+              <div class="whatif-diff-block">
+                {u.unhandled.map((uh, j) => (
+                  <div key={j} class="t-value">
+                    {uh.device}: {uh.path} ({uh.stanzas} stanzas, {uh.lines} lines)
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {u.routes.length > 0 ? (
+              <table class="whatif-table">
+                <thead>
+                  <tr>
+                    <th>device</th>
+                    <th>vrf</th>
+                    <th>prefix</th>
+                    <th>before</th>
+                    <th>unknown</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {u.routes.slice(0, 50).map((r, j) => (
+                    <tr key={j} onClick={() => props.onSelectRoute(r)}>
+                      <td class="t-value">{r.device}</td>
+                      <td class="t-value muted">{r.vrf}</td>
+                      <td class="t-value strong">{r.prefix}</td>
+                      <td class="t-value muted">{routeSideText(r.before)}</td>
+                      <td class="t-body muted">{r.after?.unknown ?? u.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function UnchangedScope(props: { impact: ImpactOut; query: string; onTopologyDevice: (device: string) => void }) {
+  const devices = filterByQuery(props.impact.unchanged.devices, props.query, (d) => [d]);
+  const vrfs = filterByQuery(props.impact.unchanged.vrfs, props.query, (v) => [v.device, v.vrf]);
+  return (
+    <div class="whatif-table-wrap">
+      <div class="whatif-unchanged">
+        <div class="whatif-section">
+          <span class="t-label">Compared</span>
+          <div class="whatif-tag-list">
+            {props.impact.unchanged.compared.map((c) => (
+              <Pill key={c} tone="muted">
+                {c}
+              </Pill>
+            ))}
+          </div>
+        </div>
+        <div class="whatif-section">
+          <span class="t-label">Unchanged devices ({devices.length})</span>
+          {devices.length === 0 ? (
+            <Empty>none</Empty>
+          ) : (
+            <div class="whatif-tag-list">
+              {devices.map((d) => (
+                <button key={d} type="button" class="t-value" onClick={() => props.onTopologyDevice(d)}>
+                  {d}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {vrfs.length > 0 ? (
+          <div class="whatif-section">
+            <span class="t-label">Unchanged VRFs on affected devices ({vrfs.length})</span>
+            <div class="whatif-tag-list">
+              {vrfs.map((v, i) => (
+                <Pill key={i} tone="muted">
+                  {v.device}/{v.vrf}
+                </Pill>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function DetailPanel(props: {
+  detail: Detail;
+  stageBusy: boolean;
+  onClose: () => void;
+  onTracePrefix: (prefix: string) => void;
+  onTopologyDevice: (device: string) => void;
+  onTables: (table: string, filters?: Record<string, string>) => void;
+  onStageLinkDown: (device: string, iface: string) => void;
+}) {
+  const d = props.detail;
+  if (d.kind === "route") {
+    const r = d.item;
+    return (
+      <Panel
+        title={<span class="t-value strong">{r.prefix}</span>}
+        label="Route change"
+        onClose={props.onClose}
+        foot={
+          <>
+            <button type="button" onClick={() => props.onTracePrefix(r.prefix)}>
+              Trace prefix
+            </button>
+            <button type="button" onClick={() => props.onTopologyDevice(r.device)}>
+              Topology
+            </button>
+            <button type="button" onClick={() => props.onTables("fib", { device: r.device })}>
+              FIB table
+            </button>
+          </>
+        }
+      >
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">change</span>
+            <Pill tone={changeTone(r.change)}>{r.change}</Pill>
+            <span class="t-label">device</span>
+            <span class="t-value">{r.device}</span>
+            <span class="t-label">vrf</span>
+            <span class="t-value">{r.vrf}</span>
+            <span class="t-label">function</span>
+            <span class="t-value">{r.function}</span>
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">Before</span>
+            <div class="whatif-diff-block t-value">{routeSideText(r.before)}</div>
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">After</span>
+            <div class="whatif-diff-block t-value">{routeSideText(r.after)}</div>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "session") {
+    const s = d.item;
+    return (
+      <Panel
+        title={<span class="t-value strong">{s.device} {s.protocol}</span>}
+        label="Session change"
+        onClose={props.onClose}
+        foot={
+          <button type="button" onClick={() => props.onTopologyDevice(s.device)}>
+            Topology
+          </button>
+        }
+      >
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">change</span>
+            <Pill tone={changeTone(s.change)}>{s.change}</Pill>
+            <span class="t-label">vrf</span>
+            <span class="t-value">{s.vrf}</span>
+            <span class="t-label">peer</span>
+            <span class="t-value">{s.peer}</span>
+            {s.far ? (
+              <>
+                <span class="t-label">far device</span>
+                <span class="t-value">{s.far}</span>
+              </>
+            ) : null}
+            {s.interface ? (
+              <>
+                <span class="t-label">interface</span>
+                <span class="t-value">{s.interface}</span>
+              </>
+            ) : null}
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">Before</span>
+            <div class="whatif-diff-block t-value">
+              {s.before ? `${s.before.state} (${s.before.cause})` : "none"}
+            </div>
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">After</span>
+            <div class="whatif-diff-block t-value">
+              {s.after ? `${s.after.state} (${s.after.cause})` : "none"}
+            </div>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "convergence") {
+    const c = d.item;
+    return (
+      <Panel title={<span class="t-value strong">{c.scope}</span>} label="Convergence change" onClose={props.onClose}>
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">change</span>
+            <Pill tone={changeTone(c.change)}>{c.change}</Pill>
+            <span class="t-label">before</span>
+            <span class="t-value">{c.before ?? "none"}</span>
+            <span class="t-label">after</span>
+            <span class="t-value">{c.after ?? "none"}</span>
+          </div>
+          <div class="whatif-diff-block t-body">{c.detail}</div>
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "assertion") {
+    const a = d.item;
+    return (
+      <Panel title={<span class="t-value strong">{a.assertion}</span>} label="Assertion change" onClose={props.onClose}>
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">suite</span>
+            <span class="t-value">{a.suite}</span>
+            <span class="t-label">claim</span>
+            <span class="t-value">{a.claim}</span>
+            <span class="t-label">expect</span>
+            <Pill tone={suiteTone(a.expect)}>{a.expect}</Pill>
+            <span class="t-label">before</span>
+            <Pill tone={suiteTone(a.before)}>{a.before}</Pill>
+            <span class="t-label">after</span>
+            <Pill tone={suiteTone(a.after)}>{a.after}</Pill>
+          </div>
+          {a.rows.length > 0 ? (
+            <div class="whatif-section">
+              <span class="t-label">Changed evidence ({a.rows.length})</span>
+              <div class="whatif-diff-block">
+                {a.rows.slice(0, 40).map((ev, i) => (
+                  <div key={i} class="t-value">
+                    <Pill tone={changeTone(ev.change)}>{ev.change}</Pill> {ev.row.subject} {ev.row.detail || ev.row.reason}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "symmetry") {
+    const s = d.item;
+    return (
+      <Panel title={<span class="t-value strong">{s.assertion}</span>} label="Symmetry change" onClose={props.onClose}>
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">suite</span>
+            <span class="t-value">{s.suite}</span>
+            <span class="t-label">before</span>
+            <span class="t-value">{s.before}</span>
+            <span class="t-label">after</span>
+            <span class="t-value">{s.after}</span>
+            <span class="t-label">regression</span>
+            <Pill tone={s.regression ? "drop" : "parameter"}>{s.regression ? "yes" : "no"}</Pill>
+          </div>
+          <div class="whatif-diff-block t-body">{s.detail}</div>
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "blast-result") {
+    const r = d.item;
+    const fields = packetSetFields(r.packets);
+    return (
+      <Panel title={<span class="strong">Changed result</span>} label="Changed result" onClose={props.onClose}>
+        <div class="whatif-detail">
+          <div class="whatif-section">
+            <span class="t-label">Packets</span>
+            <div class="whatif-kv">
+              {fields.map(([k, v]) => (
+                <>
+                  <span class="t-label">{k}</span>
+                  <span class="t-value">{v}</span>
+                </>
+              ))}
+            </div>
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">Before</span>
+            <div class="whatif-diff-block">
+              <Pill tone={verdictTone(summaryResultKind(r.before))}>{summaryResultText(r.before)}</Pill>
+            </div>
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">After</span>
+            <div class="whatif-diff-block">
+              <Pill tone={verdictTone(summaryResultKind(r.after))}>{summaryResultText(r.after)}</Pill>
+            </div>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "blast-path") {
+    const p = d.item;
+    const focusDevice = p.path.step?.device ?? p.path.devices[0] ?? null;
+    return (
+      <Panel
+        title={<span class="strong">Path branch {p.path.index}</span>}
+        label="Changed path"
+        onClose={props.onClose}
+        foot={
+          focusDevice ? (
+            <button type="button" onClick={() => props.onTopologyDevice(focusDevice)}>
+              Topology
+            </button>
+          ) : undefined
+        }
+      >
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">change</span>
+            <Pill tone={changeTone(p.change)}>{p.change}</Pill>
+            <span class="t-label">reply changed</span>
+            <Pill tone={p.reply_changed ? "parameter" : "muted"}>{p.reply_changed ? "yes" : "no"}</Pill>
+            {p.first_step !== null && p.first_step !== undefined ? (
+              <>
+                <span class="t-label">first diverging step</span>
+                <span class="t-value">{p.first_step}</span>
+              </>
+            ) : null}
+          </div>
+          {p.before ? (
+            <div class="whatif-section">
+              <span class="t-label">Before</span>
+              <div class="whatif-diff-block">
+                <Pill tone={verdictTone(p.before.verdict.kind)}>{p.before.verdict.kind}</Pill>
+                <span class="t-value whatif-path-chain">{p.before.devices.join(" -> ") || "none"}</span>
+                {p.before.step ? (
+                  <span class="t-body muted">
+                    step {p.before.step.index}: {p.before.step.device ? `${p.before.step.device} ` : ""}
+                    {p.before.step.function} ({p.before.step.reason.detail || p.before.step.outcome})
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+          <div class="whatif-section">
+            <span class="t-label">{p.change === "removed" ? "Removed path" : "After"}</span>
+            <div class="whatif-diff-block">
+              <Pill tone={verdictTone(p.path.verdict.kind)}>{p.path.verdict.kind}</Pill>
+              <span class="t-value whatif-path-chain">{p.path.devices.join(" -> ") || "none"}</span>
+              {p.path.step ? (
+                <span class="t-body muted">
+                  step {p.path.step.index}: {p.path.step.device ? `${p.path.step.device} ` : ""}
+                  {p.path.step.function} ({p.path.step.reason.detail || p.path.step.outcome})
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </Panel>
+    );
+  }
+  if (d.kind === "sweep") {
+    const m = d.item;
+    return (
+      <Panel
+        title={
+          <span class="t-value strong">
+            {m.device}:{m.interface}
+          </span>
+        }
+        label="Sweep link failure"
+        onClose={props.onClose}
+        foot={
+          <>
+            <button type="button" class="primary" disabled={props.stageBusy} onClick={() => props.onStageLinkDown(m.device, m.interface)}>
+              Stage link-down
+            </button>
+            <button type="button" onClick={() => props.onTopologyDevice(m.device)}>
+              Topology
+            </button>
+          </>
+        }
+      >
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">result</span>
+            <Pill tone={m.result === "changed" ? "parameter" : m.result === "refused" ? "drop" : "deliver"}>{m.result}</Pill>
+            <span class="t-label">layer</span>
+            <span class="t-value">{m.layer}</span>
+            <span class="t-label">far</span>
+            <span class="t-value">{m.far.join(", ") || "none"}</span>
+            <span class="t-label">changed results</span>
+            <span class="t-value">{m.changed_total}</span>
+            <span class="t-label">path changes</span>
+            <span class="t-value">
+              {m.paths.changed} changed, {m.paths.added} added, {m.paths.removed} removed
+            </span>
+          </div>
+          {m.detail ? (
+            <div class="whatif-section">
+              <span class="t-label">Detail</span>
+              <div class="whatif-diff-block t-body c-drop">{m.detail}</div>
+            </div>
+          ) : null}
+          {m.symmetry ? (
+            <div class="whatif-section">
+              <span class="t-label">Symmetry</span>
+              <div class="whatif-kv">
+                <span class="t-label">before</span>
+                <span class="t-value">{m.symmetry.before}</span>
+                <span class="t-label">after</span>
+                <span class="t-value">{m.symmetry.after}</span>
+                <span class="t-label">regressions</span>
+                <span class={`t-value${m.symmetry.regressions_total > 0 ? " c-drop strong" : ""}`}>{m.symmetry.regressions_total}</span>
+              </div>
+              {m.symmetry.regressions.length > 0 ? (
+                <div class="whatif-diff-block">
+                  {m.symmetry.regressions.slice(0, 20).map((reg, i) => (
+                    <div key={i} class="t-value">
+                      {reg.subject}: {reg.detail || reg.reason}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {m.changed.length > 0 ? (
+            <div class="whatif-section">
+              <span class="t-label">Changed results ({m.changed_total})</span>
+              <div class="whatif-diff-block">
+                {m.changed.slice(0, 20).map((c, i) => (
+                  <div key={i} class="t-value">
+                    {packetSetSummary(c.packets)}: {summaryResultText(c.before)} to {summaryResultText(c.after)}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </Panel>
+    );
+  }
+  // Layer preview detail
+  const { layer, previews } = d;
+  return (
+    <Panel title={<span class="strong">Layer {layer.layer}: {layer.title ?? layerKindLabel(layer.edits)}</span>} label="Layer details" onClose={props.onClose}>
+      <div class="whatif-detail">
+        <div class="whatif-kv">
+          <span class="t-label">enabled</span>
+          <Pill tone={layer.enabled ? "deliver" : "muted"}>{layer.enabled ? "yes" : "no"}</Pill>
+          <span class="t-label">author</span>
+          <span class="t-value">{layer.author}</span>
+        </div>
+        <div class="whatif-section">
+          <span class="t-label">Edits</span>
+          <div class="whatif-diff-block">
+            {layer.edits.map((e, i) => (
+              <div key={i} class="t-value">
+                {e}
+              </div>
+            ))}
+          </div>
+        </div>
+        {previews.map((p, i) => (
+          <div key={i} class="whatif-section">
+            <span class="t-label">
+              Preview: {p.device} (edit {p.edit})
+            </span>
+            {p.impact_domains.length > 0 ? (
+              <div class="whatif-tag-list">
+                {p.impact_domains.map((dom) => (
+                  <Pill key={dom} tone="parameter">
+                    {dom}
+                  </Pill>
+                ))}
+              </div>
+            ) : null}
+            <div class="whatif-diff-block t-value">
+              {p.stanzas_added.map((s, j) => (
+                <div key={`a${j}`} class="whatif-diff-add">
+                  + {s.join(" / ")}
+                </div>
+              ))}
+              {p.stanzas_modified.map((s, j) => (
+                <div key={`m${j}`} class="whatif-diff-mod">
+                  ~ {s.join(" / ")}
+                </div>
+              ))}
+              {p.stanzas_removed.map((s, j) => (
+                <div key={`r${j}`} class="whatif-diff-del">
+                  - {s.join(" / ")}
+                </div>
+              ))}
+              {p.stanzas_added.length === 0 && p.stanzas_modified.length === 0 && p.stanzas_removed.length === 0 ? (
+                <span class="muted">no stanza diff</span>
+              ) : null}
+            </div>
+            {p.unhandled_lines.length > 0 ? (
+              <div class="whatif-section">
+                <span class="t-label">Unhandled lines</span>
+                <div class="whatif-diff-block t-value">
+                  {p.unhandled_lines.map((u, j) => (
+                    <div key={j}>
+                      line {u.line}: {u.path}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
+}

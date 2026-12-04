@@ -6,6 +6,20 @@ import type { components } from "./schema";
 type TopologyOut = components["schemas"]["TopologyOut"];
 type PathBrief = components["schemas"]["PathBriefOut"];
 type SetBrief = components["schemas"]["SetBriefOut"];
+type ScenariosOut = components["schemas"]["ScenariosOut"];
+type ScenarioOut = components["schemas"]["ScenarioOut"];
+type ScenarioIn = components["schemas"]["ScenarioIn"];
+type LayerIn = components["schemas"]["LayerIn"];
+type LayerChange = components["schemas"]["LayerChange"];
+type RebaseIn = components["schemas"]["RebaseIn"];
+type RevertIn = components["schemas"]["RevertIn"];
+type CloneIn = components["schemas"]["CloneIn"];
+type SuitesOut = components["schemas"]["SuitesOut"];
+type ImpactOut = components["schemas"]["ImpactOut"];
+type QueryDiffOut = components["schemas"]["QueryDiffOut"];
+type TableDiffOut = components["schemas"]["TableDiffOut"];
+type BlastRadiusOut = components["schemas"]["BlastRadiusOut"];
+type SweepOut = components["schemas"]["SweepOut"];
 
 /** A refused request: the problem object of RFC 9457. */
 export class ApiProblem extends Error {
@@ -374,4 +388,115 @@ export async function allRows(twin: string, table: string, filter: Record<string
     cursor = page.next_cursor ?? null;
   } while (cursor);
   return { columns, rows };
+}
+
+/** The named scenarios of the server. */
+export async function listScenarios(): Promise<ScenariosOut> {
+  return getJson("/v1/scenarios");
+}
+
+/** Makes a named scenario pinned to `base` (or the newest snapshot when omitted). */
+export async function createScenario(body: ScenarioIn): Promise<ScenarioOut> {
+  return sendJson("POST", "/v1/scenarios", body);
+}
+
+/** One named scenario, at its current revision or a named revision. */
+export async function getScenario(name: string, revision?: string | null): Promise<ScenarioOut> {
+  const q = revision ? `?revision=${encodeURIComponent(revision)}` : "";
+  return getJson(`/v1/scenarios/${encodeURIComponent(name)}${q}`);
+}
+
+/** Moves a named scenario onto a new base snapshot. */
+export async function rebaseScenario(name: string, body: RebaseIn): Promise<ScenarioOut> {
+  return sendJson("PATCH", `/v1/scenarios/${encodeURIComponent(name)}`, body);
+}
+
+/** Restores an earlier revision (or `"base"`) of a named scenario as a new revision. */
+export async function revertScenario(name: string, body: RevertIn): Promise<ScenarioOut> {
+  return sendJson("POST", `/v1/scenarios/${encodeURIComponent(name)}/revert`, body);
+}
+
+/** Copies a named scenario into a new named scenario. */
+export async function cloneScenario(name: string, body: CloneIn): Promise<ScenarioOut> {
+  return sendJson("POST", `/v1/scenarios/${encodeURIComponent(name)}/clone`, body);
+}
+
+/** Appends a layer to a named scenario. */
+export async function addScenarioLayer(name: string, body: LayerIn): Promise<ScenarioOut> {
+  return sendJson("POST", `/v1/scenarios/${encodeURIComponent(name)}/layers`, body);
+}
+
+/** Updates a layer of a named scenario with its `If-Match` ETag. */
+export async function changeScenarioLayer(name: string, layer: number, etag: string, body: LayerChange): Promise<ScenarioOut> {
+  const r = await send(`/v1/scenarios/${encodeURIComponent(name)}/layers/${layer}`, {
+    method: "PATCH",
+    headers: { ...JSON_HEADERS, "if-match": etag },
+    body: JSON.stringify(body),
+  });
+  return (await r.json()) as ScenarioOut;
+}
+
+/** Deletes a layer of a named scenario with its `If-Match` ETag. */
+export async function deleteScenarioLayer(name: string, layer: number, etag: string): Promise<ScenarioOut> {
+  const r = await send(`/v1/scenarios/${encodeURIComponent(name)}/layers/${layer}`, {
+    method: "DELETE",
+    headers: { accept: "application/json", "if-match": etag },
+  });
+  return (await r.json()) as ScenarioOut;
+}
+
+/** The guardrail suites configured on the server. */
+export async function listSuites(): Promise<SuitesOut> {
+  return getJson("/v1/suites");
+}
+
+/** The impact report of `twin` compared against `against` (or its base snapshot). */
+export async function getImpact(
+  twin: string,
+  opts: { against?: string | null; suites?: readonly string[]; limit?: number; down?: readonly string[] } = {},
+): Promise<ImpactOut> {
+  const q = new URLSearchParams();
+  if (opts.against) q.set("against", opts.against);
+  if (opts.suites && opts.suites.length > 0) q.set("suite", opts.suites.join(","));
+  if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+  for (const d of opts.down ?? []) q.append("down", d);
+  const qs = q.toString();
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/impact${qs ? `?${qs}` : ""}`);
+}
+
+/** The difference of a query answer between `twin` and `against`. */
+export async function getQueryDiff(twin: string, qid: string, against: string): Promise<QueryDiffOut> {
+  const q = new URLSearchParams({ against });
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/queries/${encodeURIComponent(qid)}/diff?${q.toString()}`);
+}
+
+/** The difference of a table between `twin` and `against`. */
+export async function getTableDiff(twin: string, table: string, against: string, params: Record<string, string> = {}): Promise<TableDiffOut> {
+  const q = new URLSearchParams({ ...params, against });
+  return getJson(`/v1/twins/${encodeURIComponent(twin)}/tables/${encodeURIComponent(table)}/diff?${q.toString()}`);
+}
+
+/** The blast radius of `twin` compared against `against` (or its base snapshot) for a set query. */
+export async function runBlastRadius(
+  twin: string,
+  body: Record<string, unknown>,
+  opts: { against?: string | null; down?: readonly string[] } = {},
+): Promise<BlastRadiusOut> {
+  const q = new URLSearchParams();
+  if (opts.against) q.set("against", opts.against);
+  for (const d of opts.down ?? []) q.append("down", d);
+  const qs = q.toString();
+  return sendJson("POST", `/v1/twins/${encodeURIComponent(twin)}/blast-radius${qs ? `?${qs}` : ""}`, body);
+}
+
+/** The N-1 link failure sweep of `twin` for a set query. */
+export async function runSweep(
+  twin: string,
+  body: Record<string, unknown>,
+  opts: { down?: readonly string[] } = {},
+): Promise<SweepOut> {
+  const q = new URLSearchParams();
+  for (const d of opts.down ?? []) q.append("down", d);
+  const qs = q.toString();
+  return sendJson("POST", `/v1/twins/${encodeURIComponent(twin)}/sweep${qs ? `?${qs}` : ""}`, body);
 }
