@@ -74,6 +74,8 @@ pub struct Estate {
     /// The tables of each VRF with a guard of each device, in the base of a
     /// scenario; empty for a snapshot twin.
     pub base: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
+    /// The coverage results of each config, in a pass that keeps them.
+    pub(crate) covered: BTreeMap<String, Covered>,
     /// The BGP calculation of the VyOS routers, the NX-OS switches and the
     /// IOS-XR and IOS-XE devices with its input and the convergence result
     /// of each prefix group. `None` for a twin with no such device.
@@ -137,6 +139,83 @@ struct BgpCalls<'a> {
     /// of each calculation.
     results: bool,
     reads: Vec<crate::bgp_build::Read>,
+    /// The calculation of a held base. A calculation of the pass takes the
+    /// result of the calculation at the same position that read the same
+    /// input.
+    held: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
+    /// The position of the next calculation in the pass, from 0.
+    call: usize,
+}
+
+/// The coverage results of the config of a device.
+#[derive(Clone, Debug)]
+pub(crate) struct Covered {
+    /// True if an unhandled stanza of the config can hold a BGP neighbour.
+    hidden: bool,
+    coverage: Coverage,
+    /// The first line of each stanza that a handler read, and the unread
+    /// stanzas with these lines.
+    read: BTreeSet<u32>,
+    unread: Vec<String>,
+}
+
+/// The coverage results of the configs of a pass.
+struct CoverageReuse {
+    /// The results of the base pass of a held base, by device.
+    held: Option<std::sync::Arc<BTreeMap<String, Covered>>>,
+    /// The results of the pass, if it keeps them.
+    kept: Option<BTreeMap<String, Covered>>,
+}
+
+/// The unread stanzas of a vendor.
+type Unread = fn(&Document, &Table, &BTreeSet<u32>) -> Vec<String>;
+
+impl CoverageReuse {
+    /// The results of the held base for a device with no candidate config.
+    fn held(&self, patches: &Patches, device: &str) -> Option<&Covered> {
+        if patches.contains_key(device) {
+            return None;
+        }
+        self.held.as_ref()?.get(device)
+    }
+
+    /// The coverage and the unread stanzas of the config `doc` of a device
+    /// with the coverage table `table` and the read lines `read`: the
+    /// results of the held base, or the results of `classify` and
+    /// `unread`.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        &mut self,
+        device: &str,
+        patches: &Patches,
+        hidden: bool,
+        doc: &Document,
+        table: &Table,
+        read: &BTreeSet<u32>,
+        unread: Unread,
+    ) -> (Coverage, Vec<String>) {
+        let held = self.held(patches, device);
+        let coverage = match held {
+            Some(c) => c.coverage.clone(),
+            None => classify(doc, table),
+        };
+        let unread = match held.filter(|c| c.read == *read) {
+            Some(c) => c.unread.clone(),
+            None => unread(doc, table, read),
+        };
+        if let Some(kept) = &mut self.kept {
+            kept.insert(
+                device.to_string(),
+                Covered {
+                    hidden,
+                    coverage: coverage.clone(),
+                    read: read.clone(),
+                    unread: unread.clone(),
+                },
+            );
+        }
+        (coverage, unread)
+    }
 }
 
 /// What a pass takes from the base of a scenario, and what it keeps for
@@ -146,12 +225,15 @@ struct Reuse {
     /// The functions of the twin of the base. A function of the pass with
     /// the identifier and the content of one of them gives place to it.
     share: Option<std::sync::Arc<Functions>>,
-    /// True if a BGP calculation of the pass takes the result of the
-    /// calculation of the base at the same position when the 2 read the
-    /// same input.
-    bgp: bool,
+    /// The BGP calculation of a held base. A BGP calculation of the pass
+    /// takes the result of the calculation at the same position that read
+    /// the same input.
+    bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
+    /// The coverage results of the base pass of a held base. The config of
+    /// a device with no candidate config takes them.
+    covered: Option<std::sync::Arc<BTreeMap<String, Covered>>>,
     /// True if the pass keeps the collected selection and the result of
-    /// each BGP calculation.
+    /// each BGP calculation, and the coverage results of each config.
     keep: bool,
 }
 
@@ -163,7 +245,9 @@ impl BgpCalls<'_> {
         facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
         before: &crate::bgp_build::Rounds,
     ) -> crate::bgp_build::BgpBuild {
-        let built = crate::bgp_build::build(devices, facts, before, self.scenario.as_ref());
+        let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
+        let built = crate::bgp_build::build(devices, facts, before, self.scenario.as_ref(), held);
+        self.call += 1;
         if let Some(s) = &mut self.scenario {
             s.call += 1;
         }
@@ -760,6 +844,7 @@ struct BaseParts {
     /// The pass with no function and no BGP calculation.
     estate: Estate,
     bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
+    covered: std::sync::Arc<BTreeMap<String, Covered>>,
 }
 
 impl BaseParts {
@@ -767,7 +852,13 @@ impl BaseParts {
     fn of(mut estate: Estate) -> (BaseParts, TwinBuilder) {
         let builder = std::mem::take(&mut estate.builder);
         let bgp = estate.bgp_routing.take().map(std::sync::Arc::new);
-        (BaseParts { estate, bgp }, builder)
+        let covered = std::sync::Arc::new(std::mem::take(&mut estate.covered));
+        let parts = BaseParts {
+            estate,
+            bgp,
+            covered,
+        };
+        (parts, builder)
     }
 }
 
@@ -790,7 +881,8 @@ pub fn assemble_base(
 ) -> Base {
     let reuse = Reuse {
         share: Some(twin.shared_functions()),
-        bgp: false,
+        bgp: None,
+        covered: None,
         keep: true,
     };
     let (estate, _) = assemble_pass(inputs, sessions, Plan::Base, &Patches::new(), reuse);
@@ -883,7 +975,8 @@ fn assemble_layers(
     // a held base.
     let reuse = Reuse {
         share: held.map(|(_, twin)| twin.shared_functions()),
-        bgp: held.is_some(),
+        bgp: held.and_then(|(b, _)| b.parts.bgp.clone()),
+        covered: held.map(|(b, _)| b.parts.covered.clone()),
         keep: false,
     };
     if layers.is_empty() {
@@ -1650,8 +1743,13 @@ fn assemble_pass(
         links: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
+        covered: BTreeMap::new(),
         bgp_routing: None,
         control: Default::default(),
+    };
+    let mut covered = CoverageReuse {
+        held: reuse.covered,
+        kept: reuse.keep.then(BTreeMap::new),
     };
     let mut routers: BTreeMap<String, Router> = BTreeMap::new();
     #[allow(clippy::type_complexity)]
@@ -1709,8 +1807,14 @@ fn assemble_pass(
                     vyos::dynamic_vrfs(&doc),
                 );
                 let table = vyos::table(&tables);
-                let bare = vyos::table(&RouteTables::uniform(false, vyos::dynamic_vrfs(&doc)));
-                bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
+                let hidden = match covered.held(patches, &name) {
+                    Some(c) => c.hidden,
+                    None => {
+                        let vrfs = RouteTables::uniform(false, vyos::dynamic_vrfs(&doc));
+                        peers_hidden(&doc, &vyos::table(&vrfs))
+                    }
+                };
+                bgp_hidden.insert(name.clone(), hidden);
                 let mut cfg = vyos::read(&doc);
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
@@ -1770,9 +1874,17 @@ fn assemble_pass(
                         collected_defaults(&col),
                     ),
                 );
-                e.coverage.insert(name.clone(), classify(&doc, &table));
-                e.unread
-                    .insert(name.clone(), vyos::unread(&doc, &table, &cfg.read));
+                let (coverage, unread) = covered.of(
+                    &name,
+                    patches,
+                    hidden,
+                    &doc,
+                    &table,
+                    &cfg.read,
+                    vyos::unread,
+                );
+                e.coverage.insert(name.clone(), coverage);
+                e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "vyos".into());
                 let bgp_dev = vyos::bgp_config::read(
                     &doc.root,
@@ -1803,8 +1915,14 @@ fn assemble_pass(
                     nxos::dynamic_vrfs(&doc),
                 );
                 let table = nxos::table(&tables);
-                let bare = nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc)));
-                bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
+                let hidden = match covered.held(patches, &name) {
+                    Some(c) => c.hidden,
+                    None => {
+                        let vrfs = RouteTables::uniform(false, nxos::dynamic_vrfs(&doc));
+                        peers_hidden(&doc, &nxos::table(&vrfs))
+                    }
+                };
+                bgp_hidden.insert(name.clone(), hidden);
                 let mut cfg = nxos::read(&doc, &table);
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
@@ -1857,9 +1975,17 @@ fn assemble_pass(
                         nxos::bgp_config::collected(&col),
                     ),
                 );
-                e.coverage.insert(name.clone(), classify(&doc, &table));
-                e.unread
-                    .insert(name.clone(), nxos::unread(&doc, &table, &cfg.read));
+                let (coverage, unread) = covered.of(
+                    &name,
+                    patches,
+                    hidden,
+                    &doc,
+                    &table,
+                    &cfg.read,
+                    nxos::unread,
+                );
+                e.coverage.insert(name.clone(), coverage);
+                e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "nxos".into());
                 switches.insert(name, (cfg, col, file, sections));
             }
@@ -1877,8 +2003,14 @@ fn assemble_pass(
                 let tables =
                     RouteTables::new(iosxr::rib_vrfs(&sections), iosxr::dynamic_vrfs(&doc));
                 let table = iosxr::table(&tables);
-                let bare = iosxr::table(&RouteTables::uniform(false, iosxr::dynamic_vrfs(&doc)));
-                bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
+                let hidden = match covered.held(patches, &name) {
+                    Some(c) => c.hidden,
+                    None => {
+                        let vrfs = RouteTables::uniform(false, iosxr::dynamic_vrfs(&doc));
+                        peers_hidden(&doc, &iosxr::table(&vrfs))
+                    }
+                };
+                bgp_hidden.insert(name.clone(), hidden);
                 let mut cfg = iosxr::read(&doc, &table);
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
@@ -1930,9 +2062,17 @@ fn assemble_pass(
                         iosxr::bgp_config::collected(&cfg, &sections),
                     ),
                 );
-                e.coverage.insert(name.clone(), classify(&doc, &table));
-                e.unread
-                    .insert(name.clone(), iosxr::unread(&doc, &table, &cfg.read));
+                let (coverage, unread) = covered.of(
+                    &name,
+                    patches,
+                    hidden,
+                    &doc,
+                    &table,
+                    &cfg.read,
+                    iosxr::unread,
+                );
+                e.coverage.insert(name.clone(), coverage);
+                e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "iosxr".into());
                 xr.insert(name, (cfg, file, sections));
             }
@@ -1950,8 +2090,14 @@ fn assemble_pass(
                 let tables =
                     RouteTables::new(iosxe::rib_vrfs(&sections), iosxe::dynamic_vrfs(&doc));
                 let table = iosxe::table(&tables);
-                let bare = iosxe::table(&RouteTables::uniform(false, iosxe::dynamic_vrfs(&doc)));
-                bgp_hidden.insert(name.clone(), peers_hidden(&doc, &bare));
+                let hidden = match covered.held(patches, &name) {
+                    Some(c) => c.hidden,
+                    None => {
+                        let vrfs = RouteTables::uniform(false, iosxe::dynamic_vrfs(&doc));
+                        peers_hidden(&doc, &iosxe::table(&vrfs))
+                    }
+                };
+                bgp_hidden.insert(name.clone(), hidden);
                 let mut cfg = iosxe::read(&doc, &table);
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
@@ -1989,9 +2135,17 @@ fn assemble_pass(
                         BTreeSet::new(),
                     ),
                 );
-                e.coverage.insert(name.clone(), classify(&doc, &table));
-                e.unread
-                    .insert(name.clone(), iosxe::unread(&doc, &table, &cfg.read));
+                let (coverage, unread) = covered.of(
+                    &name,
+                    patches,
+                    hidden,
+                    &doc,
+                    &table,
+                    &cfg.read,
+                    iosxe::unread,
+                );
+                e.coverage.insert(name.clone(), coverage);
+                e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "iosxe".into());
                 let bgp_dev = iosxe::bgp_config::read(
                     &doc,
@@ -2028,6 +2182,7 @@ fn assemble_pass(
             }
         }
     }
+    e.covered = covered.kept.unwrap_or_default();
     let mut missing: Vec<(Option<usize>, String)> = Vec::new();
     if let Plan::Scenario(sc) = &plan {
         for (d, s) in &sc.devices {
@@ -2550,7 +2705,6 @@ fn assemble_pass(
         Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
             base: sc.base_bgp.as_deref(),
             call: 0,
-            reuse: reuse.bgp,
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
             filters: &sc.filters,
@@ -2598,6 +2752,8 @@ fn assemble_pass(
         keep: matches!(plan, Plan::Base),
         results: reuse.keep,
         reads: Vec::new(),
+        held: reuse.bgp,
+        call: 0,
     };
     let mut bgp_build = Some(calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new()));
     // The rounds of the routing calculation: OSPF with the BGP routes that

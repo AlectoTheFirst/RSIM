@@ -419,6 +419,31 @@ pub struct Computed {
     pub result: Option<Result<BgpResult, String>>,
 }
 
+impl Read {
+    /// The result of the calculation, if it read `input` and `igp`.
+    fn result_of(
+        &self,
+        input: &BgpInput,
+        igp: &BTreeMap<(String, String), IgpTable>,
+    ) -> Option<Option<Result<BgpResult, String>>> {
+        let BgpInput {
+            processes,
+            sessions,
+            seeds,
+            igp_routes,
+            observed,
+        } = input;
+        let held = self.result.as_ref()?;
+        let same = self.input.processes == *processes
+            && self.input.sessions == *sessions
+            && self.input.seeds == *seeds
+            && self.input.igp_routes == *igp_routes
+            && held.observed == *observed
+            && self.igp == *igp;
+        same.then(|| held.result.clone())
+    }
+}
+
 impl BgpBuild {
     /// What the calculation reads other than the collected selection. With
     /// `result`, also the collected selection and the result.
@@ -447,9 +472,6 @@ pub struct Scenario<'a> {
     pub base: Option<&'a BgpBuild>,
     /// The position of the calculation in the pass, from 0.
     pub call: usize,
-    /// True if a calculation takes the result of the calculation of the
-    /// base at the same position when the 2 read the same input.
-    pub reuse: bool,
     /// The addresses of the interfaces of each device that the scenario
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
@@ -828,6 +850,7 @@ pub fn build(
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
     before: &Rounds,
     scenario: Option<&Scenario<'_>>,
+    held: Option<&Read>,
 ) -> BgpBuild {
     let mut refused: Vec<(usize, String)> = Vec::new();
     let mut changed: Vec<SessionChange> = Vec::new();
@@ -1724,7 +1747,6 @@ pub fn build(
     };
     // A calculation of a scenario takes the collected selection only when
     // it reads what the calculation of the base at the same position reads.
-    let mut held = None;
     if let Some(sc) = scenario {
         let base = sc.base.and_then(|b| b.reads.get(sc.call));
         let same = base.is_some_and(|r| {
@@ -1736,14 +1758,9 @@ pub fn build(
         });
         if !same {
             input.observed.clear();
-        } else if sc.reuse {
-            held = base
-                .and_then(|r| r.result.as_ref())
-                .filter(|c| c.observed == input.observed)
-                .map(|c| c.result.clone());
         }
     }
-    let result = match held {
+    let result = match held.and_then(|r| r.result_of(&input, &igp)) {
         Some(result) => result,
         None => (!input.processes.is_empty()).then(|| {
             rsim_routing::bgp::compute(&input, &Igp { tables: &igp }).map_err(|e| e.to_string())
