@@ -101,5 +101,14 @@ export function site(): TopologyOut {
     overlay("acc-01", "acc-03", 50001),
     overlay("acc-03", "acc-01", 50001),
   ];
-  return out(["acc-01", "acc-02", "acc-03", "core-01", "core-02", "edge-01", "edge-02"], edges);
+  const topo = out(["acc-01", "acc-02", "acc-03", "core-01", "core-02", "edge-01", "edge-02"], edges);
+  for (const n of topo.nodes) {
+    if (n.id.startsWith("edge-")) {
+      n.edge = true;
+      n.router = true;
+    } else if (n.id.startsWith("core-")) {
+      n.router = true;
+    }
+  }
+  return topo;
 }

@@ -73,12 +73,22 @@ fn links(t: &Loaded) -> Vec<(String, String, String, Option<&LinkFacts>)> {
 fn device_nodes(t: &Loaded) -> BTreeMap<String, TopoNode> {
     let mut count: BTreeMap<String, usize> = BTreeMap::new();
     let mut networks: BTreeSet<String> = BTreeSet::new();
+    let mut edges: BTreeSet<String> = BTreeSet::new();
+    let mut routers: BTreeSet<String> = BTreeSet::new();
     for f in t.functions() {
         if let Some(d) = f.device() {
             *count.entry(d.to_string()).or_default() += 1;
             let any: &dyn Any = f.as_ref();
             if any.is::<TransportLookup>() {
                 networks.insert(d.to_string());
+            }
+            if any.downcast_ref::<Egress>().is_some_and(|e| {
+                e.exit.is_some() && e.link.as_ref().and_then(|l| l.peer.as_ref()).is_none()
+            }) {
+                edges.insert(d.to_string());
+            }
+            if any.is::<RouteLookup>() {
+                routers.insert(d.to_string());
             }
         }
     }
@@ -98,6 +108,8 @@ fn device_nodes(t: &Loaded) -> BTreeMap<String, TopoNode> {
                     label: id.clone(),
                     device: Some(id.clone()),
                     functions: count.get(&id).copied(),
+                    edge: edges.contains(&id).then_some(true),
+                    router: routers.contains(&id).then_some(true),
                 },
             )
         })
@@ -234,6 +246,8 @@ fn vcmp_peer_node(v: &VcmpEncap) -> TopoNode {
         label: v.peer.to_string(),
         device: None,
         functions: None,
+        edge: None,
+        router: None,
     }
 }
 
@@ -344,6 +358,8 @@ fn overlay(t: &Loaded) -> (Vec<TopoEdge>, BTreeMap<String, TopoNode>) {
                     label: p.name.clone(),
                     device: None,
                     functions: None,
+                    edge: None,
+                    router: None,
                 });
                 vec![id]
             } else {
@@ -435,6 +451,8 @@ fn wireguard_step(
         label: p.name.clone(),
         device: None,
         functions: None,
+        edge: None,
+        router: None,
     };
     Some((id, Some(node)))
 }
@@ -585,6 +603,8 @@ pub fn topology(
                 label: f.id().to_string(),
                 device: Some(d),
                 functions: None,
+                edge: None,
+                router: None,
             });
             for s in f.successors() {
                 e.push(edge(
@@ -1077,5 +1097,64 @@ mod tests {
         };
         let out = super::topology("vpn", &twin(), &args).unwrap();
         assert!(out.nodes.iter().all(|n| n.kind == "device"));
+    }
+
+    #[test]
+    fn device_nodes_mark_edge_exits_and_layer3_routers() {
+        let role = |out: &rsim_contract::topology::TopologyOut, id: &str| {
+            let n = out.nodes.iter().find(|n| n.id == id).unwrap();
+            (n.edge, n.router)
+        };
+
+        let sdwan_twin = sdwan(rsim_topologies::SdwanOpts::default());
+        let sdwan_out =
+            super::topology("sdwan", &sdwan_twin, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(role(&sdwan_out, "hub1"), (Some(true), Some(true)));
+        assert_eq!(role(&sdwan_out, "branch1"), (None, Some(true)));
+
+        let l2 = loaded(
+            rsim_topologies::layer2_site()
+                .build()
+                .expect("the twin builds"),
+            "layer2",
+        );
+        let l2_out = super::topology("layer2", &l2, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(role(&l2_out, "r1"), (None, Some(true)));
+        assert_eq!(role(&l2_out, "sw1"), (None, None));
+        assert_eq!(role(&l2_out, "ap1"), (None, None));
+
+        let profile = rsim_topologies::generic_router();
+        let mut b = TwinBuilder::new();
+        b.add(rsim_functions::Egress {
+            meta: Meta::new("edge1/out/wan0", "edge1", &profile),
+            interface: InterfaceId::new("wan0"),
+            mode: rsim_functions::EgressMode::Transparent,
+            link: None,
+            rewrite: Default::default(),
+            tag: Default::default(),
+            exit: Some(rsim_functions::ExitMark::AccessLink),
+        });
+        b.add(rsim_functions::Egress {
+            meta: Meta::new("r1/out/eth0", "r1", &profile),
+            interface: InterfaceId::new("eth0"),
+            mode: rsim_functions::EgressMode::Transparent,
+            link: Some(rsim_functions::Link {
+                peer: Some("sw1/local".into()),
+                delay_ns: None,
+                provenance: Vec::new(),
+                facts: None,
+            }),
+            rewrite: Default::default(),
+            tag: Default::default(),
+            exit: Some(rsim_functions::ExitMark::Owner),
+        });
+        b.add(DeviceDelivery {
+            meta: Meta::new("sw1/local", "sw1", &profile),
+        });
+        let exits = loaded(b.build().expect("the twin builds"), "exits");
+        let exits_out = super::topology("exits", &exits, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(role(&exits_out, "edge1"), (Some(true), None));
+        assert_eq!(role(&exits_out, "r1"), (None, None));
+        assert_eq!(role(&exits_out, "sw1"), (None, None));
     }
 }

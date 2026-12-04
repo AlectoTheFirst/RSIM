@@ -26,6 +26,7 @@ export interface TopologyProps {
   twin: string;
   /** The query id of the page, or null. */
   qid: string | null;
+  down?: readonly string[];
   /** The search part of the URL of the page. */
   search: string;
   /** Opens the URL with a new search part. */
@@ -81,6 +82,7 @@ async function guestsOfNode(twin: string, device: string): Promise<PathEndpoint[
 
 export function TopologyView(props: TopologyProps) {
   const { twin, qid } = props;
+  const down = props.down ?? [];
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
   const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(undefined);
@@ -92,7 +94,7 @@ export function TopologyView(props: TopologyProps) {
   const [ports, setPorts] = useState(false);
   const [speeds, setSpeeds] = useState(false);
 
-  const pathKey = `${twin}\u0000${qid ?? ""}`;
+  const pathKey = `${twin}\u0000${qid ?? ""}\u0000${down.join(",")}`;
   const drawKey = `${pathKey}\u0000${scopeKey}`;
 
   useEffect(() => {
@@ -115,7 +117,7 @@ export function TopologyView(props: TopologyProps) {
       return;
     }
     let live = true;
-    Promise.all([getQuerySteps(twin, qid), getPathDrawing(twin, qid)])
+    Promise.all([getQuerySteps(twin, qid, down), getPathDrawing(twin, qid, down)])
       .then(([steps, drawing]) => {
         if (live) setPaths({ key: pathKey, list: withPeers(pathsOf(steps), drawing), text: queryText(steps), overlay: overlayOf(drawing) });
       })

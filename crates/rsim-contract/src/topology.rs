@@ -21,6 +21,12 @@ pub struct TopoNode {
     pub device: Option<String>,
     /// Functions
     pub functions: Option<usize>,
+    /// Edge exit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<bool>,
+    /// Layer 3 routing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<bool>,
 }
 
 /// Edge
@@ -151,6 +157,8 @@ mod tests {
             label: id.into(),
             device: Some(id.into()),
             functions: Some(1),
+            edge: None,
+            router: None,
         };
         TopologyOut {
             rsim_json: 2,

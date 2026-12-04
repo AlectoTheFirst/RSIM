@@ -31,15 +31,13 @@ export function WhatIfBar(props: {
       {rev ? <span class="t-index muted">{rev}</span> : null}
       <span class="t-label whatif-bar-meta">{countText}</span>
       <span class="whatif-bar-end group">
-        {props.session.kind === "named" ? (
-          <Segmented<WhatIfMode>
-            label="Evaluated twin"
-            value={props.mode}
-            options={["base", "scenario"]}
-            text={(m) => (m === "base" ? "base" : "with layers")}
-            onChange={props.onMode}
-          />
-        ) : null}
+        <Segmented<WhatIfMode>
+          label="Evaluated twin"
+          value={props.mode}
+          options={["base", "scenario"]}
+          text={(m) => (m === "base" ? "base" : "with layers")}
+          onChange={props.onMode}
+        />
         <button type="button" onClick={() => props.onCopy(rsimCommand(props.session, props.suites ?? []), "rsim command")}>
           <Icon name="copy" size={SIZE.iconSmall} />
           Copy command

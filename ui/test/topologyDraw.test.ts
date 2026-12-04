@@ -27,7 +27,7 @@ import { type Line, layoutMap } from "../src/topology/layout";
 import { ZOOM_STEP } from "../src/topology/view";
 import { site } from "./topologyEstates";
 
-const device = (label: string): MapNode => ({ id: deviceId(label), kind: "device", label, device: label, count: null, functions: 1, hatch: false });
+const device = (label: string): MapNode => ({ id: deviceId(label), kind: "device", label, device: label, count: null, functions: 1, hatch: false, edge: false, router: false });
 
 describe("wrapName", () => {
   it("keeps a short name on one line", () => {
@@ -69,7 +69,7 @@ describe("cardLines", () => {
   });
 
   it("gives the number of an endpoints card", () => {
-    const n: MapNode = { id: "g:leaf-01", kind: "endpoints", label: "", device: "leaf-01", count: 40, functions: null, hatch: false };
+    const n: MapNode = { id: "g:leaf-01", kind: "endpoints", label: "", device: "leaf-01", count: 40, functions: null, hatch: false, edge: false, router: false };
     expect(cardLines(n, null)).toEqual([{ text: "40 endpoints", kind: "name" }]);
     expect(cardLines({ ...n, count: 1 }, null)).toEqual([{ text: "1 endpoint", kind: "name" }]);
   });

@@ -196,6 +196,7 @@ function FilterEditor(props: {
 
 export function TablesView(props: {
   twin: string;
+  down?: readonly string[];
   row: RowHeight;
   catalog: TableDef[] | null;
   search: string;
@@ -204,6 +205,7 @@ export function TablesView(props: {
   onUseAddress?: (field: "source.ip" | "destination.ip", address: string) => void;
 }) {
   const { twin, catalog, search, navigate } = props;
+  const down = props.down ?? [];
   const url = readState(search);
   const st: TablesState = { ...url, table: url.table || catalog?.[0]?.name || "" };
   const def = catalog?.find((t) => t.name === st.table) ?? null;
@@ -219,7 +221,7 @@ export function TablesView(props: {
   const editOpener = useRef<HTMLElement | null>(null);
   const rowsRef = useRef<HTMLElement | null>(null);
 
-  const request = def ? apiUrl(twin, st, def) : null;
+  const request = def ? apiUrl(twin, st, def, down) : null;
 
   useEffect(() => {
     setPages((p) => syncPages(p, st.cursor, st.limit));
@@ -433,7 +435,7 @@ export function TablesView(props: {
           startFilter(editing ?? names[0]!);
           break;
         case "y":
-          copy(tableCommand(cliTopology(twin), st, def), "rsim command");
+          copy(tableCommand(cliTopology(twin), st, def, down), "rsim command");
           break;
         default:
           return;
@@ -716,7 +718,7 @@ export function TablesView(props: {
                       disabled={!def}
                       onClick={() => {
                         close();
-                        const url = exportUrl(twin, st, def, f);
+                        const url = exportUrl(twin, st, def, f, down);
                         if (url) saveFile(url, `${st.table}.${f}`);
                       }}
                     >
@@ -747,7 +749,7 @@ export function TablesView(props: {
                       disabled={!def}
                       onClick={() => {
                         close();
-                        copy(tableCommand(cliTopology(twin), st, def), "rsim command");
+                        copy(tableCommand(cliTopology(twin), st, def, down), "rsim command");
                       }}
                     >
                       rsim command

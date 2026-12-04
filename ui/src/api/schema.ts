@@ -3385,6 +3385,8 @@ export interface components {
         /** @description Node */
         TopoNode: {
             device?: string | null;
+            /** @description Edge exit */
+            edge?: boolean | null;
             /**
              * Format: uint
              * @description Functions
@@ -3394,6 +3396,8 @@ export interface components {
             /** @description Level */
             kind: string;
             label: string;
+            /** @description Layer 3 routing */
+            router?: boolean | null;
         };
         /**
          * TopologyOut

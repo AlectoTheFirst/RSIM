@@ -141,8 +141,9 @@ export function cliTopology(_twin: string): string {
 }
 
 /** The query as an rsim command. */
-export function rsimCommand(mode: Mode, twin: string, f: Fields): string {
-  return ["rsim", mode, cliTopology(twin), ...commandArgs(mode, f)].join(" ");
+export function rsimCommand(mode: Mode, twin: string, f: Fields, down: readonly string[] = []): string {
+  const layers = down.flatMap((d) => ["--down", shellWord(d)]);
+  return ["rsim", mode, cliTopology(twin), ...commandArgs(mode, f), ...layers].join(" ");
 }
 
 /** The command that explains one trace step of the query. */
@@ -153,12 +154,14 @@ export function explainCommand(
   branch: number,
   step: number,
   replyOf: number | null,
+  down: readonly string[] = [],
 ): string {
   const verb = mode === "set" ? "explain-set" : "explain";
   const args = commandArgs(mode, f);
   const at = ["--branch", String(branch), "--step", String(step)];
   if (replyOf !== null) at.push("--reply-of", String(replyOf));
-  return ["rsim", verb, cliTopology(twin), ...args, ...at].join(" ");
+  const layers = down.flatMap((d) => ["--down", shellWord(d)]);
+  return ["rsim", verb, cliTopology(twin), ...args, ...at, ...layers].join(" ");
 }
 
 /** The query as an MCP tool call. */

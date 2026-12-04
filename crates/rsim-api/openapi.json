@@ -7416,6 +7416,13 @@
               "null"
             ]
           },
+          "edge": {
+            "description": "Edge exit",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "functions": {
             "description": "Functions",
             "format": "uint",
@@ -7434,6 +7441,13 @@
           },
           "label": {
             "type": "string"
+          },
+          "router": {
+            "description": "Layer 3 routing",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [

@@ -126,11 +126,31 @@ function track(i: number, n: number): number {
   return (k % 2 === 1 ? step : -step) * TRACK;
 }
 
+/** Devices at the edge of the twin: an exit interface, an outside neighbour, or a tunnel to an external peer. */
+function edgeDevicesOf(g: MapGraph): Set<string> {
+  const edges = new Set<string>();
+  for (const n of g.nodes) {
+    if (n.kind === "device" && n.edge) edges.add(n.id);
+  }
+  for (const p of g.pairs) {
+    const a = g.node.get(p.a);
+    const b = g.node.get(p.b);
+    if (!a || !b) continue;
+    if (a.kind === "device" && (b.kind === "outside" || b.kind === "peer")) edges.add(a.id);
+    if (b.kind === "device" && (a.kind === "outside" || a.kind === "peer")) edges.add(b.id);
+  }
+  return edges;
+}
+
 /**
  * The rank of each device and outside node: the hops from the nearest device with endpoints, with those devices at the bottom.
  * A device of `hosts` with a link to a node that is not in `hosts` has the rank below the lowest such node.
  */
-export function ranksOf(g: MapGraph, hosts: ReadonlySet<string> = new Set()): { rank: Map<string, number>; ranks: number } {
+export function ranksOf(
+  g: MapGraph,
+  hosts: ReadonlySet<string> = new Set(),
+  edges: ReadonlySet<string> = edgeDevicesOf(g),
+): { rank: Map<string, number>; ranks: number } {
   const ranked = g.nodes.filter((n) => !isStack(n));
   const adj = new Map<string, string[]>();
   for (const n of ranked) adj.set(n.id, []);
@@ -162,20 +182,31 @@ export function ranksOf(g: MapGraph, hosts: ReadonlySet<string> = new Set()): { 
     sources.delete(h);
     for (const m of up) sources.add(m);
   }
-  // A device with endpoints that serves 2 or more degree-1 devices with endpoints is a distribution uplink.
+  // A device with endpoints that serves 2 or more degree-1 access devices (with at least 1 having endpoints) is a distribution uplink.
   for (const u of [...sources]) {
     const neighbours = adj.get(u) ?? [];
-    const leafCount = neighbours.filter((m) => sources.has(m) && (adj.get(m)?.length ?? 0) === 1).length;
-    if (leafCount >= 2) sources.delete(u);
+    let activeLeaves = 0;
+    let accessLeaves = 0;
+    for (const m of neighbours) {
+      if ((adj.get(m)?.length ?? 0) !== 1) continue;
+      const mn = g.node.get(m)!;
+      if (mn.kind !== "device" || edges.has(m)) continue;
+      if (sources.has(m)) {
+        activeLeaves++;
+        accessLeaves++;
+      } else if (!mn.router) {
+        accessLeaves++;
+      }
+    }
+    if (activeLeaves >= 1 && accessLeaves >= 2) sources.delete(u);
   }
-  // A multi-homed device with the same neighbours as a device with endpoints is in the same rank.
   const walked = ranked.filter((n) => !below.has(n.id));
+  const baseSources = new Set(sources);
   const neighbourKey = (id: string) => {
     const ns = adj.get(id)!;
     return ns.length >= 2 ? [...ns].sort().join("\u0000") : "";
   };
-  const sourceKeys = new Set([...sources].map(neighbourKey).filter((k) => k !== ""));
-  for (const n of walked) if (n.kind === "device" && !sources.has(n.id) && sourceKeys.has(neighbourKey(n.id))) sources.add(n.id);
+  const sourceKeys = new Set([...baseSources].map(neighbourKey).filter((k) => k !== ""));
   const dist = new Map<string, number>();
   let deepest = 0;
   const seen = new Set<string>();
@@ -191,10 +222,27 @@ export function ranksOf(g: MapGraph, hosts: ReadonlySet<string> = new Set()): { 
         }
       }
     }
+    const compHasEdge = comp.some((id) => edges.has(id));
+    // A non-edge device that shares its uplinks with an access device is in the same rank.
+    for (const id of comp) {
+      const n = g.node.get(id)!;
+      if (n.kind !== "device" || baseSources.has(id) || edges.has(id)) continue;
+      const ns = adj.get(id)!;
+      if (ns.length >= 2) {
+        if (sourceKeys.has(neighbourKey(id))) sources.add(id);
+      } else if (ns.length === 1) {
+        const peerSources = (adj.get(ns[0]!) ?? []).filter((m) => m !== id && baseSources.has(m));
+        if (peerSources.length === 0) continue;
+        if (!n.router || (compHasEdge && peerSources.some((m) => g.node.get(m)!.router))) {
+          sources.add(id);
+        }
+      }
+    }
     let roots = comp.filter((id) => sources.has(id));
     if (roots.length === 0) {
       const devices = comp.filter((id) => g.node.get(id)!.kind === "device");
-      const pool = devices.length > 0 ? devices : comp;
+      const nonEdge = devices.filter((id) => !edges.has(id));
+      const pool = nonEdge.length > 0 ? nonEdge : devices.length > 0 ? devices : comp;
       const min = Math.min(...pool.map((id) => adj.get(id)!.length));
       roots = pool.filter((id) => adj.get(id)!.length === min);
     }
@@ -298,7 +346,7 @@ function tierLabels(order: string[][], g: MapGraph): string[] {
 /** The layout of a map graph: the cards and one line for each pair of both layers. `hosts` holds the hypervisor devices. */
 export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(), layer?: Layer): MapLayout {
   const g = graphForLayer(input, layer);
-  const { rank, ranks } = ranksOf(g, hosts);
+  const { rank, ranks } = ranksOf(g, hosts, edgeDevicesOf(input));
   const order = orderRanks(g, rank, ranks);
   const cw = cardWidth(g.nodes);
   const pitch = cw + GAP_X;
@@ -348,36 +396,96 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
   };
   let y = MARGIN;
   let row = 0;
+  const deferred: Card[] = [];
+  const placeStack = (owner: Card, col: number, r: number, rowIdx: number, rowY: number): number => {
+    const list = stacks.get(owner.id) ?? [];
+    list.forEach((n, k) => {
+      const c: Card = { id: n.id, node: n, x: x0 + col * pitch, y: rowY + k * (H + STACK_GAP), w: cw, h: H, rank: r, row: rowIdx, col, stack: k };
+      cards.push(c);
+      card.set(n.id, c);
+    });
+    return list.length;
+  };
+  const placeDeferred = (owners: readonly Card[], usedCols: Set<number>, startNextCol: number, firstRow: number, initDeepest: number) => {
+    let deepest = initDeepest;
+    let nextCol = startNextCol;
+    const blocked = (col: number, afterRow: number) => cards.some((c) => c.row > afterRow && c.row < firstRow && c.col === col);
+    for (const owner of owners) {
+      let col: number;
+      if (row === firstRow && !usedCols.has(owner.col) && !blocked(owner.col, owner.row)) {
+        col = owner.col;
+        usedCols.add(col);
+      } else {
+        if (nextCol >= ROW_MAX) {
+          if (deepest > 0) {
+            rowLabels[row] = "endpoints";
+            y += deepest * H + (deepest - 1) * STACK_GAP + GAP_Y;
+            row++;
+            deepest = 0;
+          }
+          nextCol = 0;
+        }
+        col = nextCol++;
+      }
+      deepest = Math.max(deepest, placeStack(owner, col, owner.rank, row, y));
+    }
+    if (deepest > 0) {
+      rowLabels[row] = "endpoints";
+      y += deepest * H + (deepest - 1) * STACK_GAP + GAP_Y;
+      row++;
+    }
+  };
   for (let r = 0; r < ranks; r++) {
     const ids = order[r]!;
+    const wrappedBottom = r === ranks - 1 && ids.length > ROW_MAX;
     for (let start = 0; start < ids.length; start += ROW_MAX) {
       const chunk = ids.slice(start, start + ROW_MAX);
       const cols = hostRow(chunk) ? underUp(chunk) : null;
       const offset = Math.floor((widest - chunk.length) / 2);
-      let deepest = 0;
       chunk.forEach((id, i) => {
         const col = cols?.get(id) ?? offset + i;
         const c: Card = { id, node: g.node.get(id)!, x: x0 + col * pitch, y, w: cw, h: H, rank: r, row, col, stack: 0 };
         cards.push(c);
         card.set(id, c);
-        deepest = Math.max(deepest, stacks.get(id)?.length ?? 0);
       });
       rowLabels[row] = rankLabels[r] ?? "core";
       y += H + GAP_Y;
       row++;
-      if (deepest === 0) continue;
-      for (const id of chunk) {
-        const owner = card.get(id)!;
-        (stacks.get(id) ?? []).forEach((n, k) => {
-          const c: Card = { id: n.id, node: n, x: owner.x, y: y + k * (H + STACK_GAP), w: cw, h: H, rank: r, row, col: owner.col, stack: k };
-          cards.push(c);
-          card.set(n.id, c);
-        });
+      if (r < ranks - 1) {
+        for (const id of chunk) {
+          if ((stacks.get(id)?.length ?? 0) > 0) deferred.push(card.get(id)!);
+        }
+      } else if (wrappedBottom) {
+        let deepest = 0;
+        for (const id of chunk) {
+          const owner = card.get(id)!;
+          deepest = Math.max(deepest, placeStack(owner, owner.col, r, row, y));
+        }
+        if (deepest > 0) {
+          rowLabels[row] = "endpoints";
+          y += deepest * H + (deepest - 1) * STACK_GAP + GAP_Y;
+          row++;
+        }
+      } else {
+        const usedCols = new Set<number>();
+        let deepest = 0;
+        for (const id of chunk) {
+          const owner = card.get(id)!;
+          const n = placeStack(owner, owner.col, r, row, y);
+          if (n > 0) {
+            usedCols.add(owner.col);
+            deepest = Math.max(deepest, n);
+          }
+        }
+        if (deepest > 0 || deferred.length > 0) {
+          placeDeferred(deferred, usedCols, widest, row, deepest);
+          deferred.length = 0;
+        }
       }
-      rowLabels[row] = "endpoints";
-      y += deepest * H + (deepest - 1) * STACK_GAP + GAP_Y;
-      row++;
     }
+  }
+  if (deferred.length > 0) {
+    placeDeferred(deferred, new Set<number>(), 0, row, 0);
   }
   // A stack card whose device is not on the map: a row of its own at the end.
   const loose = g.nodes.filter((n) => isStack(n) && !card.has(n.id));
@@ -419,6 +527,9 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
   }
   const lines = routeAll(g, card, rowTop, rowBottom, x0, pitch);
   let maxX = x0 + widest * pitch - GAP_X;
+  for (const c of cards) {
+    if (c.x + c.w > maxX) maxX = c.x + c.w;
+  }
   for (const l of lines) {
     for (let i = 0; i < l.pts.length; i += 2) {
       if (l.pts[i]! > maxX) maxX = l.pts[i]!;
@@ -443,6 +554,14 @@ interface Plan {
 }
 
 function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBottom: number[], x0: number, pitch: number): Line[] {
+  const occupied = new Set<string>();
+  for (const c of card.values()) occupied.add(`${c.row}\u0000${c.col}`);
+  const hasBlocker = (col: number, fromRow: number, toRow: number) => {
+    for (let r = fromRow + 1; r < toRow; r++) {
+      if (occupied.has(`${r}\u0000${col}`)) return true;
+    }
+    return false;
+  };
   const plans: Plan[] = [];
   for (const p of g.pairs) {
     const a = card.get(p.a);
@@ -452,11 +571,12 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     let kind: Plan["kind"] = "route";
     if (up.row === low.row && low.col - up.col === 1 && up.y === low.y) kind = "side";
     else if (low.stack > 0 && low.node.device !== null && up.id === `d:${low.node.device}`) kind = "stack";
-    else if (low.stack === 0 && low.col === up.col && low.row > up.row + 1) kind = "column";
+    else if (low.stack === 0 && low.col === up.col && low.row > up.row + 1 && hasBlocker(up.col, up.row, low.row)) kind = "column";
     plans.push({ pair: p, up, low, kind });
   }
   // The ports on the top and the bottom of each card, ordered by the place of the far end.
   const slots = new Map<string, { plan: Plan; far: number }[]>();
+  const topUpRow = new Map<string, number>();
   const slot = (c: Card, side: "top" | "bottom", plan: Plan, far: number) => {
     const k = `${c.id}\u0000${side}`;
     (slots.get(k) ?? slots.set(k, []).get(k)!).push({ plan, far });
@@ -465,7 +585,11 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     if (pl.kind === "side") continue;
     if (pl.kind === "column") continue;
     slot(pl.up, "bottom", pl, pl.low.x + pl.low.w / 2);
-    if (pl.kind === "route") slot(pl.low, pl.low.row === pl.up.row ? "bottom" : "top", pl, pl.up.x + pl.up.w / 2);
+    if (pl.kind === "route") {
+      const side = pl.low.row === pl.up.row ? "bottom" : "top";
+      slot(pl.low, side, pl, pl.up.x + pl.up.w / 2);
+      if (side === "top") topUpRow.set(pl.pair.key, pl.up.row);
+    }
   }
   const portX = new Map<string, number>();
   for (const [k, list] of slots) {
@@ -493,11 +617,14 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     const [id, side, key] = k.split("\u0000");
     if (side !== "top") continue;
     const c = card.get(id!)!;
+    const upRow = topUpRow.get(key!) ?? c.row - 1;
     for (let t = 0; t < 9; t++) {
       const v = x + track(t, 4);
       if (v <= c.x || v >= c.x + c.w) continue;
       const on = bottomX.get(`${c.row - 1}\u0000${v}`);
       if (on && !(on.size === 1 && on.has(key!))) continue;
+      const onUp = upRow < c.row - 1 ? bottomX.get(`${upRow}\u0000${v}`) : undefined;
+      if (onUp && !(onUp.size === 1 && onUp.has(key!))) continue;
       const onTop = topX.get(`${c.row}\u0000${v}`);
       if (onTop && !(onTop.size === 1 && onTop.has(key!))) continue;
       if (v !== x) {
@@ -567,7 +694,7 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
       const xa = px(up, "bottom", key);
       const xb = px(low, "top", key);
       const ch1 = below(up.row);
-      if (low.row === up.row + 1) {
+      if (low.row === up.row + 1 || (low.col === up.col && !hasBlocker(up.col, up.row, low.row))) {
         if (xa === xb) {
           pts = [xa, up.y + up.h, xb, low.y];
         } else {
