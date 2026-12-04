@@ -43,6 +43,7 @@ fn loaded() -> Loaded {
         tables: Default::default(),
         source: None,
         previews: Vec::new(),
+        control: Default::default(),
     }
 }
 

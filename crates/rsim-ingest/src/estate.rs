@@ -78,6 +78,9 @@ pub struct Estate {
     /// IOS-XR and IOS-XE devices with its input and the convergence result
     /// of each prefix group. `None` for a twin with no such device.
     pub bgp_routing: Option<crate::bgp_build::BgpBuild>,
+    /// The BGP sessions, the OSPF adjacencies and the convergence of the
+    /// route calculation.
+    pub control: crate::control::Control,
 }
 
 /// An error of the build of a scenario: the store cannot be read, or a
@@ -1403,6 +1406,11 @@ fn assemble_pass(
     mut plan: Plan,
     patches: &Patches,
 ) -> (Estate, Vec<(Option<usize>, String)>) {
+    // The devices that a layer takes down.
+    let off: BTreeSet<String> = match &plan {
+        Plan::Scenario(sc) => sc.off.clone(),
+        _ => BTreeSet::new(),
+    };
     // The interfaces of the layers that a config has.
     let mut found: BTreeSet<(String, String)> = BTreeSet::new();
     // The ends of the OSPF adjacency layers that a config has, with true
@@ -1432,6 +1440,7 @@ fn assemble_pass(
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
         bgp_routing: None,
+        control: Default::default(),
     };
     let mut routers: BTreeMap<String, Router> = BTreeMap::new();
     #[allow(clippy::type_complexity)]
@@ -2538,6 +2547,25 @@ fn assemble_pass(
         }
     }
     e.ospf_guard = ospf_rows;
+    let ospf_devices: BTreeSet<&String> = routers
+        .keys()
+        .chain(switches.keys())
+        .chain(ios_ospf.keys())
+        .collect();
+    for device in ospf_devices {
+        let built = routers
+            .get(device)
+            .and_then(|r| r.col.ospf.as_ref())
+            .or_else(|| switches.get(device).and_then(|s| s.1.ospf.as_ref()))
+            .or_else(|| ios_ospf.get(device));
+        if let Some(b) = built {
+            e.control
+                .adjacencies
+                .extend(crate::control::adjacencies(device, &b.databases));
+        }
+    }
+    e.control.adjacencies.sort();
+    e.control.adjacencies.dedup();
     let mut bgp_vrfs = BTreeMap::new();
     if let Some(b) = &mut bgp_build {
         missing.extend(b.refused.iter().map(|(n, text)| (Some(*n), text.clone())));
@@ -2892,6 +2920,12 @@ fn assemble_pass(
             e.builder.attachment(a);
         }
     }
+    let changed = bgp_build.as_ref().map(|b| b.changed.as_slice());
+    e.control.sessions = crate::control::sessions(&e.bgp, changed.unwrap_or_default(), &off);
+    e.control.convergence = bgp_build
+        .as_ref()
+        .map(crate::control::convergence)
+        .unwrap_or_default();
     e.bgp_routing = bgp_build;
     (e, missing)
 }
@@ -3945,6 +3979,7 @@ mod layer_tests {
             notes: BTreeMap::new(),
             installed: s0,
             refused: Vec::new(),
+            changed: Vec::new(),
             reads: Vec::new(),
         };
         let why = "routing rounds: a cycle of 2 rounds from round 1";

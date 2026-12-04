@@ -51,6 +51,24 @@ pub const CLAIMS: &[ClaimDef] = &[
         reads: &["query answer"],
     },
     ClaimDef {
+        name: "reachable",
+        description: "Each path delivers or exits",
+        scopes: &["query"],
+        reads: &["query answer"],
+    },
+    ClaimDef {
+        name: "isolated",
+        description: "Each path drops",
+        scopes: &["query"],
+        reads: &["query answer"],
+    },
+    ClaimDef {
+        name: "stateful-symmetry",
+        description: "Reply through the stateful devices of the request",
+        scopes: &["query"],
+        reads: &["query answer with its reply"],
+    },
+    ClaimDef {
         name: "bgp-peers-up",
         description: "BGP neighbours established",
         scopes: &["twin", "devices", "query"],

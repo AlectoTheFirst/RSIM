@@ -8,6 +8,7 @@ use crate::args::{
     TopologyViewArgs,
 };
 use crate::claim::{ClaimArgs, ClaimOut, ClaimsOut};
+use crate::impact::{ImpactArgs, ImpactOut};
 use crate::json::{
     DevicesOut, ErrorOut, PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut,
     TopologiesOut,
@@ -17,6 +18,7 @@ use crate::scenario::{
     NamedArgs, RebaseArgs, RevertArgs, ScenarioArgs, ScenarioOut, ScenariosOut,
 };
 use crate::schema;
+use crate::suite::{SuiteArgs, SuiteOut, SuitesOut};
 use crate::table::{SearchOut, SummarizeOut, TableOut, TablesOut, UniqueOut};
 use crate::topology::TopologyOut;
 
@@ -190,6 +192,39 @@ pub const OPERATIONS: &[Operation] = &[
         outputs: &[schema::<TopologyOut>],
     },
     Operation {
+        id: "listSuites",
+        description: "Suites",
+        effect: Effect::Read,
+        tool: Some("list_suites"),
+        command: None,
+        http: Some((Method::Get, "/v1/suites")),
+        input: Some(empty),
+        layers: false,
+        outputs: &[schema::<SuitesOut>],
+    },
+    Operation {
+        id: "runSuite",
+        description: "Suite result",
+        effect: Effect::Read,
+        tool: Some("run_suite"),
+        command: Some("suite"),
+        http: Some((Method::Get, "/v1/twins/{twin}/suites/{suite}")),
+        input: Some(schema::<SuiteArgs>),
+        layers: true,
+        outputs: &[schema::<SuiteOut>],
+    },
+    Operation {
+        id: "getImpact",
+        description: "Impact report",
+        effect: Effect::Read,
+        tool: Some("impact_report"),
+        command: Some("impact"),
+        http: Some((Method::Get, "/v1/twins/{twin}/impact")),
+        input: Some(schema::<ImpactArgs>),
+        layers: true,
+        outputs: &[schema::<ImpactOut>],
+    },
+    Operation {
         id: "listScenarios",
         description: "Scenarios",
         effect: Effect::Read,
@@ -298,6 +333,11 @@ fn empty() -> Value {
 /// The operation of an MCP tool.
 pub fn by_tool(tool: &str) -> Option<&'static Operation> {
     OPERATIONS.iter().find(|o| o.tool == Some(tool))
+}
+
+/// True for an operation that reads the suite folder of a server.
+pub fn is_suite(op: &Operation) -> bool {
+    matches!(op.id, "listSuites" | "runSuite")
 }
 
 /// True for an operation on the named scenarios.

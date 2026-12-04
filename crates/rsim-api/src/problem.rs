@@ -49,6 +49,8 @@ pub fn title(code: &str) -> &'static str {
         "twin_changed" => "Layer changed",
         "precondition_required" => "If-Match missing",
         "scenario_store" => "Scenario folder not usable",
+        "unknown_suite" => "Suite not known",
+        "invalid_suite" => "Suite not valid",
         "forbidden" => "Not allowed",
         "inventory_unavailable" => "Inventory database not usable",
         _ => "Internal error",

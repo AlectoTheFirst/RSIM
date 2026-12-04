@@ -3169,6 +3169,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rsim-cli",
+ "rsim-collect",
  "rsim-contract",
  "rsim-ingest",
  "rsim-inventory",

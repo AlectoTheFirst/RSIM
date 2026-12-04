@@ -294,6 +294,7 @@ fn main() {
             tables: Default::default(),
             source: None,
             previews: Vec::new(),
+            control: Default::default(),
         };
         let page = Selection {
             limit: Some(100),

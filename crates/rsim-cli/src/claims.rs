@@ -281,6 +281,310 @@ fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
     }
 }
 
+/// The kinds of the verdicts of a summary part.
+fn part_kinds(s: &rsim_engine::Summary) -> BTreeSet<VerdictKind> {
+    match s {
+        rsim_engine::Summary::Same(v) => BTreeSet::from([v.kind()]),
+        rsim_engine::Summary::SameKind(k) => BTreeSet::from([*k]),
+        rsim_engine::Summary::DependsOnPath(ks) => ks.clone(),
+    }
+}
+
+fn kind_name(k: VerdictKind) -> &'static str {
+    match k {
+        VerdictKind::Deliver => "deliver",
+        VerdictKind::Exit => "exit",
+        VerdictKind::Drop => "drop",
+        VerdictKind::Unknown => "unknown",
+    }
+}
+
+/// The reason of the first branch of an answer with a verdict of the kind
+/// `kind`, with the spans of its last step.
+fn first_of(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
+    for b in a.branches() {
+        if b.verdict.kind() != kind {
+            continue;
+        }
+        let detail = match b.verdict {
+            rsim_core::Verdict::Unknown(r) => format!("{:?}: {}", r.code, r.detail),
+            _ => b
+                .steps
+                .last()
+                .map(|s| format!("{:?}: {}", s.reason.code, s.reason.detail))
+                .unwrap_or_default(),
+        };
+        let provenance = b
+            .steps
+            .last()
+            .map(|s| spans(&s.provenance))
+            .unwrap_or_default();
+        return (detail, provenance);
+    }
+    (String::new(), Vec::new())
+}
+
+/// One row for each summary part of an answer. With `reach`, a part whose
+/// paths deliver or exit is confirmed and a part with a path that drops is
+/// refuted. Without it, a part whose paths drop is confirmed and a part
+/// with a path that delivers or exits is refuted. Each other part with an
+/// unknown path is unknown.
+fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
+    let arrives = |k: &VerdictKind| matches!(k, VerdictKind::Deliver | VerdictKind::Exit);
+    for (i, p) in a.summary.iter().enumerate() {
+        let kinds = part_kinds(&p.summary);
+        let against = kinds.iter().copied().find(|k| {
+            if reach {
+                *k == VerdictKind::Drop
+            } else {
+                arrives(k)
+            }
+        });
+        let (result, reason, kind) = match against {
+            Some(k) => (ClaimResult::Refuted, "mismatch", Some(k)),
+            None if kinds.contains(&VerdictKind::Unknown) => {
+                (ClaimResult::Unknown, "unknown", Some(VerdictKind::Unknown))
+            }
+            None => (ClaimResult::Confirmed, "match", None),
+        };
+        let (detail, provenance) = match kind {
+            Some(k) => first_of(a, k),
+            None => (String::new(), Vec::new()),
+        };
+        let names: Vec<&str> = kinds.iter().map(|k| kind_name(*k)).collect();
+        out.push(Evidence {
+            subject: format!("summary part {i}"),
+            result,
+            expected: Some(json!(if reach { "deliver or exit" } else { "drop" })),
+            observed: Some(json!(names)),
+            reason: reason.into(),
+            detail,
+            provenance,
+        });
+    }
+}
+
+/// The devices of the steps of a branch that make a session, match a
+/// session or translate an address.
+fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
+    use rsim_core::ReasonCode as C;
+    steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.reason.code,
+                C::SessionCreated | C::SessionMatched | C::Translated
+            )
+        })
+        .filter_map(|s| s.device.as_ref().map(|d| d.to_string()))
+        .collect()
+}
+
+/// The stateful symmetry of an answer: one row for each forward branch
+/// that delivers. The stateful devices of a branch are the devices of its
+/// steps that make a session, match a session or translate an address.
+/// The row is confirmed if each path of the reply delivers or exits with
+/// the stateful devices of the forward branch. It is refuted with the
+/// reason `reply_fails` if a path of the reply drops, and with
+/// `asymmetric` if a path of the reply has other stateful devices. It is
+/// unknown if the reply did not run or has an unknown path.
+pub fn symmetry(a: &Answer) -> Vec<Evidence> {
+    let mut out = Vec::new();
+    for b in a.branches() {
+        if b.verdict.kind() != VerdictKind::Deliver {
+            continue;
+        }
+        let forward = stateful_devices(&b.steps);
+        let expected = Some(json!(forward));
+        let row = |result, reason: &str, observed, detail: String, provenance| Evidence {
+            subject: format!("branch {}", b.index),
+            result,
+            expected: expected.clone(),
+            observed,
+            reason: reason.into(),
+            detail,
+            provenance,
+        };
+        let reply = a.replies.iter().find(|r| r.forward_branch == b.index);
+        let x = match reply.map(|r| &r.result) {
+            Some(ReplyResult::Ran(x)) => x,
+            Some(ReplyResult::NotRun(why)) => {
+                let d = format!("the reply did not run: {why}");
+                out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
+                continue;
+            }
+            None => {
+                let d = "the query has no reply".to_string();
+                out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
+                continue;
+            }
+        };
+        let kinds: BTreeSet<VerdictKind> = x
+            .summary
+            .iter()
+            .flat_map(|p| part_kinds(&p.summary))
+            .collect();
+        let arrived: Vec<BTreeSet<String>> = x
+            .branches()
+            .into_iter()
+            .filter(|rb| matches!(rb.verdict.kind(), VerdictKind::Deliver | VerdictKind::Exit))
+            .map(|rb| stateful_devices(&rb.steps))
+            .collect();
+        out.push(match classify(&forward, &kinds, &arrived) {
+            Symmetry::ReplyFails => {
+                let (detail, provenance) = first_of(x, VerdictKind::Drop);
+                row(
+                    ClaimResult::Refuted,
+                    "reply_fails",
+                    None,
+                    detail,
+                    provenance,
+                )
+            }
+            Symmetry::Asymmetric(d) => row(
+                ClaimResult::Refuted,
+                "asymmetric",
+                Some(json!(d)),
+                String::new(),
+                Vec::new(),
+            ),
+            Symmetry::Unknown => {
+                let (detail, provenance) = first_of(x, VerdictKind::Unknown);
+                row(ClaimResult::Unknown, "unknown", None, detail, provenance)
+            }
+            Symmetry::Symmetric => row(
+                ClaimResult::Confirmed,
+                "match",
+                Some(json!(forward)),
+                String::new(),
+                Vec::new(),
+            ),
+        });
+    }
+    out
+}
+
+/// The stateful symmetry of one forward branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Symmetry {
+    Symmetric,
+    /// The stateful devices of a path of the reply.
+    Asymmetric(BTreeSet<String>),
+    ReplyFails,
+    Unknown,
+}
+
+/// The stateful symmetry of a forward branch with the stateful devices
+/// `forward`, from the verdict kinds `kinds` of the summary of its reply
+/// and the stateful devices of each path of the reply that delivers or
+/// exits.
+fn classify(
+    forward: &BTreeSet<String>,
+    kinds: &BTreeSet<VerdictKind>,
+    arrived: &[BTreeSet<String>],
+) -> Symmetry {
+    if kinds.contains(&VerdictKind::Drop) {
+        Symmetry::ReplyFails
+    } else if let Some(d) = arrived.iter().find(|d| *d != forward) {
+        Symmetry::Asymmetric(d.clone())
+    } else if kinds.contains(&VerdictKind::Unknown) || arrived.is_empty() {
+        Symmetry::Unknown
+    } else {
+        Symmetry::Symmetric
+    }
+}
+
+/// True if a path of the answer is unknown.
+fn has_unknown(a: &Answer) -> bool {
+    a.summary
+        .iter()
+        .any(|p| part_kinds(&p.summary).contains(&VerdictKind::Unknown))
+}
+
+/// The detail of the stateful symmetry of an answer with no forward branch
+/// that delivers: the reason of its first unknown path, if it has one.
+fn no_delivery(a: &Answer) -> String {
+    if has_unknown(a) {
+        first_of(a, VerdictKind::Unknown).0
+    } else {
+        "no path of the request delivers".to_string()
+    }
+}
+
+/// The state of the stateful symmetry of an answer with the rows `rows` of
+/// [`symmetry`]. With no row, it is `unknown` if a path of the request is
+/// unknown, else `not delivered`. Else it is the state of [`rows_state`].
+pub fn symmetry_state(a: &Answer, rows: &[Evidence]) -> &'static str {
+    match rows_state(rows) {
+        Some(state) => state,
+        None if has_unknown(a) => "unknown",
+        None => "not delivered",
+    }
+}
+
+/// The detail of the state of [`symmetry_state`]: the detail of the first
+/// row that is not confirmed, or of the answer with no row.
+pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
+    if rows.is_empty() {
+        return no_delivery(a);
+    }
+    let state = rows_state(rows);
+    let reason = match state {
+        Some("reply fails") => "reply_fails",
+        Some("asymmetric") => "asymmetric",
+        Some("unknown") => "unknown",
+        _ => return String::new(),
+    };
+    rows.iter()
+        .find(|e| e.reason == reason)
+        .map(|e| e.detail.clone())
+        .unwrap_or_default()
+}
+
+/// The state of the rows of [`symmetry`]: `reply fails`, `asymmetric`,
+/// `unknown` or `symmetric`, the first that a row has. `None` with no row.
+fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
+    let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
+    Some(if rows.is_empty() {
+        return None;
+    } else if has("reply_fails") {
+        "reply fails"
+    } else if has("asymmetric") {
+        "asymmetric"
+    } else if has("unknown") {
+        "unknown"
+    } else {
+        "symmetric"
+    })
+}
+
+/// Sets the result of each row of `bgp-peers-up` whose session has a state
+/// from a layer of the scenario: a session that is down is refuted, and a
+/// session with a state that is not known is unknown.
+fn layer_sessions(control: &rsim_ingest::control::Control, evidence: &mut [Evidence]) {
+    use rsim_ingest::control::SessionState;
+    let by_subject: BTreeMap<String, &rsim_ingest::control::Session> = control
+        .sessions
+        .iter()
+        .filter(|s| s.layer)
+        .map(|s| (neighbour_subject(&s.device, &s.vrf, &s.peer), s))
+        .collect();
+    for e in evidence {
+        let Some(s) = by_subject.get(&e.subject) else {
+            continue;
+        };
+        let (result, reason) = match s.state {
+            SessionState::Up => (ClaimResult::Confirmed, "match"),
+            SessionState::Down => (ClaimResult::Refuted, "scenario"),
+            SessionState::Unknown => (ClaimResult::Unknown, "unknown"),
+        };
+        e.result = result;
+        e.reason = reason.into();
+        e.observed = Some(json!(s.state.name()));
+        e.detail = s.cause.clone();
+    }
+}
+
 /// The BGP peer facts of each device.
 pub type BgpFacts = BTreeMap<String, Vec<BgpPeerFact>>;
 
@@ -314,8 +618,13 @@ impl LeftOut {
     }
 }
 
+/// The subject of the row of a BGP neighbour.
+fn neighbour_subject(device: &str, vrf: &str, peer: &dyn std::fmt::Display) -> String {
+    format!("{device} vrf {vrf} neighbour {peer}")
+}
+
 fn bgp_subject(f: &BgpPeerFact) -> String {
-    format!("{} vrf {} neighbour {}", f.device, f.vrf, f.peer)
+    neighbour_subject(&f.device, &f.vrf, &f.peer)
 }
 
 /// The spans of a fact, of its route lookup and of its session rows, each
@@ -854,6 +1163,19 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
                 no_unknown(a, "", &mut evidence);
             }
         }
+        "reachable" | "isolated" => {
+            if let Some(a) = &answer {
+                verdicts(a, def.name == "reachable", &mut evidence);
+            }
+        }
+        "stateful-symmetry" => {
+            if let Some(a) = &answer {
+                evidence = symmetry(a);
+                if evidence.is_empty() {
+                    detail = no_delivery(a);
+                }
+            }
+        }
         "path-mtu" => {
             let mtu = crate::tables::collected_mtu(t)
                 .map_err(|e| QueryError::new(ErrorCode::Store, e))?;
@@ -870,7 +1192,10 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
                 }
             }
         }
-        "bgp-peers-up" => (evidence, detail) = bgp_peers_up(&t.bgp, &in_scope),
+        "bgp-peers-up" => {
+            (evidence, detail) = bgp_peers_up(&t.bgp, &in_scope);
+            layer_sessions(&t.control, &mut evidence);
+        }
         "bgp-peers-agree" => (evidence, detail) = bgp_peers_agree(&t.bgp, &in_scope),
         "rib-fib-agree" => (evidence, detail) = rib_fib_agree(&t.guard, &in_scope),
         _ => {}
@@ -883,4 +1208,166 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
         evidence,
         detail,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_ingest::control::{Control, Session, SessionState};
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn kinds(k: &[VerdictKind]) -> BTreeSet<VerdictKind> {
+        k.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_reply_through_the_stateful_devices_of_the_request_is_symmetric() {
+        use VerdictKind::{Deliver, Drop, Exit, Unknown};
+        let fw = set(&["fw1"]);
+        let none = set(&[]);
+        let s = |forward: &BTreeSet<String>, k: &[VerdictKind], arrived: &[&BTreeSet<String>]| {
+            let arrived: Vec<BTreeSet<String>> = arrived.iter().map(|d| (*d).clone()).collect();
+            classify(forward, &kinds(k), &arrived)
+        };
+        assert_eq!(s(&fw, &[Deliver], &[&fw]), Symmetry::Symmetric);
+        assert_eq!(s(&fw, &[Exit], &[&fw, &fw]), Symmetry::Symmetric);
+        assert_eq!(s(&none, &[Deliver], &[&none]), Symmetry::Symmetric);
+        // A path of the reply that passes another firewall, or no firewall.
+        let other = set(&["fw2"]);
+        assert_eq!(
+            s(&fw, &[Deliver], &[&fw, &other]),
+            Symmetry::Asymmetric(other.clone())
+        );
+        assert_eq!(
+            s(&fw, &[Deliver], &[&none]),
+            Symmetry::Asymmetric(none.clone())
+        );
+        assert_eq!(
+            s(&none, &[Deliver], &[&other]),
+            Symmetry::Asymmetric(other.clone())
+        );
+        // A path of the reply that drops refutes before each other state.
+        assert_eq!(s(&fw, &[Drop], &[]), Symmetry::ReplyFails);
+        assert_eq!(s(&fw, &[Deliver, Drop], &[&fw]), Symmetry::ReplyFails);
+        assert_eq!(s(&fw, &[Drop, Unknown], &[&other]), Symmetry::ReplyFails);
+        // An unknown path of the reply with no path through other devices.
+        assert_eq!(s(&fw, &[Unknown], &[]), Symmetry::Unknown);
+        assert_eq!(s(&fw, &[Deliver, Unknown], &[&fw]), Symmetry::Unknown);
+        assert_eq!(
+            s(&fw, &[Deliver, Unknown], &[&other]),
+            Symmetry::Asymmetric(other)
+        );
+    }
+
+    #[test]
+    fn the_state_of_a_flow_is_the_first_of_reply_fails_asymmetric_unknown_and_symmetric() {
+        let row = |result, reason: &str| Evidence {
+            subject: "branch 0".into(),
+            result,
+            expected: None,
+            observed: None,
+            reason: reason.into(),
+            detail: String::new(),
+            provenance: Vec::new(),
+        };
+        let ok = row(ClaimResult::Confirmed, "match");
+        let unknown = row(ClaimResult::Unknown, "unknown");
+        let other = row(ClaimResult::Refuted, "asymmetric");
+        let fails = row(ClaimResult::Refuted, "reply_fails");
+        assert_eq!(rows_state(&[]), None);
+        assert_eq!(rows_state(std::slice::from_ref(&ok)), Some("symmetric"));
+        assert_eq!(rows_state(&[ok.clone(), unknown.clone()]), Some("unknown"));
+        assert_eq!(
+            rows_state(&[ok.clone(), unknown.clone(), other.clone()]),
+            Some("asymmetric")
+        );
+        assert_eq!(
+            rows_state(&[ok, unknown, other, fails]),
+            Some("reply fails")
+        );
+    }
+
+    #[test]
+    fn a_session_with_a_state_from_a_layer_sets_the_row_of_bgp_peers_up() {
+        let session = |peer: &str, state, cause: &str, layer| Session {
+            device: "r1".into(),
+            vrf: "default".into(),
+            peer: peer.parse().unwrap(),
+            far: None,
+            state,
+            cause: cause.into(),
+            layer,
+        };
+        let control = Control {
+            sessions: vec![
+                session(
+                    "192.0.2.1",
+                    SessionState::Down,
+                    "session-down bgp r1 default 192.0.2.1",
+                    true,
+                ),
+                session(
+                    "192.0.2.2",
+                    SessionState::Unknown,
+                    "session transport not known",
+                    true,
+                ),
+                session(
+                    "192.0.2.3",
+                    SessionState::Up,
+                    "session-up bgp r1 default 192.0.2.3",
+                    true,
+                ),
+                session("192.0.2.4", SessionState::Down, "state Idle", false),
+            ],
+            ..Control::default()
+        };
+        let row = |peer: &str, result| Evidence {
+            subject: neighbour_subject("r1", "default", &peer),
+            result,
+            expected: Some(json!("Established")),
+            observed: Some(json!("collected")),
+            reason: "collected".into(),
+            detail: "collected".into(),
+            provenance: Vec::new(),
+        };
+        let mut rows = vec![
+            row("192.0.2.1", ClaimResult::Confirmed),
+            row("192.0.2.2", ClaimResult::Confirmed),
+            row("192.0.2.3", ClaimResult::Refuted),
+            row("192.0.2.4", ClaimResult::Confirmed),
+            row("192.0.2.5", ClaimResult::Confirmed),
+        ];
+        layer_sessions(&control, &mut rows);
+        let got: Vec<(ClaimResult, &str, &str)> = rows
+            .iter()
+            .map(|e| (e.result, e.reason.as_str(), e.detail.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    ClaimResult::Refuted,
+                    "scenario",
+                    "session-down bgp r1 default 192.0.2.1"
+                ),
+                (
+                    ClaimResult::Unknown,
+                    "unknown",
+                    "session transport not known"
+                ),
+                (
+                    ClaimResult::Confirmed,
+                    "match",
+                    "session-up bgp r1 default 192.0.2.3"
+                ),
+                (ClaimResult::Confirmed, "collected", "collected"),
+                (ClaimResult::Confirmed, "collected", "collected"),
+            ]
+        );
+        assert_eq!(rows[0].observed, Some(json!("down")));
+    }
 }

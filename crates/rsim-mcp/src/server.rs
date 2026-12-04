@@ -241,9 +241,11 @@ impl Server {
         if self.legacy {
             return match method {
                 "ping" => Ok("{}".to_string()),
-                "tools/list" => Ok(to_line(
-                    &json!({"tools": definitions(&self.tools.names(), self.tools.has_scenarios())}),
-                )),
+                "tools/list" => Ok(to_line(&json!({"tools": definitions(
+                    &self.tools.names(),
+                    self.tools.has_scenarios(),
+                    self.tools.has_suites(),
+                )}))),
                 "tools/call" => self.tools_call(params, None),
                 _ => Err(not_found(method)),
             };
@@ -263,7 +265,11 @@ impl Server {
             }))),
             "tools/list" => Ok(to_line(&json!({
                 "resultType": "complete",
-                "tools": definitions(&self.tools.names(), self.tools.has_scenarios()),
+                "tools": definitions(
+                        &self.tools.names(),
+                        self.tools.has_scenarios(),
+                        self.tools.has_suites(),
+                    ),
                 "ttlMs": TTL_MS,
                 "cacheScope": "public"
             }))),

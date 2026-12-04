@@ -154,9 +154,11 @@ Before a change is done, read each new or changed text of the change against thi
 | One trace step | `cargo run -p rsim-cli --features test-fixtures -- explain mini-enterprise --source.ip 172.31.10.20 --destination.ip 10.20.0.53 --network.transport udp --destination.port 53 --branch 0 --step 7`. Add `--source-lines` for the masked source lines of each span of the step; a hand-built topology of the tests has no source text. |
 | MCP server on stdio | `cargo run -p rsim-mcp` |
 | Path query on the newest snapshot of a store | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <a> --destination.ip <b> ...`. The data folder is the folder of `rsim-collect` with `store` and `keys`. |
-| MCP server with a store | `cargo run -p rsim-mcp -- --store <data folder>`. The tools then accept the topology `store`. Add `--scenarios <folder>` for the tools of the named scenarios. |
+| MCP server with a store | `cargo run -p rsim-mcp -- --store <data folder>`. The tools then accept the topology `store`. Add `--scenarios <folder>` for the tools of the named scenarios and `--suites <folder>` for the tools of the guardrail suites. |
 | Named scenario | `cargo run -p rsim-cli -- scenario create <name> --scenarios <folder> --store <data folder>`, then `scenario add-layer <name> --edit 'link-down <device>:<interface>'` with the same 2 options. `scenario list` and `scenario show <name>` need only `--scenarios`. |
 | Path query on a named scenario | Add `--scenario <name> --scenarios <folder>` to a `path` command on `store:<data folder>`. |
+| Guardrail suite | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>`. The exit code is 0 for pass, 1 for fail and 3 for unknown. |
+| Impact report of a scenario | `cargo run -p rsim-cli -- impact store:<data folder> --scenario <name> --scenarios <folder> --suite <suite file>`, or `--down <device>:<interface>` for an unnamed scenario. The exit code is 0, 1 or 3 as for a suite. |
 | Decision diagram tests | `cargo test -p rsim-dd` |
 | Decision diagram tests, release build with the validator | `cargo test -p rsim-dd --release --features dd-check` |
 | Decision diagram benchmark | `cargo bench -p rsim-dd --bench ops` |

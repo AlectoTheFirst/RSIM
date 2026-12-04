@@ -57,6 +57,9 @@ pub struct Loaded {
     /// The previews of the source layers of a scenario, in the order of
     /// the layers.
     pub previews: Vec<rsim_ingest::scenario::Preview>,
+    /// The BGP sessions, the OSPF adjacencies and the convergence of the
+    /// route calculation of a store twin.
+    pub control: rsim_ingest::control::Control,
 }
 
 impl std::ops::Deref for Loaded {
@@ -127,6 +130,22 @@ pub fn load_layered(topology: &str, layers: &LayerOptions) -> Result<Loaded, Que
     load_scenario(data, &r.name, &r.base, &r.plan)
 }
 
+/// The twin that the layers of `layers` change: the twin of `topology`
+/// with no layer, or the snapshot of the base of the named scenario. It
+/// writes nothing.
+pub fn load_base(topology: &str, layers: &LayerOptions) -> Result<Loaded, QueryError> {
+    let (Some(name), Some(folder), Some(data)) = (
+        &layers.scenario,
+        &layers.scenarios,
+        topology.strip_prefix(STORE_PREFIX),
+    ) else {
+        return load(topology);
+    };
+    let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+    let cycle = base_cycle(&open_store(data)?, &r.base)?;
+    load_store_at(data, Some(cycle), &[])
+}
+
 /// The link-down layers of `<device>:<interface>` texts, in order.
 pub fn layers(down: &[String]) -> Result<Vec<rsim_ingest::scenario::Layer>, QueryError> {
     down.iter()
@@ -175,6 +194,7 @@ fn fixture(topology: &str) -> Result<Loaded, QueryError> {
         tables: Default::default(),
         source: None,
         previews: Vec::new(),
+        control: Default::default(),
     })
 }
 
@@ -296,6 +316,7 @@ fn load_layers(
         }
     };
     let previews = estate.previews.clone();
+    let control = estate.control.clone();
     let coverage = estate.coverage.clone();
     let bgp = estate.bgp.clone();
     let facts = estate.facts.clone();
@@ -332,6 +353,7 @@ fn load_layers(
         tables: Default::default(),
         source: Some(crate::sources::SourceStore::new(store, snap)),
         previews,
+        control,
     })
 }
 

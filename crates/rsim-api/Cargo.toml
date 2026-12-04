@@ -26,6 +26,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "mac
 rsim-cli = { workspace = true, features = ["test-fixtures"] }
 boon = "=0.6.1"
 getrandom = "0.4.3"
+rsim-collect.workspace = true
 rsim-store.workspace = true
 
 [lints]

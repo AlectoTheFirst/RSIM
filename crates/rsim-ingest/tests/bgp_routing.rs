@@ -1427,3 +1427,101 @@ fn an_ipv6_next_hop_learned_by_ospfv3_does_not_resolve_through_another_route() {
     );
     assert_ne!(t.has_route(lo), Some(false));
 }
+
+/// The sessions of the control summary with a state from a layer, as the
+/// device, the peer, the state and the cause.
+fn layer_sessions(e: &Estate) -> Vec<(String, String, &'static str, String)> {
+    e.control
+        .sessions
+        .iter()
+        .filter(|s| s.layer)
+        .map(|s| {
+            (
+                s.device.clone(),
+                s.peer.to_string(),
+                s.state.name(),
+                s.cause.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_control_summary_has_each_session_and_the_state_that_a_layer_gives() {
+    let base = assemble(inputs());
+    assert!(layer_sessions(&base).is_empty());
+    // Each configured neighbour with an address is a row, and a neighbour
+    // outside the twin has no far device.
+    let outside: Vec<&rsim_ingest::control::Session> = base
+        .control
+        .sessions
+        .iter()
+        .filter(|s| s.far.is_none())
+        .collect();
+    assert_eq!(outside.len(), 1, "{:#?}", base.control.sessions);
+    assert_eq!(
+        (outside[0].device.as_str(), outside[0].peer),
+        ("n1", ip("203.0.113.2"))
+    );
+    assert!(
+        base.control.sessions.len() > 6,
+        "{:#?}",
+        base.control.sessions
+    );
+    assert_eq!(base.control.convergence[0].scope, "bgp");
+    assert_eq!(base.control.convergence[0].state, "converged");
+
+    let row = |d: &str, a: &str, state: &'static str, cause: &str| {
+        (d.to_string(), a.to_string(), state, cause.to_string())
+    };
+    let layer = "session-down bgp x1 default 192.0.2.2";
+    let s = scenario(&[layer]);
+    assert_eq!(
+        layer_sessions(&s),
+        [
+            row("x1", "192.0.2.2", "down", layer),
+            row("x2", "192.0.2.1", "down", layer)
+        ]
+    );
+    let s = scenario(&["session-down bgp n1 default 203.0.113.2"]);
+    assert_eq!(
+        layer_sessions(&s),
+        [row(
+            "n1",
+            "203.0.113.2",
+            "down",
+            "session-down bgp n1 default 203.0.113.2"
+        )]
+    );
+    let s = scenario(&["link-down n1:Ethernet1/1"]);
+    assert_eq!(
+        layer_sessions(&s),
+        [
+            row("n1", "198.51.100.2", "down", "interface down"),
+            row("x1", "198.51.100.1", "down", "interface down")
+        ]
+    );
+    let s = scenario(&["link-down x1:TenGigE0/0/0/1"]);
+    assert_eq!(
+        layer_sessions(&s),
+        [
+            row("x1", "192.0.2.2", "down", "no route to the peer"),
+            row("x2", "192.0.2.1", "down", "no route to the peer")
+        ]
+    );
+    let s = scenario(&["device-down x2"]);
+    let down: Vec<_> = layer_sessions(&s);
+    assert!(
+        down.iter()
+            .all(|r| r.2 == "down" && r.3 == "device-down x2"),
+        "{down:#?}"
+    );
+    assert!(
+        down.iter().any(|r| r.0 == "x1" && r.1 == "192.0.2.2"),
+        "{down:#?}"
+    );
+    // The adjacencies of a device that is down are not in the summary.
+    assert!(base.control.adjacencies.iter().any(|a| a.device == "x2"));
+    assert!(!s.control.adjacencies.iter().any(|a| a.device == "x2"));
+    assert!(s.control.adjacencies.len() < base.control.adjacencies.len());
+}

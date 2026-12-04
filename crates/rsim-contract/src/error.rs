@@ -34,6 +34,9 @@ pub enum ErrorCode {
     ScenarioStore,
     /// Base snapshot not held
     SnapshotReplaced,
+    UnknownSuite,
+    /// Suite file not valid
+    InvalidSuite,
     /// Scope missing
     Forbidden,
 }
@@ -60,6 +63,8 @@ impl ErrorCode {
             ErrorCode::TwinChanged => "twin_changed",
             ErrorCode::ScenarioStore => "scenario_store",
             ErrorCode::SnapshotReplaced => "snapshot_replaced",
+            ErrorCode::UnknownSuite => "unknown_suite",
+            ErrorCode::InvalidSuite => "invalid_suite",
             ErrorCode::Forbidden => "forbidden",
         }
     }

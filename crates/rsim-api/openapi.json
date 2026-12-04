@@ -166,6 +166,113 @@
         ],
         "type": "object"
       },
+      "AssertionChange": {
+        "description": "Changed assertion",
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/SuiteResult",
+            "description": "Result of the twin"
+          },
+          "assertion": {
+            "description": "Assertion name",
+            "type": "string"
+          },
+          "before": {
+            "$ref": "#/components/schemas/SuiteResult",
+            "description": "Result of `against`"
+          },
+          "claim": {
+            "type": "string"
+          },
+          "claim_after": {
+            "$ref": "#/components/schemas/ClaimResult",
+            "description": "Claim result of the twin"
+          },
+          "claim_before": {
+            "$ref": "#/components/schemas/ClaimResult",
+            "description": "Claim result of `against`"
+          },
+          "expect": {
+            "$ref": "#/components/schemas/ClaimResult",
+            "description": "Expected result"
+          },
+          "rows": {
+            "description": "Changed evidence rows",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceChange"
+            },
+            "type": "array"
+          },
+          "suite": {
+            "description": "Suite name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "assertion",
+          "claim",
+          "expect",
+          "claim_before",
+          "claim_after",
+          "before",
+          "after",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "AssertionOut": {
+        "description": "Assertion result",
+        "properties": {
+          "claim": {
+            "type": "string"
+          },
+          "claim_result": {
+            "$ref": "#/components/schemas/ClaimResult",
+            "description": "Claim result"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "detail": {
+            "description": "Detail",
+            "type": "string"
+          },
+          "evidence": {
+            "description": "Evidence rows with a result other than confirmed",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "type": "array"
+          },
+          "expect": {
+            "$ref": "#/components/schemas/ClaimResult",
+            "description": "Expected result"
+          },
+          "name": {
+            "description": "Assertion name",
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/SuiteResult"
+          },
+          "scope": {
+            "description": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "claim",
+          "scope",
+          "expect",
+          "claim_result",
+          "result",
+          "counts",
+          "evidence"
+        ],
+        "type": "object"
+      },
       "AttrJson": {
         "description": "Context attribute",
         "oneOf": [
@@ -970,6 +1077,92 @@
           }
         ]
       },
+      "Confirmed": {
+        "description": "Confirmed impact",
+        "properties": {
+          "assertions": {
+            "items": {
+              "$ref": "#/components/schemas/AssertionChange"
+            },
+            "type": "array"
+          },
+          "convergence": {
+            "items": {
+              "$ref": "#/components/schemas/ConvergenceChange"
+            },
+            "type": "array"
+          },
+          "routes": {
+            "description": "Changed routes with a known route in the twin",
+            "items": {
+              "$ref": "#/components/schemas/RouteChange"
+            },
+            "type": "array"
+          },
+          "routes_total": {
+            "description": "Total of such routes",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/SessionChange"
+            },
+            "type": "array"
+          },
+          "symmetry": {
+            "items": {
+              "$ref": "#/components/schemas/SymmetryChange"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "routes",
+          "routes_total",
+          "sessions",
+          "convergence",
+          "assertions",
+          "symmetry"
+        ],
+        "type": "object"
+      },
+      "ConvergenceChange": {
+        "description": "Changed convergence",
+        "properties": {
+          "after": {
+            "description": "State of the twin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "State of `against`",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "change": {
+            "$ref": "#/components/schemas/RowChange"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "scope": {
+            "description": "Part of the route calculation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "scope",
+          "detail"
+        ],
+        "type": "object"
+      },
       "Counts": {
         "description": "Counts",
         "properties": {
@@ -1573,7 +1766,8 @@
               "invalid_filter",
               "internal",
               "unknown_scenario",
-              "scenario_exists"
+              "scenario_exists",
+              "unknown_suite"
             ],
             "type": "string"
           },
@@ -1615,6 +1809,11 @@
           {
             "const": "snapshot_replaced",
             "description": "Base snapshot not held",
+            "type": "string"
+          },
+          {
+            "const": "invalid_suite",
+            "description": "Suite file not valid",
             "type": "string"
           },
           {
@@ -2148,6 +2347,62 @@
           }
         ],
         "description": "ICMP type"
+      },
+      "ImpactOut": {
+        "description": "Impact report",
+        "properties": {
+          "against": {
+            "$ref": "#/components/schemas/TwinJson",
+            "description": "Compared twin"
+          },
+          "confirmed": {
+            "$ref": "#/components/schemas/Confirmed"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suites": {
+            "description": "Suites",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          },
+          "uncertain": {
+            "description": "Uncertain impact, one entry for each cause",
+            "items": {
+              "$ref": "#/components/schemas/Uncertain"
+            },
+            "type": "array"
+          },
+          "unchanged": {
+            "$ref": "#/components/schemas/Unchanged"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "against",
+          "suites",
+          "confirmed",
+          "uncertain",
+          "unchanged"
+        ],
+        "title": "ImpactOut",
+        "type": "object"
       },
       "IngressBriefJson": {
         "description": "Brief ingress",
@@ -4017,6 +4272,84 @@
         "title": "Route",
         "type": "object"
       },
+      "RouteChange": {
+        "description": "Changed route",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteSide"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Route of the twin"
+          },
+          "before": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteSide"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Route of `against`"
+          },
+          "change": {
+            "$ref": "#/components/schemas/RowChange"
+          },
+          "device": {
+            "type": "string"
+          },
+          "function": {
+            "description": "Route lookup function",
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "vrf": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "device",
+          "vrf",
+          "prefix",
+          "function"
+        ],
+        "type": "object"
+      },
+      "RouteSide": {
+        "description": "Route",
+        "properties": {
+          "kind": {
+            "description": "Route kind",
+            "type": "string"
+          },
+          "next_hops": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unknown": {
+            "description": "Reason of an unknown route",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "next_hops"
+        ],
+        "type": "object"
+      },
       "RoutesOut": {
         "description": "Routes",
         "properties": {
@@ -4361,6 +4694,89 @@
           "present"
         ],
         "title": "SecretKeyOut",
+        "type": "object"
+      },
+      "SessionChange": {
+        "description": "Changed session",
+        "properties": {
+          "after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionSide"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "State of the twin"
+          },
+          "before": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionSide"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "State of `against`"
+          },
+          "change": {
+            "$ref": "#/components/schemas/RowChange"
+          },
+          "device": {
+            "type": "string"
+          },
+          "far": {
+            "description": "Device of the peer",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interface": {
+            "description": "Interface of an OSPF adjacency",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "peer": {
+            "description": "Peer address, or router ID of an OSPF neighbour",
+            "type": "string"
+          },
+          "protocol": {
+            "description": "bgp or ospf",
+            "type": "string"
+          },
+          "vrf": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "protocol",
+          "device",
+          "vrf",
+          "peer"
+        ],
+        "type": "object"
+      },
+      "SessionSide": {
+        "description": "Session state",
+        "properties": {
+          "cause": {
+            "description": "Reason of the state",
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cause"
+        ],
         "type": "object"
       },
       "SetAnswerOut": {
@@ -5415,6 +5831,104 @@
         ],
         "description": "Span source lines"
       },
+      "SuiteBrief": {
+        "description": "Suite of a list",
+        "properties": {
+          "assertions": {
+            "description": "Assertion count",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suite": {
+            "description": "Suite name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "assertions"
+        ],
+        "type": "object"
+      },
+      "SuiteOut": {
+        "description": "Suite result",
+        "properties": {
+          "assertions": {
+            "items": {
+              "$ref": "#/components/schemas/AssertionOut"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/SuiteResult"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suite": {
+            "description": "Suite name",
+            "type": "string"
+          },
+          "topology": {
+            "type": "string"
+          },
+          "twin": {
+            "$ref": "#/components/schemas/TwinJson"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "topology",
+          "twin",
+          "suite",
+          "result",
+          "assertions"
+        ],
+        "title": "SuiteOut",
+        "type": "object"
+      },
+      "SuiteResult": {
+        "description": "Suite result",
+        "enum": [
+          "pass",
+          "fail",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "SuitesOut": {
+        "description": "Suites",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "rsim_json": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suites": {
+            "items": {
+              "$ref": "#/components/schemas/SuiteBrief"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rsim_json",
+          "kind",
+          "suites"
+        ],
+        "title": "SuitesOut",
+        "type": "object"
+      },
       "SummarizeOut": {
         "description": "Table summary",
         "properties": {
@@ -5484,6 +5998,43 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "SymmetryChange": {
+        "description": "Changed stateful symmetry of the flow of an assertion",
+        "properties": {
+          "after": {
+            "description": "State of the twin",
+            "type": "string"
+          },
+          "assertion": {
+            "description": "First assertion with the query of the flow",
+            "type": "string"
+          },
+          "before": {
+            "description": "State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown",
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "regression": {
+            "description": "True for a symmetric flow whose reply fails or is asymmetric in the twin",
+            "type": "boolean"
+          },
+          "suite": {
+            "description": "Suite name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "assertion",
+          "before",
+          "after",
+          "regression",
+          "detail"
         ],
         "type": "object"
       },
@@ -6107,6 +6658,150 @@
         ],
         "type": "object"
       },
+      "Uncertain": {
+        "description": "Uncertain impact of one cause",
+        "properties": {
+          "assertions": {
+            "items": {
+              "$ref": "#/components/schemas/AssertionChange"
+            },
+            "type": "array"
+          },
+          "cause": {
+            "description": "U15, U16, U17, W0, S4, unhandled-stanza, convergence, session or other",
+            "type": "string"
+          },
+          "convergence": {
+            "items": {
+              "$ref": "#/components/schemas/ConvergenceChange"
+            },
+            "type": "array"
+          },
+          "needs": {
+            "description": "Data that resolves the cause",
+            "type": "string"
+          },
+          "ports": {
+            "description": "Ports with a spanning tree state that is not known",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Reason text",
+            "type": "string"
+          },
+          "routes": {
+            "description": "Routes that are unknown in the twin",
+            "items": {
+              "$ref": "#/components/schemas/RouteChange"
+            },
+            "type": "array"
+          },
+          "routes_total": {
+            "description": "Total of such routes",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/SessionChange"
+            },
+            "type": "array"
+          },
+          "symmetry": {
+            "items": {
+              "$ref": "#/components/schemas/SymmetryChange"
+            },
+            "type": "array"
+          },
+          "unhandled": {
+            "items": {
+              "$ref": "#/components/schemas/UnhandledChange"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "cause",
+          "reason",
+          "needs",
+          "routes",
+          "routes_total",
+          "sessions",
+          "convergence",
+          "ports",
+          "unhandled",
+          "assertions",
+          "symmetry"
+        ],
+        "type": "object"
+      },
+      "Unchanged": {
+        "description": "Unchanged scope",
+        "properties": {
+          "compared": {
+            "description": "The compared data",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "devices": {
+            "description": "Devices with no difference in the compared data",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "vrfs": {
+            "description": "VRFs with an equal forwarding table on the devices with a difference",
+            "items": {
+              "$ref": "#/components/schemas/VrfRef"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "compared",
+          "devices",
+          "vrfs"
+        ],
+        "type": "object"
+      },
+      "UnhandledChange": {
+        "description": "Unhandled config lines",
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "lines": {
+            "description": "Line count",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Coverage path",
+            "type": "string"
+          },
+          "stanzas": {
+            "description": "Stanza count",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device",
+          "path",
+          "stanzas",
+          "lines"
+        ],
+        "type": "object"
+      },
       "UnhandledLineOut": {
         "description": "Unhandled stanza",
         "properties": {
@@ -6339,6 +7034,22 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "VrfRef": {
+        "description": "VRF of a device",
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "vrf": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device",
+          "vrf"
         ],
         "type": "object"
       },
@@ -9116,6 +9827,47 @@
         "summary": "Revert"
       }
     },
+    "/v1/suites": {
+      "get": {
+        "operationId": "listSuites",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuitesOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Suites"
+      }
+    },
     "/v1/tables": {
       "get": {
         "operationId": "listTables",
@@ -9559,6 +10311,95 @@
           }
         ],
         "summary": "Coverage report"
+      }
+    },
+    "/v1/twins/{twin}/impact": {
+      "get": {
+        "operationId": "getImpact",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Compared twin",
+            "in": "query",
+            "name": "against",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Suites",
+            "in": "query",
+            "name": "suite",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Most route changes of each list",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Links down, each as <device>:<interface>",
+            "in": "query",
+            "name": "down",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImpactOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Impact report"
       }
     },
     "/v1/twins/{twin}/queries": {
@@ -10218,6 +11059,76 @@
           }
         ],
         "summary": "Source lines"
+      }
+    },
+    "/v1/twins/{twin}/suites/{suite}": {
+      "get": {
+        "operationId": "runSuite",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "twin",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "suite",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Links down, each as <device>:<interface>",
+            "in": "query",
+            "name": "down",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuiteOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.read"
+            ]
+          }
+        ],
+        "summary": "Suite result"
       }
     },
     "/v1/twins/{twin}/tables/{table}/diff": {
