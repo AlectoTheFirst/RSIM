@@ -375,7 +375,7 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
             Rule::new("r_pref", RulePredicate::exact(Match::any()), wan1)
                 .with_span(SourceSpan::line("edge1.cfg", 20)),
         ],
-        mandatory: BTreeSet::from(["r_mand".to_string()]),
+        mandatory: BTreeSet::from([0]),
     };
     let mut h = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
     h.dscp = FieldValue::Unknown;
@@ -560,4 +560,439 @@ fn executor_max_steps_zero_returns_step_budget() {
         Some(Verdict::Unknown(r)) if r.code == ReasonCode::StepBudget
     ));
     assert!(ans.branches()[0].steps.is_empty());
+}
+
+#[test]
+fn zone_lookup_unknown_interface_with_unzoned_unknown_returns_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let zl = ZoneLookup {
+        meta: Meta::new("r1/zone", "r1", &profile),
+        role: ZoneRole::Source,
+        by_interface: [(InterfaceId::new("eth0"), rsim_core::ZoneId::new("trust"))]
+            .into_iter()
+            .collect(),
+        unzoned: UnzonedInterface::Unknown,
+        next: fid("r1/fw"),
+    };
+    let p = single(&arena, udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged());
+    let ctx = Context {
+        ingress_interface: Attr::Unknown,
+        ..Context::default()
+    };
+    let out = zl.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn session_lookup_and_commit_isolate_vrfs() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let p = single(&arena, udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged());
+    let commit = rsim_functions::SessionCommit {
+        meta: Meta::new("r1/commit", "r1", &profile),
+        next: fid("r1/next"),
+        keep_untranslated: true,
+    };
+    let lookup = rsim_functions::SessionLookup {
+        meta: Meta::new("r1/lookup", "r1", &profile),
+        next: fid("r1/next"),
+        states: rsim_functions::StateActions::default(),
+    };
+    let ctx_a = Context {
+        device: Attr::Known(rsim_core::DeviceId::new("r1")),
+        vrf: Attr::Known(rsim_core::VrfId::new("vrfA")),
+        session: Attr::Known(rsim_core::SessionMatch::New { entry: p.clone() }),
+        ..Context::default()
+    };
+    let committed = commit.apply(&p, &ctx_a, &FlowState::new());
+    let state = &committed[0].state;
+
+    let ctx_unset = Context {
+        device: Attr::Known(rsim_core::DeviceId::new("r1")),
+        ..Context::default()
+    };
+    let hit = lookup.apply(&p, &ctx_unset, state);
+    assert!(matches!(
+        hit[0].ctx.session,
+        Attr::Known(rsim_core::SessionMatch::New { .. })
+    ));
+
+    let mut ctx_unk = ctx_a.clone();
+    ctx_unk.vrf = Attr::Unknown;
+    let unk = commit.apply(&p, &ctx_unk, &FlowState::new());
+    assert_eq!(unk[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn overlay_select_disambiguates_same_named_steering_rules() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let mk_tunnel = |name: &str| OverlayTunnel {
+        link: name.into(),
+        far_link: name.into(),
+        transport: "public".into(),
+        state: TunnelState::Up,
+        state_reason: None,
+        far_paths: None,
+        next: fid(&format!("edge1/{name}")),
+        spans: Vec::new(),
+    };
+    let sel = OverlaySelect {
+        meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
+        far: "hub1".to_string(),
+        segment: 0,
+        tunnels: vec![mk_tunnel("WAN1"), mk_tunnel("WAN2"), mk_tunnel("WAN3")],
+        steering: vec![
+            Rule::new(
+                "web",
+                RulePredicate::exact(Match {
+                    dst_port: rsim_core::PortCond::one(80),
+                    ..Match::any()
+                }),
+                BTreeSet::from(["WAN1".to_string(), "WAN2".to_string()]),
+            ),
+            Rule::new(
+                "web",
+                RulePredicate::exact(Match {
+                    dst_port: rsim_core::PortCond::one(443),
+                    ..Match::any()
+                }),
+                BTreeSet::from(["WAN1".to_string(), "WAN2".to_string(), "WAN3".to_string()]),
+            ),
+        ],
+        mandatory: BTreeSet::new(),
+    };
+    let spec = rsim_core::SetSpec {
+        src_ip: Some(vec!["10.0.0.1/32".parse().unwrap()]),
+        dst_ip: Some(vec!["10.0.0.2/32".parse().unwrap()]),
+        protocol: Some(vec![(rsim_core::PROTO_TCP, rsim_core::PROTO_TCP)]),
+        dst_port: Some(vec![(80, 80), (443, 443)]),
+        ..rsim_core::SetSpec::default()
+    };
+    let input = PacketSet::from_spec(&arena, &spec);
+    let branches = sel.apply(&input, &Context::default(), &FlowState::new());
+    rsim_engine::check_partition(&input, &branches).unwrap();
+}
+
+#[test]
+fn vxlan_encap_falls_back_to_vrf_when_bridge_domain_has_no_vni() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let encap = rsim_functions::VxlanEncap {
+        meta: Meta::new("leaf1/vxlan", "leaf1", &profile),
+        source: "198.51.100.1".parse().unwrap(),
+        peer: rsim_functions::TunnelPeer::Fixed("198.51.100.2".parse().unwrap()),
+        underlay: rsim_core::VrfId::new("default"),
+        vnis: [
+            (
+                rsim_functions::Segment::BridgeDomain(rsim_core::BridgeDomainId::new("bd10")),
+                10010,
+            ),
+            (
+                rsim_functions::Segment::Vrf(rsim_core::VrfId::new("tenant")),
+                50001,
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        outer: rsim_functions::OuterFields {
+            udp_port: 4789,
+            src_port: FieldValue::Unknown,
+            dscp: FieldValue::Known(0),
+            ecn: FieldValue::Known(0),
+        },
+        next: fid("leaf1/underlay"),
+    };
+    let ctx = Context {
+        bridge_domain: Attr::Known(rsim_core::BridgeDomainId::new("bd99")),
+        vrf: Attr::Known(rsim_core::VrfId::new("tenant")),
+        ..Context::default()
+    };
+    let p = single(&arena, udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged());
+    let branches = encap.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert!(matches!(branches[0].outcome, Outcome::Forward(_)));
+}
+
+#[test]
+fn qos_not_evaluated_clears_all_qos_fields() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let f = rsim_functions::QosNotEvaluated {
+        meta: Meta::new("r1/qos", "r1", &profile),
+        stanza: rsim_core::ObjectId::new("r1:qos:p1"),
+        next: fid("r1/next"),
+    };
+    assert_eq!(f.qos_writes(), rsim_core::HeaderField::QOS.to_vec());
+    let mut h = udp("10.0.0.1", 40000, "10.0.0.2", 53);
+    h.vlan = FieldValue::Known(10);
+    h.l2_priority = FieldValue::Known(5);
+    let p = single(&arena, h);
+    let ctx = Context {
+        drop_precedence: Attr::Known(1),
+        ..Context::default()
+    };
+    let branches = f.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(branches[0].ctx.drop_precedence, Attr::Unknown);
+    assert_eq!(
+        branches[0].packets.witness().unwrap().current.l2_priority,
+        FieldValue::Unknown
+    );
+}
+
+#[test]
+fn route_lookup_local_none_marks_encapsulated_packets_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let mut fib = rsim_functions::Fib::new();
+    fib.insert(
+        "198.51.100.2/32".parse().unwrap(),
+        rsim_functions::Route::new(rsim_functions::RouteKind::Local, Vec::new(), Vec::new()),
+    );
+    let lookup = rsim_functions::RouteLookup {
+        meta: Meta::new("r1/route", "r1", &profile),
+        tables: [(rsim_core::VrfId::new("default"), fib)]
+            .into_iter()
+            .collect(),
+        fallback: None,
+        local: None,
+    };
+    let mut outer = udp("198.51.100.1", 49152, "198.51.100.2", 4789).untagged();
+    outer.dscp = FieldValue::Known(0);
+    outer.ecn = FieldValue::Known(0);
+    outer.src_mac = FieldValue::Unknown;
+    outer.dst_mac = FieldValue::Unknown;
+    outer.encap = vec![rsim_core::Encap::Vxlan {
+        src: "198.51.100.1".parse().unwrap(),
+        dst: "198.51.100.2".parse().unwrap(),
+        vni: 100,
+    }];
+    let inner = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
+    let p = single(&arena, inner).encapsulate(&outer).done;
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = lookup.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn validate_composition_ignores_unreachable_cycles() {
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    let r1 = Dev::new("r1", profile);
+    b.add(r1.ingress("eth0", "deliver", 1));
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &generic_router()),
+    });
+    // The cycle needs Vrf and Device and has no ingress entry.
+    b.add(rsim_functions::VrfSelection {
+        meta: Meta::new("dead/vrf", "dead", &generic_router()),
+        by_interface: BTreeMap::new(),
+        default_vrf: Some(rsim_core::VrfId::new("default")),
+        next: fid("dead/zone"),
+    });
+    b.add(ZoneLookup {
+        meta: Meta::new("dead/zone", "dead", &generic_router()),
+        role: ZoneRole::Source,
+        by_interface: BTreeMap::new(),
+        unzoned: UnzonedInterface::Drop,
+        next: fid("dead/vrf"),
+    });
+    assert!(b.build().is_ok());
+}
+
+#[test]
+fn reply_answer_input_and_summary_share_one_arena() {
+    let twin = ecmp().build().unwrap();
+    let mut q = Query::path(&twin, &tcp("10.1.0.10", 40000, "10.4.0.10", 80));
+    q.reply = true;
+    let ans = Executor::new(&twin).run(&q).unwrap();
+    let reply = ans.reply_of(0).expect("reply ran");
+    assert_eq!(reply.summary[0].packets, reply.input.project_original());
+    assert!(
+        reply.summary[0]
+            .packets
+            .is_subset(&reply.input.project_original())
+    );
+    assert!(reply.summary[0].packets.arena().fault().is_none());
+}
+
+#[test]
+fn subset_loop_with_unstated_rewrite_returns_partial_loop_unknown() {
+    #[derive(Clone, Debug, PartialEq)]
+    struct RewriteUnstatedPort {
+        meta: Meta,
+        next: FunctionId,
+    }
+    impl rsim_core::NetFunction for RewriteUnstatedPort {
+        fn same(&self, other: &dyn rsim_core::NetFunction) -> bool {
+            rsim_core::same(self, other)
+        }
+        fn id(&self) -> &FunctionId {
+            &self.meta.id
+        }
+        fn kind(&self) -> rsim_core::FunctionKind {
+            rsim_core::FunctionKind::SourceNat
+        }
+        fn device(&self) -> Option<&rsim_core::DeviceId> {
+            Some(&self.meta.device)
+        }
+        fn provenance(&self) -> &[SourceSpan] {
+            &self.meta.provenance
+        }
+        fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+            Vec::new()
+        }
+        fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+            Vec::new()
+        }
+        fn requires(&self) -> Vec<ContextAttr> {
+            Vec::new()
+        }
+        fn provides(&self) -> Vec<ContextAttr> {
+            Vec::new()
+        }
+        fn reads(&self) -> Vec<rsim_core::Dependency> {
+            Vec::new()
+        }
+        fn successors(&self) -> Vec<FunctionId> {
+            vec![self.next.clone()]
+        }
+        fn apply(
+            &self,
+            input: &PacketSet,
+            ctx: &Context,
+            state: &FlowState,
+        ) -> Vec<rsim_core::Branch> {
+            if input.is_empty() {
+                return Vec::new();
+            }
+            let rw = Rewrite {
+                src_port: Some(FieldValue::Unstated),
+                ..Rewrite::default()
+            };
+            vec![self.meta.forward(
+                input.rewrite(&rw),
+                &self.next,
+                ReasonCode::Translated,
+                "rewrite port to unstated",
+                ctx.clone(),
+                state,
+            )]
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct SplitPort1000 {
+        meta: Meta,
+        matched_next: FunctionId,
+        other_next: FunctionId,
+    }
+    impl rsim_core::NetFunction for SplitPort1000 {
+        fn same(&self, other: &dyn rsim_core::NetFunction) -> bool {
+            rsim_core::same(self, other)
+        }
+        fn id(&self) -> &FunctionId {
+            &self.meta.id
+        }
+        fn kind(&self) -> rsim_core::FunctionKind {
+            rsim_core::FunctionKind::AclMatch
+        }
+        fn device(&self) -> Option<&rsim_core::DeviceId> {
+            Some(&self.meta.device)
+        }
+        fn provenance(&self) -> &[SourceSpan] {
+            &self.meta.provenance
+        }
+        fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+            Vec::new()
+        }
+        fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+            Vec::new()
+        }
+        fn requires(&self) -> Vec<ContextAttr> {
+            Vec::new()
+        }
+        fn provides(&self) -> Vec<ContextAttr> {
+            Vec::new()
+        }
+        fn reads(&self) -> Vec<rsim_core::Dependency> {
+            Vec::new()
+        }
+        fn successors(&self) -> Vec<FunctionId> {
+            vec![self.matched_next.clone(), self.other_next.clone()]
+        }
+        fn apply(
+            &self,
+            input: &PacketSet,
+            ctx: &Context,
+            state: &FlowState,
+        ) -> Vec<rsim_core::Branch> {
+            let pred = RulePredicate::exact(Match {
+                src_port: rsim_core::PortCond::one(1000),
+                ..Match::any()
+            });
+            let s = input.split(&pred);
+            let mut out = Vec::new();
+            if !s.matched.is_empty() {
+                out.push(self.meta.forward(
+                    s.matched,
+                    &self.matched_next,
+                    ReasonCode::Permitted,
+                    "port 1000",
+                    ctx.clone(),
+                    state,
+                ));
+            }
+            let rest = s.unmatched.union(&s.uncertain);
+            if !rest.is_empty() {
+                out.push(self.meta.forward(
+                    rest,
+                    &self.other_next,
+                    ReasonCode::Passed,
+                    "other ports",
+                    ctx.clone(),
+                    state,
+                ));
+            }
+            out
+        }
+    }
+
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    let r1 = Dev::new("r1", profile.clone());
+    b.add(r1.ingress("eth0", "gate", 1));
+    b.add(SplitPort1000 {
+        meta: Meta::new("r1/gate", "r1", &profile),
+        matched_next: fid("r1/rw"),
+        other_next: fid("r1/deliver"),
+    });
+    b.add(RewriteUnstatedPort {
+        meta: Meta::new("r1/rw", "r1", &profile),
+        next: fid("r1/gate"),
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let twin = b.build().unwrap();
+    let q = Query {
+        ingress: Some((rsim_core::DeviceId::new("r1"), InterfaceId::new("eth0"))),
+        packets: PacketSet::single(
+            &twin.arena(None),
+            &tcp("10.0.0.1", 1000, "10.0.0.2", 80).untagged(),
+        ),
+        reply: false,
+        mode: rsim_engine::Mode::Set,
+    };
+    let ans = Executor::new(&twin).run(&q).unwrap();
+    assert!(matches!(
+        ans.verdict(),
+        Some(Verdict::Unknown(r)) if r.code == ReasonCode::Loop
+    ));
 }

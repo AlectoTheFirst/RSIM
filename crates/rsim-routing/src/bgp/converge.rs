@@ -803,6 +803,69 @@ fn possible(
     out
 }
 
+/// An `Unknown` decision when a subset of `cands` from distinct sources gives
+/// `Decision::Unknown` at the variable `v`.
+fn decision_unknown(
+    g: &Group<'_, '_>,
+    v: usize,
+    cands: &[(Option<usize>, Cand)],
+) -> Option<Unknown> {
+    let ok_cands: Vec<(Source, &BgpPath)> = cands
+        .iter()
+        .filter_map(|(_, c)| c.offer.as_ref().ok().map(|p| (c.source, p)))
+        .collect();
+    if ok_cands.is_empty() {
+        return None;
+    }
+    let p = g.at(v).0;
+    let Some(profile) = p.profile() else {
+        return Some(Unknown::new(Reason::NoBgpProfile, "the platform"));
+    };
+    let sources: BTreeSet<Source> = ok_cands.iter().map(|&(s, _)| s).collect();
+    if sources.len() < 2 {
+        return None;
+    }
+    if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| !path.attributes_collected)
+        && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
+        && let Decision::Unknown(u) =
+            decide(&[path.clone(), other.clone()], &p.options, Some(&profile))
+    {
+        return Some(u);
+    }
+    let missing_rid: Vec<bool> = ok_cands
+        .iter()
+        .map(|(_, path)| path.originator_id.or(path.peer.router_id).is_none())
+        .collect();
+    if !missing_rid.iter().any(|&m| m) {
+        return None;
+    }
+    for i in 0..ok_cands.len() {
+        for j in i + 1..ok_cands.len() {
+            if ok_cands[i].0 == ok_cands[j].0 || (!missing_rid[i] && !missing_rid[j]) {
+                continue;
+            }
+            if let Decision::Unknown(u) = decide(
+                &[ok_cands[i].1.clone(), ok_cands[j].1.clone()],
+                &p.options,
+                Some(&profile),
+            ) {
+                return Some(u);
+            }
+        }
+    }
+    let paths: Vec<BgpPath> = ok_cands.iter().map(|(_, path)| (*path).clone()).collect();
+    for (i, path) in paths.iter().enumerate() {
+        if profile
+            .maximum_paths(path.peer.kind, &p.options)
+            .is_some_and(|n| n > 1 && sources.len() > n as usize)
+            && let Err(u) = multipath_for(&paths, i, &p.options, &profile)
+        {
+            return Some(u);
+        }
+    }
+    None
+}
+
 /// The possible best paths of each variable: `BestPath::None` and each
 /// possible candidate, from a closure over the possible candidates of the
 /// other variables.
@@ -821,12 +884,18 @@ fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>>
     while let Some(v) = queue.pop_front() {
         in_queue[v] = false;
         let mut grew = false;
-        for (_, c) in possible(g, v, &dom, &none) {
-            let b = match c.offer {
-                Ok(p) => BestPath::Path(p),
-                Err(u) => BestPath::Unknown(u),
+        let cands = possible(g, v, &dom, &none);
+        for (_, c) in &cands {
+            let b = match &c.offer {
+                Ok(p) => BestPath::Path(p.clone()),
+                Err(u) => BestPath::Unknown(u.clone()),
             };
             grew |= dom[v].insert(b);
+        }
+        if !dom[v].iter().any(|b| matches!(b, BestPath::Unknown(_)))
+            && let Some(u) = decision_unknown(g, v, &cands)
+        {
+            grew |= dom[v].insert(BestPath::Unknown(u));
         }
         if grew {
             for &r in &readers[v] {
@@ -1338,7 +1407,7 @@ impl Derive<'_, '_, '_, '_> {
                     offer: Ok(cur_p.clone()),
                 });
             }
-            match self.g.choose(v, &check) {
+            match self.g.choose_unobserved(v, &check) {
                 Choice::Best(s, _) if s != chosen => return Ok(false),
                 Choice::Tie(opts) if !opts.iter().any(|(s, _)| *s == chosen) => {
                     return Ok(false);
@@ -1872,7 +1941,7 @@ fn search(
             }
             let has_known_path = known.iter().any(|c| c.offer.is_ok());
             let known_choice = if self.transitive[li] && !known.is_empty() {
-                Some(self.g.choose(v, &known))
+                Some(self.g.choose_unobserved(v, &known))
             } else {
                 None
             };
@@ -2704,12 +2773,41 @@ fn remap_group(
     Some((res, routes, events))
 }
 
-/// True if prefix group `keys` has the exact same active variable domains,
-/// participating processes, links, leaks, originations, seeds, redistributed
-/// routes and aggregate dependencies in `net` as in `base_net`.
+/// True if the prefix group `keys` has the same variable set, domains,
+/// observed entries, EVPN route-target metadata, participating processes,
+/// links, leaks, originations, seeds, redistributed routes and aggregate
+/// dependencies in `net` as in `base_net`.
 fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_>) -> bool {
+    if keys.iter().any(|k| k.family == Family::EvpnIpPrefix) {
+        if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt
+            || net.unicast_seed_rts != base_net.unicast_seed_rts
+        {
+            return false;
+        }
+        fn rd_origs<'a>(
+            n: &Net<'a>,
+            rd: super::RouteDistinguisher,
+        ) -> Option<BTreeSet<(&'a str, &'a str)>> {
+            n.rd_originators.get(&rd).map(|set| {
+                set.iter()
+                    .map(|&i| (n.procs[i].device.as_str(), n.procs[i].vrf.as_str()))
+                    .collect()
+            })
+        }
+        for rd in keys.iter().filter_map(|k| k.rd) {
+            if net.rd_targets.get(&rd) != base_net.rd_targets.get(&rd)
+                || rd_origs(net, rd) != rd_origs(base_net, rd)
+            {
+                return false;
+            }
+        }
+    }
+
     let g = Group::new(net, keys);
     let bg = Group::new(base_net, keys);
+    if g.vars.len() != bg.vars.len() {
+        return false;
+    }
     let dom = domains(&g, &readers_graph(&g));
     let base_dom = domains(&bg, &readers_graph(&bg));
 
@@ -2718,118 +2816,103 @@ fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_
         let p = n.procs[pi];
         (p.device.as_str(), p.vrf.as_str(), k)
     }
-    let active: BTreeMap<(&str, &str, RouteKey), usize> = (0..g.vars.len())
-        .filter(|&v| dom[v].len() > 1)
-        .map(|v| (var_id(net, &g, v), v))
-        .collect();
-    let base_active: BTreeMap<(&str, &str, RouteKey), usize> = (0..bg.vars.len())
-        .filter(|&v| base_dom[v].len() > 1)
-        .map(|v| (var_id(base_net, &bg, v), v))
-        .collect();
-    if active.len() != base_active.len() {
-        return false;
+    fn inlinks<'a>(
+        n: &Net<'a>,
+        grp: &Group<'_, 'a>,
+        idx: usize,
+    ) -> Vec<((&'a str, &'a str, RouteKey), IpAddr, IpAddr)> {
+        let mut list: Vec<_> = grp.inlinks[idx]
+            .iter()
+            .map(|&(l, w)| {
+                (
+                    var_id(n, grp, w),
+                    n.links[l].from_neighbor,
+                    n.links[l].to_neighbor,
+                )
+            })
+            .collect();
+        list.sort_unstable();
+        list
     }
-    for (k, &v) in &active {
-        let Some(&bv) = base_active.get(k) else {
-            return false;
-        };
-        if dom[v] != base_dom[bv] {
-            return false;
-        }
-        let (pi, _) = g.vars[v];
-        let (bpi, _) = bg.vars[bv];
-        if net.procs[pi] != base_net.procs[bpi]
-            || g.network[v] != bg.network[bv]
-            || g.redistributed[v] != bg.redistributed[bv]
-            || g.seeds[v] != bg.seeds[bv]
-            || g.has_aggregate[v] != bg.has_aggregate[bv]
+    fn inleaks<'a>(
+        n: &Net<'a>,
+        grp: &Group<'_, 'a>,
+        idx: usize,
+    ) -> Vec<((&'a str, &'a str, RouteKey), super::leak::LeakKind)> {
+        let mut list: Vec<_> = grp.inleaks[idx]
+            .iter()
+            .map(|&(li, w)| (var_id(n, grp, w), n.leaks[li].kind))
+            .collect();
+        list.sort_unstable();
+        list
+    }
+    fn outlinks<'a>(
+        n: &Net<'a>,
+        grp: &Group<'_, 'a>,
+        idx: usize,
+    ) -> Vec<(&'a str, &'a str, IpAddr, IpAddr)> {
+        let mut list: Vec<_> = grp.outlinks[idx]
+            .iter()
+            .map(|&l| {
+                let link = &n.links[l];
+                let to = n.procs[link.to];
+                (
+                    to.device.as_str(),
+                    to.vrf.as_str(),
+                    link.from_neighbor,
+                    link.to_neighbor,
+                )
+            })
+            .collect();
+        list.sort_unstable();
+        list
+    }
+    fn refs<'a>(
+        n: &Net<'a>,
+        grp: &Group<'_, 'a>,
+        list: &[usize],
+    ) -> Vec<(&'a str, &'a str, RouteKey)> {
+        let mut out: Vec<_> = list.iter().map(|&w| var_id(n, grp, w)).collect();
+        out.sort_unstable();
+        out
+    }
+    fn seed_entries<'a>(
+        n: &Net<'a>,
+        grp: &Group<'_, 'a>,
+        idx: usize,
+    ) -> Vec<(IpAddr, &'a BgpPath, bool, Offer)> {
+        grp.seeds[idx]
+            .iter()
+            .map(|(si, offer)| {
+                let s = n.seeds[*si];
+                (s.neighbor, &s.path, s.received, offer.clone())
+            })
+            .collect()
+    }
+
+    for v in 0..g.vars.len() {
+        if var_id(net, &g, v) != var_id(base_net, &bg, v)
+            || dom[v] != base_dom[v]
+            || net.observed.get(&g.vars[v]).copied() != base_net.observed.get(&bg.vars[v]).copied()
+            || inlinks(net, &g, v) != inlinks(base_net, &bg, v)
+            || inleaks(net, &g, v) != inleaks(base_net, &bg, v)
+            || refs(net, &g, &g.contributors[v]) != refs(base_net, &bg, &bg.contributors[v])
+            || refs(net, &g, &g.suppressors[v]) != refs(base_net, &bg, &bg.suppressors[v])
         {
             return false;
         }
-        fn inlinks<'a>(
-            n: &Net<'a>,
-            grp: &Group<'_, 'a>,
-            d: &[BTreeSet<BestPath>],
-            idx: usize,
-        ) -> Vec<((&'a str, &'a str, RouteKey), IpAddr, IpAddr)> {
-            let mut list: Vec<_> = grp.inlinks[idx]
-                .iter()
-                .filter(|&&(_, w)| d[w].len() > 1)
-                .map(|&(l, w)| {
-                    (
-                        var_id(n, grp, w),
-                        n.links[l].from_neighbor,
-                        n.links[l].to_neighbor,
-                    )
-                })
-                .collect();
-            list.sort_unstable();
-            list
-        }
-        if inlinks(net, &g, &dom, v) != inlinks(base_net, &bg, &base_dom, bv) {
-            return false;
-        }
-        fn inleaks<'a>(
-            n: &Net<'a>,
-            grp: &Group<'_, 'a>,
-            d: &[BTreeSet<BestPath>],
-            idx: usize,
-        ) -> Vec<((&'a str, &'a str, RouteKey), super::leak::LeakKind)> {
-            let mut list: Vec<_> = grp.inleaks[idx]
-                .iter()
-                .filter(|&&(_, w)| d[w].len() > 1)
-                .map(|&(li, w)| (var_id(n, grp, w), n.leaks[li].kind))
-                .collect();
-            list.sort_unstable();
-            list
-        }
-        if inleaks(net, &g, &dom, v) != inleaks(base_net, &bg, &base_dom, bv) {
-            return false;
-        }
-        fn outlinks<'a>(
-            n: &Net<'a>,
-            grp: &Group<'_, 'a>,
-            idx: usize,
-        ) -> Vec<(&'a str, &'a str, IpAddr, IpAddr)> {
-            let mut list: Vec<_> = grp.outlinks[idx]
-                .iter()
-                .map(|&l| {
-                    let link = &n.links[l];
-                    let to = n.procs[link.to];
-                    (
-                        to.device.as_str(),
-                        to.vrf.as_str(),
-                        link.from_neighbor,
-                        link.to_neighbor,
-                    )
-                })
-                .collect();
-            list.sort_unstable();
-            list
-        }
-        if outlinks(net, &g, v) != outlinks(base_net, &bg, bv) {
-            return false;
-        }
-        fn active_refs<'a>(
-            n: &Net<'a>,
-            grp: &Group<'_, 'a>,
-            d: &[BTreeSet<BestPath>],
-            list: &[usize],
-        ) -> Vec<(&'a str, &'a str, RouteKey)> {
-            let mut refs: Vec<_> = list
-                .iter()
-                .filter(|&&w| d[w].len() > 1)
-                .map(|&w| var_id(n, grp, w))
-                .collect();
-            refs.sort_unstable();
-            refs
-        }
-        if active_refs(net, &g, &dom, &g.contributors[v])
-            != active_refs(base_net, &bg, &base_dom, &bg.contributors[bv])
-            || active_refs(net, &g, &dom, &g.suppressors[v])
-                != active_refs(base_net, &bg, &base_dom, &bg.suppressors[bv])
-        {
-            return false;
+        if dom[v].len() > 1 {
+            let (pi, _) = g.vars[v];
+            let (bpi, _) = bg.vars[v];
+            if net.procs[pi] != base_net.procs[bpi]
+                || g.network[v] != bg.network[v]
+                || g.redistributed[v] != bg.redistributed[v]
+                || seed_entries(net, &g, v) != seed_entries(base_net, &bg, v)
+                || g.has_aggregate[v] != bg.has_aggregate[v]
+                || outlinks(net, &g, v) != outlinks(base_net, &bg, v)
+            {
+                return false;
+            }
         }
     }
     true
@@ -3220,4 +3303,443 @@ pub fn install_candidates(
             .push(cand);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::bgp::lists::{CommunityLine, CommunityList, CommunityTerm};
+    use crate::bgp::policy::{Clause, MatchTerm, NextHopSet, PolicyBody, RoutePolicy, SetAction};
+    use crate::bgp::process::Neighbor;
+    use crate::bgp::propagate::{Observed, Resolution, Seed};
+    use crate::bgp::session::{Session, SessionEnd};
+    use crate::bgp::{AdminValue, AsPath, Asn, Community, DEFAULT_VRF, Peer, RouteDistinguisher};
+
+    struct FlatIgp;
+
+    impl IgpView for FlatIgp {
+        fn resolve(&self, _: &str, _: &str, _: IpAddr) -> Resolution {
+            Resolution::Resolved { cost: 1 }
+        }
+
+        fn has_route(&self, _: &str, _: &str, _: Prefix) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr::new(a, b, c, d)
+    }
+
+    fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(v4(a, b, c, d))
+    }
+
+    #[test]
+    fn multi_path_observed_does_not_prune_valid_tied_outcome() {
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let shared_nh = ip4(198, 51, 100, 1);
+        let alt_nh = ip4(198, 51, 100, 2);
+        let comm: Community = "65001:1".parse().unwrap();
+
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65000),
+            v4(10, 0, 0, 1),
+        );
+        r1.options.always_compare_med = true;
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 1),
+            Neighbor::new(ip4(192, 0, 2, 1), Asn(65001)),
+        );
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 2),
+            Neighbor::new(ip4(192, 0, 2, 2), Asn(65001)),
+        );
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 3),
+            Neighbor::new(ip4(192, 0, 2, 3), Asn(65001)),
+        );
+
+        let mut r2 = BgpProcess::new(
+            "r2",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65001),
+            v4(10, 0, 0, 2),
+        );
+        r2.neighbors.insert(
+            ip4(192, 0, 2, 10),
+            Neighbor::new(ip4(192, 0, 2, 10), Asn(65002)),
+        );
+        r2.neighbors.insert(
+            ip4(192, 0, 2, 11),
+            Neighbor::new(ip4(192, 0, 2, 11), Asn(65002)),
+        );
+        let mut to_r1 = Neighbor::new(ip4(192, 0, 2, 4), Asn(65000));
+        to_r1.export_policy = Some("ONLY_TAGGED".to_string());
+        r2.neighbors.insert(ip4(192, 0, 2, 4), to_r1);
+        r2.policy.community_lists.insert(
+            "TAGGED".to_string(),
+            CommunityList::new(vec![CommunityLine {
+                seq: 10,
+                permit: true,
+                term: CommunityTerm::All(vec![comm]),
+            }]),
+        );
+        let mut clause = Clause::new(10, true);
+        clause.matches.push(MatchTerm::CommunityList {
+            names: vec!["TAGGED".to_string()],
+            every: false,
+        });
+        clause
+            .sets
+            .push(SetAction::NextHop(NextHopSet::Address(shared_nh)));
+        r2.policy.policies.insert(
+            "ONLY_TAGGED".to_string(),
+            RoutePolicy {
+                name: "ONLY_TAGGED".to_string(),
+                body: PolicyBody::RouteMap(vec![clause]),
+                spans: Vec::new(),
+            },
+        );
+
+        let seed_a = Seed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 1),
+            key,
+            path: BgpPath::new(
+                Peer {
+                    address: Some(ip4(192, 0, 2, 1)),
+                    router_id: Some(v4(192, 0, 2, 1)),
+                    asn: Asn(65001),
+                    kind: SessionKind::Ebgp,
+                },
+                Some(shared_nh),
+                AsPath::sequence(&[65001, 65002]),
+            ),
+            received: false,
+        };
+        let seed_b = Seed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 2),
+            key,
+            path: BgpPath::new(
+                Peer {
+                    address: Some(ip4(192, 0, 2, 2)),
+                    router_id: Some(v4(192, 0, 2, 2)),
+                    asn: Asn(65001),
+                    kind: SessionKind::Ebgp,
+                },
+                Some(alt_nh),
+                AsPath::sequence(&[65001, 65002]),
+            ),
+            received: false,
+        };
+        let mut s1_path = BgpPath::new(
+            Peer {
+                address: Some(ip4(192, 0, 2, 10)),
+                router_id: Some(v4(192, 0, 2, 10)),
+                asn: Asn(65002),
+                kind: SessionKind::Ebgp,
+            },
+            Some(ip4(198, 51, 100, 10)),
+            AsPath::sequence(&[65002]),
+        );
+        s1_path.communities.insert(comm);
+        let seed_r2_1 = Seed {
+            device: "r2".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 10),
+            key,
+            path: s1_path,
+            received: false,
+        };
+        let seed_r2_2 = Seed {
+            device: "r2".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 11),
+            key,
+            path: BgpPath::new(
+                Peer {
+                    address: Some(ip4(192, 0, 2, 11)),
+                    router_id: Some(v4(192, 0, 2, 11)),
+                    asn: Asn(65002),
+                    kind: SessionKind::Ebgp,
+                },
+                Some(ip4(198, 51, 100, 11)),
+                AsPath::sequence(&[65002]),
+            ),
+            received: false,
+        };
+
+        let input = BgpInput {
+            processes: vec![r1, r2],
+            sessions: vec![Session {
+                a: SessionEnd {
+                    device: "r2".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    neighbor: ip4(192, 0, 2, 4),
+                },
+                b: SessionEnd {
+                    device: "r1".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    neighbor: ip4(192, 0, 2, 3),
+                },
+            }],
+            seeds: vec![seed_a, seed_b, seed_r2_1, seed_r2_2],
+            igp_routes: Vec::new(),
+            observed: vec![Observed {
+                device: "r1".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                key,
+                peers: BTreeSet::new(),
+                next_hops: BTreeSet::from([shared_nh]),
+            }],
+        };
+
+        let res = compute(&input, &FlatIgp).unwrap();
+        let Convergence::MultipleStableOutcomes { outcomes } = &res.groups[0].convergence else {
+            panic!(
+                "expected multiple outcomes, got {:?}",
+                res.groups[0].convergence
+            );
+        };
+        let r1_at = RouteAt {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            key,
+        };
+        let has_alt = outcomes.iter().any(|o| {
+            matches!(
+                o.routes.get(&r1_at),
+                Some(RouteState::Selected(sel)) if sel.best.next_hop == Some(alt_nh)
+            )
+        });
+        assert!(has_alt, "expected outcome with alt next hop: {outcomes:?}");
+    }
+
+    #[test]
+    fn domains_propagates_decision_level_unknown_to_downstream() {
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65000),
+            v4(10, 0, 0, 1),
+        );
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 1),
+            Neighbor::new(ip4(192, 0, 2, 1), Asn(65000)),
+        );
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 2),
+            Neighbor::new(ip4(192, 0, 2, 2), Asn(65000)),
+        );
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 10),
+            Neighbor::new(ip4(192, 0, 2, 10), Asn(65001)),
+        );
+
+        let mut r2 = BgpProcess::new(
+            "r2",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65001),
+            v4(10, 0, 0, 2),
+        );
+        r2.neighbors.insert(
+            ip4(192, 0, 2, 9),
+            Neighbor::new(ip4(192, 0, 2, 9), Asn(65000)),
+        );
+
+        let s1 = Seed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 1),
+            key,
+            path: BgpPath::new(
+                Peer {
+                    address: Some(ip4(192, 0, 2, 1)),
+                    router_id: None,
+                    asn: Asn(65000),
+                    kind: SessionKind::Ibgp,
+                },
+                Some(ip4(198, 51, 100, 1)),
+                AsPath::sequence(&[65099]),
+            ),
+            received: false,
+        };
+        let s2 = Seed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 2),
+            key,
+            path: BgpPath::new(
+                Peer {
+                    address: Some(ip4(192, 0, 2, 2)),
+                    router_id: Some(v4(192, 0, 2, 2)),
+                    asn: Asn(65000),
+                    kind: SessionKind::Ibgp,
+                },
+                Some(ip4(198, 51, 100, 2)),
+                AsPath::sequence(&[65099]),
+            ),
+            received: false,
+        };
+
+        let input = BgpInput {
+            processes: vec![r1, r2],
+            sessions: vec![Session {
+                a: SessionEnd {
+                    device: "r1".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    neighbor: ip4(192, 0, 2, 10),
+                },
+                b: SessionEnd {
+                    device: "r2".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    neighbor: ip4(192, 0, 2, 9),
+                },
+            }],
+            seeds: vec![s1, s2],
+            ..BgpInput::default()
+        };
+        let igp = FlatIgp;
+        let net = Net::new(&input, &igp).unwrap();
+        let keys = BTreeSet::from([key]);
+        let g = Group::new(&net, &keys);
+        let dom = domains(&g, &readers_graph(&g));
+        let p1 = net.procs.iter().position(|p| p.device == "r1").unwrap();
+        let p2 = net.procs.iter().position(|p| p.device == "r2").unwrap();
+        let v1 = g.index[&(p1, key)];
+        let v2 = g.index[&(p2, key)];
+        assert!(dom[v1].iter().any(|b| matches!(b, BestPath::Unknown(_))));
+        assert!(dom[v2].iter().any(|b| matches!(b, BestPath::Unknown(_))));
+    }
+
+    #[test]
+    fn same_group_inputs_detects_observed_evpn_rt_and_inactive_var_changes() {
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65000),
+            v4(10, 0, 0, 1),
+        );
+        r1.neighbors.insert(
+            ip4(192, 0, 2, 1),
+            Neighbor::new(ip4(192, 0, 2, 1), Asn(65001)),
+        );
+        let seed = Seed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: ip4(192, 0, 2, 1),
+            key,
+            path: BgpPath::new(
+                Peer {
+                    address: Some(ip4(192, 0, 2, 1)),
+                    router_id: Some(v4(192, 0, 2, 1)),
+                    asn: Asn(65001),
+                    kind: SessionKind::Ebgp,
+                },
+                Some(ip4(192, 0, 2, 1)),
+                AsPath::sequence(&[65001]),
+            ),
+            received: false,
+        };
+        let base_input = BgpInput {
+            processes: vec![r1],
+            seeds: vec![seed],
+            ..BgpInput::default()
+        };
+        let igp = FlatIgp;
+        let base_net = Net::new(&base_input, &igp).unwrap();
+        let keys = BTreeSet::from([key]);
+        assert!(same_group_inputs(&base_net, &keys, &base_net));
+
+        // The scenario changes the observed entry of an active variable.
+        let mut with_obs = base_input.clone();
+        with_obs.observed.push(Observed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            key,
+            peers: BTreeSet::new(),
+            next_hops: BTreeSet::from([ip4(192, 0, 2, 1)]),
+        });
+        let obs_net = Net::new(&with_obs, &igp).unwrap();
+        assert!(!same_group_inputs(&obs_net, &keys, &base_net));
+
+        // The scenario adds an inactive unicast variable to the group.
+        let mut with_extra = base_input.clone();
+        let mut r2 = BgpProcess::new(
+            "r2",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65002),
+            v4(10, 0, 0, 2),
+        );
+        r2.neighbors.insert(
+            ip4(192, 0, 2, 20),
+            Neighbor::new(ip4(192, 0, 2, 20), Asn(65003)),
+        );
+        with_extra.processes.push(r2);
+        let extra_net = Net::new(&with_extra, &igp).unwrap();
+        assert!(!same_group_inputs(&extra_net, &keys, &base_net));
+
+        // The scenario changes the EVPN route targets of the net.
+        let rt_a: AdminValue = "65100:10".parse().unwrap();
+        let rt_b: AdminValue = "65100:20".parse().unwrap();
+        let rd = RouteDistinguisher("10.0.0.1:100".parse().unwrap());
+        let evpn_key = RouteKey::evpn_ip_prefix(rd, key.prefix);
+        let evpn_keys = BTreeSet::from([evpn_key, key]);
+
+        let def = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Nxos),
+            Asn(65100),
+            v4(10, 0, 0, 1),
+        );
+        let mut vrf_a =
+            BgpProcess::new("r1", "A", Some(Platform::Nxos), Asn(65100), v4(10, 0, 0, 1));
+        vrf_a.targets.rd = Some(rd);
+        vrf_a.targets.advertise_evpn = true;
+        vrf_a.targets.evpn_export = BTreeSet::from([rt_a]);
+        vrf_a.targets.evpn_next_hop = Some(ip4(10, 0, 0, 1));
+        let mut vrf_b =
+            BgpProcess::new("r1", "B", Some(Platform::Nxos), Asn(65100), v4(10, 0, 0, 1));
+        vrf_b.targets.evpn_import = BTreeSet::from([rt_b]);
+        vrf_b.targets.evpn_next_hop = Some(ip4(10, 0, 0, 1));
+        let evpn_base = BgpInput {
+            processes: vec![def, vrf_a, vrf_b],
+            ..BgpInput::default()
+        };
+        let mut evpn_changed = evpn_base.clone();
+        let mut add_rt = Clause::new(10, true);
+        add_rt.sets.push(SetAction::RouteTargetAdd(vec![rt_b]));
+        evpn_changed.processes[0].policy.policies.insert(
+            "ADD_RT".to_string(),
+            RoutePolicy {
+                name: "ADD_RT".to_string(),
+                body: PolicyBody::RouteMap(vec![add_rt]),
+                spans: Vec::new(),
+            },
+        );
+        let evpn_base_net = Net::new(&evpn_base, &igp).unwrap();
+        let evpn_changed_net = Net::new(&evpn_changed, &igp).unwrap();
+        assert!(!same_group_inputs(
+            &evpn_changed_net,
+            &evpn_keys,
+            &evpn_base_net
+        ));
+    }
 }

@@ -114,11 +114,11 @@ pub struct OverlaySelect {
     /// of the local links to which it pins its packets; an empty set keeps
     /// each tunnel.
     pub steering: Vec<Rule<BTreeSet<String>>>,
-    /// The names of the steering rules with Mandatory steering. The
+    /// The indexes of the steering rules with Mandatory steering. The
     /// packets of such a rule with no tunnel up on its links are dropped;
     /// the packets of another rule with no tunnel up on its links are
     /// unknown.
-    pub mandatory: BTreeSet<String>,
+    pub mandatory: BTreeSet<usize>,
 }
 
 impl OverlaySelect {
@@ -131,7 +131,7 @@ impl OverlaySelect {
         set: PacketSet,
         links: &BTreeSet<String>,
         mandatory: bool,
-        rule: Option<&str>,
+        rule: Option<(usize, &str)>,
         spans: &[SourceSpan],
         ctx: &Context,
         state: &FlowState,
@@ -144,8 +144,14 @@ impl OverlaySelect {
             .filter(|t| !pinned || links.contains(&t.link))
             .collect();
         let by = match rule {
-            Some(r) => format!("steering rule {r}"),
+            Some((_, r)) => format!("steering rule {r}"),
             None => "no steering rule".to_string(),
+        };
+        let alt_key = match rule {
+            Some((idx, r)) if self.steering.iter().filter(|x| x.name == r).count() > 1 => {
+                format!("{}, steering rule {r}#{idx}", self.far)
+            }
+            _ => format!("{}, {by}", self.far),
         };
         let attach = |mut b: Branch| -> Branch {
             b.spans.extend(spans.iter().cloned());
@@ -219,7 +225,7 @@ impl OverlaySelect {
                             .with_alternative(Alternative {
                                 kind: AlternativeKind::Candidate,
                                 choice: self.meta.id.clone(),
-                                key: format!("{}, {by}", self.far),
+                                key: alt_key.clone(),
                                 index: u32::try_from(i).expect("too many tunnels"),
                                 count,
                                 label: t.label(),
@@ -295,11 +301,15 @@ impl NetFunction for OverlaySelect {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let rules: Vec<Rule<(BTreeSet<String>, bool)>> = self
             .steering
             .iter()
-            .map(|r| {
-                let mandatory = self.mandatory.contains(&r.name);
+            .enumerate()
+            .map(|(idx, r)| {
+                let mandatory = self.mandatory.contains(&idx);
                 Rule {
                     name: r.name.clone(),
                     body: match &r.body {
@@ -322,7 +332,7 @@ impl NetFunction for OverlaySelect {
                     decided_by,
                 } => {
                     let rule = match decided_by.first() {
-                        Some(RuleRef::Rule(i)) => Some(self.steering[*i].name.as_str()),
+                        Some(RuleRef::Rule(i)) => Some((*i, self.steering[*i].name.as_str())),
                         _ => None,
                     };
                     let spans = crate::rules::spans_of(&self.steering, &decided_by);
@@ -430,6 +440,9 @@ impl NetFunction for VcmpEncap {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let Some(vrf) = ctx.vrf.known() else {
             return vec![self.meta.unknown(
                 input.clone(),
@@ -546,6 +559,9 @@ impl NetFunction for VcmpDecap {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let vcmp = input.vcmp();
         let plain = input.difference(&vcmp);
         let mut out = Vec::new();

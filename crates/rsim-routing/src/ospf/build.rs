@@ -1171,6 +1171,7 @@ impl<'a> Builder<'a> {
             .cfg
             .interfaces
             .iter()
+            .filter(|f| f.up)
             .flat_map(|f| f.address.into_iter().chain(f.secondaries.iter().copied()))
             .filter(|(a, len)| family_ok(version, *a) && *len <= max_len(*a))
             .flat_map(|(a, len)| [Prefix::new(a, len), Prefix::host(a)])
@@ -1606,7 +1607,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let originated: BTreeSet<(usize, Prefix)> = self
+        let mut originated: BTreeSet<(usize, Prefix)> = self
             .as_store
             .iter()
             .flat_map(|(as_id, store)| {
@@ -1777,9 +1778,11 @@ impl<'a> Builder<'a> {
                 let store = Arc::make_mut(self.as_store.entry(as_id).or_default());
                 for l in lsas {
                     let prefix = prefix_of(&l.body);
-                    if !add_prefix_lsa(store, &mut self.v3_lsid, as_id, version, l)
-                        && let Some(prefix) = prefix
-                    {
+                    if add_prefix_lsa(store, &mut self.v3_lsid, as_id, version, l) {
+                        if let Some(prefix) = prefix {
+                            originated.insert((as_id, prefix));
+                        }
+                    } else if let Some(prefix) = prefix {
                         lost.push(prefix);
                     }
                 }
@@ -2283,6 +2286,7 @@ impl<'a> Builder<'a> {
             gap_areas.push(b);
             let mut lsas: Vec<Lsa> = routes
                 .iter()
+                .filter(|(prefix, _)| !(kind == AreaType::Stub && prefix.len() == 0))
                 .map(|(prefix, c)| self.summary(pi, b, *prefix, *c, span.clone()))
                 .collect();
             if kind == AreaType::Normal {
@@ -2479,4 +2483,443 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     b.translate_nssa();
     b.originate_summaries();
     b.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ospf::config::Redistribute;
+
+    fn v4(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    fn iface(
+        name: &str,
+        area: AreaId,
+        addr: &str,
+        len: u8,
+        network: NetworkType,
+        passive: bool,
+        up: bool,
+    ) -> OspfInterface {
+        OspfInterface {
+            name: name.to_string(),
+            area,
+            address: Some((IpAddr::V4(v4(addr)), len)),
+            secondaries: Vec::new(),
+            cost: Some(10),
+            bandwidth_kbps: None,
+            network,
+            passive,
+            priority: 1,
+            up,
+            span: SourceSpan::line("cfg", 1),
+        }
+    }
+
+    fn make_proc(
+        rid: &str,
+        areas: BTreeMap<AreaId, Area>,
+        interfaces: Vec<OspfInterface>,
+    ) -> Process {
+        Process {
+            version: Version::V2,
+            vrf: "default".to_string(),
+            process: "1".to_string(),
+            router_id: Some(v4(rid)),
+            reference_bandwidth_mbps: None,
+            areas,
+            interfaces,
+            redistribute: Vec::new(),
+            default_originate: None,
+            passive_default: false,
+            unhandled: Vec::new(),
+            span: SourceSpan::line("cfg", 1),
+        }
+    }
+
+    fn area_cfg(kind: AreaType, default_cost: Option<u32>) -> Area {
+        Area {
+            kind,
+            no_summary: false,
+            default_cost,
+            span: SourceSpan::line("cfg", 1),
+        }
+    }
+
+    fn key(dev: &str) -> ProcessKey {
+        (
+            dev.to_string(),
+            "default".to_string(),
+            Version::V2,
+            "1".to_string(),
+        )
+    }
+
+    #[test]
+    fn inter_area_summaries_does_not_duplicate_stub_default_lsa() {
+        let area0 = BACKBONE;
+        let area1 = v4("0.0.0.1");
+        let area2 = v4("0.0.0.2");
+
+        let r_src = make_proc(
+            "10.0.0.1",
+            BTreeMap::new(),
+            vec![
+                iface(
+                    "eth0",
+                    area2,
+                    "192.0.2.1",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+                iface(
+                    "eth1",
+                    area2,
+                    "0.0.0.0",
+                    0,
+                    NetworkType::Broadcast,
+                    true,
+                    true,
+                ),
+            ],
+        );
+        let abr2 = make_proc(
+            "10.0.0.2",
+            BTreeMap::new(),
+            vec![
+                iface(
+                    "eth0",
+                    area2,
+                    "192.0.2.2",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+                iface(
+                    "eth1",
+                    area0,
+                    "192.0.2.5",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+            ],
+        );
+        let abr1 = make_proc(
+            "10.0.0.3",
+            BTreeMap::from([(area1, area_cfg(AreaType::Stub, Some(15)))]),
+            vec![
+                iface(
+                    "eth0",
+                    area0,
+                    "192.0.2.6",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+                iface(
+                    "eth1",
+                    area1,
+                    "192.0.2.9",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+            ],
+        );
+        let r_stub = make_proc(
+            "10.0.0.4",
+            BTreeMap::from([(area1, area_cfg(AreaType::Stub, None))]),
+            vec![iface(
+                "eth0",
+                area1,
+                "192.0.2.10",
+                30,
+                NetworkType::PointToPoint,
+                false,
+                true,
+            )],
+        );
+
+        let routers = BTreeMap::from([
+            (
+                "r_src".to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![r_src],
+                    },
+                    Platform::Iosxe,
+                ),
+            ),
+            (
+                "abr2".to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![abr2],
+                    },
+                    Platform::Iosxe,
+                ),
+            ),
+            (
+                "abr1".to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![abr1],
+                    },
+                    Platform::Iosxe,
+                ),
+            ),
+            (
+                "r_stub".to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![r_stub],
+                    },
+                    Platform::Iosxe,
+                ),
+            ),
+        ]);
+
+        let built = build(&routers);
+        assert!(
+            built
+                .notes
+                .iter()
+                .all(|(_, n)| n.kind != "ospf-lsid-collision"),
+            "{:?}",
+            built.notes
+        );
+        let stub_db = &built.databases[&key("r_stub")];
+        let defaults: Vec<&Lsa> = stub_db
+            .iter_lsas()
+            .filter(|l| {
+                l.lsa_type == LsaType::Summary
+                    && l.area == Some(area1)
+                    && matches!(l.body, Body::Summary { prefix, .. } if prefix.len() == 0)
+            })
+            .collect();
+        assert_eq!(defaults.len(), 1);
+        assert!(matches!(defaults[0].body, Body::Summary { metric: 15, .. }));
+    }
+
+    #[test]
+    fn translate_nssa_updates_originated_across_two_nssas_on_same_abr() {
+        let area0 = BACKBONE;
+        let area1 = v4("0.0.0.1");
+        let area2 = v4("0.0.0.2");
+        let ext_pfx: Prefix = "203.0.113.0/24".parse().unwrap();
+
+        let abr = make_proc(
+            "10.0.0.1",
+            BTreeMap::from([
+                (area1, area_cfg(AreaType::Nssa, None)),
+                (area2, area_cfg(AreaType::Nssa, None)),
+            ]),
+            vec![
+                iface(
+                    "eth2",
+                    area0,
+                    "192.0.2.9",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+                iface(
+                    "eth0",
+                    area1,
+                    "192.0.2.1",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+                iface(
+                    "eth1",
+                    area2,
+                    "192.0.2.5",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+            ],
+        );
+        let bb = make_proc(
+            "10.0.0.4",
+            BTreeMap::new(),
+            vec![iface(
+                "eth0",
+                area0,
+                "192.0.2.10",
+                30,
+                NetworkType::PointToPoint,
+                false,
+                true,
+            )],
+        );
+        let mut asbr1 = make_proc(
+            "10.0.0.2",
+            BTreeMap::from([(area1, area_cfg(AreaType::Nssa, None))]),
+            vec![iface(
+                "eth0",
+                area1,
+                "192.0.2.2",
+                30,
+                NetworkType::PointToPoint,
+                false,
+                true,
+            )],
+        );
+        asbr1.redistribute.push(Redistribute {
+            source: Source::Connected,
+            metric: Some(20),
+            metric_type: Some(2),
+            route_map: None,
+            span: SourceSpan::line("cfg", 1),
+        });
+        let mut asbr2 = make_proc(
+            "10.0.0.3",
+            BTreeMap::from([(area2, area_cfg(AreaType::Nssa, None))]),
+            vec![iface(
+                "eth0",
+                area2,
+                "192.0.2.6",
+                30,
+                NetworkType::PointToPoint,
+                false,
+                true,
+            )],
+        );
+        asbr2.redistribute.push(Redistribute {
+            source: Source::Connected,
+            metric: Some(20),
+            metric_type: Some(2),
+            route_map: None,
+            span: SourceSpan::line("cfg", 1),
+        });
+
+        let mut in1 = RouterInput::new(
+            RouterConfig {
+                processes: vec![asbr1],
+            },
+            Platform::Iosxe,
+        );
+        in1.connected.insert("default".to_string(), vec![ext_pfx]);
+        let mut in2 = RouterInput::new(
+            RouterConfig {
+                processes: vec![asbr2],
+            },
+            Platform::Iosxe,
+        );
+        in2.connected.insert("default".to_string(), vec![ext_pfx]);
+
+        let routers = BTreeMap::from([
+            (
+                "abr".to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![abr],
+                    },
+                    Platform::Iosxe,
+                ),
+            ),
+            (
+                "bb".to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![bb],
+                    },
+                    Platform::Iosxe,
+                ),
+            ),
+            ("asbr1".to_string(), in1),
+            ("asbr2".to_string(), in2),
+        ]);
+
+        let built = build(&routers);
+        assert!(
+            built
+                .notes
+                .iter()
+                .all(|(_, n)| n.kind != "ospf-lsid-collision"),
+            "{:?}",
+            built.notes
+        );
+        let abr_db = &built.databases[&key("abr")];
+        let ext_lsas: Vec<&Lsa> = abr_db
+            .iter_lsas()
+            .filter(|l| {
+                l.lsa_type == LsaType::External
+                    && matches!(l.body, Body::External { prefix, .. } if prefix == ext_pfx)
+            })
+            .collect();
+        assert_eq!(ext_lsas.len(), 1);
+        assert!(
+            abr_db
+                .own_gaps
+                .iter()
+                .chain(abr_db.gaps.iter())
+                .any(|g| matches!(&g.reach, GapReach::Prefixes(ps) if ps.contains(&ext_pfx)))
+        );
+    }
+
+    #[test]
+    fn externals_does_not_exclude_subnet_of_admin_down_ospf_interface() {
+        let pfx: Prefix = "198.51.100.0/24".parse().unwrap();
+        let mut r1 = make_proc(
+            "10.0.0.1",
+            BTreeMap::new(),
+            vec![
+                iface(
+                    "eth0",
+                    BACKBONE,
+                    "192.0.2.1",
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                ),
+                iface(
+                    "eth1",
+                    BACKBONE,
+                    "198.51.100.1",
+                    24,
+                    NetworkType::Broadcast,
+                    true,
+                    false,
+                ),
+            ],
+        );
+        r1.redistribute.push(Redistribute {
+            source: Source::Static,
+            metric: Some(20),
+            metric_type: Some(2),
+            route_map: None,
+            span: SourceSpan::line("cfg", 1),
+        });
+        let mut in1 = RouterInput::new(
+            RouterConfig {
+                processes: vec![r1],
+            },
+            Platform::Iosxe,
+        );
+        in1.statics.insert("default".to_string(), vec![pfx]);
+
+        let routers = BTreeMap::from([("r1".to_string(), in1)]);
+        let built = build(&routers);
+        let db = &built.databases[&key("r1")];
+        assert!(db.iter_lsas().any(|l| {
+            l.lsa_type == LsaType::External
+                && matches!(l.body, Body::External { prefix, .. } if prefix == pfx)
+        }));
+    }
 }

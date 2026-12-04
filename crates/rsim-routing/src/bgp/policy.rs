@@ -372,7 +372,7 @@ impl<'a> Run<'a> {
             MatchTerm::LocalPref(cmp, v) => {
                 Some(cmp.holds(path.local_pref.unwrap_or(self.ctx.default_local_pref), *v))
             }
-            MatchTerm::Med(cmp, v) => Some(path.med.is_some_and(|m| cmp.holds(m, *v))),
+            MatchTerm::Med(cmp, v) => Some(cmp.holds(path.med.unwrap_or(0), *v)),
             MatchTerm::Origin(o) => Some(path.origin == *o),
             MatchTerm::AsPathLength(cmp, v) => Some(cmp.holds(path.as_path.len(), *v)),
             MatchTerm::Unhandled(_) => None,
@@ -594,7 +594,10 @@ impl<'a> Run<'a> {
                     self.applied.pop();
                     match flow {
                         Flow::Next => {}
-                        Flow::Done => *passed = true,
+                        Flow::Done => {
+                            *passed = true;
+                            return Ok(Flow::Done);
+                        }
                         Flow::Drop => return Ok(Flow::Drop),
                     }
                 }
@@ -969,5 +972,102 @@ impl RoutingStage for PolicyStage<'_> {
             &input.1,
             profile.as_ref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::bgp::{AsPath, Peer};
+
+    fn test_path() -> BgpPath {
+        let addr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        BgpPath::new(
+            Peer {
+                address: Some(addr),
+                router_id: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                asn: Asn(64500),
+                kind: SessionKind::Ebgp,
+            },
+            Some(addr),
+            AsPath::sequence(&[64500]),
+        )
+    }
+
+    fn test_ctx(set: &PolicySet) -> PolicyContext<'_> {
+        PolicyContext {
+            set,
+            direction: Direction::Import,
+            local_address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+            peer_address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            default_local_pref: 100,
+            match_reads: MatchReads::Output,
+        }
+    }
+
+    #[test]
+    fn rpl_done_in_applied_policy_ends_caller_hierarchy() {
+        let mut set = PolicySet::default();
+        set.policies.insert(
+            "INNER".to_string(),
+            RoutePolicy {
+                name: "INNER".to_string(),
+                body: PolicyBody::Rpl(vec![
+                    Statement::Set(SetAction::Weight(10)),
+                    Statement::Done,
+                    Statement::Set(SetAction::Weight(20)),
+                ]),
+                spans: Vec::new(),
+            },
+        );
+        set.policies.insert(
+            "MIDDLE".to_string(),
+            RoutePolicy {
+                name: "MIDDLE".to_string(),
+                body: PolicyBody::Rpl(vec![
+                    Statement::Apply("INNER".to_string()),
+                    Statement::Set(SetAction::Med(MedSet::Value(50))),
+                ]),
+                spans: Vec::new(),
+            },
+        );
+        let outer = RoutePolicy {
+            name: "OUTER".to_string(),
+            body: PolicyBody::Rpl(vec![
+                Statement::Apply("MIDDLE".to_string()),
+                Statement::Drop,
+            ]),
+            spans: Vec::new(),
+        };
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let res = evaluate(&outer, &key, &test_path(), &test_ctx(&set));
+        let PolicyResult::Permit(out) = res else {
+            panic!("expected permit, got {res:?}");
+        };
+        assert_eq!(out.weight, 10);
+        assert_eq!(out.med, None);
+    }
+
+    #[test]
+    fn match_med_treats_missing_med_as_zero() {
+        let set = PolicySet::default();
+        let mut c = Clause::new(10, true);
+        c.matches.push(MatchTerm::Med(Cmp::Eq, 0));
+        let rm = RoutePolicy {
+            name: "MED0".to_string(),
+            body: PolicyBody::RouteMap(vec![c]),
+            spans: Vec::new(),
+        };
+        let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
+        let mut p = test_path();
+        p.med = None;
+        assert!(matches!(
+            evaluate(&rm, &key, &p, &test_ctx(&set)),
+            PolicyResult::Permit(_)
+        ));
+        p.med = Some(5);
+        assert_eq!(evaluate(&rm, &key, &p, &test_ctx(&set)), PolicyResult::Deny);
     }
 }

@@ -39,13 +39,17 @@ impl NetFunction for QosNotEvaluated {
         Vec::new()
     }
     fn qos_writes(&self) -> Vec<HeaderField> {
-        vec![HeaderField::Dscp, HeaderField::Ecn]
+        HeaderField::QOS.to_vec()
     }
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
     fn provides(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::TrafficClass, ContextAttr::Queue]
+        vec![
+            ContextAttr::TrafficClass,
+            ContextAttr::DropPrecedence,
+            ContextAttr::Queue,
+        ]
     }
     fn reads(&self) -> Vec<Dependency> {
         vec![Dependency::Object(self.stanza.clone())]
@@ -54,13 +58,20 @@ impl NetFunction for QosNotEvaluated {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let rewrite = Rewrite {
             dscp: Some(FieldValue::Unknown),
             ecn: Some(FieldValue::Unknown),
+            l2_priority: Some(FieldValue::Unknown),
+            inner_l2_priority: Some(FieldValue::Unknown),
+            mpls_tc: Some(FieldValue::Unknown),
             ..Rewrite::default()
         };
         let mut ctx = ctx.clone();
         ctx.traffic_class = Attr::Unknown;
+        ctx.drop_precedence = Attr::Unknown;
         ctx.queue = Attr::Unknown;
         let mut out = Vec::new();
         push_nonempty(

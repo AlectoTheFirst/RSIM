@@ -113,15 +113,30 @@ pub struct VxlanEncap {
 
 impl VxlanEncap {
     fn segment(&self, ctx: &Context) -> Option<Segment> {
-        if self
+        let has_bd = self
             .vnis
             .keys()
-            .any(|s| matches!(s, Segment::BridgeDomain(_)))
-            && let Some(b) = ctx.bridge_domain.known()
-        {
+            .any(|s| matches!(s, Segment::BridgeDomain(_)));
+        let has_vrf = self.vnis.keys().any(|s| matches!(s, Segment::Vrf(_)));
+        if let Some(b) = ctx.bridge_domain.known() {
+            let seg = Segment::BridgeDomain(b.clone());
+            if self.vnis.contains_key(&seg) || !has_vrf {
+                return Some(seg);
+            }
+        }
+        if let Some(v) = ctx.vrf.known() {
+            let seg = Segment::Vrf(v.clone());
+            if self.vnis.contains_key(&seg) || !has_bd {
+                return Some(seg);
+            }
+        }
+        if has_bd && let Some(b) = ctx.bridge_domain.known() {
             return Some(Segment::BridgeDomain(b.clone()));
         }
-        ctx.vrf.known().map(|v| Segment::Vrf(v.clone()))
+        if has_vrf && let Some(v) = ctx.vrf.known() {
+            return Some(Segment::Vrf(v.clone()));
+        }
+        None
     }
 }
 
@@ -134,6 +149,13 @@ impl NetFunction for VxlanEncap {
         let mut v = Vec::new();
         if !self.vnis.is_empty() && self.vnis.keys().all(|s| matches!(s, Segment::Vrf(_))) {
             v.push(ContextAttr::Vrf);
+        } else if !self.vnis.is_empty()
+            && self
+                .vnis
+                .keys()
+                .all(|s| matches!(s, Segment::BridgeDomain(_)))
+        {
+            v.push(ContextAttr::BridgeDomain);
         }
         if self.peer == TunnelPeer::NextHop {
             v.push(ContextAttr::NextHop);
@@ -160,6 +182,9 @@ impl NetFunction for VxlanEncap {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let peer = match (&self.peer, &ctx.next_hop) {
             (TunnelPeer::Fixed(p), _) => *p,
             (TunnelPeer::NextHop, Attr::Known(NextHop::Gateway(g))) => *g,
@@ -324,6 +349,9 @@ impl NetFunction for VxlanDecap {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let vxlan = input.vxlan();
         let non_vxlan = input.difference(&vxlan);
         let mut out = Vec::new();

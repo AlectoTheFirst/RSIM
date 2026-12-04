@@ -73,6 +73,9 @@ impl NetFunction for Ingress {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let c = ctx.enter_device(self.meta.device.clone(), self.interface.clone());
         vec![self.meta.forward(
             input.clone(),
@@ -117,6 +120,9 @@ impl NetFunction for VrfSelection {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let Some(iface) = ctx.ingress_interface.known() else {
             return vec![self.meta.unknown(
                 input.clone(),
@@ -198,6 +204,9 @@ impl NetFunction for ZoneLookup {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let iface = match self.role {
             ZoneRole::Source => &ctx.ingress_interface,
             ZoneRole::Destination => &ctx.egress_interface,
@@ -245,17 +254,13 @@ impl NetFunction for ZoneLookup {
                     ctx,
                     state,
                 )],
-                UnzonedInterface::Unknown => {
-                    *slot = Attr::Unknown;
-                    vec![self.meta.forward(
-                        input.clone(),
-                        &self.next,
-                        ReasonCode::Classified,
-                        "interface not known, zone not known",
-                        c,
-                        state,
-                    )]
-                }
+                UnzonedInterface::Unknown => vec![self.meta.unknown(
+                    input.clone(),
+                    ReasonCode::UnknownAttribute,
+                    "interface not known, unzoned interfaces are unknown",
+                    ctx,
+                    state,
+                )],
             },
         }
     }
@@ -590,6 +595,9 @@ impl NetFunction for LocalInput {
         vec![self.next.clone()]
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let mut c = ctx.clone();
         let detail = match &self.zone {
             Some(z) => {

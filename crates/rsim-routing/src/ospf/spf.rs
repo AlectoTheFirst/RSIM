@@ -460,10 +460,15 @@ fn p2p_hops(
                     .get(&(area, root))
                     .map(|r| r.links.as_slice())
                     .unwrap_or_default();
-                if let Some(stub) = root_links.iter().find(|s| {
-                    s.kind == LinkKind::Stub
-                        && v2_prefix(s.id, s.data).is_some_and(|p| p.contains(IpAddr::V4(own)))
-                }) && let Some(p) = v2_prefix(stub.id, stub.data)
+                if let Some(p) = root_links
+                    .iter()
+                    .filter(|s| s.kind == LinkKind::Stub)
+                    .filter_map(|s| v2_prefix(s.id, s.data))
+                    .filter(|p| {
+                        p.contains(IpAddr::V4(own))
+                            && addrs.iter().any(|a| p.contains(IpAddr::V4(*a)))
+                    })
+                    .max_by_key(|p| (p.len(), *p))
                 {
                     let paired: Vec<Ipv4Addr> = addrs
                         .iter()
@@ -1467,23 +1472,32 @@ fn externals(
         }
     }
     for (prefix, entries) in best_by_prefix {
-        let mut by_fa: BTreeMap<IpAddr, NetEntry> = BTreeMap::new();
-        let mut no_fa: Vec<NetEntry> = Vec::new();
+        let mut by_fa: BTreeMap<IpAddr, (NetEntry, bool)> = BTreeMap::new();
+        let mut no_fa: Vec<(NetEntry, bool)> = Vec::new();
         for e in entries {
+            let is_type5 = e.lsa_type == Some(LsaType::External);
             if let Some(fa) = e.forwarding {
                 match by_fa.get_mut(&fa) {
-                    Some(held) if lsa_rank(&e) < lsa_rank(held) => *held = e,
-                    Some(_) => {}
+                    Some((held, has_type5)) => {
+                        *has_type5 |= is_type5;
+                        if lsa_rank(&e) < lsa_rank(held) {
+                            *held = e;
+                        }
+                    }
                     None => {
-                        by_fa.insert(fa, e);
+                        by_fa.insert(fa, (e, is_type5));
                     }
                 }
             } else {
-                no_fa.push(e);
+                no_fa.push((e, is_type5));
             }
         }
-        let mut survivors: Vec<NetEntry> = no_fa;
-        survivors.extend(by_fa.into_values());
+        let mut ranked: Vec<(NetEntry, bool)> = no_fa;
+        ranked.extend(by_fa.into_values());
+        if ranked.iter().any(|(_, has_type5)| *has_type5) {
+            ranked.retain(|(_, has_type5)| *has_type5);
+        }
+        let mut survivors: Vec<NetEntry> = ranked.into_iter().map(|(e, _)| e).collect();
         survivors.sort_by_key(lsa_rank);
         let Some(mut merged) = survivors.into_iter().reduce(|mut acc, e| {
             if acc.tag != e.tag {
@@ -1734,4 +1748,170 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
     calc.notes = out.notes;
     calc.area_border_router = abr;
     calc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Platform;
+
+    fn v4(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    fn router_lsa(rid: &str, area: &str, links: Vec<RouterLink>) -> Lsa {
+        Lsa {
+            lsa_type: LsaType::Router,
+            area: Some(v4(area)),
+            lsid: v4(rid),
+            adv_router: v4(rid),
+            seq: None,
+            age: None,
+            body: Body::Router { links },
+            span: SourceSpan::line("lsdb", 1),
+        }
+    }
+
+    fn p2p_link(peer: &str, own: &str, metric: u32) -> RouterLink {
+        RouterLink {
+            kind: LinkKind::PointToPoint,
+            id: v4(peer),
+            data: Some(v4(own)),
+            metric,
+            interface_id: None,
+            neighbor_interface_id: None,
+        }
+    }
+
+    fn stub_link(net: &str, mask: &str, metric: u32) -> RouterLink {
+        RouterLink {
+            kind: LinkKind::Stub,
+            id: v4(net),
+            data: Some(v4(mask)),
+            metric,
+            interface_id: None,
+            neighbor_interface_id: None,
+        }
+    }
+
+    #[test]
+    fn type5_preferred_over_non_equivalent_type7_at_equal_cost() {
+        let r1 = "198.51.100.1";
+        let r2 = "198.51.100.2";
+        let r3 = "198.51.100.3";
+        let area1 = "0.0.0.1";
+        let base_lsas = vec![
+            router_lsa(
+                r1,
+                area1,
+                vec![
+                    p2p_link(r2, "192.0.2.1", 10),
+                    stub_link("192.0.2.0", "255.255.255.252", 10),
+                    p2p_link(r3, "192.0.2.5", 10),
+                    stub_link("192.0.2.4", "255.255.255.252", 10),
+                ],
+            ),
+            router_lsa(
+                r2,
+                area1,
+                vec![
+                    p2p_link(r1, "192.0.2.2", 10),
+                    stub_link("192.0.2.0", "255.255.255.252", 10),
+                ],
+            ),
+            router_lsa(
+                r3,
+                area1,
+                vec![
+                    p2p_link(r1, "192.0.2.6", 10),
+                    stub_link("192.0.2.4", "255.255.255.252", 10),
+                ],
+            ),
+        ];
+        let ext_pfx: Prefix = "203.0.113.0/24".parse().unwrap();
+        let make_ext = |lsa_type: LsaType, adv: &str, fa: Option<&str>, p_bit: bool| Lsa {
+            lsa_type,
+            area: (lsa_type == LsaType::NssaExternal).then_some(v4(area1)),
+            lsid: v4("203.0.113.0"),
+            adv_router: v4(adv),
+            seq: None,
+            age: None,
+            body: Body::External {
+                prefix: ext_pfx,
+                metric: 20,
+                metric_type: Some(2),
+                forwarding: fa.map(|s| IpAddr::V4(v4(s))),
+                tag: None,
+                p_bit,
+            },
+            span: SourceSpan::line("lsdb", 1),
+        };
+
+        // At equal cost, the Type-5 LSA with FA 192.0.2.2 wins over the Type-7 LSA with FA 192.0.2.6.
+        let mut db1 = Database::new(Version::V2, "default", "1");
+        for l in base_lsas.iter().cloned() {
+            db1.insert(l);
+        }
+        db1.insert(make_ext(LsaType::External, r2, Some("192.0.2.2"), false));
+        db1.insert(make_ext(LsaType::NssaExternal, r3, Some("192.0.2.6"), true));
+        let c1 = compute(&db1, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        let route1 = c1.route(ext_pfx).unwrap();
+        assert_eq!(route1.lsa_type, Some(LsaType::External));
+        assert_eq!(route1.next_hops.len(), 1);
+        assert_eq!(route1.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
+
+        // The Type-5 LSA and the P-bit Type-7 LSA with FA 192.0.2.2 win over the Type-7 LSA with FA 192.0.2.6.
+        let mut db2 = Database::new(Version::V2, "default", "1");
+        for l in base_lsas {
+            db2.insert(l);
+        }
+        db2.insert(make_ext(LsaType::External, r2, Some("192.0.2.2"), false));
+        db2.insert(make_ext(LsaType::NssaExternal, r2, Some("192.0.2.2"), true));
+        db2.insert(make_ext(LsaType::NssaExternal, r3, Some("192.0.2.6"), true));
+        let c2 = compute(&db2, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        let route2 = c2.route(ext_pfx).unwrap();
+        assert_eq!(route2.lsa_type, Some(LsaType::NssaExternal));
+        assert_eq!(route2.next_hops.len(), 1);
+        assert_eq!(route2.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
+    }
+
+    #[test]
+    fn p2p_hops_uses_longest_prefix_stub_match() {
+        let r1 = "198.51.100.1";
+        let r2 = "198.51.100.2";
+        let area0 = "0.0.0.0";
+        let mut db = Database::new(Version::V2, "default", "1");
+        db.insert(router_lsa(
+            r1,
+            area0,
+            vec![
+                p2p_link(r2, "10.0.0.1", 10),
+                p2p_link(r2, "10.0.0.5", 20),
+                // The /24 stub link comes before the /30 stub links.
+                stub_link("10.0.0.0", "255.255.255.0", 50),
+                stub_link("10.0.0.0", "255.255.255.252", 10),
+                stub_link("10.0.0.4", "255.255.255.252", 20),
+            ],
+        ));
+        db.insert(router_lsa(
+            r2,
+            area0,
+            vec![
+                p2p_link(r1, "10.0.0.2", 10),
+                p2p_link(r1, "10.0.0.6", 20),
+                stub_link("10.0.0.0", "255.255.255.252", 10),
+                stub_link("10.0.0.4", "255.255.255.252", 20),
+                stub_link("198.51.100.2", "255.255.255.255", 1),
+            ],
+        ));
+        let calc = compute(&db, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        let route = calc.route("198.51.100.2/32".parse().unwrap()).unwrap();
+        assert_eq!(route.next_hops.len(), 1);
+        assert_eq!(route.next_hops[0].gateway, IpAddr::V4(v4("10.0.0.2")));
+        assert!(
+            calc.notes
+                .iter()
+                .all(|n| n.kind != "ospf-ambiguous-next-hop")
+        );
+    }
 }

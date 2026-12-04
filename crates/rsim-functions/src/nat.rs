@@ -67,7 +67,7 @@ fn nat_apply(
         Side::Source => format!("source NAT {table}"),
         Side::Destination => format!("destination NAT {table}"),
     };
-    if matches!(&ctx.session, Attr::Unknown) {
+    if matches!(&ctx.session, Attr::Unknown | Attr::Unset) {
         return vec![meta.unknown(
             input.clone(),
             ReasonCode::UnknownAttribute,

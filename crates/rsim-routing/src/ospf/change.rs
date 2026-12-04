@@ -3,6 +3,7 @@
 //! a flag that is false when the change alters nothing. The database that
 //! a change reads stays the same.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::Prefix;
@@ -36,6 +37,10 @@ fn with_links(lsa: &Lsa, links: Vec<RouterLink>) -> Lsa {
         body: Body::Router { links },
         ..lsa.clone()
     }
+}
+
+fn ipv4_mask(len: u8) -> Ipv4Addr {
+    Ipv4Addr::from(u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0))
 }
 
 fn router_key(area: AreaId, router: RouterId) -> LsaKey {
@@ -89,7 +94,7 @@ fn restubbed(links: &[RouterLink], net: &Lsa) -> (Vec<RouterLink>, bool) {
 impl Database {
     fn router_lsas(&self, router: RouterId) -> Vec<Lsa> {
         self.iter_lsas()
-            .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == router)
+            .filter(|l| l.lsa_type == LsaType::Router && l.adv_router == router && !l.expired())
             .cloned()
             .collect()
     }
@@ -116,6 +121,17 @@ impl Database {
             }
             _ => None,
         }) {
+            let host = Prefix::host(IpAddr::V4(address));
+            let has_subnet = links(lsa)
+                .iter()
+                .any(|l| l.kind == LinkKind::Stub && v2_prefix(l.id, l.data) == Some(p));
+            if !has_subnet
+                && links(lsa)
+                    .iter()
+                    .any(|l| l.kind == LinkKind::Stub && v2_prefix(l.id, l.data) == Some(host))
+            {
+                return Some(host);
+            }
             return Some(p);
         }
         if let Some(area) = lsa.area {
@@ -151,7 +167,7 @@ impl Database {
         });
     }
 
-    fn invalidate_derived(&mut self) {
+    fn invalidate_derived(&mut self, force_summary_gap: bool) {
         let mut had_summary = false;
         let mut had_external = false;
         self.lsas.retain(|_, l| match l.lsa_type {
@@ -165,7 +181,7 @@ impl Database {
             }
             _ => true,
         });
-        if had_summary {
+        if had_summary || force_summary_gap {
             self.gaps.push(Gap {
                 lsa_type: LsaType::Summary,
                 lsid: Ipv4Addr::UNSPECIFIED,
@@ -223,7 +239,14 @@ impl Database {
             new.lsas.insert(lsa.key(), with_links(&lsa, links));
         }
         if changed {
-            new.invalidate_derived();
+            if new.router_id == Some(router) {
+                for iface in &mut new.interfaces {
+                    if matches!(iface.address, Some((IpAddr::V4(a), _)) if a == address) {
+                        iface.cost = Some(cost);
+                    }
+                }
+            }
+            new.invalidate_derived(false);
         }
         (new, changed)
     }
@@ -246,8 +269,14 @@ impl Database {
         let mut changed = false;
         for area in new.areas() {
             let (Some(la), Some(lb)) = (
-                new.lsas.get(&router_key(area, a)).cloned(),
-                new.lsas.get(&router_key(area, b)).cloned(),
+                new.lsas
+                    .get(&router_key(area, a))
+                    .filter(|l| !l.expired())
+                    .cloned(),
+                new.lsas
+                    .get(&router_key(area, b))
+                    .filter(|l| !l.expired())
+                    .cloned(),
             ) else {
                 continue;
             };
@@ -268,7 +297,7 @@ impl Database {
             let nets: Vec<Lsa> = new
                 .lsas
                 .values()
-                .filter(|l| l.lsa_type == LsaType::Network && l.area == Some(area))
+                .filter(|l| l.lsa_type == LsaType::Network && l.area == Some(area) && !l.expired())
                 .cloned()
                 .collect();
             for net in nets {
@@ -290,14 +319,24 @@ impl Database {
             }
         }
         if changed {
-            new.invalidate_derived();
+            if new.router_id == Some(a) {
+                new.neighbors.retain(|n| n.router_id != b);
+            } else if new.router_id == Some(b) {
+                new.neighbors.retain(|n| n.router_id != a);
+            }
+            new.invalidate_derived(false);
         }
         (new, changed)
     }
 
     /// Detaches `leaving` from the network LSA `net` in this database.
     fn detach(&mut self, net: &Lsa, area: AreaId, leaving: RouterId) {
-        if let Some(leaver) = self.lsas.get(&router_key(area, leaving)).cloned() {
+        if let Some(leaver) = self
+            .lsas
+            .get(&router_key(area, leaving))
+            .filter(|l| !l.expired())
+            .cloned()
+        {
             let (links, missing) = restubbed(links(&leaver), net);
             if missing {
                 self.missing_mask_gap(net, area);
@@ -320,7 +359,12 @@ impl Database {
             return;
         }
         self.lsas.remove(&net.key());
-        if let Some(dr) = self.lsas.get(&router_key(area, net.adv_router)).cloned() {
+        if let Some(dr) = self
+            .lsas
+            .get(&router_key(area, net.adv_router))
+            .filter(|l| !l.expired())
+            .cloned()
+        {
             let (links, missing) = restubbed(links(&dr), net);
             if missing {
                 self.missing_mask_gap(net, area);
@@ -349,6 +393,8 @@ impl Database {
         new.materialize_lsas();
         let snapshot = new.clone();
         let mut moved: Vec<RouterLink> = Vec::new();
+        let mut moved_prefixes: Vec<Prefix> = Vec::new();
+        let mut detached_peers: BTreeSet<RouterId> = BTreeSet::new();
         let mut template: Option<Lsa> = None;
         for lsa in snapshot.router_lsas(router) {
             if lsa.area == Some(area) {
@@ -362,12 +408,79 @@ impl Database {
             if taken.is_empty() {
                 continue;
             }
+            if let Some(p) = prefix {
+                moved_prefixes.push(p);
+            }
             if stay.is_empty() {
                 new.lsas.remove(&lsa.key());
             } else {
-                new.lsas.insert(lsa.key(), with_links(&lsa, stay));
+                new.lsas.insert(lsa.key(), with_links(&lsa, stay.clone()));
             }
             if let Some(old_area) = lsa.area {
+                let p2p_moved: Vec<(RouterId, u32)> = taken
+                    .iter()
+                    .filter(|l| l.kind == LinkKind::PointToPoint)
+                    .map(|l| (l.id, l.metric))
+                    .collect();
+                if !p2p_moved.is_empty() {
+                    taken.retain(|l| l.kind != LinkKind::PointToPoint);
+                    if !taken.iter().any(|l| l.kind == LinkKind::Stub)
+                        && let Some(p) = prefix
+                        && let IpAddr::V4(net_addr) = p.addr()
+                    {
+                        taken.push(RouterLink {
+                            kind: LinkKind::Stub,
+                            id: net_addr,
+                            data: Some(ipv4_mask(p.len())),
+                            metric: p2p_moved[0].1,
+                            interface_id: None,
+                            neighbor_interface_id: None,
+                        });
+                    }
+                    for (peer_id, _) in p2p_moved {
+                        detached_peers.insert(peer_id);
+                        if let Some(peer) = new
+                            .lsas
+                            .get(&router_key(old_area, peer_id))
+                            .filter(|l| !l.expired())
+                            .cloned()
+                        {
+                            let still_linked = stay
+                                .iter()
+                                .any(|l| l.kind == LinkKind::PointToPoint && l.id == peer_id);
+                            let mut dropped_by_prefix = false;
+                            let kept: Vec<RouterLink> = links(&peer)
+                                .iter()
+                                .filter(|l| {
+                                    if l.kind == LinkKind::PointToPoint
+                                        && l.id == router
+                                        && let Some(p) = prefix
+                                        && l.data.is_some_and(|d| p.contains(IpAddr::V4(d)))
+                                    {
+                                        dropped_by_prefix = true;
+                                        return false;
+                                    }
+                                    true
+                                })
+                                .cloned()
+                                .collect();
+                            let kept = if !dropped_by_prefix && !still_linked {
+                                links(&peer)
+                                    .iter()
+                                    .filter(|l| {
+                                        !(l.kind == LinkKind::PointToPoint && l.id == router)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                kept
+                            };
+                            if kept.len() != links(&peer).len() {
+                                new.lsas.insert(peer.key(), with_links(&peer, kept));
+                            }
+                        }
+                    }
+                }
                 let transit_ids: Vec<Ipv4Addr> = taken
                     .iter()
                     .filter(|l| l.kind == LinkKind::Transit)
@@ -387,11 +500,15 @@ impl Database {
                     };
                     let remaining: Vec<RouterId> =
                         attached.iter().copied().filter(|r| *r != router).collect();
+                    detached_peers.extend(remaining.iter().copied());
                     if net.adv_router == router {
                         new.lsas.remove(&net.key());
                         if remaining.len() == 1 {
-                            if let Some(peer) =
-                                new.lsas.get(&router_key(old_area, remaining[0])).cloned()
+                            if let Some(peer) = new
+                                .lsas
+                                .get(&router_key(old_area, remaining[0]))
+                                .filter(|l| !l.expired())
+                                .cloned()
                             {
                                 let (peer_links, peer_missing) = restubbed(links(&peer), &net);
                                 if peer_missing {
@@ -421,8 +538,11 @@ impl Database {
                         new.lsas.insert(kept.key(), kept);
                     } else {
                         new.lsas.remove(&net.key());
-                        if let Some(dr) =
-                            new.lsas.get(&router_key(old_area, net.adv_router)).cloned()
+                        if let Some(dr) = new
+                            .lsas
+                            .get(&router_key(old_area, net.adv_router))
+                            .filter(|l| !l.expired())
+                            .cloned()
                         {
                             let (dr_links, dr_missing) = restubbed(links(&dr), &net);
                             if dr_missing {
@@ -439,21 +559,252 @@ impl Database {
         let Some(template) = template else {
             return (new, false);
         };
-        let target = new
-            .lsas
-            .get(&router_key(area, router))
-            .cloned()
-            .unwrap_or_else(|| Lsa {
-                area: Some(area),
-                age: None,
-                body: Body::Router { links: Vec::new() },
-                ..template
+        if !moved.is_empty() {
+            let target = new
+                .lsas
+                .get(&router_key(area, router))
+                .filter(|l| !l.expired())
+                .cloned()
+                .unwrap_or_else(|| Lsa {
+                    area: Some(area),
+                    age: None,
+                    body: Body::Router { links: Vec::new() },
+                    ..template
+                });
+            let mut all = links(&target).to_vec();
+            all.extend(moved);
+            new.lsas
+                .insert(router_key(area, router), with_links(&target, all));
+        }
+        if new.router_id == Some(router) {
+            let mut moved_ifaces: Vec<String> = Vec::new();
+            for iface in &mut new.interfaces {
+                if matches!(iface.address, Some((IpAddr::V4(a), _)) if a == address) {
+                    iface.area = Some(area);
+                    moved_ifaces.push(iface.name.clone());
+                }
+            }
+            new.neighbors.retain(|n| {
+                let on_moved_iface = n
+                    .interface
+                    .as_ref()
+                    .is_some_and(|name| moved_ifaces.iter().any(|m| m == name));
+                let in_moved_prefix = n
+                    .address
+                    .is_some_and(|a| moved_prefixes.iter().any(|p| p.contains(a)));
+                let detached_only = detached_peers.contains(&n.router_id)
+                    && (n.interface.is_none() || moved_ifaces.is_empty())
+                    && (n.address.is_none() || moved_prefixes.is_empty());
+                !(on_moved_iface || in_moved_prefix || detached_only)
             });
-        let mut all = links(&target).to_vec();
-        all.extend(moved);
-        new.lsas
-            .insert(router_key(area, router), with_links(&target, all));
-        new.invalidate_derived();
+        } else if let Some(self_rid) = new.router_id
+            && detached_peers.contains(&self_rid)
+        {
+            new.neighbors.retain(|n| {
+                if n.router_id != router {
+                    return true;
+                }
+                if moved_prefixes.is_empty() {
+                    return false;
+                }
+                !n.address
+                    .is_none_or(|a| moved_prefixes.iter().any(|p| p.contains(a)))
+            });
+        }
+        let router_areas: BTreeSet<AreaId> = new
+            .router_lsas(router)
+            .iter()
+            .filter_map(|l| l.area)
+            .collect();
+        new.invalidate_derived(router_areas.len() > 1);
         (new, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsim_core::SourceSpan;
+
+    use super::*;
+    use crate::ospf::{Interface, MAX_AGE, Neighbor};
+
+    fn v4(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    fn router_lsa(rid: &str, area: &str, links: Vec<RouterLink>) -> Lsa {
+        Lsa {
+            lsa_type: LsaType::Router,
+            area: Some(v4(area)),
+            lsid: v4(rid),
+            adv_router: v4(rid),
+            seq: None,
+            age: None,
+            body: Body::Router { links },
+            span: SourceSpan::line("lsdb", 1),
+        }
+    }
+
+    fn p2p(peer: &str, own: &str, metric: u32) -> RouterLink {
+        RouterLink {
+            kind: LinkKind::PointToPoint,
+            id: v4(peer),
+            data: Some(v4(own)),
+            metric,
+            interface_id: None,
+            neighbor_interface_id: None,
+        }
+    }
+
+    fn stub(net: &str, mask: &str, metric: u32) -> RouterLink {
+        RouterLink {
+            kind: LinkKind::Stub,
+            id: v4(net),
+            data: Some(v4(mask)),
+            metric,
+            interface_id: None,
+            neighbor_interface_id: None,
+        }
+    }
+
+    #[test]
+    fn loopback_slash32_stub_matches_non_slash32_interface_config() {
+        let mut db = Database::new(Version::V2, "default", "1");
+        db.router_id = Some(v4("10.1.1.1"));
+        db.interfaces.push(Interface {
+            name: "Loopback0".to_string(),
+            area: Some(v4("0.0.0.0")),
+            address: Some((IpAddr::V4(v4("10.1.1.1")), Some(24))),
+            prefixes: Vec::new(),
+            extra_addresses: Vec::new(),
+            interface_id: None,
+            cost: Some(1),
+            span: SourceSpan::line("if", 1),
+        });
+        db.insert(router_lsa(
+            "10.1.1.1",
+            "0.0.0.0",
+            vec![
+                stub("10.1.1.1", "255.255.255.255", 1),
+                stub("192.0.2.0", "255.255.255.252", 10),
+            ],
+        ));
+
+        let (costed, touched) = db.with_interface_cost(v4("10.1.1.1"), v4("10.1.1.1"), 42);
+        assert!(touched);
+        let r = costed
+            .lsas
+            .get(&router_key(v4("0.0.0.0"), v4("10.1.1.1")))
+            .unwrap();
+        assert!(
+            links(r)
+                .iter()
+                .any(|l| l.kind == LinkKind::Stub && l.id == v4("10.1.1.1") && l.metric == 42)
+        );
+        assert_eq!(costed.interfaces[0].cost, Some(42));
+
+        let (moved, touched) =
+            db.with_interface_in_area(v4("10.1.1.1"), v4("10.1.1.1"), v4("0.0.0.1"));
+        assert!(touched);
+        let r_a1 = moved
+            .lsas
+            .get(&router_key(v4("0.0.0.1"), v4("10.1.1.1")))
+            .unwrap();
+        assert!(
+            links(r_a1)
+                .iter()
+                .any(|l| l.kind == LinkKind::Stub && l.id == v4("10.1.1.1"))
+        );
+        assert_eq!(moved.interfaces[0].area, Some(v4("0.0.0.1")));
+        assert!(moved.gaps.iter().any(|g| g.reach == GapReach::InterArea));
+    }
+
+    #[test]
+    fn move_p2p_interface_drops_dangling_p2p_updates_neighbors_and_marks_abr_summary_gap() {
+        let mut db = Database::new(Version::V2, "default", "1");
+        db.router_id = Some(v4("10.0.0.1"));
+        db.interfaces.push(Interface {
+            name: "eth0".to_string(),
+            area: Some(v4("0.0.0.0")),
+            address: Some((IpAddr::V4(v4("192.0.2.1")), Some(30))),
+            prefixes: Vec::new(),
+            extra_addresses: Vec::new(),
+            interface_id: None,
+            cost: Some(10),
+            span: SourceSpan::line("if", 1),
+        });
+        db.neighbors.push(Neighbor {
+            router_id: v4("10.0.0.2"),
+            address: Some(IpAddr::V4(v4("192.0.2.2"))),
+            interface: Some("eth0".to_string()),
+            state: Some("FULL".to_string()),
+            span: SourceSpan::line("nb", 1),
+        });
+        db.insert(router_lsa(
+            "10.0.0.1",
+            "0.0.0.0",
+            vec![
+                p2p("10.0.0.2", "192.0.2.1", 10),
+                stub("192.0.2.0", "255.255.255.252", 10),
+                stub("10.0.0.1", "255.255.255.255", 1),
+            ],
+        ));
+        db.insert(router_lsa(
+            "10.0.0.2",
+            "0.0.0.0",
+            vec![
+                p2p("10.0.0.1", "192.0.2.2", 10),
+                stub("192.0.2.0", "255.255.255.252", 10),
+            ],
+        ));
+
+        let (moved, touched) =
+            db.with_interface_in_area(v4("10.0.0.1"), v4("192.0.2.1"), v4("0.0.0.1"));
+        assert!(touched);
+        let r1_a1 = moved
+            .lsas
+            .get(&router_key(v4("0.0.0.1"), v4("10.0.0.1")))
+            .unwrap();
+        assert!(
+            links(r1_a1)
+                .iter()
+                .all(|l| l.kind != LinkKind::PointToPoint)
+        );
+        assert!(
+            links(r1_a1)
+                .iter()
+                .any(|l| l.kind == LinkKind::Stub && l.id == v4("192.0.2.0"))
+        );
+        let r2_a0 = moved
+            .lsas
+            .get(&router_key(v4("0.0.0.0"), v4("10.0.0.2")))
+            .unwrap();
+        assert!(
+            links(r2_a0)
+                .iter()
+                .all(|l| l.kind != LinkKind::PointToPoint)
+        );
+        assert!(moved.neighbors.is_empty());
+        assert!(moved.gaps.iter().any(|g| g.reach == GapReach::InterArea));
+    }
+
+    #[test]
+    fn expired_router_lsas_are_skipped_by_changes() {
+        let mut db = Database::new(Version::V2, "default", "1");
+        let mut r = router_lsa(
+            "10.0.0.1",
+            "0.0.0.0",
+            vec![stub("192.0.2.0", "255.255.255.252", 10)],
+        );
+        r.age = Some(MAX_AGE);
+        db.insert(r);
+        assert!(
+            !db.with_interface_cost(v4("10.0.0.1"), v4("192.0.2.1"), 20)
+                .1
+        );
+        assert!(
+            !db.with_interface_in_area(v4("10.0.0.1"), v4("192.0.2.1"), v4("0.0.0.1"))
+                .1
+        );
     }
 }

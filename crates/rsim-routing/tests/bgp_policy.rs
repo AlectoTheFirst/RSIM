@@ -555,7 +555,7 @@ fn an_rpl_policy_with_no_pass_and_no_set_denies() {
 }
 
 #[test]
-fn done_in_an_applied_policy_stops_the_callee_and_returns_to_its_caller() {
+fn done_in_an_applied_policy_ends_each_applied_policy_and_permits() {
     let mut set = lists();
     set.policies.insert(
         "CHILD".into(),
@@ -578,7 +578,7 @@ fn done_in_an_applied_policy_stops_the_callee_and_returns_to_its_caller() {
         ],
     );
     let a = permitted(run(&set, &parent, "192.0.2.0/24", &route()));
-    assert_eq!((a.weight, a.med), (0, Some(99)));
+    assert_eq!((a.weight, a.med), (0, None));
     let b = permitted(run(&set, &parent, "198.51.100.0/24", &route()));
     assert_eq!((b.weight, b.med), (50, Some(99)));
 }
@@ -1088,7 +1088,7 @@ fn community_list_deletes_multi_community_all_term() {
 }
 
 #[test]
-fn match_med_does_not_equate_none_with_zero() {
+fn match_med_treats_none_as_zero() {
     let set = lists();
     let rm = route_map(
         "MED",
@@ -1096,12 +1096,17 @@ fn match_med_does_not_equate_none_with_zero() {
     );
     let mut p = route();
     p.med = None;
-    assert_eq!(run(&set, &rm, "192.0.2.0/24", &p), PolicyResult::Deny);
+    assert!(matches!(
+        run(&set, &rm, "192.0.2.0/24", &p),
+        PolicyResult::Permit(_)
+    ));
     p.med = Some(0);
     assert!(matches!(
         run(&set, &rm, "192.0.2.0/24", &p),
         PolicyResult::Permit(_)
     ));
+    p.med = Some(1);
+    assert_eq!(run(&set, &rm, "192.0.2.0/24", &p), PolicyResult::Deny);
 }
 
 #[test]

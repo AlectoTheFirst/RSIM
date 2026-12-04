@@ -719,11 +719,20 @@ fn oldest_path_tie_with_non_transitive_med_gives_true_arrival_winners() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(winners, vec![1, 2]);
-    let d = decide(&[w1, w2, x], &options, Some(&profile));
+    assert_eq!(winners, vec![0, 1, 2]);
+    let d = decide(
+        &[w1.clone(), w2.clone(), x.clone()],
+        &options,
+        Some(&profile),
+    );
     assert!(
         matches!(&d, Decision::Tie { tied, .. } if tied == &[1, 2]),
         "{d:?}"
+    );
+    let d2 = decide(&[w2, x, w1], &options, Some(&profile));
+    assert!(
+        matches!(&d2, Decision::Tie { tied, .. } if tied == &[0, 2]),
+        "{d2:?}"
     );
 }
 
