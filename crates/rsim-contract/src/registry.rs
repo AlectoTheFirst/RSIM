@@ -7,6 +7,7 @@ use crate::args::{
     LayerArgs, PathQueryArgs, SearchArgs, SetQueryArgs, StepArgs, TableQueryArgs, TopologyArgs,
     TopologyViewArgs,
 };
+use crate::blast::{BlastRadiusArgs, BlastRadiusOut, SweepArgs, SweepOut};
 use crate::claim::{ClaimArgs, ClaimOut, ClaimsOut};
 use crate::impact::{ImpactArgs, ImpactOut};
 use crate::json::{
@@ -225,6 +226,28 @@ pub const OPERATIONS: &[Operation] = &[
         outputs: &[schema::<ImpactOut>],
     },
     Operation {
+        id: "getBlastRadius",
+        description: "Blast radius of a set query",
+        effect: Effect::Read,
+        tool: Some("blast_radius"),
+        command: Some("blast-radius"),
+        http: None,
+        input: Some(no_form::<BlastRadiusArgs>),
+        layers: true,
+        outputs: &[schema::<BlastRadiusOut>],
+    },
+    Operation {
+        id: "getSweep",
+        description: "Sweep of the link failures for a set query",
+        effect: Effect::Read,
+        tool: Some("sweep"),
+        command: Some("sweep"),
+        http: None,
+        input: Some(no_form::<SweepArgs>),
+        layers: true,
+        outputs: &[schema::<SweepOut>],
+    },
+    Operation {
         id: "listScenarios",
         description: "Scenarios",
         effect: Effect::Read,
@@ -344,6 +367,19 @@ pub fn is_suite(op: &Operation) -> bool {
 pub fn is_scenario(op: &Operation) -> bool {
     op.http
         .is_some_and(|(_, path)| path.starts_with("/v1/scenarios"))
+}
+
+/// The schema of `T`, which has the fields of a set query, with no answer
+/// form.
+fn no_form<T: schemars::JsonSchema>() -> Value {
+    let mut s = schema::<T>();
+    if let Some(Value::Object(p)) = s.get_mut("properties") {
+        p.remove("form");
+    }
+    if let Some(Value::Object(d)) = s.get_mut("$defs") {
+        d.remove("Form");
+    }
+    s
 }
 
 /// The input schema of a tool: the schema of its arguments and, with

@@ -4,6 +4,7 @@
 //! engine dependency, so a client can use it.
 
 pub mod args;
+pub mod blast;
 pub mod claim;
 pub mod diff;
 pub mod error;

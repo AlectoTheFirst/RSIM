@@ -591,6 +591,23 @@ impl Tools {
         self.named(&self.scenarios()?.head(name)?)
     }
 
+    /// The layers of a call as the layers of the twin of a sweep.
+    fn sweep_layers(&self, layers: &Layers) -> Result<rsim_cli::blast::Layers, QueryError> {
+        Ok(match &layers.scenario {
+            Some(name) => {
+                let r = self.scenarios()?.head(name)?;
+                rsim_cli::blast::Layers {
+                    layers: r.plan.layers.clone(),
+                    named: Some((r.name, r.plan)),
+                }
+            }
+            None => rsim_cli::blast::Layers {
+                layers: commands::layers(&layers.down)?,
+                named: None,
+            },
+        })
+    }
+
     /// The same tools with the named scenarios of a scenario folder.
     pub fn with_scenarios(mut self, scenarios: Scenarios) -> Tools {
         self.named = Some(scenarios);
@@ -951,6 +968,32 @@ impl Tools {
                 let twin = self.twin_with(&a.topology, down)?;
                 let base = self.base_of(&twin)?;
                 rsim_cli::impact::report(&a.topology, &twin, &base, &suites, a.limit)
+                    .map(|o| text(&o))
+            }),
+            "blast_radius" => args::set_query(arguments, &["limit"]).and_then(|q| {
+                let limit = args::count(arguments, "limit")?;
+                let twin = self.twin_with(&q.topology, down)?;
+                let base = self.base_of(&twin)?;
+                rsim_cli::blast::radius(&q, &twin, &base, limit).map(|o| text(&o))
+            }),
+            "sweep" => args::set_query(arguments, &args::SWEEP_FIELDS).and_then(|q| {
+                let select = args::selector(arguments)?;
+                let members = args::count(arguments, "members")?;
+                let limit = args::count(arguments, "limit")?;
+                let Some(data) = self.store.as_deref().filter(|_| q.topology == STORE) else {
+                    return Err(QueryError::new(
+                        rsim_cli::ErrorCode::InvalidQuery,
+                        "a sweep needs the topology store".to_string(),
+                    ));
+                };
+                let twin = self.twin_with(&q.topology, down)?;
+                let layers = self.sweep_layers(down)?;
+                let base = if layers.layers.is_empty() {
+                    twin.clone()
+                } else {
+                    self.base_of(&twin)?
+                };
+                rsim_cli::blast::sweep(&q, &twin, &base, data, &layers, &select, members, limit)
                     .map(|o| text(&o))
             }),
             "get_topology" => serde_json::from_value::<rsim_contract::args::TopologyViewArgs>(

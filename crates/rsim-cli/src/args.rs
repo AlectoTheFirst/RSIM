@@ -305,6 +305,34 @@ pub fn set_query(args: &Map<String, Value>, extra: &[&str]) -> Result<SetInput, 
 }
 
 /// True if the arguments of `explain_step` ask for the source lines.
+/// The names of the arguments of a sweep that are not fields of its set
+/// query.
+pub const SWEEP_FIELDS: [&str; 4] = ["devices", "links", "members", "limit"];
+
+/// A count from the arguments.
+pub fn count(args: &Map<String, Value>, name: &str) -> Result<Option<usize>, QueryError> {
+    opt(args, name, |v| {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid(format!("{name} {v} is not a count")))
+    })
+}
+
+/// The links of a sweep from the arguments `devices` and `links`.
+pub fn selector(args: &Map<String, Value>) -> Result<crate::blast::Selector, QueryError> {
+    let list = |name: &str| -> Result<Vec<String>, QueryError> {
+        opt(args, name, |v| {
+            serde_json::from_value::<Vec<String>>(v.clone())
+                .map_err(|_| invalid(format!("{name} {v} is not a list of texts")))
+        })
+        .map(Option::unwrap_or_default)
+    };
+    Ok(crate::blast::Selector {
+        devices: list("devices")?,
+        links: list("links")?,
+    })
+}
+
 pub fn source_lines(args: &Map<String, Value>) -> Result<bool, QueryError> {
     Ok(opt(args, "source_lines", |v| boolean(v, "source_lines"))?.unwrap_or(false))
 }

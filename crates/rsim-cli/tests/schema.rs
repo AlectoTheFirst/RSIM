@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use rsim_cli::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, to_text};
+use rsim_contract::blast::{BlastRadiusOut, SweepOut};
 use rsim_contract::claim::ClaimOut;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -79,6 +80,14 @@ fn each_stored_answer_is_valid_and_keeps_its_bytes() {
             Some("claim") => {
                 validate(rsim_contract::schema::<ClaimOut>(), &v, &name);
                 round_trip::<ClaimOut>(&text, &name);
+            }
+            Some("blast_radius") => {
+                validate(rsim_contract::schema::<BlastRadiusOut>(), &v, &name);
+                round_trip::<BlastRadiusOut>(&text, &name);
+            }
+            Some("sweep") => {
+                validate(rsim_contract::schema::<SweepOut>(), &v, &name);
+                round_trip::<SweepOut>(&text, &name);
             }
             k => panic!("{name}: kind {k:?}"),
         }

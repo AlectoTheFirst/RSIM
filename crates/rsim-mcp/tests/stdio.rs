@@ -338,7 +338,9 @@ fn check_tools_list(r: &Value) {
             "list_claims",
             "run_claim",
             "get_topology",
-            "impact_report"
+            "impact_report",
+            "blast_radius",
+            "sweep"
         ]
     );
     for t in tools {
@@ -776,6 +778,8 @@ fn the_argument_down_gives_the_scenario_answer_and_its_layers() {
             "search",
             "run_claim",
             "impact_report",
+            "blast_radius",
+            "sweep",
         ]
         .contains(&t["name"].as_str().unwrap());
         let p = &t["inputSchema"]["properties"]["down"];
@@ -912,6 +916,21 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
             true,
         ),
         call(7, "get_scenario", json!({"scenario": "a"}), true),
+        call(
+            8,
+            "sweep",
+            json!({
+                "topology": "store",
+                "scenario": "a",
+                "ingress": "r1/Ethernet1/3",
+                "source.ip": "203.0.113.10",
+                "destination.ip": "203.0.113.74",
+                "network.transport": "tcp",
+                "destination.port": 22,
+                "links": ["r3:Ethernet1/2"],
+            }),
+            true,
+        ),
     ];
     let args = ["--store", folder.as_str(), "--scenarios", named.as_str()];
     let r = session_with(&dir, &args, &messages);
@@ -920,7 +939,7 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
         let t = tools.iter().find(|t| t["name"] == name);
         t.unwrap_or_else(|| panic!("no tool {name}"))["annotations"]["readOnlyHint"].clone()
     };
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 22);
     for name in ["list_scenarios", "get_scenario", "path_query"] {
         assert_eq!(hint(name), true, "{name}");
     }
@@ -953,6 +972,16 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
     );
     let now = &by_id(&r, 7)["result"]["structuredContent"];
     assert_eq!(now["revision"], "r2");
+    // The sweep of the scenario twin: the member has the layer of the
+    // scenario and its own layer.
+    let sweep = &by_id(&r, 8)["result"]["structuredContent"];
+    assert_eq!(sweep["twin"]["id"], twin);
+    assert_eq!(sweep["links_total"], 2);
+    assert_eq!(sweep["members"].as_array().unwrap().len(), 1);
+    let member = &sweep["members"][0];
+    assert_eq!(member["layer"], "link-down r2:Ethernet1/2");
+    assert_eq!(member["far"], json!(["r3:Ethernet1/2"]));
+    assert_eq!(member["result"], "changed", "{member}");
 
     assert_eq!(files(&data), before, "the server wrote to the store");
     assert_eq!(
@@ -1046,13 +1075,61 @@ fn the_suite_tools_read_the_suite_folder_and_write_nothing() {
             json!({"topology": "store", "suite": "none"}),
             true,
         ),
+        call(
+            9,
+            "blast_radius",
+            json!({
+                "topology": "store",
+                "ingress": "r1/Ethernet1/3",
+                "source.ip": "203.0.113.10",
+                "destination.ip": ["203.0.113.74", "192.0.2.130"],
+                "network.transport": "tcp",
+                "destination.port": 22,
+                "down": down,
+                "limit": 5,
+            }),
+            true,
+        ),
+        call(
+            10,
+            "sweep",
+            json!({
+                "topology": "store",
+                "ingress": "r1/Ethernet1/3",
+                "source.ip": "203.0.113.10",
+                "destination.ip": "203.0.113.74",
+                "network.transport": "tcp",
+                "destination.port": 22,
+                "down": down,
+                "devices": ["r3"],
+            }),
+            true,
+        ),
+        call(
+            11,
+            "sweep",
+            json!({"topology": "store", "ingress": "r1/Ethernet1/3", "members": 2}),
+            true,
+        ),
+        call(
+            12,
+            "blast_radius",
+            json!({"topology": "store", "ingress": "r1/Ethernet1/3"}),
+            true,
+        ),
     ];
     let args = ["--store", folder.as_str(), "--suites", named.as_str()];
     let r = session_with(&dir, &args, &messages);
     let list = &by_id(&r, 2)["result"];
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
-    for name in ["list_suites", "run_suite", "impact_report"] {
+    assert_eq!(tools.len(), 15);
+    for name in [
+        "list_suites",
+        "run_suite",
+        "impact_report",
+        "blast_radius",
+        "sweep",
+    ] {
         let t = tools.iter().find(|t| t["name"] == name);
         let t = t.unwrap_or_else(|| panic!("no tool {name}"));
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{name}");
@@ -1083,7 +1160,37 @@ fn the_suite_tools_read_the_suite_folder_and_write_nothing() {
     assert_eq!(impact["confirmed"]["routes_total"], 9);
     assert_eq!(impact["confirmed"]["routes"].as_array().unwrap().len(), 3);
     assert_eq!(impact["uncertain"][0]["cause"], "U16");
-    for (id, code) in [(7, "invalid_query"), (8, "unknown_suite")] {
+    let radius = result(9);
+    check_output_in_schema(list, "blast_radius", radius);
+    assert_eq!(
+        radius["twin"]["layers"],
+        json!(["link-down r1:Ethernet1/1"])
+    );
+    assert_eq!(radius["changed_total"], 1);
+    assert_eq!(radius["changed"][0]["after"]["verdict_kind"], "unknown");
+    // With the link from r1 to r2 down, each other link is on the path.
+    let sweep = result(10);
+    check_output_in_schema(list, "sweep", sweep);
+    assert_eq!(sweep["twin"]["layers"], json!(["link-down r1:Ethernet1/1"]));
+    assert_eq!(sweep["links_total"], 2);
+    let members = sweep["members"].as_array().unwrap();
+    let layers: Vec<&str> = members
+        .iter()
+        .map(|m| m["layer"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        layers,
+        ["link-down r1:Ethernet1/2", "link-down r2:Ethernet1/2"]
+    );
+    for m in members {
+        assert_eq!(m["result"], "changed", "{m}");
+    }
+    for (id, code) in [
+        (7, "invalid_query"),
+        (8, "unknown_suite"),
+        (11, "invalid_query"),
+        (12, "invalid_query"),
+    ] {
         let refused = &by_id(&r, id)["result"];
         assert_eq!(refused["isError"], true, "{refused}");
         assert_eq!(refused["structuredContent"]["error"]["code"], code);

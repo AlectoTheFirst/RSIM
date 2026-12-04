@@ -88,6 +88,86 @@ pub fn set(p: &SetAnswerOut) -> String {
     s
 }
 
+/// The result of the packets of a change, or `no result`.
+fn result_of(r: &Option<rsim_contract::json::SummaryResultJson>) -> String {
+    r.as_ref().map_or_else(|| "no result".to_string(), summary)
+}
+
+fn result_changes(s: &mut String, list: &[rsim_contract::blast::ResultChange], total: usize) {
+    for c in list {
+        let _ = writeln!(
+            s,
+            "  {}: {}, before {}",
+            packets(&c.packets),
+            result_of(&c.after),
+            result_of(&c.before)
+        );
+    }
+    if total > list.len() {
+        let _ = writeln!(s, "  {} of {total} changes", list.len());
+    }
+}
+
+fn symmetry_diff(s: &mut String, d: &rsim_contract::blast::SymmetryDiff) {
+    let _ = writeln!(s, "  symmetry {}, before {}", d.after, d.before);
+    for e in &d.regressions {
+        let _ = writeln!(s, "  regression {} {}: {}", e.subject, e.reason, e.detail);
+    }
+    if d.regressions_total > d.regressions.len() {
+        let _ = writeln!(
+            s,
+            "  {} of {} regressions",
+            d.regressions.len(),
+            d.regressions_total
+        );
+    }
+}
+
+pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "blast radius of {} against {}", o.twin.id, o.against.id);
+    let _ = writeln!(s, "compared {}", packets(&o.compared));
+    let _ = writeln!(s, "changed results {}", o.changed_total);
+    result_changes(&mut s, &o.changed, o.changed_total);
+    let c = &o.paths.counts;
+    let _ = writeln!(
+        s,
+        "paths: {} added, {} removed, {} changed",
+        c.added, c.removed, c.changed
+    );
+    symmetry_diff(&mut s, &o.symmetry);
+    s
+}
+
+pub fn sweep(o: &rsim_contract::blast::SweepOut) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "sweep of {} of {} links of {}",
+        o.members.len(),
+        o.links_total,
+        o.twin.id
+    );
+    for m in &o.members {
+        let _ = writeln!(s, "{} {} {}", m.result, m.layer, m.far.join(" "));
+        if let Some(d) = &m.detail {
+            let _ = writeln!(s, "  {d}");
+        }
+        result_changes(&mut s, &m.changed, m.changed_total);
+        if m.paths != Default::default() {
+            let _ = writeln!(
+                s,
+                "  paths: {} added, {} removed, {} changed",
+                m.paths.added, m.paths.removed, m.paths.changed
+            );
+        }
+        if let Some(d) = m.symmetry.as_ref().filter(|d| d.regressions_total > 0) {
+            symmetry_diff(&mut s, d);
+        }
+    }
+    s
+}
+
 pub fn step(st: &StepOut) -> String {
     let mut s = String::new();
     let (src, dst) = match &st.query {
