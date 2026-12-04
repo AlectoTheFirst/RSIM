@@ -247,3 +247,29 @@ async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
         "no link on interface GigabitEthernet0/0/0",
     );
 }
+
+#[tokio::test]
+async fn a_scenario_that_changes_no_routing_input_has_the_bgp_result_of_the_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+        .await
+        .unwrap();
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().expect("a snapshot");
+    let parts = |e: &estate::Estate| {
+        let b = e.bgp_routing.as_ref().expect("a BGP calculation");
+        let r = b.result.as_ref().expect("a result").as_ref().expect("ok");
+        let parts: Vec<_> = r.groups.iter().flat_map(|g| g.parts.clone()).collect();
+        (r.worst, parts)
+    };
+    let base = estate::build(&store, &snap).unwrap();
+    let (worst, base_parts) = parts(&base);
+    assert_eq!(worst, rsim_routing::bgp::ConvergenceKind::Converged);
+    // The base has components that only the collected selection decides.
+    let collected = rsim_routing::bgp::Method::CollectedState;
+    assert!(base_parts.iter().any(|p| p.method == collected));
+    // A host port of an access switch.
+    let layer = rsim_ingest::scenario::Layer::parse("link-down par-acc1:GigabitEthernet1/0/2");
+    let s = estate::build_scenario(&store, &snap, &[layer.unwrap()]).unwrap();
+    assert_eq!(parts(&s), (worst, base_parts));
+}

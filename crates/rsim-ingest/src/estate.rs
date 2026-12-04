@@ -125,6 +125,33 @@ enum Plan {
     Scenario(Box<ScenarioPlan>),
 }
 
+/// The BGP calculations of a pass, in order.
+struct BgpCalls<'a> {
+    scenario: Option<crate::bgp_build::Scenario<'a>>,
+    /// True if the pass keeps what each calculation reads.
+    keep: bool,
+    reads: Vec<crate::bgp_build::Read>,
+}
+
+impl BgpCalls<'_> {
+    /// The next calculation of the pass.
+    fn build(
+        &mut self,
+        devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
+        facts: &BTreeMap<String, Vec<crate::links::BgpPeerFact>>,
+        before: &crate::bgp_build::Rounds,
+    ) -> crate::bgp_build::BgpBuild {
+        let built = crate::bgp_build::build(devices, facts, before, self.scenario.as_ref());
+        if let Some(s) = &mut self.scenario {
+            s.call += 1;
+        }
+        if self.keep {
+            self.reads.push(built.read());
+        }
+        built
+    }
+}
+
 /// An OSPF adjacency layer with the 2 ends of its link.
 struct OspfEdit {
     /// The position of the layer in the scenario, from 0. `None` for an
@@ -2302,6 +2329,7 @@ fn assemble_pass(
     let scenario = match &plan {
         Plan::Scenario(sc) => Some(crate::bgp_build::Scenario {
             base: sc.base_bgp.as_ref(),
+            call: 0,
             down_addresses: &down_addresses,
             sessions: &sc.sessions,
             filters: &sc.filters,
@@ -2342,13 +2370,14 @@ fn assemble_pass(
     // router, not an endpoint.
     e.bgp = std::mem::take(&mut joined.bgp);
     e.seen = std::mem::take(&mut joined.seen);
-    // The BGP calculation over the sessions of the join.
-    let mut bgp_build = Some(crate::bgp_build::build(
-        &bgp_devices,
-        &e.bgp,
-        &crate::bgp_build::Rounds::new(),
-        scenario.as_ref(),
-    ));
+    // The BGP calculation over the sessions of the join. The base pass of
+    // a scenario keeps what each calculation reads.
+    let mut calls = BgpCalls {
+        scenario,
+        keep: matches!(plan, Plan::Base),
+        reads: Vec::new(),
+    };
+    let mut bgp_build = Some(calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new()));
     // The rounds of the routing calculation: OSPF with the BGP routes that
     // the round before installs, the IGP views of the devices with BGP, and
     // BGP over them, until a round installs the BGP routes of the round
@@ -2382,7 +2411,7 @@ fn assemble_pass(
                 &ospf_in,
                 patches,
             );
-            last = crate::bgp_build::build(&bgp_devices, &e.bgp, state, scenario.as_ref());
+            last = calls.build(&bgp_devices, &e.bgp, state);
             let next = last.installed.clone();
             if tail.len() >= 16 {
                 tail.pop_front();
@@ -2424,7 +2453,7 @@ fn assemble_pass(
                     &ospf_in,
                     patches,
                 );
-                last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled, scenario.as_ref());
+                last = calls.build(&bgp_devices, &e.bgp, &settled);
                 mark_oscillating(
                     &mut last,
                     &bgp_devices,
@@ -2470,7 +2499,7 @@ fn assemble_pass(
                     &ospf_in,
                     patches,
                 );
-                last = crate::bgp_build::build(&bgp_devices, &e.bgp, &settled, scenario.as_ref());
+                last = calls.build(&bgp_devices, &e.bgp, &settled);
                 mark_oscillating(
                     &mut last,
                     &bgp_devices,
@@ -2484,6 +2513,7 @@ fn assemble_pass(
             }
         };
         e.notes.entry("estate".to_string()).or_default().push(note);
+        last.reads = std::mem::take(&mut calls.reads);
         bgp_build = Some(last);
     }
     // The notes of the last OSPF build, and the database guard of its
@@ -3915,6 +3945,7 @@ mod layer_tests {
             notes: BTreeMap::new(),
             installed: s0,
             refused: Vec::new(),
+            reads: Vec::new(),
         };
         let why = "routing rounds: a cycle of 2 rounds from round 1";
         mark_oscillating(
