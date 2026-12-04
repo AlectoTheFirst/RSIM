@@ -637,7 +637,10 @@ fn saml_end_to_end_metadata_login_acs_replay_and_deny() {
     let admin = setup_admin(&s);
 
     let ck = rcgen::generate_simple_self_signed(vec!["idp.example.net".into()]).unwrap();
-    let idp_pem = ck.cert.pem();
+    let idp_pem = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        BASE64_STD.encode(ck.cert.der().as_ref())
+    );
     let rng = SystemRandom::new();
     let kp = EcdsaKeyPair::from_pkcs8(
         &ECDSA_P256_SHA256_FIXED_SIGNING,

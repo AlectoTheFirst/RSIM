@@ -237,9 +237,21 @@ pub(crate) fn random_hex(n_bytes: usize) -> Result<String, Problem> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Constant-time comparison of two byte slices.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Constant-time comparison of two UTF-8 strings.
 pub(crate) fn eq_const_time(a: &str, b: &str) -> bool {
-    ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+    ct_eq(a.as_bytes(), b.as_bytes())
 }
 
 /// Completes federated sign-in against the inventory database and returns a

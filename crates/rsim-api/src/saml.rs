@@ -21,8 +21,9 @@ use crate::handler::{Request, Response, State};
 use crate::inventory::from_error;
 use crate::problem::Problem;
 use crate::sso::{
-    PENDING_TTL, complete_federated_sign_in, eq_const_time, parse_form_urlencoded, prune_pending,
-    public_origin, random_base64url, random_hex, read_sso_cookie, redirect_error, set_sso_cookie,
+    PENDING_TTL, complete_federated_sign_in, ct_eq, eq_const_time, parse_form_urlencoded,
+    prune_pending, public_origin, random_base64url, random_hex, read_sso_cookie, redirect_error,
+    set_sso_cookie,
 };
 
 const NS_SAMLP: &str = "urn:oasis:names:tc:SAML:2.0:protocol";
@@ -624,9 +625,7 @@ fn verify_element_signature(target: &XmlElem, keys: &[CertPublicKey]) -> Result<
         DIGEST_SHA512 => digest(&SHA512, canonical_target.as_bytes()),
         _ => return Err(format!("unsupported DigestMethod {digest_alg}")),
     };
-    if ring::constant_time::verify_slices_are_equal(computed_digest.as_ref(), &expected_digest)
-        .is_err()
-    {
+    if !ct_eq(computed_digest.as_ref(), &expected_digest) {
         return Err("Reference digest mismatch".into());
     }
 
@@ -866,7 +865,11 @@ impl XmlElem {
             .map(|a| a.value.as_str())
     }
 
-    fn children<'a>(&'a self, ns: &'a str, local: &'a str) -> impl Iterator<Item = &'a XmlElem> {
+    fn children<'a, 'b>(
+        &'a self,
+        ns: &'b str,
+        local: &'b str,
+    ) -> impl Iterator<Item = &'a XmlElem> + use<'a, 'b> {
         self.children.iter().filter_map(move |n| match n {
             XmlNode::Elem(e) if e.ns_uri == ns && e.local == local => Some(e),
             _ => None,
@@ -1049,12 +1052,14 @@ impl<'a> XmlParser<'a> {
             }
         }
 
-        let (prefix, local) = split_qname(&raw_name);
+        let (prefix_str, local_str) = split_qname(&raw_name);
+        let prefix = prefix_str.to_string();
+        let local = local_str.to_string();
         let ns_uri = if prefix.is_empty() {
             ns_scope.get("").cloned().unwrap_or_default()
         } else {
             ns_scope
-                .get(prefix)
+                .get(&prefix)
                 .cloned()
                 .ok_or_else(|| format!("unbound namespace prefix {prefix}"))?
         };
@@ -1138,8 +1143,8 @@ impl<'a> XmlParser<'a> {
         Ok(XmlElem {
             node_id,
             raw_name,
-            prefix: prefix.to_string(),
-            local: local.to_string(),
+            prefix,
+            local,
             ns_uri,
             ns_scope,
             attrs,
@@ -1520,7 +1525,10 @@ mod tests {
 
     fn test_idp_cert_and_key() -> (String, EcdsaKeyPair) {
         let ck = rcgen::generate_simple_self_signed(vec!["idp.example.net".into()]).unwrap();
-        let pem = ck.cert.pem();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            BASE64_STD.encode(ck.cert.der().as_ref())
+        );
         let pkcs8 = ck.signing_key.serialize_der();
         let rng = SystemRandom::new();
         let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng).unwrap();
