@@ -160,7 +160,7 @@ fn the_suite_routes_run_a_suite_of_the_suite_folder_on_a_twin() {
     let twin = snapshot(&s);
 
     let r = get(&s, &format!("/v1/twins/{twin}/suites/guardrails"));
-    // A suite file can change, so the response has no ETag.
+    // The response of a suite has no ETag.
     assert_eq!(r.header("etag"), None);
     let v = expect(r, 200);
     assert_eq!(
@@ -386,8 +386,7 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     assert_eq!(v["twin"]["layers"].as_array().unwrap().len(), 4);
     assert_eq!(v["suites"], json!(["guardrails"]));
 
-    // The layers change no routing input, so no route, no session and no
-    // convergence state changes.
+    // No layer changes a routing input.
     let confirmed = &v["confirmed"];
     assert_eq!(confirmed["routes_total"], 0);
     assert_eq!(confirmed["sessions"], json!([]));
@@ -467,6 +466,25 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
         vrfs.contains(&json!({"device": "fra-dc-bl1", "vrf": "PROD"})),
         "{vrfs:#?}"
     );
+
+    // The stateful symmetry of a queried flow, on the base and on the twin.
+    let symmetry = |twin: &str| {
+        let body = flow("10.22.110.21", "10.11.10.11", "tcp", 443);
+        let r = send(
+            &s,
+            "POST",
+            &format!("/v1/twins/{twin}/queries"),
+            Some(&body),
+            &[],
+        );
+        assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
+        let at = r.header("location").unwrap().to_string();
+        expect(get(&s, &format!("{at}/claims/stateful-symmetry")), 200)
+    };
+    assert_eq!(symmetry(&base)["result"], "confirmed");
+    let queried = symmetry(&twin);
+    assert_eq!(queried["result"], "refuted");
+    assert_eq!(queried["evidence"][0]["reason"], "reply_fails");
 
     // The same request gives the same bytes, and the tool gives the report.
     assert_eq!(get(&s, &path).body, bytes);

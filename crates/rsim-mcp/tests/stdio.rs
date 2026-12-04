@@ -988,6 +988,114 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
 
 #[test]
 #[allow(clippy::disallowed_methods)]
+fn the_suite_tools_read_the_suite_folder_and_write_nothing() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-suites");
+    let _ = std::fs::remove_dir_all(&root);
+    let (data, suites) = (root.join("data"), root.join("suites"));
+    fixture_store::write_triangle(&data);
+    std::fs::create_dir_all(&suites).unwrap();
+    let flow = |dst: &str| {
+        json!({
+            "ingress": "r1/Ethernet1/3",
+            "source.ip": "203.0.113.10",
+            "destination.ip": dst,
+            "network.transport": "tcp",
+            "source.port": 40000,
+            "destination.port": 22,
+        })
+    };
+    let suite = json!({
+        "rsim_suite": 1,
+        "name": "guardrails",
+        "assertions": [
+            {"name": "to-r2", "claim": "reachable", "query": flow("203.0.113.65")},
+            {"name": "bgp-net", "claim": "isolated", "query": flow("192.0.2.130")},
+        ]
+    });
+    std::fs::write(suites.join("guardrails.json"), suite.to_string()).unwrap();
+    let before = (files(&data), files(&suites));
+    let dir = empty_dir("suites-cwd");
+    let (folder, named) = (data.display().to_string(), suites.display().to_string());
+    let down = json!(["r1:Ethernet1/1"]);
+    let messages = vec![
+        request(1, "server/discover", json!({}), true),
+        request(2, "tools/list", json!({}), true),
+        call(3, "list_suites", json!({}), true),
+        call(
+            4,
+            "run_suite",
+            json!({"topology": "store", "suite": "guardrails"}),
+            true,
+        ),
+        call(
+            5,
+            "run_suite",
+            json!({"topology": "store", "suite": "guardrails", "down": down}),
+            true,
+        ),
+        call(
+            6,
+            "impact_report",
+            json!({"topology": "store", "down": down, "limit": 3}),
+            true,
+        ),
+        call(7, "impact_report", json!({"topology": "store"}), true),
+        call(
+            8,
+            "run_suite",
+            json!({"topology": "store", "suite": "none"}),
+            true,
+        ),
+    ];
+    let args = ["--store", folder.as_str(), "--suites", named.as_str()];
+    let r = session_with(&dir, &args, &messages);
+    let list = &by_id(&r, 2)["result"];
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 13);
+    for name in ["list_suites", "run_suite", "impact_report"] {
+        let t = tools.iter().find(|t| t["name"] == name);
+        let t = t.unwrap_or_else(|| panic!("no tool {name}"));
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{name}");
+    }
+    let result = |id: u64| {
+        let v = &by_id(&r, id)["result"];
+        assert_eq!(v["isError"], false, "{v}");
+        &v["structuredContent"]
+    };
+    let listed = result(3);
+    check_output_in_schema(list, "list_suites", listed);
+    assert_eq!(
+        listed["suites"],
+        json!([{"suite": "guardrails", "assertions": 2}])
+    );
+    let base = result(4);
+    check_output_in_schema(list, "run_suite", base);
+    assert_eq!(base["result"], "pass");
+    let with_down = result(5);
+    assert_eq!(with_down["result"], "unknown");
+    assert_eq!(
+        with_down["twin"]["layers"],
+        json!(["link-down r1:Ethernet1/1"])
+    );
+    let impact = result(6);
+    check_output_in_schema(list, "impact_report", impact);
+    assert_eq!(impact["suites"], json!(["guardrails"]));
+    assert_eq!(impact["confirmed"]["routes_total"], 9);
+    assert_eq!(impact["confirmed"]["routes"].as_array().unwrap().len(), 3);
+    assert_eq!(impact["uncertain"][0]["cause"], "U16");
+    for (id, code) in [(7, "invalid_query"), (8, "unknown_suite")] {
+        let refused = &by_id(&r, id)["result"];
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(refused["structuredContent"]["error"]["code"], code);
+    }
+
+    assert_eq!((files(&data), files(&suites)), before);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    remove_dir(&dir);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
 fn a_caller_with_no_write_scope_reads_a_scenario_and_writes_none() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-mcp-read-only");
     let _ = std::fs::remove_dir_all(&root);
