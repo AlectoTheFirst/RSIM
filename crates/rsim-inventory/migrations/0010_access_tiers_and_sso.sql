@@ -181,7 +181,7 @@ INSERT INTO auth_settings (id, local_enabled, sso_token_max_days) VALUES (1, tru
 ALTER TABLE users
     ADD COLUMN tier_id bigint REFERENCES access_tiers (id) ON DELETE RESTRICT,
     ADD COLUMN manage_own_api_keys boolean NOT NULL DEFAULT false,
-    ADD COLUMN auth_source text NOT NULL DEFAULT 'local' CHECK (auth_source IN ('local', 'oidc', 'saml')),
+    ADD COLUMN auth_source text NOT NULL DEFAULT 'local',
     ADD COLUMN provider_id bigint REFERENCES sso_providers (id) ON DELETE CASCADE,
     ADD COLUMN external_subject text,
     ADD COLUMN sso_groups text[] NOT NULL DEFAULT ARRAY[]::text[];
