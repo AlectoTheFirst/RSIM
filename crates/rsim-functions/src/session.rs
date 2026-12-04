@@ -91,9 +91,7 @@ impl NetFunction for SessionLookup {
         let mut out = Vec::new();
         let mut rest = input.clone();
         for (i, s) in sessions.iter().enumerate() {
-            if let (Some(sv), Some(cv)) = (&s.vrf, ctx.vrf.known())
-                && sv != cv
-            {
+            if s.vrf.as_ref() != ctx.vrf.known() {
                 continue;
             }
             let index = u32::try_from(i).expect("too many sessions");
@@ -266,6 +264,15 @@ impl NetFunction for SessionCommit {
                 ReasonCode::Passed,
                 "not translated, no session",
                 ctx.clone(),
+                state,
+            )];
+        }
+        if matches!(ctx.vrf, Attr::Unknown) {
+            return vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::UnknownAttribute,
+                "VRF not known for session commit",
+                ctx,
                 state,
             )];
         }

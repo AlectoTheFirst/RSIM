@@ -95,6 +95,7 @@ fn exact(m: Match) -> RulePredicate {
 fn vlan_is(v: u16) -> RulePredicate {
     exact(Match {
         vlan: PortCond::In(vec![(v, v)]),
+        vlan_tpid: PortCond::one(rsim_core::bits::TPID_8021Q),
         ..Match::any()
     })
 }
@@ -115,6 +116,9 @@ pub(crate) fn with_inner_tag(
     state: &FlowState,
     f: impl FnOnce(&PacketSet) -> Vec<Branch>,
 ) -> Vec<Branch> {
+    if input.is_empty() {
+        return Vec::new();
+    }
     let (inner, rest) = input.split_inner_vlan();
     if inner.is_empty() {
         return f(input);
@@ -606,7 +610,8 @@ impl NetFunction for MacLookup {
                 )];
             };
             let mut out = Vec::new();
-            let (rest, unclear) = if let Some(table) = self.tables.get(bd) {
+            let (rest, unclear) = if let Some(table) = self.tables.get(bd).filter(|t| !t.is_empty())
+            {
                 let mp = input.partition_by_dst_mac(table);
                 for (mac, e, matched) in mp.matched {
                     if matched.is_empty() {
@@ -970,11 +975,17 @@ impl NetFunction for PortEgress {
                         ),
                     );
                 }
-                if mp.uncertain.is_empty() {
-                    mp.unmatched
-                } else {
-                    mp.unmatched.union(&mp.uncertain)
-                }
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        mp.uncertain,
+                        ReasonCode::UnknownAttribute,
+                        "destination MAC not known",
+                        ctx,
+                        state,
+                    ),
+                );
+                mp.unmatched
             };
             push_nonempty(
                 &mut out,

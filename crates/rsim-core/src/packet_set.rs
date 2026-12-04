@@ -163,6 +163,7 @@ pub struct Rewrite {
     pub dst_mac: Option<FieldValue<Mac>>,
     pub vlan: Option<FieldValue<u16>>,
     pub l2_priority: Option<FieldValue<u8>>,
+    pub inner_l2_priority: Option<FieldValue<u8>>,
     pub mpls_tc: Option<FieldValue<u8>>,
 }
 
@@ -192,16 +193,29 @@ impl Rewrite {
             }
             _ => None,
         };
-        let h_v6 = match (h.src_ip, h.dst_ip) {
-            (FieldValue::Known(a), _) | (_, FieldValue::Known(a)) => Some(a.is_ipv6()),
+        let encap_v6 = match h.encap.first() {
+            Some(
+                crate::header::Encap::Gre { src, .. }
+                | crate::header::Encap::Vxlan { src, .. }
+                | crate::header::Encap::Wireguard { src, .. }
+                | crate::header::Encap::Vcmp { src, .. },
+            ) => Some(src.is_ipv6()),
             _ => None,
         };
-        let ip_val = |v: Option<FieldValue<std::net::IpAddr>>| match (v, both_ip_v6, h_v6) {
-            (Some(FieldValue::Known(a)), None, Some(v6)) if a.is_ipv6() != v6 => {
+        let h_v6 = match (h.src_ip, h.dst_ip) {
+            (FieldValue::Known(a), _) | (_, FieldValue::Known(a)) => Some(a.is_ipv6()),
+            _ => encap_v6,
+        };
+        let can_flip = both_ip_v6.is_some_and(|v6| encap_v6.is_none_or(|ev6| ev6 == v6));
+        let ip_val = |v: Option<FieldValue<std::net::IpAddr>>| match (v, can_flip, h_v6) {
+            (Some(FieldValue::Known(a)), false, Some(v6)) if a.is_ipv6() != v6 => {
                 Some(FieldValue::Unknown)
             }
             _ => v,
         };
+        let (outer_presence, inner_presence) = h.tag_presence();
+        let outer_absent = outer_presence == Some(false);
+        let inner_absent = inner_presence == Some(false);
         set(&mut h.src_ip, ip_val(self.src_ip));
         set(&mut h.dst_ip, ip_val(self.dst_ip));
         set(&mut h.src_port, self.src_port);
@@ -210,8 +224,13 @@ impl Rewrite {
         set(&mut h.ecn, self.ecn);
         set(&mut h.src_mac, self.src_mac);
         set(&mut h.dst_mac, self.dst_mac);
-        set(&mut h.vlan, self.vlan);
-        set(&mut h.l2_priority, self.l2_priority);
+        if !outer_absent {
+            set(&mut h.vlan, self.vlan);
+            set(&mut h.l2_priority, self.l2_priority);
+        }
+        if !inner_absent {
+            set(&mut h.inner_l2_priority, self.inner_l2_priority);
+        }
         set(&mut h.mpls_tc, self.mpls_tc);
     }
 
@@ -237,6 +256,7 @@ impl Rewrite {
         push(bits::DST_MAC, self.dst_mac.map(m));
         push(bits::VLAN, self.vlan.map(n));
         push(bits::L2_PRIORITY, self.l2_priority.map(b));
+        push(bits::INNER_L2_PRIORITY, self.inner_l2_priority.map(b));
         push(bits::MPLS_TC, self.mpls_tc.map(b));
         out
     }
@@ -550,6 +570,14 @@ impl PacketSet {
             let e = ops.dd.and(o, ops.base.eq)?;
             ops.memo.insert((MEMO_ORIGINAL, self.edge), e);
             Ok(e)
+        })
+    }
+
+    /// Keeps the members whose original request is in `orig`.
+    pub fn filter_original(&self, orig: &PacketSet) -> PacketSet {
+        self.op(&[orig], |ops| {
+            let o = ops.dd.exists(orig.edge, ops.base.cur_inner_cube)?;
+            ops.dd.and(self.edge, o)
         })
     }
 
@@ -1057,20 +1085,15 @@ impl PacketSet {
                         }
                         Ok(())
                     };
+                    if node.depth == width || node.children == [None, None] {
+                        give(ops, edge, &best, None)?;
+                        continue;
+                    }
                     if let Some(k) = uniform(n)
                         && (node.entry.is_some() || best.as_ref().is_some_and(|b| b.1 == k))
                     {
                         let e = best.as_ref().map_or(0, |b| b.0);
-                        if node.entry.is_none() {
-                            // The packets between the entries of the subtree
-                            // match the entry above.
-                            give(ops, Edge::FALSE, &Some((e, k.clone())), None)?;
-                        }
                         give(ops, edge, &Some((e, k)), Some(n))?;
-                        continue;
-                    }
-                    if node.depth == width || node.children == [None, None] {
-                        give(ops, edge, &best, None)?;
                         continue;
                     }
                     let v = ops.dd.var(bit_lvl(node.depth))?;
@@ -1368,13 +1391,40 @@ impl PacketSet {
         let fields = rw.fields();
         self.op(&[], |ops| {
             let mut s = self.edge;
+            let mut non_ip = Vec::new();
             if let Some(v6) = both_ip_v6 {
-                let af_cube = ops.cube(&[bits::AF], Bank::Current)?;
-                let e = ops.dd.exists(s, af_cube)?;
                 let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
-                s = ops.dd.and(e, af)?;
+                let plain = {
+                    let mut b = ops.builder();
+                    let none = b.value(bits::ENCAP_KIND, Bank::Current, bits::ENCAP_NONE)?;
+                    let mpls = b.value(bits::ENCAP_KIND, Bank::Current, bits::ENCAP_MPLS)?;
+                    b.dd.or(none, mpls)?
+                };
+                let safe_mask = ops.dd.or(af, plain)?;
+                let mut can_flip = ops.dd.and(s, safe_mask)?;
+                let mut cannot_flip = ops.dd.diff(s, safe_mask)?;
+                if can_flip != Edge::FALSE {
+                    let af_cube = ops.cube(&[bits::AF], Bank::Current)?;
+                    let e = ops.dd.exists(can_flip, af_cube)?;
+                    can_flip = ops.dd.and(e, af)?;
+                }
+                for (f, v) in fields {
+                    if f == bits::SRC_IP || f == bits::DST_IP {
+                        if can_flip != Edge::FALSE {
+                            can_flip = rewrite_field(ops, can_flip, f, v)?;
+                        }
+                        if cannot_flip != Edge::FALSE {
+                            cannot_flip = rewrite_field(ops, cannot_flip, f, FieldValue::Unknown)?;
+                        }
+                    } else {
+                        non_ip.push((f, v));
+                    }
+                }
+                s = ops.dd.or(can_flip, cannot_flip)?;
+            } else {
+                non_ip = fields;
             }
-            for (f, v) in fields {
+            for (f, v) in non_ip {
                 let ip_v6 = match (f, rw.src_ip, rw.dst_ip) {
                     (x, Some(FieldValue::Known(a)), _) if x == bits::SRC_IP => Some(a.is_ipv6()),
                     (x, _, Some(FieldValue::Known(a))) if x == bits::DST_IP => Some(a.is_ipv6()),
@@ -1802,10 +1852,38 @@ impl PacketSet {
         if Arc::ptr_eq(arena, &self.arena) {
             return self.clone();
         }
-        let src = self.arena.lock();
-        let e = arena
-            .run(|ops| ops.dd.import(&src.dd, self.edge))
-            .unwrap_or(Edge::FALSE);
+        let src_first = (Arc::as_ptr(&self.arena) as usize) < (Arc::as_ptr(arena) as usize);
+        let (src, mut dst) = if src_first {
+            let s = self.arena.lock();
+            let d = arena.lock();
+            (s, d)
+        } else {
+            let d = arena.lock();
+            let s = self.arena.lock();
+            (s, d)
+        };
+        if let Some(fault) = &src.fault {
+            if dst.fault.is_none() {
+                dst.fault = Some(fault.clone());
+            }
+            return PacketSet {
+                arena: Arc::clone(arena),
+                edge: Edge::FALSE,
+            };
+        }
+        if dst.fault.is_some() {
+            return PacketSet {
+                arena: Arc::clone(arena),
+                edge: Edge::FALSE,
+            };
+        }
+        let e = match dst.dd.import(&src.dd, self.edge) {
+            Ok(e) => e,
+            Err(fault) => {
+                dst.fault = Some(fault);
+                Edge::FALSE
+            }
+        };
         PacketSet {
             arena: Arc::clone(arena),
             edge: e,
@@ -2040,5 +2118,142 @@ fn find_entry<V, T: PrefixTable<V> + ?Sized>(table: &T, p: Prefix) -> Option<usi
             return node.entry.map(|e| e.0);
         }
         n = node.children[usize::from(addr_bit(p.addr(), node.depth))]?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::{Encap, PROTO_TCP};
+    use crate::prefix_table::TriePrefixTable;
+    use crate::set::SetBase;
+    use crate::spec::SetSpec;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn rewrite_apply_to_matches_packet_set_for_encap_family_and_absent_tag() {
+        let mut h = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
+        h.src_ip = FieldValue::Unknown;
+        h.dst_ip = FieldValue::Unknown;
+        h.encap = vec![Encap::Gre {
+            src: ip("10.0.0.1"),
+            dst: ip("10.0.0.2"),
+        }];
+        let rw = Rewrite {
+            dst_ip: Some(FieldValue::Known(ip("2001:db8::1"))),
+            ..Rewrite::default()
+        };
+        rw.apply_to(&mut h);
+        assert_eq!(h.dst_ip, FieldValue::Unknown);
+
+        let mut untagged = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
+        untagged.vlan = FieldValue::Absent;
+        untagged.l2_priority = FieldValue::Unstated;
+        let rw_pri = Rewrite {
+            l2_priority: Some(FieldValue::Known(5)),
+            ..Rewrite::default()
+        };
+        rw_pri.apply_to(&mut untagged);
+        assert_eq!(untagged.l2_priority, FieldValue::Unstated);
+    }
+
+    #[test]
+    fn dual_ip_family_flip_does_not_corrupt_encap_addresses() {
+        let arena = SetArena::standalone();
+        let mut h = Header::request(ip("2001:db8::1"), ip("2001:db8::2"), PROTO_TCP);
+        h.encap = vec![Encap::Gre {
+            src: ip("2001:db8::1"),
+            dst: ip("2001:db8::2"),
+        }];
+        let ps = PacketSet::single_fields(&arena, &h);
+        let rw = Rewrite {
+            src_ip: Some(FieldValue::Known(ip("10.0.0.1"))),
+            dst_ip: Some(FieldValue::Known(ip("10.0.0.2"))),
+            ..Rewrite::default()
+        };
+        let out = ps.rewrite(&rw);
+        let w = out.witness().unwrap().current;
+        assert_eq!(
+            w.encap,
+            vec![Encap::Gre {
+                src: ip("2001:db8::1"),
+                dst: ip("2001:db8::2"),
+            }]
+        );
+        assert_eq!(w.src_ip, FieldValue::Unknown);
+        assert_eq!(w.dst_ip, FieldValue::Unknown);
+
+        let mut h2 = h;
+        rw.apply_to(&mut h2);
+        assert_eq!(h2.src_ip, FieldValue::Unknown);
+        assert_eq!(h2.dst_ip, FieldValue::Unknown);
+    }
+
+    #[test]
+    fn copy_to_propagates_source_arena_fault() {
+        let base = SetBase::build([]).unwrap();
+        let src = SetArena::new(&base, Some(1));
+        let dst = SetArena::new(&base, None);
+        src.record(DdError::NodeBudget { budget: 1 });
+        let ps = PacketSet {
+            arena: Arc::clone(&src),
+            edge: Edge::FALSE,
+        };
+        let copied = ps.copy_to(&dst);
+        assert!(copied.is_empty());
+        assert!(matches!(
+            dst.fault(),
+            Some(DdError::NodeBudget { budget: 1 })
+        ));
+    }
+
+    #[test]
+    fn partition_by_group_keeps_leaf_exact_and_omits_shadowed_supernet() {
+        let arena = SetArena::standalone();
+        let mut t = TriePrefixTable::new();
+        t.insert("10.0.0.0/8".parse().unwrap(), 1u32);
+        t.insert("10.1.0.0/16".parse().unwrap(), 1u32);
+        t.insert("10.2.0.0/16".parse().unwrap(), 1u32);
+        t.insert("10.128.0.0/9".parse().unwrap(), 2u32);
+        let spec = SetSpec {
+            dst_ip: Some(vec!["10.1.0.0/16".parse().unwrap()]),
+            ..SetSpec::default()
+        };
+        let ps = PacketSet::from_spec(&arena, &spec);
+        let uniform = |n: u32| {
+            let node = t.walk_node(n);
+            if node.depth >= 9 {
+                if !addr_bit(node.key, 8) {
+                    Some(1u32)
+                } else {
+                    Some(2u32)
+                }
+            } else {
+                None
+            }
+        };
+        let part = ps.partition_by_group(AddrField::Dst, &t, &|v| *v, &uniform);
+        assert_eq!(part.groups.len(), 1);
+        let g = &part.groups[0];
+        assert_eq!(g.key, 1);
+        assert!(g.entries.is_empty());
+        assert_eq!(g.subtrees.len(), 1);
+
+        let leaf_spec = SetSpec {
+            dst_ip: Some(vec!["10.128.1.0/24".parse().unwrap()]),
+            ..SetSpec::default()
+        };
+        let leaf_ps = PacketSet::from_spec(&arena, &leaf_spec);
+        let leaf_part = leaf_ps.partition_by_group(AddrField::Dst, &t, &|v| *v, &uniform);
+        assert_eq!(leaf_part.groups.len(), 1);
+        let lg = &leaf_part.groups[0];
+        assert_eq!(lg.key, 2);
+        assert!(lg.subtrees.is_empty());
+        assert_eq!(lg.entries.len(), 1);
+        assert_eq!(t.entry(lg.entries[0]).0, "10.128.0.0/9".parse().unwrap());
     }
 }

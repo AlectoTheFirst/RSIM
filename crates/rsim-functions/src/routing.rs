@@ -226,6 +226,9 @@ impl NetFunction for RouteLookup {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let Some(vrf) = ctx.vrf.known() else {
             return vec![self.meta.unknown(
                 input.clone(),
@@ -360,17 +363,39 @@ impl RouteLookup {
                     );
                     return;
                 }
-                out.push(
+                let plain = set.decapsulate().plain;
+                let encapsulated = set.difference(&plain);
+                let wireguard = encapsulated.wireguard();
+                let other = encapsulated.difference(&wireguard);
+                push_nonempty(
+                    out,
                     self.meta
                         .branch(
-                            set,
+                            plain,
                             Outcome::Deliver(Destination::Device(self.meta.device.clone())),
                             Reason::new(ReasonCode::Delivered, detail),
                             ctx.clone(),
                             state,
                         )
-                        .with_spans(spans),
+                        .with_spans(spans.clone()),
                 );
+                for (enc, kind) in [(wireguard, "WireGuard"), (other, "encapsulated")] {
+                    push_nonempty(
+                        out,
+                        self.meta
+                            .unknown(
+                                enc,
+                                ReasonCode::UnhandledStanza,
+                                format!(
+                                    "{kind} packet at {}, decapsulation not modelled",
+                                    self.meta.device
+                                ),
+                                ctx,
+                                state,
+                            )
+                            .with_spans(spans.clone()),
+                    );
+                }
                 return;
             }
             RouteKind::Null => {
@@ -677,6 +702,9 @@ impl NetFunction for NextHopResolution {
         self.egress.values().cloned().collect()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if input.is_empty() {
+            return Vec::new();
+        }
         let (Some(iface), Some(nh)) = (ctx.egress_interface.known(), ctx.next_hop.known()) else {
             return vec![self.meta.unknown(
                 input.clone(),

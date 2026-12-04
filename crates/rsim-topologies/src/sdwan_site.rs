@@ -281,7 +281,7 @@ fn edge(b: &mut TwinBuilder, e: &Edge, far: &Edge, private_tunnel: TunnelState, 
             .collect(),
         steering,
         mandatory: if pin_dns {
-            BTreeSet::from(["dns".to_string()])
+            BTreeSet::from([0])
         } else {
             BTreeSet::new()
         },

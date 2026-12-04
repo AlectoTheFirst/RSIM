@@ -53,6 +53,7 @@ fn a_reply_through_a_source_nat_that_selects_a_port_matches_its_session() {
     let lookup = twin.function(&fid("fra01-fgt-01/session-lookup")).unwrap();
     let ctx = Context {
         device: rsim_core::Attr::Known("fra01-fgt-01".into()),
+        vrf: rsim_core::Attr::Known(VrfId::new("root")),
         ..Context::default()
     };
     let out = lookup.apply(&reply, &ctx, b.state);

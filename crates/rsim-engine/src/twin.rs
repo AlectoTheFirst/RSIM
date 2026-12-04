@@ -429,6 +429,9 @@ fn validate_composition(
     }
     let mut errors = Vec::new();
     for (i, &id) in ids.iter().enumerate() {
+        if !reachable[i] {
+            continue;
+        }
         let f = &functions[id];
         for attr in f.requires() {
             if avail[i] & attr.bit() != 0 {

@@ -452,7 +452,13 @@ impl<'t> Executor<'t> {
                                 let reply_arena = self.twin.run_arena(self.opts.node_budget);
                                 let rs_fwd = b.packets.copy_to(&reply_arena);
                                 let rs = rs_fwd.reply();
-                                if *branches >= self.opts.max_branches {
+                                if let Err(Stop::Fault(DdError::NodeBudget { budget })) =
+                                    fault_of(&rs)
+                                {
+                                    ReplyResult::NotRun(format!(
+                                        "reply over the node budget {budget}"
+                                    ))
+                                } else if *branches >= self.opts.max_branches {
                                     let sa = self.twin.arena(None);
                                     let rs_summary = rs.copy_to(&sa);
                                     drop(rs);
@@ -467,6 +473,7 @@ impl<'t> Executor<'t> {
                                         vec![o],
                                     )))
                                 } else {
+                                    let saved_branches = *branches;
                                     let reply_state = b.state.copy_to(&reply_arena);
                                     let r = fault_of(&rs).and_then(|()| {
                                         let q = Query {
@@ -488,6 +495,7 @@ impl<'t> Executor<'t> {
                                             )))
                                         }
                                         Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                                            *branches = saved_branches;
                                             ReplyResult::NotRun(format!(
                                                 "reply over the node budget {budget}"
                                             ))
@@ -652,8 +660,13 @@ impl<'t> Executor<'t> {
                     parent.clean &= done.clean;
                     parent.max_depth = parent.max_depth.max(done.max_depth + 1);
                     parent.paths += done.paths.max(1);
-                    if branched && parent.clean {
-                        parent.subtree_keys.extend(done.subtree_keys);
+                    if parent.clean && parent.subtree_keys.len() <= 256 {
+                        for k in done.subtree_keys {
+                            parent.subtree_keys.insert(k);
+                            if parent.subtree_keys.len() > 256 {
+                                break;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -684,6 +697,23 @@ impl<'t> Executor<'t> {
                         None => (b.packets.empty(), b.packets.clone()),
                     };
                     fault_of(&b.packets)?;
+                    let (looped, fresh, mixed) = if !looped.is_empty() && !fresh.is_empty() {
+                        let overlap = looped
+                            .project_original()
+                            .intersect(&fresh.project_original());
+                        if overlap.is_empty() {
+                            (looped, fresh, b.packets.empty())
+                        } else {
+                            let m = b.packets.filter_original(&overlap);
+                            let l = looped.difference(&m);
+                            let r = fresh.difference(&m);
+                            (l, r, m)
+                        }
+                    } else {
+                        (looped, fresh, b.packets.empty())
+                    };
+                    fault_of(&b.packets)?;
+                    let mut split_emitted = 0usize;
                     if !looped.is_empty() {
                         top.clean = false;
                         top.paths += 1;
@@ -695,12 +725,32 @@ impl<'t> Executor<'t> {
                             b.clone(),
                         );
                         nodes[parent].edges.push(edge);
-                        if !fresh.is_empty() {
+                        split_emitted += 1;
+                    }
+                    if !mixed.is_empty() {
+                        top.clean = false;
+                        top.paths += 1;
+                        let mut mixed_step = step.clone();
+                        mixed_step.output = mixed;
+                        let edge = terminal(
+                            mixed_step,
+                            Verdict::Unknown(Reason::new(
+                                ReasonCode::Loop,
+                                format!("partial loop at {next}"),
+                            )),
+                            b.clone(),
+                        );
+                        nodes[parent].edges.push(edge);
+                        if split_emitted > 0 {
                             *branches += 1;
                         }
+                        split_emitted += 1;
                     }
                     if fresh.is_empty() {
                         continue;
+                    }
+                    if split_emitted > 0 {
+                        *branches += 1;
                     }
                     let mut fresh_step = step;
                     fresh_step.output = fresh.clone();
@@ -887,7 +937,7 @@ fn assemble(
     };
     Answer {
         mode,
-        input: input.clone(),
+        input: input.copy_to(summary_arena),
         runs,
         summary,
         replies,

@@ -337,6 +337,10 @@ impl Match {
     /// Evaluates the predicate on one header with Kleene logic.
     pub fn eval(&self, h: &Header) -> Tri {
         let v6 = header_family(h);
+        let (outer, _) = h.tag_presence();
+        let (vlan, l2_priority, vlan_tpid, inner_vlan, inner_l2_priority, inner_vlan_tpid) =
+            effective_tag_fields(h);
+        let outer_tpid = eval_tpid(&self.vlan_tpid, vlan_tpid, outer);
         self.src_ip
             .eval(h.src_ip, v6)
             .and(self.dst_ip.eval(h.dst_ip, v6))
@@ -351,20 +355,17 @@ impl Match {
             .and(self.icmp_code.eval(h.icmp_code, bits::ICMP_CODE.width))
             .and(self.src_mac.eval(h.src_mac))
             .and(self.dst_mac.eval(h.dst_mac))
-            .and(self.vlan.eval(h.vlan, bits::VLAN.width))
-            .and(
-                self.l2_priority
-                    .eval(h.l2_priority, bits::L2_PRIORITY.width),
-            )
-            .and(self.vlan_tpid.eval(h.vlan_tpid, bits::VLAN_TPID.width))
-            .and(self.inner_vlan.eval(h.inner_vlan, bits::INNER_VLAN.width))
+            .and(self.vlan.eval(vlan, bits::VLAN.width))
+            .and(self.l2_priority.eval(l2_priority, bits::L2_PRIORITY.width))
+            .and(outer_tpid)
+            .and(self.inner_vlan.eval(inner_vlan, bits::INNER_VLAN.width))
             .and(
                 self.inner_l2_priority
-                    .eval(h.inner_l2_priority, bits::INNER_L2_PRIORITY.width),
+                    .eval(inner_l2_priority, bits::INNER_L2_PRIORITY.width),
             )
             .and(
                 self.inner_vlan_tpid
-                    .eval(h.inner_vlan_tpid, bits::INNER_VLAN_TPID.width),
+                    .eval(inner_vlan_tpid, bits::INNER_VLAN_TPID.width),
             )
             .and(self.mpls_tc.eval(h.mpls_tc, bits::MPLS_TC.width))
     }
@@ -380,6 +381,10 @@ impl Match {
             }
         }
         let v6 = header_family(h);
+        let (outer, _) = h.tag_presence();
+        let (vlan, l2_priority, vlan_tpid, inner_vlan, inner_l2_priority, inner_vlan_tpid) =
+            effective_tag_fields(h);
+        let outer_tpid = eval_tpid(&self.vlan_tpid, vlan_tpid, outer);
         let checks = [
             (
                 HeaderField::SrcIp,
@@ -450,44 +455,37 @@ impl Match {
             ),
             (
                 HeaderField::Vlan,
-                open(self.vlan.eval(h.vlan, bits::VLAN.width), h.vlan),
+                open(self.vlan.eval(vlan, bits::VLAN.width), vlan),
             ),
             (
                 HeaderField::L2Priority,
                 open(
-                    self.l2_priority
-                        .eval(h.l2_priority, bits::L2_PRIORITY.width),
-                    h.l2_priority,
+                    self.l2_priority.eval(l2_priority, bits::L2_PRIORITY.width),
+                    l2_priority,
                 ),
             ),
-            (
-                HeaderField::VlanTpid,
-                open(
-                    self.vlan_tpid.eval(h.vlan_tpid, bits::VLAN_TPID.width),
-                    h.vlan_tpid,
-                ),
-            ),
+            (HeaderField::VlanTpid, open(outer_tpid, vlan_tpid)),
             (
                 HeaderField::InnerVlan,
                 open(
-                    self.inner_vlan.eval(h.inner_vlan, bits::INNER_VLAN.width),
-                    h.inner_vlan,
+                    self.inner_vlan.eval(inner_vlan, bits::INNER_VLAN.width),
+                    inner_vlan,
                 ),
             ),
             (
                 HeaderField::InnerL2Priority,
                 open(
                     self.inner_l2_priority
-                        .eval(h.inner_l2_priority, bits::INNER_L2_PRIORITY.width),
-                    h.inner_l2_priority,
+                        .eval(inner_l2_priority, bits::INNER_L2_PRIORITY.width),
+                    inner_l2_priority,
                 ),
             ),
             (
                 HeaderField::InnerVlanTpid,
                 open(
                     self.inner_vlan_tpid
-                        .eval(h.inner_vlan_tpid, bits::INNER_VLAN_TPID.width),
-                    h.inner_vlan_tpid,
+                        .eval(inner_vlan_tpid, bits::INNER_VLAN_TPID.width),
+                    inner_vlan_tpid,
                 ),
             ),
             (
@@ -636,6 +634,59 @@ pub enum MatchClass {
     NoMatch,
 }
 
+#[allow(clippy::type_complexity)]
+fn effective_tag_fields(
+    h: &Header,
+) -> (
+    FieldValue<u16>,
+    FieldValue<u8>,
+    FieldValue<u16>,
+    FieldValue<u16>,
+    FieldValue<u8>,
+    FieldValue<u16>,
+) {
+    let (outer, inner) = h.tag_presence();
+    let tag_val = |v: FieldValue<u16>, present: Option<bool>| {
+        if present == Some(false) {
+            FieldValue::Absent
+        } else {
+            v
+        }
+    };
+    let tag_pri = |v: FieldValue<u8>, present: Option<bool>| {
+        if present == Some(false) {
+            FieldValue::Absent
+        } else {
+            v
+        }
+    };
+    let tag_tpid = |v: FieldValue<u16>, present: Option<bool>| match (v, present) {
+        (_, Some(false)) => FieldValue::Absent,
+        (FieldValue::Unstated, Some(true)) => FieldValue::Known(bits::TPID_8021Q),
+        _ => v,
+    };
+    (
+        tag_val(h.vlan, outer),
+        tag_pri(h.l2_priority, outer),
+        tag_tpid(h.vlan_tpid, outer),
+        tag_val(h.inner_vlan, inner),
+        tag_pri(h.inner_l2_priority, inner),
+        tag_tpid(h.inner_vlan_tpid, inner),
+    )
+}
+
+fn eval_tpid(cond: &PortCond, tpid: FieldValue<u16>, outer: Option<bool>) -> Tri {
+    if outer.is_none() && matches!(tpid, FieldValue::Unstated) {
+        match cond.eval(FieldValue::Known(bits::TPID_8021Q), bits::VLAN_TPID.width) {
+            Tri::False => Tri::False,
+            Tri::True if matches!(cond, PortCond::Any) => Tri::True,
+            _ => Tri::Unknown,
+        }
+    } else {
+        cond.eval(tpid, bits::VLAN_TPID.width)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +731,33 @@ mod tests {
             Match::any(),
         );
         assert_eq!(p.classify(&h()), MatchClass::Uncertain);
+    }
+
+    #[test]
+    fn eval_and_open_fields_follow_tag_presence_and_default_tpid() {
+        let base = h();
+        let inner_m = Match {
+            inner_vlan: PortCond::one(100),
+            ..Match::any()
+        };
+        assert_eq!(inner_m.eval(&base), Tri::False);
+        assert!(inner_m.open_fields(&base).is_empty());
+
+        let mut tagged = h();
+        tagged.vlan = FieldValue::Known(100);
+        let tpid_q = Match {
+            vlan_tpid: PortCond::one(bits::TPID_8021Q),
+            ..Match::any()
+        };
+        assert_eq!(tpid_q.eval(&tagged), Tri::True);
+        assert!(tpid_q.open_fields(&tagged).is_empty());
+
+        let tpid_ad = Match {
+            vlan_tpid: PortCond::one(bits::TPID_8021AD),
+            ..Match::any()
+        };
+        assert_eq!(tpid_ad.eval(&base), Tri::False);
+        assert!(tpid_ad.open_fields(&base).is_empty());
+        assert_eq!(tpid_q.eval(&base), Tri::Unknown);
     }
 }

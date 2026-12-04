@@ -1986,6 +1986,13 @@ impl<'a> L<'a> {
         if rules.is_empty() {
             return None;
         }
+        let meta = self.meta("inbound/vrf", self.span());
+        self.add(VrfSelection {
+            meta,
+            by_interface: BTreeMap::new(),
+            default_vrf: Some(vrf_of(global)),
+            next: self.id("inbound/session"),
+        });
         let meta = self.meta("inbound/session", self.span());
         self.add(SessionLookup {
             meta,
@@ -2003,17 +2010,10 @@ impl<'a> L<'a> {
         let meta = self.meta("inbound/commit", self.span());
         self.add(SessionCommit {
             meta,
-            next: self.id("inbound/vrf"),
+            next: self.id("route"),
             keep_untranslated: true,
         });
-        let meta = self.meta("inbound/vrf", self.span());
-        self.add(VrfSelection {
-            meta,
-            by_interface: BTreeMap::new(),
-            default_vrf: Some(vrf_of(global)),
-            next: self.id("route"),
-        });
-        Some(self.id("inbound/session"))
+        Some(self.id("inbound/vrf"))
     }
 }
 

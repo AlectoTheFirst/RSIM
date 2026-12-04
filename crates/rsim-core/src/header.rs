@@ -390,19 +390,27 @@ impl Header {
             }
             let done = match (d.field, d.value) {
                 (HeaderField::Vlan, DefaultValue::Absent) => {
-                    let any_tag_stated = !self.l2_priority.is_unstated()
-                        || !self.vlan_tpid.is_unstated()
-                        || !self.inner_vlan.is_unstated()
-                        || !self.inner_l2_priority.is_unstated()
-                        || !self.inner_vlan_tpid.is_unstated();
-                    !any_tag_stated && fill(&mut self.vlan, FieldValue::Absent)
+                    let (outer, inner) = self.tag_presence();
+                    if outer != Some(true) && inner == Some(false) {
+                        let done = fill(&mut self.vlan, FieldValue::Absent);
+                        if done {
+                            let _ = fill(&mut self.vlan_tpid, FieldValue::Absent);
+                            let _ = fill(&mut self.inner_vlan, FieldValue::Absent);
+                            let _ = fill(&mut self.inner_l2_priority, FieldValue::Absent);
+                            let _ = fill(&mut self.inner_vlan_tpid, FieldValue::Absent);
+                        }
+                        done
+                    } else {
+                        false
+                    }
                 }
                 (HeaderField::L2Priority, DefaultValue::Absent) => {
-                    !self.vlan.is_present() && fill(&mut self.l2_priority, FieldValue::Absent)
+                    self.tag_presence().0 == Some(false)
+                        && fill(&mut self.l2_priority, FieldValue::Absent)
                 }
                 (HeaderField::VlanTpid, DefaultValue::Tpid(t)) => {
-                    let stated = !self.inner_vlan.is_unstated() && self.inner_vlan.is_present();
-                    stated && fill(&mut self.vlan_tpid, FieldValue::Known(t))
+                    self.tag_presence().1 == Some(true)
+                        && fill(&mut self.vlan_tpid, FieldValue::Known(t))
                 }
                 (HeaderField::Dscp, DefaultValue::Number(n)) => {
                     fill(&mut self.dscp, FieldValue::Known(n))
@@ -827,5 +835,36 @@ mod tests {
         assert!(fields(&applied).contains(&HeaderField::SrcPort));
         assert_eq!(udp.tcp_flags, FieldValue::Absent);
         assert_eq!(udp.icmp_type, FieldValue::Absent);
+    }
+
+    #[test]
+    fn apply_defaults_follows_tag_presence() {
+        let mut h = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
+        h.inner_vlan = FieldValue::Absent;
+        h.apply_defaults();
+        assert_eq!(h.vlan, FieldValue::Absent);
+        assert_eq!(h.l2_priority, FieldValue::Absent);
+        assert_eq!(h.vlan_tpid, FieldValue::Absent);
+        assert_eq!(h.inner_l2_priority, FieldValue::Absent);
+        assert_eq!(h.inner_vlan_tpid, FieldValue::Absent);
+
+        let mut qinq = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
+        qinq.inner_l2_priority = FieldValue::Known(5);
+        qinq.apply_defaults();
+        assert_eq!(qinq.vlan_tpid, FieldValue::Known(crate::bits::TPID_8021AD));
+
+        let mut absent_outer = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
+        absent_outer.vlan = FieldValue::Absent;
+        absent_outer.inner_vlan = FieldValue::Known(200);
+        absent_outer.apply_defaults();
+        assert_eq!(absent_outer.vlan_tpid, FieldValue::Unstated);
+        assert_eq!(absent_outer.l2_priority, FieldValue::Absent);
+
+        let mut absent_inner = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
+        absent_inner.inner_vlan = FieldValue::Known(200);
+        absent_inner.inner_l2_priority = FieldValue::Absent;
+        absent_inner.apply_defaults();
+        assert_eq!(absent_inner.vlan, FieldValue::Absent);
+        assert_eq!(absent_inner.vlan_tpid, FieldValue::Absent);
     }
 }

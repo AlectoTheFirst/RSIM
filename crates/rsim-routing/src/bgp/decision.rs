@@ -281,31 +281,30 @@ impl Comparator<'_> {
     }
 
     /// The best paths of `group`, each compared with the best so far, in
-    /// the order of `group`. `None` when a comparison needs a router ID that
-    /// is not known.
+    /// the order of `group`, and the earliest tie step when more than 1 path
+    /// survives. `None` when a comparison needs a router ID that is not known.
     fn fold(
         &self,
         c: &[BgpPath],
-        group: impl IntoIterator<Item = Vec<usize>>,
-    ) -> Option<Vec<usize>> {
+        group: impl IntoIterator<Item = usize>,
+    ) -> Option<(Vec<usize>, Option<DecisionStep>)> {
         let mut win: Vec<usize> = Vec::new();
-        for set in group {
-            let Some(&first) = set.first() else {
-                continue;
-            };
+        let mut tie_step: Option<DecisionStep> = None;
+        for idx in group {
             if win.is_empty() {
-                win = set;
+                win.push(idx);
                 continue;
             }
             let mut any_better = false;
             let mut any_same = false;
             let mut any_worse = false;
-            let mut kept: Vec<usize> = Vec::with_capacity(win.len() + set.len());
+            let mut kept: Vec<usize> = Vec::with_capacity(win.len() + 1);
             for &w in &win {
-                match self.compare(&c[first], &c[w]) {
+                match self.compare(&c[idx], &c[w]) {
                     Rank::Better(_) => any_better = true,
-                    Rank::Same(_) => {
+                    Rank::Same(s) => {
                         any_same = true;
+                        tie_step = Some(tie_step.map_or(s, |prev| prev.min(s)));
                         kept.push(w);
                     }
                     Rank::Worse(_) => {
@@ -316,11 +315,14 @@ impl Comparator<'_> {
                 }
             }
             if any_better || any_same || !any_worse {
-                kept.extend(set);
+                kept.push(idx);
             }
             win = kept;
+            if win.len() <= 1 {
+                tie_step = None;
+            }
         }
-        Some(win)
+        Some((win, tie_step))
     }
 }
 
@@ -525,12 +527,12 @@ pub fn order_winners(
                     while rem != 0 {
                         let w = rem.trailing_zeros() as usize;
                         rem &= rem - 1;
-                        let winner = match mat[sx][smith[w]] {
-                            Rank::Better(_) => x,
-                            Rank::Worse(_) | Rank::Same(_) => w,
+                        match mat[sx][smith[w]] {
+                            Rank::Better(_) => out_wins |= 1u64 << x,
+                            Rank::Worse(_) => out_wins |= 1u64 << w,
+                            Rank::Same(_) => out_wins |= (1u64 << x) | (1u64 << w),
                             Rank::Unknown => unreachable!("unknown checked in smith set"),
-                        };
-                        out_wins |= 1u64 << winner;
+                        }
                     }
                     *next.entry(mask | bit).or_default() |= out_wins;
                 }
@@ -557,12 +559,19 @@ pub fn order_winners(
                     key.insert(x);
                     let entry = next.entry(key).or_default();
                     for &w in wins {
-                        let winner = match mat[sx][smith[w]] {
-                            Rank::Better(_) => x,
-                            Rank::Worse(_) | Rank::Same(_) => w,
+                        match mat[sx][smith[w]] {
+                            Rank::Better(_) => {
+                                entry.insert(x);
+                            }
+                            Rank::Worse(_) => {
+                                entry.insert(w);
+                            }
+                            Rank::Same(_) => {
+                                entry.insert(x);
+                                entry.insert(w);
+                            }
                             Rank::Unknown => unreachable!("unknown checked in smith set"),
-                        };
-                        entry.insert(winner);
+                        }
                     }
                 }
             }
@@ -617,7 +626,7 @@ pub fn decide(
     let cmp = comparator(profile, options);
     let top = cmp.pre_med_maxima(candidates);
     let win = if top.len() == 1 {
-        Some(top)
+        Some((top, None))
     } else if cmp.always_med {
         let min_med = top.iter().map(|&i| cmp.med(&candidates[i])).min().unwrap();
         let med_best: Vec<usize> = top
@@ -625,7 +634,7 @@ pub fn decide(
             .filter(|&i| cmp.med(&candidates[i]) == min_med)
             .collect();
         let pre_rid = cmp.ext_igp_maxima(candidates, &med_best);
-        cmp.fold(candidates, pre_rid.into_iter().map(|i| vec![i]))
+        cmp.fold(candidates, pre_rid)
     } else if profile.deterministic_med(options) {
         let mut groups: BTreeMap<(NeighbourAs, Option<usize>), Vec<usize>> = BTreeMap::new();
         for &i in &top {
@@ -642,36 +651,42 @@ pub fn decide(
             );
         }
         let pre_rid = cmp.ext_igp_maxima(candidates, &med_winners);
-        cmp.fold(candidates, pre_rid.into_iter().map(|i| vec![i]))
+        cmp.fold(candidates, pre_rid)
     } else {
         let mat = rank_matrix(&cmp, candidates, &top);
         let smith = smith_set(&mat);
         if smith.len() == 1 {
-            Some(vec![top[smith[0]]])
+            Some((vec![top[smith[0]]], None))
         } else {
-            cmp.fold(candidates, smith.into_iter().map(|i| vec![top[i]]))
+            cmp.fold(candidates, smith.into_iter().map(|i| top[i]))
         }
     };
-    let Some(mut win) = win else {
+    let Some((mut win, tie_step)) = win else {
         return Decision::Unknown(router_id_reason(candidates));
     };
     win.sort_unstable();
     let base = win[0];
     let limit = profile.maximum_paths(candidates[base].peer.kind, options);
-    let multipath = match multipath(candidates, base, &cmp, options, limit) {
+    let mp = match multipath(candidates, base, &cmp, options, limit) {
         Ok(m) => m,
         Err(u) => return Decision::Unknown(u),
     };
     if win.len() > 1 {
+        for &t in &win[1..] {
+            let t_limit = profile.maximum_paths(candidates[t].peer.kind, options);
+            if let Err(u) = multipath(candidates, t, &cmp, options, t_limit) {
+                return Decision::Unknown(u);
+            }
+        }
         let step = match cmp.compare(&candidates[win[0]], &candidates[win[1]]) {
             Rank::Same(s) => s,
-            Rank::Better(_) | Rank::Worse(_) => DecisionStep::OldestPath,
+            Rank::Better(_) | Rank::Worse(_) => tie_step.unwrap_or(DecisionStep::OldestPath),
             Rank::Unknown => DecisionStep::RouterId,
         };
         return Decision::Tie {
             tied: win,
             step,
-            multipath,
+            multipath: mp,
             multipath_limit: limit,
         };
     }
@@ -685,7 +700,7 @@ pub fn decide(
     Decision::Best {
         best: base,
         step,
-        multipath,
+        multipath: mp,
         multipath_limit: limit,
     }
 }
@@ -782,5 +797,223 @@ impl RoutingStage for DecisionStage<'_> {
             &self.process.options,
             self.process.profile().as_ref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+    use crate::bgp::{AsPath, Asn, Peer};
+    use crate::platform::Platform;
+
+    fn make_path(
+        kind: SessionKind,
+        addr: Ipv4Addr,
+        rid: Option<Ipv4Addr>,
+        asn: u32,
+        med: u32,
+        igp_cost: u32,
+    ) -> BgpPath {
+        let peer = Peer {
+            address: Some(IpAddr::V4(addr)),
+            router_id: rid,
+            asn: Asn(asn),
+            kind,
+        };
+        let mut p = BgpPath::new(peer, Some(IpAddr::V4(addr)), AsPath::sequence(&[asn]));
+        p.med = Some(med);
+        p.igp_cost = igp_cost;
+        p
+    }
+
+    #[test]
+    fn order_winners_keeps_both_sides_of_oldest_path_tie() {
+        let p0 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 1),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            100,
+            20,
+            5,
+        );
+        let p1 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 2),
+            Some(Ipv4Addr::new(192, 0, 2, 2)),
+            100,
+            10,
+            10,
+        );
+        let p2 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 3),
+            Some(Ipv4Addr::new(192, 0, 2, 3)),
+            200,
+            0,
+            5,
+        );
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let options = BgpOptions {
+            always_compare_med: false,
+            deterministic_med: Some(false),
+            compare_routerid: false,
+            ..BgpOptions::default()
+        };
+        let winners = order_winners(
+            &[p0.clone(), p1.clone(), p2.clone()],
+            &options,
+            Some(&profile),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(winners, vec![0, 1, 2]);
+        let d = decide(&[p2, p1, p0], &options, Some(&profile));
+        assert!(
+            matches!(&d, Decision::Tie { tied, step: DecisionStep::OldestPath, .. } if tied == &[0, 2]),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn decide_mixed_session_classes_in_med_cycle_tie() {
+        let p0 = make_path(
+            SessionKind::Ibgp,
+            Ipv4Addr::new(192, 0, 2, 1),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            100,
+            10,
+            5,
+        );
+        let p1 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 2),
+            Some(Ipv4Addr::new(192, 0, 2, 2)),
+            100,
+            20,
+            5,
+        );
+        let p2 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 3),
+            Some(Ipv4Addr::new(192, 0, 2, 3)),
+            200,
+            0,
+            5,
+        );
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let options = BgpOptions {
+            always_compare_med: false,
+            deterministic_med: Some(false),
+            compare_routerid: false,
+            ..BgpOptions::default()
+        };
+        let d = decide(
+            &[p2.clone(), p1.clone(), p0.clone()],
+            &options,
+            Some(&profile),
+        );
+        assert!(
+            matches!(&d, Decision::Tie { tied, step: DecisionStep::OldestPath, .. } if tied == &[0, 2]),
+            "{d:?}"
+        );
+        let winners = order_winners(&[p0, p1, p2], &options, Some(&profile))
+            .unwrap()
+            .unwrap();
+        assert_eq!(winners, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn decide_neighbor_address_tie_in_med_cycle_reports_neighbor_address_step() {
+        let addr = Ipv4Addr::new(192, 0, 2, 1);
+        let p0 = make_path(SessionKind::Ibgp, addr, Some(addr), 200, 0, 5);
+        let p1 = make_path(SessionKind::Ibgp, addr, Some(addr), 100, 20, 5);
+        let p2 = make_path(
+            SessionKind::Ibgp,
+            Ipv4Addr::new(192, 0, 2, 2),
+            Some(Ipv4Addr::new(192, 0, 2, 2)),
+            100,
+            10,
+            10,
+        );
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let options = BgpOptions {
+            always_compare_med: false,
+            deterministic_med: Some(false),
+            compare_routerid: true,
+            ..BgpOptions::default()
+        };
+        let d = decide(&[p0, p1, p2], &options, Some(&profile));
+        assert!(
+            matches!(&d, Decision::Tie { tied, step: DecisionStep::NeighborAddress, .. } if tied == &[0, 2]),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn decide_checks_multipath_unknown_router_id_on_all_tied_winners() {
+        let e0 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 1),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            200,
+            20,
+            5,
+        );
+        let e1 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 2),
+            Some(Ipv4Addr::new(192, 0, 2, 2)),
+            100,
+            20,
+            5,
+        );
+        let i2 = make_path(
+            SessionKind::Ibgp,
+            Ipv4Addr::new(192, 0, 2, 3),
+            Some(Ipv4Addr::new(192, 0, 2, 3)),
+            100,
+            10,
+            5,
+        );
+        let i3 = make_path(
+            SessionKind::Ibgp,
+            Ipv4Addr::new(192, 0, 2, 4),
+            Some(Ipv4Addr::new(192, 0, 2, 4)),
+            200,
+            10,
+            5,
+        );
+        let e4 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 5),
+            Some(Ipv4Addr::new(192, 0, 2, 5)),
+            200,
+            20,
+            5,
+        );
+        let e5 = make_path(
+            SessionKind::Ebgp,
+            Ipv4Addr::new(192, 0, 2, 6),
+            None,
+            200,
+            20,
+            5,
+        );
+        let profile = BgpProfile::of(Platform::Iosxe);
+        let options = BgpOptions {
+            always_compare_med: false,
+            deterministic_med: Some(false),
+            compare_routerid: false,
+            maximum_paths_ibgp: Some(1),
+            maximum_paths_ebgp: Some(2),
+            ..BgpOptions::default()
+        };
+        let d = decide(&[e0, e1, i2, i3, e4, e5], &options, Some(&profile));
+        assert!(
+            matches!(d, Decision::Unknown(ref u) if u.reason == Reason::RouterIdNotKnown),
+            "{d:?}"
+        );
     }
 }

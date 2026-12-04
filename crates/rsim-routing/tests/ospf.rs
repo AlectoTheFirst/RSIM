@@ -846,7 +846,7 @@ fn an_interface_in_another_area_takes_its_prefix_out_of_the_old_area() {
         db(single_area()).with_interface_in_area(ip(R3), ip("198.51.100.129"), ip(AREA_1));
     assert!(touched);
     let c = run(&moved, R1, Platform::Nxos);
-    assert!(c.gaps.is_empty());
+    assert!(c.gaps.iter().any(|g| g.reach == GapReach::InterArea));
     assert!(c.route(pfx("198.51.100.128/26")).is_none());
     assert_eq!(gateways(&c, "198.51.100.3/32"), ["192.0.2.2", "192.0.2.6"]);
 }
@@ -1561,10 +1561,22 @@ fn change_matches_exact_stub_prefix_guards_v3_handles_missing_mask_dr_and_stale_
             .1
     );
 
+    let mut expired = db(single_area());
+    for l in expired.lsas.values_mut() {
+        if l.lsa_type == LsaType::Router && l.adv_router == ip(R3) {
+            l.age = Some(MAX_AGE);
+        }
+    }
+    assert!(
+        !expired
+            .with_interface_in_area(ip(R3), ip("198.51.100.129"), ip(AREA_1))
+            .1
+    );
+
     let mut aged = db(single_area());
     for l in aged.lsas.values_mut() {
         if l.lsa_type == LsaType::Router && l.adv_router == ip(R3) {
-            l.age = Some(MAX_AGE);
+            l.age = Some(1200);
         }
     }
     let (moved, touched) = aged.with_interface_in_area(ip(R3), ip("198.51.100.129"), ip(AREA_1));

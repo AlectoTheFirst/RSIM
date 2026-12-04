@@ -501,7 +501,7 @@ pub(crate) struct Net<'a> {
     /// True if any policy in the input can add a route target or has an
     /// unhandled set action, or any unicast seed has uncollected attributes.
     pub evpn_policy_adds_rt: bool,
-    /// Route targets carried by unicast seeds in the input.
+    /// The route targets of the unicast seeds and of the VRF leak exports.
     pub unicast_seed_rts: BTreeSet<super::AdminValue>,
     /// Process indices that hold unicast keys, in ascending order.
     pub unicast_procs: Vec<usize>,
@@ -720,6 +720,9 @@ impl<'a> Net<'a> {
         }
         let mut unicast_seed_rts: BTreeSet<super::AdminValue> = BTreeSet::new();
         let mut unicast_seed_uncollected = false;
+        for l in leaks.iter().filter(|l| l.kind == LeakKind::Vrf) {
+            unicast_seed_rts.extend(procs[l.from].targets.export.iter().copied());
+        }
         for s in &seeds {
             if s.key.family == Family::EvpnIpPrefix
                 && let (Some(rd), Some(i)) = (s.key.rd, index_of(&s.device, &s.vrf))
@@ -1520,5 +1523,142 @@ impl<'n, 'a> Group<'n, 'a> {
         (0..self.vars.len())
             .map(|v| self.choice(v, state).pick())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::bgp::AdminValue;
+    use crate::bgp::process::Neighbor;
+    use crate::bgp::session::SessionEnd;
+    use crate::platform::Platform;
+
+    struct AlwaysResolved;
+
+    impl IgpView for AlwaysResolved {
+        fn resolve(&self, _: &str, _: &str, _: IpAddr) -> Resolution {
+            Resolution::Resolved { cost: 1 }
+        }
+
+        fn has_route(&self, _: &str, _: &str, _: Prefix) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn evpn_import_unknown_respects_vrf_leak_export_route_targets() {
+        let rt_x: AdminValue = "65100:10".parse().unwrap();
+        let rt_y: AdminValue = "65100:20".parse().unwrap();
+        let rd_c = RouteDistinguisher("10.0.0.2:100".parse().unwrap());
+        let rd_d = RouteDistinguisher("10.0.0.2:200".parse().unwrap());
+
+        let vrf_a = {
+            let mut p = BgpProcess::new(
+                "r1",
+                "A",
+                Some(Platform::Nxos),
+                Asn(65100),
+                Ipv4Addr::new(10, 0, 0, 1),
+            );
+            p.targets.export = BTreeSet::from([rt_x]);
+            p
+        };
+        let vrf_b = {
+            let mut p = BgpProcess::new(
+                "r1",
+                "B",
+                Some(Platform::Nxos),
+                Asn(65100),
+                Ipv4Addr::new(10, 0, 0, 1),
+            );
+            p.targets.import = BTreeSet::from([rt_x]);
+            p.neighbors.insert(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+                Neighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), Asn(65100)),
+            );
+            p
+        };
+        let r2_default = BgpProcess::new(
+            "r2",
+            DEFAULT_VRF,
+            Some(Platform::Nxos),
+            Asn(65100),
+            Ipv4Addr::new(10, 0, 0, 2),
+        );
+        let vrf_c = {
+            let mut p = BgpProcess::new(
+                "r2",
+                "C",
+                Some(Platform::Nxos),
+                Asn(65100),
+                Ipv4Addr::new(10, 0, 0, 2),
+            );
+            p.targets.rd = Some(rd_c);
+            p.targets.advertise_evpn = true;
+            p.targets.evpn_export = BTreeSet::from([rt_y]);
+            p.targets.evpn_next_hop = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+            p.neighbors.insert(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                Neighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), Asn(65100)),
+            );
+            p
+        };
+        let vrf_d = {
+            let mut p = BgpProcess::new(
+                "r2",
+                "D",
+                Some(Platform::Nxos),
+                Asn(65100),
+                Ipv4Addr::new(10, 0, 0, 2),
+            );
+            p.targets.rd = Some(rd_d);
+            p.targets.evpn_import = BTreeSet::from([rt_x]);
+            p.targets.evpn_next_hop = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+            p
+        };
+
+        let input = BgpInput {
+            processes: vec![vrf_a, vrf_b, r2_default, vrf_c, vrf_d],
+            sessions: vec![Session {
+                a: SessionEnd {
+                    device: "r1".to_string(),
+                    vrf: "B".to_string(),
+                    neighbor: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+                },
+                b: SessionEnd {
+                    device: "r2".to_string(),
+                    vrf: "C".to_string(),
+                    neighbor: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                },
+            }],
+            ..BgpInput::default()
+        };
+        let igp = AlwaysResolved;
+        let net = Net::new(&input, &igp).unwrap();
+        let prefix: Prefix = "198.51.100.0/24".parse().unwrap();
+        let evpn_key = RouteKey::evpn_ip_prefix(rd_c, prefix);
+        let unicast_key = RouteKey::unicast(prefix);
+        let keys = BTreeSet::from([evpn_key, unicast_key]);
+        let g = Group::new(&net, &keys);
+
+        let d_proc = net
+            .procs
+            .iter()
+            .position(|p| p.device == "r2" && p.vrf == "D")
+            .unwrap();
+        let v_d = g.index[&(d_proc, unicast_key)];
+        let (li, w) = g.inleaks[v_d]
+            .iter()
+            .copied()
+            .find(|&(li, _)| net.leaks[li].kind == LeakKind::EvpnImport)
+            .unwrap();
+        let u = Unknown::new(Reason::NextHopNotResolved, "test");
+        assert!(matches!(
+            g.leak(li, w, &BestPath::Unknown(u)),
+            Offer::Unknown(_)
+        ));
     }
 }
