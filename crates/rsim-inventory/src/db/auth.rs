@@ -650,6 +650,7 @@ fn protocol_of(s: &str) -> Result<SsoProtocol> {
     SsoProtocol::parse(s).ok_or_else(|| Error::Database(format!("the protocol {s} is not known")))
 }
 
+#[derive(Clone)]
 struct TierGrant {
     name: String,
     scopes: Vec<String>,
