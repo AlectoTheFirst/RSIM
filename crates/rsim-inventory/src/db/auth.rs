@@ -1612,14 +1612,14 @@ impl Db {
             }
         }
         let allowed_tables = normalize_tables(input.allowed_tables)?;
-        if let Some(ref req_tables) = allowed_tables {
-            if let Some(ref user_tables) = user.allowed_tables {
-                for t in req_tables {
-                    if !user_tables.contains(t) {
-                        return Err(Error::Invalid(format!(
-                            "the user does not have access to table {t}"
-                        )));
-                    }
+        if let Some(ref req_tables) = allowed_tables
+            && let Some(ref user_tables) = user.allowed_tables
+        {
+            for t in req_tables {
+                if !user_tables.contains(t) {
+                    return Err(Error::Invalid(format!(
+                        "the user does not have access to table {t}"
+                    )));
                 }
             }
         }
