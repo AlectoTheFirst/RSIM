@@ -1685,6 +1685,14 @@ export interface components {
             section: string;
             /** @description Text of set, insert-before and insert-after */
             text?: string | null;
+        } | {
+            device: string;
+            /** @constant */
+            kind: "add-device";
+            /** @description Config text */
+            text: string;
+            /** @description vyos, nxos, iosxr or iosxe */
+            vendor: string;
         };
         /** @description Encapsulation header */
         EncapJson: {

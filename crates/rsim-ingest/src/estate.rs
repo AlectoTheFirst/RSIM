@@ -311,6 +311,63 @@ struct ScenarioPlan {
     routes: Vec<crate::bgp_build::RouteEdit>,
     /// The BGP calculation of the base.
     base_bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
+    /// The links that the layers add.
+    added: Vec<AddedLink>,
+}
+
+/// The link of a link-add layer.
+struct AddedLink {
+    /// The position of the layer, from 0.
+    layer: usize,
+    text: String,
+    near: (String, String),
+    far: (String, String),
+    span: SourceSpan,
+}
+
+/// The vendors and the links of a scenario: those of the base, with the
+/// devices and the links that the layers add.
+struct Topology {
+    vendors: BTreeMap<String, String>,
+    links: BTreeMap<(String, String), Vec<(String, String)>>,
+}
+
+/// The input of a device with the empty config of its vendor and no
+/// collected state.
+fn new_input(device: &str, vendor: &str, file: String) -> Option<Input> {
+    let name = device.to_string();
+    let collected = Collected::default();
+    let sections = BTreeMap::new();
+    Some(match vendor {
+        "vyos" => Input::Vyos {
+            name,
+            config: b"{}".to_vec(),
+            file,
+            collected,
+        },
+        "nxos" => Input::Nxos {
+            name,
+            config: Vec::new(),
+            file,
+            collected,
+            sections,
+        },
+        "iosxr" => Input::Iosxr {
+            name,
+            config: Vec::new(),
+            file,
+            collected,
+            sections,
+        },
+        "iosxe" => Input::Iosxe {
+            name,
+            config: Vec::new(),
+            file,
+            collected,
+            sections,
+        },
+        _ => return None,
+    })
 }
 
 impl Plan {
@@ -409,7 +466,7 @@ impl Plan {
 }
 
 /// The section of the config of a VyOS, NX-OS, IOS-XR or IOS-XE device.
-const CONFIG: &str = "config";
+use crate::scenario::CONFIG;
 
 /// The hash of each section in the manifest of the snapshot, in hex, by
 /// device and section.
@@ -1033,6 +1090,10 @@ fn assemble_layers(
         }
     };
     let base = parts;
+    let mut topo = Topology {
+        vendors: base.vendors.clone(),
+        links: base.links.clone(),
+    };
     let mut patches = Patches::new();
     let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
     let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
@@ -1045,7 +1106,17 @@ fn assemble_layers(
             continue;
         };
         let (device, section) = patch.target();
-        vendor_of(base, l, device)?;
+        if let SourcePatch::AddDevice { vendor, .. } = patch {
+            if topo.vendors.contains_key(device) {
+                return Err(format!("{l}: the twin has a device {device}"));
+            }
+            let input = new_input(device, vendor, l.file(&labels[n])).ok_or_else(|| {
+                format!("{l}: the vendor {vendor} is not vyos, nxos, iosxr or iosxe")
+            })?;
+            inputs.push(input);
+            topo.vendors.insert(device.to_string(), vendor.clone());
+        }
+        vendor_of(&topo, l, device)?;
         if section != CONFIG {
             return Err(format!(
                 "{l}: a source layer changes only the section {CONFIG}"
@@ -1089,6 +1160,7 @@ fn assemble_layers(
                 stack.replaced = true;
                 text.as_bytes().to_vec()
             }
+            SourcePatch::AddDevice { text, .. } => text.as_bytes().to_vec(),
             SourcePatch::MergeSnippet { text: snippet, .. } => match stack.rules {
                 Some((read, rules)) => {
                     patch::merge_text(&text(now), snippet, read, rules).map(String::into_bytes)
@@ -1173,13 +1245,63 @@ fn assemble_layers(
             }
         }
     }
-    let (downs, far) = layer_downs(base, layers, at)?;
-    at.set(None);
     let spans: Vec<SourceSpan> = layers
         .iter()
         .zip(labels)
         .map(|(l, label)| l.span(label))
         .collect();
+    let mut added: Vec<AddedLink> = Vec::new();
+    for (n, l) in layers.iter().enumerate() {
+        let Layer::State(StateOp::LinkAdd {
+            device,
+            interface,
+            far_device,
+            far_interface,
+        }) = l
+        else {
+            continue;
+        };
+        at.set(Some(n));
+        let near = (device.clone(), interface.clone());
+        let far = (far_device.clone(), far_interface.clone());
+        if near == far {
+            return Err(format!("{l}: the 2 ends are the same interface"));
+        }
+        for end in [&near, &far] {
+            vendor_of(&topo, l, &end.0)?;
+            if let Some((d, p)) = far_ends(&topo, end).into_iter().next() {
+                return Err(format!("{l}: {}:{} has a link to {d}:{p}", end.0, end.1));
+            }
+            // The VLANs of an end that is a bridge port of the base are
+            // VLANs of the spanning tree rule.
+            let key = match base.channels.get(end) {
+                Some(channel) => (end.0.clone(), channel.clone()),
+                None => end.clone(),
+            };
+            match base.bridge_ports.get(&key) {
+                Some(Some(vlans)) => stp.vlans.extend(vlans),
+                Some(None) => stp.all = true,
+                None => {}
+            }
+        }
+        topo.links
+            .entry(near.clone())
+            .or_default()
+            .push(far.clone());
+        topo.links
+            .entry(far.clone())
+            .or_default()
+            .push(near.clone());
+        added.push(AddedLink {
+            layer: n,
+            text: l.summary(),
+            near,
+            far,
+            span: spans[n].clone(),
+        });
+    }
+    let (downs, far) = layer_downs(&topo, layers, at)?;
+    at.set(None);
     for (device, ports) in &downs {
         for port in ports {
             let key = (device.clone(), port.clone());
@@ -1220,6 +1342,7 @@ fn assemble_layers(
         named,
         spans: spans.clone(),
         base_bgp: parts.bgp.clone(),
+        added,
         ..ScenarioPlan::default()
     };
     let mut filter_notes: Vec<(String, String)> = Vec::new();
@@ -1249,7 +1372,7 @@ fn assemble_layers(
             },
         );
         let now = build(source.0.builder, "with the source layers")?;
-        let rules = |d: &str| base.vendors.get(d).and_then(|v| filter_rules(v));
+        let rules = |d: &str| topo.vendors.get(d).and_then(|v| filter_rules(v));
         let word = |d: &str, word: &str| {
             let doc = inputs
                 .iter()
@@ -1319,14 +1442,14 @@ fn assemble_layers(
         at.set(Some(n));
         match l {
             Layer::Source(_) => {}
-            Layer::State(StateOp::LinkDown { .. }) => {}
+            Layer::State(StateOp::LinkDown { .. } | StateOp::LinkAdd { .. }) => {}
             Layer::State(StateOp::LinkOverride {
                 device,
                 interface,
                 attribute,
             }) => {
                 let key = (device.clone(), interface.clone());
-                let far = far_ends(base, &key);
+                let far = far_ends(&topo, &key);
                 if far.is_empty() {
                     return Err(format!("{l}: the interface has no link in the twin"));
                 }
@@ -1343,7 +1466,7 @@ fn assemble_layers(
                 }
             }
             Layer::State(StateOp::HaActive { device }) => {
-                if !base.vendors.contains_key(device) {
+                if !topo.vendors.contains_key(device) {
                     return Err(format!("{l}: no device {device} in the twin"));
                 }
                 return Err(format!("{l}: no HA pair of {device} in the twin"));
@@ -1359,7 +1482,7 @@ fn assemble_layers(
                         vrf,
                         neighbor,
                     } => {
-                        vendor_of(base, l, device)?;
+                        vendor_of(&topo, l, device)?;
                         plan.sessions.push(crate::bgp_build::SessionEdit {
                             device: device.clone(),
                             vrf: vrf.clone(),
@@ -1372,14 +1495,14 @@ fn assemble_layers(
                     Adjacency::Ospf { device, interface } => plan.ospf.push(OspfEdit {
                         index: Some(n),
                         layer: l.summary(),
-                        ends: ospf_ends(base, l, device, interface)?,
+                        ends: ospf_ends(&topo, l, device, interface)?,
                         up,
                         check: false,
                     }),
                 }
             }
             Layer::State(StateOp::ExternalRoute(r)) => {
-                vendor_of(base, l, &r.device)?;
+                vendor_of(&topo, l, &r.device)?;
                 plan.routes.push(crate::bgp_build::RouteEdit {
                     route: r.clone(),
                     layer: l.summary(),
@@ -1391,7 +1514,7 @@ fn assemble_layers(
         }
     }
     at.set(None);
-    plan.devices = base
+    plan.devices = topo
         .vendors
         .iter()
         .filter(|(_, v)| crate::scenario::VENDORS.contains(&v.as_str()))
@@ -1588,8 +1711,8 @@ impl Stack {
 
 /// Refuses a layer on a device that is not in the twin or whose vendor has
 /// no route calculation.
-fn vendor_of(base: &BaseParts, l: &Layer, d: &str) -> Result<(), String> {
-    match base.vendors.get(d) {
+fn vendor_of(topo: &Topology, l: &Layer, d: &str) -> Result<(), String> {
+    match topo.vendors.get(d) {
         None => Err(format!("{l}: no device {d} in the twin")),
         Some(v) if !crate::scenario::VENDORS.contains(&v.as_str()) => Err(format!(
             "{l}: the vendor {v} of {d} has no route calculation"
@@ -1598,12 +1721,12 @@ fn vendor_of(base: &BaseParts, l: &Layer, d: &str) -> Result<(), String> {
     }
 }
 
-/// The far ends of the links of a port in the base, with the ports that
-/// have the port as their far end.
-fn far_ends(base: &BaseParts, key: &(String, String)) -> BTreeSet<(String, String)> {
+/// The far ends of the links of a port in the scenario, with the ports
+/// that have the port as their far end.
+fn far_ends(topo: &Topology, key: &(String, String)) -> BTreeSet<(String, String)> {
     let mut far: BTreeSet<(String, String)> =
-        base.links.get(key).into_iter().flatten().cloned().collect();
-    for (end, ends) in &base.links {
+        topo.links.get(key).into_iter().flatten().cloned().collect();
+    for (end, ends) in &topo.links {
         if ends.contains(key) {
             far.insert(end.clone());
         }
@@ -1614,7 +1737,7 @@ fn far_ends(base: &BaseParts, key: &(String, String)) -> BTreeSet<(String, Strin
 /// The 2 ends of the link of the interface of an OSPF adjacency layer. The
 /// interface must have one link, and its far end one link.
 fn ospf_ends(
-    base: &BaseParts,
+    base: &Topology,
     l: &Layer,
     device: &str,
     interface: &str,
@@ -1651,7 +1774,7 @@ fn ospf_ends(
 /// port with 2 or more peers stays up through the other peers.
 #[allow(clippy::type_complexity)]
 fn layer_downs(
-    base: &BaseParts,
+    base: &Topology,
     layers: &[Layer],
     at: &std::cell::Cell<Option<usize>>,
 ) -> Result<
@@ -2712,6 +2835,33 @@ fn assemble_pass(
         e.notes.entry(device.clone()).or_default().extend(notes);
         if let Some(s) = summaries.get_mut(device) {
             s.bindings.extend(bindings);
+        }
+    }
+    // The links that the layers add: a binding of the near port. Each end
+    // that no layer takes down is a port of its device.
+    if let Plan::Scenario(sc) = &plan {
+        for a in &sc.added {
+            for (d, port) in [&a.near, &a.far] {
+                let down = sc.devices.get(d).is_some_and(|s| is_down(&s.down, port));
+                if !down
+                    && !summaries
+                        .get(d)
+                        .is_some_and(|s| s.entries.contains_key(port))
+                {
+                    missing.push((
+                        Some(a.layer),
+                        format!("{}: {d} has no port {port} that can end a link", a.text),
+                    ));
+                }
+            }
+            if let Some(s) = summaries.get_mut(&a.near.0) {
+                s.bindings.push(crate::links::Binding {
+                    port: a.near.1.clone(),
+                    device: a.far.0.clone(),
+                    far_port: a.far.1.clone(),
+                    span: a.span.clone(),
+                });
+            }
         }
     }
     // A port that a layer takes down ends no link.
@@ -4158,15 +4308,11 @@ mod layer_tests {
 
     type Ends<'a> = &'a [(&'a str, &'a str)];
 
-    fn estate(links: &[((&str, &str), Ends)]) -> BaseParts {
-        let pass = assemble_pass(
-            Vec::new(),
-            &BTreeMap::new(),
-            Plan::Snapshot,
-            &Patches::new(),
-            Reuse::default(),
-        );
-        let mut e = BaseParts::of(pass.0).0;
+    fn estate(links: &[((&str, &str), Ends)]) -> Topology {
+        let mut e = Topology {
+            vendors: BTreeMap::new(),
+            links: BTreeMap::new(),
+        };
         for ((d, p), ends) in links {
             e.links
                 .insert(end(d, p), ends.iter().map(|(a, b)| end(a, b)).collect());
@@ -4175,7 +4321,7 @@ mod layer_tests {
         e
     }
 
-    fn down(e: &BaseParts, layer: &str) -> BTreeMap<String, BTreeSet<String>> {
+    fn down(e: &Topology, layer: &str) -> BTreeMap<String, BTreeSet<String>> {
         layer_downs(
             e,
             &[Layer::link_down(layer).unwrap()],

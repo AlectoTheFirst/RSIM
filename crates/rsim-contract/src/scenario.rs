@@ -51,6 +51,14 @@ pub enum EditIn {
         /// Text of set, insert-before and insert-after
         text: Option<String>,
     },
+    /// New device
+    AddDevice {
+        device: String,
+        /// vyos, nxos, iosxr or iosxe
+        vendor: String,
+        /// Config text
+        text: String,
+    },
 }
 
 /// Path step
@@ -365,6 +373,18 @@ mod tests {
                 ..
             }
         ));
+        let e: EditIn = serde_json::from_str(
+            r#"{"kind":"add-device","device":"r4","vendor":"nxos","text":"hostname r4\n"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            e,
+            EditIn::AddDevice {
+                device: "r4".into(),
+                vendor: "nxos".into(),
+                text: "hostname r4\n".into()
+            }
+        );
         assert!(serde_json::from_str::<EditIn>(r#"{"kind":"state","text":"a","more":1}"#).is_err());
     }
 

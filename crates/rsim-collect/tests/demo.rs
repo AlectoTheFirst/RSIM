@@ -344,3 +344,87 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
         delta::same(full, on, &twin);
     }
 }
+
+/// The layers of a second trunk between `par-acc4` and `par-core1`: the
+/// 2 ports and the link.
+fn second_trunk_layers() -> Vec<rsim_ingest::scenario::Layer> {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    let port = |device: &str, port: &str, far: &str| {
+        Layer::Source(SourcePatch::MergeSnippet {
+            device: device.into(),
+            section: "config".into(),
+            text: format!(
+                "interface {port}\n description {far}\n switchport trunk allowed vlan 99,110,120\n switchport mode trunk\n"
+            ),
+        })
+    };
+    vec![
+        port("par-core1", "TenGigabitEthernet1/0/14", "par-acc4"),
+        port("par-acc4", "TenGigabitEthernet1/1/3", "par-core1"),
+        Layer::parse(
+            "link-add par-acc4:TenGigabitEthernet1/1/3 par-core1:TenGigabitEthernet1/0/14",
+        )
+        .unwrap(),
+    ]
+}
+
+#[tokio::test]
+async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+        .await
+        .unwrap();
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().expect("a snapshot");
+    let twin = estate::build(&store, &snap)
+        .unwrap()
+        .builder
+        .build()
+        .expect("the twin of the snapshot");
+    let base = estate::base(&store, &snap, &twin).unwrap();
+    let layers = second_trunk_layers();
+    let labels: Vec<String> = (1..=layers.len()).map(|n| n.to_string()).collect();
+    let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
+    let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
+    let end = (
+        "par-acc4".to_string(),
+        "TenGigabitEthernet1/1/3".to_string(),
+    );
+    let far = (
+        "par-core1".to_string(),
+        "TenGigabitEthernet1/0/14".to_string(),
+    );
+    assert_eq!(on.links.get(&end), Some(&vec![far.clone()]));
+    assert_eq!(on.links.get(&far), Some(&vec![end]));
+    let t = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None)
+        .unwrap()
+        .builder
+        .build()
+        .expect("the twin of the scenario");
+    let new: Vec<String> = t
+        .not_shared_with(&twin)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    // The 2 new ports have no collected spanning tree state.
+    for port in [
+        "par-acc4/port/TenGigabitEthernet1/1/3",
+        "par-core1/port/TenGigabitEthernet1/0/14",
+    ] {
+        for function in ["in", "out", "stp"] {
+            let id = format!("{port}/{function}");
+            assert!(new.contains(&id), "{id} of {new:?}");
+        }
+    }
+    // A port that does not forward in a VLAN of the new link has a
+    // function of the rule for a changed spanning tree.
+    assert!(
+        new.contains(&"par-acc1/port/TenGigabitEthernet1/1/2/stp-link-down".to_string()),
+        "{new:?}"
+    );
+    // A flow that the base delivers through par-acc4 has the verdict of
+    // the base.
+    let flow = |t: &Twin| verdicts(&run(t, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443));
+    assert_eq!(flow(&t), flow(&twin));
+    delta::same(full, on, &twin);
+}

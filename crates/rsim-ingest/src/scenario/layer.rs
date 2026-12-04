@@ -46,7 +46,18 @@ pub enum SourcePatch {
         path: Vec<Step>,
         op: StanzaOp,
     },
+    /// The device `device` of the vendor `vendor` with the config `text`.
+    /// The snapshot has no device of that name. The device has no
+    /// collected state.
+    AddDevice {
+        device: String,
+        vendor: String,
+        text: String,
+    },
 }
+
+/// The section of the config of a device.
+pub const CONFIG: &str = "config";
 
 impl SourcePatch {
     /// The device and the section of the patch.
@@ -61,6 +72,7 @@ impl SourcePatch {
             | SourcePatch::PatchStanza {
                 device, section, ..
             } => (device, section),
+            SourcePatch::AddDevice { device, .. } => (device, CONFIG),
         }
     }
 
@@ -70,6 +82,7 @@ impl SourcePatch {
             SourcePatch::ReplaceSection { .. } => "replace-section",
             SourcePatch::MergeSnippet { .. } => "merge-snippet",
             SourcePatch::PatchStanza { .. } => "patch-stanza",
+            SourcePatch::AddDevice { .. } => "add-device",
         }
     }
 
@@ -92,6 +105,10 @@ impl SourcePatch {
                 put(op.word().as_bytes());
                 put(op.text().as_bytes());
             }
+            SourcePatch::AddDevice { vendor, text, .. } => {
+                put(vendor.as_bytes());
+                put(text.as_bytes());
+            }
         }
         h.finalize().to_hex().to_string()
     }
@@ -106,6 +123,14 @@ pub enum StateOp {
     LinkDown {
         device: String,
         interface: String,
+    },
+    /// A link joins the interface `interface` of `device` and the interface
+    /// `far_interface` of `far_device`. No end has a link in the base.
+    LinkAdd {
+        device: String,
+        interface: String,
+        far_device: String,
+        far_interface: String,
     },
     /// Each interface of the device is down as with [`StateOp::LinkDown`],
     /// and the device runs no routing process.
@@ -414,6 +439,16 @@ impl Layer {
         }
         let op = match words.as_slice() {
             ["link-down", target] => return Layer::link_down(target),
+            ["link-add", near, far] => {
+                let (device, interface) = pair(near, ':', "<device>:<interface>")?;
+                let (far_device, far_interface) = pair(far, ':', "<device>:<interface>")?;
+                StateOp::LinkAdd {
+                    device,
+                    interface,
+                    far_device,
+                    far_interface,
+                }
+            }
             ["device-down", device] => StateOp::DeviceDown {
                 device: (*device).to_string(),
             },
@@ -438,7 +473,7 @@ impl Layer {
             },
             _ => {
                 return Err(format!(
-                    "{text:?} is not a layer: link-down, device-down, session-down, session-up, external-route, link-override or ha-active"
+                    "{text:?} is not a layer: link-down, link-add, device-down, session-down, session-up, external-route, link-override or ha-active"
                 ));
             }
         };
@@ -470,6 +505,12 @@ impl Layer {
             Layer::State(StateOp::LinkDown { device, interface }) => {
                 format!("link-down {device}:{interface}")
             }
+            Layer::State(StateOp::LinkAdd {
+                device,
+                interface,
+                far_device,
+                far_interface,
+            }) => format!("link-add {device}:{interface} {far_device}:{far_interface}"),
             Layer::State(StateOp::LinkOverride {
                 device,
                 interface,
@@ -493,10 +534,17 @@ impl Layer {
                 base_blob_hash,
                 ..
             }) => vec![device, section, base_blob_hash],
+            Layer::Source(SourcePatch::AddDevice { device, vendor, .. }) => vec![device, vendor],
             Layer::Source(p) => {
                 let (device, section) = p.target();
                 vec![device, section]
             }
+            Layer::State(StateOp::LinkAdd {
+                device,
+                interface,
+                far_device,
+                far_interface,
+            }) => vec![device, interface, far_device, far_interface],
             Layer::State(
                 StateOp::LinkDown { device, interface }
                 | StateOp::LinkOverride {
