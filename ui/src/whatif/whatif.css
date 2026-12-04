@@ -1,0 +1,622 @@
+/* The What-If view, persistent scenario strip, and layer composer. */
+
+.nav-item {
+  gap: var(--mark-gap);
+}
+
+.nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--pill);
+  height: var(--pill);
+  padding: 0 var(--mark-gap);
+  border-radius: var(--pill-radius);
+  background: var(--parameter-tint);
+  color: var(--parameter);
+  font-weight: var(--weight-strong);
+}
+
+/* Persistent amber strip below the top bar when a What-If session is active */
+
+.whatif-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--group-gap) var(--card-pad);
+  min-height: var(--whatif-bar);
+  padding: var(--button-gap) var(--margin);
+  background: var(--parameter-tint);
+  border-bottom: var(--hairline) solid var(--parameter);
+}
+
+.whatif-bar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mark-gap);
+  color: var(--parameter);
+}
+
+.whatif-bar-name {
+  padding: var(--button-gap) var(--input-pad);
+  background: var(--surface);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+  color: var(--ink);
+}
+
+.whatif-bar-meta {
+  color: var(--ink-muted);
+}
+
+.whatif-bar-end {
+  margin-left: auto;
+}
+
+/* What-If 3-pane workspace */
+
+.whatif-layout {
+  flex: 1 1 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--whatif-sidebar) minmax(0, 1fr);
+  gap: var(--card-gap);
+  align-items: stretch;
+}
+
+.whatif-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.whatif-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Sidebar blocks */
+
+.whatif-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+}
+
+.whatif-scenario-row {
+  display: flex;
+  align-items: center;
+  gap: var(--button-gap);
+}
+
+.whatif-scenario-row > select,
+.whatif-scenario-row > input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.whatif-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+  padding: var(--group-gap);
+  background: var(--raise);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+}
+
+.whatif-layers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+}
+
+.whatif-layer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+  padding: var(--group-gap);
+  background: var(--raise);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+  cursor: pointer;
+  transition: border-color var(--motion), background var(--motion);
+}
+
+.whatif-layer:hover {
+  border-color: var(--control);
+}
+
+.whatif-layer.selected {
+  border-color: var(--action-ink);
+  background: var(--selected);
+}
+
+.whatif-layer.disabled {
+  opacity: 0.65;
+}
+
+.whatif-layer-head {
+  display: flex;
+  align-items: center;
+  gap: var(--mark-gap);
+}
+
+.whatif-layer-head input[type="checkbox"] {
+  height: auto;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--action);
+}
+
+.whatif-layer-title {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.whatif-layer-edits {
+  display: flex;
+  flex-direction: column;
+  gap: var(--focus-ring);
+  padding-left: var(--card-pad);
+}
+
+.whatif-layer-edit {
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.whatif-domains {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--button-gap);
+  padding-left: var(--card-pad);
+}
+
+/* Layer composer */
+
+.whatif-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+  padding: var(--group-gap);
+  background: var(--raise);
+  border: var(--hairline) solid var(--parameter);
+  border-radius: var(--input-radius);
+}
+
+.whatif-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--focus-ring);
+}
+
+.whatif-textarea {
+  width: 100%;
+  min-height: var(--whatif-textarea);
+  padding: var(--input-pad);
+  color: var(--ink);
+  background: var(--surface);
+  border: var(--hairline) solid var(--control);
+  border-radius: var(--input-radius);
+  resize: vertical;
+}
+
+.whatif-textarea:focus-visible {
+  outline: var(--focus-ring) solid var(--action-ink);
+  outline-offset: var(--focus-offset);
+}
+
+.whatif-staged {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+}
+
+.whatif-staged-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mark-gap);
+  padding: var(--button-gap) var(--input-pad);
+  background: var(--surface);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+}
+
+.whatif-editor-actions {
+  flex-wrap: wrap;
+}
+
+/* Suites & sidebar summary */
+
+.whatif-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--group-gap);
+  cursor: pointer;
+}
+
+.whatif-check-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mark-gap);
+  min-width: 0;
+}
+
+.whatif-check-left input[type="checkbox"] {
+  height: auto;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--action);
+}
+
+.whatif-kv {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--button-gap) var(--group-gap);
+  align-items: center;
+}
+
+/* Impact summary banner */
+
+.whatif-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+}
+
+.whatif-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--group-gap) var(--fact-gap);
+}
+
+.whatif-count-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--mark-gap);
+  padding: var(--button-gap) var(--input-pad);
+  background: transparent;
+  border: var(--hairline) solid transparent;
+  border-radius: var(--button-radius);
+  height: auto;
+}
+
+.whatif-count-btn:hover {
+  background: var(--raise);
+}
+
+.whatif-count-btn[aria-pressed="true"] {
+  background: var(--selected);
+  border-color: var(--action-ink);
+}
+
+.whatif-meter {
+  display: flex;
+  width: 100%;
+  height: var(--whatif-meter);
+  background: var(--rule);
+  border-radius: var(--pill-radius);
+  overflow: hidden;
+  gap: var(--focus-ring);
+}
+
+.whatif-meter-seg {
+  height: 100%;
+  min-width: var(--whatif-meter);
+}
+
+.whatif-meter-seg.drop {
+  background: var(--drop);
+}
+
+.whatif-meter-seg.parameter {
+  background: var(--parameter);
+}
+
+.whatif-meter-seg.forward {
+  background: var(--forward);
+}
+
+.whatif-meter-seg.unchanged {
+  background: var(--control);
+}
+
+/* Impact controls and tables */
+
+.whatif-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--group-gap);
+}
+
+.whatif-toolbar-end {
+  margin-left: auto;
+}
+
+.whatif-filter {
+  width: var(--whatif-filter);
+}
+
+.whatif-table-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.whatif-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.whatif-table th,
+.whatif-table td {
+  text-align: left;
+  padding: var(--button-gap) var(--cell-pad);
+  border-bottom: var(--hairline) solid var(--rule);
+  vertical-align: top;
+}
+
+.whatif-table th {
+  position: sticky;
+  top: 0;
+  background: var(--raise);
+  font-weight: var(--weight-control);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.whatif-table tbody tr {
+  cursor: pointer;
+}
+
+.whatif-table tbody tr:hover {
+  background: var(--raise);
+}
+
+.whatif-table tbody tr.selected {
+  background: var(--selected);
+}
+
+/* Uncertain causes list */
+
+.whatif-uncertain {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  padding: var(--card-pad);
+}
+
+.whatif-cause {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+  padding: var(--card-pad);
+  background: var(--raise);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+}
+
+.whatif-cause-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--group-gap);
+}
+
+/* Unchanged bucket */
+
+.whatif-unchanged {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  padding: var(--card-pad);
+}
+
+.whatif-tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--button-gap);
+}
+
+/* Right detail panel */
+
+.whatif-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-pad);
+}
+
+.whatif-diff-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+  padding: var(--group-gap);
+  background: var(--raise);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+  overflow-x: auto;
+}
+
+.whatif-diff-add {
+  color: var(--deliver);
+}
+
+.whatif-diff-del {
+  color: var(--drop);
+}
+
+.whatif-diff-mod {
+  color: var(--parameter);
+}
+
+/* Topology what-if overlay additions */
+
+.map-line.whatif-down {
+  stroke: var(--parameter);
+  stroke-width: var(--map-path-line);
+  stroke-dasharray: var(--map-dash) var(--map-dash);
+}
+
+.map-card.whatif-edited .map-box {
+  stroke: var(--parameter);
+  stroke-width: var(--map-path-line);
+}
+
+.map-card.whatif-down .map-box {
+  stroke: var(--drop);
+  stroke-width: var(--map-path-line);
+  stroke-dasharray: var(--dash) var(--dash);
+}
+
+.map-down-tag rect {
+  fill: var(--parameter-tint);
+  stroke: var(--parameter);
+  stroke-width: var(--hairline);
+  vector-effect: non-scaling-stroke;
+}
+
+.map-down-tag text {
+  font-family: var(--index-family);
+  font-size: var(--index-size);
+  font-weight: var(--weight-strong);
+  fill: var(--parameter);
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+/* Blast radius and N-1 sweep set-query bar */
+
+.whatif-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--group-gap);
+}
+
+.whatif-query-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+}
+
+.whatif-query-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(var(--whatif-field-min), 1fr));
+  gap: var(--group-gap);
+}
+
+.whatif-query-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--group-gap);
+}
+
+.whatif-path-chain {
+  overflow-wrap: anywhere;
+}
+
+/* Inline config source viewer */
+
+.whatif-config-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+  padding: var(--group-gap);
+  background: var(--surface);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+}
+
+.whatif-config-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--button-gap);
+}
+
+.whatif-config-search {
+  flex: 1 1 0;
+  min-width: var(--whatif-field-min);
+}
+
+.whatif-config-lines {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--whatif-config-max);
+  overflow: auto;
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+  background: var(--raise);
+}
+
+.whatif-config-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--group-gap);
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 0 var(--input-pad);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  justify-content: flex-start;
+}
+
+.whatif-config-line:hover {
+  background: var(--surface);
+}
+
+.whatif-config-line.selected {
+  background: var(--selected);
+}
+
+.whatif-config-num {
+  flex: none;
+  min-width: var(--code-number);
+  text-align: right;
+  user-select: none;
+}
+
+.whatif-config-text {
+  white-space: pre;
+}
+
+.whatif-config-actions {
+  flex-wrap: wrap;
+}
+
+/* Trace diff vs base */
+
+.trace-diff-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+}
+
+.trace-diff-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--group-gap);
+}

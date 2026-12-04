@@ -9,8 +9,9 @@ import { type Layer, type MapGraph, type MapNode, type Pair, linkCount, speedTex
 import type { Card, Line, MapLayout } from "./layout";
 import type { PathMarks } from "./paths";
 import { activeLines } from "./select";
-import { type Box, Collider, cardLines, openView, countBox, panKey, pathData, speedBox, tagBox, textInset, wheelFactor } from "./draw";
+import { type Box, Collider, cardLines, openView, countBox, panKey, pathData, speedBox, tagBox, tagWidth, textInset, wheelFactor } from "./draw";
 import { type MapIndex, type MapView, centreOn, cull, fitView, hitTest, panBy, showsText, windowOf, zoomAt, zoomIn, zoomOut } from "./view";
+import { type TopologyOverlay, isPairDown } from "../whatif/model";
 
 const H = SIZE.mapCardHeight;
 const STRIP = hatchLines(SIZE.hatchSquare, H);
@@ -37,6 +38,7 @@ export function MapCanvas(props: {
   ports: boolean;
   speeds: boolean;
   centre: CentreOn | null;
+  whatIf?: TopologyOverlay | null;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
@@ -208,8 +210,9 @@ function MapLayers(props: {
   hover: string | null;
   focus: string | null;
   onFocusCard: (id: string | null) => void;
+  whatIf?: TopologyOverlay | null;
 }) {
-  const { view, w, h, layer, marks, graph } = props;
+  const { view, w, h, layer, marks, graph, whatIf } = props;
   const z = view.zoom;
   const win = windowOf(view, w, h);
   const { cards, lines } = cull(props.index, win, layer);
@@ -218,25 +221,51 @@ function MapLayers(props: {
   const active = activeLines(graph, [props.selected, props.hover], layer);
   const text = showsText(z);
 
+  const lineIsDown = (l: Line) => {
+    if (!whatIf || l.pair.layer !== "physical") return false;
+    const na = graph.node.get(l.pair.a);
+    const nb = graph.node.get(l.pair.b);
+    return isPairDown(whatIf, na?.device ?? null, nb?.device ?? null, l.pair.links);
+  };
+
   // The lines in the order of their weight: plain, then the paths, then the lines of the selected card and of the card under the pointer.
   const plain: Line[] = [];
   const onPath: Line[] = [];
   const lit: Line[] = [];
+  const downLines: Line[] = [];
   for (const l of lines) {
+    if (lineIsDown(l)) downLines.push(l);
     if (active.has(l.key)) lit.push(l);
     else if (marks.pairs.has(l.key)) onPath.push(l);
     else plain.push(l);
   }
   const lineEl = (l: Line, cls: string) => {
     const p = l.pair;
-    const c = `map-line ${cls}${p.dashed ? " dashed" : ""}${marks.pairs.has(l.key) ? " path" : ""}`;
+    const down = lineIsDown(l);
+    const c = `map-line ${cls}${p.dashed ? " dashed" : ""}${marks.pairs.has(l.key) ? " path" : ""}${down ? " whatif-down" : ""}`;
     return <path key={l.key} class={c} d={pathData(l.pts)} />;
   };
 
   const labels: preact.JSX.Element[] = [];
-  if (text && (props.ports || props.speeds || lit.length > 0)) {
+  if (text && (props.ports || props.speeds || lit.length > 0 || downLines.length > 0)) {
     const placed = new Collider();
     for (const c of cards) placed.add({ x: c.x, y: c.y, w: c.w, h: c.h });
+    for (const l of downLines) {
+      const label = "down";
+      const bw = tagWidth(label);
+      const bh = SIZE.mapTag;
+      const b: Box = { x: l.mid.x - bw / 2, y: l.mid.y - bh / 2, w: bw, h: bh };
+      if (placed.place(b)) {
+        labels.push(
+          <g key={`${l.key}|down`} class="map-down-tag">
+            <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={SIZE.mapTagRadius} />
+            <text x={b.x + b.w / 2} y={b.y + b.h / 2}>
+              {label}
+            </text>
+          </g>,
+        );
+      }
+    }
     for (const l of lit) labels.push(...lineLabels(l, l.pair, true, true, placed));
     if (props.ports || props.speeds) {
       for (const l of [...onPath, ...plain]) labels.push(...lineLabels(l, l.pair, props.ports, props.speeds, placed));
@@ -291,6 +320,15 @@ function MapLayers(props: {
               selected={props.selected === c.id}
               hover={props.hover === c.id}
               focus={props.focus === c.id}
+              whatIfState={
+                whatIf && c.node.kind === "device" && c.node.device !== null
+                  ? whatIf.downDevices.has(c.node.device)
+                    ? "down"
+                    : whatIf.editedDevices.has(c.node.device)
+                      ? "edited"
+                      : null
+                  : null
+              }
               onSelect={props.onSelect}
               onFocusCard={props.onFocusCard}
             />
@@ -386,6 +424,7 @@ function CardEl(props: {
   selected: boolean;
   hover: boolean;
   focus: boolean;
+  whatIfState?: "down" | "edited" | null;
   onSelect: (id: string | null) => void;
   onFocusCard: (id: string | null) => void;
 }) {
@@ -399,6 +438,7 @@ function CardEl(props: {
     props.end ? `end-${props.end}` : "",
     props.hover ? "hover" : "",
     n.hatch ? "outside" : "",
+    props.whatIfState === "down" ? "whatif-down" : props.whatIfState === "edited" ? "whatif-edited" : "",
   ]
     .filter(Boolean)
     .join(" ");

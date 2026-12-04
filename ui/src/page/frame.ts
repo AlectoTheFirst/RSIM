@@ -3,11 +3,11 @@
 import type { TwinRef } from "../api/client";
 import { isSnapshot, newerRun } from "./url";
 
-export const VIEWS = ["Trace", "Topology", "Tables", "Coverage", "Inventory", "Tokens"] as const;
+export const VIEWS = ["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory", "Tokens"] as const;
 export type View = (typeof VIEWS)[number];
 
 /** The views of the top bar, in order. The view Tokens opens from the account menu. */
-export const NAV: readonly View[] = ["Trace", "Topology", "Tables", "Coverage", "Inventory"];
+export const NAV: readonly View[] = ["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory"];
 
 /** The time of a snapshot name `snapshot-YYYY-MM-DD-HHMMSS` in ms since the epoch, or null. */
 export function snapshotTime(name: string | null | undefined): number | null {

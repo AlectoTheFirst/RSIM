@@ -7,6 +7,9 @@ import { Panel } from "../page/Panel";
 import { VirtualRows } from "../page/VirtualRows";
 import { utcText } from "../page/frame";
 import { SIZE } from "../theme";
+import { ConfigSources } from "../whatif/ConfigSources";
+import { LayerEditor } from "../whatif/LayerEditor";
+import type { EditFormKind, EditIn } from "../whatif/model";
 import { type EndpointRow, FACT_LABELS, type PanelLink, endpointItems, endpointRowsOf, panelLinks, speedOf } from "./draw";
 import { type Layer, type MapGraph, deviceId, groupId, isTwinDevice } from "./graph";
 import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryPoint } from "./select";
@@ -15,6 +18,15 @@ import { type FactValue, deviceFacts, deviceFactsParams, endpointsParams, entryP
 const PAGE = 100;
 
 const NOT_KNOWN = "not known";
+
+interface PanelEdit {
+  seq: number;
+  kind: EditFormKind;
+  iface: string;
+  section?: string;
+  baseHash?: string;
+  text?: string;
+}
 
 function Value(props: { v: string | null; title?: string | null }) {
   return props.v === null ? <HatchText title={props.title ?? undefined}>{NOT_KNOWN}</HatchText> : <span class="t-value">{props.v}</span>;
@@ -201,14 +213,54 @@ export function MapPanel(props: {
   onEntryPoint: (ingress: string) => void;
   /** The action that adds the neighbours of a device to the scope, or null when the scope has them. */
   onExpand: (device: string) => (() => void) | null;
+  whatIfNamed?: boolean;
+  onWhatIfNamed?: (title: string | null, edits: EditIn[]) => Promise<void>;
+  onWhatIfDown?: (target: string) => void;
   returnFocus?: { current: HTMLElement | null };
 }) {
+  const [editKind, setEditKind] = useState<PanelEdit | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const [configOpen, setConfigOpen] = useState(false);
+  useEffect(() => {
+    setEditKind(null);
+    setConfigOpen(false);
+  }, [props.id]);
+
+  const openEdit = (next: Omit<PanelEdit, "seq">) => {
+    setEditKind((prev) => ({ ...next, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
   const n = props.graph.node.get(props.id);
   if (!n) return null;
   const device = n.device;
   const hasEndpoints = device !== null && (props.graph.node.get(groupId(device))?.count ?? 0) > 0;
   const twinDevice = isTwinDevice(n);
   const expand = twinDevice && device !== null ? props.onExpand(device) : null;
+  const canNamed = Boolean(props.whatIfNamed && props.onWhatIfNamed);
+  const canWhatIf = twinDevice && device !== null && (props.onWhatIfNamed || props.onWhatIfDown);
+  const links = panelLinks(props.graph, props.id, props.layer);
+
+  const runNamed = async (title: string | null, edits: EditIn[]) => {
+    if (!props.onWhatIfNamed) return;
+    setEditBusy(true);
+    try {
+      await props.onWhatIfNamed(title, edits);
+      setEditKind(null);
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const quickDown = (iface: string) => {
+    if (!device) return;
+    const target = `${device}:${iface}`;
+    if (canNamed && props.onWhatIfNamed) {
+      void runNamed(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
+    } else if (props.onWhatIfDown) {
+      props.onWhatIfDown(target);
+    }
+  };
+
   const deviceFoot =
     device !== null ? (
       <>
@@ -227,10 +279,96 @@ export function MapPanel(props: {
     ) : undefined;
 
   if (twinDevice && device !== null) {
+    const firstPort = links.find((l) => l.near !== null)?.near ?? "";
     return (
       <Panel title={<span class="t-value strong">{device}</span>} label={device} onClose={props.onClose} foot={deviceFoot} returnFocus={props.returnFocus} class="map-panel">
         <Facts twin={props.twin} device={device} />
-        <Links rows={panelLinks(props.graph, props.id, props.layer)} layer={props.layer} resetKey={`${props.id}|${props.layer}`} onShow={props.onShow} />
+        {canWhatIf ? (
+          <section class="map-section">
+            <h3 class="t-section">What-If</h3>
+            <div class="group">
+              {firstPort ? (
+                <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "link-down", iface: firstPort })}>
+                  Link down
+                </button>
+              ) : null}
+              {canNamed ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={editBusy}
+                    onClick={() => void runNamed(`Device down ${device}`, [{ kind: "state", text: `device-down ${device}` }])}
+                  >
+                    Device down
+                  </button>
+                  <button
+                    type="button"
+                    disabled={editBusy}
+                    onClick={() => void runNamed(`Drain ${device}`, [{ kind: "macro", text: `drain-device ${device}` }])}
+                  >
+                    Drain
+                  </button>
+                  <button type="button" disabled={editBusy} onClick={() => openEdit({ kind: "merge-snippet", iface: "" })}>
+                    Config edit
+                  </button>
+                </>
+              ) : null}
+            </div>
+            {editKind ? (
+              <LayerEditor
+                key={editKind.seq}
+                named={canNamed}
+                twin={props.twin}
+                initialKind={editKind.kind}
+                initialDevice={device}
+                initialIface={editKind.iface}
+                initialSection={editKind.section}
+                initialBaseHash={editKind.baseHash}
+                initialText={editKind.text}
+                busy={editBusy}
+                onSubmitNamed={(title, edits) => void runNamed(title, edits)}
+                onSubmitDown={(target) => {
+                  props.onWhatIfDown?.(target);
+                  setEditKind(null);
+                }}
+                onCancel={() => setEditKind(null)}
+              />
+            ) : null}
+          </section>
+        ) : null}
+        <section class="map-section">
+          <div class="whatif-config-bar">
+            <h3 class="t-section">Config</h3>
+            <button type="button" onClick={() => setConfigOpen((v) => !v)}>
+              {configOpen ? "Hide config" : "View config"}
+            </button>
+          </div>
+          {configOpen ? (
+            <ConfigSources
+              twin={props.twin}
+              device={device}
+              autoLoad
+              onUseSnippet={canNamed ? (section, text) => openEdit({ kind: "merge-snippet", iface: "", section, text }) : undefined}
+              onUsePatch={canNamed ? (section, text) => openEdit({ kind: "patch-stanza", iface: "", section, text }) : undefined}
+              onUseReplace={
+                canNamed ? (section, hash, text) => openEdit({ kind: "replace-section", iface: "", section, baseHash: hash ?? "", text }) : undefined
+              }
+            />
+          ) : null}
+        </section>
+        <Links rows={links} layer={props.layer} resetKey={`${props.id}|${props.layer}`} onShow={props.onShow} />
+        {props.layer === "physical" && canWhatIf && links.some((l) => l.near !== null) ? (
+          <div class="whatif-tag-list">
+            {links
+              .filter((l) => l.near !== null)
+              .slice(0, 8)
+              .map((l, i) => (
+                <button key={i} type="button" class="t-index" disabled={editBusy} onClick={() => quickDown(l.near!)}>
+                  Down {l.near}
+                </button>
+              ))}
+          </div>
+        ) : null}
         {hasEndpoints ? <Endpoints twin={props.twin} device={device} /> : null}
       </Panel>
     );

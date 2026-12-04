@@ -259,6 +259,15 @@ export const SIZE = {
   mapDash: 6,
   mapDeviceField: 200,
   mapHalo: 3,
+  // What-If
+  whatifSidebar: 304,
+  whatifBar: 40,
+  whatifMeter: 4,
+  whatifTextarea: 112,
+  whatifFilter: 220,
+  whatifName: 180,
+  whatifFieldMin: 152,
+  whatifConfigMax: 220,
 } as const;
 
 /** The font weights of the controls: a button, a column head and a strong word. */

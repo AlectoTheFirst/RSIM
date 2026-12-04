@@ -2,16 +2,18 @@
 // the list of the paths or of the parts, the ladder of the selected path
 // and the step panel.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { getInventory, stepUrl, tableRows } from "../api/client";
+import { ApiProblem, getInventory, getQueryDiff, stepUrl, tableRows } from "../api/client";
 import type { Answer, PathAnswer, SetAnswer, SourceText, Span } from "../api/types";
 import { Card, PanelLayout } from "../page/Card";
 import { Hatch, HatchMark } from "../page/Hatch";
 import { LEVELS, QueryBar } from "../page/Parts";
-import { Chip } from "../page/Pill";
+import { Chip, Pill, type PillTone } from "../page/Pill";
 import { type Fields, explainCommand, fieldsOf, queryMode, rsimCommand } from "../page/query";
 import { Segmented } from "../page/Segmented";
 import { keyForElement, keyPlace } from "../tables/model";
 import { SIZE } from "../theme";
+import { verdictTone } from "../whatif/BlastPanels";
+import { type BranchChange, type QueryDiffOut, packetSetSummary, summaryResultText } from "../whatif/model";
 import { OutcomeSymbol, OutcomeWord, PathLadder, VerdictText, rowId } from "./Ladder";
 import {
   type DecidingStep,
@@ -79,6 +81,25 @@ function formatRecent(f: Fields): { src: string; dst: string; proto: string } {
   const dst = f["destination.ip"] ? (f["destination.port"] ? `${f["destination.ip"]}:${f["destination.port"]}` : f["destination.ip"]) : "";
   const proto = f["network.transport"] ?? "";
   return { src, dst, proto };
+}
+
+function diffChangeTone(change: string): PillTone {
+  if (change === "added") return "deliver";
+  if (change === "removed") return "drop";
+  return "parameter";
+}
+
+function replyDiffSummary(reply: BranchChange["reply"]): string {
+  if (!reply) return "same";
+  if (reply.before_ran && !reply.ran) return "stopped running";
+  if (!reply.before_ran && reply.ran) return "started running";
+  if (reply.diff) {
+    const c = reply.diff.counts;
+    const total = c.changed + c.added + c.removed;
+    if (total === 0) return "unchanged";
+    return `${c.changed} chg, ${c.added} add, ${c.removed} rem`;
+  }
+  return "changed";
 }
 
 /** An answer of the view with its twin and its query id. */
@@ -226,6 +247,8 @@ function useStoreDevices(twin: string, devices: readonly string[], sites: Readon
 /** The view Trace of a path query or a set query. */
 export function TraceView(props: {
   twin: string;
+  /** Base snapshot twin to diff against when a What-If scenario twin is evaluated. */
+  baseTwin?: string | null;
   fields: Fields;
   onFields: (f: Fields) => void;
   result: TraceResult | null;
@@ -253,6 +276,12 @@ export function TraceView(props: {
   const [askIngress, setAskIngress] = useState(0);
   const [recent, setRecent] = useState<RecentQuery[]>(loadRecent);
   const [pendingRun, setPendingRun] = useState(false);
+  const [diffState, setDiffState] = useState<{
+    key: string;
+    out: QueryDiffOut | null;
+    err: string | null;
+    busy: boolean;
+  }>({ key: "", out: null, err: null, busy: false });
   const firstInput = useRef<HTMLInputElement | null>(null);
   const autoOpen = useRef(false);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -261,6 +290,40 @@ export function TraceView(props: {
   const answer: Answer | null = out?.answer ?? null;
   const setMode = out?.kind === "set_answer";
   const reply = out ? asksReply(out) : true;
+
+  const diffBase =
+    result && props.baseTwin && result.twin !== props.baseTwin
+      ? props.baseTwin
+      : result && result.out.twin.base && result.out.twin.base !== result.out.twin.id
+        ? result.out.twin.base
+        : null;
+  const diffKey = result && diffBase ? `${result.twin}\u0000${result.qid}\u0000${diffBase}` : "";
+
+  useEffect(() => {
+    if (!result || !diffBase) {
+      setDiffState({ key: "", out: null, err: null, busy: false });
+      return;
+    }
+    let live = true;
+    setDiffState({ key: diffKey, out: null, err: null, busy: true });
+    getQueryDiff(result.twin, result.qid, diffBase)
+      .then((d) => {
+        if (live) setDiffState({ key: diffKey, out: d, err: null, busy: false });
+      })
+      .catch((e: unknown) => {
+        if (live) {
+          setDiffState({
+            key: diffKey,
+            out: null,
+            err: e instanceof ApiProblem ? e.detail : e instanceof Error ? e.message : String(e),
+            busy: false,
+          });
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [diffKey]);
 
   useEffect(() => {
     if (!pendingRun) return;
@@ -342,6 +405,27 @@ export function TraceView(props: {
     if (!key) return;
     setSelected(key);
     setOpen(true);
+  }
+
+  /** Selects a changed branch from the base diff table and opens its diverging step if present. */
+  function selectDiffBranch(b: BranchChange) {
+    if (!answer || b.change === "removed") return;
+    const ref: PathRef = { branch: b.branch.index, replyOf: null };
+    if (setMode) {
+      selectPart(b.branch.index);
+      return;
+    }
+    setDir("forward");
+    setFwdSel(ref);
+    if (b.first_step !== null && b.first_step !== undefined) {
+      const key = rowKeyOfStep(ladder(answer, level, ref, false).rows, ref, b.first_step);
+      if (key) {
+        setSelected(key);
+        setOpen(true);
+        return;
+      }
+    }
+    resetRow();
   }
 
   // A new answer or part that does not deliver opens the step that decides it.
@@ -524,6 +608,16 @@ export function TraceView(props: {
   const filterChip = (which: Dir) =>
     filter[which] ? <Chip column="outcome" value={verdictWord(filter[which]!)} onRemove={() => setKind(which, null)} /> : undefined;
 
+  const activeDiff = diffState.key === diffKey ? diffState : null;
+  const diffOut = activeDiff?.out ?? null;
+  const diffTotals = diffOut
+    ? diffOut.diff.counts.changed +
+      diffOut.diff.counts.added +
+      diffOut.diff.counts.removed +
+      diffOut.diff.added_parts.length +
+      diffOut.diff.removed_parts.length
+    : 0;
+
   return (
     <div class="page">
       <Card label="Query" class="query-card">
@@ -614,6 +708,93 @@ export function TraceView(props: {
           </div>
         </Card>
       ) : null}
+      {diffBase && answer && !props.busy && !props.problem ? (
+        <Card label="Diff vs base" class="trace-diff-card">
+          <div class="trace-diff-head">
+            <span class="t-section">Diff vs base</span>
+            <span class="t-value muted">{diffBase}</span>
+            {activeDiff?.busy ? (
+              <span class="muted">comparing</span>
+            ) : activeDiff?.err ? (
+              <span class="c-drop t-body">{activeDiff.err}</span>
+            ) : diffOut ? (
+              diffTotals === 0 ? (
+                <Pill tone="deliver">unchanged</Pill>
+              ) : (
+                <span class="group">
+                  {diffOut.diff.counts.changed > 0 ? <Pill tone="parameter">{diffOut.diff.counts.changed} changed</Pill> : null}
+                  {diffOut.diff.counts.added > 0 ? <Pill tone="deliver">{diffOut.diff.counts.added} added</Pill> : null}
+                  {diffOut.diff.counts.removed > 0 ? <Pill tone="drop">{diffOut.diff.counts.removed} removed</Pill> : null}
+                  {diffOut.diff.added_parts.length > 0 || diffOut.diff.removed_parts.length > 0 ? (
+                    <span class="t-label muted">
+                      summary parts +{diffOut.diff.added_parts.length} / -{diffOut.diff.removed_parts.length}
+                    </span>
+                  ) : null}
+                </span>
+              )
+            ) : null}
+          </div>
+          {diffOut && (diffOut.diff.removed_parts.length > 0 || diffOut.diff.added_parts.length > 0) ? (
+            <div class="whatif-diff-block">
+              {diffOut.diff.removed_parts.map((pt, i) => (
+                <div key={`r${i}`} class="t-value whatif-diff-del">
+                  - {packetSetSummary(pt.packets)}: {summaryResultText(pt.result)}
+                </div>
+              ))}
+              {diffOut.diff.added_parts.map((pt, i) => (
+                <div key={`a${i}`} class="t-value whatif-diff-add">
+                  + {packetSetSummary(pt.packets)}: {summaryResultText(pt.result)}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {diffOut && diffOut.diff.branches.length > 0 ? (
+            <div class="whatif-table-wrap">
+              <table class="whatif-table">
+                <thead>
+                  <tr>
+                    <th>change</th>
+                    <th>branch</th>
+                    <th>before</th>
+                    <th>after</th>
+                    <th>first step</th>
+                    <th>reply</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {diffOut.diff.branches.map((b, i) => {
+                    const beforeV = b.change === "removed" ? b.branch.verdict.kind : b.before ? b.before.verdict.kind : "none";
+                    const afterV = b.change === "removed" ? "none" : b.branch.verdict.kind;
+                    const step = b.branch.step;
+                    const stepText =
+                      b.first_step !== null && b.first_step !== undefined
+                        ? step
+                          ? `step ${b.first_step}: ${step.device ? `${step.device} ` : ""}${step.function}${step.reason?.detail ? ` (${step.reason.detail})` : ""}`
+                          : `step ${b.first_step}`
+                        : "none";
+                    return (
+                      <tr key={i} onClick={() => selectDiffBranch(b)}>
+                        <td>
+                          <Pill tone={diffChangeTone(b.change)}>{b.change}</Pill>
+                        </td>
+                        <td class="t-index">{b.branch.index}</td>
+                        <td>
+                          <Pill tone={verdictTone(beforeV)}>{beforeV}</Pill>
+                        </td>
+                        <td>
+                          <Pill tone={verdictTone(afterV)}>{afterV}</Pill>
+                        </td>
+                        <td class="t-value muted">{stepText}</td>
+                        <td class="t-value muted">{replyDiffSummary(b.reply)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </Card>
+      ) : null}
       {answer && !props.busy ? (
         <PanelLayout panel={panel}>
           {setMode ? (
@@ -636,4 +817,3 @@ export function TraceView(props: {
     </div>
   );
 }
-

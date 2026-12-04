@@ -19,6 +19,7 @@ import { MapPanel } from "./MapPanel";
 import { type MapPath, overlayOf, pathGraphInput, pathMarks, pathsOf, queryText, withPeers } from "./paths";
 import { type Scope, collapseScope, expandScope, resolveScope, scopeApi, scopeExtras, scopeOf, scopeSearch, sitesOf, withoutQuery } from "./scope";
 import { type MapIndex, indexLayout } from "./view";
+import type { EditIn, TopologyOverlay } from "../whatif/model";
 
 export interface TopologyProps {
   /** The twin of the page, empty while it cannot answer. */
@@ -33,6 +34,11 @@ export interface TopologyProps {
   onFunctions: (device: string) => void;
   /** Sets the entry point of the query, `<device>` or `<device>/<interface>`, and opens the Trace view. */
   onEntryPoint: (ingress: string) => void;
+  /** Active what-if overlay marks for downed links and edited devices. */
+  whatIf?: TopologyOverlay | null;
+  whatIfNamed?: boolean;
+  onWhatIfNamed?: (title: string | null, edits: EditIn[]) => Promise<void>;
+  onWhatIfDown?: (target: string) => void;
 }
 
 interface Drawn {
@@ -278,6 +284,7 @@ export function TopologyView(props: TopologyProps) {
         ports={ports}
         speeds={speeds}
         centre={centre}
+        whatIf={props.whatIf}
       />
     );
   }
@@ -300,6 +307,9 @@ export function TopologyView(props: TopologyProps) {
           const next = expandScope(scope, d);
           return next ? () => setScope(next) : null;
         }}
+        whatIfNamed={props.whatIfNamed}
+        onWhatIfNamed={props.onWhatIfNamed}
+        onWhatIfDown={props.onWhatIfDown}
       />
     ) : null;
 

@@ -160,6 +160,8 @@ export function TopBar(props: {
   onSignOut?: () => void;
   /** The label of a twin that cannot answer, with its cause as the title, or null. */
   state: { text: string; title: string } | null;
+  /** The number of enabled layers of the active what-if session, shown on the What-If tab. */
+  whatIfCount?: number;
 }) {
   const reload = reloadMark(props.twins);
   const cycle = lastCycle(props.twins);
@@ -174,8 +176,8 @@ export function TopBar(props: {
           Load newest snapshot
         </button>
       ) : null}
-      <Nav view={props.view} href={props.href} onView={props.onView} />
-      {layers ? <span class="muted">{layers} what-if layers</span> : null}
+      <Nav view={props.view} href={props.href} onView={props.onView} whatIfCount={props.whatIfCount} />
+      {layers && !props.whatIfCount ? <span class="muted">{layers} what-if layers</span> : null}
       {props.state ? <HatchMark title={props.state.title}>{props.state.text}</HatchMark> : null}
       {reload ? <HatchMark title={reload.title}>{reload.text}</HatchMark> : null}
       <span class="topbar-end">
