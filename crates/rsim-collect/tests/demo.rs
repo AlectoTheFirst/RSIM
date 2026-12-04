@@ -7,6 +7,9 @@
 #[path = "../examples/demo_enterprise/mod.rs"]
 mod demo_enterprise;
 
+#[path = "../../rsim-ingest/tests/support/delta.rs"]
+mod delta;
+
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -258,7 +261,7 @@ async fn a_scenario_that_changes_no_routing_input_has_the_bgp_result_of_the_base
     let snap = store.latest().unwrap().expect("a snapshot");
     let parts = |e: &estate::Estate| {
         let b = e.bgp_routing.as_ref().expect("a BGP calculation");
-        let r = b.result.as_ref().expect("a result").as_ref().expect("ok");
+        let r = b.result.as_deref().expect("a result").as_ref().expect("ok");
         let parts: Vec<_> = r.groups.iter().flat_map(|g| g.parts.clone()).collect();
         (r.worst, parts)
     };
@@ -272,4 +275,72 @@ async fn a_scenario_that_changes_no_routing_input_has_the_bgp_result_of_the_base
     let layer = rsim_ingest::scenario::Layer::parse("link-down par-acc1:GigabitEthernet1/0/2");
     let s = estate::build_scenario(&store, &snap, &[layer.unwrap()]).unwrap();
     assert_eq!(parts(&s), (worst, base_parts));
+}
+
+#[tokio::test]
+async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    let tmp = tempfile::tempdir().unwrap();
+    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+        .await
+        .unwrap();
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().expect("a snapshot");
+    let twin = estate::build(&store, &snap)
+        .unwrap()
+        .builder
+        .build()
+        .expect("the twin of the snapshot");
+    let base = estate::base(&store, &snap, &twin).unwrap();
+    let snippet = |device: &str, text: &str| {
+        Layer::Source(SourcePatch::MergeSnippet {
+            device: device.into(),
+            section: "config".into(),
+            text: text.into(),
+        })
+    };
+    let acl = snippet(
+        "fra-dc-bl1",
+        "ip access-list DC-IN\n  5 permit tcp any 10.11.30.0/24 eq 1433\n",
+    );
+    let shop = snippet(
+        "fra-dc-leaf1",
+        "ip access-list SHOP-OUT\n  10 deny tcp 10.11.10.0/24 eq 443 10.22.110.0/24\n  100 permit ip any any\ninterface Vlan10\n  ip access-group SHOP-OUT in\n",
+    );
+    let port = Layer::parse("link-down par-acc1:GigabitEthernet1/0/2").unwrap();
+    let uplink = Layer::parse("link-down fra-acc5:TenGigabitEthernet1/1/1").unwrap();
+    let line = snippet("par-acc4", "rsim test-stanza 1\n");
+    // The layers, and the start of the identifier of each function that
+    // the twin of the base does not hold. The uplink is a port toward
+    // another bridge, so its layer changes functions of each switch. The
+    // table of a VXLAN underlay lookup has guard results only in a
+    // scenario.
+    let cases: [(Vec<Layer>, &[&str]); 3] = [
+        (vec![acl.clone()], &["fra-dc-bl1/acl-in/Ethernet1/1"]),
+        (vec![port], &["par-acc"]),
+        (vec![acl, shop, uplink, line], &[""]),
+    ];
+    for (layers, starts) in cases {
+        let labels: Vec<String> = (1..=layers.len()).map(|n| n.to_string()).collect();
+        let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
+        let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
+        let again = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None)
+            .unwrap()
+            .builder
+            .build()
+            .expect("the twin of the scenario");
+        let new: Vec<String> = again
+            .not_shared_with(&twin)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(!new.is_empty());
+        for id in &new {
+            assert!(
+                id.ends_with("/vxlan/route") || starts.iter().any(|s| id.starts_with(s)),
+                "{id} of {new:?}"
+            );
+        }
+        delta::same(full, on, &twin);
+    }
 }

@@ -120,4 +120,12 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     /// All functions that a `Forward` outcome of this function can name.
     fn successors(&self) -> Vec<FunctionId>;
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch>;
+    /// True if `other` has the type and the content of this function.
+    fn same(&self, other: &dyn NetFunction) -> bool;
+}
+
+/// True if `other` has the type of `a` and is equal to it.
+pub fn same<T: NetFunction + PartialEq>(a: &T, other: &dyn NetFunction) -> bool {
+    let other: &dyn std::any::Any = other;
+    other.downcast_ref::<T>().is_some_and(|o| o == a)
 }

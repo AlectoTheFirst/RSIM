@@ -25,7 +25,7 @@ pub enum PortState {
 /// A frame to a host port. `Up` sends a packet to an address of the host to
 /// `next` with the context unchanged. `Down` drops each packet, and
 /// `NotLowered` makes each packet unknown.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostPort {
     pub meta: Meta,
     pub port: PortId,
@@ -112,6 +112,9 @@ impl HostPort {
 }
 
 impl NetFunction for HostPort {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::HostPort);
 
     fn requires(&self) -> Vec<ContextAttr> {

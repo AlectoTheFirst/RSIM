@@ -11,7 +11,7 @@ use crate::common::{Meta, push_nonempty};
 /// the queue unknown. It stands for a QoS stanza that is not evaluated, so
 /// the trace names the stanza. A later function that reads the marking uses
 /// the match bounds.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct QosNotEvaluated {
     pub meta: Meta,
     /// The QoS policy or stanza.
@@ -20,6 +20,9 @@ pub struct QosNotEvaluated {
 }
 
 impl NetFunction for QosNotEvaluated {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }

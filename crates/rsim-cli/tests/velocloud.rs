@@ -117,6 +117,7 @@ fn loaded_with(m: &BTreeMap<String, Value>, estate: Vec<Input>) -> Loaded {
         source: None,
         previews: Vec::new(),
         control: Default::default(),
+        scenario_base: Default::default(),
     }
 }
 

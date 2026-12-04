@@ -38,7 +38,7 @@ macro_rules! meta_methods {
 pub(crate) use meta_methods;
 
 /// Packets enter a device on an interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ingress {
     pub meta: Meta,
     pub interface: InterfaceId,
@@ -46,6 +46,9 @@ pub struct Ingress {
 }
 
 impl NetFunction for Ingress {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::Ingress);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -83,7 +86,7 @@ impl NetFunction for Ingress {
 }
 
 /// Selects the VRF from the ingress interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VrfSelection {
     pub meta: Meta,
     pub by_interface: BTreeMap<InterfaceId, VrfId>,
@@ -93,6 +96,9 @@ pub struct VrfSelection {
 }
 
 impl NetFunction for VrfSelection {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::VrfSelection);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -154,7 +160,7 @@ pub enum ZoneRole {
 }
 
 /// Finds the firewall zone of an interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ZoneLookup {
     pub meta: Meta,
     pub role: ZoneRole,
@@ -165,6 +171,9 @@ pub struct ZoneLookup {
 }
 
 impl NetFunction for ZoneLookup {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::ZoneLookup);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -274,7 +283,7 @@ pub enum EgressMode {
 }
 
 /// Packets leave a device on an interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Egress {
     pub meta: Meta,
     pub interface: InterfaceId,
@@ -453,6 +462,9 @@ impl Egress {
 }
 
 impl NetFunction for Egress {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }
@@ -548,7 +560,7 @@ impl NetFunction for Egress {
 
 /// Packets to an address of the device itself, before the input policy.
 /// It sets the destination zone to the zone of the device, if it has one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LocalInput {
     pub meta: Meta,
     pub zone: Option<ZoneId>,
@@ -556,6 +568,9 @@ pub struct LocalInput {
 }
 
 impl NetFunction for LocalInput {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::ZoneLookup);
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -597,12 +612,15 @@ impl NetFunction for LocalInput {
 /// Delivers the packets to the device itself. An encapsulated packet that
 /// reaches it is unknown: the device has no decapsulation for it here, and
 /// what the inner packet does after a decapsulation is not modelled.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceDelivery {
     pub meta: Meta,
 }
 
 impl NetFunction for DeviceDelivery {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::Egress);
 
     fn requires(&self) -> Vec<ContextAttr> {

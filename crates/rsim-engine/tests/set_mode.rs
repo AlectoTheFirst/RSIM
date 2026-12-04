@@ -186,12 +186,15 @@ fn a_run_over_the_node_budget_splits_its_input() {
 
 /// A flood to 2 ports. Copy 0 delivers the DNS packets and drops the
 /// others. Copy 1 drops all packets.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct TestFlood {
     meta: Meta,
 }
 
 impl NetFunction for TestFlood {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }

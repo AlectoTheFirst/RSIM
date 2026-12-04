@@ -610,6 +610,7 @@ mod tests {
             source: None,
             previews: Vec::new(),
             control,
+            scenario_base: Default::default(),
         }
     }
 

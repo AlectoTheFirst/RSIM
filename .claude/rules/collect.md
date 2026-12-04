@@ -65,4 +65,5 @@ The fixtures use only documentation addresses and documentation MAC addresses. T
 | SSH transport tests | `cargo test -p rsim-collect --test ssh` |
 | HTTPS transport tests | `cargo test -p rsim-collect --test https` |
 | Collection benchmark | `cargo bench -p rsim-collect --bench cycle` |
+| Scenario build benchmark | `cargo bench -p rsim-collect --bench delta`: the full build of a scenario twin on the demo store and the build on a held base, each with the median time of 5 runs, the peak heap and the held heap |
 | Store of the demo estate | `cargo run -p rsim-collect --bin rsim-collect -- --data <data folder> seed --demo demo` writes the cycles of `demo/` into a new store through the fake transport, with no network; a store with a snapshot is an error, and with `--if-empty` the seed writes nothing and succeeds, as an init container needs. The image `rsim-collect` holds the folder in `/usr/share/rsim/demo`. |

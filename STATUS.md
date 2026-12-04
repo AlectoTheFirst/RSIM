@@ -60,10 +60,11 @@ Complete:
 - rule S4 of the spanning tree: in a scenario, a port that does not forward gives `Unknown` in the VLANs of a port that a layer takes down
 - part W3: the named scenarios in scenario files of a scenario folder, with layers of 1 or more edits, titles, toggles, revisions, the revert, the clone and the rebase with the layer conflict; the routes `/v1/scenarios` and the scenario twins of `rsim-api`; the scenario tools of `rsim-mcp`; the commands `rsim scenario` and the options `--scenario` and `--scenarios` of `rsim-cli`
 - part W4: the control-plane summary of a twin, the query claims `reachable`, `isolated` and `stateful-symmetry`, the guardrail suites with the command `rsim suite`, the routes `/v1/suites` and the tools `list_suites` and `run_suite`, and the impact report with the buckets confirmed, uncertain by cause and unchanged: the command `rsim impact` with its exit code as a gate, the route `/v1/twins/{twin}/impact` and the tool `impact_report`
+- part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with the functions, the BGP results and the coverage results of the base, and the benchmark `cargo bench -p rsim-collect --bench delta`
 
 A named scenario takes each layer. The unnamed scenario of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` takes only the layer `link-down`.
 
-Not started: parts W5 and W6.
+Not started: part W6.
 
 ## Other parts
 

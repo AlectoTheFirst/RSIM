@@ -151,6 +151,7 @@ Before a change is done, read each new or changed text of the change against thi
 | Set query | `cargo run -p rsim-cli --features test-fixtures -- set mini-enterprise --source.ip 172.31.10.0/24 --destination.ip 10.20.0.53 --network.transport udp,tcp` |
 | One trace step of a set query | `cargo run -p rsim-cli --features test-fixtures -- explain-set mini-enterprise --source.ip 172.31.10.20 --destination.ip 10.20.0.53 --network.transport udp --destination.port 53,80 --branch 1 --step 7` |
 | Set query benchmark | `cargo bench -p rsim-engine --bench set_query` |
+| Scenario build benchmark | `cargo bench -p rsim-collect --bench delta` |
 | One trace step | `cargo run -p rsim-cli --features test-fixtures -- explain mini-enterprise --source.ip 172.31.10.20 --destination.ip 10.20.0.53 --network.transport udp --destination.port 53 --branch 0 --step 7`. Add `--source-lines` for the masked source lines of each span of the step; a hand-built topology of the tests has no source text. |
 | MCP server on stdio | `cargo run -p rsim-mcp` |
 | Path query on the newest snapshot of a store | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <a> --destination.ip <b> ...`. The data folder is the folder of `rsim-collect` with `store` and `keys`. |

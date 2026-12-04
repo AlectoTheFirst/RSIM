@@ -680,8 +680,8 @@ fn main() -> ExitCode {
                 .map(|f| rsim_cli::suites::read_file(f))
                 .collect::<Result<Vec<_>, _>>()
                 .and_then(|suites| {
-                    let t = commands::load_layered(topology, &layers)?;
                     let base = commands::load_base(topology, &layers)?;
+                    let t = commands::load_layered_on(topology, &layers, &base)?;
                     rsim_cli::impact::report(topology, &t, &base, &suites, *limit)
                 });
             let code = gate_code(r.as_ref().map(rsim_cli::impact::gate));

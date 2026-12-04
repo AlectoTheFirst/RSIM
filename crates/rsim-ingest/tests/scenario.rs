@@ -10,7 +10,11 @@ use std::net::IpAddr;
 use rsim_core::{Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
-use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
+use rsim_ingest::estate::{Estate, Input, assemble};
+
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch, StanzaOp, Step};
 
 fn inputs(mismatch: bool) -> Vec<Input> {

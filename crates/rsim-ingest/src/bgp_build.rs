@@ -41,6 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
@@ -334,7 +335,7 @@ pub struct BgpBuild {
     pub igp: BTreeMap<(String, String), IgpTable>,
     /// The result, or the reason why the calculation did not run. `None`
     /// with no process.
-    pub result: Option<Result<BgpResult, String>>,
+    pub result: Option<Arc<Result<BgpResult, String>>>,
     /// The BGP routes of each device and VRF.
     pub vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>>,
     /// The gaps of each device with their reasons.
@@ -401,18 +402,71 @@ pub struct RouteEdit {
     pub span: SourceSpan,
 }
 
-/// What one BGP calculation reads other than the collected selection.
-#[derive(Clone, Debug, PartialEq)]
+/// What one BGP calculation reads, with its result.
+#[derive(Clone, Debug)]
 pub struct Read {
     /// The input with no collected selection.
     pub input: BgpInput,
-    pub igp: BTreeMap<(String, String), IgpTable>,
+    pub igp: Arc<BTreeMap<(String, String), IgpTable>>,
+    /// The collected selection and the result of the calculation. `None`
+    /// for a pass that does not keep them.
+    pub result: Option<Computed>,
+}
+
+/// The collected selection of a BGP calculation and its result.
+#[derive(Clone, Debug)]
+pub struct Computed {
+    pub observed: Vec<rsim_routing::bgp::Observed>,
+    pub result: Option<Arc<Result<BgpResult, String>>>,
+}
+
+impl Read {
+    /// The result of the calculation, if it read `input` and `igp`.
+    fn result_of(
+        &self,
+        input: &BgpInput,
+        igp: &BTreeMap<(String, String), IgpTable>,
+    ) -> Option<Option<Arc<Result<BgpResult, String>>>> {
+        let BgpInput {
+            processes,
+            sessions,
+            seeds,
+            igp_routes,
+            observed,
+        } = input;
+        let held = self.result.as_ref()?;
+        let same = self.input.processes == *processes
+            && self.input.sessions == *sessions
+            && self.input.seeds == *seeds
+            && self.input.igp_routes == *igp_routes
+            && held.observed == *observed
+            && *self.igp == *igp;
+        same.then(|| held.result.clone())
+    }
+
+    /// Takes the IGP tables and the result of `earlier` in place of its
+    /// own, where they are equal. Gives the result.
+    pub(crate) fn share(&mut self, earlier: &Read) -> Option<Arc<Result<BgpResult, String>>> {
+        if self.igp == earlier.igp {
+            self.igp = earlier.igp.clone();
+        }
+        let (mine, held) = (self.result.as_mut()?, earlier.result.as_ref()?);
+        if mine.result == held.result {
+            mine.result = held.result.clone();
+        }
+        mine.result.clone()
+    }
 }
 
 impl BgpBuild {
-    /// What the calculation reads other than the collected selection.
-    pub fn read(&self) -> Read {
+    /// What the calculation reads other than the collected selection. With
+    /// `result`, also the collected selection and the result.
+    pub fn read(&self, result: bool) -> Read {
         Read {
+            result: result.then(|| Computed {
+                observed: self.input.observed.clone(),
+                result: self.result.clone(),
+            }),
             input: BgpInput {
                 processes: self.input.processes.clone(),
                 sessions: self.input.sessions.clone(),
@@ -420,7 +474,7 @@ impl BgpBuild {
                 igp_routes: self.input.igp_routes.clone(),
                 observed: Vec::new(),
             },
-            igp: self.igp.clone(),
+            igp: Arc::new(self.igp.clone()),
         }
     }
 }
@@ -810,6 +864,7 @@ pub fn build(
     facts: &BTreeMap<String, Vec<BgpPeerFact>>,
     before: &Rounds,
     scenario: Option<&Scenario<'_>>,
+    held: Option<&Read>,
 ) -> BgpBuild {
     let mut refused: Vec<(usize, String)> = Vec::new();
     let mut changed: Vec<SessionChange> = Vec::new();
@@ -1713,17 +1768,21 @@ pub fn build(
                 && r.input.sessions == input.sessions
                 && r.input.seeds == input.seeds
                 && r.input.igp_routes == input.igp_routes
-                && r.igp == igp
+                && *r.igp == igp
         });
         if !same {
             input.observed.clear();
         }
     }
-    let result = (!input.processes.is_empty()).then(|| {
-        rsim_routing::bgp::compute(&input, &Igp { tables: &igp }).map_err(|e| e.to_string())
-    });
+    let result = match held.and_then(|r| r.result_of(&input, &igp)) {
+        Some(result) => result,
+        None => (!input.processes.is_empty()).then(|| {
+            let r = rsim_routing::bgp::compute(&input, &Igp { tables: &igp });
+            Arc::new(r.map_err(|e| e.to_string()))
+        }),
+    };
     let mut vrfs: BTreeMap<String, BTreeMap<String, VrfBgp>> = BTreeMap::new();
-    if let Some(Ok(r)) = &result {
+    if let Some(Ok(r)) = result.as_deref() {
         for ((d, v), cands) in overlay_candidates(r, &input.processes) {
             let entry = vrfs
                 .entry(d.clone())
@@ -1786,7 +1845,7 @@ pub fn build(
                 vrf: c.vrf.clone(),
                 key: RouteKey::unicast(c.prefix),
             };
-            let seeded = matches!(&result, Some(Ok(r)) if matches!(
+            let seeded = matches!(result.as_deref(), Some(Ok(r)) if matches!(
                 r.routes.get(&at),
                 Some(RouteState::Selected(sel))
                     if from_seed(&sel.best)
@@ -1800,7 +1859,7 @@ pub fn build(
             } else if !index.contains_key(&(d.clone(), c.vrf.clone())) {
                 Class::NotComputed("no bgp process of the vrf".to_string())
             } else {
-                match &result {
+                match result.as_deref() {
                     Some(Ok(r)) => match r.routes.get(&at) {
                         Some(RouteState::Unknown(u)) => Class::NotComputed(u.to_string()),
                         _ => Class::Compared,
@@ -1844,7 +1903,7 @@ pub fn build(
         list.sort();
         list.dedup();
     }
-    match &result {
+    match result.as_deref() {
         Some(Ok(r)) => {
             // The rounds and the changed routes of each group at each device.
             let mut rounds: BTreeMap<(String, usize), (usize, usize)> = BTreeMap::new();
@@ -1933,7 +1992,7 @@ pub fn build(
             .push(format!("bgp calculation not run: {e}")),
         None => {}
     }
-    let installed = match &result {
+    let installed = match result.as_deref() {
         Some(Ok(r)) => installed(r, &input.processes, &igp, &|d, v, f| comps.cover(d, v, f)),
         _ => Rounds::new(),
     };

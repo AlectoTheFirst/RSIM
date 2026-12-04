@@ -11,6 +11,6 @@ pub use answer::{
 };
 pub use exec::{ExecError, ExecOptions, Executor, Query, check_contract, check_partition};
 pub use twin::{
-    AttachmentKind, AttachmentRecord, BuildError, Candidate, EdgeInterface, Endpoint, Twin,
-    TwinBuilder, ingress_of,
+    AttachmentKind, AttachmentRecord, BuildError, Candidate, EdgeInterface, Endpoint, Functions,
+    Twin, TwinBuilder, ingress_of,
 };

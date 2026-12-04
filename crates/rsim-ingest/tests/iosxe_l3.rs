@@ -15,7 +15,11 @@ use rsim_functions::{
     RouteLookup, RouteNextHop, Tag, VrfSelection,
 };
 use rsim_ingest::collected::Collected;
-use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
+use rsim_ingest::estate::{Estate, Input, assemble};
+
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::links::{External, Peer};
 use rsim_ingest::route_tables::RouteTables;
 use rsim_ingest::scenario::{Layer, SourcePatch, StanzaOp, Step};

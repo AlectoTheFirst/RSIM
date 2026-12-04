@@ -28,14 +28,14 @@ const NONE: u32 = u32::MAX;
 
 /// The provenance of a route: an interned file and a line range. A route
 /// with more spans keeps the others in a side map.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Span {
     file: u32,
     first: u32,
     last: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Entry {
     group: u32,
     span: Span,
@@ -45,7 +45,7 @@ struct Entry {
 
 /// The summary of a trie node: the number of entries in its subtree and
 /// the group of each of them, if they all have one group.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Summary {
     count: u32,
     uniform: u32,
@@ -63,6 +63,30 @@ pub struct Fib {
     file_ids: BTreeMap<Arc<str>, u32>,
     extra_spans: BTreeMap<u32, Vec<SourceSpan>>,
     summary: OnceLock<Vec<Summary>>,
+}
+
+impl PartialEq for Fib {
+    /// The equality of the routes and of their order of insertion. The
+    /// summary is not compared.
+    fn eq(&self, other: &Self) -> bool {
+        let Fib {
+            trie,
+            entries,
+            groups,
+            group_ids,
+            files,
+            file_ids,
+            extra_spans,
+            summary: _,
+        } = self;
+        *trie == other.trie
+            && *entries == other.entries
+            && *groups == other.groups
+            && *group_ids == other.group_ids
+            && *files == other.files
+            && *file_ids == other.file_ids
+            && *extra_spans == other.extra_spans
+    }
 }
 
 impl Clone for Fib {
@@ -280,6 +304,19 @@ impl Fib {
     pub fn lookup(&self, addr: std::net::IpAddr) -> Option<(Prefix, &NextHopGroup)> {
         let (p, id) = self.trie.longest_match(addr)?;
         Some((p, &self.groups[self.entries[*id as usize].group as usize]))
+    }
+
+    /// True if `other` holds the same prefixes, each with the same route
+    /// and the same RIB guard result. The order of insertion is not
+    /// compared.
+    pub fn same_routes(&self, other: &Fib) -> bool {
+        let (a, b) = (self.trie.entries(), other.trie.entries());
+        a.len() == b.len()
+            && a.iter().zip(&b).all(|((p, x), (q, y))| {
+                p == q
+                    && self.entries[**x as usize].guard == other.entries[**y as usize].guard
+                    && self.route(**x) == other.route(**y)
+            })
     }
 
     /// All routes in prefix order.

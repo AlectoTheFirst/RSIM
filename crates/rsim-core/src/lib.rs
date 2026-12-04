@@ -27,7 +27,7 @@ pub use delay::{Delay, DelayGap};
 pub use describe::{EncapDesc, HEADER_FIELDS, HeaderDesc, Member, Values};
 pub use field::{FieldValue, Tri};
 pub use flow_state::{FlowState, Session};
-pub use function::{Dependency, FunctionKind, NetFunction};
+pub use function::{Dependency, FunctionKind, NetFunction, same};
 pub use header::{
     DefaultValue, Encap, Fragment, Header, HeaderField, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP,
     PROTO_UDP, UNSTATED_DEFAULTS, Unstated, UnstatedDefault,

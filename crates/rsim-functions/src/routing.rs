@@ -162,7 +162,7 @@ impl Route {
 
 /// Longest-prefix match in the FIB of the VRF. Equal-cost next hops are a
 /// forwarding choice.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RouteLookup {
     pub meta: Meta,
     pub tables: BTreeMap<VrfId, Fib>,
@@ -182,6 +182,9 @@ impl RouteLookup {
 }
 
 impl NetFunction for RouteLookup {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::RouteLookup);
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
@@ -493,7 +496,7 @@ pub struct Neighbour {
 }
 
 /// Resolves the next-hop address to a neighbour on the egress interface.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NextHopResolution {
     pub meta: Meta,
     /// Host prefixes to neighbour entries.
@@ -631,6 +634,9 @@ impl NextHopResolution {
 }
 
 impl NetFunction for NextHopResolution {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     meta_methods!(FunctionKind::NextHopResolution);
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
@@ -741,7 +747,7 @@ impl NetFunction for NextHopResolution {
 /// The action of a rule is the route lookup of its table. A rule applies
 /// only to the packets of its ingress interfaces, or to all packets if it
 /// has no interface set.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PolicyRoute {
     pub meta: Meta,
     pub policy: ObjectId,
@@ -773,6 +779,9 @@ impl PolicyRoute {
 }
 
 impl NetFunction for PolicyRoute {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
     fn id(&self) -> &FunctionId {
         &self.meta.id
     }

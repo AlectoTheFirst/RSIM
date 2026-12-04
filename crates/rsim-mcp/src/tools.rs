@@ -195,9 +195,8 @@ impl Bases for Tools {
     ) -> Result<Loaded, QueryError> {
         let twin = self.held(base)?;
         match (&self.store, &twin.source) {
-            (Some(folder), Some(source)) => {
-                let cycle = source.snapshot.manifest.cycle;
-                commands::load_scenario_at(folder, cycle, name, plan)
+            (Some(folder), Some(_)) => {
+                commands::load_on(&twin, folder, &plan.layers, Some((name, plan)))
             }
             _ => Err(QueryError::new(
                 rsim_cli::ErrorCode::UnknownTopology,
@@ -568,7 +567,7 @@ impl Tools {
         let texts: Vec<String> = layers.iter().map(|l| l.text()).collect();
         let manifest = &source.snapshot.manifest;
         let id = TwinJson::scenario(manifest.time, texts.clone()).id;
-        let load = || commands::load_store_at(folder, Some(manifest.cycle), &layers);
+        let load = || commands::load_on(&base, folder, &layers, None);
         let twin = self.scenarios.get_or_load(&id, load)?;
         if twin.identity.layers == texts {
             return Ok(twin);
