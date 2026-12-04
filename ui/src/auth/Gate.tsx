@@ -1,26 +1,38 @@
 // The sign-in of the page: the one-time setup of the first admin, the
-// sign-in form, and the views of the signed-in user. On a server with no
-// sign-in, the page shows the views with no user.
+// sign-in form with optional SSO providers, and the views of the signed-in
+// user. On a server with no sign-in, the page shows the views with no user.
 import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { App } from "../App";
 import { ApiProblem, getMe, getSetup, onUnauthorized, setUp, signIn, signOut } from "../api/client";
-import type { Me } from "../api/types";
+import type { Me, SetupState, SsoProviderPublic } from "../api/types";
 import { Card } from "../page/Card";
-import { problemText, secondsLeft, waitDetail, waitUntil } from "./model";
+import { Pill } from "../page/Pill";
+import { problemText, secondsLeft, ssoErrorText, waitDetail, waitUntil } from "./model";
 import "./auth.css";
 
 type Phase =
   | { kind: "loading" }
   | { kind: "off" }
   | { kind: "setup" }
-  | { kind: "signin" }
+  | { kind: "signin"; setup: SetupState }
   | { kind: "in"; user: Me }
   | { kind: "failed"; text: string };
 
+/** Reads and removes `?sso_error=` from the page URL on initial load. */
+function takeSsoError(): string | null {
+  const u = new URLSearchParams(window.location.search);
+  const code = u.get("sso_error");
+  if (!code) return null;
+  u.delete("sso_error");
+  const next = u.toString();
+  window.history.replaceState(null, "", next ? `?${next}` : window.location.pathname || "/");
+  return ssoErrorText(code);
+}
+
 /** The state of the page from the answers of `/v1/auth/setup` and `/v1/auth/me`. */
 async function readPhase(): Promise<Phase> {
-  let setup;
+  let setup: SetupState;
   try {
     setup = await getSetup();
   } catch (e) {
@@ -32,7 +44,7 @@ async function readPhase(): Promise<Phase> {
   try {
     return { kind: "in", user: await getMe() };
   } catch (e) {
-    if (e instanceof ApiProblem && e.status === 401) return { kind: "signin" };
+    if (e instanceof ApiProblem && e.status === 401) return { kind: "signin", setup };
     return { kind: "failed", text: problemText(e) };
   }
 }
@@ -54,6 +66,30 @@ function useProblem(): [string | null, boolean, (e: unknown) => void, () => void
     setProblem({ detail: problemText(e), until: waitUntil(e, t) });
   };
   return [text, left > 0, set, () => setProblem(null)];
+}
+
+/** Geometric topology emblem for the sign-in card. */
+function BrandMark() {
+  return (
+    <span class="auth-mark" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5.5 6.5 14.5 6.5M5.5 6.5 10 14.5M14.5 6.5 10 14.5" />
+        <circle cx="5.5" cy="6.5" r="2.2" fill="currentColor" />
+        <circle cx="14.5" cy="6.5" r="2.2" fill="currentColor" />
+        <circle cx="10" cy="14.5" r="2.2" fill="currentColor" />
+      </svg>
+    </span>
+  );
+}
+
+/** Key icon for SSO provider buttons. */
+function SsoIcon() {
+  return (
+    <svg class="icon" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="7.5" cy="10" r="3.5" />
+      <path d="M11 10h6M14.5 10v2.5M17 10v2" />
+    </svg>
+  );
 }
 
 /** A field of a sign-in form: its name above the input, and the message of a refusal below it. */
@@ -96,13 +132,18 @@ function Field(props: {
   );
 }
 
-/** The ground of a page with no frame, and its one card with the wordmark and the title. */
+/** The ground of a page with no frame, and its one card with the emblem, wordmark and title. */
 function AuthCard(props: { title: string; children?: ComponentChildren }) {
   return (
     <main class="auth-ground">
       <Card label={props.title} class="auth-card">
-        <span class="t-wordmark">RSIM</span>
-        <h1 class="t-title">{props.title}</h1>
+        <div class="auth-brand">
+          <BrandMark />
+          <div class="auth-brand-text">
+            <span class="t-wordmark muted">RSIM</span>
+            <h1 class="t-title">{props.title}</h1>
+          </div>
+        </div>
         {props.children}
       </Card>
     </main>
@@ -112,11 +153,28 @@ function AuthCard(props: { title: string; children?: ComponentChildren }) {
 const NAME_RULE = "lower-case letters, digits, . _ @ -, at most 64";
 const PASSWORD_RULE = "12 to 1024 characters";
 
-function SignInPage(props: { onIn: (u: Me) => void }) {
+function SsoButton(props: { provider: SsoProviderPublic }) {
+  const p = props.provider;
+  return (
+    <a class="auth-sso-btn" href={`/v1/auth/sso/${encodeURIComponent(p.slug)}/login`}>
+      <span class="auth-sso-label">
+        <SsoIcon />
+        <span>Sign in with {p.display_name}</span>
+      </span>
+      <Pill tone="action">{p.protocol.toUpperCase()}</Pill>
+    </a>
+  );
+}
+
+function SignInPage(props: { setup: SetupState; ssoError: string | null; onIn: (u: Me) => void }) {
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, waiting, setProblem, clear] = useProblem();
+  const providers = props.setup.sso_providers ?? [];
+  const hasSso = providers.length > 0;
+  const localEnabled = props.setup.local_enabled !== false;
+
   const submit = (e: Event) => {
     e.preventDefault();
     setBusy(true);
@@ -129,15 +187,39 @@ function SignInPage(props: { onIn: (u: Me) => void }) {
       })
       .finally(() => setBusy(false));
   };
+
   return (
     <AuthCard title="Sign in">
-      <form class="auth-form" aria-label="Sign in" onSubmit={submit}>
-        <Field id="signin-name" name="name" type="text" autoComplete="username" autoFocus value={name} onInput={setName} />
-        <Field id="signin-password" name="password" type="password" autoComplete="current-password" value={password} onInput={setPassword} message={problem} />
-        <button type="submit" disabled={busy || waiting}>
-          Sign in
-        </button>
-      </form>
+      {props.ssoError ? (
+        <div class="auth-alert" role="alert">
+          {props.ssoError}
+        </div>
+      ) : null}
+      {hasSso ? (
+        <div class="auth-sso-list" role="group" aria-label="Single sign-on">
+          {providers.map((p) => (
+            <SsoButton key={p.slug} provider={p} />
+          ))}
+        </div>
+      ) : null}
+      {hasSso && localEnabled ? (
+        <div class="auth-divider" aria-hidden="true">
+          <span class="t-label">Local account</span>
+        </div>
+      ) : null}
+      {localEnabled ? (
+        <form class="auth-form" aria-label="Sign in" onSubmit={submit}>
+          <Field id="signin-name" name="User name" type="text" autoComplete="username" autoFocus={!hasSso} value={name} onInput={setName} />
+          <Field id="signin-password" name="Password" type="password" autoComplete="current-password" value={password} onInput={setPassword} message={problem} />
+          <button type="submit" class="auth-submit" disabled={busy || waiting}>
+            Sign in
+          </button>
+        </form>
+      ) : !hasSso ? (
+        <div class="auth-alert" role="alert">
+          No sign-in method is enabled.
+        </div>
+      ) : null}
     </AuthCard>
   );
 }
@@ -169,11 +251,11 @@ function SetupPage(props: { onIn: (u: Me) => void; onDone: () => void }) {
   return (
     <AuthCard title="First admin">
       <form class="auth-form" aria-label="First admin" onSubmit={submit}>
-        <Field id="setup-name" name="name" type="text" autoComplete="username" autoFocus title={NAME_RULE} value={name} onInput={setName} />
-        <Field id="setup-password" name="password" type="password" autoComplete="new-password" title={PASSWORD_RULE} value={password} onInput={setPassword} />
+        <Field id="setup-name" name="User name" type="text" autoComplete="username" autoFocus title={NAME_RULE} value={name} onInput={setName} />
+        <Field id="setup-password" name="Password" type="password" autoComplete="new-password" title={PASSWORD_RULE} value={password} onInput={setPassword} />
         <Field
           id="setup-again"
-          name="password again"
+          name="Password again"
           type="password"
           autoComplete="new-password"
           value={again}
@@ -183,7 +265,7 @@ function SetupPage(props: { onIn: (u: Me) => void; onDone: () => void }) {
           }}
           message={differ ? "passwords differ" : problem}
         />
-        <button type="submit" disabled={busy || waiting}>
+        <button type="submit" class="auth-submit" disabled={busy || waiting}>
           Make admin
         </button>
       </form>
@@ -194,13 +276,14 @@ function SetupPage(props: { onIn: (u: Me) => void; onDone: () => void }) {
 /** The page: the setup, the sign-in or the views, by the state of the server. */
 export function Root() {
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
+  const [ssoError] = useState<string | null>(() => takeSsoError());
   const reread = () => void readPhase().then(setPhase);
 
   useEffect(reread, []);
 
   useEffect(() => {
     if (phase.kind !== "in") return;
-    onUnauthorized(() => setPhase({ kind: "signin" }));
+    onUnauthorized(() => reread());
     return () => onUnauthorized(null);
   }, [phase.kind]);
 
@@ -212,15 +295,15 @@ export function Root() {
     case "failed":
       return (
         <AuthCard title="Sign in">
-          <span class="auth-message" role="alert">
+          <div class="auth-alert" role="alert">
             {phase.text}
-          </span>
+          </div>
         </AuthCard>
       );
     case "setup":
       return <SetupPage onIn={(user) => setPhase({ kind: "in", user })} onDone={reread} />;
     case "signin":
-      return <SignInPage onIn={(user) => setPhase({ kind: "in", user })} />;
+      return <SignInPage setup={phase.setup} ssoError={ssoError} onIn={(user) => setPhase({ kind: "in", user })} />;
     case "in":
       return (
         <App

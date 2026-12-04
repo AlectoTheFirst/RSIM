@@ -1,6 +1,47 @@
 {
   "components": {
     "schemas": {
+      "AccessTier": {
+        "description": "Access tier",
+        "properties": {
+          "allowed_tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "built_in": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "default_own_tokens": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "built_in",
+          "scopes",
+          "default_own_tokens",
+          "created_at"
+        ],
+        "title": "AccessTier",
+        "type": "object"
+      },
       "Action": {
         "description": "Change kind",
         "enum": [
@@ -9,6 +50,83 @@
           "delete"
         ],
         "type": "string"
+      },
+      "AdminTokenInfo": {
+        "description": "API token with owner metadata for admin views.",
+        "properties": {
+          "allowed_tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "auth_source": {
+            "$ref": "#/components/schemas/AuthSource"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "user": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "user",
+          "auth_source",
+          "name",
+          "scopes",
+          "created_at",
+          "revoked"
+        ],
+        "type": "object"
+      },
+      "AdminTokensOut": {
+        "description": "Admin API tokens",
+        "properties": {
+          "tokens": {
+            "items": {
+              "$ref": "#/components/schemas/AdminTokenInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tokens"
+        ],
+        "title": "AdminTokensOut",
+        "type": "object"
       },
       "AlternativeJson": {
         "properties": {
@@ -434,6 +552,45 @@
         ],
         "title": "AuthEventPage",
         "type": "object"
+      },
+      "AuthSettings": {
+        "description": "Authentication settings",
+        "properties": {
+          "local_enabled": {
+            "type": "boolean"
+          },
+          "sso_token_max_days": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "local_enabled",
+          "sso_token_max_days"
+        ],
+        "title": "AuthSettings",
+        "type": "object"
+      },
+      "AuthSource": {
+        "description": "Identity source of a user account.",
+        "oneOf": [
+          {
+            "const": "local",
+            "description": "Local password account.",
+            "type": "string"
+          },
+          {
+            "const": "oidc",
+            "description": "OpenID Connect account.",
+            "type": "string"
+          },
+          {
+            "const": "saml",
+            "description": "SAML 2.0 account.",
+            "type": "string"
+          }
+        ]
       },
       "BaseHash": {
         "additionalProperties": false,
@@ -2551,6 +2708,89 @@
         "title": "Group",
         "type": "object"
       },
+      "GroupMapping": {
+        "description": "Group mapping from an IdP group to an access tier.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "external_group": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "manage_own_api_keys": {
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "provider",
+          "external_group",
+          "tier",
+          "manage_own_api_keys",
+          "enabled",
+          "created_at"
+        ],
+        "title": "GroupMapping",
+        "type": "object"
+      },
+      "GroupMappingIn": {
+        "description": "Group mapping body",
+        "properties": {
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "external_group": {
+            "type": "string"
+          },
+          "manage_own_api_keys": {
+            "default": false,
+            "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "external_group",
+          "tier"
+        ],
+        "title": "GroupMappingIn",
+        "type": "object"
+      },
+      "GroupMappingsOut": {
+        "description": "Group mappings",
+        "properties": {
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/GroupMapping"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "mappings"
+        ],
+        "title": "GroupMappingsOut",
+        "type": "object"
+      },
       "GroupsOut": {
         "description": "Device groups",
         "properties": {
@@ -3152,13 +3392,38 @@
       "MeOut": {
         "description": "Current user",
         "properties": {
+          "auth_source": {
+            "$ref": "#/components/schemas/AuthSource"
+          },
           "name": {
             "type": "string"
           },
-          "role": {
-            "$ref": "#/components/schemas/Role"
-          },
           "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sso_token_max_days": {
+            "description": "Maximum API token lifetime in days for federated users",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tables": {
+            "description": "Permitted table names, or null for all tables",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "tiers": {
             "items": {
               "type": "string"
             },
@@ -3171,7 +3436,8 @@
         },
         "required": [
           "name",
-          "role",
+          "auth_source",
+          "tiers",
           "scopes",
           "via"
         ],
@@ -4751,26 +5017,6 @@
         ],
         "type": "object"
       },
-      "Role": {
-        "description": "Role",
-        "oneOf": [
-          {
-            "const": "viewer",
-            "description": "Viewer",
-            "type": "string"
-          },
-          {
-            "const": "operator",
-            "description": "Operator",
-            "type": "string"
-          },
-          {
-            "const": "admin",
-            "description": "Admin",
-            "type": "string"
-          }
-        ]
-      },
       "Route": {
         "additionalProperties": false,
         "description": "Route",
@@ -6040,18 +6286,31 @@
       "SetupOut": {
         "description": "Setup state",
         "properties": {
+          "local_enabled": {
+            "description": "Local password sign-in enabled",
+            "type": "boolean"
+          },
           "open": {
             "description": "Setup open",
             "type": "boolean"
           },
           "sign_in": {
-            "description": "Sign-in",
+            "description": "Sign-in enabled",
             "type": "boolean"
+          },
+          "sso_providers": {
+            "description": "Enabled SSO providers",
+            "items": {
+              "$ref": "#/components/schemas/SsoProviderPublic"
+            },
+            "type": "array"
           }
         },
         "required": [
           "open",
-          "sign_in"
+          "sign_in",
+          "local_enabled",
+          "sso_providers"
         ],
         "title": "SetupOut",
         "type": "object"
@@ -6231,6 +6490,288 @@
             "type": "string"
           }
         ]
+      },
+      "SsoProtocol": {
+        "description": "Protocol of an SSO identity provider.",
+        "oneOf": [
+          {
+            "const": "oidc",
+            "description": "OpenID Connect.",
+            "type": "string"
+          },
+          {
+            "const": "saml",
+            "description": "SAML 2.0.",
+            "type": "string"
+          }
+        ]
+      },
+      "SsoProvider": {
+        "description": "SSO provider configuration (admin view, without secret plaintext).",
+        "properties": {
+          "ca_file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "group_attribute": {
+            "type": "string"
+          },
+          "group_claim": {
+            "type": "string"
+          },
+          "has_secret": {
+            "type": "boolean"
+          },
+          "idp_certificates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idp_entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idp_sso_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oidc_scopes": {
+            "type": "string"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/SsoProtocol"
+          },
+          "secret_revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "sp_entity_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username_attribute": {
+            "type": "string"
+          },
+          "username_claim": {
+            "type": "string"
+          },
+          "want_assertions_signed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "slug",
+          "display_name",
+          "protocol",
+          "enabled",
+          "has_secret",
+          "secret_revision",
+          "oidc_scopes",
+          "group_claim",
+          "username_claim",
+          "idp_certificates",
+          "group_attribute",
+          "username_attribute",
+          "want_assertions_signed",
+          "created_at"
+        ],
+        "title": "SsoProvider",
+        "type": "object"
+      },
+      "SsoProviderPublic": {
+        "description": "Public SSO provider entry for the sign-in screen.",
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/SsoProtocol"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "display_name",
+          "protocol"
+        ],
+        "type": "object"
+      },
+      "SsoProviderPut": {
+        "description": "SSO provider body",
+        "properties": {
+          "ca_file": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_secret": {
+            "default": false,
+            "description": "Clear the stored client secret",
+            "type": "boolean"
+          },
+          "client_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_secret": {
+            "default": null,
+            "description": "OIDC client secret",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "type": "boolean"
+          },
+          "group_attribute": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_claim": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idp_certificates": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idp_entity_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idp_sso_url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer_url": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oidc_scopes": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/SsoProtocol"
+          },
+          "sp_entity_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username_attribute": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username_claim": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "want_assertions_signed": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "display_name",
+          "protocol"
+        ],
+        "title": "SsoProviderPut",
+        "type": "object"
+      },
+      "SsoProvidersOut": {
+        "description": "SSO providers",
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/SsoProvider"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "providers"
+        ],
+        "title": "SsoProvidersOut",
+        "type": "object"
       },
       "StepLineJson": {
         "description": "Brief trace step",
@@ -7230,6 +7771,52 @@
         ],
         "type": "string"
       },
+      "TierIn": {
+        "description": "Access tier body",
+        "properties": {
+          "allowed_tables": {
+            "default": null,
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "default_own_tokens": {
+            "default": false,
+            "type": "boolean"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes"
+        ],
+        "title": "TierIn",
+        "type": "object"
+      },
+      "TiersOut": {
+        "description": "Access tiers",
+        "properties": {
+          "tiers": {
+            "items": {
+              "$ref": "#/components/schemas/AccessTier"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tiers"
+        ],
+        "title": "TiersOut",
+        "type": "object"
+      },
       "TlsTrust": {
         "description": "TLS trust",
         "oneOf": [
@@ -7258,6 +7845,17 @@
       "TokenIn": {
         "description": "New API token body",
         "properties": {
+          "allowed_tables": {
+            "default": null,
+            "description": "Optional table allowlist",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "expires_days": {
             "default": null,
             "description": "Days to expiry",
@@ -7288,6 +7886,15 @@
       "TokenInfo": {
         "description": "API token",
         "properties": {
+          "allowed_tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string"
           },
@@ -7904,22 +8511,45 @@
       "User": {
         "description": "User",
         "properties": {
+          "auth_source": {
+            "$ref": "#/components/schemas/AuthSource"
+          },
           "created_at": {
             "type": "string"
           },
           "disabled": {
             "type": "boolean"
           },
+          "manage_own_api_keys": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
-          "role": {
-            "$ref": "#/components/schemas/Role"
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tier": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tiers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
           "name",
-          "role",
+          "auth_source",
+          "tiers",
+          "manage_own_api_keys",
           "disabled",
           "created_at"
         ],
@@ -7933,6 +8563,14 @@
             "default": false,
             "type": "boolean"
           },
+          "manage_own_api_keys": {
+            "default": null,
+            "description": "Permit the user to create and revoke own API tokens",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "password": {
             "default": null,
             "description": "Password",
@@ -7941,13 +8579,15 @@
               "null"
             ]
           },
-          "role": {
-            "$ref": "#/components/schemas/Role"
+          "tier": {
+            "default": null,
+            "description": "Access tier name for a local user",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "role"
-        ],
         "title": "UserIn",
         "type": "object"
       },
@@ -8128,12 +8768,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.mcp"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.mcp"
             ]
           }
         ],
@@ -8168,14 +8808,10 @@
         },
         "security": [
           {
-            "session": [
-              "rsim.read"
-            ]
+            "session": []
           },
           {
-            "token": [
-              "rsim.read"
-            ]
+            "token": []
           }
         ],
         "summary": "Entry point"
@@ -8239,6 +8875,655 @@
           }
         ],
         "summary": "Sign-in events"
+      }
+    },
+    "/v1/admin/groups": {
+      "get": {
+        "operationId": "listGroupMappings",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMappingsOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Group mappings"
+      },
+      "post": {
+        "operationId": "createGroupMapping",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupMappingIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMapping"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "New group mapping"
+      }
+    },
+    "/v1/admin/groups/{id}": {
+      "delete": {
+        "operationId": "deleteGroupMapping",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Delete group mapping"
+      },
+      "put": {
+        "operationId": "putGroupMapping",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GroupMappingIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupMapping"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Put group mapping"
+      }
+    },
+    "/v1/admin/settings": {
+      "get": {
+        "operationId": "getAuthSettings",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Authentication settings"
+      },
+      "put": {
+        "operationId": "putAuthSettings",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Put authentication settings"
+      }
+    },
+    "/v1/admin/sso/providers": {
+      "get": {
+        "operationId": "listSsoProviders",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoProvidersOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "SSO providers"
+      }
+    },
+    "/v1/admin/sso/providers/{slug}": {
+      "delete": {
+        "operationId": "deleteSsoProvider",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Delete SSO provider"
+      },
+      "put": {
+        "operationId": "putSsoProvider",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SsoProviderPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SsoProvider"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Put SSO provider"
+      }
+    },
+    "/v1/admin/tiers": {
+      "get": {
+        "operationId": "listTiers",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TiersOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Access tiers"
+      }
+    },
+    "/v1/admin/tiers/{name}": {
+      "delete": {
+        "operationId": "deleteTier",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Delete access tier"
+      },
+      "put": {
+        "operationId": "putTier",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TierIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessTier"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Put access tier"
+      }
+    },
+    "/v1/admin/tokens": {
+      "get": {
+        "operationId": "listAllTokens",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminTokensOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "All API tokens"
+      }
+    },
+    "/v1/admin/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeAnyToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Revoke any API token"
       }
     },
     "/v1/admin/users": {
@@ -8586,7 +9871,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "rsim.tokens.own"
+            ]
           }
         ],
         "summary": "API tokens"
@@ -8628,7 +9915,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "rsim.tokens.own"
+            ]
           }
         ],
         "summary": "New API token"
@@ -8664,7 +9953,9 @@
         },
         "security": [
           {
-            "session": []
+            "session": [
+              "rsim.tokens.own"
+            ]
           }
         ],
         "summary": "Revoke API token"
@@ -8699,12 +9990,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           }
         ],
@@ -8740,12 +10031,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -8800,12 +10091,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -8841,12 +10132,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9130,12 +10421,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9220,12 +10511,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9369,12 +10660,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9467,12 +10758,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9575,12 +10866,12 @@
         "security": [
           {
             "session": [
-              "rsim.inventory.write"
+              "rsim.inventory.collect"
             ]
           },
           {
             "token": [
-              "rsim.inventory.write"
+              "rsim.inventory.collect"
             ]
           }
         ],
@@ -9616,12 +10907,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9714,12 +11005,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -9822,12 +11113,12 @@
         "security": [
           {
             "session": [
-              "rsim.inventory.write"
+              "rsim.inventory.collect"
             ]
           },
           {
             "token": [
-              "rsim.inventory.write"
+              "rsim.inventory.collect"
             ]
           }
         ],
@@ -9863,12 +11154,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -10012,12 +11303,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -10161,12 +11452,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -10202,12 +11493,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.inventory.read"
             ]
           }
         ],
@@ -10242,14 +11533,10 @@
         },
         "security": [
           {
-            "session": [
-              "rsim.read"
-            ]
+            "session": []
           },
           {
-            "token": [
-              "rsim.read"
-            ]
+            "token": []
           }
         ],
         "summary": "OpenAPI document"
@@ -10284,12 +11571,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           }
         ],
@@ -10343,12 +11630,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10402,12 +11689,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           }
         ],
@@ -10460,12 +11747,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10529,12 +11816,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10598,12 +11885,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10665,12 +11952,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10740,12 +12027,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10809,12 +12096,12 @@
         "security": [
           {
             "session": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           },
           {
             "token": [
-              "rsim.scenario.write"
+              "rsim.whatif.write"
             ]
           }
         ],
@@ -10850,12 +12137,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           }
         ],
@@ -10891,12 +12178,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -10931,14 +12218,10 @@
         },
         "security": [
           {
-            "session": [
-              "rsim.read"
-            ]
+            "session": []
           },
           {
-            "token": [
-              "rsim.read"
-            ]
+            "token": []
           }
         ],
         "summary": "Twins"
@@ -10981,14 +12264,10 @@
         },
         "security": [
           {
-            "session": [
-              "rsim.read"
-            ]
+            "session": []
           },
           {
-            "token": [
-              "rsim.read"
-            ]
+            "token": []
           }
         ],
         "summary": "Twin"
@@ -11041,14 +12320,10 @@
         },
         "security": [
           {
-            "session": [
-              "rsim.read"
-            ]
+            "session": []
           },
           {
-            "token": [
-              "rsim.read"
-            ]
+            "token": []
           }
         ],
         "summary": "Batch"
@@ -11123,12 +12398,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           }
         ],
@@ -11211,12 +12486,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           }
         ],
@@ -11308,12 +12583,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           }
         ],
@@ -11376,12 +12651,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.coverage"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.coverage"
             ]
           }
         ],
@@ -11465,12 +12740,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           }
         ],
@@ -11544,12 +12819,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           }
         ],
@@ -11636,12 +12911,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           }
         ],
@@ -11740,12 +13015,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           }
         ],
@@ -11827,12 +13102,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           }
         ],
@@ -11906,12 +13181,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.query"
             ]
           }
         ],
@@ -11985,12 +13260,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.topology"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.topology"
             ]
           }
         ],
@@ -12056,12 +13331,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -12124,12 +13399,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.sources"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.sources"
             ]
           }
         ],
@@ -12194,12 +13469,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.claims"
             ]
           }
         ],
@@ -12266,12 +13541,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.whatif.read"
             ]
           }
         ],
@@ -12372,12 +13647,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -12476,12 +13751,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.export"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.export"
             ]
           }
         ],
@@ -12564,12 +13839,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -12670,12 +13945,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -12740,12 +14015,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -12837,12 +14112,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -12916,12 +14191,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.tables"
             ]
           }
         ],
@@ -13029,12 +14304,12 @@
         "security": [
           {
             "session": [
-              "rsim.read"
+              "rsim.twin.topology"
             ]
           },
           {
             "token": [
-              "rsim.read"
+              "rsim.twin.topology"
             ]
           }
         ],

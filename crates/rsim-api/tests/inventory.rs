@@ -81,9 +81,22 @@ fn with_db_key(name: &str, key: Option<&str>) -> Option<(State, tokio::runtime::
             .await
             .unwrap();
         let (text, th) = rsim_inventory::new_secret(rsim_inventory::TOKEN_PREFIX).unwrap();
-        db.create_token(&admin, "test", &admin.scopes, None, &th)
-            .await
-            .unwrap();
+        let scopes: Vec<String> = rsim_inventory::TOKEN_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        db.create_token(
+            &admin,
+            &rsim_inventory::CreateTokenInput {
+                name: "test",
+                scopes: &scopes,
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &th,
+            },
+        )
+        .await
+        .unwrap();
         text
     });
     TOKEN.with(|t| *t.borrow_mut() = Some(token));

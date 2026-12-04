@@ -113,6 +113,12 @@ fn aad(name: &str, kind: CredentialKind) -> Vec<u8> {
     a
 }
 
+fn aad_sso(slug: &str) -> Vec<u8> {
+    let mut a = b"rsim-sso-provider\0".to_vec();
+    a.extend_from_slice(slug.as_bytes());
+    a
+}
+
 impl SecretKey {
     /// The key of 64 hex digits, with spaces and line ends around them.
     pub fn parse(text: &str) -> Result<SecretKey, String> {
@@ -164,26 +170,8 @@ impl SecretKey {
         kind: CredentialKind,
         secret: &SecretInput,
     ) -> Result<Sealed, String> {
-        let mut nonce = [0u8; NONCE_LEN];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "no random bytes".to_string())?;
         let mut data = serde_json::to_vec(secret).map_err(|e| e.to_string())?;
-        self.key
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad(name, kind)),
-                &mut data,
-            )
-            .map_err(|_| "the secret cannot be sealed".to_string())?;
-        let mut bytes = Vec::with_capacity(1 + NONCE_LEN + data.len());
-        bytes.push(FORMAT);
-        bytes.extend_from_slice(&nonce);
-        bytes.extend_from_slice(&data);
-        Ok(Sealed {
-            key_id: self.id.clone(),
-            bytes,
-        })
+        self.seal_bytes(&aad(name, kind), &mut data)
     }
 
     /// Opens the sealed secret of the credential `name` of `kind`.
@@ -193,6 +181,51 @@ impl SecretKey {
         kind: CredentialKind,
         sealed: &Sealed,
     ) -> Result<SecretInput, String> {
+        let plain = self.open_bytes(&aad(name, kind), sealed)?;
+        serde_json::from_slice(&plain).map_err(|_| "the sealed secret is not a secret".to_string())
+    }
+
+    /// Seals the client secret of an SSO provider `slug`.
+    pub fn seal_sso(&self, slug: &str, secret: &str) -> Result<Sealed, String> {
+        if secret.is_empty() {
+            return Err("the secret is empty".into());
+        }
+        if secret.len() > MAX_SECRET {
+            return Err(format!("the secret is longer than {MAX_SECRET} bytes"));
+        }
+        let mut data = secret.as_bytes().to_vec();
+        self.seal_bytes(&aad_sso(slug), &mut data)
+    }
+
+    /// Opens the sealed client secret of an SSO provider `slug`.
+    pub fn open_sso(&self, slug: &str, sealed: &Sealed) -> Result<String, String> {
+        let plain = self.open_bytes(&aad_sso(slug), sealed)?;
+        String::from_utf8(plain).map_err(|_| "the sealed secret is not UTF-8".to_string())
+    }
+
+    fn seal_bytes(&self, aad_bytes: &[u8], data: &mut Vec<u8>) -> Result<Sealed, String> {
+        let mut nonce = [0u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "no random bytes".to_string())?;
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad_bytes),
+                data,
+            )
+            .map_err(|_| "the secret cannot be sealed".to_string())?;
+        let mut bytes = Vec::with_capacity(1 + NONCE_LEN + data.len());
+        bytes.push(FORMAT);
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(data);
+        Ok(Sealed {
+            key_id: self.id.clone(),
+            bytes,
+        })
+    }
+
+    fn open_bytes(&self, aad_bytes: &[u8], sealed: &Sealed) -> Result<Vec<u8>, String> {
         if sealed.key_id != self.id {
             return Err(format!(
                 "the secret is sealed by the key {} and the secret key is {}",
@@ -209,11 +242,11 @@ impl SecretKey {
             .key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad(name, kind)),
+                Aad::from(aad_bytes),
                 &mut data,
             )
             .map_err(|_| "the sealed secret does not open with the secret key".to_string())?;
-        serde_json::from_slice(plain).map_err(|_| "the sealed secret is not a secret".to_string())
+        Ok(plain.to_vec())
     }
 }
 
@@ -261,6 +294,19 @@ mod tests {
         let mut flipped = s.clone();
         *flipped.bytes.last_mut().unwrap() ^= 1;
         assert!(k.open("lab", CredentialKind::Password, &flipped).is_err());
+    }
+
+    #[test]
+    fn a_sealed_sso_secret_opens_only_with_its_key_and_slug() {
+        let k = key();
+        let s = k.seal_sso("corp-oidc", "client-secret-value").unwrap();
+        assert_eq!(s.key_id, k.id());
+        assert!(!s.bytes.windows(13).any(|w| w == b"client-secret"));
+        assert_eq!(k.open_sso("corp-oidc", &s).unwrap(), "client-secret-value");
+        assert!(k.open_sso("other-oidc", &s).is_err());
+        let other = key();
+        assert!(other.open_sso("corp-oidc", &s).is_err());
+        assert!(k.seal_sso("corp-oidc", "").is_err());
     }
 
     #[test]

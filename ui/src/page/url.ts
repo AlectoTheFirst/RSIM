@@ -9,6 +9,7 @@ const PARAM: Partial<Record<View, string>> = {
   Tables: "tables",
   Coverage: "coverage",
   Inventory: "inventory",
+  Settings: "settings",
   Tokens: "tokens",
 };
 
@@ -19,6 +20,7 @@ export function viewOf(search: string): View {
   if (v === "tables") return "Tables";
   if (v === "coverage") return "Coverage";
   if (v === "inventory") return "Inventory";
+  if (v === "settings") return "Settings";
   if (v === "tokens") return "Tokens";
   return "Trace";
 }

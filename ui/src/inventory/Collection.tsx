@@ -6,12 +6,13 @@ import { Card } from "../page/Card";
 import { type Inventory, collectionChecked } from "./model";
 import { type Refuse, type Write, addKeys } from "./parts";
 
-export function CollectionSettings(props: { inv: Inventory; write: Write; refuse: Refuse }) {
+export function CollectionSettings(props: { inv: Inventory; write: Write; refuse: Refuse; canWrite?: boolean }) {
+  const canWrite = props.canWrite ?? true;
   const stored = String(props.inv.collection.history_days);
   const [text, setText] = useState(stored);
   useEffect(() => setText(stored), [stored]);
   const commit = () => {
-    if (text.trim() === stored) return;
+    if (!canWrite || text.trim() === stored) return;
     const c = collectionChecked(text);
     if (!c.ok) props.refuse(c.problem);
     else void props.write(() => putCollection(c.body));
@@ -22,16 +23,20 @@ export function CollectionSettings(props: { inv: Inventory; write: Write; refuse
       <label class="inv-field inv-collection" for="collection-history_days">
         <span class="t-label muted">history</span>
         <span class="inv-control">
-          <input
-            id="collection-history_days"
-            class={`t-value inv-number${text.trim() !== stored ? " param" : ""}`}
-            value={text}
-            spellcheck={false}
-            autoComplete="off"
-            onInput={(e) => setText(e.currentTarget.value)}
-            onKeyDown={keys}
-            onBlur={commit}
-          />
+          {canWrite ? (
+            <input
+              id="collection-history_days"
+              class={`t-value inv-number${text.trim() !== stored ? " param" : ""}`}
+              value={text}
+              spellcheck={false}
+              autoComplete="off"
+              onInput={(e) => setText(e.currentTarget.value)}
+              onKeyDown={keys}
+              onBlur={commit}
+            />
+          ) : (
+            <span class="t-value">{stored}</span>
+          )}
           <span class="t-label muted">days</span>
         </span>
       </label>

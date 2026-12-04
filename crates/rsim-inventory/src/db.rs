@@ -65,6 +65,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "manual_collection",
         include_str!("../migrations/0009_manual_collection.sql"),
     ),
+    (
+        10,
+        "access_tiers_and_sso",
+        include_str!("../migrations/0010_access_tiers_and_sso.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.

@@ -209,15 +209,21 @@ export function MapPanel(props: {
   id: string;
   onClose: () => void;
   onShow: (id: string) => void;
-  onFunctions: (device: string) => void;
-  onEntryPoint: (ingress: string) => void;
+  onFunctions?: (device: string) => void;
+  onEntryPoint?: (ingress: string) => void;
   /** The action that adds the neighbours of a device to the scope, or null when the scope has them. */
   onExpand: (device: string) => (() => void) | null;
   whatIfNamed?: boolean;
   onWhatIfNamed?: (title: string | null, edits: EditIn[]) => Promise<void>;
   onWhatIfDown?: (target: string) => void;
+  canReadSources?: boolean;
+  canReadDevices?: boolean;
+  canReadAttachments?: boolean;
   returnFocus?: { current: HTMLElement | null };
 }) {
+  const canReadSources = props.canReadSources !== false;
+  const canReadDevices = props.canReadDevices !== false;
+  const canReadAttachments = props.canReadAttachments !== false;
   const [editKind, setEditKind] = useState<PanelEdit | null>(null);
   const [editBusy, setEditBusy] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
@@ -261,28 +267,32 @@ export function MapPanel(props: {
     }
   };
 
-  const deviceFoot =
-    device !== null ? (
-      <>
-        {expand ? (
-          <button type="button" onClick={expand}>
-            Show neighbours
-          </button>
-        ) : null}
-        <button type="button" onClick={() => props.onFunctions(device)}>
+  const hasDeviceFoot = device !== null && (expand || props.onFunctions || props.onEntryPoint);
+  const deviceFoot = hasDeviceFoot ? (
+    <>
+      {expand ? (
+        <button type="button" onClick={expand}>
+          Show neighbours
+        </button>
+      ) : null}
+      {props.onFunctions ? (
+        <button type="button" onClick={() => props.onFunctions!(device!)}>
           View functions
         </button>
-        <button type="button" onClick={() => props.onEntryPoint(entryPoint(device))}>
+      ) : null}
+      {props.onEntryPoint ? (
+        <button type="button" onClick={() => props.onEntryPoint!(entryPoint(device!))}>
           Use as entry point
         </button>
-      </>
-    ) : undefined;
+      ) : null}
+    </>
+  ) : undefined;
 
   if (twinDevice && device !== null) {
     const firstPort = links.find((l) => l.near !== null)?.near ?? "";
     return (
       <Panel title={<span class="t-value strong">{device}</span>} label={device} onClose={props.onClose} foot={deviceFoot} returnFocus={props.returnFocus} class="map-panel">
-        <Facts twin={props.twin} device={device} />
+        {canReadDevices ? <Facts twin={props.twin} device={device} /> : null}
         {canWhatIf ? (
           <section class="map-section">
             <h3 class="t-section">What-If</h3>
@@ -336,26 +346,28 @@ export function MapPanel(props: {
             ) : null}
           </section>
         ) : null}
-        <section class="map-section">
-          <div class="whatif-config-bar">
-            <h3 class="t-section">Config</h3>
-            <button type="button" onClick={() => setConfigOpen((v) => !v)}>
-              {configOpen ? "Hide config" : "View config"}
-            </button>
-          </div>
-          {configOpen ? (
-            <ConfigSources
-              twin={props.twin}
-              device={device}
-              autoLoad
-              onUseSnippet={canNamed ? (section, text) => openEdit({ kind: "merge-snippet", iface: "", section, text }) : undefined}
-              onUsePatch={canNamed ? (section, text) => openEdit({ kind: "patch-stanza", iface: "", section, text }) : undefined}
-              onUseReplace={
-                canNamed ? (section, hash, text) => openEdit({ kind: "replace-section", iface: "", section, baseHash: hash ?? "", text }) : undefined
-              }
-            />
-          ) : null}
-        </section>
+        {canReadSources ? (
+          <section class="map-section">
+            <div class="whatif-config-bar">
+              <h3 class="t-section">Config</h3>
+              <button type="button" onClick={() => setConfigOpen((v) => !v)}>
+                {configOpen ? "Hide config" : "View config"}
+              </button>
+            </div>
+            {configOpen ? (
+              <ConfigSources
+                twin={props.twin}
+                device={device}
+                autoLoad
+                onUseSnippet={canNamed ? (section, text) => openEdit({ kind: "merge-snippet", iface: "", section, text }) : undefined}
+                onUsePatch={canNamed ? (section, text) => openEdit({ kind: "patch-stanza", iface: "", section, text }) : undefined}
+                onUseReplace={
+                  canNamed ? (section, hash, text) => openEdit({ kind: "replace-section", iface: "", section, baseHash: hash ?? "", text }) : undefined
+                }
+              />
+            ) : null}
+          </section>
+        ) : null}
         <Links rows={links} layer={props.layer} resetKey={`${props.id}|${props.layer}`} onShow={props.onShow} />
         {props.layer === "physical" && canWhatIf && links.some((l) => l.near !== null) ? (
           <div class="whatif-tag-list">
@@ -369,14 +381,14 @@ export function MapPanel(props: {
               ))}
           </div>
         ) : null}
-        {hasEndpoints ? <Endpoints twin={props.twin} device={device} /> : null}
+        {hasEndpoints && canReadAttachments ? <Endpoints twin={props.twin} device={device} /> : null}
       </Panel>
     );
   }
   if (n.kind === "endpoints" && device !== null) {
     return (
       <Panel title={<span class="t-value strong">{device}</span>} label={device} onClose={props.onClose} foot={deviceFoot} returnFocus={props.returnFocus} class="map-panel">
-        <Endpoints twin={props.twin} device={device} />
+        {canReadAttachments ? <Endpoints twin={props.twin} device={device} /> : null}
       </Panel>
     );
   }
@@ -391,9 +403,11 @@ export function MapPanel(props: {
         returnFocus={props.returnFocus}
         class="map-panel"
         foot={
-          <button type="button" onClick={() => props.onEntryPoint(entryPoint(device, port))}>
-            Use as entry point
-          </button>
+          props.onEntryPoint ? (
+            <button type="button" onClick={() => props.onEntryPoint!(entryPoint(device, port))}>
+              Use as entry point
+            </button>
+          ) : undefined
         }
       >
         <div class="map-facts">

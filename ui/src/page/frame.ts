@@ -1,13 +1,35 @@
 // The frame of the page as data: the views of the top bar, the time and the
 // state of the run of the top bar, and the age of the last cycle.
 import type { TwinRef } from "../api/client";
+import type { Me } from "../api/types";
+import { hasScope } from "../auth/model";
 import { isSnapshot, newerRun } from "./url";
 
-export const VIEWS = ["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory", "Tokens"] as const;
+export const VIEWS = ["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory", "Settings", "Tokens"] as const;
 export type View = (typeof VIEWS)[number];
 
 /** The views of the top bar, in order. The view Tokens opens from the account menu. */
 export const NAV: readonly View[] = ["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory"];
+
+/** The capability scope required to open each view. */
+export const VIEW_SCOPE: Record<View, string> = {
+  Trace: "rsim.twin.query",
+  Topology: "rsim.twin.topology",
+  "What-If": "rsim.whatif.read",
+  Tables: "rsim.twin.tables",
+  Coverage: "rsim.twin.coverage",
+  Inventory: "rsim.inventory.read",
+  Settings: "rsim.admin",
+  Tokens: "rsim.tokens.own",
+};
+
+/** The top-bar views permitted for `user` (all standard views when sign-in is off). */
+export function navFor(user: Me | null): View[] {
+  if (user === null) return [...NAV];
+  const list = NAV.filter((v) => hasScope(user, VIEW_SCOPE[v]));
+  if (hasScope(user, VIEW_SCOPE.Settings)) list.push("Settings");
+  return list;
+}
 
 /** The time of a snapshot name `snapshot-YYYY-MM-DD-HHMMSS` in ms since the epoch, or null. */
 export function snapshotTime(name: string | null | undefined): number | null {

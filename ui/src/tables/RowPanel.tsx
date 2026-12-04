@@ -28,9 +28,9 @@ function FactValue(props: { name: string; c: CellText; v: unknown }) {
 }
 
 /** The source spans of the row: the lines of the open span, and each other span as a button that opens it. */
-function SourceLines(props: { spans: { text: string; span: Span | null }[]; load: (s: Span) => Promise<SourceText> }) {
+function SourceLines(props: { spans: { text: string; span: Span | null }[]; load?: (s: Span) => Promise<SourceText> }) {
   const { spans, load } = props;
-  const loadable = (s: Span | null): s is Span => s !== null && !isRowSpan(s);
+  const loadable = (s: Span | null): s is Span => load !== undefined && s !== null && !isRowSpan(s);
   const [open, setOpen] = useState<number | null>(() => {
     const i = spans.findIndex((e) => loadable(e.span));
     return i < 0 ? null : i;
@@ -38,7 +38,7 @@ function SourceLines(props: { spans: { text: string; span: Span | null }[]; load
   const [text, setText] = useState<Record<number, SourceText | null>>({});
   const asked = useRef(new Set<number>());
   useEffect(() => {
-    if (open === null || asked.current.has(open)) return;
+    if (!load || open === null || asked.current.has(open)) return;
     const s = spans[open]?.span;
     if (!loadable(s ?? null)) return;
     asked.current.add(open);
@@ -46,7 +46,7 @@ function SourceLines(props: { spans: { text: string; span: Span | null }[]; load
       (t) => setText((m) => ({ ...m, [open]: t })),
       () => setText((m) => ({ ...m, [open]: null })),
     );
-  }, [open]);
+  }, [open, load]);
   if (!spans.length) return null;
   const shown = open === null ? null : text[open];
   return (
@@ -80,8 +80,8 @@ export function RowPanel(props: {
   onClose: () => void;
   onPrevious: (() => void) | null;
   onNext: (() => void) | null;
-  /** The masked lines of a span. */
-  load: (s: Span) => Promise<SourceText>;
+  /** The masked lines of a span, or omitted when source reading is not permitted. */
+  load?: (s: Span) => Promise<SourceText>;
   actions: preact.ComponentChildren;
   returnFocus?: { current: HTMLElement | null };
 }) {

@@ -1,6 +1,31 @@
 // The calls of the UI to the REST API of rsim-api, on the origin of the page.
 import type { Collection, Credential, CredentialPut, Device, Group, Inventory, JumpHost, ResolvedDevice, Route, SecretKeyOut, Vendors } from "../inventory/model";
-import type { Me, NewToken, PathAnswer, SetAnswer, SetupState, SourceText, Span, TableOut, TablesOut, TokenIn, TokenInfo, Twin, UniqueOut } from "./types";
+import type {
+  AccessTier,
+  AdminTokenInfo,
+  AuthEventPage,
+  AuthSettings,
+  GroupMapping,
+  GroupMappingIn,
+  Me,
+  NewToken,
+  PathAnswer,
+  SetAnswer,
+  SetupState,
+  SourceText,
+  Span,
+  SsoProvider,
+  SsoProviderPut,
+  TableOut,
+  TablesOut,
+  TierIn,
+  TokenIn,
+  TokenInfo,
+  Twin,
+  UniqueOut,
+  User,
+  UserIn,
+} from "./types";
 import type { components } from "./schema";
 
 type TopologyOut = components["schemas"]["TopologyOut"];
@@ -157,6 +182,87 @@ export async function createToken(body: TokenIn): Promise<NewToken> {
 /** Revokes an API token of the user of the session. */
 export async function revokeToken(id: number): Promise<void> {
   await send(`/v1/auth/tokens/${id}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+// Admin API
+
+export async function listUsers(): Promise<User[]> {
+  const body = await getJson<{ users: User[] }>("/v1/admin/users");
+  return body.users;
+}
+
+export async function putUser(name: string, body: UserIn): Promise<User> {
+  return sendJson("PUT", `/v1/admin/users/${encodeURIComponent(name)}`, body);
+}
+
+export async function deleteUser(name: string): Promise<void> {
+  await send(`/v1/admin/users/${encodeURIComponent(name)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+export async function listTiers(): Promise<AccessTier[]> {
+  const body = await getJson<{ tiers: AccessTier[] }>("/v1/admin/tiers");
+  return body.tiers;
+}
+
+export async function putTier(name: string, body: TierIn): Promise<AccessTier> {
+  return sendJson("PUT", `/v1/admin/tiers/${encodeURIComponent(name)}`, body);
+}
+
+export async function deleteTier(name: string): Promise<void> {
+  await send(`/v1/admin/tiers/${encodeURIComponent(name)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+export async function listSsoProviders(): Promise<SsoProvider[]> {
+  const body = await getJson<{ providers: SsoProvider[] }>("/v1/admin/sso/providers");
+  return body.providers;
+}
+
+export async function putSsoProvider(slug: string, body: SsoProviderPut): Promise<SsoProvider> {
+  return sendJson("PUT", `/v1/admin/sso/providers/${encodeURIComponent(slug)}`, body);
+}
+
+export async function deleteSsoProvider(slug: string): Promise<void> {
+  await send(`/v1/admin/sso/providers/${encodeURIComponent(slug)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+export async function listGroupMappings(): Promise<GroupMapping[]> {
+  const body = await getJson<{ mappings: GroupMapping[] }>("/v1/admin/groups");
+  return body.mappings;
+}
+
+export async function createGroupMapping(body: GroupMappingIn): Promise<GroupMapping> {
+  return sendJson("POST", "/v1/admin/groups", body);
+}
+
+export async function putGroupMapping(id: number, body: GroupMappingIn): Promise<GroupMapping> {
+  return sendJson("PUT", `/v1/admin/groups/${id}`, body);
+}
+
+export async function deleteGroupMapping(id: number): Promise<void> {
+  await send(`/v1/admin/groups/${id}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+export async function listAdminTokens(): Promise<AdminTokenInfo[]> {
+  const body = await getJson<{ tokens: AdminTokenInfo[] }>("/v1/admin/tokens");
+  return body.tokens;
+}
+
+export async function revokeAdminToken(id: number): Promise<void> {
+  await send(`/v1/admin/tokens/${id}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+export async function getAuthSettings(): Promise<AuthSettings> {
+  return getJson("/v1/admin/settings");
+}
+
+export async function putAuthSettings(body: AuthSettings): Promise<AuthSettings> {
+  return sendJson("PUT", "/v1/admin/settings", body);
+}
+
+export async function listAuthEvents(before?: number | null, limit = 100): Promise<AuthEventPage> {
+  const q = new URLSearchParams({ limit: String(limit) });
+  if (before != null) q.set("before", String(before));
+  return getJson(`/v1/admin/events?${q.toString()}`);
 }
 
 export interface TwinRef {

@@ -94,8 +94,9 @@ function Preferences(props: { prefs: Prefs; onPrefs: (p: Prefs) => void }) {
   );
 }
 
-function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void }) {
+function Account(props: { user: Me; canManageTokens: boolean; onTokens: () => void; onSignOut?: () => void }) {
   const u = props.user;
+  const tierSummary = u.tiers.length ? u.tiers.join(", ") : "no tier";
   return (
     <MenuButton
       kind="menu"
@@ -115,20 +116,22 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
         <>
           <span class="account-name">
             <span class="strong">{u.name}</span>
-            <span class="t-label">{u.role}</span>
+            <span class="t-label">{tierSummary}</span>
           </span>
-          <button
-            type="button"
-            class="menu-item"
-            role="menuitem"
-            tabIndex={-1}
-            onClick={() => {
-              close();
-              props.onTokens();
-            }}
-          >
-            My API tokens
-          </button>
+          {props.canManageTokens ? (
+            <button
+              type="button"
+              class="menu-item"
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                close();
+                props.onTokens();
+              }}
+            >
+              My API tokens
+            </button>
+          ) : null}
           {props.onSignOut ? (
             <button type="button" class="menu-item" role="menuitem" tabIndex={-1} onClick={props.onSignOut}>
               Sign out
@@ -141,7 +144,8 @@ function Account(props: { user: Me; onTokens: () => void; onSignOut?: () => void
 }
 
 export function TopBar(props: {
-  view: View;
+  view: View | null;
+  views?: readonly View[];
   /** The URL of a view. */
   href: (v: View) => string;
   onView: (v: View) => void;
@@ -156,6 +160,7 @@ export function TopBar(props: {
   onPrefs: (p: Prefs) => void;
   /** The signed-in user, or null on a server with no sign-in. */
   user: Me | null;
+  canManageTokens?: boolean;
   onTokens: () => void;
   onSignOut?: () => void;
   /** The label of a twin that cannot answer, with its cause as the title, or null. */
@@ -176,7 +181,7 @@ export function TopBar(props: {
           Load newest snapshot
         </button>
       ) : null}
-      <Nav view={props.view} href={props.href} onView={props.onView} whatIfCount={props.whatIfCount} />
+      <Nav view={props.view} views={props.views} href={props.href} onView={props.onView} whatIfCount={props.whatIfCount} />
       {layers && !props.whatIfCount ? <span class="muted">{layers} what-if layers</span> : null}
       {props.state ? <HatchMark title={props.state.title}>{props.state.text}</HatchMark> : null}
       {reload ? <HatchMark title={reload.title}>{reload.text}</HatchMark> : null}
@@ -190,7 +195,7 @@ export function TopBar(props: {
         {props.user ? (
           <>
             <span class="topbar-divider" aria-hidden="true" />
-            <Account user={props.user} onTokens={props.onTokens} onSignOut={props.onSignOut} />
+            <Account user={props.user} canManageTokens={props.canManageTokens ?? false} onTokens={props.onTokens} onSignOut={props.onSignOut} />
           </>
         ) : null}
       </span>

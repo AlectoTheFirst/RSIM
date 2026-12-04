@@ -1,17 +1,43 @@
-// The sign-in and the API tokens as data.
+// The sign-in, access scopes and API tokens as data.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ApiProblem, getMe, getSourceLines, getTwin, listTwins, onNewestRun, onReplaced, onUnauthorized, retryAfterSeconds, revokeToken, signIn } from "../src/api/client";
-import type { TokenInfo } from "../src/api/types";
+import type { Me, TokenInfo } from "../src/api/types";
+import { navFor } from "../src/page/frame";
 import { viewOf, viewSearch } from "../src/page/url";
-import { chosenScopes, daysValue, initials, problemText, secondsLeft, timeText, tokenState, waitDetail, waitUntil } from "../src/auth/model";
+import {
+  allowsTable,
+  chosenScopes,
+  daysValue,
+  hasScope,
+  initials,
+  problemText,
+  secondsLeft,
+  selectableTokenScopes,
+  ssoErrorText,
+  timeText,
+  tokenState,
+  waitDetail,
+  waitUntil,
+} from "../src/auth/model";
 
 const token = (t: Partial<TokenInfo>): TokenInfo => ({
   id: 1,
   name: "ci",
-  scopes: ["rsim.read"],
+  scopes: ["rsim.twin.query"],
   created_at: "2026-11-01T10:00:00Z",
   revoked: false,
   ...t,
+});
+
+const me = (m: Partial<Me>): Me => ({
+  name: "ada",
+  auth_source: "local",
+  via: "session",
+  tiers: ["read-all"],
+  scopes: ["rsim.twin.query", "rsim.twin.topology", "rsim.twin.tables"],
+  tables: null,
+  sso_token_max_days: null,
+  ...m,
 });
 
 describe("problems", () => {
@@ -38,6 +64,41 @@ describe("problems", () => {
     expect(waitDetail("too many requests", 4)).toBe("too many requests, wait 4 s");
     expect(waitUntil(new ApiProblem(401, "", "x"), 0)).toBeNull();
   });
+
+  it("maps SSO error codes to readable text", () => {
+    expect(ssoErrorText(null)).toBeNull();
+    expect(ssoErrorText("group_not_allowed")).toBe("Your account is not a member of an allowed group.");
+    expect(ssoErrorText("account_disabled")).toBe("This account is disabled.");
+    expect(ssoErrorText("custom_error")).toBe("custom error");
+  });
+});
+
+describe("capabilities and navigation", () => {
+  it("checks atomic scopes and per-table allowlists", () => {
+    expect(hasScope(null, "rsim.admin")).toBe(true);
+    expect(allowsTable(null, "fib")).toBe(true);
+
+    const limited = me({ scopes: ["rsim.twin.query", "rsim.twin.tables"], tables: ["devices", "interfaces"] });
+    expect(hasScope(limited, "rsim.twin.query")).toBe(true);
+    expect(hasScope(limited, "rsim.whatif.read")).toBe(false);
+    expect(allowsTable(limited, "devices")).toBe(true);
+    expect(allowsTable(limited, "fib")).toBe(false);
+
+    const noTables = me({ scopes: ["rsim.twin.query"], tables: null });
+    expect(allowsTable(noTables, "devices")).toBe(false);
+  });
+
+  it("excludes session-only rsim.tokens.own from selectable token scopes", () => {
+    const u = me({ scopes: ["rsim.tokens.own", "rsim.admin", "rsim.twin.query", "rsim.mcp"] });
+    expect(selectableTokenScopes(u)).toEqual(["rsim.twin.query", "rsim.mcp", "rsim.admin"]);
+  });
+
+  it("builds navigation tabs from permitted views", () => {
+    expect(navFor(null)).toEqual(["Trace", "Topology", "What-If", "Tables", "Coverage", "Inventory"]);
+    expect(navFor(me({ scopes: ["rsim.twin.query", "rsim.twin.topology"] }))).toEqual(["Trace", "Topology"]);
+    expect(navFor(me({ scopes: ["rsim.twin.query", "rsim.admin"] }))).toEqual(["Trace", "Settings"]);
+    expect(navFor(me({ scopes: ["rsim.mcp"] }))).toEqual([]);
+  });
 });
 
 describe("tokens", () => {
@@ -49,16 +110,18 @@ describe("tokens", () => {
     expect(tokenState(token({ expires_at: "2026-12-18T12:00:00Z" }), now)).toBe("active");
   });
 
-  it("reads the days of a new token", () => {
+  it("reads the days of a new token and enforces maxDays", () => {
     expect(daysValue("")).toBeNull();
     expect(daysValue(" 30 ")).toBe(30);
     expect(daysValue("0")).toBe("invalid");
     expect(daysValue("1.5")).toBe("invalid");
+    expect(daysValue("90", 90)).toBe(90);
+    expect(daysValue("91", 90)).toBe("invalid");
   });
 
   it("keeps the scopes in the order of the user", () => {
-    expect(chosenScopes(["rsim.read", "rsim.inventory.write", "rsim.admin"], new Set(["rsim.admin", "rsim.read"]))).toEqual([
-      "rsim.read",
+    expect(chosenScopes(["rsim.twin.query", "rsim.inventory.write", "rsim.admin"], new Set(["rsim.admin", "rsim.twin.query"]))).toEqual([
+      "rsim.twin.query",
       "rsim.admin",
     ]);
   });
@@ -71,10 +134,12 @@ describe("tokens", () => {
   });
 });
 
-describe("the view Tokens in the URL", () => {
-  it("reads and writes the view", () => {
+describe("the views Tokens and Settings in the URL", () => {
+  it("reads and writes the views", () => {
     expect(viewOf("?view=tokens")).toBe("Tokens");
     expect(viewSearch("Tokens", "t1")).toBe("?view=tokens&twin=t1");
+    expect(viewOf("?view=settings")).toBe("Settings");
+    expect(viewSearch("Settings", "t1")).toBe("?view=settings&twin=t1");
   });
 });
 

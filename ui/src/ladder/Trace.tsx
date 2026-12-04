@@ -203,9 +203,13 @@ function PathStrip(props: { strip: Strip; dir: Dir }) {
 const NO_DEVICES: ReadonlyMap<string, string> = new Map();
 
 /** The sites of the inventory devices by name, or an empty map with no inventory. */
-function useInventorySites(): ReadonlyMap<string, string> {
+function useInventorySites(enabled: boolean): ReadonlyMap<string, string> {
   const [sites, setSites] = useState<ReadonlyMap<string, string>>(NO_DEVICES);
   useEffect(() => {
+    if (!enabled) {
+      setSites(NO_DEVICES);
+      return;
+    }
     let live = true;
     getInventory()
       .then((inv) => {
@@ -215,17 +219,17 @@ function useInventorySites(): ReadonlyMap<string, string> {
     return () => {
       live = false;
     };
-  }, []);
+  }, [enabled]);
   return sites;
 }
 
 /** The store devices of the twin devices with no inventory device of their name, from the table `devices`. */
-function useStoreDevices(twin: string, devices: readonly string[], sites: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+function useStoreDevices(twin: string, devices: readonly string[], sites: ReadonlyMap<string, string>, enabled: boolean): ReadonlyMap<string, string> {
   const [store, setStore] = useState<{ key: string; map: ReadonlyMap<string, string> }>({ key: "", map: NO_DEVICES });
-  const wanted = sites.size ? devices.filter((d) => !sites.has(d)) : [];
+  const wanted = enabled && sites.size ? devices.filter((d) => !sites.has(d)) : [];
   const key = `${twin}\u0000${wanted.join(",")}`;
   useEffect(() => {
-    if (!twin || wanted.length === 0 || store.key === key) return;
+    if (!enabled || !twin || wanted.length === 0 || store.key === key) return;
     let live = true;
     tableRows(twin, "devices", { device: wanted.join(","), columns: "device,store_device", limit: String(wanted.length) })
       .then((t) => {
@@ -241,8 +245,8 @@ function useStoreDevices(twin: string, devices: readonly string[], sites: Readon
     return () => {
       live = false;
     };
-  }, [key]);
-  return store.key === key ? store.map : NO_DEVICES;
+  }, [enabled, key]);
+  return enabled && store.key === key ? store.map : NO_DEVICES;
 }
 
 /** The view Trace of a path query or a set query. */
@@ -262,11 +266,15 @@ export function TraceView(props: {
   row: number;
   onRun: () => void;
   /** Opens the Topology view with the paths of the answer. */
-  onTopology: (qid: string) => void;
+  onTopology?: (qid: string) => void;
   copy: (text: string, what: string) => void;
   sourceLines?: (span: Span) => Promise<SourceText>;
+  canReadInventory?: boolean;
+  canReadDevices?: boolean;
 }) {
   const { result, fields, twin, copy } = props;
+  const canReadInventory = props.canReadInventory ?? true;
+  const canReadDevices = props.canReadDevices ?? true;
   const [level, setLevel] = useState<Level>("function");
   const [dir, setDir] = useState<Shown>("forward");
   const [fwdSel, setFwdSel] = useState<PathRef | null>(null);
@@ -382,9 +390,9 @@ export function TraceView(props: {
     [shown, level, path?.branch, path?.replyOf, both, rep?.branch, rep?.replyOf, setMode],
   );
   const fnWidth = useMemo(() => (answer ? functionWidth(functionNames(answer)) : SIZE.colFunction), [answer]);
-  const sites = useInventorySites();
+  const sites = useInventorySites(canReadInventory);
   const pathDevices = useMemo(() => (path ? (list.find((p) => p.ref.branch === path.branch && p.ref.replyOf === path.replyOf)?.devices ?? []) : []), [list, path?.branch, path?.replyOf]);
-  const storeDevices = useStoreDevices(twin, pathDevices, sites);
+  const storeDevices = useStoreDevices(twin, pathDevices, sites, canReadDevices);
   const strip = useMemo(
     () => (shown && path ? stripOf(shown, path, (dev) => deviceSite(dev, sites, storeDevices)) : null),
     [shown, path?.branch, path?.replyOf, sites, storeDevices],
@@ -676,8 +684,8 @@ export function TraceView(props: {
                 {props.timing ? <span class="t-index muted">{props.timing}</span> : null}
                 {hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
                 <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} />
-                {result ? (
-                  <button type="button" onClick={() => props.onTopology(result.qid)}>
+                {result && props.onTopology ? (
+                  <button type="button" onClick={() => props.onTopology!(result.qid)}>
                     Show in topology
                   </button>
                 ) : null}

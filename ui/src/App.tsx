@@ -3,11 +3,14 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ApiProblem, type ServerTiming, type TwinRef, addScenarioLayer, createQuery, getCatalog, getQuery, getSourceLines, getTwin, listTwins, onReplaced } from "./api/client";
 import type { Me, PathAnswer, SetAnswer, Span, TableDef, Twin } from "./api/types";
+import { AdminView } from "./admin/AdminView";
 import { TokensView } from "./auth/TokensView";
+import { allowsTable, hasScope } from "./auth/model";
 import { CoverageView } from "./coverage/CoverageView";
 import { InventoryView } from "./inventory/InventoryView";
 import { TraceView } from "./ladder/Trace";
-import type { View } from "./page/frame";
+import { Card, Empty } from "./page/Card";
+import { navFor, type View } from "./page/frame";
 import { ToastHost } from "./page/Toast";
 import { toast } from "./page/notes";
 import { TopBar } from "./page/TopBar";
@@ -59,10 +62,31 @@ function readUrl(): { twin: string | null; q: string | null } {
 
 /**
  * The views of the page. `user` is the signed-in user, or null on a server
- * with no sign-in, which has no view Tokens.
+ * with no sign-in, which has no view Tokens or Settings.
  */
 export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const user = props.user ?? null;
+  const navViews = useMemo(() => navFor(user), [user]);
+  const canManageTokens = user !== null && hasScope(user, "rsim.tokens.own");
+  const canAdmin = user !== null && hasScope(user, "rsim.admin");
+  const canQuery = hasScope(user, "rsim.twin.query");
+  const canTopology = hasScope(user, "rsim.twin.topology");
+  const canTables = hasScope(user, "rsim.twin.tables");
+  const canSources = hasScope(user, "rsim.twin.sources");
+  const canExport = hasScope(user, "rsim.twin.export");
+  const canWhatIfRead = hasScope(user, "rsim.whatif.read");
+  const canWhatIfWrite = hasScope(user, "rsim.whatif.write");
+  const canInvRead = hasScope(user, "rsim.inventory.read");
+  const canInvWrite = hasScope(user, "rsim.inventory.write");
+  const canInvCollect = hasScope(user, "rsim.inventory.collect");
+  const canDevices = allowsTable(user, "devices");
+  const canFunctions = allowsTable(user, "functions");
+  const canCoverageTable = allowsTable(user, "coverage");
+  const canNeighbours = allowsTable(user, "neighbours");
+  const canGuests = allowsTable(user, "guests");
+  const canAttachments = allowsTable(user, "attachments");
+  const canFib = allowsTable(user, "fib");
+
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [twins, setTwins] = useState<TwinRef[]>([]);
   // Whether the first list of the twins came.
@@ -81,7 +105,18 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [whatIfMode, setWhatIfMode] = useState<WhatIfMode>("scenario");
   const [whatIfSuites, setWhatIfSuites] = useState<string[]>([]);
   const urlView = viewOf(search);
-  const view: View = urlView === "Tokens" && !user ? "Trace" : urlView;
+  const view: View | null =
+    urlView === "Tokens"
+      ? canManageTokens
+        ? "Tokens"
+        : (navViews[0] ?? null)
+      : urlView === "Settings"
+        ? canAdmin
+          ? "Settings"
+          : (navViews[0] ?? (canManageTokens ? "Tokens" : null))
+        : navViews.includes(urlView)
+          ? urlView
+          : (navViews[0] ?? (canManageTokens ? "Tokens" : null));
   // The twin when it can answer, else empty, and the text of a twin that cannot.
   const state = twinState(listed ? twins : null, twin);
   const usable = state === "ready" ? twin : "";
@@ -95,11 +130,11 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const stateText = twinStateText(state);
 
   useEffect(() => {
-    if (view === "Trace" || view === "Tokens" || view === "Topology" || view === "What-If" || catalog) return;
+    if (!canTables || view !== "Tables" || catalog) return;
     getCatalog()
       .then((c) => setCatalog(c.tables))
       .catch((e: unknown) => setProblem(String(e instanceof Error ? e.message : e)));
-  }, [view]);
+  }, [canTables, view, catalog]);
 
   function navigate(next: string) {
     if (next === window.location.search) return;
@@ -134,6 +169,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   }, [usable]);
 
   async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
+    if (!canQuery) return;
     setBusy(true);
     setProblem(null);
     try {
@@ -219,18 +255,19 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
 
   useEffect(() => {
     const { twin: t, q } = readUrl();
-    if (t && q) void load(t, q);
+    if (canQuery && t && q) void load(t, q);
     const onPop = () => {
       setSearch(window.location.search);
       const u = readUrl();
       if (u.twin) setTwin(u.twin);
-      if (u.twin && u.q) void load(u.twin, u.q);
+      if (canQuery && u.twin && u.q) void load(u.twin, u.q);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [canQuery]);
 
   async function run() {
+    if (!canQuery) return;
     const targetTwin = evalTwin || twin;
     if (!targetTwin) return;
     setBusy(true);
@@ -261,14 +298,14 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const sourceTwin = result ? result.twin : null;
   const sourceLines = useMemo(
     () =>
-      sourceTwin && result
+      canSources && sourceTwin && result
         ? (span: Span) =>
             getSourceLines(sourceTwin, span).catch((e: unknown) => {
               if (replaced(e)) void rerun(sourceTwin, result.qid);
               throw e;
             })
         : undefined,
-    [sourceTwin, result?.qid],
+    [canSources, sourceTwin, result?.qid],
   );
   const onTwin = (t: string) => {
     setTwin(t);
@@ -280,7 +317,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const timing = result && !busy ? timingText(result.ms, result.timing) : null;
 
   const onWhatIfNamedEdit =
-    whatIfSession?.kind === "named"
+    canWhatIfWrite && whatIfSession?.kind === "named"
       ? async (title: string | null, edits: EditIn[]) => {
           try {
             const sc = await addScenarioLayer(whatIfSession.scenario.scenario, { title, enabled: true, edits });
@@ -293,17 +330,19 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         }
       : undefined;
 
-  const onWhatIfDown = (target: string) => {
-    setWhatIfSession((prev) => {
-      if (prev?.kind === "unnamed") {
-        const nextId = prev.downs.reduce((m, d) => Math.max(m, d.id), 0) + 1;
-        return { ...prev, downs: [...prev.downs, { id: nextId, target, enabled: true }] };
+  const onWhatIfDown = canWhatIfRead
+    ? (target: string) => {
+        setWhatIfSession((prev) => {
+          if (prev?.kind === "unnamed") {
+            const nextId = prev.downs.reduce((m, d) => Math.max(m, d.id), 0) + 1;
+            return { ...prev, downs: [...prev.downs, { id: nextId, target, enabled: true }] };
+          }
+          return { kind: "unnamed", base: usable || twin, downs: [{ id: 1, target, enabled: true }] };
+        });
+        setWhatIfMode("scenario");
+        toast(`link-down ${target} staged`);
       }
-      return { kind: "unnamed", base: usable || twin, downs: [{ id: 1, target, enabled: true }] };
-    });
-    setWhatIfMode("scenario");
-    toast(`link-down ${target} staged`);
-  };
+    : undefined;
 
   const activeTwin = evalTwin || twin;
   const traceBaseTwin =
@@ -314,16 +353,37 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       : null;
 
   let content;
-  if (view === "Tokens" && user) {
+  if (view === null) {
+    content = (
+      <div class="page">
+        <Card>
+          <Empty>No UI view is permitted for this account.</Empty>
+        </Card>
+      </div>
+    );
+  } else if (view === "Tokens" && user && canManageTokens) {
     content = (
       <div class="page fill">
         <TokensView user={user} />
       </div>
     );
+  } else if (view === "Settings" && user && canAdmin) {
+    content = (
+      <div class="page fill">
+        <AdminView user={user} />
+      </div>
+    );
   } else if (view === "Inventory") {
     content = (
       <div class="page fill">
-        <InventoryView twin={usable} row={prefs.row} />
+        <InventoryView
+          twin={usable}
+          row={prefs.row}
+          canWrite={canInvWrite}
+          canCollect={canInvCollect}
+          canReadDevices={canDevices}
+          canReadNeighbours={canNeighbours}
+        />
       </div>
     );
   } else if (stateText) {
@@ -342,13 +402,19 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           }}
           suites={whatIfSuites}
           onSuites={setWhatIfSuites}
-          onTracePrefix={(prefix) => {
-            const hostIp = prefix.split("/")[0] ?? prefix;
-            setFields((f) => ({ ...f, "destination.ip": hostIp }));
-            navigate(viewSearch("Trace", activeTwin));
-          }}
-          onTopologyDevice={(device) => navigate(deviceTopologySearch(activeTwin, device))}
-          onTables={(table, filters) => navigate(tableSearch(activeTwin, table, filters))}
+          canWrite={canWhatIfWrite}
+          canExport={canExport}
+          onTracePrefix={
+            canQuery
+              ? (prefix) => {
+                  const hostIp = prefix.split("/")[0] ?? prefix;
+                  setFields((f) => ({ ...f, "destination.ip": hostIp }));
+                  navigate(viewSearch("Trace", activeTwin));
+                }
+              : undefined
+          }
+          onTopologyDevice={canTopology ? (device) => navigate(deviceTopologySearch(activeTwin, device)) : undefined}
+          onTables={canFib ? (table, filters) => navigate(tableSearch(activeTwin, table, filters)) : undefined}
         />
       </div>
     );
@@ -361,11 +427,21 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           down={downTargets}
           search={search}
           navigate={navigate}
-          onFunctions={(device) => navigate(functionsSearch(activeTwin, device))}
-          onEntryPoint={(ingress) => {
-            setFields((f) => ({ ...f, ingress }));
-            navigate(viewSearch("Trace", activeTwin));
-          }}
+          onFunctions={canFunctions ? (device) => navigate(functionsSearch(activeTwin, device)) : undefined}
+          onEntryPoint={
+            canQuery
+              ? (ingress) => {
+                  setFields((f) => ({ ...f, ingress }));
+                  navigate(viewSearch("Trace", activeTwin));
+                }
+              : undefined
+          }
+          canExport={canExport}
+          canReadSources={canSources}
+          canReadInventory={canInvRead}
+          canReadDevices={canDevices}
+          canReadGuests={canGuests}
+          canReadAttachments={canAttachments}
           whatIf={whatIfOverlay}
           whatIfNamed={whatIfSession?.kind === "named"}
           onWhatIfNamed={onWhatIfNamedEdit}
@@ -383,17 +459,23 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           catalog={catalog}
           search={search}
           navigate={navigate}
-          onUseAddress={(k, a) => {
-            setFields((f) => ({ ...f, [k]: a }));
-            navigate(viewSearch("Trace", activeTwin));
-          }}
+          canExport={canExport}
+          canReadSources={canSources}
+          onUseAddress={
+            canQuery
+              ? (k, a) => {
+                  setFields((f) => ({ ...f, [k]: a }));
+                  navigate(viewSearch("Trace", activeTwin));
+                }
+              : undefined
+          }
         />
       </div>
     );
   } else if (view === "Coverage") {
     content = (
       <div class="page fill">
-        <CoverageView twin={activeTwin} row={prefs.row} search={search} navigate={navigate} />
+        <CoverageView twin={activeTwin} row={prefs.row} search={search} navigate={navigate} canOpenTables={canCoverageTable} />
       </div>
     );
   } else {
@@ -410,9 +492,11 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         timing={timing}
         row={prefs.row}
         onRun={() => void run()}
-        onTopology={(qid) => navigate(topologySearch(activeTwin, qid))}
+        onTopology={canTopology ? (qid) => navigate(topologySearch(activeTwin, qid)) : undefined}
         copy={copy}
         sourceLines={sourceLines}
+        canReadInventory={canInvRead}
+        canReadDevices={canDevices}
       />
     );
   }
@@ -421,6 +505,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     <div class="frame">
       <TopBar
         view={view}
+        views={navViews}
         href={(v) => viewSearch(v, twin, search, result?.qid ?? null) || "/"}
         onView={(v) => navigate(viewSearch(v, twin, search, result?.qid ?? null))}
         twins={twins}
@@ -435,6 +520,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           setPrefs(p);
         }}
         user={user}
+        canManageTokens={canManageTokens}
         onTokens={() => navigate(viewSearch("Tokens", twin, search))}
         onSignOut={props.onSignOut}
         state={stateText}
@@ -445,7 +531,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           session={whatIfSession}
           mode={whatIfMode}
           onMode={setWhatIfMode}
-          showOpenWhatIf={view !== "What-If"}
+          showOpenWhatIf={canWhatIfRead && view !== "What-If"}
           onOpenWhatIf={() =>
             navigate(whatIfSearch(twin, whatIfSession.kind === "named" ? whatIfSession.scenario.scenario : null))
           }

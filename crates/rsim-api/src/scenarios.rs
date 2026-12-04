@@ -247,5 +247,5 @@ pub fn route(
 /// True if the user can write a scenario: a server with no sign-in, or a
 /// user with the scope.
 pub fn can_write(user: Option<&Principal>) -> bool {
-    user.is_none_or(|u| u.has(rsim_inventory::SCOPE_SCENARIO_WRITE))
+    user.is_none_or(|u| u.has(rsim_inventory::SCOPE_WHATIF_WRITE))
 }

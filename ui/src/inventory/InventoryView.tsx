@@ -136,7 +136,7 @@ function HeadRow() {
   );
 }
 
-function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; vendors: Vendors | null; onEdit: (name: string) => void; onAddDevice: (group: string) => void }) {
+function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; vendors: Vendors | null; canWrite: boolean; onEdit: (name: string) => void; onAddDevice: (group: string) => void }) {
   const { section: s } = props.r;
   const g = s.group;
   const transport = g ? transportOf(props.vendors, g.vendor) : null;
@@ -157,27 +157,29 @@ function GroupRow(props: { r: Extract<ListRow, { kind: "group" }>; by: Arrange; 
       <span />
       {g ? (
         <span class="inv-action">
+          {props.canWrite ? (
+            <button
+              type="button"
+              class="ghost"
+              aria-label={`Add device to ${g.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onAddDevice(g.name);
+              }}
+            >
+              Add device
+            </button>
+          ) : null}
           <button
             type="button"
             class="ghost"
-            aria-label={`Add device to ${g.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              props.onAddDevice(g.name);
-            }}
-          >
-            Add device
-          </button>
-          <button
-            type="button"
-            class="ghost"
-            aria-label={`Edit ${g.name}`}
+            aria-label={props.canWrite ? `Edit ${g.name}` : `View ${g.name}`}
             onClick={(e) => {
               e.stopPropagation();
               props.onEdit(g.name);
             }}
           >
-            Edit
+            {props.canWrite ? "Edit" : "View"}
           </button>
         </span>
       ) : (
@@ -290,7 +292,18 @@ function SeenCard(props: { seen: readonly SeenRow[]; row: number; canAdd: boolea
   );
 }
 
-export function InventoryView(props: { twin: string; row: number }) {
+export function InventoryView(props: {
+  twin: string;
+  row: number;
+  canWrite?: boolean;
+  canCollect?: boolean;
+  canReadDevices?: boolean;
+  canReadNeighbours?: boolean;
+}) {
+  const canWrite = props.canWrite ?? true;
+  const canCollect = props.canCollect ?? true;
+  const canReadDevices = props.canReadDevices ?? true;
+  const canReadNeighbours = props.canReadNeighbours ?? true;
   const [inv, setInv] = useState<Inventory | null>(null);
   const [devices, setDevices] = useState<ResolvedDevice[]>([]);
   const [vendors, setVendors] = useState<Vendors | null>(null);
@@ -319,6 +332,7 @@ export function InventoryView(props: { twin: string; row: number }) {
 
   /** Reads the next page of the table `neighbours`, sorted by the neighbour. */
   function readSeen(cursor: string | null) {
+    if (!canReadNeighbours) return;
     const twin = twinNow.current;
     if (!twin || seenBusy.current) return;
     const gen = seenGen.current;
@@ -365,12 +379,12 @@ export function InventoryView(props: { twin: string; row: number }) {
     seenGen.current++;
     seenBusy.current = false;
     setSeenTable(NO_SEEN);
-    readSeen(null);
-  }, [props.twin]);
+    if (canReadNeighbours) readSeen(null);
+  }, [props.twin, canReadNeighbours]);
 
   /** Reads the facts of the devices that the last render drew and that no read has asked for. */
   useEffect(() => {
-    if (!props.twin || wanted.current.size === 0 || timer.current !== null) return;
+    if (!canReadDevices || !props.twin || wanted.current.size === 0 || timer.current !== null) return;
     timer.current = window.setTimeout(() => {
       timer.current = null;
       const twin = twinNow.current;
@@ -404,6 +418,7 @@ export function InventoryView(props: { twin: string; row: number }) {
 
   /** The facts of a device, or undefined while no read has given them. */
   const factsOf = (name: string): Facts | null | undefined => {
+    if (!canReadDevices) return null;
     if (facts.current.has(name)) return facts.current.get(name);
     if (props.twin && !asked.current.has(name)) wanted.current.add(name);
     return props.twin ? undefined : null;
@@ -444,8 +459,8 @@ export function InventoryView(props: { twin: string; row: number }) {
   const seen: SeenRow[] = useMemo(() => (inv ? seenRows(seenTable.columns, seenTable.rows, inv.devices.map((d) => d.name)) : []), [inv, seenTable]);
   // Reads the next page while the card has fewer rows than SEEN_ROWS.
   useEffect(() => {
-    if (inv && seenTable.cursor && seen.length < SEEN_ROWS) readSeen(seenTable.cursor);
-  }, [inv, seen, seenTable.cursor]);
+    if (canReadNeighbours && inv && seenTable.cursor && seen.length < SEEN_ROWS) readSeen(seenTable.cursor);
+  }, [canReadNeighbours, inv, seen, seenTable.cursor]);
   const sections = useMemo(() => (inv ? arrange(inv, devices, by) : []), [inv, devices, by]);
   const defaults = useMemo(() => settingDefaults(devices), [devices]);
   const rows = useMemo(() => listRows(sections, folded, filter), [sections, folded, filter]);
@@ -506,13 +521,31 @@ export function InventoryView(props: { twin: string; row: number }) {
           refuse={refuse}
           onClose={close}
           returnFocus={opener}
+          canWrite={canWrite}
+          canCollect={canCollect}
         />
       );
     }
   } else if (opened?.kind === "group") {
     const g = inv.groups.find((x) => x.name === opened.name);
-    if (g) panel = <GroupPanel key={`group:${g.name}`} g={g} inv={inv} vendors={vendors} defaults={defaults} write={write} refuse={refuse} onClose={close} returnFocus={opener} />;
-  } else if (opened?.kind === "new device") {
+    if (g) {
+      panel = (
+        <GroupPanel
+          key={`group:${g.name}`}
+          g={g}
+          inv={inv}
+          vendors={vendors}
+          defaults={defaults}
+          write={write}
+          refuse={refuse}
+          onClose={close}
+          returnFocus={opener}
+          canWrite={canWrite}
+          canCollect={canCollect}
+        />
+      );
+    }
+  } else if (canWrite && opened?.kind === "new device") {
     panel = (
       <NewDevicePanel
         key={`new:${opened.name}:${opened.group ?? ""}`}
@@ -526,7 +559,7 @@ export function InventoryView(props: { twin: string; row: number }) {
         returnFocus={opener}
       />
     );
-  } else if (opened?.kind === "new group") {
+  } else if (canWrite && opened?.kind === "new group") {
     panel = <NewGroupPanel inv={inv} vendors={vendors} defaults={defaults} onAdd={(f: GroupFields, d: Draft) => writeChecked(inv.groups, newGroupChecked(f, d), putGroup)} onClose={close} returnFocus={opener} />;
   }
 
@@ -587,7 +620,7 @@ export function InventoryView(props: { twin: string; row: number }) {
               resetKey={`${by}\n${filter}`}
               row={(i) => {
                 const r = rows[i]!;
-                if (r.kind === "group") return <GroupRow r={r} by={by} vendors={vendors} onEdit={(name) => open({ kind: "group", name })} onAddDevice={(group) => open({ kind: "new device", name: "", group })} />;
+                if (r.kind === "group") return <GroupRow r={r} by={by} vendors={vendors} canWrite={canWrite} onEdit={(name) => open({ kind: "group", name })} onAddDevice={(group) => open({ kind: "new device", name: "", group })} />;
                 return <DeviceRow d={r.device} underGroup={r.underGroup} vendors={vendors} facts={factsOf(r.device.name)} now={now} />;
               }}
             />
@@ -597,7 +630,7 @@ export function InventoryView(props: { twin: string; row: number }) {
       {seen.length ? <SeenCard
           seen={seen}
           row={props.row}
-          canAdd={inv.groups.length > 0}
+          canAdd={canWrite && inv.groups.length > 0}
           onAdd={(name) => open({ kind: "new device", name })}
           onMore={seenTable.cursor ? () => readSeen(seenTable.cursor) : undefined}
         /> : null}
@@ -609,7 +642,7 @@ export function InventoryView(props: { twin: string; row: number }) {
       <PageHead
         tabs={<Tabs label="Inventory parts" tabs={PARTS} current={part} onSelect={setPart} />}
         actions={
-          part === "devices" ? (
+          part === "devices" && canWrite ? (
             <>
               <button type="button" onClick={() => open({ kind: "new group" })}>
                 Add group
@@ -626,15 +659,15 @@ export function InventoryView(props: { twin: string; row: number }) {
       />
       {part === "devices" ? devicesPart : null}
       {part === "credentials" ? (
-        <Credentials inv={inv} adding={adding === "credential"} onAdding={() => toggleAdd("credential")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} refuse={refuse} />
+        <Credentials inv={inv} adding={adding === "credential"} onAdding={() => toggleAdd("credential")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} refuse={refuse} canWrite={canWrite} />
       ) : null}
       {part === "routes" ? (
         <>
-          <Routes inv={inv} adding={adding === "route"} onAdding={() => toggleAdd("route")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} />
-          <JumpHosts inv={inv} adding={adding === "jump host"} onAdding={() => toggleAdd("jump host")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} />
+          <Routes inv={inv} adding={adding === "route"} onAdding={() => toggleAdd("route")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} canWrite={canWrite} />
+          <JumpHosts inv={inv} adding={adding === "jump host"} onAdding={() => toggleAdd("jump host")} onClose={() => setAdding(null)} writeNew={writeNew} write={write} canWrite={canWrite} />
         </>
       ) : null}
-      {part === "collection" ? <CollectionSettings inv={inv} write={write} refuse={refuse} /> : null}
+      {part === "collection" ? <CollectionSettings inv={inv} write={write} refuse={refuse} canWrite={canWrite} /> : null}
       <datalist id={VENDOR_LIST}>
         {(vendors?.vendors ?? []).map((v) => (
           <option value={v.vendor} />

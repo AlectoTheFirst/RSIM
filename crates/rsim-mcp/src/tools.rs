@@ -157,8 +157,20 @@ pub struct Tools {
     author: String,
     /// False if a call cannot write a scenario.
     write: bool,
+    /// Optional atomic scopes of the caller. `None` means unrestricted.
+    scopes: Option<Vec<String>>,
+    /// Optional table allowlist of the caller. `None` permits all tables.
+    allowed_tables: Option<Vec<String>>,
     /// True when serving over HTTP so `sweep` enforces the lower server cap.
     server_sweep_cap: bool,
+}
+
+/// Per-request access policy for MCP tool calls.
+#[derive(Clone, Debug, Default)]
+pub struct ToolAccess {
+    pub author: String,
+    pub scopes: Option<Vec<String>>,
+    pub allowed_tables: Option<Vec<String>>,
 }
 
 /// The author of a write with no user.
@@ -176,6 +188,8 @@ impl Default for Tools {
             suites: None,
             author: AUTHOR.to_string(),
             write: true,
+            scopes: None,
+            allowed_tables: None,
             server_sweep_cap: false,
         }
     }
@@ -678,7 +692,69 @@ impl Tools {
     pub fn for_author(mut self, author: &str, write: bool) -> Tools {
         self.author = author.to_string();
         self.write = write;
+        self.scopes = None;
+        self.allowed_tables = None;
         self
+    }
+
+    /// The same tools with per-request author, atomic scopes and table allowlist.
+    pub fn with_access(mut self, access: ToolAccess) -> Tools {
+        self.author = access.author;
+        self.write = access
+            .scopes
+            .as_ref()
+            .is_none_or(|s| s.iter().any(|x| x == "rsim.whatif.write"));
+        self.scopes = access.scopes;
+        self.allowed_tables = access.allowed_tables;
+        self
+    }
+
+    /// True when the caller is subject to atomic scope enforcement.
+    pub fn is_scoped(&self) -> bool {
+        self.scopes.is_some()
+    }
+
+    /// True if the caller holds `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        match &self.scopes {
+            None => scope != "rsim.whatif.write" || self.write,
+            Some(list) => list.iter().any(|s| s == scope),
+        }
+    }
+
+    /// True if the caller is permitted to read `table`.
+    pub fn allows_table(&self, table: &str) -> bool {
+        match &self.allowed_tables {
+            None => true,
+            Some(list) => list.iter().any(|t| t == table),
+        }
+    }
+
+    /// Domain scope required for an MCP tool name.
+    pub fn required_scope(tool: &str) -> Option<&'static str> {
+        match tool {
+            "list_devices" | "path_query" | "set_query" | "explain_step" => Some("rsim.twin.query"),
+            "get_topology" => Some("rsim.twin.topology"),
+            "list_tables" | "table_query" | "search" => Some("rsim.twin.tables"),
+            "list_claims" | "run_claim" | "list_suites" | "run_suite" => Some("rsim.twin.claims"),
+            "list_scenarios" | "get_scenario" | "impact_report" | "blast_radius" | "sweep" => {
+                Some("rsim.whatif.read")
+            }
+            "create_scenario" | "clone_scenario" | "rebase_scenario" | "revert_scenario"
+            | "add_layer" | "change_layer" | "delete_layer" => Some("rsim.whatif.write"),
+            _ => None,
+        }
+    }
+
+    fn require_scope(&self, scope: &str, subject: &str) -> Result<(), QueryError> {
+        if self.has_scope(scope) {
+            Ok(())
+        } else {
+            Err(QueryError::new(
+                rsim_cli::ErrorCode::Forbidden,
+                format!("{subject} requires the scope {scope}"),
+            ))
+        }
     }
 
     /// The named scenarios of the server.
@@ -752,10 +828,11 @@ impl Tools {
         let op = registry::by_tool(name).filter(|op| registry::is_scenario(op))?;
         Some((|| {
             let s = self.scenarios()?;
-            if op.effect == registry::Effect::ScenarioWrite && !self.write {
+            if op.effect == registry::Effect::ScenarioWrite && !self.has_scope("rsim.whatif.write")
+            {
                 return Err(QueryError::new(
                     rsim_cli::ErrorCode::Forbidden,
-                    format!("the tool {name} needs the scope rsim.scenario.write"),
+                    format!("the tool {name} requires the scope rsim.whatif.write"),
                 ));
             }
             fn read<T: serde::de::DeserializeOwned>(
@@ -885,6 +962,11 @@ impl Tools {
 
     /// Calls the tool `name`. `None` is a name that is not a tool.
     pub fn call(&self, name: &str, arguments: &Map<String, Value>) -> Option<Output> {
+        if let Some(scope) = Self::required_scope(name)
+            && let Err(e) = self.require_scope(scope, &format!("the tool {name}"))
+        {
+            return Some(error(e));
+        }
         if let Some(r) = self.scenario_call(name, arguments) {
             return Some(match r {
                 Ok(json) => Output {
@@ -902,6 +984,11 @@ impl Tools {
             },
             _ => Layers::default(),
         };
+        if (!layers.down.is_empty() || layers.scenario.is_some())
+            && let Err(e) = self.require_scope("rsim.whatif.read", "what-if layers")
+        {
+            return Some(error(e));
+        }
         let (arguments, down) = (&arguments, &layers);
         let r = match name {
             "list_devices" => args::topology(arguments)
@@ -926,6 +1013,9 @@ impl Tools {
                 })
             }),
             "explain_step" => args::source_lines(arguments).and_then(|lines| {
+                if lines {
+                    self.require_scope("rsim.twin.sources", "source_lines")?;
+                }
                 let with_lines = |mut o: rsim_contract::json::StepOut, t: &Loaded| {
                     if lines {
                         rsim_cli::sources::attach(&mut o, t);
@@ -944,14 +1034,41 @@ impl Tools {
                     Err(e) => Err(e),
                 }
             }),
-            "list_tables" => Ok(text(&tables::catalog())),
+            "list_tables" => {
+                let cat = tables::catalog();
+                if self.allowed_tables.is_none() {
+                    Ok(text(&cat))
+                } else {
+                    #[derive(Serialize)]
+                    struct FilteredTablesOut<'a> {
+                        rsim_json: u32,
+                        kind: &'a str,
+                        tables: Vec<&'static rsim_contract::table::TableDef>,
+                    }
+                    let filtered = FilteredTablesOut {
+                        rsim_json: cat.rsim_json,
+                        kind: &cat.kind,
+                        tables: cat
+                            .tables
+                            .iter()
+                            .filter(|t| self.allows_table(t.name))
+                            .collect(),
+                    };
+                    Ok(text(&filtered))
+                }
+            }
             "search" => serde_json::from_value::<rsim_contract::args::SearchArgs>(Value::Object(
                 arguments.clone(),
             ))
             .map_err(|e| QueryError::new(rsim_cli::ErrorCode::InvalidQuery, e.to_string()))
             .and_then(|a| {
                 let twin = self.twin_with(&a.topology, down)?;
-                tables::search(&a.topology, &twin, &a.q).map(|o| text(&o))
+                tables::search(&a.topology, &twin, &a.q).map(|mut o| {
+                    if self.allowed_tables.is_some() {
+                        o.groups.retain(|g| self.allows_table(&g.table));
+                    }
+                    text(&o)
+                })
             }),
             "list_claims" => Ok(text(&rsim_cli::claims::catalog())),
             "list_suites" => {
@@ -1050,6 +1167,12 @@ impl Tools {
                         let twin = self.twin_with(&t, down)?;
                         let s = &a.selection;
                         let name = a.table.as_str();
+                        if !self.allows_table(name) {
+                            return Err(QueryError::new(
+                                rsim_cli::ErrorCode::Forbidden,
+                                format!("access to table {name} is not permitted"),
+                            ));
+                        }
                         match a.verb.unwrap_or_default() {
                             TableVerb::Show => tables::show(&t, &twin, name, s).map(|o| text(&o)),
                             TableVerb::Top => tables::top(
@@ -1454,5 +1577,55 @@ mod tests {
         let values: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(values.windows(2).all(|w| w[0] == w[1]), "{values:?}");
+    }
+
+    #[test]
+    fn scoped_tools_enforce_domain_scopes_and_table_allowlists() {
+        let base = super::Tools::default();
+        let scoped = base.with_access(super::ToolAccess {
+            author: "analyst".into(),
+            scopes: Some(vec!["rsim.twin.tables".into()]),
+            allowed_tables: Some(vec!["fib".into()]),
+        });
+        let empty = serde_json::Map::new();
+        // Path query is forbidden without rsim.twin.query.
+        let denied = scoped.call("list_devices", &empty).unwrap();
+        assert!(denied.is_error);
+        assert!(denied.json.contains("forbidden"), "{}", denied.json);
+
+        // list_tables returns only fib.
+        let list = scoped.call("list_tables", &empty).unwrap();
+        assert!(!list.is_error);
+        let parsed: serde_json::Value = serde_json::from_str(&list.json).unwrap();
+        let names: Vec<&str> = parsed["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["fib"]);
+
+        // table_query on disallowed table is forbidden.
+        let mut args = serde_json::Map::new();
+        args.insert("topology".into(), serde_json::json!("mini-enterprise"));
+        args.insert("table".into(), serde_json::json!("devices"));
+        let denied_tbl = scoped.call("table_query", &args).unwrap();
+        assert!(denied_tbl.is_error);
+        assert!(denied_tbl.json.contains("forbidden"), "{}", denied_tbl.json);
+
+        // table_query on allowed table succeeds.
+        args.insert("table".into(), serde_json::json!("fib"));
+        let ok_tbl = scoped.call("table_query", &args).unwrap();
+        assert!(!ok_tbl.is_error, "{}", ok_tbl.json);
+
+        // What-if down argument requires rsim.whatif.read.
+        args.insert("down".into(), serde_json::json!(["r1:eth0"]));
+        let denied_down = scoped.call("table_query", &args).unwrap();
+        assert!(denied_down.is_error);
+        assert!(
+            denied_down.json.contains("rsim.whatif.read"),
+            "{}",
+            denied_down.json
+        );
     }
 }
