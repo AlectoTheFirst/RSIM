@@ -1,5 +1,14 @@
 # rsim
 
+[![CI](https://github.com/AlectoTheFirst/RSIM/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AlectoTheFirst/RSIM/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/AlectoTheFirst/RSIM/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/AlectoTheFirst/RSIM/actions/workflows/codeql.yml)
+[![Release](https://img.shields.io/github/v/release/AlectoTheFirst/RSIM)](https://github.com/AlectoTheFirst/RSIM/releases/latest)
+[![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)
+[![Edition](https://img.shields.io/badge/edition-2024-orange)](Cargo.toml)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.0-0F1689?logo=helm)](deploy/helm/rsim)
+[![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
+
 rsim is a Rust engine for a network digital twin. It compiles device configs and collected state into network functions, computes routing tables, and sends packets or packet sets through the functions. Each answer has a trace.
 
 ## How it works
