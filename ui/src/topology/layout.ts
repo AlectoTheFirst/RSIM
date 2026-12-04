@@ -418,7 +418,13 @@ export function layoutMap(input: MapGraph, hosts: ReadonlySet<string> = new Set(
     }
   }
   const lines = routeAll(g, card, rowTop, rowBottom, x0, pitch);
-  const width = cards.length === 0 ? 2 * MARGIN : x0 + widest * pitch - GAP_X + MARGIN;
+  let maxX = x0 + widest * pitch - GAP_X;
+  for (const l of lines) {
+    for (let i = 0; i < l.pts.length; i += 2) {
+      if (l.pts[i]! > maxX) maxX = l.pts[i]!;
+    }
+  }
+  const width = cards.length === 0 ? 2 * MARGIN : maxX + MARGIN;
   const height = cards.length === 0 ? 2 * MARGIN : y - GAP_Y + MARGIN;
   return { cards, card, lines, line: new Map(lines.map((l) => [l.key, l])), bands, width, height, ranks };
 }
@@ -468,22 +474,39 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
     list.sort((x, y) => x.far - y.far || (x.plan.pair.key < y.plan.pair.key ? -1 : 1));
     list.forEach((s, i) => portX.set(`${k}\u0000${s.plan.pair.key}`, c.x + (c.w * (i + 1)) / (list.length + 1)));
   }
-  // A port on the top of a card moves by up to 4 tracks to an x that no port on the bottom of a card of another line has.
-  const bottomX = new Map<number, Set<string>>();
+  // A port on the top of a card moves by up to 4 tracks to an x that no port on the bottom of a card in the row above of another line has.
+  const bottomX = new Map<string, Set<string>>();
   for (const [k, x] of portX) {
-    const [, side, key] = k.split("\u0000");
-    if (side === "bottom") (bottomX.get(x) ?? bottomX.set(x, new Set()).get(x)!).add(key!);
+    const [id, side, key] = k.split("\u0000");
+    if (side !== "bottom") continue;
+    const bx = `${card.get(id!)!.row}\u0000${x}`;
+    (bottomX.get(bx) ?? bottomX.set(bx, new Set()).get(bx)!).add(key!);
+  }
+  const topX = new Map<string, Set<string>>();
+  for (const [k, x] of portX) {
+    const [id, side, key] = k.split("\u0000");
+    if (side !== "top") continue;
+    const tx = `${card.get(id!)!.row}\u0000${x}`;
+    (topX.get(tx) ?? topX.set(tx, new Set()).get(tx)!).add(key!);
   }
   for (const [k, x] of portX) {
-    const [, side, key] = k.split("\u0000");
+    const [id, side, key] = k.split("\u0000");
     if (side !== "top") continue;
+    const c = card.get(id!)!;
     for (let t = 0; t < 9; t++) {
       const v = x + track(t, 4);
-      const on = bottomX.get(v);
-      if (!on || (on.size === 1 && on.has(key!))) {
+      if (v <= c.x || v >= c.x + c.w) continue;
+      const on = bottomX.get(`${c.row - 1}\u0000${v}`);
+      if (on && !(on.size === 1 && on.has(key!))) continue;
+      const onTop = topX.get(`${c.row}\u0000${v}`);
+      if (onTop && !(onTop.size === 1 && onTop.has(key!))) continue;
+      if (v !== x) {
+        topX.get(`${c.row}\u0000${x}`)?.delete(key!);
+        const next = `${c.row}\u0000${v}`;
+        (topX.get(next) ?? topX.set(next, new Set()).get(next)!).add(key!);
         portX.set(k, v);
-        break;
       }
+      break;
     }
   }
   const px = (c: Card, side: "top" | "bottom", key: string) => portX.get(`${c.id}\u0000${side}\u0000${key}`)!;
@@ -545,11 +568,15 @@ function routeAll(g: MapGraph, card: Map<string, Card>, rowTop: number[], rowBot
       const xb = px(low, "top", key);
       const ch1 = below(up.row);
       if (low.row === up.row + 1) {
-        pts = [xa, up.y + up.h, xa, ch1, xb, ch1, xb, low.y];
-        run("y", ch1, i, [3, 5], xa, xb);
+        if (xa === xb) {
+          pts = [xa, up.y + up.h, xb, low.y];
+        } else {
+          pts = [xa, up.y + up.h, xa, ch1, xb, ch1, xb, low.y];
+          run("y", ch1, i, [3, 5], xa, xb);
+        }
       } else {
         const ch2 = above(low.row);
-        const gutter = Math.max(0, Math.round((xb - x0 + GAP_X / 2) / pitch));
+        const gutter = xa < xb ? low.col : low.col + 1;
         const gx = x0 + gutter * pitch - GAP_X / 2;
         pts = [xa, up.y + up.h, xa, ch1, gx, ch1, gx, ch2, xb, ch2, xb, low.y];
         run("y", ch1, i, [3, 5], xa, gx);
