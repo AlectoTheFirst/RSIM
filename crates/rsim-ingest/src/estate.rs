@@ -246,13 +246,20 @@ impl BgpCalls<'_> {
         before: &crate::bgp_build::Rounds,
     ) -> crate::bgp_build::BgpBuild {
         let held = self.held.as_ref().and_then(|b| b.reads.get(self.call));
-        let built = crate::bgp_build::build(devices, facts, before, self.scenario.as_ref(), held);
+        let mut built =
+            crate::bgp_build::build(devices, facts, before, self.scenario.as_ref(), held);
         self.call += 1;
         if let Some(s) = &mut self.scenario {
             s.call += 1;
         }
         if self.keep {
-            self.reads.push(built.read(self.results));
+            let mut read = built.read(self.results);
+            // Equal IGP tables and equal results of 2 calculations of the
+            // pass are held once.
+            if let Some(result) = self.reads.last().and_then(|r| read.share(r)) {
+                built.result = Some(result);
+            }
+            self.reads.push(read);
         }
         built
     }
@@ -839,26 +846,37 @@ pub struct Base {
     facts: BTreeMap<String, DeviceFacts>,
 }
 
-/// The base pass of a scenario with its BGP calculation.
+/// The parts of the base pass of a scenario that a scenario build reads.
 struct BaseParts {
-    /// The pass with no function and no BGP calculation.
-    estate: Estate,
+    links: BTreeMap<(String, String), Vec<(String, String)>>,
+    ospf_ports: Vec<crate::session_check::OspfPort>,
+    bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
+    channels: BTreeMap<(String, String), String>,
+    vendors: BTreeMap<String, String>,
+    guard: BTreeMap<String, Vec<rsim_guard::Row>>,
+    ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
+    /// The tables of each VRF with a guard of each device.
+    tables: BTreeMap<String, std::sync::Arc<BTreeMap<String, BaseVrf>>>,
     bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
     covered: std::sync::Arc<BTreeMap<String, Covered>>,
 }
 
 impl BaseParts {
     /// The parts of a base pass, and its functions.
-    fn of(mut estate: Estate) -> (BaseParts, TwinBuilder) {
-        let builder = std::mem::take(&mut estate.builder);
-        let bgp = estate.bgp_routing.take().map(std::sync::Arc::new);
-        let covered = std::sync::Arc::new(std::mem::take(&mut estate.covered));
+    fn of(e: Estate) -> (BaseParts, TwinBuilder) {
         let parts = BaseParts {
-            estate,
-            bgp,
-            covered,
+            links: e.links,
+            ospf_ports: e.ospf_ports,
+            bridge_ports: e.bridge_ports,
+            channels: e.channels,
+            vendors: e.vendors,
+            guard: e.guard,
+            ospf_guard: e.ospf_guard,
+            tables: e.base,
+            bgp: e.bgp_routing.map(std::sync::Arc::new),
+            covered: std::sync::Arc::new(e.covered),
         };
-        (parts, builder)
+        (parts, e.builder)
     }
 }
 
@@ -1006,7 +1024,7 @@ fn assemble_layers(
             own.insert(parts)
         }
     };
-    let base = &parts.estate;
+    let base = parts;
     let mut patches = Patches::new();
     let mut stacks: BTreeMap<String, Stack> = BTreeMap::new();
     let mut previews: BTreeMap<usize, Preview> = BTreeMap::new();
@@ -1373,7 +1391,7 @@ fn assemble_layers(
             (
                 d.clone(),
                 DeviceScenario {
-                    base: base.base.get(d).cloned().unwrap_or_default(),
+                    base: base.tables.get(d).cloned().unwrap_or_default(),
                     down: downs.get(d).cloned().unwrap_or_default(),
                     far: far.get(d).cloned().unwrap_or_default(),
                     spans: spans.clone(),
@@ -1395,11 +1413,8 @@ fn assemble_layers(
         return Err(texts.join("; "));
     }
     (e.guard, e.ospf_guard) = match (held, own) {
-        (Some((b, _)), _) => {
-            let base = &b.parts.estate;
-            (base.guard.clone(), base.ospf_guard.clone())
-        }
-        (None, Some(parts)) => (parts.estate.guard, parts.estate.ospf_guard),
+        (Some((b, _)), _) => (b.parts.guard.clone(), b.parts.ospf_guard.clone()),
+        (None, Some(parts)) => (parts.guard, parts.ospf_guard),
         (None, None) => Default::default(),
     };
     e.mtu.extend(overrides);
@@ -1565,7 +1580,7 @@ impl Stack {
 
 /// Refuses a layer on a device that is not in the twin or whose vendor has
 /// no route calculation.
-fn vendor_of(base: &Estate, l: &Layer, d: &str) -> Result<(), String> {
+fn vendor_of(base: &BaseParts, l: &Layer, d: &str) -> Result<(), String> {
     match base.vendors.get(d) {
         None => Err(format!("{l}: no device {d} in the twin")),
         Some(v) if !crate::scenario::VENDORS.contains(&v.as_str()) => Err(format!(
@@ -1577,7 +1592,7 @@ fn vendor_of(base: &Estate, l: &Layer, d: &str) -> Result<(), String> {
 
 /// The far ends of the links of a port in the base, with the ports that
 /// have the port as their far end.
-fn far_ends(base: &Estate, key: &(String, String)) -> BTreeSet<(String, String)> {
+fn far_ends(base: &BaseParts, key: &(String, String)) -> BTreeSet<(String, String)> {
     let mut far: BTreeSet<(String, String)> =
         base.links.get(key).into_iter().flatten().cloned().collect();
     for (end, ends) in &base.links {
@@ -1591,7 +1606,7 @@ fn far_ends(base: &Estate, key: &(String, String)) -> BTreeSet<(String, String)>
 /// The 2 ends of the link of the interface of an OSPF adjacency layer. The
 /// interface must have one link, and its far end one link.
 fn ospf_ends(
-    base: &Estate,
+    base: &BaseParts,
     l: &Layer,
     device: &str,
     interface: &str,
@@ -1628,7 +1643,7 @@ fn ospf_ends(
 /// port with 2 or more peers stays up through the other peers.
 #[allow(clippy::type_complexity)]
 fn layer_downs(
-    base: &Estate,
+    base: &BaseParts,
     layers: &[Layer],
     at: &std::cell::Cell<Option<usize>>,
 ) -> Result<
@@ -3530,7 +3545,7 @@ fn mark_oscillating(
         BTreeMap::new();
     for (dv, prefixes) in oscillating {
         let mut expanded = prefixes.clone();
-        if let Some(Ok(res)) = &build.result {
+        if let Some(Ok(res)) = build.result.as_deref() {
             for g in &res.groups {
                 if g.keys.iter().any(|k| expanded.contains(&k.prefix)) {
                     expanded.extend(g.keys.iter().map(|k| k.prefix));
@@ -3547,7 +3562,7 @@ fn mark_oscillating(
     let unknown =
         rsim_routing::bgp::Unknown::new(rsim_routing::bgp::Reason::NoConvergence, why.to_string());
     let mut route_vrfs: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
-    if let Some(Ok(res)) = &mut build.result {
+    if let Some(Ok(res)) = build.result.as_mut().map(std::sync::Arc::make_mut) {
         let mut changed = false;
         for (at, state) in res.routes.iter_mut() {
             let dv = (at.device.clone(), at.vrf.clone());
@@ -4135,15 +4150,15 @@ mod layer_tests {
 
     type Ends<'a> = &'a [(&'a str, &'a str)];
 
-    fn estate(links: &[((&str, &str), Ends)]) -> Estate {
-        let mut e = assemble_pass(
+    fn estate(links: &[((&str, &str), Ends)]) -> BaseParts {
+        let pass = assemble_pass(
             Vec::new(),
             &BTreeMap::new(),
             Plan::Snapshot,
             &Patches::new(),
             Reuse::default(),
-        )
-        .0;
+        );
+        let mut e = BaseParts::of(pass.0).0;
         for ((d, p), ends) in links {
             e.links
                 .insert(end(d, p), ends.iter().map(|(a, b)| end(a, b)).collect());
@@ -4152,7 +4167,7 @@ mod layer_tests {
         e
     }
 
-    fn down(e: &Estate, layer: &str) -> BTreeMap<String, BTreeSet<String>> {
+    fn down(e: &BaseParts, layer: &str) -> BTreeMap<String, BTreeSet<String>> {
         layer_downs(
             e,
             &[Layer::link_down(layer).unwrap()],
@@ -4322,7 +4337,7 @@ mod layer_tests {
         let mut build = BgpBuild {
             input: Default::default(),
             igp: BTreeMap::from([(("r1".into(), "default".into()), IgpTable::default())]),
-            result: Some(Ok(rsim_routing::bgp::BgpResult {
+            result: Some(std::sync::Arc::new(Ok(rsim_routing::bgp::BgpResult {
                 routes: BTreeMap::new(),
                 groups: vec![
                     rsim_routing::bgp::GroupResult {
@@ -4343,7 +4358,7 @@ mod layer_tests {
                 worst: rsim_routing::bgp::ConvergenceKind::Converged,
                 affected: BTreeSet::new(),
                 events: Vec::new(),
-            })),
+            }))),
             vrfs: BTreeMap::from([("r1".into(), BTreeMap::from([("default".into(), vrf_bgp)]))]),
             gaps: BTreeMap::new(),
             notes: BTreeMap::new(),

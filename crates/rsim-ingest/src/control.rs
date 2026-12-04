@@ -180,7 +180,7 @@ pub fn kind_name(k: rsim_routing::bgp::ConvergenceKind) -> &'static str {
 /// The convergence of a BGP calculation: its worst result, then each group
 /// with a result other than convergence with no note.
 pub fn convergence(build: &BgpBuild) -> Vec<Convergence> {
-    let r = match &build.result {
+    let r = match build.result.as_deref() {
         Some(Ok(r)) => r,
         Some(Err(e)) => {
             return vec![Convergence {

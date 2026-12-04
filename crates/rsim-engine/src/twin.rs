@@ -7,8 +7,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    ContextAttr, DdError, DeviceId, EndpointId, FunctionId, InterfaceId, NetFunction, Prefix,
-    PrefixTable, Reason, ReasonCode, SetArena, SetBase, SourceSpan, TriePrefixTable,
+    ContextAttr, DdError, Dependency, DeviceId, EndpointId, FunctionId, InterfaceId, NetFunction,
+    Prefix, PrefixTable, Reason, ReasonCode, SetArena, SetBase, SourceSpan, TriePrefixTable,
 };
 
 use crate::answer::{Ingress, IngressBasis};
@@ -192,10 +192,15 @@ impl TwinBuilder {
         Self::default()
     }
 
-    /// Shares the functions of another twin: a function that the builder
-    /// gets after this call, and that has the identifier and the content
-    /// of a function of `functions`, gives place to that function.
+    /// Shares the functions of another twin: a function of the builder
+    /// that has the identifier and the content of a function of
+    /// `functions` gives place to that function.
     pub fn share(&mut self, functions: Arc<Functions>) -> &mut Self {
+        for f in &mut self.functions {
+            if let Some(old) = functions.get(f.id()).filter(|old| old.same(f.as_ref())) {
+                *f = old.clone();
+            }
+        }
         self.shared = Some(functions);
         self
     }
@@ -594,6 +599,21 @@ impl Twin {
 
     pub fn functions(&self) -> impl Iterator<Item = &Arc<dyn NetFunction>> {
         self.functions.values()
+    }
+
+    /// The functions that declare each dependency in `reads`, in order. A
+    /// function that declares no dependency is in no list.
+    pub fn readers(&self) -> BTreeMap<Dependency, Vec<FunctionId>> {
+        let mut out: BTreeMap<Dependency, Vec<FunctionId>> = BTreeMap::new();
+        for (id, f) in self.functions.iter() {
+            for d in f.reads() {
+                let list = out.entry(d).or_default();
+                if list.last() != Some(id) {
+                    list.push(id.clone());
+                }
+            }
+        }
+        out
     }
 
     /// The functions of the twin, for [`TwinBuilder::share`].

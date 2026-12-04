@@ -946,7 +946,7 @@ fn a_scenario_calculation_takes_the_collected_selection_only_with_the_input_of_t
     };
     let parts = |e: &Estate| {
         let b = e.bgp_routing.as_ref().expect("a BGP calculation");
-        let r = b.result.as_ref().expect("a result").as_ref().expect("ok");
+        let r = b.result.as_deref().expect("a result").as_ref().expect("ok");
         let parts: Vec<_> = r.groups.iter().flat_map(|g| g.parts.clone()).collect();
         parts
     };

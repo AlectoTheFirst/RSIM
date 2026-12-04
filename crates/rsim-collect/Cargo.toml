@@ -61,6 +61,11 @@ required-features = ["vyos", "unifi", "nxos", "iosxr", "iosxe", "velocloud"]
 name = "cycle"
 harness = false
 
+[[bench]]
+name = "delta"
+harness = false
+required-features = ["nxos", "iosxe", "iosxr"]
+
 [lints]
 workspace = true
 

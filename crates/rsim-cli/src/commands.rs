@@ -133,6 +133,27 @@ pub fn load_layered(topology: &str, layers: &LayerOptions) -> Result<Loaded, Que
     load_scenario(data, &r.name, &r.base, &r.plan)
 }
 
+/// The twin of [`load_layered`], built on `base`, the twin of
+/// [`load_base`] for the same arguments: each function that the layers do
+/// not change is the function of `base`. It writes nothing.
+pub fn load_layered_on(
+    topology: &str,
+    layers: &LayerOptions,
+    base: &Loaded,
+) -> Result<Loaded, QueryError> {
+    let Some(data) = topology.strip_prefix(STORE_PREFIX) else {
+        return load_layered(topology, layers);
+    };
+    match (&layers.scenario, &layers.scenarios) {
+        (Some(name), Some(folder)) if layers.down.is_empty() => {
+            let r = crate::scenarios::Scenarios::open(folder, Some(data))?.head(name)?;
+            load_on(base, data, &r.plan.layers, Some((&r.name, &r.plan)))
+        }
+        (None, _) => load_on(base, data, &self::layers(&layers.down)?, None),
+        _ => load_layered(topology, layers),
+    }
+}
+
 /// The twin that the layers of `layers` change: the twin of `topology`
 /// with no layer, or the snapshot of the base of the named scenario. It
 /// writes nothing.
