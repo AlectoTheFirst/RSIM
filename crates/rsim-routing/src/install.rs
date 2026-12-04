@@ -14,7 +14,7 @@ use rsim_functions::{Fib, Route, RouteKind, RouteNextHop, RouteProtocol};
 /// `gateways` holds the next hops with no interface. The install stage
 /// resolves each of them over the routes that it installs, and adds the
 /// resolved next hops to the next hops of `route`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub prefix: Prefix,
     pub distance: u8,

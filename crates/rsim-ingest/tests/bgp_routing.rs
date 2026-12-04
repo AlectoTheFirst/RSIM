@@ -934,6 +934,36 @@ fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
     );
 }
 
+#[test]
+fn a_scenario_calculation_takes_the_collected_selection_only_with_the_input_of_the_base() {
+    let selection = |e: &Estate| {
+        let b = e.bgp_routing.as_ref().expect("a BGP calculation");
+        b.input.observed.clone()
+    };
+    let parts = |e: &Estate| {
+        let b = e.bgp_routing.as_ref().expect("a BGP calculation");
+        let r = b.result.as_ref().expect("a result").as_ref().expect("ok");
+        let parts: Vec<_> = r.groups.iter().flat_map(|g| g.parts.clone()).collect();
+        parts
+    };
+    let base = assemble(inputs());
+    assert!(!selection(&base).is_empty());
+    // An ACL that matches no packet of a session changes no input of BGP.
+    let same = merged_x1(
+        "ipv4 access-list NO-SSH\n 10 deny tcp any any eq 22\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-SSH ingress\n",
+    );
+    assert_eq!(selection(&same), selection(&base));
+    assert_eq!(parts(&same), parts(&base));
+    // The pass of a scenario keeps no read.
+    assert!(same.bgp_routing.as_ref().unwrap().reads.is_empty());
+    // A session that a layer takes down is not in the sessions of the input.
+    let down = scenario(&["session-down bgp x1 default 192.0.2.2"]);
+    assert!(selection(&down).is_empty());
+    // A link that a layer takes down changes the IGP tables.
+    let link = scenario(&["link-down x1:TenGigE0/0/0/1"]);
+    assert!(selection(&link).is_empty());
+}
+
 fn snippet(device: &str, text: &str) -> Layer {
     Layer::Source(SourcePatch::MergeSnippet {
         device: device.into(),
