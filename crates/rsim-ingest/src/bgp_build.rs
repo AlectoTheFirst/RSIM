@@ -71,7 +71,7 @@ pub const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
 /// with an unknown candidate of each BGP prefix of the VRF at the lowest BGP
 /// distance of the platform, the metric of each computed OSPF route, and
 /// the reason why the OSPF of a family is not computed in full.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct IgpTable {
     /// The candidates other than BGP.
     pub cands: Vec<Candidate>,
@@ -346,6 +346,9 @@ pub struct BgpBuild {
     /// The layers of a scenario that the calculation refuses, each with the
     /// reason.
     pub refused: Vec<(usize, String)>,
+    /// What each calculation of the pass reads, in the order of the
+    /// calculations. Only the base pass of a scenario holds it.
+    pub reads: Vec<Read>,
 }
 
 /// A layer that takes a BGP session down or up.
@@ -372,11 +375,37 @@ pub struct RouteEdit {
     pub span: SourceSpan,
 }
 
+/// What one BGP calculation reads other than the collected selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Read {
+    /// The input with no collected selection.
+    pub input: BgpInput,
+    pub igp: BTreeMap<(String, String), IgpTable>,
+}
+
+impl BgpBuild {
+    /// What the calculation reads other than the collected selection.
+    pub fn read(&self) -> Read {
+        Read {
+            input: BgpInput {
+                processes: self.input.processes.clone(),
+                sessions: self.input.sessions.clone(),
+                seeds: self.input.seeds.clone(),
+                igp_routes: self.input.igp_routes.clone(),
+                observed: Vec::new(),
+            },
+            igp: self.igp.clone(),
+        }
+    }
+}
+
 /// The input of the BGP calculation of a scenario.
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario<'a> {
     /// The calculation of the base.
     pub base: Option<&'a BgpBuild>,
+    /// The position of the calculation in the pass, from 0.
+    pub call: usize,
     /// The addresses of the interfaces of each device that the scenario
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
@@ -1532,7 +1561,7 @@ pub fn build(
     // received and accepted tables that mark a path best, and the next hops
     // of the collected BGP route.
     let mut observed: BTreeMap<(String, String, Prefix), Observed> = BTreeMap::new();
-    for (d, x) in devices.iter().filter(|_| scenario.is_none()) {
+    for (d, x) in devices {
         for t in x.tables.iter().filter(|t| {
             t.complete()
                 && matches!(
@@ -1553,13 +1582,28 @@ pub fn build(
         }
     }
     let observed = observed.into_values().collect();
-    let input = BgpInput {
+    let mut input = BgpInput {
         processes,
         sessions: sessions.into_iter().collect(),
         seeds,
         igp_routes,
         observed,
     };
+    // A calculation of a scenario takes the collected selection only when
+    // it reads what the calculation of the base at the same position reads.
+    if let Some(sc) = scenario {
+        let base = sc.base.and_then(|b| b.reads.get(sc.call));
+        let same = base.is_some_and(|r| {
+            r.input.processes == input.processes
+                && r.input.sessions == input.sessions
+                && r.input.seeds == input.seeds
+                && r.input.igp_routes == input.igp_routes
+                && r.igp == igp
+        });
+        if !same {
+            input.observed.clear();
+        }
+    }
     let result = (!input.processes.is_empty()).then(|| {
         rsim_routing::bgp::compute(&input, &Igp { tables: &igp }).map_err(|e| e.to_string())
     });
@@ -1787,6 +1831,7 @@ pub fn build(
         notes,
         installed,
         refused,
+        reads: Vec::new(),
     }
 }
 
