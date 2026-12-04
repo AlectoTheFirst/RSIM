@@ -3133,7 +3133,7 @@ fn assemble_pass(
     let mut calls = BgpCalls {
         scenario,
         keep: matches!(plan, Plan::Base),
-        results: reuse.keep,
+        results: matches!(plan, Plan::Base),
         reads: Vec::new(),
         held: reuse.bgp,
         call: 0,

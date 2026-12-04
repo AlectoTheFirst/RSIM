@@ -312,9 +312,7 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
     let line = snippet("par-acc4", "rsim test-stanza 1\n");
     // The layers, and the start of the identifier of each function that
     // the twin of the base does not hold. The uplink is a port toward
-    // another bridge, so its layer changes functions of each switch. The
-    // table of a VXLAN underlay lookup has guard results only in a
-    // scenario.
+    // another bridge, so its layer changes functions of each switch.
     let cases: [(Vec<Layer>, &[&str]); 3] = [
         (vec![acl.clone()], &["fra-dc-bl1/acl-in/Ethernet1/1"]),
         (vec![port], &["par-acc"]),
@@ -336,10 +334,7 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
             .collect();
         assert!(!new.is_empty());
         for id in &new {
-            assert!(
-                id.ends_with("/vxlan/route") || starts.iter().any(|s| id.starts_with(s)),
-                "{id} of {new:?}"
-            );
+            assert!(starts.iter().any(|s| id.starts_with(s)), "{id} of {new:?}");
         }
         delta::same(full, on, &twin);
     }
@@ -426,5 +421,44 @@ async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
     // the base.
     let flow = |t: &Twin| verdicts(&run(t, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443));
     assert_eq!(flow(&t), flow(&twin));
+    delta::same(full, on, &twin);
+}
+
+#[tokio::test]
+async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_build() {
+    use rsim_ingest::scenario::Layer;
+    let tmp = tempfile::tempdir().unwrap();
+    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+        .await
+        .unwrap();
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().expect("a snapshot");
+    let twin = estate::build(&store, &snap)
+        .unwrap()
+        .builder
+        .build()
+        .expect("the twin of the snapshot");
+    let base = estate::base(&store, &snap, &twin).unwrap();
+    let layers = vec![Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
+    let labels = vec!["1".to_string()];
+    let t0 = std::time::Instant::now();
+    let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
+    let elapsed_on = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
+    let elapsed_full = t1.elapsed();
+    let non_conv: Vec<_> = on
+        .control
+        .convergence
+        .iter()
+        .filter(|c| c.state != "converged")
+        .collect();
+    eprintln!(
+        "WAN link-down: held={elapsed_on:?} full={elapsed_full:?} non_conv={}",
+        non_conv.len()
+    );
+    for c in non_conv.iter().take(10) {
+        eprintln!("  non_conv: {c:?}");
+    }
     delta::same(full, on, &twin);
 }

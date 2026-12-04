@@ -344,12 +344,7 @@ fn a_full_mesh_picks_the_exit_with_the_lower_igp_cost() {
     let r = lab.run();
     assert_eq!(
         r.groups[0].convergence,
-        Convergence::Converged {
-            note: Some(Note {
-                text: NOT_CHECKED,
-                wheel: Vec::new(),
-            })
-        }
+        Convergence::Converged { note: None }
     );
     let b = best(&r, "r1", P).unwrap();
     assert_eq!(b.best.next_hop, Some(ip("192.0.2.2")));

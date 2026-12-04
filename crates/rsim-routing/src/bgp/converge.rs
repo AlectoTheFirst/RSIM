@@ -18,10 +18,10 @@
 //!    variables over the dependencies of their candidates, and it applies to
 //!    a component when no candidate is unknown and no pair of candidates
 //!    of a variable from 2 sources is decided by the MED with no
-//!    always-compare-med, by the IGP cost, or by a tie that the collected
+//!    always-compare-med, or by a tie that the collected
 //!    next hops do not decide. A pair that
-//!    the cluster list, the originator ID or the neighbour address decides
-//!    has a strict order, also at a route reflector. The greedy
+//!    the IGP cost, the cluster list, the originator ID or the neighbour
+//!    address decides has a strict order, also at a route reflector. The greedy
 //!    construction of Griffin, Shepherd and Wilfong then fixes a variable
 //!    when its selection from the fixed variables does not change by any
 //!    possible candidate from a variable that is not fixed. A fixed point
@@ -843,11 +843,11 @@ fn domains(g: &Group<'_, '_>, readers: &[Vec<usize>]) -> Vec<BTreeSet<BestPath>>
 /// `Ok` if the uniqueness check applies to the variables `part` of the
 /// group with the domains `dom`: no possible candidate is unknown, and each
 /// pair of possible candidates from different sources has a best path that
-/// no IGP cost decides, and no MED with no always-compare-med unless each
-/// possible candidate of the variable has the same neighbour AS. A tie that
-/// the observed next hops decide applies. 2 candidates from one source never
-/// compete, because a source sends 1 path at a time. `Err` holds the first
-/// variable and pair where the check does not apply.
+/// no MED with no always-compare-med decides unless each possible candidate
+/// of the variable has the same neighbour AS. A tie that the observed next
+/// hops decide applies. 2 candidates from one source never compete, because
+/// a source sends 1 path at a time. `Err` holds the first variable and pair
+/// where the check does not apply.
 fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Result<(), String> {
     let none = vec![None; g.vars.len()];
     for &v in part {
@@ -881,7 +881,6 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
                 let what = match decide(&pair, &p.options, Some(&profile)) {
                     Decision::Tie { .. } if g.observed_between(v, a, b) => continue,
                     Decision::Best { step, .. } => match step {
-                        Some(DecisionStep::IgpCost) => "the igp cost decides",
                         Some(DecisionStep::Med) if !p.options.always_compare_med && !one_as => {
                             "the med decides and the candidates have more than 1 neighbour as"
                         }
@@ -2112,10 +2111,28 @@ fn run_group(
     )
 }
 
+/// A previous BGP calculation whose unchanged prefix groups can be reused.
+pub struct BaseBgp<'a> {
+    pub input: &'a BgpInput,
+    pub igp: &'a dyn IgpView,
+    pub result: &'a BgpResult,
+}
+
 /// The BGP calculation: the selection of each route at each process, with
 /// the convergence result of each prefix group.
 pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputError> {
     compute_with_limit(input, igp, SEARCH_STEP_LIMIT)
+}
+
+/// [`compute`] reusing each prefix group whose participating processes,
+/// sessions, leaks, originations, seeds, redistributed routes and resolved
+/// candidate domains are equal to those of `base`.
+pub fn compute_on(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    base: &BaseBgp<'_>,
+) -> Result<BgpResult, InputError> {
+    compute_with_limit_on(input, igp, SEARCH_STEP_LIMIT, Some(base))
 }
 
 /// Collects all prefix lists and inline prefix sets across all processes in
@@ -2368,20 +2385,244 @@ fn remap_group(
     (res, routes, events)
 }
 
+/// True if prefix group `keys` has the exact same active variable domains,
+/// participating processes, links, leaks, originations, seeds, redistributed
+/// routes and aggregate dependencies in `net` as in `base_net`.
+fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_>) -> bool {
+    let g = Group::new(net, keys);
+    let bg = Group::new(base_net, keys);
+    let dom = domains(&g, &readers_graph(&g));
+    let base_dom = domains(&bg, &readers_graph(&bg));
+
+    fn var_id<'a>(n: &Net<'a>, grp: &Group<'_, 'a>, v: usize) -> (&'a str, &'a str, RouteKey) {
+        let (pi, k) = grp.vars[v];
+        let p = n.procs[pi];
+        (p.device.as_str(), p.vrf.as_str(), k)
+    }
+    let active: BTreeMap<(&str, &str, RouteKey), usize> = (0..g.vars.len())
+        .filter(|&v| dom[v].len() > 1)
+        .map(|v| (var_id(net, &g, v), v))
+        .collect();
+    let base_active: BTreeMap<(&str, &str, RouteKey), usize> = (0..bg.vars.len())
+        .filter(|&v| base_dom[v].len() > 1)
+        .map(|v| (var_id(base_net, &bg, v), v))
+        .collect();
+    if active.len() != base_active.len() {
+        return false;
+    }
+    for (k, &v) in &active {
+        let Some(&bv) = base_active.get(k) else {
+            return false;
+        };
+        if dom[v] != base_dom[bv] {
+            return false;
+        }
+        let (pi, _) = g.vars[v];
+        let (bpi, _) = bg.vars[bv];
+        if net.procs[pi] != base_net.procs[bpi]
+            || g.network[v] != bg.network[bv]
+            || g.redistributed[v] != bg.redistributed[bv]
+            || g.seeds[v] != bg.seeds[bv]
+            || g.has_aggregate[v] != bg.has_aggregate[bv]
+        {
+            return false;
+        }
+        fn inlinks<'a>(
+            n: &Net<'a>,
+            grp: &Group<'_, 'a>,
+            d: &[BTreeSet<BestPath>],
+            idx: usize,
+        ) -> Vec<((&'a str, &'a str, RouteKey), IpAddr, IpAddr)> {
+            let mut list: Vec<_> = grp.inlinks[idx]
+                .iter()
+                .filter(|&&(_, w)| d[w].len() > 1)
+                .map(|&(l, w)| {
+                    (
+                        var_id(n, grp, w),
+                        n.links[l].from_neighbor,
+                        n.links[l].to_neighbor,
+                    )
+                })
+                .collect();
+            list.sort_unstable();
+            list
+        }
+        if inlinks(net, &g, &dom, v) != inlinks(base_net, &bg, &base_dom, bv) {
+            return false;
+        }
+        fn inleaks<'a>(
+            n: &Net<'a>,
+            grp: &Group<'_, 'a>,
+            d: &[BTreeSet<BestPath>],
+            idx: usize,
+        ) -> Vec<((&'a str, &'a str, RouteKey), super::leak::LeakKind)> {
+            let mut list: Vec<_> = grp.inleaks[idx]
+                .iter()
+                .filter(|&&(_, w)| d[w].len() > 1)
+                .map(|&(li, w)| (var_id(n, grp, w), n.leaks[li].kind))
+                .collect();
+            list.sort_unstable();
+            list
+        }
+        if inleaks(net, &g, &dom, v) != inleaks(base_net, &bg, &base_dom, bv) {
+            return false;
+        }
+        fn outlinks<'a>(
+            n: &Net<'a>,
+            grp: &Group<'_, 'a>,
+            idx: usize,
+        ) -> Vec<(&'a str, &'a str, IpAddr, IpAddr)> {
+            let mut list: Vec<_> = grp.outlinks[idx]
+                .iter()
+                .map(|&l| {
+                    let link = &n.links[l];
+                    let to = n.procs[link.to];
+                    (
+                        to.device.as_str(),
+                        to.vrf.as_str(),
+                        link.from_neighbor,
+                        link.to_neighbor,
+                    )
+                })
+                .collect();
+            list.sort_unstable();
+            list
+        }
+        if outlinks(net, &g, v) != outlinks(base_net, &bg, bv) {
+            return false;
+        }
+        fn active_refs<'a>(
+            n: &Net<'a>,
+            grp: &Group<'_, 'a>,
+            d: &[BTreeSet<BestPath>],
+            list: &[usize],
+        ) -> Vec<(&'a str, &'a str, RouteKey)> {
+            let mut refs: Vec<_> = list
+                .iter()
+                .filter(|&&w| d[w].len() > 1)
+                .map(|&w| var_id(n, grp, w))
+                .collect();
+            refs.sort_unstable();
+            refs
+        }
+        if active_refs(net, &g, &dom, &g.contributors[v])
+            != active_refs(base_net, &bg, &base_dom, &bg.contributors[bv])
+            || active_refs(net, &g, &dom, &g.suppressors[v])
+                != active_refs(base_net, &bg, &base_dom, &bg.suppressors[bv])
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn remap_events(events: &[Event], gi: usize) -> Vec<Event> {
+    events
+        .iter()
+        .map(|e| match e {
+            Event::Round { round, changed, .. } => Event::Round {
+                group: gi,
+                round: *round,
+                changed: changed.clone(),
+            },
+            Event::Search {
+                outcomes, result, ..
+            } => Event::Search {
+                group: gi,
+                outcomes: *outcomes,
+                result: *result,
+            },
+        })
+        .collect()
+}
+
 /// [`compute`] with `limit` steps for the search of each component.
 pub fn compute_with_limit(
     input: &BgpInput,
     igp: &dyn IgpView,
     limit: usize,
 ) -> Result<BgpResult, InputError> {
+    compute_with_limit_on(input, igp, limit, None)
+}
+
+fn compute_with_limit_on(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    limit: usize,
+    base: Option<&BaseBgp<'_>>,
+) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
     let total = groups_keys.len();
     let matchers = prefix_matchers(&net);
 
+    type Slot = Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)>;
+    let mut slots: Vec<Slot> = (0..total).map(|_| None).collect();
+
+    if let Some(b) = base
+        && let Ok(base_net) = Net::new(b.input, b.igp)
+    {
+        let base_by_keys: BTreeMap<&BTreeSet<RouteKey>, usize> = b
+            .result
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (&g.keys, i))
+            .collect();
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for (gi, keys) in groups_keys.iter().enumerate() {
+            if let Some(&bgi) = base_by_keys.get(keys) {
+                candidates.push((gi, bgi));
+            }
+        }
+        let mut reused_bgi: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (gi, bgi) in candidates {
+            if same_group_inputs(&net, &groups_keys[gi], &base_net) {
+                reused_bgi.entry(bgi).or_default().push(gi);
+            }
+        }
+        if !reused_bgi.is_empty() {
+            let mut key_to_bgi: BTreeMap<RouteKey, usize> = BTreeMap::new();
+            for &bgi in reused_bgi.keys() {
+                for &k in &b.result.groups[bgi].keys {
+                    key_to_bgi.insert(k, bgi);
+                }
+            }
+            let mut base_routes: BTreeMap<usize, BTreeMap<RouteAt, RouteState>> = BTreeMap::new();
+            for (at, state) in &b.result.routes {
+                if let Some(&bgi) = key_to_bgi.get(&at.key) {
+                    base_routes
+                        .entry(bgi)
+                        .or_default()
+                        .insert(at.clone(), state.clone());
+                }
+            }
+            let mut base_events: BTreeMap<usize, Vec<Event>> = BTreeMap::new();
+            for ev in &b.result.events {
+                let bgi = match ev {
+                    Event::Round { group, .. } | Event::Search { group, .. } => *group,
+                };
+                if reused_bgi.contains_key(&bgi) {
+                    base_events.entry(bgi).or_default().push(ev.clone());
+                }
+            }
+            for (bgi, gis) in reused_bgi {
+                let res = &b.result.groups[bgi];
+                let rs = base_routes.remove(&bgi).unwrap_or_default();
+                let evs = base_events.remove(&bgi).unwrap_or_default();
+                for gi in gis {
+                    slots[gi] = Some((res.clone(), rs.clone(), remap_events(&evs, gi)));
+                }
+            }
+        }
+    }
+
     let mut pec_map: BTreeMap<PecSig, Vec<(usize, Prefix)>> = BTreeMap::new();
     let mut work_units: Vec<Vec<(usize, Option<Prefix>)>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
+        if slots[gi].is_some() {
+            continue;
+        }
         match pec_signature(&net, keys, &matchers) {
             Some((prefix, sig)) => {
                 pec_map.entry(sig).or_default().push((gi, prefix));
@@ -2395,7 +2636,6 @@ pub fn compute_with_limit(
         work_units.push(members.into_iter().map(|(gi, p)| (gi, Some(p))).collect());
     }
 
-    type Slot = Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)>;
     let solve_unit = |unit: &[(usize, Option<Prefix>)]| -> Vec<(usize, Slot)> {
         let (rep_gi, _) = unit[0];
         let mut rep_events = Vec::new();
@@ -2426,7 +2666,6 @@ pub fn compute_with_limit(
         out
     };
 
-    let mut slots: Vec<Slot> = (0..total).map(|_| None).collect();
     let num_threads = if work_units.len() >= 4 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())

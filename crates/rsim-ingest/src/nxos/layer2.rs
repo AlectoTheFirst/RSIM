@@ -445,7 +445,7 @@ impl L<'_> {
         own.extend(foreign.iter().copied());
         // The function of a frame that the MAC lookup of the ports and the
         // SVIs does not find.
-        let has_mac = !plans.is_empty() || !svis.is_empty();
+        let has_mac = plans.values().any(|p| matches!(p, Plan::Exact { .. })) || !svis.is_empty();
         let miss = if st.no_mac_table && has_mac {
             self.mac_miss("flood")
         } else {

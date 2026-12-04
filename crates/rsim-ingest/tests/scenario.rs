@@ -962,7 +962,7 @@ fn switch(name: &str) -> Layer {
 }
 
 #[test]
-fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_build() {
+fn a_link_between_switch_ports_of_2_added_devices_joins_and_builds() {
     let e = build_layers(&[
         switch("s1"),
         switch("s2"),
@@ -972,12 +972,5 @@ fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_bu
     let end = |d: &str| (d.to_string(), "Ethernet1/1".to_string());
     assert_eq!(e.links.get(&end("s1")), Some(&vec![end("s2")]));
     assert_eq!(e.links.get(&end("s2")), Some(&vec![end("s1")]));
-    // The admin state of each port is not collected, so no port function
-    // sends a frame to the MAC lookup of the switch.
-    let errors = format!(
-        "{:?}",
-        e.builder.build().expect_err("the twin does not build")
-    );
-    assert!(errors.contains("s1/mac"), "{errors}");
-    assert!(errors.contains("BridgeDomain"), "{errors}");
+    let _twin = e.builder.build().expect("the twin builds");
 }
