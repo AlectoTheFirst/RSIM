@@ -312,7 +312,9 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
     let line = snippet("par-acc4", "rsim test-stanza 1\n");
     // The layers, and the start of the identifier of each function that
     // the twin of the base does not hold. The uplink is a port toward
-    // another bridge, so its layer changes functions of each switch.
+    // another bridge, so its layer changes functions of each switch. The
+    // table of a VXLAN underlay lookup has guard results only in a
+    // scenario.
     let cases: [(Vec<Layer>, &[&str]); 3] = [
         (vec![acl.clone()], &["fra-dc-bl1/acl-in/Ethernet1/1"]),
         (vec![port], &["par-acc"]),
@@ -334,7 +336,10 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
             .collect();
         assert!(!new.is_empty());
         for id in &new {
-            assert!(starts.iter().any(|s| id.starts_with(s)), "{id} of {new:?}");
+            assert!(
+                id.ends_with("/vxlan/route") || starts.iter().any(|s| id.starts_with(s)),
+                "{id} of {new:?}"
+            );
         }
         delta::same(full, on, &twin);
     }

@@ -141,11 +141,10 @@ pub fn set_passive(cfg: &mut RouterConfig, interface: &str, passive: bool) -> Op
 /// and the collected route of each prefix in `routes`. A snapshot pass
 /// marks the collected table `t` with the guard rows and adds the rows to
 /// `rows`. A base pass also adds the tables and the collected routes of the
-/// VRF to `tables`. A scenario pass marks `t` with the rows of the base
-/// if `flags` is true. It then replaces `t` with the table of [`forward`],
-/// or of [`fallback`] for a VRF with no tables in the base, if that table
-/// differs from `t` in a route or in a guard result.
-#[allow(clippy::too_many_arguments)]
+/// VRF to `tables`. A scenario pass marks `t` with the rows of the base.
+/// It then replaces `t` with the table of [`forward`], or of [`fallback`]
+/// for a VRF with no tables in the base, if that table differs from `t` in
+/// a route or in a guard result.
 pub(crate) fn finish(
     pass: &Pass,
     vrf: &str,
@@ -154,7 +153,6 @@ pub(crate) fn finish(
     computed: Fib,
     rows: &mut Vec<Row>,
     tables: &mut Vec<(String, BaseVrf)>,
-    flags: bool,
 ) {
     match pass {
         Pass::Snapshot | Pass::Base => {
@@ -176,9 +174,7 @@ pub(crate) fn finish(
         Pass::Scenario(s) => {
             let new = match s.base.get(vrf) {
                 Some(b) => {
-                    if flags {
-                        rsim_guard::mark(t, &b.rows);
-                    }
+                    rsim_guard::mark(t, &b.rows);
                     forward(t, b, &computed, &s.down, &s.spans)
                 }
                 None => fallback(t, &s.down, &s.spans),

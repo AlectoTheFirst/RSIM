@@ -61,8 +61,8 @@ pub struct Loaded {
     /// route calculation of a store twin.
     pub control: rsim_ingest::control::Control,
     /// The base of the scenarios of a store twin, built when a scenario is
-    /// first built on the twin. An error is the text of a store error.
-    pub scenario_base: std::sync::OnceLock<Result<rsim_ingest::estate::Base, String>>,
+    /// first built on the twin.
+    pub scenario_base: std::sync::Mutex<Option<std::sync::Arc<rsim_ingest::estate::Base>>>,
 }
 
 impl std::ops::Deref for Loaded {
@@ -351,14 +351,25 @@ pub fn load_on(
             format!("{} is not a snapshot of a store", base.identity.id),
         ));
     };
-    let held = base.scenario_base.get_or_init(|| {
-        rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
-            .map_err(|e| e.to_string())
-    });
-    let held = held.as_ref().map_err(|e| err(e.clone()))?;
+    let held = {
+        // A second caller waits here for the build of the base. A failed
+        // build leaves the slot empty.
+        let mut slot = base
+            .scenario_base
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.as_ref() {
+            Some(held) => held.clone(),
+            None => {
+                let built = rsim_ingest::estate::base(&source.store, &source.snapshot, &base.twin)
+                    .map_err(|e| err(e.to_string()))?;
+                slot.insert(std::sync::Arc::new(built)).clone()
+            }
+        }
+    };
     let labels = named.map(|(_, plan)| plan.labels.as_slice());
     let built = rsim_ingest::estate::build_scenario_on(
-        held,
+        &held,
         &base.twin,
         &source.store,
         &source.snapshot,

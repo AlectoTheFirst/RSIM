@@ -69,13 +69,23 @@ impl PartialEq for Fib {
     /// The equality of the routes and of their order of insertion. The
     /// summary is not compared.
     fn eq(&self, other: &Self) -> bool {
-        self.trie == other.trie
-            && self.entries == other.entries
-            && self.groups == other.groups
-            && self.group_ids == other.group_ids
-            && self.files == other.files
-            && self.file_ids == other.file_ids
-            && self.extra_spans == other.extra_spans
+        let Fib {
+            trie,
+            entries,
+            groups,
+            group_ids,
+            files,
+            file_ids,
+            extra_spans,
+            summary: _,
+        } = self;
+        *trie == other.trie
+            && *entries == other.entries
+            && *groups == other.groups
+            && *group_ids == other.group_ids
+            && *files == other.files
+            && *file_ids == other.file_ids
+            && *extra_spans == other.extra_spans
     }
 }
 

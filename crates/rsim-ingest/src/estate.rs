@@ -904,9 +904,17 @@ pub fn assemble_base(
         keep: true,
     };
     let (estate, _) = assemble_pass(inputs, sessions, Plan::Base, &Patches::new(), reuse);
+    let (parts, builder) = BaseParts::of(estate);
+    // The filter check of a build on the base takes `twin` as the twin of
+    // the base pass.
+    debug_assert!(
+        builder
+            .build()
+            .is_ok_and(|t| t.not_shared_with(twin).is_empty())
+    );
     Base {
         cycle: None,
-        parts: BaseParts::of(estate).0,
+        parts,
         facts: BTreeMap::new(),
     }
 }
