@@ -9,7 +9,7 @@ Section 13 of `../rsim-project/BUILD_BRIEF.md` gives the steps. `../rsim-project
 | 2: the packet sets | Complete |
 | 3: collection, the snapshot store, ingestion and the snapshot view | Complete |
 | 4: routing, convergence and the RIB guard | Complete |
-| 5: what-if | In progress |
+| 5: what-if | Complete, with the items of the list "Not built" |
 | 6 to 9 | Not started |
 
 ## Step 1b
@@ -63,10 +63,22 @@ Complete:
 - part W5: the build of a scenario on the held twin of its base in `rsim-api`, `rsim-mcp` and `rsim impact`, with the functions, the BGP results and the coverage results of the base, and the benchmark `cargo bench -p rsim-collect --bench delta`
 - part W6, the additive layers: the layer `link-add` between 2 ports that can end a link, and the layer `add-device` with the config of a new VyOS, NX-OS, IOS-XR or IOS-XE device and no collected state. An added device has no link to the twin: a routed port with no collected MAC ends no link, and the twin of a switch with no collected port state does not build.
 - part W6, the blast radius and the sweep: the packets of a set query whose result a scenario changes, with the changed paths and the regressions of the stateful symmetry (`rsim blast-radius`, the tool `blast_radius`), and the same difference for the failure of each link of a twin (`rsim sweep`, the tool `sweep`)
+- part W6, the semantic patch and the macros: the layer `ospf-cost` on an OSPF interface, the macro `drain-device` with the cost 65535 on each OSPF interface of a device and each of its BGP sessions down, and the macros `fail-selector devices` and `fail-selector links`
 
 A named scenario takes each layer. The unnamed scenario of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` takes only the layer `link-down`.
 
-Not started, of part W6: the semantic patches and the macros.
+Not built:
+
+- the macro `fail-site`, because the twin has no sites
+- the semantic patches of a function, which are the parameter edit, the splice and the bypass
+- a semantic patch of a BGP input or of a static route
+- a selector of sessions and a selector with a name pattern in `fail-selector`
+- the latency and the utilisation of the layer `link-override`, and the attributes of the layer `link-add`
+- the scope of a blast radius from the changed stanzas of a scenario, and its MTU and marking changes
+- the sweep of the device failures and the session failures, and a sweep against a claim or a suite
+- the REST routes of the blast radius and the sweep
+- the BGP calculation of only the changed components of a scenario with a changed routing input
+- the load of an older snapshot from the store for the base of a scenario
 
 ## Other parts
 

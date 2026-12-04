@@ -505,6 +505,53 @@ fn a_session_up_layer_to_a_peer_outside_the_twin_is_a_gap() {
 }
 
 #[test]
+fn a_drain_device_layer_takes_down_each_bgp_session_of_the_device_and_keeps_its_process() {
+    let s = scenario(&["drain-device x2"]);
+    let b = s.bgp_routing.as_ref().unwrap();
+    assert!(b.gaps.is_empty(), "{:?}", b.gaps);
+    let process = |d: &str| b.input.processes.iter().find(|p| p.device == d).unwrap();
+    let x2 = process("x2");
+    assert!(!x2.neighbors.is_empty());
+    assert!(x2.neighbors.values().all(|n| n.shutdown));
+    assert!(process("x1").neighbors[&ip("192.0.2.2")].shutdown);
+    assert!(!process("x1").neighbors[&ip("192.0.2.3")].shutdown);
+    // The cause of each session is its session-down layer.
+    let causes: Vec<&str> = b
+        .changed
+        .iter()
+        .filter(|c| c.end.device == "x2")
+        .map(|c| c.cause.as_str())
+        .collect();
+    assert_eq!(causes, ["session-down bgp x2 default 192.0.2.1"]);
+    // The network 192.0.2.64/27 of x2 is at no other device.
+    assert_eq!(installed(&s, "x2"), Vec::<String>::new());
+    for d in ["n1", "x1", "x3"] {
+        assert!(
+            !installed(&s, d).contains(&"192.0.2.64/27".to_string()),
+            "{d}"
+        );
+    }
+    // The drain of x1 takes down its 3 sessions, also the session to n1.
+    let s = scenario(&["drain-device x1"]);
+    let b = s.bgp_routing.as_ref().unwrap();
+    let x1 = b.input.processes.iter().find(|p| p.device == "x1").unwrap();
+    assert_eq!(x1.neighbors.len(), 3);
+    assert!(x1.neighbors.values().all(|n| n.shutdown));
+    // The macro reads the sessions of the base, so a scenario with a
+    // session-up layer has no drain.
+    let shut =
+        fixture("x1-config.txt").replace("  description x3\n", "  description x3\n  shutdown\n");
+    let err = scenario_of(
+        inputs_with(&fixture("n1-config.txt"), &shut),
+        &BTreeMap::new(),
+        &["session-up bgp x3 default 192.0.2.1", "drain-device x1"],
+    )
+    .err()
+    .expect("the macro is refused");
+    assert_eq!(err, "drain-device x1: the scenario has a session-up layer");
+}
+
+#[test]
 fn a_device_down_layer_takes_down_its_links_and_its_bgp_process() {
     let s = scenario(&["device-down x2"]);
     assert_eq!(sessions(&s), [pair("n1", "x1"), pair("x1", "x3")]);

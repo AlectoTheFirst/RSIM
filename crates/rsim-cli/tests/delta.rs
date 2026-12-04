@@ -94,6 +94,35 @@ fn a_scenario_on_a_held_twin_gives_the_bytes_of_the_full_build() {
 }
 
 #[test]
+fn a_cost_layer_and_a_macro_on_a_held_twin_give_the_bytes_of_the_full_build() {
+    let folder = store("delta-semantic");
+    let topology = format!("store:{folder}");
+    let base = commands::load_store_at(&folder, None, &[]).unwrap();
+    let layer = |text: &str| Layer::parse(text).unwrap();
+    let cost = layer("ospf-cost r1:Ethernet1/1 100");
+    // The layers of each case, and true if the path to the LAN of r2 goes
+    // through r3.
+    let cases = [
+        (vec![cost.clone()], true),
+        (vec![cost, layer("drain-device r3")], false),
+        (vec![layer("fail-selector links r1,r2")], true),
+        (vec![layer("fail-selector devices r2,r3")], false),
+    ];
+    assert!(!answers(&topology, &base)[0].contains("\"r3/"));
+    for (layers, through_r3) in cases {
+        let full = commands::load_store_at(&folder, None, &layers).unwrap();
+        let on = commands::load_on(&base, &folder, &layers, None).unwrap();
+        assert_eq!(on.identity.id, full.identity.id);
+        let after = answers(&topology, &on);
+        assert_eq!(after, answers(&topology, &full));
+        assert_eq!(after[0].contains("\"r3/"), through_r3, "{layers:?}");
+        let all = on.functions().count();
+        let new = on.twin.not_shared_with(&base.twin).len();
+        assert!(new < all, "{new} of {all} functions are not shared");
+    }
+}
+
+#[test]
 fn a_scenario_twin_is_no_base_of_a_scenario() {
     let folder = store("delta-base");
     let layers = [Layer::link_down("r1:Ethernet1/1").unwrap()];

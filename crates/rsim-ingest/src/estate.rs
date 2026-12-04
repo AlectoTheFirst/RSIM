@@ -21,7 +21,8 @@ use crate::route_tables::RouteTables;
 use crate::scenario::patch;
 use crate::scenario::preview::{self, ImpactDomain, ImpactTable, Preview, UnhandledLine};
 use crate::scenario::{
-    Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Pass, SourcePatch, StateOp, is_down,
+    Adjacency, BaseVrf, DeviceScenario, Layer, LinkAttribute, Macro, OSPF_COST_MAX, Pass,
+    SemanticPatch, SourcePatch, StateOp, is_down,
 };
 use crate::session_check::{Changed, FilterRules};
 use crate::source::SourceFile;
@@ -61,6 +62,9 @@ pub struct Estate {
     pub links: BTreeMap<(String, String), Vec<(String, String)>>,
     /// The OSPFv2 interfaces that are up and not passive.
     pub ospf_ports: Vec<crate::session_check::OspfPort>,
+    /// The OSPF interfaces of each version that are up and not passive, by
+    /// device and interface.
+    pub ospf_active: BTreeSet<(String, String)>,
     /// The VLANs of each switch port that is not an edge port, by device and
     /// port. `None` for a port whose VLANs are not known.
     pub bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
@@ -278,6 +282,16 @@ struct OspfEdit {
     check: bool,
 }
 
+/// A layer that sets the cost of the OSPF interfaces `end` of a device.
+struct CostEdit {
+    /// The position of the layer in the scenario, from 0.
+    index: usize,
+    /// The text of the layer.
+    layer: String,
+    end: (String, String),
+    cost: u32,
+}
+
 /// An OSPF process whose LSAs the filter check makes unknown.
 struct OspfGap {
     device: String,
@@ -298,6 +312,9 @@ struct ScenarioPlan {
     /// The devices that a layer takes down.
     off: BTreeSet<String>,
     ospf: Vec<OspfEdit>,
+    /// The cost layers in the order of the scenario. A later layer of an
+    /// interface replaces the cost of an earlier one.
+    costs: Vec<CostEdit>,
     ospf_gaps: Vec<OspfGap>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
     /// The VLANs whose spanning tree the layers change.
@@ -423,6 +440,24 @@ impl Plan {
                     let entry = seen.entry(end.clone()).or_insert(was);
                     *entry = *entry || was;
                 }
+            }
+        }
+    }
+
+    /// Sets the cost of the OSPF interfaces of the cost layers of a device.
+    /// `seen` gets each interface of a cost layer that the config has.
+    fn costs(
+        &self,
+        device: &str,
+        cfg: &mut rsim_routing::ospf::config::RouterConfig,
+        seen: &mut BTreeSet<(String, String)>,
+    ) {
+        let Plan::Scenario(sc) = self else {
+            return;
+        };
+        for edit in sc.costs.iter().filter(|e| e.end.0 == device) {
+            if crate::scenario::set_cost(cfg, &edit.end.1, edit.cost) {
+                seen.insert(edit.end.clone());
             }
         }
     }
@@ -907,6 +942,7 @@ pub struct Base {
 struct BaseParts {
     links: BTreeMap<(String, String), Vec<(String, String)>>,
     ospf_ports: Vec<crate::session_check::OspfPort>,
+    ospf_active: BTreeSet<(String, String)>,
     bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
     channels: BTreeMap<(String, String), String>,
     vendors: BTreeMap<String, String>,
@@ -924,6 +960,7 @@ impl BaseParts {
         let parts = BaseParts {
             links: e.links,
             ospf_ports: e.ospf_ports,
+            ospf_active: e.ospf_active,
             bridge_ports: e.bridge_ports,
             channels: e.channels,
             vendors: e.vendors,
@@ -1090,6 +1127,8 @@ fn assemble_layers(
         }
     };
     let base = parts;
+    let expanded = expand(layers, base, at)?;
+    let flat: Vec<(usize, &Layer)> = expanded.iter().map(|(n, l)| (*n, l.as_ref())).collect();
     let mut topo = Topology {
         vendors: base.vendors.clone(),
         links: base.links.clone(),
@@ -1300,7 +1339,7 @@ fn assemble_layers(
             span: spans[n].clone(),
         });
     }
-    let (downs, far) = layer_downs(&topo, layers, at)?;
+    let (downs, far) = layer_downs(&topo, &flat, at)?;
     at.set(None);
     for (device, ports) in &downs {
         for port in ports {
@@ -1316,7 +1355,7 @@ fn assemble_layers(
             }
         }
     }
-    for l in layers {
+    for (_, l) in &flat {
         if let Layer::State(StateOp::DeviceDown { device }) = l {
             for ((d, _), vlans) in &base.bridge_ports {
                 match vlans {
@@ -1327,12 +1366,11 @@ fn assemble_layers(
             }
         }
     }
-    let named = layers
+    let named = flat
         .iter()
-        .enumerate()
         .filter_map(|(n, l)| match l {
             Layer::State(StateOp::LinkDown { device, interface }) => {
-                Some(((device.clone(), interface.clone()), n))
+                Some(((device.clone(), interface.clone()), *n))
             }
             _ => None,
         })
@@ -1438,10 +1476,12 @@ fn assemble_layers(
         }
     }
     let mut overrides = crate::mtu::Mtus::new();
-    for (n, (l, span)) in layers.iter().zip(&spans).enumerate() {
+    for &(n, l) in &flat {
+        let span = &spans[n];
         at.set(Some(n));
         match l {
-            Layer::Source(_) => {}
+            // The expansion leaves no macro.
+            Layer::Source(_) | Layer::Macro(_) => {}
             Layer::State(StateOp::LinkDown { .. } | StateOp::LinkAdd { .. }) => {}
             Layer::State(StateOp::LinkOverride {
                 device,
@@ -1510,7 +1550,19 @@ fn assemble_layers(
                     span: span.clone(),
                 });
             }
-            Layer::Semantic(p) => match *p {},
+            Layer::Semantic(SemanticPatch::OspfCost {
+                device,
+                interface,
+                cost,
+            }) => {
+                vendor_of(&topo, l, device)?;
+                plan.costs.push(CostEdit {
+                    index: n,
+                    layer: l.summary(),
+                    end: (device.clone(), interface.clone()),
+                    cost: *cost,
+                });
+            }
         }
     }
     at.set(None);
@@ -1763,6 +1815,145 @@ fn ospf_ends(
     Ok([near, end.clone()])
 }
 
+/// The layers with each macro as its state layers and semantic layers on
+/// the base, each with the position of its layer in the scenario.
+///
+/// - `drain-device` gives the cost [`OSPF_COST_MAX`] on each OSPF interface
+///   of the device that is up and not passive in the base, and a
+///   session-down layer for each BGP neighbour of the device that is not
+///   shut down in the base.
+/// - `fail-selector devices` gives a device-down layer for each device.
+/// - `fail-selector links` gives a link-down layer for each port of the
+///   first device with a far end on the second device.
+///
+/// A macro with a device that the base does not have, and a macro that
+/// gives no layer, are refused. `drain-device` is refused for a device with
+/// a source layer in the scenario and in a scenario with a session-up
+/// layer, and `fail-selector links` for 2 devices that a link-add layer of
+/// the scenario joins.
+fn expand<'a>(
+    layers: &'a [Layer],
+    base: &BaseParts,
+    at: &std::cell::Cell<Option<usize>>,
+) -> Result<Vec<(usize, std::borrow::Cow<'a, Layer>)>, String> {
+    use std::borrow::Cow;
+    let mut out: Vec<(usize, Cow<Layer>)> = Vec::new();
+    for (n, l) in layers.iter().enumerate() {
+        let Layer::Macro(m) = l else {
+            out.push((n, Cow::Borrowed(l)));
+            continue;
+        };
+        at.set(Some(n));
+        let known = |d: &str| {
+            if base.vendors.contains_key(d) {
+                Ok(())
+            } else {
+                Err(format!("{l}: no device {d} in the base of the scenario"))
+            }
+        };
+        let mut add = |layer: Layer| out.push((n, Cow::Owned(layer)));
+        match m {
+            Macro::DrainDevice { device } => {
+                known(device)?;
+                let source = |x: &Layer| matches!(x, Layer::Source(p) if p.target().0 == device);
+                if layers.iter().any(source) {
+                    return Err(format!(
+                        "{l}: a source layer of the scenario changes the config of {device}"
+                    ));
+                }
+                let up = |x: &Layer| matches!(x, Layer::State(StateOp::SessionUp(_)));
+                if layers.iter().any(up) {
+                    return Err(format!("{l}: the scenario has a session-up layer"));
+                }
+                let Some(bgp) = &base.bgp else {
+                    return Err(format!("{l}: the base has no BGP calculation"));
+                };
+                let interfaces: Vec<&String> = base
+                    .ospf_active
+                    .iter()
+                    .filter(|(d, _)| d == device)
+                    .map(|(_, i)| i)
+                    .collect();
+                let neighbors: BTreeSet<(&String, IpAddr)> = bgp
+                    .input
+                    .processes
+                    .iter()
+                    .filter(|p| &p.device == device)
+                    .flat_map(|p| {
+                        let open = p.neighbors.iter().filter(|(_, n)| !n.shutdown);
+                        open.map(move |(a, _)| (&p.vrf, *a))
+                    })
+                    .collect();
+                if interfaces.is_empty() && neighbors.is_empty() {
+                    return Err(format!(
+                        "{l}: {device} has no OSPF interface and no BGP neighbour in the base"
+                    ));
+                }
+                for interface in interfaces {
+                    add(Layer::Semantic(SemanticPatch::OspfCost {
+                        device: device.clone(),
+                        interface: interface.clone(),
+                        cost: OSPF_COST_MAX,
+                    }));
+                }
+                for (vrf, neighbor) in neighbors {
+                    add(Layer::State(StateOp::SessionDown(Adjacency::Bgp {
+                        device: device.clone(),
+                        vrf: vrf.clone(),
+                        neighbor,
+                    })));
+                }
+            }
+            Macro::FailDevices { devices } => {
+                for device in devices {
+                    known(device)?;
+                    add(Layer::State(StateOp::DeviceDown {
+                        device: device.clone(),
+                    }));
+                }
+            }
+            Macro::FailLinks { a, b } => {
+                known(a)?;
+                known(b)?;
+                let joins = |x: &Layer| {
+                    let Layer::State(StateOp::LinkAdd {
+                        device, far_device, ..
+                    }) = x
+                    else {
+                        return false;
+                    };
+                    (device == a && far_device == b) || (device == b && far_device == a)
+                };
+                if layers.iter().any(joins) {
+                    return Err(format!(
+                        "{l}: a link-add layer of the scenario joins {a} and {b}"
+                    ));
+                }
+                let mut ports: BTreeSet<&String> = BTreeSet::new();
+                for (end, ends) in &base.links {
+                    if &end.0 == a && ends.iter().any(|e| &e.0 == b) {
+                        ports.insert(&end.1);
+                    }
+                    if &end.0 == b {
+                        ports.extend(ends.iter().filter(|e| &e.0 == a).map(|e| &e.1));
+                    }
+                }
+                if ports.is_empty() {
+                    return Err(format!("{l}: no link between {a} and {b} in the base"));
+                }
+                for interface in ports {
+                    add(Layer::State(StateOp::LinkDown {
+                        device: a.clone(),
+                        interface: interface.clone(),
+                    }));
+                }
+            }
+        }
+    }
+    at.set(None);
+    Ok(out)
+}
+
 /// The down interfaces of each device of the layers: the interface of a
 /// link-down layer, and the far end of each link of the interface in the
 /// base, with the links that name the interface as their far end. A
@@ -1775,7 +1966,7 @@ fn ospf_ends(
 #[allow(clippy::type_complexity)]
 fn layer_downs(
     base: &Topology,
-    layers: &[Layer],
+    layers: &[(usize, &Layer)],
     at: &std::cell::Cell<Option<usize>>,
 ) -> Result<
     (
@@ -1792,7 +1983,7 @@ fn layer_downs(
         far
     };
     let mut named: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for (n, l) in layers.iter().enumerate() {
+    for &(n, l) in layers {
         at.set(Some(n));
         match l {
             Layer::State(StateOp::LinkDown { device, interface }) => {
@@ -1862,6 +2053,7 @@ fn assemble_pass(
     // The ends of the OSPF adjacency layers that a config has, with true
     // for an interface that was passive.
     let mut ospf_seen: BTreeMap<(String, String), bool> = BTreeMap::new();
+    let mut cost_seen: BTreeSet<(String, String)> = BTreeSet::new();
     // The OSPF databases of each IOS-XR and IOS-XE device, for its final
     // lowering.
     let mut ios_ospf: BTreeMap<String, crate::ospf::DeviceOspf> = BTreeMap::new();
@@ -1884,6 +2076,7 @@ fn assemble_pass(
         guard: BTreeMap::new(),
         ospf_guard: BTreeMap::new(),
         ospf_ports: Vec::new(),
+        ospf_active: BTreeSet::new(),
         bridge_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
         links: BTreeMap::new(),
@@ -1986,6 +2179,7 @@ fn assemble_pass(
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
                 plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
+                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
                 let ifaces: Vec<ospf_inputs::Iface> = cfg
                     .interfaces
                     .iter()
@@ -2088,6 +2282,7 @@ fn assemble_pass(
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
                 plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
+                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -2175,6 +2370,7 @@ fn assemble_pass(
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
                 plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
+                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -2263,6 +2459,7 @@ fn assemble_pass(
                     crate::scenario::down_ospf(&mut ospf_cfg, down);
                 }
                 plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
+                plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -2355,6 +2552,15 @@ fn assemble_pass(
                 ));
             }
         }
+        for edit in sc.costs.iter().filter(|e| !cost_seen.contains(&e.end)) {
+            missing.push((
+                Some(edit.index),
+                format!(
+                    "{}: no OSPF interface {} in the config of {}",
+                    edit.layer, edit.end.1, edit.end.0
+                ),
+            ));
+        }
     }
 
     // The OSPF databases of the twin from the router configs. The collected
@@ -2376,6 +2582,10 @@ fn assemble_pass(
     {
         use rsim_routing::ospf::Version;
         for (d, input) in &ospf_in {
+            let interfaces = input.config.processes.iter().flat_map(|p| &p.interfaces);
+            for i in interfaces.filter(|i| i.up && !i.passive) {
+                e.ospf_active.insert((d.clone(), i.name.clone()));
+            }
             for p in input
                 .config
                 .processes
@@ -4324,7 +4534,7 @@ mod layer_tests {
     fn down(e: &Topology, layer: &str) -> BTreeMap<String, BTreeSet<String>> {
         layer_downs(
             e,
-            &[Layer::link_down(layer).unwrap()],
+            &[(0, &Layer::link_down(layer).unwrap())],
             &std::cell::Cell::new(None),
         )
         .unwrap()
@@ -4364,7 +4574,7 @@ mod layer_tests {
         );
         let (_, far) = layer_downs(
             &e,
-            &[Layer::link_down("r1:eth1.10").unwrap()],
+            &[(0, &Layer::link_down("r1:eth1.10").unwrap())],
             &std::cell::Cell::new(None),
         )
         .unwrap();
@@ -4374,6 +4584,7 @@ mod layer_tests {
             Layer::link_down("r1:eth1.10").unwrap(),
             Layer::link_down("r2:eth3.10").unwrap(),
         ];
+        let both: Vec<(usize, &Layer)> = both.iter().enumerate().collect();
         let (downs, far) = layer_downs(&e, &both, &std::cell::Cell::new(None)).unwrap();
         assert_eq!(downs, set(&[("r1", &["eth1.10"]), ("r2", &["eth3.10"])]));
         assert!(far.values().all(BTreeSet::is_empty), "{far:?}");

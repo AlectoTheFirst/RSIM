@@ -25,6 +25,16 @@ pub enum EditIn {
         /// Layer text, for example link-down core1:eth1
         text: String,
     },
+    /// Semantic layer
+    Semantic {
+        /// Layer text, for example ospf-cost core1:eth1 100
+        text: String,
+    },
+    /// Macro
+    Macro {
+        /// Layer text, for example drain-device core1
+        text: String,
+    },
     /// Section replacement
     ReplaceSection {
         device: String,
@@ -385,6 +395,11 @@ mod tests {
                 text: "hostname r4\n".into()
             }
         );
+        for kind in ["semantic", "macro"] {
+            let e: EditIn =
+                serde_json::from_value(serde_json::json!({"kind": kind, "text": "a"})).unwrap();
+            assert_eq!(serde_json::to_value(&e).unwrap()["kind"], kind);
+        }
         assert!(serde_json::from_str::<EditIn>(r#"{"kind":"state","text":"a","more":1}"#).is_err());
     }
 

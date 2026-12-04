@@ -525,6 +525,74 @@ fn the_scenario_commands_write_a_scenario_file_and_the_queries_run_on_it() {
 
 #[test]
 #[allow(clippy::disallowed_methods)]
+fn a_scenario_takes_a_cost_edit_and_a_macro_by_their_texts() {
+    let topology = store("rsim-cli-macro-data");
+    let data = folder(&topology);
+    let scenarios = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-macro-scenarios");
+    let _ = std::fs::remove_dir_all(&scenarios);
+    assert!(
+        named(&scenarios, data, &["create", "drain"])
+            .status
+            .success()
+    );
+    let cost = "ospf-cost r1:Ethernet1/1 100";
+    let o = named(&scenarios, data, &["add-layer", "drain", "--edit", cost]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let folder_text = scenarios.display().to_string();
+    let run = || {
+        let mut a: Vec<String> = vec!["path".into(), topology.clone()];
+        a.extend(query("203.0.113.74"));
+        a.extend(["--no-reply", "--format", "json", "--scenario", "drain"].map(String::from));
+        a.extend(["--scenarios".to_string(), folder_text.clone()]);
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        json_of(&rsim(&args))
+    };
+    assert_eq!(devices(&run()), ["r1", "r3", "r2"]);
+    let o = named(
+        &scenarios,
+        data,
+        &["add-layer", "drain", "--edit", "drain-device r3"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let v = json_of(&o);
+    assert_eq!(v["layers"][0]["edits"], serde_json::json!([cost]));
+    assert_eq!(
+        v["layers"][1]["edits"],
+        serde_json::json!(["drain-device r3"])
+    );
+    let twin = v["twin"]["id"].as_str().unwrap().to_string();
+    let answer = run();
+    assert_eq!(answer["twin"]["id"], twin.as_str());
+    assert_eq!(devices(&answer), ["r1", "r2"]);
+    // The scenario file has the text of the macro and the kind of each
+    // edit.
+    let file = std::fs::read_to_string(scenarios.join("drain.json")).unwrap();
+    let file: Value = serde_json::from_str(&file).unwrap();
+    let file = file.to_string();
+    assert!(file.contains(r#""kind":"macro""#), "{file}");
+    assert!(file.contains(r#""kind":"semantic""#), "{file}");
+    assert!(!file.contains("65535"), "{file}");
+
+    // A text with the kind of another plane, a macro on a device that the
+    // base does not have, and the macro of a site are refused.
+    let state = serde_json::json!({"kind": "state", "text": "drain-device r3"}).to_string();
+    for (edit, text) in [
+        (state.as_str(), "is an edit of the kind macro"),
+        (
+            "drain-device r9",
+            "no device r9 in the base of the scenario",
+        ),
+        ("fail-site fra", "the twin has no sites"),
+    ] {
+        let o = named(&scenarios, data, &["add-layer", "drain", "--edit", edit]);
+        assert!(!o.status.success(), "{edit}");
+        let detail = json_of(&o)["error"]["detail"].to_string();
+        assert!(detail.contains(text), "{edit}: {detail}");
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
 fn a_scenario_with_an_added_device_has_its_preview_its_twin_and_its_impact() {
     let topology = store("rsim-cli-add-device-data");
     let data = folder(&topology);
