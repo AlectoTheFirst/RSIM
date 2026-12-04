@@ -1,11 +1,9 @@
 name: Image
 
 # Pushes the images rsim and rsim-collect to the GitHub Container Registry,
-# tagged with the commit, only for a run by hand or a version tag.
+# tagged with the commit, on a manual run. Release tags run release.yml.
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
 
 permissions:
   contents: read

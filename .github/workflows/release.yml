@@ -1,0 +1,194 @@
+name: Release
+
+# Validates a v* tag, pushes the container images tagged with the commit and
+# the release tag, packages the Helm chart, and creates the GitHub Release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tag and manifest versions
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Tag $TAG does not match vX.Y.Z or vX.Y.Z-prerelease" >&2
+            exit 1
+          fi
+          version="${TAG#v}"
+          python3 - "$version" <<'PY'
+          import re
+          import sys
+          import tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo_version = tomllib.load(f)["workspace"]["package"]["version"]
+
+          chart_text = open("deploy/helm/rsim/Chart.yaml", encoding="utf-8").read()
+
+          def chart_field(name: str) -> str:
+              m = re.search(rf"^{name}:\s*['\"]?([^'\"\s#]+)['\"]?\s*$", chart_text, re.MULTILINE)
+              if not m:
+                  raise SystemExit(f"Missing {name} in deploy/helm/rsim/Chart.yaml")
+              return m.group(1)
+
+          chart_version = chart_field("version")
+          chart_app_version = chart_field("appVersion")
+
+          errors = []
+          if cargo_version != expected:
+              errors.append(f"Cargo.toml version is {cargo_version}, expected {expected}")
+          if chart_version != expected:
+              errors.append(f"Chart.yaml version is {chart_version}, expected {expected}")
+          if chart_app_version != expected:
+              errors.append(f"Chart.yaml appVersion is {chart_app_version}, expected {expected}")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          PY
+          prerelease=false
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+      - name: Lint and render the chart
+        run: |
+          set -euo pipefail
+          chart=deploy/helm/rsim
+          for instance in rsim rsim-dev rsim-demo; do
+            helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"
+            helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" > /dev/null
+          done
+
+  images:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      rsim_digest: ${{ steps.push.outputs.rsim_digest }}
+      rsim_collect_digest: ${{ steps.push.outputs.rsim_collect_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push the images
+        id: push
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "| Image | Tags | Digest |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for target in rsim rsim-collect; do
+            sha_ref="ghcr.io/$owner/$target:$GITHUB_SHA"
+            tag_ref="ghcr.io/$owner/$target:$TAG"
+            docker buildx build -f Containerfile --target "$target" --platform linux/amd64 \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --push -t "$sha_ref" -t "$tag_ref" .
+            digest=$(docker buildx imagetools inspect "$tag_ref" --format '{{.Manifest.Digest}}')
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Unexpected digest for $tag_ref: $digest" >&2
+              exit 1
+            fi
+            key="${target//-/_}_digest"
+            echo "$key=$digest" >> "$GITHUB_OUTPUT"
+            echo "| $target | \`$tag_ref\`, \`$sha_ref\` | \`$digest\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Log out of the registry
+        if: always()
+        run: docker logout ghcr.io
+
+  publish:
+    needs: [verify, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package the Helm chart and compute checksums
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dist"
+          helm package deploy/helm/rsim --destination "$RUNNER_TEMP/dist"
+          archive="rsim-${VERSION}.tgz"
+          if [ ! -f "$RUNNER_TEMP/dist/$archive" ]; then
+            echo "Expected chart archive $archive was not created" >&2
+            exit 1
+          fi
+          (
+            cd "$RUNNER_TEMP/dist"
+            sha256sum "$archive" > SHA256SUMS
+          )
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          RSIM_DIGEST: ${{ needs.images.outputs.rsim_digest }}
+          RSIM_COLLECT_DIGEST: ${{ needs.images.outputs.rsim_collect_digest }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          archive="$RUNNER_TEMP/dist/rsim-${VERSION}.tgz"
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat <<EOF > "$notes"
+          ### Container images
+
+          | Image | Tag | Digest |
+          |---|---|---|
+          | \`rsim\` | \`ghcr.io/${owner}/rsim:${TAG}\` | \`${RSIM_DIGEST}\` |
+          | \`rsim-collect\` | \`ghcr.io/${owner}/rsim-collect:${TAG}\` | \`${RSIM_COLLECT_DIGEST}\` |
+
+          Each image is also tagged with the commit \`${GITHUB_SHA}\`.
+
+          ### Helm chart
+
+          The chart archive \`rsim-${VERSION}.tgz\` and \`SHA256SUMS\` are attached to this release.
+          EOF
+          args=(
+            "$TAG"
+            "$archive"
+            "$RUNNER_TEMP/dist/SHA256SUMS"
+            --title "$TAG"
+            --verify-tag
+            --notes "$(cat "$notes")"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"
