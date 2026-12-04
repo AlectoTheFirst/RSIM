@@ -494,13 +494,59 @@ fn classify(
     }
 }
 
-/// The state of the stateful symmetry of the rows of [`symmetry`]: `not
-/// delivered` with no row, else `reply fails`, `asymmetric`, `unknown` or
-/// `symmetric`, the first that a row has.
-pub fn symmetry_state(rows: &[Evidence]) -> &'static str {
-    let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
+/// True if a path of the answer is unknown.
+fn has_unknown(a: &Answer) -> bool {
+    a.summary
+        .iter()
+        .any(|p| part_kinds(&p.summary).contains(&VerdictKind::Unknown))
+}
+
+/// The detail of the stateful symmetry of an answer with no forward branch
+/// that delivers: the reason of its first unknown path, if it has one.
+fn no_delivery(a: &Answer) -> String {
+    if has_unknown(a) {
+        first_of(a, VerdictKind::Unknown).0
+    } else {
+        "no path of the request delivers".to_string()
+    }
+}
+
+/// The state of the stateful symmetry of an answer with the rows `rows` of
+/// [`symmetry`]. With no row, it is `unknown` if a path of the request is
+/// unknown, else `not delivered`. Else it is the state of [`rows_state`].
+pub fn symmetry_state(a: &Answer, rows: &[Evidence]) -> &'static str {
+    match rows_state(rows) {
+        Some(state) => state,
+        None if has_unknown(a) => "unknown",
+        None => "not delivered",
+    }
+}
+
+/// The detail of the state of [`symmetry_state`]: the detail of the first
+/// row that is not confirmed, or of the answer with no row.
+pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
     if rows.is_empty() {
-        "not delivered"
+        return no_delivery(a);
+    }
+    let state = rows_state(rows);
+    let reason = match state {
+        Some("reply fails") => "reply_fails",
+        Some("asymmetric") => "asymmetric",
+        Some("unknown") => "unknown",
+        _ => return String::new(),
+    };
+    rows.iter()
+        .find(|e| e.reason == reason)
+        .map(|e| e.detail.clone())
+        .unwrap_or_default()
+}
+
+/// The state of the rows of [`symmetry`]: `reply fails`, `asymmetric`,
+/// `unknown` or `symmetric`, the first that a row has. `None` with no row.
+fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
+    let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
+    Some(if rows.is_empty() {
+        return None;
     } else if has("reply_fails") {
         "reply fails"
     } else if has("asymmetric") {
@@ -509,7 +555,7 @@ pub fn symmetry_state(rows: &[Evidence]) -> &'static str {
         "unknown"
     } else {
         "symmetric"
-    }
+    })
 }
 
 /// Sets the result of each row of `bgp-peers-up` whose session has a state
@@ -521,12 +567,7 @@ fn layer_sessions(control: &rsim_ingest::control::Control, evidence: &mut [Evide
         .sessions
         .iter()
         .filter(|s| s.layer)
-        .map(|s| {
-            (
-                format!("{} vrf {} neighbour {}", s.device, s.vrf, s.peer),
-                s,
-            )
-        })
+        .map(|s| (neighbour_subject(&s.device, &s.vrf, &s.peer), s))
         .collect();
     for e in evidence {
         let Some(s) = by_subject.get(&e.subject) else {
@@ -577,8 +618,13 @@ impl LeftOut {
     }
 }
 
+/// The subject of the row of a BGP neighbour.
+fn neighbour_subject(device: &str, vrf: &str, peer: &dyn std::fmt::Display) -> String {
+    format!("{device} vrf {vrf} neighbour {peer}")
+}
+
 fn bgp_subject(f: &BgpPeerFact) -> String {
-    format!("{} vrf {} neighbour {}", f.device, f.vrf, f.peer)
+    neighbour_subject(&f.device, &f.vrf, &f.peer)
 }
 
 /// The spans of a fact, of its route lookup and of its session rows, each
@@ -1125,6 +1171,9 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
         "stateful-symmetry" => {
             if let Some(a) = &answer {
                 evidence = symmetry(a);
+                if evidence.is_empty() {
+                    detail = no_delivery(a);
+                }
             }
         }
         "path-mtu" => {
@@ -1228,14 +1277,17 @@ mod tests {
         let unknown = row(ClaimResult::Unknown, "unknown");
         let other = row(ClaimResult::Refuted, "asymmetric");
         let fails = row(ClaimResult::Refuted, "reply_fails");
-        assert_eq!(symmetry_state(&[]), "not delivered");
-        assert_eq!(symmetry_state(&[ok.clone()]), "symmetric");
-        assert_eq!(symmetry_state(&[ok.clone(), unknown.clone()]), "unknown");
+        assert_eq!(rows_state(&[]), None);
+        assert_eq!(rows_state(&[ok.clone()]), Some("symmetric"));
+        assert_eq!(rows_state(&[ok.clone(), unknown.clone()]), Some("unknown"));
         assert_eq!(
-            symmetry_state(&[ok.clone(), unknown.clone(), other.clone()]),
-            "asymmetric"
+            rows_state(&[ok.clone(), unknown.clone(), other.clone()]),
+            Some("asymmetric")
         );
-        assert_eq!(symmetry_state(&[ok, unknown, other, fails]), "reply fails");
+        assert_eq!(
+            rows_state(&[ok, unknown, other, fails]),
+            Some("reply fails")
+        );
     }
 
     #[test]
@@ -1274,7 +1326,7 @@ mod tests {
             ..Control::default()
         };
         let row = |peer: &str, result| Evidence {
-            subject: format!("r1 vrf default neighbour {peer}"),
+            subject: neighbour_subject("r1", "default", &peer),
             result,
             expected: Some(json!("Established")),
             observed: Some(json!("collected")),

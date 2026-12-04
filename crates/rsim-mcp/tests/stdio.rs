@@ -337,7 +337,8 @@ fn check_tools_list(r: &Value) {
             "search",
             "list_claims",
             "run_claim",
-            "get_topology"
+            "get_topology",
+            "impact_report"
         ]
     );
     for t in tools {
@@ -918,7 +919,7 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
         let t = tools.iter().find(|t| t["name"] == name);
         t.unwrap_or_else(|| panic!("no tool {name}"))["annotations"]["readOnlyHint"].clone()
     };
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     for name in ["list_scenarios", "get_scenario", "path_query"] {
         assert_eq!(hint(name), true, "{name}");
     }

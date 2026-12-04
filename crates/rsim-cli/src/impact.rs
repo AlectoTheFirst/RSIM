@@ -179,6 +179,33 @@ fn lookups(t: &Loaded) -> BTreeMap<String, (Option<String>, &RouteLookup)> {
     out
 }
 
+/// The devices with a function or an attachment that only one of the 2
+/// twins has.
+fn changed_devices(t: &Loaded, against: &Loaded, out: &mut BTreeSet<String>) {
+    let functions = |t: &Loaded| -> BTreeSet<(String, String)> {
+        t.functions()
+            .filter_map(|f| Some((f.device()?.to_string(), f.id().to_string())))
+            .collect()
+    };
+    let attachments = |t: &Loaded| -> BTreeSet<(String, String)> {
+        t.attachments()
+            .iter()
+            .map(|a| {
+                (
+                    a.device.to_string(),
+                    format!("{} {} {}", a.interface, a.address, a.host),
+                )
+            })
+            .collect()
+    };
+    for (now, was) in [
+        (functions(t), functions(against)),
+        (attachments(t), attachments(against)),
+    ] {
+        out.extend(now.symmetric_difference(&was).map(|(d, _)| d.clone()));
+    }
+}
+
 /// The devices of a twin with a function that has a span of a layer.
 fn layer_devices(t: &Loaded, out: &mut BTreeSet<String>) {
     for f in t.functions() {
@@ -429,42 +456,38 @@ pub fn report(
         }
     }
 
-    // The suites and the stateful symmetry of the flows of their assertions.
+    // The suites, and the stateful symmetry of each flow of their
+    // assertions, once for each query.
+    let mut flows: BTreeSet<String> = BTreeSet::new();
     for s in suites {
         let before = crate::suites::claims(topology, against, s)?;
         let after = crate::suites::claims(topology, t, s)?;
         for (a, (b, c)) in s.assertions.iter().zip(before.iter().zip(&after)) {
-            if let Some(q) = &a.query {
-                let rows = |twin: &Loaded| -> Result<Vec<Evidence>, QueryError> {
+            if let Some(q) = &a.query
+                && flows.insert(serde_json::Value::Object(q.clone()).to_string())
+            {
+                let state = |twin: &Loaded| -> Result<(&'static str, String), QueryError> {
                     let mut q = q.clone();
                     q.insert("topology".into(), json!(topology));
                     let input = crate::args::query(&q, &[])?;
-                    Ok(crate::claims::symmetry(&commands::run(&input, twin)?))
+                    let answer = commands::run(&input, twin)?;
+                    let rows = crate::claims::symmetry(&answer);
+                    Ok((
+                        crate::claims::symmetry_state(&answer, &rows),
+                        crate::claims::symmetry_detail(&answer, &rows),
+                    ))
                 };
-                let (rb, ra) = (rows(against)?, rows(t)?);
-                let (sb, sa) = (
-                    crate::claims::symmetry_state(&rb),
-                    crate::claims::symmetry_state(&ra),
-                );
+                let ((sb, _), (sa, detail)) = (state(against)?, state(t)?);
                 if sb != sa {
-                    let unknown = sa == "unknown";
-                    let detail = first_detail(
-                        &ra,
-                        if unknown {
-                            ClaimResult::Unknown
-                        } else {
-                            ClaimResult::Refuted
-                        },
-                    );
                     let change = SymmetryChange {
                         suite: s.name.clone(),
                         assertion: a.name.clone(),
                         before: sb.to_string(),
                         after: sa.to_string(),
-                        regression: sb == "symmetric",
+                        regression: sb == "symmetric" && matches!(sa, "reply fails" | "asymmetric"),
                         detail: detail.clone(),
                     };
-                    if unknown {
+                    if sa == "unknown" {
                         groups.text(None, &detail).symmetry.push(change);
                     } else {
                         out.confirmed.symmetry.push(change);
@@ -502,6 +525,7 @@ pub fn report(
     // The unchanged scope.
     layer_devices(t, &mut touched);
     layer_devices(against, &mut touched);
+    changed_devices(t, against, &mut touched);
     let devices: BTreeSet<String> = t
         .devices()
         .into_iter()
@@ -513,7 +537,9 @@ pub fn report(
         "bgp sessions",
         "ospf adjacencies",
         "unhandled config lines",
+        "function identifiers",
         "layer spans of the functions",
+        "attachments",
     ]
     .map(String::from)
     .to_vec();
@@ -533,7 +559,13 @@ pub fn report(
 /// claim with no such row.
 fn unknown_detail(c: &ClaimOut) -> String {
     let d = first_detail(&c.evidence, ClaimResult::Unknown);
-    if d.is_empty() { c.detail.clone() } else { d }
+    if !d.is_empty() {
+        d
+    } else if !c.detail.is_empty() {
+        c.detail.clone()
+    } else {
+        "no evidence row".to_string()
+    }
 }
 
 /// The result of the suites of a report for a gate: `Fail` if an assertion
@@ -550,4 +582,191 @@ pub fn gate(o: &ImpactOut) -> SuiteResult {
             .filter(|c| c.before == SuiteResult::Pass)
             .map(|c| c.after),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rsim_contract::twin::TwinJson;
+    use rsim_ingest::control::{Adjacency, Control, Convergence, Session, SessionState};
+
+    use super::*;
+
+    fn loaded(control: Control) -> Loaded {
+        Loaded {
+            twin: rsim_topologies::builtin("ecmp").unwrap(),
+            identity: TwinJson::builtin("ecmp").unwrap(),
+            coverage: BTreeMap::new(),
+            bgp: BTreeMap::new(),
+            facts: BTreeMap::new(),
+            seen: Vec::new(),
+            fabric: BTreeMap::new(),
+            mtu: BTreeMap::new(),
+            guard: BTreeMap::new(),
+            ospf_guard: BTreeMap::new(),
+            guests: Vec::new(),
+            tables: Default::default(),
+            source: None,
+            previews: Vec::new(),
+            control,
+        }
+    }
+
+    #[test]
+    fn the_reason_of_an_unknown_result_gives_its_cause() {
+        let of = |code, text: &str| cause_of(code, text).map(|c| c.cause);
+        assert_eq!(of(None, "route table guard mismatch"), Some("U15"));
+        assert_eq!(
+            of(None, "bgp route not computed: no bgp process of the vrf"),
+            Some("U16")
+        );
+        assert_eq!(of(None, "path attributes not collected"), Some("U17"));
+        assert_eq!(of(None, "routing not recomputed"), Some("W0"));
+        assert_eq!(
+            of(
+                None,
+                "Ethernet1/2: spanning tree state not known after link down in VLAN 10"
+            ),
+            Some("S4")
+        );
+        assert_eq!(
+            of(Some(ReasonCode::UnhandledStanza), "rsim test-line 1"),
+            Some("unhandled-stanza")
+        );
+        for text in [
+            "convergence not determined: the search ends at the limit",
+            "multiple stable outcomes",
+            "no convergence",
+        ] {
+            assert_eq!(of(None, text), Some("convergence"), "{text}");
+        }
+        assert_eq!(
+            of(Some(ReasonCode::NoLink), "no link on interface eth0"),
+            None
+        );
+        // Each cause of the list has a reason and the data that it needs.
+        for c in CAUSES {
+            assert!(!c.reason.is_empty() && !c.needs.is_empty(), "{}", c.cause);
+        }
+    }
+
+    #[test]
+    fn a_changed_session_and_a_changed_convergence_go_to_the_bucket_of_their_state() {
+        let session = |peer: &str, state, cause: &str| Session {
+            device: "r1".into(),
+            vrf: "default".into(),
+            peer: peer.parse().unwrap(),
+            far: Some("r2".into()),
+            state,
+            cause: cause.into(),
+            layer: state != SessionState::Up,
+        };
+        let adjacency = Adjacency {
+            device: "r3".into(),
+            vrf: "default".into(),
+            process: "1".into(),
+            interface: "eth0".into(),
+            neighbor: "192.0.2.9".into(),
+            state: "FULL".into(),
+        };
+        let row = |scope: &str, state: &str, detail: &str| Convergence {
+            scope: scope.into(),
+            state: state.into(),
+            detail: detail.into(),
+        };
+        let against = loaded(Control {
+            sessions: vec![
+                session("192.0.2.1", SessionState::Up, ""),
+                session("192.0.2.2", SessionState::Up, ""),
+                session("192.0.2.3", SessionState::Up, ""),
+            ],
+            adjacencies: vec![adjacency],
+            convergence: vec![
+                row("bgp", "converged", ""),
+                row("bgp group of 198.51.100.0/24", "converged", "converged"),
+            ],
+        });
+        let limit = "unknown: convergence not determined: the search ends at the limit";
+        let t = loaded(Control {
+            sessions: vec![
+                session("192.0.2.1", SessionState::Down, "interface down"),
+                session(
+                    "192.0.2.2",
+                    SessionState::Unknown,
+                    "session transport not known: no route",
+                ),
+                session("192.0.2.3", SessionState::Up, ""),
+            ],
+            adjacencies: Vec::new(),
+            convergence: vec![
+                row("bgp", "unknown", ""),
+                row("bgp group of 198.51.100.0/24", "unknown", limit),
+                row("bgp group of 203.0.113.0/24", "converged", "converged"),
+            ],
+        });
+        let o = report("ecmp", &t, &against, &[], None).unwrap();
+        assert_eq!(o.confirmed.routes_total, 0);
+        let sessions: Vec<(&str, &str, RowChange, Option<&str>)> = o
+            .confirmed
+            .sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.protocol.as_str(),
+                    s.peer.as_str(),
+                    s.change,
+                    s.after.as_ref().map(|a| a.state.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sessions,
+            [
+                ("bgp", "192.0.2.1", RowChange::Changed, Some("down")),
+                ("ospf", "192.0.2.9", RowChange::Removed, None)
+            ]
+        );
+        assert_eq!(
+            o.confirmed.sessions[0].after.as_ref().unwrap().cause,
+            "interface down"
+        );
+        let added: Vec<(&str, RowChange)> = o
+            .confirmed
+            .convergence
+            .iter()
+            .map(|c| (c.scope.as_str(), c.change))
+            .collect();
+        assert_eq!(added, [("bgp group of 203.0.113.0/24", RowChange::Added)]);
+
+        let causes: Vec<&str> = o.uncertain.iter().map(|u| u.cause.as_str()).collect();
+        assert_eq!(causes, ["convergence", "session"]);
+        let c = &o.uncertain[0].convergence;
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            (
+                c[1].before.as_deref(),
+                c[1].after.as_deref(),
+                c[1].detail.as_str()
+            ),
+            (Some("converged"), Some("unknown"), limit)
+        );
+        let s = &o.uncertain[1].sessions;
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].peer, "192.0.2.2");
+        assert_eq!(
+            s[0].after.as_ref().unwrap().cause,
+            "session transport not known: no route"
+        );
+        // The devices of the changed sessions are not in the unchanged scope.
+        assert!(!o.unchanged.devices.iter().any(|d| d == "r1" || d == "r3"));
+        assert!(!o.unchanged.devices.is_empty());
+        // A report of a twin against itself has no change.
+        let same = report("ecmp", &t, &t, &[], None).unwrap();
+        assert!(same.confirmed.sessions.is_empty() && same.uncertain.is_empty());
+        assert_eq!(same.unchanged.devices.len(), t.devices().len());
+        // A limit above the most is refused.
+        let e = report("ecmp", &t, &against, &[], Some(ROUTE_LIMIT_MAX + 1)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidQuery);
+    }
 }

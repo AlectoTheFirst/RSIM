@@ -855,7 +855,7 @@ fn impact_text(o: &ImpactOut) -> String {
         symmetry(&mut t, &u.symmetry);
     }
     t.push_str(&format!(
-        "unchanged: {} devices, {} VRFs of the other devices\n",
+        "unchanged devices: {}\nunchanged VRFs of the devices with a difference: {}\n",
         o.unchanged.devices.len(),
         o.unchanged.vrfs.len()
     ));

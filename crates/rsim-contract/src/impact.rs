@@ -109,13 +109,13 @@ pub struct AssertionChange {
 pub struct SymmetryChange {
     /// Suite name
     pub suite: String,
-    /// Assertion name
+    /// First assertion with the query of the flow
     pub assertion: String,
     /// State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown
     pub before: String,
     /// State of the twin
     pub after: String,
-    /// True for a flow that was symmetric and is not
+    /// True for a symmetric flow whose reply fails or is asymmetric in the twin
     pub regression: bool,
     pub detail: String,
 }
@@ -181,7 +181,7 @@ pub struct Unchanged {
     pub compared: Vec<String>,
     /// Devices with no difference in the compared data
     pub devices: Vec<String>,
-    /// VRFs with an equal forwarding table on the other devices
+    /// VRFs with an equal forwarding table on the devices with a difference
     pub vrfs: Vec<VrfRef>,
 }
 
