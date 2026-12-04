@@ -100,7 +100,7 @@ struct JwtHeader {
 #[derive(Debug)]
 enum JwtError {
     UnknownKid,
-    Invalid(String),
+    Invalid,
 }
 
 fn now_unix_secs() -> i64 {
@@ -452,7 +452,7 @@ pub(crate) fn callback(
                 Err(_) => return Ok(redirect_error("auth_failed")),
             }
         }
-        Err(JwtError::Invalid(_)) => return Ok(redirect_error("auth_failed")),
+        Err(JwtError::Invalid) => return Ok(redirect_error("auth_failed")),
     };
 
     let Some(subject) = claims
@@ -507,18 +507,17 @@ fn verify_jwt(
     let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(JwtError::Invalid("malformed JWT".into()));
+        return Err(JwtError::Invalid);
     };
     let header_bytes = URL_SAFE_NO_PAD
         .decode(header_b64)
-        .map_err(|_| JwtError::Invalid("invalid JWT header encoding".into()))?;
-    let header: JwtHeader = serde_json::from_slice(&header_bytes)
-        .map_err(|_| JwtError::Invalid("invalid JWT header JSON".into()))?;
+        .map_err(|_| JwtError::Invalid)?;
+    let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|_| JwtError::Invalid)?;
 
     let expected_kty = match header.alg.as_str() {
         "RS256" | "RS384" | "RS512" => "RSA",
         "ES256" | "ES384" => "EC",
-        _ => return Err(JwtError::Invalid("unsupported JWT algorithm".into())),
+        _ => return Err(JwtError::Invalid),
     };
 
     let candidates: Vec<&Jwk> = jwks
@@ -538,38 +537,36 @@ fn verify_jwt(
         return Err(if header.kid.is_some() {
             JwtError::UnknownKid
         } else {
-            JwtError::Invalid("no matching JWK".into())
+            JwtError::Invalid
         });
     }
 
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
-        .map_err(|_| JwtError::Invalid("invalid JWT signature encoding".into()))?;
+        .map_err(|_| JwtError::Invalid)?;
     let signing_input = format!("{header_b64}.{payload_b64}");
 
     let verified = candidates
         .iter()
         .any(|jwk| verify_jwk_signature(&header.alg, jwk, signing_input.as_bytes(), &sig_bytes));
     if !verified {
-        return Err(JwtError::Invalid(
-            "JWT signature verification failed".into(),
-        ));
+        return Err(JwtError::Invalid);
     }
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
-        .map_err(|_| JwtError::Invalid("invalid JWT payload encoding".into()))?;
-    let Value::Object(claims) = serde_json::from_slice::<Value>(&payload_bytes)
-        .map_err(|_| JwtError::Invalid("invalid JWT payload JSON".into()))?
+        .map_err(|_| JwtError::Invalid)?;
+    let Value::Object(claims) =
+        serde_json::from_slice::<Value>(&payload_bytes).map_err(|_| JwtError::Invalid)?
     else {
-        return Err(JwtError::Invalid("JWT payload is not an object".into()));
+        return Err(JwtError::Invalid);
     };
 
     let Some(iss) = claims.get("iss").and_then(Value::as_str) else {
-        return Err(JwtError::Invalid("missing iss claim".into()));
+        return Err(JwtError::Invalid);
     };
     if iss.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
-        return Err(JwtError::Invalid("issuer mismatch".into()));
+        return Err(JwtError::Invalid);
     }
 
     let aud_ok = match claims.get("aud") {
@@ -590,26 +587,26 @@ fn verify_jwt(
         _ => false,
     };
     if !aud_ok {
-        return Err(JwtError::Invalid("audience mismatch".into()));
+        return Err(JwtError::Invalid);
     }
 
     let Some(exp) = claims.get("exp").and_then(Value::as_i64) else {
-        return Err(JwtError::Invalid("missing exp claim".into()));
+        return Err(JwtError::Invalid);
     };
     if now_secs > exp + CLOCK_SKEW_SECS {
-        return Err(JwtError::Invalid("token expired".into()));
+        return Err(JwtError::Invalid);
     }
     if let Some(nbf) = claims.get("nbf").and_then(Value::as_i64)
         && now_secs + CLOCK_SKEW_SECS < nbf
     {
-        return Err(JwtError::Invalid("token not yet valid".into()));
+        return Err(JwtError::Invalid);
     }
 
     let Some(nonce) = claims.get("nonce").and_then(Value::as_str) else {
-        return Err(JwtError::Invalid("missing nonce claim".into()));
+        return Err(JwtError::Invalid);
     };
     if !eq_const_time(nonce, expected_nonce) {
-        return Err(JwtError::Invalid("nonce mismatch".into()));
+        return Err(JwtError::Invalid);
     }
 
     if claims
@@ -618,7 +615,7 @@ fn verify_jwt(
         .map(str::trim)
         .is_none_or(str::is_empty)
     {
-        return Err(JwtError::Invalid("missing sub claim".into()));
+        return Err(JwtError::Invalid);
     }
 
     Ok(claims)

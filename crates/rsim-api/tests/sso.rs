@@ -548,6 +548,7 @@ fn unpack_deflate_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_signed_saml_response(
     kp: &EcdsaKeyPair,
     assertion_id: &str,

@@ -742,7 +742,7 @@ fn pem_or_b64_to_der(text: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "invalid certificate base64".to_string())
 }
 
-fn der_read_tlv<'a>(input: &'a [u8]) -> Result<(u8, &'a [u8], &'a [u8]), String> {
+fn der_read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), String> {
     if input.len() < 2 {
         return Err("truncated DER TLV".into());
     }
