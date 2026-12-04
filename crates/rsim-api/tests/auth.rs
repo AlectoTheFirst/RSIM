@@ -563,7 +563,7 @@ fn custom_tier_table_allowlist_and_whatif_isolation_are_enforced() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines[0]["kind"], "table");
+    assert_eq!(lines[0]["kind"], "table_rows");
     assert_eq!(lines[1]["code"], "forbidden");
     assert_eq!(lines[2]["code"], "forbidden");
 
