@@ -1101,33 +1101,43 @@ mod tests {
 
     #[test]
     fn device_nodes_mark_edge_exits_and_layer3_routers() {
+        let role = |out: &rsim_contract::topology::TopologyOut, id: &str| {
+            let n = out.nodes.iter().find(|n| n.id == id).unwrap();
+            (n.edge, n.router)
+        };
+
+        let sdwan_twin = sdwan(rsim_topologies::SdwanOpts::default());
+        let sdwan_out =
+            super::topology("sdwan", &sdwan_twin, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(role(&sdwan_out, "hub1"), (Some(true), Some(true)));
+        assert_eq!(role(&sdwan_out, "branch1"), (None, Some(true)));
+
+        let l2 = loaded(
+            rsim_topologies::layer2_site()
+                .build()
+                .expect("the twin builds"),
+            "layer2",
+        );
+        let l2_out = super::topology("layer2", &l2, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(role(&l2_out, "r1"), (None, Some(true)));
+        assert_eq!(role(&l2_out, "sw1"), (None, None));
+        assert_eq!(role(&l2_out, "ap1"), (None, None));
+
         let profile = rsim_topologies::generic_router();
         let mut b = TwinBuilder::new();
-        b.add(rsim_functions::RouteLookup {
-            meta: Meta::new("edge1/route", "edge1", &profile),
-            tables: BTreeMap::new(),
-            fallback: None,
-            local: None,
-        });
         b.add(rsim_functions::Egress {
             meta: Meta::new("edge1/out/wan0", "edge1", &profile),
             interface: InterfaceId::new("wan0"),
-            mode: rsim_functions::EgressMode::Routed,
+            mode: rsim_functions::EgressMode::Transparent,
             link: None,
             rewrite: Default::default(),
             tag: Default::default(),
             exit: Some(rsim_functions::ExitMark::AccessLink),
         });
-        b.add(rsim_functions::RouteLookup {
-            meta: Meta::new("r1/route", "r1", &profile),
-            tables: BTreeMap::new(),
-            fallback: None,
-            local: None,
-        });
         b.add(rsim_functions::Egress {
             meta: Meta::new("r1/out/eth0", "r1", &profile),
             interface: InterfaceId::new("eth0"),
-            mode: rsim_functions::EgressMode::Routed,
+            mode: rsim_functions::EgressMode::Transparent,
             link: Some(rsim_functions::Link {
                 peer: Some("sw1/local".into()),
                 delay_ns: None,
@@ -1141,14 +1151,10 @@ mod tests {
         b.add(DeviceDelivery {
             meta: Meta::new("sw1/local", "sw1", &profile),
         });
-        let t = loaded(b.build().expect("the twin builds"), "roles");
-        let out = super::topology("roles", &t, &TopologyViewArgs::default()).unwrap();
-        let role = |id: &str| {
-            let n = out.nodes.iter().find(|n| n.id == id).unwrap();
-            (n.edge, n.router)
-        };
-        assert_eq!(role("edge1"), (Some(true), Some(true)));
-        assert_eq!(role("r1"), (None, Some(true)));
-        assert_eq!(role("sw1"), (None, None));
+        let exits = loaded(b.build().expect("the twin builds"), "exits");
+        let exits_out = super::topology("exits", &exits, &TopologyViewArgs::default()).unwrap();
+        assert_eq!(role(&exits_out, "edge1"), (Some(true), None));
+        assert_eq!(role(&exits_out, "r1"), (None, None));
+        assert_eq!(role(&exits_out, "sw1"), (None, None));
     }
 }
