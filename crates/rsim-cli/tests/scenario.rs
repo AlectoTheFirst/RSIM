@@ -522,3 +522,83 @@ fn the_scenario_commands_write_a_scenario_file_and_the_queries_run_on_it() {
     }
     assert_eq!(files(Path::new(data)), before);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_scenario_with_an_added_device_has_its_preview_its_twin_and_its_impact() {
+    let topology = store("rsim-cli-add-device-data");
+    let data = folder(&topology);
+    let scenarios =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-add-device-scenarios");
+    let _ = std::fs::remove_dir_all(&scenarios);
+    let o = named(&scenarios, data, &["create", "new-router"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let edit = serde_json::json!({
+        "kind": "add-device",
+        "device": "r4",
+        "vendor": "nxos",
+        "text": "hostname r4\ninterface Ethernet1/3\n  no switchport\n  ip address 203.0.113.193/26\n  no shutdown\n",
+    })
+    .to_string();
+    let o = named(
+        &scenarios,
+        data,
+        &["add-layer", "new-router", "--edit", edit.as_str()],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let v = json_of(&o);
+    let text = v["layers"][0]["edits"][0].as_str().unwrap();
+    assert!(text.starts_with("add-device r4/config "), "{text}");
+    // The output has the stanza keys of the preview and no other config
+    // line.
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("203.0.113.193"));
+    let preview = &v["previews"][0];
+    assert_eq!(preview["device"], "r4");
+    assert_eq!(
+        preview["stanzas_added"],
+        serde_json::json!([["hostname r4"], ["interface Ethernet1/3"]])
+    );
+    assert_eq!(preview["stanzas_modified"], serde_json::json!([]));
+    assert_eq!(preview["stanzas_removed"], serde_json::json!([]));
+
+    // A path query that enters the new device.
+    let folder_text = scenarios.display().to_string();
+    let with = [
+        "--scenario",
+        "new-router",
+        "--scenarios",
+        folder_text.as_str(),
+    ];
+    let mut a = vec![
+        "path",
+        topology.as_str(),
+        "--ingress",
+        "r4/Ethernet1/3",
+        "--source.ip",
+        "203.0.113.202",
+        "--destination.ip",
+        "203.0.113.193",
+        "--network.transport",
+        "tcp",
+        "--destination.port",
+        "22",
+        "--no-reply",
+        "--format",
+        "json",
+    ];
+    a.extend(with);
+    let answer = json_of(&rsim(&a));
+    assert_eq!(answer["twin"]["id"], v["twin"]["id"]);
+    assert_eq!(devices(&answer), ["r4"]);
+    assert!(answer.to_string().contains("layer 1: add-device r4/config"));
+
+    // The impact against the base, which has no such device.
+    let mut a = vec!["impact", topology.as_str()];
+    a.extend(with);
+    a.extend(["--format", "json"]);
+    let o = rsim(&a);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    let impact = json_of(&o);
+    assert_eq!(impact["kind"], "impact");
+    assert_eq!(impact["twin"]["id"], v["twin"]["id"]);
+}

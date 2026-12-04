@@ -836,3 +836,36 @@ fn an_add_layer_with_an_end_or_a_device_that_the_twin_cannot_take_is_refused() {
         "merge-snippet r4/config: no device r4 in the twin"
     );
 }
+
+/// An added NX-OS switch with the trunk port `Ethernet1/1` and the access
+/// port `Ethernet1/2` of VLAN 10.
+fn switch(name: &str) -> Layer {
+    Layer::Source(SourcePatch::AddDevice {
+        device: name.into(),
+        vendor: "nxos".into(),
+        text: format!(
+            "hostname {name}\nvlan 10\ninterface Ethernet1/1\n  switchport\n  switchport mode trunk\ninterface Ethernet1/2\n  switchport\n  switchport access vlan 10\n"
+        ),
+    })
+}
+
+#[test]
+fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_build() {
+    let e = build_layers(&[
+        switch("s1"),
+        switch("s2"),
+        Layer::parse("link-add s1:Ethernet1/1 s2:Ethernet1/1").unwrap(),
+    ])
+    .expect("the scenario builds");
+    let end = |d: &str| (d.to_string(), "Ethernet1/1".to_string());
+    assert_eq!(e.links.get(&end("s1")), Some(&vec![end("s2")]));
+    assert_eq!(e.links.get(&end("s2")), Some(&vec![end("s1")]));
+    // The admin state of each port is not collected, so no port function
+    // sends a frame to the MAC lookup of the switch.
+    let errors = format!(
+        "{:?}",
+        e.builder.build().err().expect("the twin does not build")
+    );
+    assert!(errors.contains("s1/mac"), "{errors}");
+    assert!(errors.contains("BridgeDomain"), "{errors}");
+}
