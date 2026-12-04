@@ -1,6 +1,6 @@
-//! The what-if layers. A layer is one edit in one of 3 planes: the source
-//! text of a device, the operational and external state of the twin, and
-//! the functions and routing inputs.
+//! The what-if layers. A layer is one edit in one of 3 planes, or a macro.
+//! The planes are the source text of a device, the operational and external
+//! state of the twin, and the routing inputs.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -17,6 +17,7 @@ pub enum Layer {
     Source(SourcePatch),
     State(StateOp),
     Semantic(SemanticPatch),
+    Macro(Macro),
 }
 
 /// An edit of the source text of a device.
@@ -213,9 +214,38 @@ pub struct RouteAttributes {
     pub communities: Option<BTreeSet<Community>>,
 }
 
-/// An edit of a function or of a routing input. It has no variant.
+/// An edit of an input of the routing calculation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SemanticPatch {}
+pub enum SemanticPatch {
+    /// The cost of each OSPF interface `interface` of a device, from 1 to
+    /// [`OSPF_COST_MAX`].
+    OspfCost {
+        device: String,
+        interface: String,
+        cost: u32,
+    },
+}
+
+/// The largest cost of an OSPF interface.
+pub const OSPF_COST_MAX: u32 = 65535;
+
+/// A layer that the build of a scenario expands, on the base of the
+/// scenario, into state layers and semantic layers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Macro {
+    /// The cost [`OSPF_COST_MAX`] on each OSPF interface of a device that
+    /// is up and not passive, and each BGP session of the device down. The
+    /// links of the device stay up.
+    DrainDevice { device: String },
+    /// Each device of the set down.
+    FailDevices { devices: BTreeSet<String> },
+    /// Each link between 2 devices down. `a` is before `b` in the order of
+    /// the names.
+    FailLinks { a: String, b: String },
+}
+
+/// The words of the first position of a layer text.
+const WORDS: &str = "link-down, link-add, device-down, session-down, session-up, external-route, link-override, ha-active, ospf-cost, drain-device or fail-selector";
 
 /// True if `s` cannot be a word of a layer text.
 fn bad(s: &str) -> bool {
@@ -439,6 +469,47 @@ impl Layer {
         }
         let op = match words.as_slice() {
             ["link-down", target] => return Layer::link_down(target),
+            ["ospf-cost", target, cost] => {
+                let (device, interface) = pair(target, ':', "<device>:<interface>")?;
+                let cost = cost
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|c| (1..=OSPF_COST_MAX).contains(c))
+                    .ok_or_else(|| format!("{cost:?} is not a cost from 1 to {OSPF_COST_MAX}"))?;
+                return Ok(Layer::Semantic(SemanticPatch::OspfCost {
+                    device,
+                    interface,
+                    cost,
+                }));
+            }
+            ["drain-device", device] => {
+                return Ok(Layer::Macro(Macro::DrainDevice {
+                    device: (*device).to_string(),
+                }));
+            }
+            ["fail-selector", "devices", names] => {
+                let devices: BTreeSet<String> = names.split(',').map(str::to_string).collect();
+                if devices.iter().any(|d| bad(d)) {
+                    return Err(format!("{names:?} is not <device>[,<device>]..."));
+                }
+                return Ok(Layer::Macro(Macro::FailDevices { devices }));
+            }
+            ["fail-selector", "links", names] => {
+                let (a, b) = pair(names, ',', "<device>,<device>")?;
+                if a == b || b.contains(',') {
+                    return Err(format!("{names:?} is not <device>,<device>"));
+                }
+                let (a, b) = if a < b { (a, b) } else { (b, a) };
+                return Ok(Layer::Macro(Macro::FailLinks { a, b }));
+            }
+            ["fail-selector", ..] => {
+                return Err(format!(
+                    "{text:?} is not a layer: fail-selector devices <device>[,<device>]... or fail-selector links <device>,<device>"
+                ));
+            }
+            ["fail-site", ..] => {
+                return Err(format!("{text:?} is not a layer: the twin has no sites"));
+            }
             ["link-add", near, far] => {
                 let (device, interface) = pair(near, ':', "<device>:<interface>")?;
                 let (far_device, far_interface) = pair(far, ':', "<device>:<interface>")?;
@@ -472,9 +543,7 @@ impl Layer {
                 device: (*device).to_string(),
             },
             _ => {
-                return Err(format!(
-                    "{text:?} is not a layer: link-down, link-add, device-down, session-down, session-up, external-route, link-override or ha-active"
-                ));
+                return Err(format!("{text:?} is not a layer: {WORDS}"));
             }
         };
         Ok(Layer::State(op))
@@ -521,7 +590,27 @@ impl Layer {
             Layer::State(StateOp::SessionDown(a)) => format!("session-down {}", a.text()),
             Layer::State(StateOp::SessionUp(a)) => format!("session-up {}", a.text()),
             Layer::State(StateOp::ExternalRoute(r)) => format!("external-route {}", r.text()),
-            Layer::Semantic(p) => match *p {},
+            Layer::Semantic(SemanticPatch::OspfCost {
+                device,
+                interface,
+                cost,
+            }) => format!("ospf-cost {device}:{interface} {cost}"),
+            Layer::Macro(Macro::DrainDevice { device }) => format!("drain-device {device}"),
+            Layer::Macro(Macro::FailDevices { devices }) => {
+                let names: Vec<&str> = devices.iter().map(String::as_str).collect();
+                format!("fail-selector devices {}", names.join(","))
+            }
+            Layer::Macro(Macro::FailLinks { a, b }) => format!("fail-selector links {a},{b}"),
+        }
+    }
+
+    /// The plane of the layer: `source`, `state`, `semantic` or `macro`.
+    pub fn plane(&self) -> &'static str {
+        match self {
+            Layer::Source(_) => "source",
+            Layer::State(_) => "state",
+            Layer::Semantic(_) => "semantic",
+            Layer::Macro(_) => "macro",
         }
     }
 
@@ -559,7 +648,14 @@ impl Layer {
                 Adjacency::Ospf { device, interface } => vec![device, interface],
             },
             Layer::State(StateOp::ExternalRoute(r)) => vec![&r.device, &r.vrf],
-            Layer::Semantic(p) => match *p {},
+            Layer::Semantic(SemanticPatch::OspfCost {
+                device, interface, ..
+            }) => vec![device, interface],
+            Layer::Macro(Macro::DrainDevice { device }) => vec![device],
+            Layer::Macro(Macro::FailDevices { devices }) => {
+                devices.iter().map(String::as_str).collect()
+            }
+            Layer::Macro(Macro::FailLinks { a, b }) => vec![a, b],
         }
     }
 

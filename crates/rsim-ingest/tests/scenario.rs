@@ -362,6 +362,118 @@ fn a_device_down_layer_removes_the_routes_through_the_device() {
     );
 }
 
+#[test]
+fn an_ospf_cost_layer_moves_the_path_from_its_interface_and_names_the_layer() {
+    let layer = "ospf-cost r1:Ethernet1/1 100";
+    let t = twin(scenario_of(&[layer]).expect("the scenario builds"));
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert!(names_layer(&a, &format!("layer 1: {layer}")));
+    // The cost of the far end r2 is the cost of its config.
+    let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.10");
+    assert_eq!(path(&back).0, ["r2", "r1"], "{:#?}", text(&back));
+    // A later layer of the interface replaces the cost.
+    let t = twin(scenario_of(&[layer, "ospf-cost r1:Ethernet1/1 1"]).unwrap());
+    assert_eq!(path(&run(&t, "203.0.113.74")).0, ["r1", "r2"]);
+
+    let err = |text: &str| scenario_of(&[text]).err().expect("the layer is refused");
+    assert_eq!(
+        err("ospf-cost r1:Ethernet1/9 10"),
+        "ospf-cost r1:Ethernet1/9 10: no OSPF interface Ethernet1/9 in the config of r1"
+    );
+    assert_eq!(
+        err("ospf-cost r9:Ethernet1/1 10"),
+        "ospf-cost r9:Ethernet1/1 10: no device r9 in the twin"
+    );
+}
+
+#[test]
+fn a_drain_device_layer_moves_the_transit_paths_and_keeps_the_networks_of_the_device() {
+    // With the cost 100 on the link from r1 to r2, the path to the LAN of
+    // r2 goes through r3.
+    let cost = "ospf-cost r1:Ethernet1/1 100";
+    let t = twin(scenario_of(&[cost]).unwrap());
+    assert_eq!(path(&run(&t, "203.0.113.74")).0, ["r1", "r3", "r2"]);
+    // The drain of r3 gives the cost 65535 to each OSPF interface of r3.
+    let drain = "drain-device r3";
+    let t = twin(scenario_of(&[cost, drain]).expect("the scenario builds"));
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    // The LAN of r3 keeps its path.
+    let lan = run(&t, "203.0.113.138");
+    assert_eq!(path(&lan).0, ["r1", "r3"], "{:#?}", text(&lan));
+    assert_eq!(last_reason(&lan), LAN_EGRESS);
+    // A device with no other path is still a transit device.
+    let t = twin(scenario_of(&["link-down r1:Ethernet1/1", drain]).unwrap());
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert!(names_layer(&a, &format!("layer 2: {drain}")));
+
+    assert_eq!(
+        scenario_of(&["drain-device r9"]).err().as_deref(),
+        Some("drain-device r9: no device r9 in the base of the scenario")
+    );
+    // A device that a layer of the scenario adds is not in the base.
+    let added = build_layers(&[r4(), Layer::parse("drain-device r4").unwrap()]);
+    assert_eq!(
+        added.err().as_deref(),
+        Some("drain-device r4: no device r4 in the base of the scenario")
+    );
+    // The macro reads the config of the base.
+    let patched = build_layers(&[
+        Layer::parse("drain-device r3").unwrap(),
+        merge("r3", "interface Ethernet1/3\n  description lan\n"),
+    ]);
+    assert_eq!(
+        patched.err().as_deref(),
+        Some("drain-device r3: a source layer of the scenario changes the config of r3")
+    );
+}
+
+#[test]
+fn a_fail_selector_layer_is_the_layers_of_its_devices_or_its_links() {
+    let same = |a: &str, b: &[&str]| {
+        let (a, b) = (
+            twin(scenario_of(&[a]).unwrap()),
+            twin(scenario_of(b).unwrap()),
+        );
+        for dst in ["203.0.113.74", "203.0.113.138", "198.51.100.2"] {
+            let (x, y) = (run(&a, dst), run(&b, dst));
+            assert_eq!(path(&x), path(&y), "{dst}");
+            assert_eq!(last_reason(&x), last_reason(&y), "{dst}");
+        }
+    };
+    same("fail-selector devices r2", &["device-down r2"]);
+    same("fail-selector links r2,r1", &["link-down r1:Ethernet1/1"]);
+    let t = twin(scenario_of(&["fail-selector devices r2,r3"]).unwrap());
+    for dst in ["203.0.113.74", "203.0.113.138"] {
+        let a = run(&t, dst);
+        assert_eq!(path(&a).0, ["r1"], "{:#?}", text(&a));
+    }
+    let links = "fail-selector links r1,r2";
+    let t = twin(scenario_of(&[links]).unwrap());
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert!(names_layer(&a, &format!("layer 1: {links}")));
+
+    let err = |text: &str| scenario_of(&[text]).err().expect("the layer is refused");
+    assert_eq!(
+        err("fail-selector devices r2,r9"),
+        "fail-selector devices r2,r9: no device r9 in the base of the scenario"
+    );
+    assert_eq!(
+        err("fail-selector links r1,r9"),
+        "fail-selector links r1,r9: no device r9 in the base of the scenario"
+    );
+    // The macro reads the links of the base.
+    let mut layers = second_link();
+    layers.push(Layer::parse("fail-selector links r1,r2").unwrap());
+    assert_eq!(
+        build_layers(&layers).err().as_deref(),
+        Some("fail-selector links r1,r2: a link-add layer of the scenario joins r1 and r2")
+    );
+}
+
 /// The config of `device`.
 fn config_of(device: &str) -> String {
     triangle::devices(false)

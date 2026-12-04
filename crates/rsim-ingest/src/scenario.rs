@@ -16,8 +16,8 @@ pub mod patch;
 pub mod preview;
 
 pub use layer::{
-    Adjacency, CONFIG, ExternalRoute, Layer, LinkAttribute, RouteAttributes, RouteChange,
-    SemanticPatch, SourcePatch, StateOp,
+    Adjacency, CONFIG, ExternalRoute, Layer, LinkAttribute, Macro, OSPF_COST_MAX, RouteAttributes,
+    RouteChange, SemanticPatch, SourcePatch, StateOp,
 };
 pub use patch::{LineRule, MergeRules, StanzaOp, Step};
 pub use preview::{ImpactDomain, ImpactTable, Preview, UnhandledLine};
@@ -135,6 +135,19 @@ pub fn set_passive(cfg: &mut RouterConfig, interface: &str, passive: bool) -> Op
         }
     }
     was
+}
+
+/// Sets the cost of each OSPF interface `interface` of the config. Gives
+/// true if the config has such an interface.
+pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
+    let mut found = false;
+    for p in &mut cfg.processes {
+        for i in p.interfaces.iter_mut().filter(|i| i.name == interface) {
+            i.cost = Some(cost);
+            found = true;
+        }
+    }
+    found
 }
 
 /// The end of the RIB guard of a VRF, with the computed table `computed`

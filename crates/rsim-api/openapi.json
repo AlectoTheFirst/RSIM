@@ -1588,6 +1588,44 @@
           },
           {
             "additionalProperties": false,
+            "description": "Semantic layer",
+            "properties": {
+              "kind": {
+                "const": "semantic",
+                "type": "string"
+              },
+              "text": {
+                "description": "Layer text, for example ospf-cost core1:eth1 100",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Macro",
+            "properties": {
+              "kind": {
+                "const": "macro",
+                "type": "string"
+              },
+              "text": {
+                "description": "Layer text, for example drain-device core1",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Section replacement",
             "properties": {
               "base_hash": {

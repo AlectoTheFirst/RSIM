@@ -365,6 +365,50 @@ fn each_state_layer_reads_back_from_its_text() {
 }
 
 #[test]
+fn a_semantic_layer_and_a_macro_read_back_from_their_texts() {
+    for (text, plane) in [
+        ("ospf-cost core1:Ethernet1/1 65535", "semantic"),
+        ("drain-device core1", "macro"),
+        ("fail-selector devices core1,core2", "macro"),
+        ("fail-selector links core1,core2", "macro"),
+    ] {
+        let l = Layer::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(l.text(), text);
+        assert_eq!(l.plane(), plane);
+        assert_eq!(l.check(), Ok(()));
+    }
+    assert_eq!(Layer::parse("device-down core1").unwrap().plane(), "state");
+    // The names of a selector have one order.
+    for (text, same) in [
+        (
+            "fail-selector links core2,core1",
+            "fail-selector links core1,core2",
+        ),
+        ("fail-selector devices b,a,b", "fail-selector devices a,b"),
+    ] {
+        assert_eq!(Layer::parse(text).unwrap().text(), same);
+    }
+    for bad in [
+        "ospf-cost core1:Ethernet1/1 0",
+        "ospf-cost core1:Ethernet1/1 65536",
+        "ospf-cost core1 10",
+        "drain-device",
+        "fail-selector devices",
+        "fail-selector devices a,,b",
+        "fail-selector links a",
+        "fail-selector links a,a",
+        "fail-selector links a,b,c",
+        "fail-selector sessions a,b",
+    ] {
+        assert!(Layer::parse(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        Layer::parse("fail-site fra").unwrap_err(),
+        "\"fail-site fra\" is not a layer: the twin has no sites"
+    );
+}
+
+#[test]
 fn the_text_of_a_source_patch_holds_the_hash_of_its_text_and_its_summary_does_not() {
     let patch = |text: &str| {
         Layer::Source(SourcePatch::ReplaceSection {

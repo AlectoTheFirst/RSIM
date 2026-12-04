@@ -1660,6 +1660,16 @@ export interface components {
             /** @description Layer text, for example link-down core1:eth1 */
             text: string;
         } | {
+            /** @constant */
+            kind: "semantic";
+            /** @description Layer text, for example ospf-cost core1:eth1 100 */
+            text: string;
+        } | {
+            /** @constant */
+            kind: "macro";
+            /** @description Layer text, for example drain-device core1 */
+            text: string;
+        } | {
             /** @description Hash of the section in the base snapshot */
             base_hash: string;
             device: string;

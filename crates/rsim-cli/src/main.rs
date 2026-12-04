@@ -308,8 +308,9 @@ enum ScenarioAction {
 
 #[derive(Args, Clone)]
 struct EditArgs {
-    /// An edit: the text of a state layer such as `link-down r1:eth0`, or
-    /// the JSON object of an edit. The option can repeat.
+    /// An edit: the text of a state layer, a semantic layer or a macro,
+    /// such as `link-down r1:eth0`, or the JSON object of an edit. The
+    /// option can repeat.
     #[arg(long)]
     edit: Vec<String>,
     /// A file with the JSON list of the edits.
@@ -337,7 +338,13 @@ impl EditArgs {
                 if e.trim_start().starts_with('{') {
                     serde_json::from_str(e).map_err(|err| invalid(format!("--edit {e}: {err}")))
                 } else {
-                    Ok(EditIn::State { text: e.clone() })
+                    let text = e.clone();
+                    let plane = rsim_ingest::scenario::Layer::parse(e).map(|l| l.plane());
+                    Ok(match plane {
+                        Ok("semantic") => EditIn::Semantic { text },
+                        Ok("macro") => EditIn::Macro { text },
+                        _ => EditIn::State { text },
+                    })
                 }
             })
             .collect::<Result<Vec<_>, _>>()

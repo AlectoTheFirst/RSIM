@@ -68,6 +68,7 @@ pub fn same(full: Estate, on: Estate, base: &Twin) {
         ospf_guard,
         links,
         ospf_ports,
+        ospf_active,
         bridge_ports,
         channels,
         vendors,

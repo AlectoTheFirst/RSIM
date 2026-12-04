@@ -25,10 +25,21 @@ pub struct Plan {
     pub origin: Vec<(usize, usize)>,
 }
 
+/// The layer of the text of an edit of the kind `kind`.
+fn of_text(text: &str, kind: &str) -> Result<Layer, String> {
+    let layer = Layer::parse(text)?;
+    if layer.plane() != kind {
+        return Err(format!("{text:?} is an edit of the kind {}", layer.plane()));
+    }
+    Ok(layer)
+}
+
 /// The layer of the engine of an edit.
 pub fn edit(e: &EditIn) -> Result<Layer, String> {
     let layer = match e {
-        EditIn::State { text } => Layer::parse(text)?,
+        EditIn::State { text } => of_text(text, "state")?,
+        EditIn::Semantic { text } => of_text(text, "semantic")?,
+        EditIn::Macro { text } => of_text(text, "macro")?,
         EditIn::ReplaceSection {
             device,
             section,
@@ -343,6 +354,27 @@ mod tests {
             edit(&device("iosxe", "hostname r4\n")).unwrap().text()
         );
         assert!(edit(&device("a b", "hostname r4\n")).is_err());
+    }
+
+    #[test]
+    fn a_text_edit_is_a_layer_of_the_plane_of_its_kind() {
+        let state = |text: &str| EditIn::State { text: text.into() };
+        let semantic = |text: &str| EditIn::Semantic { text: text.into() };
+        let macro_of = |text: &str| EditIn::Macro { text: text.into() };
+        assert_eq!(edit(&state("device-down r1")).unwrap().plane(), "state");
+        let cost = "ospf-cost r1:eth0 10";
+        assert_eq!(edit(&semantic(cost)).unwrap().text(), cost);
+        assert_eq!(edit(&macro_of("drain-device r1")).unwrap().plane(), "macro");
+        assert_eq!(
+            edit(&state(cost)).unwrap_err(),
+            "\"ospf-cost r1:eth0 10\" is an edit of the kind semantic"
+        );
+        assert_eq!(
+            edit(&semantic("drain-device r1")).unwrap_err(),
+            "\"drain-device r1\" is an edit of the kind macro"
+        );
+        assert!(edit(&macro_of("device-down r1")).is_err());
+        assert!(edit(&macro_of("fail-site fra")).is_err());
     }
 
     #[test]
