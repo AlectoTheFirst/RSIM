@@ -864,7 +864,7 @@ fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_bu
     // sends a frame to the MAC lookup of the switch.
     let errors = format!(
         "{:?}",
-        e.builder.build().err().expect("the twin does not build")
+        e.builder.build().expect_err("the twin does not build")
     );
     assert!(errors.contains("s1/mac"), "{errors}");
     assert!(errors.contains("BridgeDomain"), "{errors}");
