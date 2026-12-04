@@ -663,3 +663,209 @@ fn a_replace_section_layer_on_a_device_that_is_not_in_the_twin_is_refused() {
         Some("replace-section r9/config: no device r9 in the twin".to_string())
     );
 }
+
+/// The inputs with the collected MAC of the free port `Ethernet1/4` of r1
+/// and of r2.
+fn inputs_with_free_ports() -> Vec<Input> {
+    let mut inputs = inputs(false);
+    for i in &mut inputs {
+        if let Input::Nxos {
+            name, collected, ..
+        } = i
+            && let Some(n) = ["r1", "r2"].iter().position(|d| d == name)
+        {
+            collected.links.push(LinkRow {
+                interface: "Ethernet1/4".into(),
+                mac: Some(triangle::mac(n + 1, 4)),
+                parent: None,
+                vlan: None,
+                span: row_span(name, "links", "b2", 9),
+            });
+        }
+    }
+    inputs
+}
+
+/// The routed port `Ethernet1/4` of r1 or r2 with an address of
+/// 198.51.100.12/30 and the OSPF cost 5.
+fn free_port(device: &str, address: &str) -> Layer {
+    merge(
+        device,
+        &format!(
+            "interface Ethernet1/4\n  no switchport\n  ip address {address}/30\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
+        ),
+    )
+}
+
+/// The switch r4 with a routed port and the LAN 203.0.113.192/26.
+fn r4() -> Layer {
+    Layer::Source(SourcePatch::AddDevice {
+        device: "r4".into(),
+        vendor: "nxos".into(),
+        text: "hostname r4\nfeature ospf\ninterface Ethernet1/1\n  no switchport\n  ip address 198.51.100.18/30\n  ip ospf network point-to-point\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\ninterface Ethernet1/3\n  no switchport\n  ip address 203.0.113.193/26\n  ip ospf cost 10\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\nrouter ospf 1\n  router-id 192.0.2.4\n".into(),
+    })
+}
+
+fn build_layers(layers: &[Layer]) -> Result<Estate, String> {
+    assemble_scenario(
+        inputs_with_free_ports(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        layers,
+    )
+}
+
+/// The 2 ports and the link between r1 and r2 on `Ethernet1/4`.
+fn second_link() -> Vec<Layer> {
+    vec![
+        free_port("r1", "198.51.100.13"),
+        free_port("r2", "198.51.100.14"),
+        Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
+    ]
+}
+
+#[test]
+fn an_added_link_between_2_routed_ports_takes_the_path_and_its_steps_name_the_layers() {
+    let e = build_layers(&second_link()).expect("the scenario builds");
+    let end = |d: &str| (d.to_string(), "Ethernet1/4".to_string());
+    assert_eq!(e.links.get(&end("r1")), Some(&vec![end("r2")]));
+    assert_eq!(e.links.get(&end("r2")), Some(&vec![end("r1")]));
+    let t = twin(e);
+    // The new link has the cost 5, and the link of the base the cost 10.
+    let a = run(&t, "203.0.113.74");
+    let route = step(&a, "r1/route");
+    assert!(
+        route.contains("via 198.51.100.14 on Ethernet1/4"),
+        "{route}"
+    );
+    for layer in [
+        "layer 1: merge-snippet r1/config",
+        "layer 2: merge-snippet r2/config",
+        "layer 3: link-add r1:Ethernet1/4 r2:Ethernet1/4",
+    ] {
+        assert!(route.contains(layer), "{route}");
+    }
+    // The ARP table of r1 is collected state, and it has no entry of the
+    // far end of the new link.
+    assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
+    assert_eq!(
+        last_reason(&a),
+        "198.51.100.14 not in the ARP table of r1 on Ethernet1/4, table incomplete"
+    );
+}
+
+#[test]
+fn a_link_down_layer_takes_down_the_2_ends_of_an_added_link() {
+    let mut layers = second_link();
+    layers.push(Layer::parse("link-down r2:Ethernet1/4").unwrap());
+    let t = twin(build_layers(&layers).expect("the scenario builds"));
+    // The path is the path of the base, on the link with the cost 10.
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    step(&a, "r1/out/Ethernet1/1");
+    let base = twin(assemble(inputs_with_free_ports()));
+    assert_eq!(path(&run(&base, "203.0.113.74")), path(&a));
+}
+
+#[test]
+fn an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer() {
+    let e = build_layers(&[r4()]).expect("the scenario builds");
+    assert_eq!(e.vendors.get("r4").map(String::as_str), Some("nxos"));
+    let t = twin(e);
+    // r4 has no link. Its table is the table of its config.
+    let a = run_from(&t, "r4", "203.0.113.202", "198.51.100.17");
+    assert_eq!(path(&a).0, ["r4"], "{:#?}", text(&a));
+    assert!(names_layer(&a, "layer 1: add-device r4/config"));
+    let lan = step(&a, "r4/in/Ethernet1/3");
+    assert!(
+        lan.contains("[layer 1: add-device r4/config:10-15"),
+        "{lan}"
+    );
+}
+
+#[test]
+fn an_add_layer_with_an_end_or_a_device_that_the_twin_cannot_take_is_refused() {
+    let err = |layers: &[Layer]| build_layers(layers).err().expect("the layer is refused");
+    let add = |text: &str| Layer::parse(text).unwrap();
+    assert_eq!(
+        err(&[add("link-add r1:Ethernet1/1 r2:Ethernet1/3")]),
+        "link-add r1:Ethernet1/1 r2:Ethernet1/3: r1:Ethernet1/1 has a link to r2:Ethernet1/1"
+    );
+    assert_eq!(
+        err(&[add("link-add r1:Ethernet1/3 r1:Ethernet1/3")]),
+        "link-add r1:Ethernet1/3 r1:Ethernet1/3: the 2 ends are the same interface"
+    );
+    assert_eq!(
+        err(&[add("link-add r1:Ethernet1/3 r9:Ethernet1/1")]),
+        "link-add r1:Ethernet1/3 r9:Ethernet1/1: no device r9 in the twin"
+    );
+    assert_eq!(
+        err(&[add("link-add r1:Ethernet1/3 r2:Ethernet1/9")]),
+        "link-add r1:Ethernet1/3 r2:Ethernet1/9: r2 has no port Ethernet1/9 that can end a link"
+    );
+    // 2 layers with one end.
+    let mut twice = second_link();
+    twice.push(add("link-add r3:Ethernet1/3 r2:Ethernet1/4"));
+    assert_eq!(
+        err(&twice),
+        "link-add r3:Ethernet1/3 r2:Ethernet1/4: r2:Ethernet1/4 has a link to r1:Ethernet1/4"
+    );
+    // A routed port of an added device has no collected MAC.
+    assert_eq!(
+        err(&[r4(), add("link-add r3:Ethernet1/3 r4:Ethernet1/1")]),
+        "link-add r3:Ethernet1/3 r4:Ethernet1/1: r4 has no port Ethernet1/1 that can end a link"
+    );
+    let device = |name: &str, vendor: &str| {
+        Layer::Source(SourcePatch::AddDevice {
+            device: name.into(),
+            vendor: vendor.into(),
+            text: "hostname x\n".into(),
+        })
+    };
+    assert_eq!(
+        err(&[device("r1", "nxos")]),
+        "add-device r1/config: the twin has a device r1"
+    );
+    assert_eq!(
+        err(&[device("r4", "junos")]),
+        "add-device r4/config: the vendor junos is not vyos, nxos, iosxr or iosxe"
+    );
+    // A layer on a device before the layer that adds it.
+    assert_eq!(
+        err(&[merge("r4", "interface Ethernet1/2\n"), r4()]),
+        "merge-snippet r4/config: no device r4 in the twin"
+    );
+}
+
+/// An added NX-OS switch with the trunk port `Ethernet1/1` and the access
+/// port `Ethernet1/2` of VLAN 10.
+fn switch(name: &str) -> Layer {
+    Layer::Source(SourcePatch::AddDevice {
+        device: name.into(),
+        vendor: "nxos".into(),
+        text: format!(
+            "hostname {name}\nvlan 10\ninterface Ethernet1/1\n  switchport\n  switchport mode trunk\ninterface Ethernet1/2\n  switchport\n  switchport access vlan 10\n"
+        ),
+    })
+}
+
+#[test]
+fn a_link_between_switch_ports_of_2_added_devices_joins_and_the_twin_does_not_build() {
+    let e = build_layers(&[
+        switch("s1"),
+        switch("s2"),
+        Layer::parse("link-add s1:Ethernet1/1 s2:Ethernet1/1").unwrap(),
+    ])
+    .expect("the scenario builds");
+    let end = |d: &str| (d.to_string(), "Ethernet1/1".to_string());
+    assert_eq!(e.links.get(&end("s1")), Some(&vec![end("s2")]));
+    assert_eq!(e.links.get(&end("s2")), Some(&vec![end("s1")]));
+    // The admin state of each port is not collected, so no port function
+    // sends a frame to the MAC lookup of the switch.
+    let errors = format!(
+        "{:?}",
+        e.builder.build().expect_err("the twin does not build")
+    );
+    assert!(errors.contains("s1/mac"), "{errors}");
+    assert!(errors.contains("BridgeDomain"), "{errors}");
+}

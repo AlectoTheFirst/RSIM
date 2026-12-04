@@ -49,6 +49,15 @@ pub fn edit(e: &EditIn) -> Result<Layer, String> {
             section: section.clone(),
             text: text.clone(),
         }),
+        EditIn::AddDevice {
+            device,
+            vendor,
+            text,
+        } => Layer::Source(SourcePatch::AddDevice {
+            device: device.clone(),
+            vendor: vendor.clone(),
+            text: text.clone(),
+        }),
         EditIn::PatchStanza {
             device,
             section,
@@ -317,6 +326,23 @@ mod tests {
         let at = out(&f, 1, None).unwrap();
         assert_eq!((at.layers.len(), at.revisions.len()), (1, 2));
         assert_eq!(brief(&f).unwrap().twin, o.twin.id);
+    }
+
+    #[test]
+    fn an_add_device_edit_is_a_layer_with_the_hash_of_its_vendor_and_text() {
+        let device = |vendor: &str, text: &str| EditIn::AddDevice {
+            device: "r4".into(),
+            vendor: vendor.into(),
+            text: text.into(),
+        };
+        let layer = edit(&device("nxos", "hostname r4\n")).unwrap();
+        assert_eq!(layer.summary(), "add-device r4/config");
+        assert!(layer.text().starts_with("add-device r4/config "));
+        assert_ne!(
+            layer.text(),
+            edit(&device("iosxe", "hostname r4\n")).unwrap().text()
+        );
+        assert!(edit(&device("a b", "hostname r4\n")).is_err());
     }
 
     #[test]

@@ -16,8 +16,8 @@ pub mod patch;
 pub mod preview;
 
 pub use layer::{
-    Adjacency, ExternalRoute, Layer, LinkAttribute, RouteAttributes, RouteChange, SemanticPatch,
-    SourcePatch, StateOp,
+    Adjacency, CONFIG, ExternalRoute, Layer, LinkAttribute, RouteAttributes, RouteChange,
+    SemanticPatch, SourcePatch, StateOp,
 };
 pub use patch::{LineRule, MergeRules, StanzaOp, Step};
 pub use preview::{ImpactDomain, ImpactTable, Preview, UnhandledLine};

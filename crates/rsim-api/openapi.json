@@ -1685,6 +1685,34 @@
               "op"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "New device",
+            "properties": {
+              "device": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "add-device",
+                "type": "string"
+              },
+              "text": {
+                "description": "Config text",
+                "type": "string"
+              },
+              "vendor": {
+                "description": "vyos, nxos, iosxr or iosxe",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "device",
+              "vendor",
+              "text"
+            ],
+            "type": "object"
           }
         ]
       },
