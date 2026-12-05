@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)
 [![Edition](https://img.shields.io/badge/edition-2024-orange)](Cargo.toml)
-[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.2-0F1689?logo=helm)](deploy/helm/rsim)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.3-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
 rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Every trace step keeps the config file and line range that produced it, and any result the engine cannot prove returns `Unknown` with a reason.
