@@ -1,0 +1,32 @@
+---
+title: MCP server
+description: Model Context Protocol stdio server and available tools in rsim-mcp.
+---
+
+`rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. Without `--scenarios <folder>`, it writes no files.
+
+## Setup
+
+1. Build the server with `cargo build --release -p rsim-mcp`.
+2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` for the topology `store`, `--scenarios <folder>` for named scenarios, and `--suites <folder>` for guardrail suites.
+
+## Tools
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `list_devices` | `topology` | The devices, functions, endpoints, attachment records and edge interfaces |
+| `path_query` | `topology`, the query fields of `rsim path` and optional `down` or `scenario` | The answer with the ingress, the trace and the reply |
+| `set_query` | `topology`, the set query fields and optional `down` or `scenario` | The parts of the set with their results, traces and replies |
+| `explain_step` | The query fields, `branch`, `step`, optional `reply_of`, `mode` (`path` or `set`), `source_lines` and `down` or `scenario` | One trace step with optional masked source lines |
+| `list_tables` | None | The catalog of the 19 tables, their columns and their verbs |
+| `table_query` | `topology`, `table`, `verb`, optional filters, selection parameters and `down` or `scenario` | The table rows, summary, unique values, top values, LPM match or description |
+| `search` | `topology`, `q` and optional `down` or `scenario` | The matching groups and rows across all tables of the twin |
+| `list_claims` | None | The catalog of the 9 claims and their scopes |
+| `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
+| `get_topology` | `topology` and optional `device`, `around`, `hops`, `level`, `layer`, `claims` and `format` | The topology graph of the scope |
+| `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
+| `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
+| `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links` and `members`) | Changed packet sets and paths for a scenario or across single-link failures |
+| `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
+
+The JSON of a tool result is the same as the output of `rsim` with `--format json`.

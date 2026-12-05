@@ -1,0 +1,40 @@
+---
+title: rsim
+description: In-memory network digital twin engine built from collected device configs and operational state.
+template: splash
+hero:
+  title: rsim
+  tagline: In-memory network digital twin engine for reachability queries, guardrail claims and what-if scenarios.
+  actions:
+    - text: Read documentation
+      link: /RSIM/rsim/overview/
+      icon: right-arrow
+    - text: REST API reference
+      link: /RSIM/rsim/api-reference/
+      variant: secondary
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+<CardGrid>
+  <LinkCard
+    title="Overview"
+    description="Data flow from collection to snapshot store, twin build and query evaluation."
+    href="/RSIM/rsim/overview/"
+  />
+  <LinkCard
+    title="Architecture"
+    description="Module layout, function graph and vendor lowering across 8 network platforms."
+    href="/RSIM/rsim/architecture/"
+  />
+  <LinkCard
+    title="CLI and MCP"
+    description="Path queries, packet-set queries, tables, claims, scenarios and stdio MCP tools."
+    href="/RSIM/rsim/cli/"
+  />
+  <LinkCard
+    title="Deployment"
+    description="Container images, Compose stack, Kubernetes Helm chart and collector setup."
+    href="/RSIM/rsim/deployment/"
+  />
+</CardGrid>

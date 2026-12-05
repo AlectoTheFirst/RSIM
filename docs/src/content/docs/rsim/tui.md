@@ -1,0 +1,30 @@
+---
+title: Terminal client
+description: The terminal UI client rsim-tui for rsim-api.
+---
+
+`rsim-tui` is the terminal client of `rsim-api`. It reads `RSIM_URL`, `RSIM_TOKEN` and the optional `RSIM_CA_FILE` from an env file or from the environment.
+
+```sh
+cargo run -p rsim-tui -- --env-file <env file>
+```
+
+For a local server with no sign-in, set `RSIM_URL` directly:
+
+```sh
+RSIM_URL=http://127.0.0.1:8787 cargo run -p rsim-tui
+```
+
+`--twin <id>` selects the starting twin, `--motion on|off` controls animations, and `--scheme light|dark|darcula|mono` selects the colour scheme.
+
+## Tabs
+
+| Tab | Content |
+|---|---|
+| Trace | Query form with address completion and recent queries, outcome bars, path or part list, hop ladder with packet panel and step panel, and step-by-step packet replay. |
+| Topology | Braille map of a scope or a query with neighbours, link-down overlays, device panel, minimap and packet replay. |
+| Tables | Table sidebar, table forms, row panel, CSV or Parquet export and full-twin search with `/`. |
+| Claims | Claim catalog, claim results with evidence rows and row panel with source lines. |
+| Changes | Row, query and claim differences against the previous snapshot. |
+
+The command palette accepts the `rsim` CLI commands without the twin argument, including `down <device>:<interface>` and `up <device>:<interface>` to test link-down scenarios.

@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/AlectoTheFirst/RSIM/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AlectoTheFirst/RSIM/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/AlectoTheFirst/RSIM/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/AlectoTheFirst/RSIM/actions/workflows/codeql.yml)
+[![Docs](https://github.com/AlectoTheFirst/RSIM/actions/workflows/docs.yml/badge.svg?branch=main)](https://alectothefirst.github.io/RSIM/)
 [![Release](https://img.shields.io/github/v/release/AlectoTheFirst/RSIM)](https://github.com/AlectoTheFirst/RSIM/releases/latest)
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)

@@ -3,6 +3,7 @@
 /.github
 /.claude
 /.code-review-graph
+/docs
 /ui/node_modules
 /ui/dist
 /.env
