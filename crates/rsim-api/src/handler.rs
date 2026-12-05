@@ -90,6 +90,7 @@ pub struct State {
     pub(crate) rate: crate::auth::Rate,
     pub(crate) sso: crate::sso::SsoRuntime,
     pub(crate) drafts: Option<crate::drafts::Drafts>,
+    pub(crate) github: crate::github::Runtime,
 }
 
 impl State {
@@ -112,6 +113,7 @@ impl State {
             rate: crate::auth::Rate::default(),
             sso: crate::sso::SsoRuntime::default(),
             drafts: None,
+            github: crate::github::Runtime::default(),
         }
     }
 
@@ -119,8 +121,21 @@ impl State {
     /// `/v1/inventory`, which also holds the users: with it, each route
     /// except the open routes needs a session or an API token.
     pub fn with_inventory(mut self, inventory: crate::inventory::InventoryHandle) -> Self {
+        self.github = std::mem::take(&mut self.github).with_db(inventory.db());
         self.inventory = Some(inventory);
         self
+    }
+
+    /// The server whose Git sources can have an API base on a loopback
+    /// host, also over plain HTTP, for the tests.
+    pub fn with_github_test_mode(mut self) -> Self {
+        self.github = std::mem::take(&mut self.github).test_mode();
+        self
+    }
+
+    /// The sync state of the Git sources.
+    pub fn github(&self) -> &crate::github::Runtime {
+        &self.github
     }
 
     /// The server with the named scenarios of a scenario folder: the
@@ -259,6 +274,7 @@ impl State {
         }
         if let Some(r) = rsim_contract::twin::ScenarioRef::parse(segment) {
             let no_twin = || unknown(format!("{segment} is not a twin of a scenario"));
+            crate::github::rebase_held(self, &r.scenario)?;
             let scenarios = if rsim_contract::scenario::is_draft_name(&r.scenario) {
                 self.drafts.as_ref().and_then(|d| d.of(user))
             } else {
@@ -795,6 +811,8 @@ fn route(
         ["mcp"] => mcp(state, req, user),
         ["v1", "scenarios", rest @ ..] => crate::scenarios::route(state, req, rest, user),
         ["v1", "drafts", rest @ ..] => crate::drafts::route(state, req, rest, user),
+        ["v1", "github-sources", rest @ ..] => crate::github::route_sources(state, req, rest, user),
+        ["v1", "webhooks", "github", slug] => crate::github::route_webhook(state, req, slug),
         ["v1", "suites"] => {
             method(req, "GET")?;
             let suites = state.mcp.suites().map_err(from_query_error)?;

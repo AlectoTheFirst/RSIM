@@ -260,6 +260,44 @@ pub struct GithubSync {
     pub error: Option<String>,
 }
 
+/// The origin and the source of a scenario of a Git source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubScenario {
+    pub name: String,
+    /// `github_branch` or `github_pr`.
+    pub origin: String,
+    pub source_slug: String,
+    pub source_path: String,
+    pub source_ref: String,
+    pub source_sha: String,
+    pub pr_number: Option<i32>,
+    pub pr_url: Option<String>,
+}
+
+impl GithubScenario {
+    /// The origin and the source of the row `row`, which has a source.
+    pub fn of(row: &ScenarioRow) -> GithubScenario {
+        GithubScenario {
+            name: row.name.clone(),
+            origin: row.origin.clone(),
+            source_slug: row.source_slug.clone().unwrap_or_default(),
+            source_path: row.source_path.clone().unwrap_or_default(),
+            source_ref: row.source_ref.clone().unwrap_or_default(),
+            source_sha: row.source_sha.clone().unwrap_or_default(),
+            pr_number: row.pr_number,
+            pr_url: row.pr_url.clone(),
+        }
+    }
+}
+
+/// The content of a write of a scenario of a Git source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GithubScenarioWrite {
+    pub write: ScenarioWrite,
+    /// The error of the last sync or rebase of the scenario.
+    pub sync_error: Option<String>,
+}
+
 fn sealed(bytes: Option<Vec<u8>>, key_id: Option<String>) -> Option<Sealed> {
     Some(Sealed {
         bytes: bytes?,
@@ -653,6 +691,232 @@ impl Db {
         audit(&tx, actor, "suite", name, "delete", old, None).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Runs `change` on the scenario `meta.name` of a Git source in one
+    /// transaction that holds the lock of its row, and writes the scenario
+    /// that it gives with the origin and the source of `meta`. `Conflict`
+    /// if the name has a scenario of another origin or of another source.
+    /// A change that gives `None` writes nothing.
+    pub async fn sync_scenario<T, E: From<Error>>(
+        &self,
+        meta: &GithubScenario,
+        actor: &str,
+        change: impl FnOnce(
+            Option<ScenarioRow>,
+        ) -> std::result::Result<(Option<GithubScenarioWrite>, T), E>,
+    ) -> std::result::Result<T, E> {
+        if !matches!(meta.origin.as_str(), "github_branch" | "github_pr") {
+            return Err(Error::Invalid(format!("the origin {} has no source", meta.origin)).into());
+        }
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await.map_err(Error::from)?;
+        check_schema(&tx).await?;
+        tx.execute(
+            "DELETE FROM scenarios WHERE name = $1 AND expires_at <= now()",
+            &[&meta.name],
+        )
+        .await
+        .map_err(Error::from)?;
+        let old = tx
+            .query_opt(
+                &format!(
+                    "SELECT {} FROM scenarios WHERE name = $1 FOR UPDATE",
+                    scenario_columns()
+                ),
+                &[&meta.name],
+            )
+            .await
+            .map_err(Error::from)?
+            .as_ref()
+            .map(scenario_row);
+        if let Some(o) = &old
+            && (o.origin != meta.origin || o.source_slug.as_deref() != Some(&meta.source_slug))
+        {
+            return Err(Error::Conflict(format!(
+                "the scenario {} exists with the origin {}",
+                meta.name, o.origin
+            ))
+            .into());
+        }
+        let (write, value) = change(old)?;
+        let Some(w) = write else {
+            return Ok(value);
+        };
+        tx.execute(
+            "INSERT INTO scenarios (name, origin, description, suites, body, source_slug,
+                 source_path, source_ref, source_sha, pr_number, pr_url, sync_error, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT (name) DO UPDATE SET
+                 description = EXCLUDED.description, suites = EXCLUDED.suites,
+                 body = EXCLUDED.body, source_path = EXCLUDED.source_path,
+                 source_ref = EXCLUDED.source_ref, source_sha = EXCLUDED.source_sha,
+                 pr_number = EXCLUDED.pr_number, pr_url = EXCLUDED.pr_url,
+                 sync_error = EXCLUDED.sync_error, updated_by = EXCLUDED.updated_by,
+                 updated_at = now()",
+            &[
+                &meta.name,
+                &meta.origin,
+                &w.write.description,
+                &w.write.suites,
+                &w.write.body,
+                &meta.source_slug,
+                &meta.source_path,
+                &meta.source_ref,
+                &meta.source_sha,
+                &meta.pr_number,
+                &meta.pr_url,
+                &w.sync_error,
+                &actor,
+            ],
+        )
+        .await
+        .map_err(Error::from)?;
+        tx.commit().await.map_err(Error::from)?;
+        Ok(value)
+    }
+
+    /// Sets the sync error of the scenario `name` of a Git source. False
+    /// if there is no such scenario.
+    pub async fn set_scenario_sync_error(&self, name: &str, error: Option<&str>) -> Result<bool> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let n = client
+            .execute(
+                "UPDATE scenarios SET sync_error = $2
+                 WHERE name = $1 AND origin IN ('github_branch', 'github_pr')",
+                &[&name, &error],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// Removes each scenario of the origin `origin` of the Git source
+    /// `slug` whose name is not in `keep`. Gives the removed names in
+    /// order.
+    pub async fn delete_github_scenarios(
+        &self,
+        slug: &str,
+        origin: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let mut names: Vec<String> = client
+            .query(
+                "DELETE FROM scenarios
+                 WHERE source_slug = $1 AND origin = $2 AND NOT (name = ANY($3))
+                 RETURNING name",
+                &[&slug, &origin, &keep],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// The scenarios of the Git source `slug` in name order.
+    pub async fn github_scenarios(&self, slug: &str) -> Result<Vec<ScenarioRow>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {} FROM scenarios WHERE source_slug = $1 ORDER BY name",
+                    scenario_columns()
+                ),
+                &[&slug],
+            )
+            .await?;
+        Ok(rows.iter().map(scenario_row).collect())
+    }
+
+    /// Writes the suite `name` of the origin `github_branch` of the Git
+    /// source `slug`. `Conflict` if the name has a suite of the origin
+    /// `workspace` or of another source.
+    pub async fn sync_suite(
+        &self,
+        name: &str,
+        body: &Value,
+        slug: &str,
+        path: &str,
+        sha: &str,
+        actor: &str,
+    ) -> Result<()> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await?;
+        check_schema(&tx).await?;
+        let old = tx
+            .query_opt(
+                "SELECT origin, source_slug FROM suites WHERE name = $1 FOR UPDATE",
+                &[&name],
+            )
+            .await?;
+        if let Some(r) = &old
+            && (r.get::<_, String>(0) != "github_branch"
+                || r.get::<_, Option<String>>(1).as_deref() != Some(slug))
+        {
+            return Err(Error::Conflict(format!(
+                "the suite {name} exists with the origin {}",
+                r.get::<_, String>(0)
+            )));
+        }
+        tx.execute(
+            "INSERT INTO suites (name, origin, body, source_slug, source_path, source_sha,
+                 updated_by)
+             VALUES ($1, 'github_branch', $2, $3, $4, $5, $6)
+             ON CONFLICT (name) DO UPDATE SET
+                 body = EXCLUDED.body, source_path = EXCLUDED.source_path,
+                 source_sha = EXCLUDED.source_sha, updated_by = EXCLUDED.updated_by,
+                 updated_at = now()",
+            &[&name, body, &slug, &path, &sha, &actor],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Removes each suite of the Git source `slug` whose name is not in
+    /// `keep`. Gives the removed names in order.
+    pub async fn delete_github_suites(&self, slug: &str, keep: &[String]) -> Result<Vec<String>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let mut names: Vec<String> = client
+            .query(
+                "DELETE FROM suites WHERE source_slug = $1 AND NOT (name = ANY($2))
+                 RETURNING name",
+                &[&slug, &keep],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// The slugs of the Git sources with a poll interval whose last sync
+    /// is older than that interval or that have no sync, in slug order.
+    pub async fn due_github_sources(&self) -> Result<Vec<String>> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        Ok(client
+            .query(
+                "SELECT slug FROM github_sources
+                 WHERE poll_seconds > 0
+                   AND (last_synced_at IS NULL
+                        OR last_synced_at + poll_seconds * interval '1 second' <= now())
+                 ORDER BY slug",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
     }
 
     /// The Git sources in slug order, with no secret.

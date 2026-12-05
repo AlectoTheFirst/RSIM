@@ -1,27 +1,17 @@
-//! Shared SSO runtime state, route dispatch, cookies, form encoding and
-//! outbound HTTP/HTTPS client for OIDC and SAML 2.0 flows.
+//! Shared SSO runtime state, route dispatch, cookies and form encoding for
+//! OIDC and SAML 2.0 flows.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use ring::rand::{SecureRandom, SystemRandom};
 use rsim_inventory::{
     FederatedSignIn, FederatedSignInInput, SESSION_MAX_SECONDS, SsoProtocol, SsoProviderRecord,
     new_secret,
 };
-use rustls::RootCertStore;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use url::Url;
 
 use crate::auth::{client_addr, https, set_cookie};
 use crate::handler::{Request, Response, State};
@@ -39,11 +29,6 @@ pub const SSO_COOKIE_HTTP: &str = "rsim_sso";
 pub const PENDING_TTL: Duration = Duration::from_secs(600);
 /// Maximum number of concurrent pending OIDC or SAML states held in memory.
 pub const MAX_PENDING: usize = 10_000;
-/// Maximum outbound HTTP response size for OIDC discovery, JWKS, token and
-/// userinfo replies.
-const MAX_OUTBOUND_BODY: usize = 2 * 1024 * 1024;
-/// Timeout for outbound TCP/TLS connect and request exchange.
-const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Runtime caches and pending login transactions for OIDC and SAML 2.0.
 #[derive(Default)]
@@ -321,146 +306,4 @@ pub(crate) fn encode_form_urlencoded(pairs: &[(&str, &str)]) -> String {
         ser.append_pair(k, v);
     }
     ser.finish()
-}
-
-/// Returns true for loopback hosts where plain HTTP is permitted for local
-/// tests and development.
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
-}
-
-fn tls_connector(ca_file: Option<&str>) -> Result<TlsConnector, String> {
-    let mut roots = RootCertStore::empty();
-    if let Some(path) = ca_file.map(str::trim).filter(|s| !s.is_empty()) {
-        let pem = std::fs::read(path).map_err(|e| format!("failed to read ca_file {path}: {e}"))?;
-        let mut added = 0usize;
-        for cert in CertificateDer::pem_slice_iter(&pem) {
-            let der = cert.map_err(|e| format!("invalid PEM certificate in {path}: {e}"))?;
-            roots
-                .add(der)
-                .map_err(|e| format!("invalid CA certificate in {path}: {e}"))?;
-            added += 1;
-        }
-        if added == 0 {
-            return Err(format!("no certificates found in ca_file {path}"));
-        }
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("TLS protocol config error: {e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
-}
-
-/// Sends a single HTTP/1.1 request over TLS (or plain HTTP to loopback only)
-/// without following redirects.
-pub(crate) async fn http_request(
-    method: &str,
-    raw_url: &str,
-    headers: &[(&str, &str)],
-    body: Option<Vec<u8>>,
-    ca_file: Option<&str>,
-) -> Result<(u16, Vec<u8>), String> {
-    let parsed = Url::parse(raw_url).map_err(|e| format!("invalid URL: {e}"))?;
-    let scheme = parsed.scheme();
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL has no host".to_string())?;
-    let use_tls = match scheme {
-        "https" => true,
-        "http" if is_loopback_host(host) => false,
-        "http" => {
-            return Err("plain HTTP is only permitted for loopback hosts".into());
-        }
-        other => return Err(format!("unsupported URL scheme {other}")),
-    };
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| "URL has no port".to_string())?;
-    let authority = match parsed.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_string(),
-    };
-    let mut path_and_query = parsed.path().to_string();
-    if path_and_query.is_empty() {
-        path_and_query.push('/');
-    }
-    if let Some(q) = parsed.query() {
-        path_and_query.push('?');
-        path_and_query.push_str(q);
-    }
-
-    let req_method =
-        hyper::Method::from_bytes(method.as_bytes()).map_err(|e| format!("invalid method: {e}"))?;
-    let mut builder = hyper::Request::builder()
-        .method(req_method)
-        .uri(&path_and_query)
-        .header("host", &authority)
-        .header("accept", "application/json")
-        .header("connection", "close");
-    for (k, v) in headers {
-        builder = builder.header(*k, *v);
-    }
-    let payload = body.unwrap_or_default();
-    if !payload.is_empty() {
-        builder = builder.header("content-length", payload.len().to_string());
-    }
-    let request = builder
-        .body(Full::new(Bytes::from(payload)))
-        .map_err(|e| format!("failed to build HTTP request: {e}"))?;
-
-    let addr = format!("{host}:{port}");
-    let work = async {
-        let tcp = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| format!("TCP connect to {addr} failed: {e}"))?;
-        let resp = if use_tls {
-            let connector = tls_connector(ca_file)?;
-            let server_name = ServerName::try_from(host.to_string())
-                .map_err(|e| format!("invalid TLS server name {host}: {e}"))?;
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| format!("TLS handshake to {addr} failed: {e}"))?;
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| format!("HTTP/1.1 handshake failed: {e}"))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(request)
-                .await
-                .map_err(|e| format!("HTTP request failed: {e}"))?
-        } else {
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| format!("HTTP/1.1 handshake failed: {e}"))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(request)
-                .await
-                .map_err(|e| format!("HTTP request failed: {e}"))?
-        };
-        let status = resp.status().as_u16();
-        let bytes = Limited::new(resp.into_body(), MAX_OUTBOUND_BODY)
-            .collect()
-            .await
-            .map_err(|e| format!("failed to read HTTP response body: {e}"))?
-            .to_bytes()
-            .to_vec();
-        Ok::<(u16, Vec<u8>), String>((status, bytes))
-    };
-
-    tokio::time::timeout(OUTBOUND_TIMEOUT, work)
-        .await
-        .map_err(|_| "outbound HTTP request timed out".to_string())?
 }

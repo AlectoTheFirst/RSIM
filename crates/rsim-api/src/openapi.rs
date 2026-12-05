@@ -472,13 +472,14 @@ pub fn all_routes() -> impl Iterator<Item = &'static Route> {
         .iter()
         .chain(crate::scenarios::ROUTES)
         .chain(crate::drafts::ROUTES)
+        .chain(crate::github::ROUTES)
         .chain(crate::inventory::ROUTES)
         .chain(crate::auth::ROUTES)
 }
 
 /// The security requirement of a gate: none for an open route, a session
 /// for a route of the browser session, else a session or a token with the
-/// scope.
+/// scope or with one of the scopes.
 fn security(g: crate::auth::Gate) -> Value {
     use crate::auth::Gate;
     match g {
@@ -486,6 +487,10 @@ fn security(g: crate::auth::Gate) -> Value {
         Gate::SessionScope(s) => json!([{"session": [s]}]),
         Gate::SignedIn => json!([{"session": []}, {"token": []}]),
         Gate::Scope(s) => json!([{"session": [s]}, {"token": [s]}]),
+        Gate::AnyScope(list) => list
+            .iter()
+            .flat_map(|s| [json!({"session": [s]}), json!({"token": [s]})])
+            .collect(),
     }
 }
 
