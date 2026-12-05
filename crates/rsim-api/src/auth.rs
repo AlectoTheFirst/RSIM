@@ -51,6 +51,8 @@ pub enum Gate {
     SessionScope(&'static str),
     /// A user with the scope.
     Scope(&'static str),
+    /// A user with one of the scopes.
+    AnyScope(&'static [&'static str]),
 }
 
 /// The gate of a method and the segments of a path. A segment of a path
@@ -64,6 +66,10 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
         ["v1", "auth", "logout"] | ["v1", "auth", "me"] => Gate::SignedIn,
         ["v1", "auth", "tokens", ..] => Gate::SessionScope(SCOPE_TOKENS_OWN),
         ["v1", "admin", ..] => Gate::Scope(SCOPE_ADMIN),
+        ["v1", "webhooks", "github", _] => Gate::Open,
+        ["v1", "github-sources"] if method == "GET" => Gate::AnyScope(crate::github::READ_SCOPES),
+        ["v1", "github-sources", _, "sync"] => Gate::AnyScope(crate::github::SYNC_SCOPES),
+        ["v1", "github-sources", ..] => Gate::Scope(SCOPE_ADMIN),
         ["mcp"] => Gate::Scope(SCOPE_MCP),
         ["v1", "inventory", "devices", _, "collect"]
         | ["v1", "inventory", "groups", _, "collect"]
@@ -372,6 +378,7 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
         (Gate::SignedIn, Some(_)) => true,
         (Gate::SessionScope(s), Some(u)) => u.via == Via::Session && u.has(s),
         (Gate::Scope(s), Some(u)) => u.has(s),
+        (Gate::AnyScope(list), Some(u)) => list.iter().any(|s| u.has(s)),
     };
     if !ok {
         let actor = user.as_ref().map(|u| u.name.as_str());
@@ -381,6 +388,9 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
             }
             (Gate::SessionScope(s), _) | (Gate::Scope(s), _) => {
                 format!("this route needs the scope {s}")
+            }
+            (Gate::AnyScope(list), _) => {
+                format!("this route needs one of the scopes {}", list.join(", "))
             }
             _ => "this route is not allowed".to_string(),
         };
@@ -1389,5 +1399,15 @@ mod tests {
             gate("GET", &["v1", "suites"]),
             Gate::Scope(SCOPE_TWIN_CLAIMS)
         );
+        assert_eq!(crate::github::ROUTES.len(), 5);
+        let want = |id: &str| match id {
+            "listGithubSources" => Gate::AnyScope(&[SCOPE_ADMIN, SCOPE_WHATIF_READ]),
+            "syncGithubSource" => Gate::AnyScope(&[SCOPE_ADMIN, SCOPE_WHATIF_WRITE]),
+            "githubWebhook" => Gate::Open,
+            _ => Gate::Scope(SCOPE_ADMIN),
+        };
+        for r in crate::github::ROUTES {
+            assert_eq!(gate_of(r), want(r.id), "{}", r.id);
+        }
     }
 }

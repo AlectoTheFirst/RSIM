@@ -6,7 +6,9 @@
 
 pub mod auth;
 pub mod drafts;
+pub mod github;
 pub mod handler;
+pub mod http_client;
 pub mod inventory;
 pub mod oidc;
 pub mod openapi;

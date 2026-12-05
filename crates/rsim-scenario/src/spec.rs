@@ -63,6 +63,44 @@ impl File {
         Ok(file)
     }
 
+    /// Adds a revision with the action `action` on the snapshot `base`
+    /// with the layers of `spec`, and takes the description and the suites
+    /// of `spec`. False, with no change, if the newest revision has the
+    /// base `base` and the layers of `spec` and the scenario has the
+    /// description and the suites of `spec`. The name of `spec` is not
+    /// read.
+    pub fn sync_spec(
+        &mut self,
+        spec: &ScenarioSpec,
+        base: &str,
+        author: &str,
+        action: &str,
+    ) -> Result<bool, QueryError> {
+        let mut spec = spec.clone();
+        spec.name.clone_from(&self.name);
+        let next = File::from_spec(&spec, base, author)?;
+        let head = self.head();
+        if self.revisions[head].base == base
+            && self.description == next.description
+            && self.suites == next.suites
+            && self.to_spec(head).layers == spec.layers
+        {
+            return Ok(false);
+        }
+        self.description = next.description;
+        self.suites = next.suites;
+        let layers = next.revisions[0].layers.clone();
+        for slot in &layers {
+            if let Some(e) = next.pool.get(&slot.key) {
+                self.pool
+                    .entry(slot.key.clone())
+                    .or_insert_with(|| e.clone());
+            }
+        }
+        self.push(action.to_string(), author, base.to_string(), layers);
+        Ok(true)
+    }
+
     /// The portable scenario of the revision at the position `index`.
     pub fn to_spec(&self, index: usize) -> ScenarioSpec {
         ScenarioSpec {
@@ -178,6 +216,35 @@ mod tests {
             ErrorCode::InvalidQuery
         );
         assert!(File::from_spec(&spec(), "not-a-snapshot", "ann").is_err());
+    }
+
+    #[test]
+    fn a_sync_adds_a_revision_only_for_a_change() {
+        let mut f = File::from_spec(&spec(), BASE, "ann").unwrap();
+        assert!(!f.sync_spec(&spec(), BASE, "bob", "sync 1").unwrap());
+        assert_eq!(f.revisions.len(), 1);
+
+        let mut next = spec();
+        next.name = "another-name".into();
+        next.layers.pop();
+        next.description = None;
+        assert!(f.sync_spec(&next, BASE, "bob", "sync 2").unwrap());
+        assert_eq!(f.name, "wan1-maintenance");
+        assert_eq!(f.revisions.len(), 2);
+        assert_eq!(f.revisions[1].action, "sync 2");
+        assert_eq!(f.revisions[1].author, "bob");
+        assert_eq!(f.description, None);
+        assert_eq!(f.to_spec(1).layers, next.layers);
+        assert_eq!(f.to_spec(0).layers, spec().layers);
+        f.check().unwrap();
+
+        let later = "snapshot-2026-11-23-140512";
+        assert!(f.sync_spec(&next, later, "bob", "sync 3").unwrap());
+        assert_eq!(f.revisions[2].base, later);
+        let mut bad = next.clone();
+        bad.layers[0].edits.clear();
+        assert!(f.sync_spec(&bad, later, "bob", "sync 4").is_err());
+        assert_eq!(f.revisions.len(), 3);
     }
 
     #[test]

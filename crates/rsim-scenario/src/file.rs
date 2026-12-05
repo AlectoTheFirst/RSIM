@@ -267,7 +267,7 @@ impl File {
         key
     }
 
-    fn push(&mut self, action: String, author: &str, base: String, layers: Vec<Slot>) {
+    pub(crate) fn push(&mut self, action: String, author: &str, base: String, layers: Vec<Slot>) {
         self.revisions.push(Revision {
             action,
             author: author.to_string(),
