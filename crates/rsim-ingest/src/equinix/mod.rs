@@ -9,7 +9,7 @@ pub mod profile;
 pub mod reader;
 
 pub use edge::EdgePort;
-pub use lower::{CircuitRow, Lowered, PortPlan, Verdict, lower};
+pub use lower::{CircuitRow, Lowered, PortPlan, Scenario, Verdict, lower, lower_with};
 pub use profile::profile;
 pub use reader::{
     Account, Binding, Connection, EdgeBinding, EdgeDevice, EdgeInterface, End, EndKind, LinkGroup,

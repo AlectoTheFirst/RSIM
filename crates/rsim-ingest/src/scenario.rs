@@ -85,7 +85,7 @@ pub fn synthetic_mac(device: &str, interface: &str) -> rsim_core::Mac {
     rsim_core::Mac([(b[0] & 0xfe) | 0x02, b[1], b[2], b[3], b[4], b[5]])
 }
 
-/// The vendors whose routers and switches a layer can change.
+/// The vendors whose routers and switches have route calculation.
 pub const VENDORS: &[&str] = &["vyos", "nxos", "iosxr", "iosxe"];
 
 /// The pass of the lowering of a router or a switch.
@@ -389,10 +389,11 @@ pub fn fallback(t: &Fib, down: &BTreeSet<String>, spans: &[SourceSpan]) -> Fib {
 }
 
 /// A function of a device whose vendor has no route calculation, in a
-/// scenario: a route lookup gets the tables of [`fallback`] with no down
-/// interface. Each other function stays.
+/// scenario: a route lookup gets the tables of [`fallback`] with `down`.
+/// Each other function stays.
 pub(crate) fn not_recomputed(
     f: Arc<dyn NetFunction>,
+    down: &BTreeSet<String>,
     spans: &[SourceSpan],
 ) -> Arc<dyn NetFunction> {
     let lookup = {
@@ -402,7 +403,7 @@ pub(crate) fn not_recomputed(
     match lookup {
         Some(mut r) => {
             for t in r.tables.values_mut() {
-                let new = fallback(t, &BTreeSet::new(), spans);
+                let new = fallback(t, down, spans);
                 if !new.same_routes(t) {
                     *t = new;
                 }

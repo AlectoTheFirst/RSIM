@@ -32,6 +32,123 @@ pub const SECTIONS: &[&str] = &[
     "bgp_sessions",
 ];
 
+/// The port names of an edge: its interfaces and its WAN link interfaces.
+pub fn port_names(edge: &Edge) -> Vec<String> {
+    let mut names: std::collections::BTreeSet<String> =
+        edge.interfaces.iter().map(|i| i.name.clone()).collect();
+    for l in &edge.links {
+        names.insert(lower::wan_iface(l));
+    }
+    names.into_iter().collect()
+}
+
+/// Applies scenario down ports and offline devices to an enterprise before
+/// lowering. Down WAN links become `DISCONNECTED` with the scenario spans,
+/// and down LAN interfaces are removed.
+pub fn apply_down(
+    ent: &mut Enterprise,
+    down: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    off: &std::collections::BTreeSet<String>,
+    spans: &[rsim_core::SourceSpan],
+) {
+    let ent_off = off.contains(&ent.store_device);
+    let is_link_down = |device: &str, iface: &str| {
+        ent_off
+            || off.contains(device)
+            || down
+                .get(device)
+                .is_some_and(|s| crate::scenario::is_down(s, iface))
+    };
+    let link_is_up =
+        |l: &reader::WanLink| matches!(l.state.as_deref(), Some("STABLE" | "UNSTABLE"));
+    let same_transport = |a: &reader::WanLink, b: &reader::WanLink| match (&a.kind, &b.kind) {
+        (reader::LinkKind::Public { .. }, reader::LinkKind::Public { .. }) => true,
+        (
+            reader::LinkKind::Private { network: Some(x) },
+            reader::LinkKind::Private { network: Some(y) },
+        ) => x == y,
+        _ => false,
+    };
+
+    let mut adjustments: Vec<(usize, usize, i64)> = Vec::new();
+    for (ei, e) in ent.edges.iter().enumerate() {
+        let reader::Peers::Read(rows) = &e.peers else {
+            continue;
+        };
+        let (wan, _) = lower::usable_links(e);
+        for (ri, row) in rows.iter().enumerate() {
+            let Some(far) = row.logical_id.as_deref() else {
+                continue;
+            };
+            let live = match (row.paths.stable, row.paths.unstable) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            };
+            let Some(live) = live else {
+                continue;
+            };
+            let mut base_up = 0usize;
+            let mut now_up = 0usize;
+            if e.gateways.iter().any(|g| g.id == far) {
+                for l in wan.iter().copied().filter(|l| {
+                    matches!(l.kind, reader::LinkKind::Public { .. })
+                        && l.address.or(l.local).is_some()
+                }) {
+                    if link_is_up(l) {
+                        base_up += 1;
+                        if !is_link_down(&e.device, &lower::wan_iface(l)) {
+                            now_up += 1;
+                        }
+                    }
+                }
+            } else if let Some(fe) = ent.edge(far) {
+                for l in wan.iter().copied() {
+                    for fl in fe.links.iter().filter(|f| f.ambiguous.is_none()) {
+                        if same_transport(l, fl)
+                            && l.address.or(l.local).is_some()
+                            && fl.address.or(fl.local).is_some()
+                            && link_is_up(l)
+                            && link_is_up(fl)
+                        {
+                            base_up += 1;
+                            if !is_link_down(&e.device, &lower::wan_iface(l))
+                                && !is_link_down(&fe.device, &lower::wan_iface(fl))
+                            {
+                                now_up += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                continue;
+            }
+            if base_up > now_up && usize::try_from(live).ok() == Some(base_up) {
+                adjustments.push((ei, ri, i64::try_from(now_up).unwrap_or(0)));
+            }
+        }
+    }
+    for (ei, ri, now_up) in adjustments {
+        if let reader::Peers::Read(rows) = &mut ent.edges[ei].peers {
+            rows[ri].paths.stable = Some(now_up);
+            rows[ri].paths.unstable = Some(0);
+        }
+    }
+    for e in &mut ent.edges {
+        let edge_off = ent_off || off.contains(&e.device);
+        let edown = down.get(&e.device);
+        for l in &mut e.links {
+            let iface = lower::wan_iface(l);
+            if edge_off || edown.is_some_and(|s| crate::scenario::is_down(s, &iface)) {
+                l.state = Some("DISCONNECTED".to_string());
+                l.spans.extend(spans.iter().cloned());
+            }
+        }
+        e.interfaces.retain(|i| {
+            i.wan || (!edge_off && !edown.is_some_and(|s| crate::scenario::is_down(s, &i.name)))
+        });
+    }
+}
+
 /// The MTU of the WAN interface of each WAN link of each edge, from the
 /// `MTU` of its WAN module row. A link that is not known gives none, and an
 /// interface whose links give different MTUs has none.

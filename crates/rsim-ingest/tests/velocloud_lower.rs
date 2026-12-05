@@ -12,7 +12,11 @@ use std::net::IpAddr;
 use rsim_core::{AlternativeKind, ExitPoint, Header, PROTO_TCP, ReasonCode, Verdict, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, row_span};
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::scenario::Layer;
 use serde_json::{Value, json};
 
 const STORE: &str = "vco-orch1-ent-1";
@@ -824,5 +828,101 @@ fn the_outer_packet_of_a_tunnel_to_a_wan_gateway_on_an_svi_is_unknown() {
         !f.iter()
             .any(|x| x.starts_with(&format!("{STORE}/transport/"))),
         "{f:?}"
+    );
+}
+
+#[test]
+fn a_link_down_and_device_down_on_a_velocloud_edge_update_wan_and_lan_forwarding() {
+    // Backhaul traffic fails over from 2 tunnels to the surviving tunnel when
+    // one WAN link goes down.
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(
+        &mut m,
+        json!([{
+            "name": "backhaul", "ruleLogicalId": "rule-bh",
+            "match": {"dip": "198.51.100.200", "proto": 6},
+            "action": {"edge2CloudRouteAction": {
+                "routePolicy": "backhaul", "linkPolicy": "auto",
+                "routeCfg": {"backhaulEdges": [
+                    {"logicalId": "e-hub", "name": "hub-1", "type": "edgeHub"}
+                ]}
+            }}
+        }]),
+    );
+    let layer = Layer::parse(&format!("link-down {BR}:GE2")).unwrap();
+    let t = assemble_scenario(
+        vec![input(STORE, &m)],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[layer],
+    )
+    .expect("the scenario builds")
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(&t, "198.51.100.200");
+    assert_eq!(a.branches().len(), 1);
+    let f = functions(&a, 0);
+    has(&f, BACKHAUL);
+    has(&f, &format!("{STORE}/transport/private/MPLS-A/route"));
+    has(&f, &format!("{HUB}/vcmp/decap"));
+
+    // Direct internet traffic stops exiting when its public WAN link goes down.
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(
+        &mut m,
+        json!([{
+            "name": "direct", "ruleLogicalId": "rule-direct",
+            "match": {"dip": "198.51.100.200"},
+            "action": {"edge2CloudRouteAction": {"routePolicy": "direct", "linkPolicy": "auto"}}
+        }]),
+    );
+    branch_module(&mut m, 0)["routedInterfaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "GE2", "wanOverlay": "AUTO_DISCOVERED", "segmentId": -1, "natDirect": true,
+            "addressing": {"type": "STATIC", "cidrIp": "198.51.100.2", "cidrPrefix": 30,
+                           "gateway": "198.51.100.1"}
+        }));
+    sync_state(&mut m);
+    let layer = Layer::parse(&format!("link-down {BR}:GE2")).unwrap();
+    let t = assemble_scenario(
+        vec![input(STORE, &m)],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[layer],
+    )
+    .expect("the scenario builds")
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(&t, "198.51.100.200");
+    let v = a.verdict().expect("one result");
+    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+    assert!(
+        detail(v).contains("no WAN link for direct traffic is up"),
+        "{v:?}"
+    );
+
+    // Device down removes the LAN interfaces of the edge.
+    let layer = Layer::parse(&format!("device-down {BR}")).unwrap();
+    let t = assemble_scenario(
+        vec![input(STORE, &m)],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &[layer],
+    )
+    .expect("the scenario builds")
+    .builder
+    .build()
+    .expect("the twin builds");
+    assert!(
+        t.function(&rsim_core::FunctionId::new(format!("{BR}/in/users")))
+            .is_none()
     );
 }

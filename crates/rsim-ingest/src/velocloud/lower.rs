@@ -651,30 +651,32 @@ impl<'a> L<'a> {
         self.add(DeviceDelivery { meta });
 
         // The next hops and the egress of the LAN interfaces.
-        let meta = self.meta("nexthop", self.span());
-        let egress: BTreeMap<InterfaceId, FunctionId> = lan
-            .iter()
-            .map(|(i, _)| {
-                (
-                    InterfaceId::new(&i.name),
-                    self.id(&format!("out/{}", i.name)),
-                )
-            })
-            .collect();
-        self.add(NextHopResolution {
-            meta,
-            neighbours: TriePrefixTable::new(),
-            complete: false,
-            egress,
-            point_to_point: BTreeMap::new(),
-        });
-        if self.stateful() {
-            let meta = self.meta("commit/lan", self.span());
-            self.add(SessionCommit {
+        if !lan.is_empty() {
+            let meta = self.meta("nexthop", self.span());
+            let egress: BTreeMap<InterfaceId, FunctionId> = lan
+                .iter()
+                .map(|(i, _)| {
+                    (
+                        InterfaceId::new(&i.name),
+                        self.id(&format!("out/{}", i.name)),
+                    )
+                })
+                .collect();
+            self.add(NextHopResolution {
                 meta,
-                next: self.id("nexthop"),
-                keep_untranslated: true,
+                neighbours: TriePrefixTable::new(),
+                complete: false,
+                egress,
+                point_to_point: BTreeMap::new(),
             });
+            if self.stateful() {
+                let meta = self.meta("commit/lan", self.span());
+                self.add(SessionCommit {
+                    meta,
+                    next: self.id("nexthop"),
+                    keep_untranslated: true,
+                });
+            }
         }
         for (i, _) in &lan {
             let meta = self.meta(&format!("out/{}", i.name), vec![i.span.clone()]);
@@ -1641,6 +1643,7 @@ impl<'a> L<'a> {
         if directs.is_empty() {
             return;
         }
+        let mut any_hop = false;
         for (sid, link) in &directs {
             let Some(s) = self.segment(*sid) else {
                 continue;
@@ -1692,7 +1695,10 @@ impl<'a> L<'a> {
                         "no WAN link for direct traffic is up",
                         self.span(),
                     ),
-                    None => Route::new(RouteKind::Static, hops, spans.clone()),
+                    None => {
+                        any_hop = true;
+                        Route::new(RouteKind::Static, hops, spans.clone())
+                    }
                 };
                 fib.insert(p, route);
             }
@@ -1707,6 +1713,9 @@ impl<'a> L<'a> {
                 fallback: None,
                 local: None,
             });
+        }
+        if !any_hop {
+            return;
         }
         let mut rules = Vec::new();
         for l in self.wan.clone() {
