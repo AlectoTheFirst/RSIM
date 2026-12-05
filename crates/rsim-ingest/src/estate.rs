@@ -4103,7 +4103,7 @@ fn assemble_pass(
             e.notes.entry(d).or_default().extend(notes);
         }
         for f in low.functions {
-            e.builder.add_arc(plan.function(f));
+            e.builder.add_arc(f);
         }
         for x in low.edges {
             e.builder.edge_interface(x);
