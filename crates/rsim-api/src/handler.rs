@@ -211,7 +211,10 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
         | ErrorCode::UnknownIngress
         | ErrorCode::StartRequiresContext => 422,
         ErrorCode::UnknownScenario | ErrorCode::UnknownSuite => 404,
-        ErrorCode::ScenarioExists | ErrorCode::LayerConflict => 409,
+        ErrorCode::ScenarioExists
+        | ErrorCode::LayerConflict
+        | ErrorCode::DraftLimit
+        | ErrorCode::ReadOnlyScenario => 409,
         ErrorCode::SnapshotReplaced => 410,
         ErrorCode::TwinChanged => 412,
         ErrorCode::Store

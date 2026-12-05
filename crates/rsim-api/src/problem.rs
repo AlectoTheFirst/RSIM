@@ -48,10 +48,12 @@ pub fn title(code: &str) -> &'static str {
         "layer_conflict" => "Layer conflict",
         "twin_changed" => "Layer changed",
         "precondition_required" => "If-Match missing",
-        "scenario_store" => "Scenario folder not usable",
+        "scenario_store" => "Scenario store not usable",
         "unknown_suite" => "Suite not known",
         "invalid_suite" => "Suite not valid",
         "forbidden" => "Not allowed",
+        "draft_limit" => "Draft limit reached",
+        "read_only_scenario" => "Scenario read only",
         "inventory_unavailable" => "Inventory database not usable",
         _ => "Internal error",
     }
