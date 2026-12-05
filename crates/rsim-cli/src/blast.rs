@@ -818,19 +818,13 @@ pub fn causes(
             }
         }
 
-        for (b, (rem, matched)) in b_flows
-            .into_iter()
-            .zip(b_rem.into_iter().zip(b_matched.into_iter()))
-        {
+        for (b, (rem, matched)) in b_flows.into_iter().zip(b_rem.into_iter().zip(b_matched)) {
             let rest = rem.difference(&matched);
             if !rest.is_empty() {
                 b_left.push((b, rest));
             }
         }
-        for (a, (rem, matched)) in a_flows
-            .into_iter()
-            .zip(a_rem.into_iter().zip(a_matched.into_iter()))
-        {
+        for (a, (rem, matched)) in a_flows.into_iter().zip(a_rem.into_iter().zip(a_matched)) {
             let rest = rem.difference(&matched);
             if !rest.is_empty() {
                 a_left.push((a, rest));
@@ -853,13 +847,13 @@ pub fn causes(
             }
         }
     }
-    for ((b, bp), matched) in b_left.into_iter().zip(b_cross.into_iter()) {
+    for ((b, bp), matched) in b_left.into_iter().zip(b_cross) {
         let rest = bp.difference(&matched);
         if !rest.is_empty() {
             record_removed(&mut acc, &b, rest);
         }
     }
-    for ((a, ap), matched) in a_left.into_iter().zip(a_cross.into_iter()) {
+    for ((a, ap), matched) in a_left.into_iter().zip(a_cross) {
         let rest = ap.difference(&matched);
         if !rest.is_empty() {
             record_added(&mut acc, &a, rest);
