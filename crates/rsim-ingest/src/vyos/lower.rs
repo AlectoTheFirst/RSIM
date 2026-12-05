@@ -118,39 +118,36 @@ impl L<'_> {
     /// interface has an unhandled stanza. At an ingress, the unhandled
     /// stanzas of the device and an input QoS policy apply too.
     fn unhandled_sink(&self, i: &Interface, f: &str) -> Option<AclMatch> {
-        let mut items: Vec<(String, Lines)> = i.unhandled.clone();
-        let mut name = i.name.clone();
+        let mut items: Vec<(String, String, Lines)> = i
+            .unhandled
+            .iter()
+            .map(|(p, x)| (i.name.clone(), p.clone(), *x))
+            .collect();
         if f.starts_with("in/") {
-            let device: Vec<(String, Lines)> = self
-                .cfg
-                .device_unhandled
-                .iter()
-                .cloned()
-                .chain(
-                    self.cfg
-                        .qos
-                        .iter()
-                        .filter(|q| q.direction != "egress")
-                        .map(|q| {
-                            (
-                                format!("qos interface {} {}", q.interface, q.direction),
-                                q.lines,
-                            )
-                        }),
-                )
-                .collect();
-            if !device.is_empty() {
-                name = self.dev.to_string();
-                items = device;
-            }
+            items.extend(
+                self.cfg
+                    .device_unhandled
+                    .iter()
+                    .map(|(p, x)| (self.dev.to_string(), p.clone(), *x)),
+            );
+            items.extend(
+                self.cfg
+                    .qos
+                    .iter()
+                    .filter(|q| q.direction != "egress")
+                    .map(|q| {
+                        let p = format!("qos interface {} {}", q.interface, q.direction);
+                        (self.dev.to_string(), p, q.lines)
+                    }),
+            );
         }
         if items.is_empty() {
             return None;
         }
-        let spans: Vec<SourceSpan> = items.iter().map(|(_, x)| self.span(*x)).collect();
+        let spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
         let rules = items
             .iter()
-            .map(|(path, x)| {
+            .map(|(name, path, x)| {
                 let span = self.span(*x);
                 let rname = format!("{name}: {path} not lowered");
                 match self.gate_scope(path) {
@@ -604,7 +601,7 @@ pub fn lower_in(
         l.id("snat"),
     )));
     let meta = l.meta("local", zone_spans.clone());
-    let local_policy = local_zone.is_some() || cfg.input_filter;
+    let local_policy = local_zone.is_some() || !cfg.input_filter.is_empty();
     l.add(LocalInput {
         meta,
         zone: local_zone.as_deref().map(ZoneId::new),
@@ -1663,23 +1660,23 @@ impl L<'_> {
         // A global filter that the handlers do not read comes first, so the
         // policy is unknown for each packet.
         let whole = self.file.span(1, 1);
-        if self.cfg.forward_filter {
-            self.note("global forward filter not lowered".into());
+        for f in self.cfg.forward_filter.clone() {
+            self.note(format!("global {f:?} forward filter not lowered"));
             forward.insert(
                 0,
                 (
                     ZoneScope::default(),
-                    FRule::unhandled("firewall forward filter", whole.clone()),
+                    unhandled_in(f, format!("firewall {f:?} forward filter"), whole.clone()),
                 ),
             );
         }
-        if self.cfg.input_filter {
-            self.note("global input filter not lowered".into());
+        for f in self.cfg.input_filter.clone() {
+            self.note(format!("global {f:?} input filter not lowered"));
             to_local.insert(
                 0,
                 (
                     ZoneScope::default(),
-                    FRule::unhandled("firewall input filter", whole),
+                    unhandled_in(f, format!("firewall {f:?} input filter"), whole.clone()),
                 ),
             );
         }
@@ -1718,7 +1715,10 @@ impl L<'_> {
             Some(Action::Drop | Action::Reject) => RuleAction::Deny,
             Some(Action::Other(a)) => {
                 self.note(format!("{name}: action {a} not lowered"));
-                return FRule::unhandled(name.to_string(), span);
+                return match family {
+                    Some(f) => unhandled_in(f, name.to_string(), span),
+                    None => FRule::unhandled(name.to_string(), span),
+                };
             }
             None => self.profile.firewall_default,
         };

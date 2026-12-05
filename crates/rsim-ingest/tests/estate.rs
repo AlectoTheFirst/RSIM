@@ -1580,3 +1580,91 @@ fn a_broadcast_relay_makes_only_the_udp_packets_to_its_port_unknown() {
     let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 1900));
     assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
 }
+
+/// The twin with IPv6 on eth0.10 and a default IPv6 route to pppoe0, with
+/// the router config changed by `f`.
+fn twin_v6(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    v["interfaces"]["ethernet"]["eth0"]["vif"]["10"]["address"] =
+        serde_json::json!(["192.0.2.1/26", "2001:db8:10::1/64"]);
+    f(&mut v);
+    let config = serde_json::to_vec_pretty(&v).unwrap();
+    estate_from(
+        &config,
+        |_, b| b,
+        vec![
+            route("2001:db8:10::/64", "connected", "eth0.10"),
+            route("::/0", "kernel", "pppoe0"),
+        ],
+        Vec::new(),
+    )
+    .builder
+    .build()
+    .expect("the twin builds")
+}
+
+fn run_v6(t: &Twin, dst: &str) -> Answer {
+    let h = Header::request(ip("2001:db8:10::5"), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("r1", "eth0.10")
+                .without_reply(),
+        )
+        .expect("the query runs")
+}
+
+#[test]
+fn an_unhandled_ipv4_rule_leaves_the_ipv6_packets_of_its_zone_pair() {
+    let t = twin_v6(|v| {
+        v["firewall"]["ipv4"]["name"]["LAN-WAN"]["rule"]["6"] =
+            serde_json::json!({"action": "jump", "jump-target": "X"});
+        v["firewall"]["zone"]["WAN"]["from"]["LAN"]["firewall"]["ipv6-name"] =
+            serde_json::json!("LAN6-WAN6");
+    });
+    let (kind, steps) = kind_and_steps(&run_v6(&t, "2001:db8:99::1"));
+    assert_eq!(kind, rsim_core::VerdictKind::Exit, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+}
+
+#[test]
+fn an_ipv4_input_filter_leaves_the_ipv6_packets_to_the_router() {
+    let t = twin_v6(|v| {
+        v["firewall"].as_object_mut().unwrap().remove("zone");
+        v["firewall"]["ipv4"]["input"] =
+            serde_json::json!({"filter": {"default-action": "accept"}});
+    });
+    let (kind, steps) = kind_and_steps(&run_v6(&t, "2001:db8:10::1"));
+    assert_eq!(kind, rsim_core::VerdictKind::Deliver, "{steps:#?}");
+}
+
+#[test]
+fn ipsec_and_a_virtual_server_make_each_packet_of_the_router_unknown() {
+    for (key, value, path) in [
+        (
+            "vpn",
+            serde_json::json!({"ipsec": {"interface": "eth1"}}),
+            "vpn/ipsec",
+        ),
+        (
+            "high-availability",
+            serde_json::json!({"virtual-server": {"web": {"port": "80"}}}),
+            "high-availability/virtual-server",
+        ),
+    ] {
+        let t = twin_edited(|v| {
+            v[key] = value;
+        });
+        let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+        assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains(&format!("r1: {path} not lowered"))),
+            "{steps:#?}"
+        );
+    }
+}

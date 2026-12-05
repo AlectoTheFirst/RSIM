@@ -67,21 +67,16 @@ pub struct Interface {
 /// holds the first line, the last line and the path of each unhandled
 /// stanza.
 pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
+    c.device_unhandled = c
+        .gate_stanzas
+        .iter()
+        .filter(|(_, g)| {
+            at.iter()
+                .any(|(first, last, _)| *first <= g.first && g.last <= *last)
+        })
+        .cloned()
+        .collect();
     for (first, last, path) in at {
-        let gate = super::profile::DEVICE_GATE.iter().any(|g| {
-            path.strip_prefix(g)
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-        });
-        if gate {
-            c.device_unhandled.push((
-                path.clone(),
-                Lines {
-                    first: *first,
-                    last: *last,
-                },
-            ));
-            continue;
-        }
         if !path.starts_with("interfaces/") {
             continue;
         }
@@ -279,12 +274,12 @@ pub struct Config {
     pub policy_routes: Vec<PolicyRoute>,
     pub static_routes: Vec<StaticRoute>,
     pub qos: Vec<Qos>,
-    /// True if the config has a global forward filter, which the handlers
-    /// do not read.
-    pub forward_filter: bool,
-    /// True if the config has a global input filter, which the handlers do
+    /// The families with a global forward filter, which the handlers do
     /// not read.
-    pub input_filter: bool,
+    pub forward_filter: Vec<Family>,
+    /// The families with a global input filter, which the handlers do not
+    /// read.
+    pub input_filter: Vec<Family>,
     /// True if the config has a global output filter, which the handlers
     /// do not read.
     pub output_filter: bool,
@@ -298,8 +293,11 @@ pub struct Config {
     /// The interface of each group of `high-availability vrrp group`, with
     /// the lines of the group.
     pub vrrp: Vec<(String, Lines)>,
-    /// The path and the lines of each unhandled stanza of
-    /// [`super::profile::DEVICE_GATE`] ([`set_unhandled`]).
+    /// The path and the lines of each stanza of
+    /// [`super::profile::DEVICE_GATE`] in the config.
+    pub gate_stanzas: Vec<(String, Lines)>,
+    /// The stanzas of `gate_stanzas` inside an unhandled stanza
+    /// ([`set_unhandled`]).
     pub device_unhandled: Vec<(String, Lines)>,
     /// The UDP ports of `service broadcast-relay id * port`, `None` when an
     /// id has no port that the reader can read.
@@ -395,7 +393,15 @@ pub fn read(doc: &Document) -> Config {
         read: BTreeSet::new(),
     };
     let root = &doc.root;
+    let gate_stanzas = super::profile::DEVICE_GATE
+        .iter()
+        .filter_map(|g| {
+            let keys: Vec<&str> = g.split('/').collect();
+            root.at(&keys).map(|s| ((*g).to_string(), Lines::of(s)))
+        })
+        .collect();
     let mut c = Config {
+        gate_stanzas,
         broadcast_relay_ports: root
             .at(&["service", "broadcast-relay", "id"])
             .and_then(|ids| {
@@ -608,9 +614,13 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
 }
 
 fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
-    for family in ["ipv4", "ipv6"] {
-        c.forward_filter |= fw.at(&[family, "forward"]).is_some();
-        c.input_filter |= fw.at(&[family, "input"]).is_some();
+    for (family, f) in [("ipv4", Family::V4), ("ipv6", Family::V6)] {
+        if fw.at(&[family, "forward"]).is_some() {
+            c.forward_filter.push(f);
+        }
+        if fw.at(&[family, "input"]).is_some() {
+            c.input_filter.push(f);
+        }
         c.output_filter |= fw.at(&[family, "output"]).is_some();
     }
     if let Some(groups) = fw.get("group") {
