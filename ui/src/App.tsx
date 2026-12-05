@@ -1,7 +1,7 @@
 // The page: the frame with the top bar, and the views. The
 // page holds the query of the Trace view and its answer.
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiProblem, type ServerTiming, type TwinRef, addScenarioLayer, createQuery, getCatalog, getQuery, getSourceLines, getTwin, listTwins, onReplaced } from "./api/client";
+import { ApiProblem, type ServerTiming, type TwinRef, createQuery, deleteDraft, getCatalog, getDraft, getQuery, getScenario, getSourceLines, getTwin, listTwins, onReplaced, promoteDraft } from "./api/client";
 import type { Me, PathAnswer, SetAnswer, Span, TableDef, Twin } from "./api/types";
 import { AdminView } from "./admin/AdminView";
 import { TokensView } from "./auth/TokensView";
@@ -14,14 +14,15 @@ import { navFor, type View } from "./page/frame";
 import { ToastHost } from "./page/Toast";
 import { toast } from "./page/notes";
 import { TopBar } from "./page/TopBar";
-import { deviceTopologySearch, functionsSearch, isSnapshot, newerRun, pinnedRun, queryOf, scenarioOf, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withTwin } from "./page/url";
+import { deviceTopologySearch, draftOf, functionsSearch, isSnapshot, newerRun, pinnedRun, queryOf, scenarioOf, tableSearch, topologySearch, twinState, twinStateText, viewOf, viewSearch, whatIfSearch, withDraft, withTwin } from "./page/url";
 import { type Fields, fieldsOf, requestBody } from "./page/query";
 import { TablesView } from "./tables/TablesView";
 import { TopologyView } from "./topology/TopologyView";
 import { type Prefs, applyTheme, loadPrefs, savePrefs } from "./theme";
 import { WhatIfBar } from "./whatif/WhatIfBar";
 import { WhatIfView } from "./whatif/WhatIfView";
-import { type EditIn, type WhatIfMode, type WhatIfSession, activeDownTargets, activeTwinId, enabledLayerCount, parseEditsOverlay } from "./whatif/model";
+import { type EditIn, type WhatIfMode, type WhatIfSession, activeTwinId, draftOfTwin, enabledLayerCount, parseEditsOverlay, sessionOf } from "./whatif/model";
+import { addLayerOrDraft, exportSessionSpec, storeDraft, storedDraft } from "./whatif/ops";
 
 interface Result {
   twin: string;
@@ -104,6 +105,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const [whatIfSession, setWhatIfSession] = useState<WhatIfSession | null>(null);
   const [whatIfMode, setWhatIfMode] = useState<WhatIfMode>("scenario");
   const [whatIfSuites, setWhatIfSuites] = useState<string[]>([]);
+  // Whether the read of the draft of the URL or of the session storage is done.
+  const [draftRestored, setDraftRestored] = useState(false);
+  const sessionRef = useRef<WhatIfSession | null>(null);
+  sessionRef.current = whatIfSession;
   const urlView = viewOf(search);
   const view: View | null =
     urlView === "Tokens"
@@ -121,7 +126,6 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
   const state = twinState(listed ? twins : null, twin);
   const usable = state === "ready" ? twin : "";
   const evalTwin = activeTwinId(usable, whatIfSession, whatIfMode);
-  const downTargets = useMemo(() => activeDownTargets(whatIfSession, whatIfMode), [whatIfSession, whatIfMode]);
   const whatIfCount = enabledLayerCount(whatIfSession);
   const whatIfOverlay = useMemo(
     () => (whatIfSession && whatIfMode === "scenario" ? parseEditsOverlay(whatIfSession) : null),
@@ -166,10 +170,48 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     getTwin(usable)
       .then((t) => setInfo(t.twin))
       .catch(() => setInfo(null));
-    setWhatIfSession((prev) =>
-      prev?.kind === "unnamed" && prev.base !== usable ? { ...prev, base: usable } : prev,
-    );
   }, [usable]);
+
+  /**
+   * Sets the active session. A session of another scenario selects the
+   * suites that the scenario declares, when it declares any.
+   */
+  function applySession(s: WhatIfSession | null) {
+    const prev = sessionRef.current;
+    if (s && s.scenario.scenario !== prev?.scenario.scenario && (s.scenario.suites ?? []).length > 0) {
+      setWhatIfSuites([...(s.scenario.suites ?? [])]);
+    }
+    sessionRef.current = s;
+    setWhatIfSession(s);
+    if (s) setWhatIfMode("scenario");
+  }
+
+  useEffect(() => {
+    // The draft of the URL, of the twin of the URL or of the session storage.
+    const u = new URLSearchParams(window.location.search);
+    const name = canWhatIfRead ? (draftOf(window.location.search) ?? draftOfTwin(u.get("twin") ?? "") ?? storedDraft()) : null;
+    if (!name) {
+      setDraftRestored(true);
+      return;
+    }
+    getDraft(name)
+      .then((sc) => {
+        if (!sessionRef.current) applySession(sessionOf(sc));
+      })
+      .catch(() => storeDraft(null))
+      .finally(() => setDraftRestored(true));
+  }, []);
+
+  const activeDraft = whatIfSession?.kind === "draft" ? whatIfSession.scenario.scenario : null;
+  useEffect(() => {
+    if (!draftRestored) return;
+    storeDraft(activeDraft);
+    const next = withDraft(window.location.search, activeDraft);
+    if (next !== window.location.search) {
+      window.history.replaceState(null, "", next || "/");
+      setSearch(next);
+    }
+  }, [activeDraft, draftRestored, search]);
 
   async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
     if (!canQuery) return;
@@ -177,7 +219,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setProblem(null);
     try {
       const { out, timing } = await getQuery(t, qid, down);
-      // An unnamed link-down twin is addressed by its base snapshot plus `down`.
+      // A twin with `down` is addressed by its base snapshot plus `down`.
       const resultTwin = down.length > 0 ? out.twin.base : out.twin.id;
       setResult({ twin: resultTwin, qid, out, ms: performance.now() - since, timing, down: [...down] });
       // A query on the store pins the page to the run of its answer.
@@ -248,7 +290,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setTwin(run);
     if (result && view === "Trace") {
       window.history.pushState(null, "", `?twin=${encodeURIComponent(run)}&q=${encodeURIComponent(result.qid)}`);
-      void load(run, result.qid, performance.now(), downTargets);
+      void load(run, result.qid, performance.now());
     } else if (view === "Trace") {
       window.history.pushState(null, "", `?twin=${encodeURIComponent(run)}`);
     } else {
@@ -277,13 +319,13 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     setProblem(null);
     const since = performance.now();
     try {
-      const made = await createQuery(targetTwin, requestBody(fields), downTargets);
+      const made = await createQuery(targetTwin, requestBody(fields));
       // The answer of a query on the store pins the page to its run.
       if (made.twin !== targetTwin && !whatIfSession) setTwin(made.twin);
       refreshTwins();
       const search = `?twin=${encodeURIComponent(made.twin)}&q=${encodeURIComponent(made.qid)}`;
       window.history.pushState(null, "", search);
-      await load(made.twin, made.qid, since, downTargets);
+      await load(made.twin, made.qid, since);
     } catch (e) {
       setResult(null);
       setProblem(e instanceof ApiProblem ? `query refused: ${e.detail}` : String(e));
@@ -319,41 +361,33 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
 
   const timing = result && !busy ? timingText(result.ms, result.timing) : null;
 
-  const onWhatIfNamedEdit =
-    canWhatIfWrite && whatIfSession?.kind === "named"
-      ? async (title: string | null, edits: EditIn[]) => {
-          try {
-            const sc = await addScenarioLayer(whatIfSession.scenario.scenario, { title, enabled: true, edits });
-            setWhatIfSession({ kind: "named", scenario: sc });
-            setWhatIfMode("scenario");
-            toast(`layer ${sc.layers.length} added to ${sc.scenario}`);
-          } catch (e: unknown) {
-            toast(e instanceof ApiProblem ? e.detail : String(e));
-          }
-        }
-      : undefined;
+  const errText = (e: unknown) => (e instanceof ApiProblem ? e.detail : String(e));
 
-  const onWhatIfDown = canWhatIfRead
-    ? (target: string) => {
-        setWhatIfSession((prev) => {
-          if (prev?.kind === "unnamed") {
-            const nextId = prev.downs.reduce((m, d) => Math.max(m, d.id), 0) + 1;
-            return { ...prev, downs: [...prev.downs, { id: nextId, target, enabled: true }] };
-          }
-          return { kind: "unnamed", base: usable || twin, downs: [{ id: 1, target, enabled: true }] };
-        });
-        setWhatIfMode("scenario");
-        toast(`link-down ${target} staged`);
+  /**
+   * Adds a layer to the active session when the user can change it, else to
+   * a new draft: a copy of the active scenario, or a draft on the selected
+   * snapshot with no active scenario.
+   */
+  const onWhatIfEdit = canWhatIfRead
+    ? async (title: string | null, edits: EditIn[]) => {
+        try {
+          const out = await addLayerOrDraft(sessionRef.current, canWhatIfWrite, isSnapshot(usable) ? usable : null, { title, enabled: true, edits });
+          applySession(sessionOf(out.scenario));
+          toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added to ${out.scenario.scenario}`);
+        } catch (e: unknown) {
+          toast(errText(e));
+        }
       }
     : undefined;
 
+  const openScenario = (kind: "draft" | "named", name: string) => {
+    (kind === "draft" ? getDraft(name) : getScenario(name))
+      .then((sc) => applySession(sessionOf(sc)))
+      .catch((e: unknown) => toast(errText(e)));
+  };
+
   const activeTwin = evalTwin || twin;
-  const traceBaseTwin =
-    whatIfSession && whatIfMode === "scenario"
-      ? whatIfSession.kind === "named"
-        ? whatIfSession.scenario.base
-        : usable || whatIfSession.base || null
-      : null;
+  const traceBaseTwin = whatIfSession && whatIfMode === "scenario" ? whatIfSession.scenario.base : null;
 
   let content;
   if (view === null) {
@@ -396,13 +430,10 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <div class="page fill">
         <WhatIfView
           twin={usable}
-          latest={newerRun(twins, twin)}
+          held={twins.find((t) => t.id === "store")?.held ?? null}
           initialScenario={scenarioOf(search)}
           session={whatIfSession}
-          onSession={(s) => {
-            setWhatIfSession(s);
-            if (s) setWhatIfMode("scenario");
-          }}
+          onSession={applySession}
           suites={whatIfSuites}
           onSuites={setWhatIfSuites}
           canWrite={canWhatIfWrite}
@@ -427,7 +458,6 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
         <TopologyView
           twin={evalTwin}
           qid={queryOf(search)}
-          down={downTargets}
           search={search}
           navigate={navigate}
           onFunctions={canFunctions ? (device) => navigate(functionsSearch(activeTwin, device)) : undefined}
@@ -446,9 +476,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           canReadGuests={canGuests}
           canReadAttachments={canAttachments}
           whatIf={whatIfOverlay}
-          whatIfNamed={whatIfSession?.kind === "named"}
-          onWhatIfNamed={onWhatIfNamedEdit}
-          onWhatIfDown={onWhatIfDown}
+          onWhatIfEdit={onWhatIfEdit}
         />
       </div>
     );
@@ -457,7 +485,6 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <div class="page fill">
         <TablesView
           twin={activeTwin}
-          down={downTargets}
           row={prefs.row}
           catalog={catalog}
           search={search}
@@ -486,7 +513,6 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
       <TraceView
         twin={activeTwin}
         baseTwin={traceBaseTwin}
-        down={downTargets}
         fields={fields}
         onFields={setFields}
         result={result}
@@ -534,12 +560,41 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
           session={whatIfSession}
           mode={whatIfMode}
           onMode={setWhatIfMode}
+          onSwitch={openScenario}
+          canWrite={canWhatIfWrite}
+          onSave={async (name) => {
+            try {
+              const sc = await promoteDraft(whatIfSession.scenario.scenario, name);
+              applySession(sessionOf(sc));
+              toast(`scenario ${sc.scenario} saved`);
+              return true;
+            } catch (e: unknown) {
+              toast(errText(e));
+              return false;
+            }
+          }}
+          onExport={() => void exportSessionSpec(whatIfSession).catch((e: unknown) => toast(errText(e)))}
           showOpenWhatIf={canWhatIfRead && view !== "What-If"}
           onOpenWhatIf={() =>
-            navigate(whatIfSearch(twin, whatIfSession.kind === "named" ? whatIfSession.scenario.scenario : null))
+            navigate(
+              whatIfSearch(
+                twin,
+                whatIfSession.kind === "named" ? whatIfSession.scenario.scenario : null,
+                whatIfSession.kind === "draft" ? whatIfSession.scenario.scenario : null,
+              ),
+            )
           }
+          onDiscard={() => {
+            const name = whatIfSession.scenario.scenario;
+            deleteDraft(name)
+              .then(() => {
+                applySession(null);
+                toast(`draft ${name} discarded`);
+              })
+              .catch((e: unknown) => toast(errText(e)));
+          }}
           onClose={() => {
-            setWhatIfSession(null);
+            applySession(null);
             setWhatIfMode("scenario");
           }}
           onCopy={copy}

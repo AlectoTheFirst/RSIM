@@ -1,6 +1,7 @@
-// The What-If model: active scenario session (named or unnamed link-down),
-// layer edit builders and validators, topology overlay extraction, impact
-// summaries and filtering, and CLI command formatting.
+// The What-If model: the active session (a draft or a named scenario), the
+// scenario list groups, layer edit builders, parsers and validators, topology
+// overlay extraction, impact summaries and filtering, and CLI command
+// formatting.
 import type { components } from "../api/schema";
 import { headerValues, partFields } from "../ladder/setLayout";
 
@@ -36,52 +37,119 @@ export type SummaryResultJson = components["schemas"]["SummaryResultJson"];
 export type QueryDiffOut = components["schemas"]["QueryDiffOut"];
 export type BranchChange = components["schemas"]["BranchChange"];
 
-/** One link-down item in an unnamed session (used when the server has no `--scenarios` folder). */
-export interface UnnamedDown {
-  id: number;
-  target: string;
-  enabled: boolean;
-}
+export type ScenarioSpec = components["schemas"]["ScenarioSpec"];
+export type ScenarioOrigin = components["schemas"]["ScenarioOrigin"];
+export type BaseState = components["schemas"]["BaseState"];
 
-/** The active what-if session held by the page. */
-export type WhatIfSession =
-  | { kind: "named"; scenario: ScenarioOut }
-  | { kind: "unnamed"; base: string; downs: UnnamedDown[] };
+/** The active what-if session held by the page: a private draft, or a named scenario of the server. */
+export type WhatIfSession = { kind: "draft"; scenario: ScenarioOut } | { kind: "named"; scenario: ScenarioOut };
 
 export type WhatIfMode = "base" | "scenario";
+
+/** The session of a scenario: a draft for the origin `draft`, else a named scenario. */
+export function sessionOf(scenario: ScenarioOut): WhatIfSession {
+  return scenario.origin === "draft" ? { kind: "draft", scenario } : { kind: "named", scenario };
+}
+
+/** True for a scenario of the origin `github_branch` or `github_pr`. */
+export function isGithub(origin: ScenarioOrigin | null | undefined): boolean {
+  return origin === "github_branch" || origin === "github_pr";
+}
+
+/**
+ * Whether the user can change the layers of a session: a draft with
+ * `rsim.whatif.read`, a workspace scenario with `rsim.whatif.write`, and a
+ * GitHub scenario never.
+ */
+export function sessionEditable(session: WhatIfSession | null, canWrite: boolean): boolean {
+  if (!session) return false;
+  if (session.kind === "draft") return true;
+  return canWrite && !isGithub(session.scenario.origin);
+}
+
+/** The text of the origin pill of a scenario. */
+export function originLabel(s: { origin?: ScenarioOrigin; pr_number?: number | null }): string {
+  switch (s.origin) {
+    case "draft":
+      return "draft";
+    case "github_pr":
+      return s.pr_number != null ? `PR #${s.pr_number}` : "PR";
+    case "github_branch":
+      return "github";
+    default:
+      return "workspace";
+  }
+}
+
+/** The text of the freshness pill of a base state, or null with no state. */
+export function freshnessLabel(state: BaseState | null | undefined): string | null {
+  if (state === "stale") return "needs rebase";
+  return state ?? null;
+}
+
+/** The short form of a Git commit, 7 hex digits. */
+export function shortSha(sha: string | null | undefined): string | null {
+  return sha ? sha.slice(0, 7) : null;
+}
+
+export type ScenarioGroupLabel = "Open PRs" | "Repository" | "Workspace" | "Draft";
+
+/** One group of the scenario list. */
+export interface ScenarioGroup {
+  label: ScenarioGroupLabel;
+  items: ScenarioBrief[];
+}
+
+/**
+ * The scenario list in the groups `Open PRs`, `Repository`, `Workspace` and
+ * `Draft`, each in name order, filtered by a case-insensitive substring of
+ * the name, the description, the author, the branch or the PR number. A
+ * group with no item is left out.
+ */
+export function groupScenarios(scenarios: readonly ScenarioBrief[], drafts: readonly ScenarioBrief[], query: string): ScenarioGroup[] {
+  const matches = (s: ScenarioBrief) =>
+    filterByQuery([s], query, (x) => [x.scenario, x.description, x.author, x.source_ref, x.pr_number != null ? `#${x.pr_number}` : null]).length > 0;
+  const byName = (a: ScenarioBrief, b: ScenarioBrief) => a.scenario.localeCompare(b.scenario);
+  const groups: ScenarioGroup[] = [
+    { label: "Open PRs", items: scenarios.filter((s) => s.origin === "github_pr") },
+    { label: "Repository", items: scenarios.filter((s) => s.origin === "github_branch") },
+    { label: "Workspace", items: scenarios.filter((s) => !isGithub(s.origin) && s.origin !== "draft") },
+    { label: "Draft", items: [...drafts, ...scenarios.filter((s) => s.origin === "draft")] },
+  ];
+  return groups
+    .map((g) => ({ label: g.label, items: g.items.filter(matches).sort(byName) }))
+    .filter((g) => g.items.length > 0);
+}
 
 /** The number of enabled layers in the active session. */
 export function enabledLayerCount(session: WhatIfSession | null): number {
   if (!session) return 0;
-  if (session.kind === "named") return session.scenario.layers.filter((l) => l.enabled).length;
-  return session.downs.filter((d) => d.enabled).length;
+  return session.scenario.layers.filter((l) => l.enabled).length;
 }
 
 /** The total number of layers in the active session. */
 export function totalLayerCount(session: WhatIfSession | null): number {
   if (!session) return 0;
-  return session.kind === "named" ? session.scenario.layers.length : session.downs.length;
+  return session.scenario.layers.length;
 }
 
 /** The twin identifier to evaluate for views when a session is active. */
 export function activeTwinId(baseTwin: string, session: WhatIfSession | null, mode: WhatIfMode): string {
   if (!session || mode === "base") return baseTwin;
-  if (session.kind === "named") return session.scenario.twin.id;
-  return baseTwin;
+  return session.scenario.twin.id;
 }
 
-/** The enabled `down` targets of an unnamed session, or empty for a named session. */
-export function activeDownTargets(session: WhatIfSession | null, mode: WhatIfMode): string[] {
-  if (!session || mode === "base" || session.kind !== "unnamed") return [];
-  return session.downs.filter((d) => d.enabled).map((d) => d.target);
+/** The draft name of a draft twin `<snapshot>~d-<16 hex>~<hash>`, or null for another twin. */
+export function draftOfTwin(twin: string): string | null {
+  return /^[^~]+~(d-[0-9a-f]{16})~[^~]+$/.exec(twin)?.[1] ?? null;
 }
 
-/** Whether a string is a valid scenario name (`[a-z0-9_-]`, 1..=63 bytes). */
+/** Whether a string is a valid scenario name (`[a-z0-9-]`, 1..=63 bytes). */
 export function scenarioNameError(name: string): string | null {
   const s = name.trim();
   if (!s) return "name is required";
   if (s.length > 63) return "at most 63 characters";
-  if (!/^[a-z0-9_-]+$/.test(s)) return "lowercase letters, digits, - and _ only";
+  if (!/^[a-z0-9-]+$/.test(s)) return "lowercase letters, digits and - only";
   return null;
 }
 
@@ -156,6 +224,97 @@ export interface EditDraft {
   patchOp: PatchOp;
   vendor: "vyos" | "nxos" | "iosxr" | "iosxe";
   text: string;
+  /** The path of a loaded `patch-stanza` edit, used while `stanzaPath` equals its text form. */
+  pathSteps: PathStep[] | null;
+}
+
+/** The 15 edit kinds of `EDIT_GROUPS`, in their order. */
+export const EDIT_KINDS: readonly EditFormKind[] = EDIT_GROUPS.flatMap((g) => g.items.map((it) => it.kind));
+
+/** The text form of a stanza path: the keys joined by ` / `, an index as `[n]`. */
+export function stanzaPathText(path: readonly PathStep[]): string {
+  return path.map((p) => (p.index != null ? `${p.key}[${p.index}]` : p.key)).join(" / ");
+}
+
+/** A `device:interface` target split at its first colon, or null. */
+function splitTarget(t: string | undefined): [string, string] | null {
+  if (!t) return null;
+  const i = t.indexOf(":");
+  return i > 0 && i < t.length - 1 ? [t.slice(0, i), t.slice(i + 1)] : null;
+}
+
+/**
+ * The form of one edit for the layer composer, or null for an edit that no
+ * form of `EDIT_KINDS` builds. `buildEditIn` of the result gives the same edit.
+ */
+export function draftFromEdit(e: EditIn): EditDraft | null {
+  switch (e.kind) {
+    case "merge-snippet":
+      return { ...emptyDraft("merge-snippet", e.device), section: e.section, text: e.text };
+    case "replace-section":
+      return { ...emptyDraft("replace-section", e.device), section: e.section, baseHash: e.base_hash, text: e.text };
+    case "patch-stanza":
+      return {
+        ...emptyDraft("patch-stanza", e.device),
+        section: e.section,
+        stanzaPath: stanzaPathText(e.path),
+        pathSteps: e.path,
+        patchOp: e.op,
+        text: e.text ?? "",
+      };
+    case "add-device":
+      return { ...emptyDraft("add-device", e.device), vendor: e.vendor as EditDraft["vendor"], text: e.text };
+    default:
+      break;
+  }
+  const p = e.text.trim().split(/\s+/);
+  const [cmd] = p;
+  if (e.kind === "state") {
+    if (cmd === "link-down" && p.length === 2) {
+      const t = splitTarget(p[1]);
+      return t ? emptyDraft("link-down", t[0], t[1]) : null;
+    }
+    if (cmd === "device-down" && p.length === 2) return emptyDraft("device-down", p[1]);
+    if (cmd === "link-add" && p.length === 3) {
+      const a = splitTarget(p[1]);
+      const b = splitTarget(p[2]);
+      return a && b ? { ...emptyDraft("link-add", a[0], a[1]), farDevice: b[0], farIface: b[1] } : null;
+    }
+    if (cmd === "link-override" && p.length === 4 && p[2] === "mtu") {
+      const t = splitTarget(p[1]);
+      return t ? { ...emptyDraft("link-override", t[0], t[1]), numberValue: p[3]! } : null;
+    }
+    if ((cmd === "session-down" || cmd === "session-up") && p.length === 5 && (p[1] === "bgp" || p[1] === "ospf")) {
+      return { ...emptyDraft(cmd, p[2]), protocol: p[1] as EditDraft["protocol"], vrf: p[3]!, neighbor: p[4]! };
+    }
+    if (cmd === "external-route" && p.length >= 6 && (p[1] === "inject" || p[1] === "withdraw")) {
+      return {
+        ...emptyDraft("external-route", p[2]),
+        routeVerb: p[1] as EditDraft["routeVerb"],
+        vrf: p[3]!,
+        neighbor: p[4]!,
+        prefix: p[5]!,
+        routeAttrs: p.slice(6).join(" "),
+      };
+    }
+    return null;
+  }
+  if (e.kind === "semantic") {
+    if (cmd === "ospf-cost" && p.length === 3) {
+      const t = splitTarget(p[1]);
+      return t ? { ...emptyDraft("ospf-cost", t[0], t[1]), numberValue: p[2]! } : null;
+    }
+    return null;
+  }
+  if (cmd === "drain-device" && p.length === 2) return emptyDraft("drain-device", p[1]);
+  if (cmd === "fail-selector" && p.length === 3 && p[1] === "devices") {
+    return { ...emptyDraft("fail-devices"), devicesList: p[2]!.split(",").join(", ") };
+  }
+  if (cmd === "fail-selector" && p.length === 3 && p[1] === "links") {
+    const [a, b, ...rest] = p[2]!.split(",");
+    return a && b && rest.length === 0 ? { ...emptyDraft("fail-links", a), farDevice: b } : null;
+  }
+  return null;
 }
 
 export function emptyDraft(kind: EditFormKind = "link-down", device = "", iface = ""): EditDraft {
@@ -179,6 +338,7 @@ export function emptyDraft(kind: EditFormKind = "link-down", device = "", iface 
     patchOp: "set",
     vendor: "vyos",
     text: "",
+    pathSteps: null,
   };
 }
 
@@ -282,7 +442,8 @@ export function buildEditIn(d: EditDraft): { edit: EditIn } | { error: string } 
     case "patch-stanza": {
       if (!dev) return { error: "device required" };
       const sec = word(d.section) || "config";
-      const path: PathStep[] = d.stanzaPath
+      const loaded = d.pathSteps !== null && stanzaPathText(d.pathSteps) === d.stanzaPath ? d.pathSteps : null;
+      const path: PathStep[] = loaded ?? d.stanzaPath
         .split("/")
         .map((s) => s.trim())
         .filter(Boolean)
@@ -379,16 +540,12 @@ export function parseEditsOverlay(session: WhatIfSession | null): TopologyOverla
   };
 
   const texts: string[] = [];
-  if (session.kind === "unnamed") {
-    for (const d of session.downs) if (d.enabled) texts.push(`link-down ${d.target}`);
-  } else {
-    for (const l of session.scenario.layers) {
-      if (!l.enabled) continue;
-      for (const e of l.edits) texts.push(e);
-    }
-    for (const p of session.scenario.previews ?? []) {
-      editedDevices.add(p.device);
-    }
+  for (const l of session.scenario.layers) {
+    if (!l.enabled) continue;
+    for (const e of l.edits) texts.push(e);
+  }
+  for (const p of session.scenario.previews ?? []) {
+    editedDevices.add(p.device);
   }
 
   for (const t of texts) {
@@ -532,15 +689,24 @@ export function filterByQuery<T>(items: readonly T[], query: string, fields: (it
   return items.filter((item) => fields(item).some((v) => v != null && v.toLowerCase().includes(q)));
 }
 
-/** Formats the `rsim impact` CLI command equivalent to the current session. */
+/**
+ * The `rsim impact` command of the session, or an empty string when the CLI
+ * cannot evaluate it: a draft whose enabled edits are not all `link-down`.
+ * A named scenario uses `--scenario`, and a draft uses one `--down` for each
+ * enabled `link-down` edit.
+ */
 export function rsimCommand(session: WhatIfSession | null, suites: readonly string[] = []): string {
   if (!session) return "";
   const parts = ["rsim", "impact", "store:<data>"];
   if (session.kind === "named") {
     parts.push("--scenario", session.scenario.scenario, "--scenarios", "<scenarios>");
   } else {
-    for (const d of session.downs) {
-      if (d.enabled) parts.push("--down", d.target);
+    const edits = session.scenario.layers.filter((l) => l.enabled).flatMap((l) => l.edits);
+    if (edits.length === 0) return "";
+    for (const e of edits) {
+      const m = /^link-down (\S+:\S+)$/.exec(e.trim());
+      if (!m) return "";
+      parts.push("--down", m[1]!);
     }
   }
   for (const s of suites) parts.push("--suite", s);

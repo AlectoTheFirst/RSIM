@@ -1,5 +1,6 @@
-// Composer for adding a layer to a named scenario (or link-down edits to an
-// unnamed session), supporting all edit planes and multi-edit bundles.
+// Composer of a layer of a draft or a named scenario with each edit kind of
+// `EDIT_GROUPS` and multi-edit bundles. With `initialLayer`, it changes the
+// edits and the title of that layer.
 import { useState } from "preact/hooks";
 import { Icon } from "../page/Icon";
 import { SIZE } from "../theme";
@@ -9,15 +10,21 @@ import {
   type EditDraft,
   type EditFormKind,
   type EditIn,
+  type LayerOut,
   type PatchOp,
   buildEditIn,
+  draftFromEdit,
   editSummary,
   emptyDraft,
 } from "./model";
 
+/** The staged edits and the form of a layer: the last edit that has a form goes to the form. */
+function initialState(edits: readonly EditIn[]): { staged: EditIn[]; form: EditDraft | null } {
+  const last = edits.length > 0 ? draftFromEdit(edits[edits.length - 1]!) : null;
+  return last ? { staged: edits.slice(0, -1), form: last } : { staged: [...edits], form: null };
+}
+
 export function LayerEditor(props: {
-  /** True when the server supports named scenarios and all edit planes. */
-  named: boolean;
   /** Twin identifier used to browse collected device config lines. */
   twin?: string;
   /** Optional initial device, interface and config fields pre-filled from another view. */
@@ -27,19 +34,26 @@ export function LayerEditor(props: {
   initialSection?: string;
   initialBaseHash?: string;
   initialText?: string;
+  /** The layer to change. */
+  initialLayer?: LayerOut;
+  /** The full edits of `initialLayer`, from the export of its scenario. */
+  initialEdits?: readonly EditIn[];
   busy: boolean;
-  onSubmitNamed: (title: string | null, edits: EditIn[]) => void;
-  onSubmitDown: (target: string) => void;
+  onSubmit: (title: string | null, edits: EditIn[]) => void;
   onCancel: () => void;
 }) {
-  const [title, setTitle] = useState("");
-  const [draft, setDraft] = useState<EditDraft>(() => ({
-    ...emptyDraft(props.initialKind ?? "link-down", props.initialDevice ?? "", props.initialIface ?? ""),
-    ...(props.initialSection ? { section: props.initialSection } : {}),
-    ...(props.initialBaseHash ? { baseHash: props.initialBaseHash } : {}),
-    ...(props.initialText ? { text: props.initialText } : {}),
-  }));
-  const [staged, setStaged] = useState<EditIn[]>([]);
+  const [init] = useState(() => initialState(props.initialLayer ? (props.initialEdits ?? []) : []));
+  const [title, setTitle] = useState(props.initialLayer?.title ?? "");
+  const [draft, setDraft] = useState<EditDraft>(
+    () =>
+      init.form ?? {
+        ...emptyDraft(props.initialKind ?? "link-down", props.initialDevice ?? "", props.initialIface ?? ""),
+        ...(props.initialSection ? { section: props.initialSection } : {}),
+        ...(props.initialBaseHash ? { baseHash: props.initialBaseHash } : {}),
+        ...(props.initialText ? { text: props.initialText } : {}),
+      },
+  );
+  const [staged, setStaged] = useState<EditIn[]>(init.staged);
   const [error, setError] = useState<string | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
 
@@ -74,15 +88,23 @@ export function LayerEditor(props: {
     setDraft(emptyDraft(draft.kind, draft.device, ""));
   };
 
+  /** Loads staged edit `idx` into the form; a valid form edit takes its place in the list. */
+  const loadStaged = (idx: number) => {
+    const next = draftFromEdit(staged[idx]!);
+    if (!next) return;
+    const current = buildEditIn(draft);
+    setStaged((list) => {
+      const out = [...list];
+      if ("edit" in current) out.splice(idx, 1, current.edit);
+      else out.splice(idx, 1);
+      return out;
+    });
+    setDraft(next);
+    setError(null);
+  };
+
   const submit = (e: Event) => {
     e.preventDefault();
-    if (!props.named) {
-      const built = stageCurrent();
-      if (!built || built.kind !== "state") return;
-      const target = built.text.replace(/^link-down\s+/, "");
-      props.onSubmitDown(target);
-      return;
-    }
     let edits = staged;
     if (staged.length === 0) {
       const single = stageCurrent();
@@ -92,45 +114,41 @@ export function LayerEditor(props: {
       const extra = buildEditIn(draft);
       if ("edit" in extra) edits = [...staged, extra.edit];
     }
-    props.onSubmitNamed(title.trim() || null, edits);
+    props.onSubmit(title.trim() || null, edits);
   };
 
   const k = draft.kind;
   const needsDevice = k !== "fail-devices";
   const needsIface = k === "link-down" || k === "link-add" || k === "link-override" || k === "ospf-cost";
   const isConfigEdit = k === "merge-snippet" || k === "replace-section" || k === "patch-stanza";
-  const canBrowseConfig = Boolean(props.named && props.twin && draft.device.trim() && isConfigEdit);
+  const canBrowseConfig = Boolean(props.twin && draft.device.trim() && isConfigEdit);
 
   return (
     <form class="whatif-editor" onSubmit={submit}>
-      {props.named ? (
-        <>
-          <label class="whatif-field">
-            <span class="t-label">Title</span>
-            <input
-              type="text"
-              class="t-value"
-              value={title}
-              placeholder="Optional layer title"
-              onInput={(e) => setTitle(e.currentTarget.value)}
-            />
-          </label>
-          <label class="whatif-field">
-            <span class="t-label">Edit kind</span>
-            <select class="t-body" value={k} onChange={(e) => changeKind(e.currentTarget.value as EditFormKind)}>
-              {EDIT_GROUPS.map((g) => (
-                <optgroup key={g.label} label={g.label}>
-                  {g.items.map((it) => (
-                    <option key={it.kind} value={it.kind}>
-                      {it.label}
-                    </option>
-                  ))}
-                </optgroup>
+      <label class="whatif-field">
+        <span class="t-label">Title</span>
+        <input
+          type="text"
+          class="t-value"
+          value={title}
+          placeholder="Optional layer title"
+          onInput={(e) => setTitle(e.currentTarget.value)}
+        />
+      </label>
+      <label class="whatif-field">
+        <span class="t-label">Edit kind</span>
+        <select class="t-body" value={k} onChange={(e) => changeKind(e.currentTarget.value as EditFormKind)}>
+          {EDIT_GROUPS.map((g) => (
+            <optgroup key={g.label} label={g.label}>
+              {g.items.map((it) => (
+                <option key={it.kind} value={it.kind}>
+                  {it.label}
+                </option>
               ))}
-            </select>
-          </label>
-        </>
-      ) : null}
+            </optgroup>
+          ))}
+        </select>
+      </label>
 
       {needsDevice ? (
         <label class="whatif-field">
@@ -360,6 +378,11 @@ export function LayerEditor(props: {
           {staged.map((s, idx) => (
             <li key={idx} class="whatif-staged-item">
               <span class="t-value">{editSummary(s)}</span>
+              {draftFromEdit(s) ? (
+                <button type="button" class="ghost" onClick={() => loadStaged(idx)}>
+                  Edit
+                </button>
+              ) : null}
               <button
                 type="button"
                 class="icon small"
@@ -377,14 +400,12 @@ export function LayerEditor(props: {
 
       <div class="whatif-editor-actions group">
         <button type="submit" class="primary" disabled={props.busy}>
-          {props.named ? "Add layer" : "Add link-down"}
+          {props.initialLayer ? "Save layer" : "Add layer"}
         </button>
-        {props.named ? (
-          <button type="button" onClick={addAnother} disabled={props.busy}>
-            <Icon name="add" size={SIZE.iconSmall} />
-            Bundle edit
-          </button>
-        ) : null}
+        <button type="button" onClick={addAnother} disabled={props.busy}>
+          <Icon name="add" size={SIZE.iconSmall} />
+          Bundle edit
+        </button>
         <button type="button" onClick={props.onCancel} disabled={props.busy}>
           Cancel
         </button>

@@ -1,24 +1,26 @@
-// The What-If view: named scenarios (or unnamed link-down session), ordered
-// layers with enable toggles and previews, guardrail suite selection,
-// epistemic impact report, blast radius, N-1 link-failure sweep, and the
-// detail panel of the selected change or preview.
+// The What-If view: the scenario list by origin with the actions of the
+// active draft or named scenario, ordered layers with enable toggles,
+// previews and edits, guardrail suite selection, epistemic impact report,
+// blast radius, N-1 link-failure sweep, and the detail panel of the selected
+// change or preview.
 import { useEffect, useMemo, useState } from "preact/hooks";
 import {
   ApiProblem,
-  addScenarioLayer,
-  changeScenarioLayer,
   cloneScenario,
+  createDraft,
   createScenario,
-  deleteScenarioLayer,
+  deleteScenario,
+  getDraft,
   getImpact,
   getScenario,
+  importScenario,
+  listDrafts,
   listScenarios,
   listSuites,
-  patchScenario,
-  revertScenario,
   runBlastRadius,
   runSweep,
 } from "../api/client";
+import { DeleteButton } from "../inventory/parts";
 import { Card, Empty, PanelLayout } from "../page/Card";
 import { Hatch } from "../page/Hatch";
 import { Icon } from "../page/Icon";
@@ -26,6 +28,7 @@ import { Panel } from "../page/Panel";
 import { Pill, type PillTone } from "../page/Pill";
 import { Segmented } from "../page/Segmented";
 import { toast } from "../page/notes";
+import { isSnapshot } from "../page/url";
 import { SIZE } from "../theme";
 import { BlastQueryCard, BlastReportView, SweepReportView, impactTone, verdictTone } from "./BlastPanels";
 import { LayerEditor } from "./LayerEditor";
@@ -58,21 +61,29 @@ import {
   emptyBlastDraft,
   enabledLayerCount,
   filterByQuery,
+  freshnessLabel,
+  groupScenarios,
   impactCounts,
+  isGithub,
   layerKindLabel,
+  originLabel,
   packetSetFields,
   packetSetSummary,
   routeSideText,
   scenarioNameError,
+  sessionEditable,
+  sessionOf,
+  shortSha,
   summaryResultKind,
   summaryResultText,
 } from "./model";
+import { addLayerOrDraft, downloadJson, exportSessionSpec, sessionOps } from "./ops";
 
 export interface WhatIfProps {
   /** Base snapshot or twin selected in the top bar. */
   twin: string;
-  /** Newer snapshot available for rebase, or null. */
-  latest: string | null;
+  /** The newest built snapshot of the store, the target of a rebase, or null. */
+  held: string | null;
   /** Scenario name from the URL to open on initial load, or null. */
   initialScenario?: string | null;
   /** Current active what-if session held at the app level. */
@@ -106,6 +117,9 @@ type Detail =
   | { kind: "sweep"; item: SweepMember }
   | { kind: "layer"; layer: LayerOut; previews: PreviewOut[] };
 
+/** The open form of the scenario card. */
+type ScenarioForm = "new" | "import" | "clone" | "meta" | null;
+
 function errText(e: unknown): string {
   return e instanceof ApiProblem ? e.detail : e instanceof Error ? e.message : String(e);
 }
@@ -122,14 +136,54 @@ function suiteTone(r: string): PillTone {
   return "unknown";
 }
 
-function downloadJson(name: string, data: unknown) {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(url);
+function freshnessTone(state: ScenarioBrief["base_state"]): PillTone {
+  return state === "stale" ? "drop" : "muted";
+}
+
+/** The body of `POST /v1/scenarios/import` for a JSON text: a portable scenario or a scenario file. */
+function importBody(text: string, name: string, base: string | null): { body: Parameters<typeof importScenario>[0] } | { error: string } {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { error: "not JSON" };
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return { error: "not a JSON object" };
+  const n = name.trim() || null;
+  if ("rsim_scenario_spec" in data) {
+    return { body: { spec: data as Parameters<typeof importScenario>[0]["spec"], name: n, base } };
+  }
+  if ("rsim_scenario" in data) return { body: { file: data, name: n } };
+  return { error: "no rsim_scenario_spec or rsim_scenario" };
+}
+
+/** One row of the scenario list. */
+function ScenarioRow(props: { item: ScenarioBrief; active: boolean; busy: boolean; onOpen: () => void }) {
+  const s = props.item;
+  const fresh = freshnessLabel(s.base_state);
+  const sha = shortSha(s.source_sha);
+  return (
+    <button
+      type="button"
+      class="whatif-scenario-item"
+      aria-current={props.active ? "true" : undefined}
+      disabled={props.busy}
+      onClick={props.onOpen}
+    >
+      <span class="whatif-scenario-item-head">
+        <span class="t-value strong">{s.scenario}</span>
+        {fresh ? <Pill tone={freshnessTone(s.base_state)}>{fresh}</Pill> : null}
+      </span>
+      <span class="whatif-scenario-item-meta t-label">
+        <span>
+          {s.layers} {s.layers === 1 ? "layer" : "layers"}
+        </span>
+        {s.author ? <span>{s.author}</span> : null}
+        {s.updated_at ? <span>{s.updated_at}</span> : null}
+        {s.origin === "github_pr" && s.pr_number != null ? <span>PR #{s.pr_number}</span> : sha ? <span class="t-index">{sha}</span> : null}
+      </span>
+    </button>
+  );
 }
 
 export function WhatIfView(props: WhatIfProps) {
@@ -137,7 +191,8 @@ export function WhatIfView(props: WhatIfProps) {
   const canWrite = props.canWrite ?? true;
   const canExport = props.canExport ?? true;
   const [scenarios, setScenarios] = useState<ScenarioBrief[] | null>(null);
-  const [namedSupported, setNamedSupported] = useState<boolean>(true);
+  const [drafts, setDrafts] = useState<ScenarioBrief[]>([]);
+  const [listQuery, setListQuery] = useState("");
   const [availableSuites, setAvailableSuites] = useState<SuiteBrief[]>([]);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<WhatIfTab>("impact");
@@ -156,48 +211,44 @@ export function WhatIfView(props: WhatIfProps) {
   const [sweep, setSweep] = useState<SweepOut | null>(null);
   const [sweepErr, setSweepErr] = useState<string | null>(null);
 
-  const [newOpen, setNewOpen] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [cloneOpen, setCloneOpen] = useState(false);
-  const [cloneName, setCloneName] = useState("");
+  const [form, setForm] = useState<ScenarioForm>(null);
+  const [formName, setFormName] = useState("");
+  const [formDescription, setFormDescription] = useState("");
+  const [importText, setImportText] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editing, setEditing] = useState<{ layer: LayerOut; edits: EditIn[] } | null>(null);
 
   const [bucket, setBucket] = useState<ImpactBucket>("confirmed");
   const [category, setCategory] = useState<ImpactCategory>("routes");
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState<Detail | null>(null);
 
-  // Load named scenarios and suites once on mount.
+  const sc: ScenarioOut | null = session ? session.scenario : null;
+  const editable = sessionEditable(session, canWrite);
+  const isDraft = session?.kind === "draft";
+  const isWorkspace = sc !== null && !isDraft && !isGithub(sc.origin);
+
+  const refreshScenarios = () => {
+    listScenarios()
+      .then((res) => setScenarios(res.scenarios))
+      .catch(() => setScenarios([]));
+    listDrafts()
+      .then((res) => setDrafts(res.scenarios))
+      .catch(() => setDrafts([]));
+  };
+
+  // Load the scenario list and the suites once on mount, and open the scenario of the URL.
   useEffect(() => {
     let live = true;
-    listScenarios()
-      .then((res) => {
-        if (!live) return;
-        setNamedSupported(true);
-        setScenarios(res.scenarios);
-        if (!session && res.scenarios.length > 0) {
-          const preferred =
-            props.initialScenario && res.scenarios.some((item) => item.scenario === props.initialScenario)
-              ? props.initialScenario
-              : res.scenarios[0]!.scenario;
-          getScenario(preferred)
-            .then((sc) => live && onSession({ kind: "named", scenario: sc }))
-            .catch(() => undefined);
-        }
-      })
-      .catch((e: unknown) => {
-        if (!live) return;
-        if (e instanceof ApiProblem && (e.code === "scenario_store" || e.status === 404 || e.status === 501)) {
-          setNamedSupported(false);
-          setScenarios([]);
-        } else {
-          setScenarios([]);
-        }
-      });
+    refreshScenarios();
+    if (!session && props.initialScenario) {
+      getScenario(props.initialScenario)
+        .then((s) => live && onSession(sessionOf(s)))
+        .catch(() => undefined);
+    }
     listSuites()
       .then((res) => {
-        if (!live) return;
-        setAvailableSuites(res.suites);
+        if (live) setAvailableSuites(res.suites);
       })
       .catch(() => {
         if (live) setAvailableSuites([]);
@@ -207,21 +258,14 @@ export function WhatIfView(props: WhatIfProps) {
     };
   }, []);
 
-  const refreshScenarios = () => {
-    if (!namedSupported) return;
-    listScenarios()
-      .then((res) => setScenarios(res.scenarios))
-      .catch(() => undefined);
-  };
+  useEffect(() => {
+    setForm(null);
+    setEditing(null);
+    refreshScenarios();
+  }, [sc?.scenario]);
 
   const runImpact = async (target: WhatIfSession | null = session, suiteNames: readonly string[] = props.suites) => {
-    if (!target) {
-      setImpact(null);
-      setImpactErr(null);
-      return;
-    }
-    const enabled = enabledLayerCount(target);
-    if (enabled === 0) {
+    if (!target || enabledLayerCount(target) === 0) {
       setImpact(null);
       setImpactErr(null);
       return;
@@ -229,17 +273,10 @@ export function WhatIfView(props: WhatIfProps) {
     setImpactBusy(true);
     setImpactErr(null);
     try {
-      const out =
-        target.kind === "named"
-          ? await getImpact(target.scenario.twin.id, {
-              against: target.scenario.base,
-              suites: suiteNames.length > 0 ? suiteNames : undefined,
-            })
-          : await getImpact(twin || target.base, {
-              against: twin || target.base,
-              suites: suiteNames.length > 0 ? suiteNames : undefined,
-              down: target.downs.filter((d) => d.enabled).map((d) => d.target),
-            });
+      const out = await getImpact(target.scenario.twin.id, {
+        against: target.scenario.base,
+        suites: suiteNames.length > 0 ? suiteNames : undefined,
+      });
       setImpact(out);
       setCategory(defaultCategory(out));
       if (
@@ -275,14 +312,7 @@ export function WhatIfView(props: WhatIfProps) {
     setBlastErr(null);
     setDetail(null);
     try {
-      const out =
-        session.kind === "named"
-          ? await runBlastRadius(session.scenario.twin.id, built.body, { against: session.scenario.base })
-          : await runBlastRadius(twin || session.base, built.body, {
-              against: twin || session.base,
-              down: session.downs.filter((d) => d.enabled).map((d) => d.target),
-            });
-      setBlast(out);
+      setBlast(await runBlastRadius(session.scenario.twin.id, built.body, { against: session.scenario.base }));
     } catch (e: unknown) {
       setBlast(null);
       setBlastErr(errText(e));
@@ -298,22 +328,16 @@ export function WhatIfView(props: WhatIfProps) {
       return;
     }
     setBlastFormErr(null);
-    const targetTwin =
-      session?.kind === "named" ? session.scenario.twin.id : twin || (session?.kind === "unnamed" ? session.base : "");
+    const targetTwin = sc ? sc.twin.id : twin;
     if (!targetTwin) {
       setSweepErr("select a snapshot to run sweep");
       return;
     }
-    const down =
-      session?.kind === "unnamed"
-        ? session.downs.filter((d) => d.enabled).map((d) => d.target)
-        : undefined;
     setSweepBusy(true);
     setSweepErr(null);
     setDetail(null);
     try {
-      const out = await runSweep(targetTwin, built.body, { down });
-      setSweep(out);
+      setSweep(await runSweep(targetTwin, built.body));
     } catch (e: unknown) {
       setSweep(null);
       setSweepErr(errText(e));
@@ -322,16 +346,8 @@ export function WhatIfView(props: WhatIfProps) {
     }
   };
 
-  // Re-run impact whenever the active session twin / enabled downs or selected suites change.
-  const evalKey =
-    session === null
-      ? `base:${twin}`
-      : session.kind === "named"
-        ? `named:${session.scenario.twin.id}:${props.suites.join(",")}`
-        : `unnamed:${twin || session.base}:${session.downs
-            .filter((d) => d.enabled)
-            .map((d) => d.target)
-            .join(",")}:${props.suites.join(",")}`;
+  // Re-run impact whenever the active session twin or the selected suites change.
+  const evalKey = session === null ? `base:${twin}` : `${session.kind}:${session.scenario.twin.id}:${props.suites.join(",")}`;
 
   useEffect(() => {
     setDetail(null);
@@ -342,12 +358,28 @@ export function WhatIfView(props: WhatIfProps) {
     void runImpact(session, props.suites);
   }, [evalKey]);
 
-  const selectScenario = async (name: string) => {
-    if (!name) return;
+  /** Runs a write that gives the new state of a scenario, sets it as the session and shows `note`. */
+  const write = async (call: () => Promise<ScenarioOut>, note: (s: ScenarioOut) => string): Promise<boolean> => {
     setBusy(true);
     try {
-      const sc = await getScenario(name);
-      onSession({ kind: "named", scenario: sc });
+      const out = await call();
+      onSession(sessionOf(out));
+      refreshScenarios();
+      toast(note(out));
+      return true;
+    } catch (e: unknown) {
+      toast(errText(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openScenario = async (item: ScenarioBrief) => {
+    setBusy(true);
+    try {
+      const out = await (item.origin === "draft" ? getDraft(item.scenario) : getScenario(item.scenario));
+      onSession(sessionOf(out));
       setEditorOpen(false);
     } catch (e: unknown) {
       toast(errText(e));
@@ -356,123 +388,139 @@ export function WhatIfView(props: WhatIfProps) {
     }
   };
 
-  const handleCreate = async (e: Event) => {
-    e.preventDefault();
-    if (!canWrite) return;
-    const err = scenarioNameError(newName);
+  const openForm = (next: ScenarioForm) => {
+    setForm((f) => (f === next ? null : next));
+    setFormName(next === "meta" && sc ? sc.scenario : "");
+    setFormDescription(next === "meta" && sc ? (sc.description ?? "") : "");
+    setImportText("");
+  };
+
+  const checkedName = (): string | null => {
+    const err = scenarioNameError(formName);
     if (err) {
       toast(err);
-      return;
+      return null;
     }
-    setBusy(true);
-    try {
-      const sc = await createScenario({ name: newName.trim(), base: twin || null });
-      onSession({ kind: "named", scenario: sc });
-      setNewName("");
-      setNewOpen(false);
+    return formName.trim();
+  };
+
+  const handleCreate = async (e: Event) => {
+    e.preventDefault();
+    const name = checkedName();
+    if (!name) return;
+    if (await write(() => createScenario({ name, base: twin || null }), (s) => `scenario ${s.scenario} created`)) {
+      setForm(null);
       setEditorOpen(true);
-      refreshScenarios();
-      toast(`scenario ${sc.scenario} created`);
-    } catch (ex: unknown) {
-      toast(errText(ex));
-    } finally {
-      setBusy(false);
     }
   };
 
   const handleClone = async (e: Event) => {
     e.preventDefault();
-    if (!canWrite || !session || session.kind !== "named") return;
-    const err = scenarioNameError(cloneName);
-    if (err) {
-      toast(err);
+    if (!sc) return;
+    const name = checkedName();
+    if (!name) return;
+    if (await write(() => cloneScenario(sc.scenario, { name }), (s) => `cloned to ${s.scenario}`)) setForm(null);
+  };
+
+  const handleCloneToDraft = () => {
+    if (!sc) return;
+    void write(() => createDraft({ clone_from: sc.scenario }), (s) => `draft ${s.scenario} created`);
+  };
+
+  const handleMeta = async (e: Event) => {
+    e.preventDefault();
+    if (!session) return;
+    let rename: string | null = null;
+    if (!isDraft && formName.trim() !== session.scenario.scenario) {
+      rename = checkedName();
+      if (!rename) return;
+    }
+    const body = rename ? { description: formDescription.trim(), rename } : { description: formDescription.trim() };
+    if (await write(() => sessionOps(session).patch(body), (s) => `${s.scenario} changed`)) setForm(null);
+  };
+
+  const handleImport = async (e: Event) => {
+    e.preventDefault();
+    const built = importBody(importText, formName, twin || null);
+    if ("error" in built) {
+      toast(built.error);
       return;
     }
-    setBusy(true);
+    if (formName.trim() && !checkedName()) return;
+    if (await write(() => importScenario(built.body), (s) => `scenario ${s.scenario} imported`)) setForm(null);
+  };
+
+  const handleImportFile = (file: File | undefined) => {
+    if (!file) return;
+    file
+      .text()
+      .then(setImportText)
+      .catch((ex: unknown) => toast(errText(ex)));
+  };
+
+  const handleRebase = () => {
+    if (!session || !props.held) return;
+    const target = props.held;
+    void write(() => sessionOps(session).patch({ base: target }), () => `rebased onto ${target}`);
+  };
+
+  const handleRevert = (revision: string) => {
+    if (!session || !revision) return;
+    void write(() => sessionOps(session).revert(revision), () => `reverted to ${revision}`);
+  };
+
+  const handleDelete = async (): Promise<boolean> => {
+    if (!sc) return false;
+    const name = sc.scenario;
     try {
-      const sc = await cloneScenario(session.scenario.scenario, { name: cloneName.trim() });
-      onSession({ kind: "named", scenario: sc });
-      setCloneName("");
-      setCloneOpen(false);
+      await deleteScenario(name);
+      onSession(null);
       refreshScenarios();
-      toast(`cloned to ${sc.scenario}`);
-    } catch (ex: unknown) {
-      toast(errText(ex));
-    } finally {
-      setBusy(false);
+      toast(`scenario ${name} deleted`);
+      return true;
+    } catch (e: unknown) {
+      toast(errText(e));
+      return false;
     }
   };
 
-  const handleRebase = async () => {
-    if (!canWrite || !session || session.kind !== "named" || !props.latest) return;
-    setBusy(true);
-    try {
-      const sc = await patchScenario(session.scenario.scenario, { base: props.latest });
-      onSession({ kind: "named", scenario: sc });
-      refreshScenarios();
-      toast(`rebased onto ${props.latest}`);
-    } catch (ex: unknown) {
-      toast(errText(ex));
-    } finally {
-      setBusy(false);
-    }
+  const handleExportSpec = () => {
+    if (!session) return;
+    exportSessionSpec(session).catch((e: unknown) => toast(errText(e)));
   };
 
-  const handleRevert = async (revision: string) => {
-    if (!canWrite || !session || session.kind !== "named" || !revision) return;
+  const handleAddLayer = async (title: string | null, edits: EditIn[]) => {
     setBusy(true);
     try {
-      const sc = await revertScenario(session.scenario.scenario, { revision });
-      onSession({ kind: "named", scenario: sc });
-      refreshScenarios();
-      toast(`reverted to ${revision}`);
-    } catch (ex: unknown) {
-      toast(errText(ex));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddNamedLayer = async (title: string | null, edits: EditIn[]) => {
-    if (!canWrite || !session || session.kind !== "named") return;
-    setBusy(true);
-    try {
-      const sc = await addScenarioLayer(session.scenario.scenario, { title, enabled: true, edits });
-      onSession({ kind: "named", scenario: sc });
+      const out = await addLayerOrDraft(session, canWrite, isSnapshot(twin) ? twin : null, { title, enabled: true, edits });
+      onSession(sessionOf(out.scenario));
       setEditorOpen(false);
       refreshScenarios();
-      toast(`layer ${sc.layers.length} added`);
+      toast(out.created ? `draft ${out.scenario.scenario} created` : `layer ${out.scenario.layers.length} added`);
     } catch (ex: unknown) {
       toast(errText(ex));
     } finally {
       setBusy(false);
     }
-  };
-
-  const handleAddUnnamedDown = (target: string) => {
-    const base = twin || (session?.kind === "unnamed" ? session.base : session?.kind === "named" ? session.scenario.base : "");
-    const prev = session?.kind === "unnamed" ? session.downs : [];
-    const nextId = prev.reduce((m, d) => Math.max(m, d.id), 0) + 1;
-    onSession({ kind: "unnamed", base, downs: [...prev, { id: nextId, target, enabled: true }] });
-    setEditorOpen(false);
   };
 
   const stageLinkDown = (device: string, iface: string) => {
     const target = `${device}:${iface}`;
-    if (session?.kind === "named" && canWrite) {
-      void handleAddNamedLayer(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
-    } else {
-      handleAddUnnamedDown(target);
-      toast(`link-down ${target} staged`);
-    }
+    void handleAddLayer(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
   };
 
-  const handleToggleNamedLayer = async (layer: LayerOut) => {
-    if (!canWrite || !session || session.kind !== "named") return;
+  const handleEditLayer = async (layer: LayerOut) => {
+    if (!session) return;
     setBusy(true);
     try {
-      const sc = await changeScenarioLayer(session.scenario.scenario, layer.layer, layer.etag, { enabled: !layer.enabled });
-      onSession({ kind: "named", scenario: sc });
+      const spec = await sessionOps(session).exportSpec();
+      const edits = spec.layers[layer.layer - 1]?.edits;
+      if (!edits) {
+        toast(`layer ${layer.layer} not found`);
+        return;
+      }
+      setEditorOpen(false);
+      setEditing({ layer, edits });
     } catch (ex: unknown) {
       toast(errText(ex));
     } finally {
@@ -480,33 +528,25 @@ export function WhatIfView(props: WhatIfProps) {
     }
   };
 
-  const handleDeleteNamedLayer = async (layer: LayerOut) => {
-    if (!canWrite || !session || session.kind !== "named") return;
-    setBusy(true);
-    try {
-      const sc = await deleteScenarioLayer(session.scenario.scenario, layer.layer, layer.etag);
-      onSession({ kind: "named", scenario: sc });
-      refreshScenarios();
-      toast(`layer ${layer.layer} removed`);
-    } catch (ex: unknown) {
-      toast(errText(ex));
-    } finally {
-      setBusy(false);
+  const handleSaveLayer = async (title: string | null, edits: EditIn[]) => {
+    if (!session || !editing) return;
+    const n = editing.layer.layer;
+    if (await write(() => sessionOps(session).changeLayer(n, editing.layer.etag, { title, edits }), () => `layer ${n} changed`)) {
+      setEditing(null);
     }
   };
 
-  const handleToggleUnnamed = (id: number) => {
-    if (!session || session.kind !== "unnamed") return;
-    onSession({
-      ...session,
-      downs: session.downs.map((d) => (d.id === id ? { ...d, enabled: !d.enabled } : d)),
-    });
+  const handleToggleLayer = (layer: LayerOut) => {
+    if (!session) return;
+    void write(
+      () => sessionOps(session).changeLayer(layer.layer, layer.etag, { enabled: !layer.enabled }),
+      () => `layer ${layer.layer} ${layer.enabled ? "disabled" : "enabled"}`,
+    );
   };
 
-  const handleDeleteUnnamed = (id: number) => {
-    if (!session || session.kind !== "unnamed") return;
-    const downs = session.downs.filter((d) => d.id !== id);
-    onSession(downs.length > 0 ? { ...session, downs } : null);
+  const handleDeleteLayer = (layer: LayerOut) => {
+    if (!session) return;
+    void write(() => sessionOps(session).deleteLayer(layer.layer, layer.etag), () => `layer ${layer.layer} removed`);
   };
 
   const toggleSuite = (name: string) => {
@@ -515,7 +555,6 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const counts = useMemo(() => impactCounts(impact), [impact]);
-  const sc: ScenarioOut | null = session?.kind === "named" ? session.scenario : null;
   const previewsByLayer = useMemo(() => {
     const m = new Map<number, PreviewOut[]>();
     for (const p of sc?.previews ?? []) {
@@ -525,10 +564,12 @@ export function WhatIfView(props: WhatIfProps) {
     }
     return m;
   }, [sc]);
+  const groups = useMemo(() => groupScenarios(scenarios ?? [], drafts, listQuery), [scenarios, drafts, listQuery]);
 
-  const canRebase = canWrite && sc !== null && props.latest !== null && props.latest !== sc.base;
+  const stale = sc?.base_state === "stale";
+  const canRebase = editable && sc !== null && props.held !== null && props.held !== sc.base;
   const activeLayers = enabledLayerCount(session);
-  const showAddChange = sc !== null ? canWrite : true;
+  const activeKey = sc ? `${isDraft ? "draft" : "named"}:${sc.scenario}` : null;
 
   const routes = useMemo(
     () => filterByQuery(impact?.confirmed.routes ?? [], query, (r) => [r.device, r.vrf, r.prefix, r.change, routeSideText(r.before), routeSideText(r.after)]),
@@ -565,146 +606,250 @@ export function WhatIfView(props: WhatIfProps) {
     />
   ) : null;
 
+  const nameForm = (submit: (e: Event) => void, label: string, button: string, placeholder: string) => (
+    <form class="whatif-inline-form" onSubmit={submit}>
+      <span class="t-label">{label}</span>
+      <div class="whatif-scenario-row">
+        <input
+          type="text"
+          class="t-value"
+          aria-label="Scenario name"
+          value={formName}
+          placeholder={placeholder}
+          autoFocus
+          onInput={(e) => setFormName(e.currentTarget.value)}
+        />
+        <button type="submit" class="primary" disabled={busy}>
+          {button}
+        </button>
+      </div>
+    </form>
+  );
+
   return (
     <div class="whatif-layout">
       <aside class="whatif-sidebar" aria-label="Scenario and layers">
         <Card
-          title="Scenario"
+          title="Scenarios"
           head={
-            namedSupported ? (
-              canWrite ? (
-                <span class="group">
-                  <button type="button" onClick={() => setNewOpen((v) => !v)} disabled={busy}>
-                    <Icon name="add" size={SIZE.iconSmall} />
-                    New
-                  </button>
-                </span>
-              ) : undefined
-            ) : (
-              <Pill tone="parameter">session</Pill>
-            )
+            canWrite ? (
+              <span class="group">
+                <button type="button" onClick={() => openForm("new")} disabled={busy} aria-pressed={form === "new"}>
+                  <Icon name="add" size={SIZE.iconSmall} />
+                  New
+                </button>
+                <button type="button" onClick={() => openForm("import")} disabled={busy} aria-pressed={form === "import"}>
+                  Import JSON
+                </button>
+              </span>
+            ) : undefined
           }
         >
           <div class="whatif-section">
-            {namedSupported ? (
-              <>
-                <div class="whatif-scenario-row">
-                  <select
-                    aria-label="Active scenario"
-                    class="t-value"
-                    value={sc?.scenario ?? ""}
-                    disabled={busy || !scenarios || scenarios.length === 0}
-                    onChange={(e) => void selectScenario(e.currentTarget.value)}
-                  >
-                    <option value="">{scenarios && scenarios.length > 0 ? "Select scenario" : "No scenarios"}</option>
-                    {(scenarios ?? []).map((s) => (
-                      <option key={s.scenario} value={s.scenario}>
-                        {s.scenario} ({s.layers})
-                      </option>
-                    ))}
-                  </select>
+            {canWrite && form === "new" ? nameForm(handleCreate, `New scenario on ${twin || "store"}`, "Create", "isp-failover") : null}
+
+            {canWrite && form === "import" ? (
+              <form class="whatif-inline-form" onSubmit={handleImport}>
+                <label class="whatif-field">
+                  <span class="t-label">File</span>
+                  <input type="file" accept="application/json,.json" onChange={(e) => handleImportFile(e.currentTarget.files?.[0])} />
+                </label>
+                <label class="whatif-field">
+                  <span class="t-label">JSON</span>
+                  <textarea
+                    class="t-value whatif-textarea"
+                    value={importText}
+                    spellcheck={false}
+                    onInput={(e) => setImportText(e.currentTarget.value)}
+                  />
+                </label>
+                <label class="whatif-field">
+                  <span class="t-label">Name</span>
+                  <input type="text" class="t-value" value={formName} placeholder="isp-failover" onInput={(e) => setFormName(e.currentTarget.value)} />
+                </label>
+                <div class="group">
+                  <button type="submit" class="primary" disabled={busy || !importText.trim()}>
+                    Import
+                  </button>
+                  <button type="button" onClick={() => setForm(null)} disabled={busy}>
+                    Cancel
+                  </button>
                 </div>
+              </form>
+            ) : null}
 
-                {canWrite && newOpen ? (
-                  <form class="whatif-inline-form" onSubmit={handleCreate}>
-                    <span class="t-label">New scenario on {twin || "store"}</span>
-                    <div class="whatif-scenario-row">
-                      <input
-                        type="text"
-                        class="t-value"
-                        value={newName}
-                        placeholder="isp-failover"
-                        autoFocus
-                        onInput={(e) => setNewName(e.currentTarget.value)}
+            <input
+              type="search"
+              class="t-value"
+              value={listQuery}
+              placeholder="Filter scenarios"
+              aria-label="Filter scenarios"
+              onInput={(e) => setListQuery(e.currentTarget.value)}
+            />
+            <div class="whatif-scenario-list">
+              {scenarios === null ? (
+                <Empty>loading</Empty>
+              ) : groups.length === 0 ? (
+                <Empty>{listQuery.trim() ? "no match" : "no scenarios"}</Empty>
+              ) : (
+                groups.map((g) => (
+                  <div key={g.label} class="whatif-scenario-group" role="group" aria-label={g.label}>
+                    <span class="t-label">{g.label}</span>
+                    {g.items.map((item) => (
+                      <ScenarioRow
+                        key={`${item.origin ?? "workspace"}:${item.scenario}`}
+                        item={item}
+                        active={activeKey === `${item.origin === "draft" ? "draft" : "named"}:${item.scenario}`}
+                        busy={busy}
+                        onOpen={() => void openScenario(item)}
                       />
-                      <button type="submit" class="primary" disabled={busy}>
-                        Create
-                      </button>
-                    </div>
-                  </form>
-                ) : null}
-
-                {sc ? (
-                  <>
-                    <div class="whatif-kv">
-                      <span class="t-label">base</span>
-                      <span class="t-value" title={sc.base}>
-                        {sc.base}
-                      </span>
-                      <span class="t-label">revision</span>
-                      <span class="t-value">{sc.revision}</span>
-                    </div>
-                    {canWrite ? (
-                      <div class="group">
-                        {canRebase ? (
-                          <button type="button" onClick={() => void handleRebase()} disabled={busy}>
-                            Rebase
-                          </button>
-                        ) : null}
-                        <button type="button" onClick={() => setCloneOpen((v) => !v)} disabled={busy}>
-                          Clone
-                        </button>
-                        {sc.revisions.length > 1 ? (
-                          <select
-                            aria-label="Revert to revision"
-                            class="t-body"
-                            value=""
-                            disabled={busy}
-                            onChange={(e) => {
-                              const v = e.currentTarget.value;
-                              e.currentTarget.value = "";
-                              if (v) void handleRevert(v);
-                            }}
-                          >
-                            <option value="">Revert</option>
-                            <option value="base">base (no layers)</option>
-                            {sc.revisions
-                              .slice(0, -1)
-                              .reverse()
-                              .map((r) => (
-                                <option key={r.revision} value={r.revision}>
-                                  {r.revision} ({r.action})
-                                </option>
-                              ))}
-                          </select>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {canWrite && cloneOpen ? (
-                      <form class="whatif-inline-form" onSubmit={handleClone}>
-                        <span class="t-label">Clone {sc.scenario}</span>
-                        <div class="whatif-scenario-row">
-                          <input
-                            type="text"
-                            class="t-value"
-                            value={cloneName}
-                            placeholder={`${sc.scenario}-copy`}
-                            autoFocus
-                            onInput={(e) => setCloneName(e.currentTarget.value)}
-                          />
-                          <button type="submit" class="primary" disabled={busy}>
-                            Clone
-                          </button>
-                        </div>
-                      </form>
-                    ) : null}
-                  </>
-                ) : null}
-              </>
-            ) : (
-              <span class="t-label">Named scenarios disabled on server; using session link-down layers.</span>
-            )}
+                    ))}
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </Card>
 
-        <Card
-          title="Changes"
-          head={
-            <span class="t-label">
-              {activeLayers} of {session ? (session.kind === "named" ? session.scenario.layers.length : session.downs.length) : 0}
-            </span>
-          }
-        >
+        {sc && session ? (
+          <Card title={sc.scenario} head={<Pill tone="parameter">{originLabel(sc)}</Pill>}>
+            <div class="whatif-section">
+              {stale ? (
+                <div class="whatif-banner">
+                  <Pill tone="drop">needs rebase</Pill>
+                  {editable && props.held ? (
+                    <button type="button" class="primary" onClick={handleRebase} disabled={busy}>
+                      Rebase onto {props.held}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              <div class="whatif-kv">
+                <span class="t-label">base</span>
+                <span class="t-value" title={sc.base}>
+                  {sc.base}
+                </span>
+                <span class="t-label">revision</span>
+                <span class="t-value">{sc.revision}</span>
+                {sc.author ? (
+                  <>
+                    <span class="t-label">author</span>
+                    <span class="t-value">{sc.author}</span>
+                  </>
+                ) : null}
+                {sc.updated_at ? (
+                  <>
+                    <span class="t-label">updated</span>
+                    <span class="t-value">{sc.updated_at}</span>
+                  </>
+                ) : null}
+                {sc.source_ref ? (
+                  <>
+                    <span class="t-label">branch</span>
+                    <span class="t-value">{sc.source_ref}</span>
+                  </>
+                ) : null}
+                {sc.source_sha ? (
+                  <>
+                    <span class="t-label">commit</span>
+                    <span class="t-value" title={sc.source_sha}>
+                      {shortSha(sc.source_sha)}
+                    </span>
+                  </>
+                ) : null}
+                {sc.pr_url ? (
+                  <>
+                    <span class="t-label">pull request</span>
+                    <a class="t-value" href={sc.pr_url} target="_blank" rel="noreferrer">
+                      {sc.pr_number != null ? `#${sc.pr_number}` : sc.pr_url}
+                    </a>
+                  </>
+                ) : null}
+              </div>
+              {sc.description ? <p class="t-body whatif-description">{sc.description}</p> : null}
+              {sc.sync_error ? <Empty problem>{sc.sync_error}</Empty> : null}
+              <div class="group whatif-actions">
+                {canRebase && !stale ? (
+                  <button type="button" onClick={handleRebase} disabled={busy}>
+                    Rebase
+                  </button>
+                ) : null}
+                {editable ? (
+                  <button type="button" onClick={() => openForm("meta")} disabled={busy} aria-pressed={form === "meta"}>
+                    {isDraft ? "Edit description" : "Edit description and name"}
+                  </button>
+                ) : null}
+                {canWrite && !isDraft ? (
+                  <button type="button" onClick={() => openForm("clone")} disabled={busy} aria-pressed={form === "clone"}>
+                    {isWorkspace ? "Clone" : "Clone to workspace"}
+                  </button>
+                ) : null}
+                {!isDraft ? (
+                  <button type="button" onClick={handleCloneToDraft} disabled={busy}>
+                    Clone to draft
+                  </button>
+                ) : null}
+                <button type="button" onClick={handleExportSpec} disabled={busy}>
+                  Export spec JSON
+                </button>
+                {editable && sc.revisions.length > 1 ? (
+                  <select
+                    aria-label="Revert to revision"
+                    class="t-body"
+                    value=""
+                    disabled={busy}
+                    onChange={(e) => {
+                      const v = e.currentTarget.value;
+                      e.currentTarget.value = "";
+                      if (v) handleRevert(v);
+                    }}
+                  >
+                    <option value="">Revert</option>
+                    <option value="base">base</option>
+                    {sc.revisions
+                      .slice(0, -1)
+                      .reverse()
+                      .map((r) => (
+                        <option key={r.revision} value={r.revision}>
+                          {r.revision} {r.action}
+                        </option>
+                      ))}
+                  </select>
+                ) : null}
+                {canWrite && isWorkspace ? <DeleteButton name={sc.scenario} named onDelete={handleDelete} /> : null}
+              </div>
+              {form === "clone" ? nameForm(handleClone, `Clone ${sc.scenario}`, "Clone", `${sc.scenario}-copy`) : null}
+              {form === "meta" ? (
+                <form class="whatif-inline-form" onSubmit={handleMeta}>
+                  {isDraft ? null : (
+                    <label class="whatif-field">
+                      <span class="t-label">Name</span>
+                      <input type="text" class="t-value" value={formName} onInput={(e) => setFormName(e.currentTarget.value)} />
+                    </label>
+                  )}
+                  <label class="whatif-field">
+                    <span class="t-label">Description</span>
+                    <textarea
+                      class="t-value whatif-textarea"
+                      value={formDescription}
+                      onInput={(e) => setFormDescription(e.currentTarget.value)}
+                    />
+                  </label>
+                  <div class="group">
+                    <button type="submit" class="primary" disabled={busy}>
+                      Save
+                    </button>
+                    <button type="button" onClick={() => setForm(null)} disabled={busy}>
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              ) : null}
+            </div>
+          </Card>
+        ) : null}
+
+        <Card title="Changes" head={<span class="t-label">{activeLayers} of {sc ? sc.layers.length : 0}</span>}>
           <div class="whatif-section">
             {sc ? (
               <div class="whatif-layers">
@@ -723,31 +868,44 @@ export function WhatIfView(props: WhatIfProps) {
                         onClick={() => setDetail({ kind: "layer", layer, previews })}
                       >
                         <div class="whatif-layer-head">
-                          {canWrite ? (
+                          {editable ? (
                             <input
                               type="checkbox"
                               checked={layer.enabled}
                               aria-label={`Toggle layer ${layer.layer}`}
                               disabled={busy}
                               onClick={(e) => e.stopPropagation()}
-                              onChange={() => void handleToggleNamedLayer(layer)}
+                              onChange={() => handleToggleLayer(layer)}
                             />
                           ) : null}
                           <span class="t-index muted">{layer.layer}</span>
                           <span class="whatif-layer-title strong">{layer.title ?? layerKindLabel(layer.edits)}</span>
-                          {canWrite ? (
-                            <button
-                              type="button"
-                              class="icon small"
-                              aria-label={`Remove layer ${layer.layer}`}
-                              disabled={busy}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleDeleteNamedLayer(layer);
-                              }}
-                            >
-                              <Icon name="remove" size={SIZE.iconSmall} />
-                            </button>
+                          {editable ? (
+                            <>
+                              <button
+                                type="button"
+                                class="ghost"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleEditLayer(layer);
+                                }}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                class="icon small"
+                                aria-label={`Remove layer ${layer.layer}`}
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDeleteLayer(layer);
+                                }}
+                              >
+                                <Icon name="remove" size={SIZE.iconSmall} />
+                              </button>
+                            </>
                           ) : null}
                         </div>
                         <div class="whatif-layer-edits">
@@ -772,50 +930,33 @@ export function WhatIfView(props: WhatIfProps) {
                   })
                 )}
               </div>
-            ) : session?.kind === "unnamed" ? (
-              <div class="whatif-layers">
-                {session.downs.map((d, i) => (
-                  <div key={d.id} class={`whatif-layer${d.enabled ? "" : " disabled"}`}>
-                    <div class="whatif-layer-head">
-                      <input type="checkbox" checked={d.enabled} aria-label={`Toggle ${d.target}`} onChange={() => handleToggleUnnamed(d.id)} />
-                      <span class="t-index muted">{i + 1}</span>
-                      <span class="whatif-layer-title strong">Link down</span>
-                      <button type="button" class="icon small" aria-label={`Remove ${d.target}`} onClick={() => handleDeleteUnnamed(d.id)}>
-                        <Icon name="remove" size={SIZE.iconSmall} />
-                      </button>
-                    </div>
-                    <div class="whatif-layer-edits">
-                      <span class="t-value whatif-layer-edit">{d.target}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
             ) : (
-              <Empty>{namedSupported ? (canWrite ? "create or select a scenario" : "select a scenario or add a link-down layer") : "add a link-down layer"}</Empty>
+              <Empty>no scenario</Empty>
             )}
 
-            {showAddChange ? (
-              editorOpen ? (
-                <LayerEditor
-                  named={namedSupported && canWrite && sc !== null}
-                  twin={sc ? sc.base : twin}
-                  busy={busy}
-                  onSubmitNamed={(title, edits) => void handleAddNamedLayer(title, edits)}
-                  onSubmitDown={handleAddUnnamedDown}
-                  onCancel={() => setEditorOpen(false)}
-                />
-              ) : (
-                <button
-                  type="button"
-                  class="ghost"
-                  disabled={busy || (namedSupported && canWrite && sc === null)}
-                  onClick={() => setEditorOpen(true)}
-                >
-                  <Icon name="add" size={SIZE.iconSmall} />
-                  Add change
-                </button>
-              )
-            ) : null}
+            {editing ? (
+              <LayerEditor
+                key={`${editing.layer.layer}:${editing.layer.etag}`}
+                twin={sc ? sc.base : twin}
+                initialLayer={editing.layer}
+                initialEdits={editing.edits}
+                busy={busy}
+                onSubmit={(title, edits) => void handleSaveLayer(title, edits)}
+                onCancel={() => setEditing(null)}
+              />
+            ) : editorOpen ? (
+              <LayerEditor
+                twin={sc ? sc.base : twin}
+                busy={busy}
+                onSubmit={(title, edits) => void handleAddLayer(title, edits)}
+                onCancel={() => setEditorOpen(false)}
+              />
+            ) : (
+              <button type="button" class="ghost" disabled={busy} onClick={() => setEditorOpen(true)}>
+                <Icon name="add" size={SIZE.iconSmall} />
+                Add change
+              </button>
+            )}
           </div>
         </Card>
 
