@@ -72,6 +72,11 @@ pub struct Estate {
     pub channels: BTreeMap<(String, String), String>,
     /// The placed host endpoints of each switch in the base pass.
     pub(crate) endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
+    /// The router facts of each UniFi site in the base pass.
+    pub(crate) unifi_routers: BTreeMap<String, unifi::RouterFacts>,
+    /// The segment facts of each bridge domain of each Proxmox VE node in the
+    /// base pass.
+    pub(crate) pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
     /// The preview of each source layer of a scenario, in the order of the
@@ -333,6 +338,11 @@ struct ScenarioPlan {
     base_bgp: Option<std::sync::Arc<crate::bgp_build::BgpBuild>>,
     /// The placed host endpoints of the base snapshot.
     base_endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
+    /// The router facts of each UniFi site in the base snapshot.
+    base_unifi_routers: BTreeMap<String, unifi::RouterFacts>,
+    /// The segment facts of each Proxmox VE node bridge domain in the base
+    /// snapshot.
+    base_pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
     /// The links that the layers add.
     added: Vec<AddedLink>,
     /// The devices added by `add-device` layers.
@@ -520,7 +530,14 @@ impl Plan {
         f: std::sync::Arc<dyn rsim_core::NetFunction>,
     ) -> std::sync::Arc<dyn rsim_core::NetFunction> {
         match self {
-            Plan::Scenario(sc) => crate::scenario::not_recomputed(f, &sc.spans),
+            Plan::Scenario(sc) => {
+                let empty = BTreeSet::new();
+                let down = f
+                    .device()
+                    .and_then(|d| sc.devices.get(d.as_str()))
+                    .map_or(&empty, |s| &s.down);
+                crate::scenario::not_recomputed(f, down, &sc.spans)
+            }
             _ => f,
         }
     }
@@ -906,9 +923,8 @@ pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSect
 ///   span of a stanza that the base config has too is a span of the base
 ///   config, and each other span of the config has the file of the layer.
 ///
-/// Each device of a layer must be a router or a switch of a vendor of
-/// [`crate::scenario::VENDORS`], and each named interface must be in its
-/// config.
+/// Each device of a layer must be in the twin, and each named interface
+/// must be on that device.
 pub fn assemble_scenario(
     inputs: Vec<Input>,
     sessions: &BTreeMap<String, SessionSections>,
@@ -972,6 +988,8 @@ struct BaseParts {
     bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
     channels: BTreeMap<(String, String), String>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
+    unifi_routers: BTreeMap<String, unifi::RouterFacts>,
+    pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
     vendors: BTreeMap<String, String>,
     guard: BTreeMap<String, Vec<rsim_guard::Row>>,
     ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
@@ -991,6 +1009,8 @@ impl BaseParts {
             bridge_ports: e.bridge_ports,
             channels: e.channels,
             endpoints: e.endpoints,
+            unifi_routers: e.unifi_routers,
+            pve_segments: e.pve_segments,
             vendors: e.vendors,
             guard: e.guard,
             ospf_guard: e.ospf_guard,
@@ -1185,7 +1205,7 @@ fn assemble_layers(
             topo.vendors.insert(device.to_string(), vendor.clone());
             added_devices.insert(device.to_string());
         }
-        vendor_of(&topo, l, device)?;
+        device_exists(&topo, l, device)?;
         if section != CONFIG {
             return Err(format!(
                 "{l}: a source layer changes only the section {CONFIG}"
@@ -1337,7 +1357,7 @@ fn assemble_layers(
             return Err(format!("{l}: the 2 ends are the same interface"));
         }
         for end in [&near, &far] {
-            vendor_of(&topo, l, &end.0)?;
+            device_exists(&topo, l, &end.0)?;
             if let Some((d, p)) = far_ends(&topo, end).into_iter().next() {
                 return Err(format!("{l}: {}:{} has a link to {d}:{p}", end.0, end.1));
             }
@@ -1411,6 +1431,8 @@ fn assemble_layers(
         spans: spans.clone(),
         base_bgp: parts.bgp.clone(),
         base_endpoints: parts.endpoints.clone(),
+        base_unifi_routers: parts.unifi_routers.clone(),
+        base_pve_segments: parts.pve_segments.clone(),
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -1554,7 +1576,7 @@ fn assemble_layers(
                         vrf,
                         neighbor,
                     } => {
-                        vendor_of(&topo, l, device)?;
+                        device_exists(&topo, l, device)?;
                         plan.sessions.push(crate::bgp_build::SessionEdit {
                             device: device.clone(),
                             vrf: vrf.clone(),
@@ -1574,7 +1596,7 @@ fn assemble_layers(
                 }
             }
             Layer::State(StateOp::ExternalRoute(r)) => {
-                vendor_of(&topo, l, &r.device)?;
+                device_exists(&topo, l, &r.device)?;
                 plan.routes.push(crate::bgp_build::RouteEdit {
                     route: r.clone(),
                     layer: l.summary(),
@@ -1587,7 +1609,7 @@ fn assemble_layers(
                 interface,
                 cost,
             }) => {
-                vendor_of(&topo, l, device)?;
+                device_exists(&topo, l, device)?;
                 plan.costs.push(CostEdit {
                     index: n,
                     layer: l.summary(),
@@ -1600,7 +1622,7 @@ fn assemble_layers(
                 vrf,
                 neighbor,
             }) => {
-                vendor_of(&topo, l, device)?;
+                device_exists(&topo, l, device)?;
                 plan.graceful.push(crate::bgp_build::GracefulEdit {
                     device: device.clone(),
                     vrf: vrf.clone(),
@@ -1615,9 +1637,8 @@ fn assemble_layers(
     at.set(None);
     plan.devices = topo
         .vendors
-        .iter()
-        .filter(|(_, v)| crate::scenario::VENDORS.contains(&v.as_str()))
-        .map(|(d, _)| {
+        .keys()
+        .map(|d| {
             (
                 d.clone(),
                 DeviceScenario {
@@ -1809,15 +1830,12 @@ impl Stack {
     }
 }
 
-/// Refuses a layer on a device that is not in the twin or whose vendor has
-/// no route calculation.
-fn vendor_of(topo: &Topology, l: &Layer, d: &str) -> Result<(), String> {
-    match topo.vendors.get(d) {
-        None => Err(format!("{l}: no device {d} in the twin")),
-        Some(v) if !crate::scenario::VENDORS.contains(&v.as_str()) => Err(format!(
-            "{l}: the vendor {v} of {d} has no route calculation"
-        )),
-        Some(_) => Ok(()),
+/// Refuses a layer on a device that is not in the twin.
+fn device_exists(topo: &Topology, l: &Layer, d: &str) -> Result<(), String> {
+    if topo.vendors.contains_key(d) {
+        Ok(())
+    } else {
+        Err(format!("{l}: no device {d} in the twin"))
     }
 }
 
@@ -1842,7 +1860,7 @@ fn ospf_ends(
     device: &str,
     interface: &str,
 ) -> Result<[(String, String); 2], String> {
-    vendor_of(base, l, device)?;
+    device_exists(base, l, device)?;
     let near = (device.to_string(), interface.to_string());
     let far = far_ends(base, &near);
     let mut ends = far.iter();
@@ -1852,7 +1870,7 @@ fn ospf_ends(
             far.len()
         ));
     };
-    vendor_of(base, l, &end.0)?;
+    device_exists(base, l, &end.0)?;
     let back = far_ends(base, end).len();
     if back != 1 {
         return Err(format!(
@@ -2038,7 +2056,7 @@ fn layer_downs(
         match l {
             Layer::State(StateOp::LinkDown { device, interface }) => {
                 named.insert((device, interface));
-                vendor_of(base, l, device)?;
+                device_exists(base, l, device)?;
                 let key = (device.clone(), interface.clone());
                 let mut far = far_of(&key);
                 let vlan = interface
@@ -2066,12 +2084,12 @@ fn layer_downs(
                     .or_default()
                     .insert(interface.clone());
                 for (d, port) in far {
-                    vendor_of(base, l, &d)?;
+                    device_exists(base, l, &d)?;
                     downs.entry(d).or_default().insert(port);
                 }
             }
             Layer::State(StateOp::DeviceDown { device }) => {
-                vendor_of(base, l, device)?;
+                device_exists(base, l, device)?;
                 let ports: BTreeSet<(String, String)> = base
                     .links
                     .iter()
@@ -2081,7 +2099,7 @@ fn layer_downs(
                     .collect();
                 for port in ports {
                     for (d, far) in far_of(&port) {
-                        vendor_of(base, l, &d)?;
+                        device_exists(base, l, &d)?;
                         downs.entry(d).or_default().insert(far);
                     }
                 }
@@ -2105,7 +2123,7 @@ fn assemble_pass(
     reuse: Reuse,
 ) -> (Estate, Vec<(Option<usize>, String)>) {
     // The devices that a layer takes down.
-    let off: BTreeSet<String> = match &plan {
+    let mut off: BTreeSet<String> = match &plan {
         Plan::Scenario(sc) => sc.off.clone(),
         _ => BTreeSet::new(),
     };
@@ -2142,6 +2160,8 @@ fn assemble_pass(
         bridge_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
         endpoints: BTreeMap::new(),
+        unifi_routers: BTreeMap::new(),
+        pve_segments: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
         covered: BTreeMap::new(),
@@ -2611,41 +2631,6 @@ fn assemble_pass(
     }
     e.covered = covered.kept.unwrap_or_default();
     let mut missing: Vec<(Option<usize>, String)> = Vec::new();
-    if let Plan::Scenario(sc) = &plan {
-        for (d, s) in &sc.devices {
-            for i in &s.down {
-                if !found.contains(&(d.clone(), i.clone())) && !s.far.contains(i) {
-                    missing.push((
-                        sc.named.get(&(d.clone(), i.clone())).copied(),
-                        format!("no interface {i} in the config of {d}"),
-                    ));
-                }
-            }
-        }
-        for edit in sc.ospf.iter().filter(|e| !e.check) {
-            for (d, i) in edit.ends.iter().filter(|e| !ospf_seen.contains_key(*e)) {
-                missing.push((
-                    edit.index,
-                    format!("{}: no OSPF interface {i} in the config of {d}", edit.layer),
-                ));
-            }
-            if edit.up && !edit.ends.iter().any(|e| ospf_seen.get(e) == Some(&true)) {
-                missing.push((
-                    edit.index,
-                    format!("{}: the adjacency is not passive", edit.layer),
-                ));
-            }
-        }
-        for edit in sc.costs.iter().filter(|e| !cost_seen.contains(&e.end)) {
-            missing.push((
-                Some(edit.index),
-                format!(
-                    "{}: no OSPF interface {} in the config of {}",
-                    edit.layer, edit.end.1, edit.end.0
-                ),
-            ));
-        }
-    }
 
     // The OSPF databases of the twin from the router configs. The collected
     // database of each device is the reference of the database guard, and
@@ -2897,6 +2882,7 @@ fn assemble_pass(
             device.clone(),
             velocloud::coverage::classify_part(&p, velocloud::coverage::Part::Shared),
         );
+        let ent_off = plan.off(device);
         for edge in &ent.edges {
             e.vendors.insert(edge.device.clone(), "velocloud".into());
             e.coverage.insert(
@@ -2906,6 +2892,20 @@ fn assemble_pass(
                     velocloud::coverage::Part::Edge(&edge.logical_id),
                 ),
             );
+            let names = velocloud::port_names(edge);
+            if ent_off {
+                off.insert(edge.device.clone());
+                plan.add_down(&edge.device, names.iter().cloned().collect());
+            } else {
+                plan.all_down(&edge.device, names.iter());
+            }
+            if let Some(down) = plan.down(&edge.device) {
+                for name in &names {
+                    if down.contains(name) {
+                        found.insert((edge.device.clone(), name.clone()));
+                    }
+                }
+            }
         }
         summaries.extend(velocloud::summaries(&ent));
         e.mtu.extend(velocloud::mtus(&ent));
@@ -2925,9 +2925,33 @@ fn assemble_pass(
         let n = e.notes.entry(device.clone()).or_default();
         n.extend(p.notes);
         n.extend(sums.notes);
+        let acct_off = plan.off(device);
+        let acct_ports: Vec<String> = sums.account.entries.keys().cloned().collect();
+        plan.all_down(device, acct_ports.iter());
+        if let Some(down) = plan.down(device) {
+            for name in &acct_ports {
+                if down.contains(name) {
+                    found.insert((device.clone(), name.clone()));
+                }
+            }
+        }
         summaries.insert(device.clone(), sums.account);
-        for d in sums.devices.keys() {
+        for (d, sum) in &sums.devices {
             e.vendors.insert(d.clone(), "equinix".into());
+            let d_ports: Vec<String> = sum.entries.keys().cloned().collect();
+            if acct_off {
+                off.insert(d.clone());
+                plan.add_down(d, d_ports.iter().cloned().collect());
+            } else {
+                plan.all_down(d, d_ports.iter());
+            }
+            if let Some(down) = plan.down(d) {
+                for name in &d_ports {
+                    if down.contains(name) {
+                        found.insert((d.clone(), name.clone()));
+                    }
+                }
+            }
         }
         summaries.extend(sums.devices);
         fabric_macs.push((device.clone(), sums.macs));
@@ -3033,9 +3057,27 @@ fn assemble_pass(
         };
         parsed.push((device.clone(), site, files));
     }
-    for (_, site, files) in &parsed {
+    for (site_device, site, files) in &parsed {
+        let site_off = plan.off(site_device);
         for d in &site.devices {
             e.vendors.insert(d.name.clone(), "unifi".into());
+            if d.kind == unifi::site::DeviceKind::Other {
+                continue;
+            }
+            let names = unifi::port_names(site, d);
+            if site_off {
+                off.insert(d.name.clone());
+                plan.add_down(&d.name, names.iter().cloned().collect());
+            } else {
+                plan.all_down(&d.name, names.iter());
+            }
+            if let Some(down) = plan.down(&d.name) {
+                for name in &names {
+                    if down.contains(name) {
+                        found.insert((d.name.clone(), name.clone()));
+                    }
+                }
+            }
         }
         summaries.extend(unifi::link_summary(site, files));
         e.mtu.extend(unifi::mtus(site, files));
@@ -3049,8 +3091,62 @@ fn assemble_pass(
         e.coverage
             .insert(device.clone(), pve::coverage::classify(&p));
         let cluster = pve::read(device, &p);
+        let cluster_off = plan.off(&cluster.device);
+        for node in &cluster.nodes {
+            let dev = pve::device_name(&cluster.device, &node.name);
+            e.vendors.insert(dev.clone(), "pve".into());
+            let names = pve::port_names(&cluster, node, &pve_profile);
+            if cluster_off {
+                off.insert(dev.clone());
+                plan.add_down(&dev, names.iter().cloned().collect());
+            } else {
+                plan.all_down(&dev, names.iter());
+            }
+            if let Some(down) = plan.down(&dev) {
+                for name in &names {
+                    if down.contains(name) {
+                        found.insert((dev.clone(), name.clone()));
+                    }
+                }
+            }
+        }
         summaries.extend(pve::link_summary(&cluster, &pve_profile));
         pve_clusters.push(cluster);
+    }
+    if let Plan::Scenario(sc) = &plan {
+        for (d, s) in &sc.devices {
+            for i in &s.down {
+                if !found.contains(&(d.clone(), i.clone())) && !s.far.contains(i) {
+                    missing.push((
+                        sc.named.get(&(d.clone(), i.clone())).copied(),
+                        format!("no interface {i} in the config of {d}"),
+                    ));
+                }
+            }
+        }
+        for edit in sc.ospf.iter().filter(|e| !e.check) {
+            for (d, i) in edit.ends.iter().filter(|e| !ospf_seen.contains_key(*e)) {
+                missing.push((
+                    edit.index,
+                    format!("{}: no OSPF interface {i} in the config of {d}", edit.layer),
+                ));
+            }
+            if edit.up && !edit.ends.iter().any(|e| ospf_seen.get(e) == Some(&true)) {
+                missing.push((
+                    edit.index,
+                    format!("{}: the adjacency is not passive", edit.layer),
+                ));
+            }
+        }
+        for edit in sc.costs.iter().filter(|e| !cost_seen.contains(&e.end)) {
+            missing.push((
+                Some(edit.index),
+                format!(
+                    "{}: no OSPF interface {} in the config of {}",
+                    edit.layer, edit.end.1, edit.end.0
+                ),
+            ));
+        }
     }
     // The addresses of the interfaces of each device that a layer takes
     // down.
@@ -3164,13 +3260,39 @@ fn assemble_pass(
             }
         }
     }
-    // A port that a layer takes down ends no link.
+    // A port or device that a layer takes down ends no link.
     if let Plan::Scenario(sc) = &plan {
-        for (d, s) in &sc.devices {
-            if let Some(sum) = summaries.get_mut(d) {
-                sum.entries.retain(|p, _| !is_down(&s.down, p));
-                sum.port_macs.retain(|p, _| !is_down(&s.down, p));
-                sum.l3.retain(|p, _| !is_down(&s.down, p));
+        let port_gone = |dev: &str, port: &str| {
+            off.contains(dev) || sc.devices.get(dev).is_some_and(|s| is_down(&s.down, port))
+        };
+        for (d, sum) in &mut summaries {
+            let dev_off = off.contains(d);
+            sum.entries.retain(|p, _| !port_gone(d, p));
+            sum.port_macs.retain(|p, _| !port_gone(d, p));
+            sum.l3.retain(|p, _| !port_gone(d, p));
+            sum.ports.retain(|p, _| !port_gone(d, p));
+            sum.routed.retain(|p| !port_gone(d, p));
+            sum.port_addresses.retain(|pa| !port_gone(d, &pa.port));
+            sum.address_peers.retain(|ap| !port_gone(d, &ap.port));
+            sum.behind.retain(|p, _| !port_gone(d, p));
+            sum.fabric_ports.retain(|fp| !port_gone(d, &fp.port));
+            sum.descriptions.retain(|p, _| !port_gone(d, p));
+            let names = &sum.names;
+            let channel = &sum.channel;
+            let raw_gone = |raw: &str| {
+                let resolved = names.resolve(raw);
+                port_gone(d, &resolved) || channel.get(&resolved).is_some_and(|ch| port_gone(d, ch))
+            };
+            sum.neighbours.retain(|n| !raw_gone(&n.port));
+            sum.sightings.retain(|sg| !raw_gone(&sg.port));
+            sum.transits
+                .retain(|t| !port_gone(d, &t.a.0) && !port_gone(d, &t.b.0));
+            sum.bindings
+                .retain(|b| !port_gone(d, &b.port) && !port_gone(&b.device, &b.far_port));
+            sum.macs.retain(|_, (p, _)| !port_gone(d, p));
+            if dev_off {
+                sum.arp.clear();
+                sum.vlans.clear();
             }
         }
     }
@@ -3201,6 +3323,14 @@ fn assemble_pass(
         for (member, channel) in &s.channel {
             e.channels
                 .insert((d.clone(), member.clone()), channel.clone());
+        }
+    }
+    for (_, site, _) in &parsed {
+        for ((d, port), vlans) in unifi::bridge_ports(site) {
+            let down = off.contains(&d) || plan.down(&d).is_some_and(|s| is_down(&s, &port));
+            if !down {
+                e.bridge_ports.insert((d, port), vlans);
+            }
         }
     }
     // Include synthetic MACs of added devices so they are never placed as host endpoints.
@@ -3321,6 +3451,23 @@ fn assemble_pass(
                 (d.clone(), port.clone()),
                 peers.iter().map(|p| p.far.clone()).collect(),
             );
+        }
+    }
+    for (_, site, _) in &parsed {
+        for (a, b) in unifi::intra_links(site) {
+            let a_down = off.contains(&a.0) || plan.down(&a.0).is_some_and(|s| is_down(&s, &a.1));
+            let b_down = off.contains(&b.0) || plan.down(&b.0).is_some_and(|s| is_down(&s, &b.1));
+            if a_down || b_down {
+                continue;
+            }
+            let list_a = e.links.entry(a.clone()).or_default();
+            if !list_a.contains(&b) {
+                list_a.push(b.clone());
+            }
+            let list_b = e.links.entry(b).or_default();
+            if !list_b.contains(&a) {
+                list_b.push(a);
+            }
         }
     }
     for (d, notes) in std::mem::take(&mut joined.notes) {
@@ -3545,6 +3692,29 @@ fn assemble_pass(
     let host_routes = pve_host_routes(&pve_clusters, &joined, &routers, &switches);
     let mut l2: BTreeMap<String, vyos::Layer2Links> = BTreeMap::new();
     let mut extra: BTreeMap<String, Vec<collected::NeighbourRow>> = BTreeMap::new();
+    let scenario_down: BTreeMap<String, BTreeSet<String>> = match &plan {
+        Plan::Scenario(sc) => sc
+            .devices
+            .iter()
+            .map(|(d, s)| (d.clone(), s.down.clone()))
+            .collect(),
+        _ => BTreeMap::new(),
+    };
+    let added_ports: BTreeMap<String, BTreeSet<String>> = match &plan {
+        Plan::Scenario(sc) => {
+            let mut m: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for a in &sc.added {
+                m.entry(a.near.0.clone())
+                    .or_default()
+                    .insert(a.near.1.clone());
+                m.entry(a.far.0.clone())
+                    .or_default()
+                    .insert(a.far.1.clone());
+            }
+            m
+        }
+        _ => BTreeMap::new(),
+    };
     let profile = unifi_profile();
     for (device, site, files) in &parsed {
         // The far end of the link of the device with no uplink peer, from
@@ -3576,6 +3746,12 @@ fn assemble_pass(
                     provenance: p.provenance.clone(),
                 })
             });
+        if matches!(plan, Plan::Base)
+            && let Some(r) = &router
+        {
+            e.unifi_routers
+                .insert(device.clone(), unifi::RouterFacts::from_port(r));
+        }
         let low = unifi::lower(
             device,
             site,
@@ -3588,6 +3764,16 @@ fn assemble_pass(
                 behind: &behind,
                 stp: match &plan {
                     Plan::Scenario(sc) => Some((&sc.stp, &sc.spans[..])),
+                    _ => None,
+                },
+                scenario: match &plan {
+                    Plan::Scenario(sc) => Some(unifi::Scenario {
+                        down: &scenario_down,
+                        off: &off,
+                        spans: &sc.spans,
+                        base_router: sc.base_unifi_routers.get(device),
+                        added_ports: &added_ports,
+                    }),
                     _ => None,
                 },
             },
@@ -3822,7 +4008,19 @@ fn assemble_pass(
             .iter()
             .filter_map(|(port, list)| Some((port.clone(), list.first()?.target.clone())))
             .collect();
-        let low = equinix::lower(account, &eq_profile, &peers);
+        let low = equinix::lower_with(
+            account,
+            &eq_profile,
+            &peers,
+            match &plan {
+                Plan::Scenario(sc) => Some(equinix::Scenario {
+                    down: &scenario_down,
+                    off: &off,
+                    spans: &sc.spans,
+                }),
+                _ => None,
+            },
+        );
         e.fabric.insert(device.clone(), low.circuits);
         e.notes.entry(device.clone()).or_default().extend(low.notes);
         for f in low.functions {
@@ -3832,7 +4030,10 @@ fn assemble_pass(
 
     // The VeloCloud edges, with their links, and the transport networks.
     let vc_profile = velocloud::profile();
-    for ent in &ents {
+    for ent in &mut ents {
+        if let Plan::Scenario(sc) = &plan {
+            velocloud::apply_down(ent, &scenario_down, &off, &sc.spans);
+        }
         let low = velocloud::lower(
             ent,
             &vc_profile,
@@ -3860,8 +4061,20 @@ fn assemble_pass(
                 external: &joined.devices,
                 segments: &segments,
                 host_routes: &host_routes,
+                scenario: match &plan {
+                    Plan::Scenario(sc) => Some(pve::Scenario {
+                        down: &scenario_down,
+                        off: &off,
+                        spans: &sc.spans,
+                        base_segments: &sc.base_pve_segments,
+                    }),
+                    _ => None,
+                },
             },
         );
+        if matches!(plan, Plan::Base) {
+            e.pve_segments.extend(low.segments);
+        }
         for d in &low.devices {
             e.vendors.insert(d.clone(), "pve".into());
         }
@@ -4820,14 +5033,41 @@ mod layer_tests {
             down(&e, "r1:eth1.20"),
             set(&[("r1", &["eth1.20"]), ("r2", &["eth3.20"])])
         );
-        // A layer on the physical port refuses a far device of a vendor
-        // with no route calculation.
-        let refused = layer_downs(
-            &e,
-            &[(0, &Layer::link_down("r1:eth0").unwrap())],
-            &std::cell::Cell::new(None),
+        // A layer on the physical port takes down the far port on any vendor.
+        assert_eq!(
+            down(&e, "r1:eth0"),
+            set(&[("r1", &["eth0"]), ("sw", &["port/25"])])
         );
-        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(
+            down(&e, "sw:port/25"),
+            set(&[("r1", &["eth0", "eth0.10"]), ("sw", &["port/25"])])
+        );
+    }
+
+    #[test]
+    fn layer_downs_propagates_across_non_routing_vendors() {
+        let mut e = estate(&[
+            (("sw1", "port/3"), &[("ap1", "port/1")]),
+            (("ap1", "port/1"), &[("sw1", "port/3")]),
+            (("nx1", "Ethernet1/1"), &[("pve/node/n1", "eth0")]),
+            (("pve/node/n1", "eth0"), &[("nx1", "Ethernet1/1")]),
+        ]);
+        e.vendors.insert("sw1".into(), "unifi".into());
+        e.vendors.insert("ap1".into(), "unifi".into());
+        e.vendors.insert("nx1".into(), "nxos".into());
+        e.vendors.insert("pve/node/n1".into(), "pve".into());
+        assert_eq!(
+            down(&e, "sw1:port/3"),
+            set(&[("sw1", &["port/3"]), ("ap1", &["port/1"])])
+        );
+        assert_eq!(
+            down(&e, "nx1:Ethernet1/1"),
+            set(&[("nx1", &["Ethernet1/1"]), ("pve/node/n1", &["eth0"])])
+        );
+        assert_eq!(
+            down(&e, "pve/node/n1:eth0"),
+            set(&[("nx1", &["Ethernet1/1"]), ("pve/node/n1", &["eth0"])])
+        );
     }
 
     #[test]

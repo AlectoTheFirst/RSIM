@@ -17,7 +17,11 @@ use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{
     AddressRow, Collected, LinkRow, NeighbourRow, RouteRow, SpeedRow, row_span,
 };
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::scenario::Layer;
 use serde_json::{Value, json};
 
 const VYOS: &[u8] = include_bytes!("fixtures/vyos/r1-config.json");
@@ -230,13 +234,13 @@ fn estate() -> Estate {
     estate_with(false)
 }
 
-fn estate_with(moved: bool) -> Estate {
+fn inputs_with(moved: bool) -> Vec<Input> {
     let sections: BTreeMap<String, (Vec<u8>, String)> =
         ["networks", "wlans", "devices", "clients", "port_profiles"]
             .into_iter()
             .map(|n| unifi(n, moved))
             .collect();
-    assemble(vec![
+    vec![
         Input::Vyos {
             name: "r1".into(),
             config: VYOS.to_vec(),
@@ -251,7 +255,11 @@ fn estate_with(moved: bool) -> Estate {
             name: "pve-lab".into(),
             sections: pve(),
         },
-    ])
+    ]
+}
+
+fn estate_with(moved: bool) -> Estate {
+    assemble(inputs_with(moved))
 }
 
 fn twin() -> Twin {
@@ -501,4 +509,51 @@ fn a_client_with_a_declared_mac_on_another_switch_port_keeps_its_endpoint() {
     let p = path(&a, 0);
     assert_eq!(p[..2], ["sw1/host/port/2", "sw1/port/2/in"], "{p:?}");
     assert!(p.iter().any(|f| f == "sw1/port/5/out"), "{p:?}");
+}
+
+#[test]
+fn a_link_down_and_device_down_on_a_pve_node_affect_guest_reachability() {
+    let build = |text: &str| {
+        let layers = [Layer::parse(text).expect("a valid layer")];
+        assemble_scenario(
+            inputs_with(false),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers,
+        )
+        .expect("the scenario builds")
+        .builder
+        .build()
+        .expect("the twin builds")
+    };
+
+    // Taking down the node uplink isolates guests from the switch while
+    // local guests on the same bridge still reach each other.
+    let t = build(&format!("link-down {N}:nic0"));
+    assert_eq!(
+        delivered(&run(&t, "192.0.2.31", "192.0.2.30", false)),
+        BTreeSet::from(["vm-a-201-net0".to_string()])
+    );
+    assert!(delivered(&run(&t, "192.0.2.50", "192.0.2.31", false)).is_empty());
+    assert!(delivered(&run(&t, "192.0.2.31", "192.0.2.50", false)).is_empty());
+
+    // Taking down a guest NIC drops its traffic with the scenario span.
+    let t = build(&format!("link-down {N}:tap202i0"));
+    let a = run(&t, "192.0.2.31", "192.0.2.30", false);
+    assert_eq!(last(&a).0, format!("{N}/tap202i0/check"));
+    assert_eq!(last(&a).1, VerdictKind::Drop);
+    let step = a.branches()[0].steps.last().expect("a step");
+    assert!(
+        step.provenance
+            .iter()
+            .any(|p| p.file.to_string() == format!("layer 1: link-down {N}:tap202i0")),
+        "{:?}",
+        step.provenance
+    );
+
+    // Taking down the Proxmox VE node drops guest traffic and breaks reachability.
+    let t = build(&format!("device-down {N}"));
+    let a = run(&t, "192.0.2.31", "192.0.2.30", false);
+    assert_eq!(last(&a).1, VerdictKind::Drop);
+    assert!(delivered(&run(&t, "192.0.2.50", "192.0.2.31", false)).is_empty());
 }

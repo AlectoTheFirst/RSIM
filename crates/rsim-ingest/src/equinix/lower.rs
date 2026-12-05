@@ -25,6 +25,17 @@ pub const ENDED_STATES: &[&str] = &["DEPROVISIONED", "DELETED", "CANCELLED"];
 /// The TPID of an IEEE 802.1ad service tag, the default of a QinQ port.
 pub const TPID_8021AD: u16 = 0x88a8;
 
+/// The scenario inputs for the lowering of an account.
+#[derive(Clone, Copy)]
+pub struct Scenario<'a> {
+    /// The down ports of each twin device.
+    pub down: &'a BTreeMap<String, BTreeSet<String>>,
+    /// The offline twin devices.
+    pub off: &'a BTreeSet<String>,
+    /// The spans of the layers of the scenario.
+    pub spans: &'a [SourceSpan],
+}
+
 /// The result of a circuit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -320,7 +331,34 @@ pub fn lower(
     profile: &VendorProfile,
     peers: &BTreeMap<String, FunctionId>,
 ) -> Lowered {
+    lower_with(account, profile, peers, None)
+}
+
+/// Lowers an account with optional scenario down ports and offline devices.
+pub fn lower_with(
+    account: &Account,
+    profile: &VendorProfile,
+    peers: &BTreeMap<String, FunctionId>,
+    scenario: Option<Scenario<'_>>,
+) -> Lowered {
     let device = account.device.as_str();
+    let sc_spans = scenario.map_or(&[][..], |s| s.spans);
+    let acct_off = scenario.is_some_and(|s| s.off.contains(device));
+    let is_port_down = |port: &str| {
+        acct_off
+            || scenario.is_some_and(|s| {
+                s.down
+                    .get(device)
+                    .is_some_and(|set| crate::scenario::is_down(set, port))
+            })
+    };
+    let down_reason = |port: &str| {
+        if acct_off {
+            format!("device {device} is down")
+        } else {
+            format!("port {port} is down")
+        }
+    };
     let mut out = Lowered {
         notes: account.notes.clone(),
         ..Lowered::default()
@@ -494,6 +532,7 @@ pub fn lower(
     let mut legs: BTreeMap<&str, Vec<CircuitLeg>> = BTreeMap::new();
     let mut unbound: BTreeMap<&str, &Port> = BTreeMap::new();
     let mut sinks: Vec<(String, String, SourceSpan)> = Vec::new();
+    let mut down_sinks: BTreeMap<String, SourceSpan> = BTreeMap::new();
     let mut edge_legs: Vec<EdgeLeg<'_>> = Vec::new();
     // The reason of each Network Edge interface of a circuit that is
     // unknown, with the span of the circuit.
@@ -519,21 +558,29 @@ pub fn lower(
             let far = match (&plan.reason, &plan.ends[1 - i]) {
                 (None, At::Port(q, qs)) => {
                     let &q = q;
-                    let tags = match qs {
-                        Spec::Tags(t) => *t,
-                        _ => near,
-                    };
-                    let peer = match peers.get(&format!("port/{}", q.uuid)) {
-                        Some(f) => f.clone(),
-                        None => {
-                            unbound.insert(q.uuid.as_str(), q);
-                            fid(device, &format!("port/{}/unbound", q.uuid))
+                    let far_port = format!("port/{}", q.uuid);
+                    if is_port_down(&far_port) {
+                        down_sinks
+                            .entry(far_port.clone())
+                            .or_insert_with(|| q.span.clone());
+                        FarEnd::Sink(fid(device, &format!("{far_port}/down")))
+                    } else {
+                        let tags = match qs {
+                            Spec::Tags(t) => *t,
+                            _ => near,
+                        };
+                        let peer = match peers.get(&far_port) {
+                            Some(f) => f.clone(),
+                            None => {
+                                unbound.insert(q.uuid.as_str(), q);
+                                fid(device, &format!("port/{}/unbound", q.uuid))
+                            }
+                        };
+                        FarEnd::Port {
+                            port: PortId::new(far_port),
+                            tags,
+                            peer,
                         }
-                    };
-                    FarEnd::Port {
-                        port: PortId::new(format!("port/{}", q.uuid)),
-                        tags,
-                        peer,
                     }
                 }
                 (None, At::Edge(d, f, _)) => {
@@ -595,10 +642,31 @@ pub fn lower(
 
     // The functions of each port.
     for p in &account.ports {
-        let gate = format!("port/{}/in", p.uuid);
-        let circuit = format!("port/{}/circuit", p.uuid);
+        let port = format!("port/{}", p.uuid);
+        let gate = format!("{port}/in");
+        let circuit = format!("{port}/circuit");
         let port_legs = legs.remove(p.uuid.as_str()).unwrap_or_default();
         let reason = states[p.uuid.as_str()].as_ref().err().cloned();
+        if is_port_down(&port) {
+            out.functions.push(edge::drop_sink(
+                device,
+                profile,
+                &gate,
+                &down_reason(&port),
+                &p.span,
+                sc_spans,
+            ));
+            out.ports.insert(
+                p.uuid.clone(),
+                PortPlan {
+                    name: p.name.clone(),
+                    reason,
+                    legs: port_legs,
+                    span: p.span.clone(),
+                },
+            );
+            continue;
+        }
         let mut rules: Vec<Rule<RuleAction>> = port_legs
             .iter()
             .map(|l| {
@@ -622,7 +690,7 @@ pub fn lower(
         let next = if reason.is_some() { &gate } else { &circuit };
         out.functions.push(Arc::new(AclMatch {
             meta: Meta::new(fid(device, &gate), device, profile).with_span(p.span.clone()),
-            acl: ObjectId::new(format!("{device}:port/{}", p.uuid)),
+            acl: ObjectId::new(format!("{device}:{port}")),
             rules,
             default: RuleAction::Deny,
             next: fid(device, next),
@@ -630,7 +698,7 @@ pub fn lower(
         if reason.is_none() {
             out.functions.push(Arc::new(Circuit {
                 meta: Meta::new(fid(device, &circuit), device, profile).with_span(p.span.clone()),
-                port: PortId::new(format!("port/{}", p.uuid)),
+                port: PortId::new(&port),
                 legs: port_legs.clone(),
             }));
         }
@@ -666,6 +734,17 @@ pub fn lower(
         let entry = format!("{}/in", l.port);
         let circuit = format!("{}/circuit", l.port);
         let exit = format!("{}/out", l.port);
+        if is_port_down(&l.port) {
+            let reason = down_reason(&l.port);
+            out.functions.push(edge::drop_sink(
+                device, profile, &entry, &reason, &span, sc_spans,
+            ));
+            out.functions.push(edge::drop_sink(
+                device, profile, &exit, &reason, &span, sc_spans,
+            ));
+            out.edge_ports.insert(l.port.clone(), e);
+            continue;
+        }
         out.functions.push(Arc::new(TagStack {
             meta: Meta::new(fid(device, &entry), device, profile).with_span(span.clone()),
             port: PortId::new(&l.port),
@@ -673,11 +752,24 @@ pub fn lower(
             next: fid(device, &circuit),
         }));
         let q = l.fabric;
-        let peer = match peers.get(&format!("port/{}", q.uuid)) {
-            Some(f) => f.clone(),
-            None => {
-                unbound.insert(q.uuid.as_str(), q);
-                fid(device, &format!("port/{}/unbound", q.uuid))
+        let far_port = format!("port/{}", q.uuid);
+        let far = if is_port_down(&far_port) {
+            down_sinks
+                .entry(far_port.clone())
+                .or_insert_with(|| q.span.clone());
+            FarEnd::Sink(fid(device, &format!("{far_port}/down")))
+        } else {
+            let peer = match peers.get(&far_port) {
+                Some(f) => f.clone(),
+                None => {
+                    unbound.insert(q.uuid.as_str(), q);
+                    fid(device, &format!("port/{}/unbound", q.uuid))
+                }
+            };
+            FarEnd::Port {
+                port: PortId::new(far_port),
+                tags: l.tags,
+                peer,
             }
         };
         out.functions.push(Arc::new(Circuit {
@@ -686,11 +778,7 @@ pub fn lower(
             legs: vec![CircuitLeg {
                 circuit: l.circuit.clone(),
                 near: l.tags,
-                far: FarEnd::Port {
-                    port: PortId::new(format!("port/{}", q.uuid)),
-                    tags: l.tags,
-                    peer,
-                },
+                far,
                 spans: l.spans.clone(),
                 port_based: false,
             }],
@@ -713,11 +801,22 @@ pub fn lower(
         out.edge_ports.insert(l.port.clone(), e);
     }
     for (port, (r, span)) in &edge_unknown {
-        out.functions
-            .push(sink(device, profile, &format!("{port}/in"), r, span));
+        if is_port_down(port) {
+            out.functions.push(edge::drop_sink(
+                device,
+                profile,
+                &format!("{port}/in"),
+                &down_reason(port),
+                span,
+                sc_spans,
+            ));
+        } else {
+            out.functions
+                .push(sink(device, profile, &format!("{port}/in"), r, span));
+        }
     }
     let circuit_ports: BTreeSet<String> = out.edge_ports.keys().cloned().collect();
-    let groups = edge::groups(account, profile, peers, &circuit_ports);
+    let groups = edge::groups(account, profile, peers, &circuit_ports, scenario);
     out.functions.extend(groups.functions);
     out.notes.extend(groups.notes);
     for (port, e) in groups.ports {
@@ -726,10 +825,20 @@ pub fn lower(
     let (bound, notes) = edge::bound(account);
     out.notes.extend(notes);
     out.functions
-        .extend(edge::unbound_devices(account, profile, &bound));
+        .extend(edge::unbound_devices(account, profile, &bound, scenario));
     out.bound = bound;
     for (f, r, span) in &sinks {
         out.functions.push(sink(device, profile, f, r, span));
+    }
+    for (port, span) in &down_sinks {
+        out.functions.push(edge::drop_sink(
+            device,
+            profile,
+            &format!("{port}/down"),
+            &down_reason(port),
+            span,
+            sc_spans,
+        ));
     }
     for (uuid, p) in unbound {
         out.functions.push(sink(

@@ -11,8 +11,8 @@ use rsim_core::{
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
-    AclMatch, Flood, HostMac, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup, Meta,
-    PortEgress, PortIngress, PortPeer, Rule, RuleAction, Unplaced, VendorProfile,
+    AclMatch, Flood, HostMac, HostPort, HostResolution, LinkEnd, LinkFacts, MacEntry, MacLookup,
+    Meta, PortEgress, PortIngress, PortPeer, PortState, Rule, RuleAction, Unplaced, VendorProfile,
     WirelessAttachment,
 };
 
@@ -38,6 +38,40 @@ pub struct RouterPort {
     pub provenance: Vec<SourceSpan>,
     /// The physical facts of the router interface.
     pub facts: Option<LinkEnd>,
+}
+
+/// The router facts of a site kept from the base pass for host configuration
+/// when a scenario takes the router link down.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouterFacts {
+    pub mac: Mac,
+    pub vlans: BTreeMap<Option<u16>, Vec<(IpAddr, u8)>>,
+    pub provenance: Vec<SourceSpan>,
+}
+
+impl RouterFacts {
+    pub fn from_port(r: &RouterPort) -> Self {
+        Self {
+            mac: r.mac,
+            vlans: r.vlans.clone(),
+            provenance: r.provenance.clone(),
+        }
+    }
+}
+
+/// The scenario inputs for the lowering of a site.
+#[derive(Clone, Copy)]
+pub struct Scenario<'a> {
+    /// The down ports of each twin device.
+    pub down: &'a BTreeMap<String, BTreeSet<String>>,
+    /// The offline twin devices.
+    pub off: &'a BTreeSet<String>,
+    /// The spans of the layers of the scenario.
+    pub spans: &'a [SourceSpan],
+    /// The router facts of the base pass.
+    pub base_router: Option<&'a RouterFacts>,
+    /// The ports with a link added by a scenario layer, by twin device.
+    pub added_ports: &'a BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The function instances, endpoints, attachment records and notes of a
@@ -67,6 +101,8 @@ pub struct Joins<'a> {
     /// In a scenario: the VLANs whose spanning tree the layers change, and
     /// the spans of the layers.
     pub stp: Option<(&'a crate::scenario::StpChange, &'a [SourceSpan])>,
+    /// In a scenario: the down ports, offline devices and base router facts.
+    pub scenario: Option<Scenario<'a>>,
 }
 
 /// The files of the sections, for the provenance.
@@ -87,6 +123,7 @@ struct L<'a> {
     prefix: &'a str,
     files: &'a Files,
     router: Option<&'a RouterPort>,
+    scenario: Option<Scenario<'a>>,
     out: Lowered,
 }
 
@@ -97,6 +134,46 @@ fn mac(s: &str) -> Option<Mac> {
 /// The name of the twin device of a UniFi device.
 pub fn device_name(d: &Device) -> String {
     d.name.clone()
+}
+
+/// The default network of a site: the enabled network with no VLAN.
+fn default_network_of(site: &Site) -> Option<&Network> {
+    site.networks
+        .iter()
+        .find(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled)
+}
+
+/// The native bridge domain and the tagged bridge domains of a port. A
+/// port carries no disabled network.
+fn membership_of<'a>(site: &'a Site, p: &Port) -> (Option<&'a Network>, Vec<&'a Network>) {
+    let named = p
+        .native
+        .as_deref()
+        .and_then(|id| site.networks.iter().find(|n| n.id == id));
+    let native = match named {
+        Some(n) => n.enabled.then_some(n),
+        None => default_network_of(site),
+    };
+    let others = || {
+        site.networks.iter().filter(|n| {
+            n.vlan.is_some()
+                && n.purpose != "wan"
+                && n.enabled
+                && Some(n.id.as_str()) != native.map(|x| x.id.as_str())
+        })
+    };
+    let tagged = match (p.forward, &p.tagged) {
+        (Forward::All, _) => others().collect(),
+        (Forward::Customize, Some(ids)) => others().filter(|n| ids.contains(&n.id)).collect(),
+        (Forward::Customize, None) => others().filter(|n| !p.excluded.contains(&n.id)).collect(),
+        (Forward::Native | Forward::Disabled | Forward::Unstated | Forward::Other, _) => Vec::new(),
+    };
+    let native = if p.forward == Forward::Disabled {
+        None
+    } else {
+        native
+    };
+    (native, tagged)
 }
 
 impl<'a> L<'a> {
@@ -126,58 +203,66 @@ impl<'a> L<'a> {
     fn bd(&self, n: &Network) -> BridgeDomainId {
         BridgeDomainId::new(format!("{}/{}", self.prefix, n.name))
     }
-    /// The default network: the enabled network with no VLAN.
-    fn default_network(&self) -> Option<&'a Network> {
-        self.site
-            .networks
-            .iter()
-            .find(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled)
-    }
-    /// The native bridge domain and the tagged bridge domains of a port. A
-    /// port carries no disabled network.
     fn membership(&self, p: &Port) -> (Option<&'a Network>, Vec<&'a Network>) {
-        let named = p
-            .native
-            .as_deref()
-            .and_then(|id| self.site.networks.iter().find(|n| n.id == id));
-        let native = match named {
-            Some(n) => n.enabled.then_some(n),
-            None => self.default_network(),
-        };
-        let others = || {
-            self.site.networks.iter().filter(|n| {
-                n.vlan.is_some()
-                    && n.purpose != "wan"
-                    && n.enabled
-                    && Some(n.id.as_str()) != native.map(|x| x.id.as_str())
-            })
-        };
-        let tagged = match (p.forward, &p.tagged) {
-            (Forward::All, _) => others().collect(),
-            (Forward::Customize, Some(ids)) => others().filter(|n| ids.contains(&n.id)).collect(),
-            (Forward::Customize, None) => {
-                others().filter(|n| !p.excluded.contains(&n.id)).collect()
-            }
-            (Forward::Native | Forward::Disabled | Forward::Unstated | Forward::Other, _) => {
-                Vec::new()
-            }
-        };
-        let native = if p.forward == Forward::Disabled {
-            None
-        } else {
-            native
-        };
-        (native, tagged)
+        membership_of(self.site, p)
     }
 
-    /// The parent of a device and the port on the parent.
+    fn is_off(&self, d: &Device) -> bool {
+        self.scenario.is_some_and(|s| s.off.contains(&d.name))
+    }
+
+    fn is_port_down(&self, d: &Device, port: &str) -> bool {
+        self.scenario.is_some_and(|s| {
+            s.off.contains(&d.name)
+                || s.down
+                    .get(&d.name)
+                    .is_some_and(|set| crate::scenario::is_down(set, port))
+        })
+    }
+
+    fn is_added_port(&self, d: &Device, port: &str) -> bool {
+        self.scenario.is_some_and(|s| {
+            s.added_ports
+                .get(&d.name)
+                .is_some_and(|set| set.contains(port))
+        })
+    }
+
+    /// The live parent of a device and the port on the parent.
     fn parent(&self, d: &Device) -> Option<(&'a Device, u32)> {
+        if self.is_off(d) {
+            return None;
+        }
+        if let Some(up) = d.uplink_port
+            && self.is_port_down(d, &format!("port/{up}"))
+        {
+            return None;
+        }
         let (m, p) = d.uplink_peer.as_ref()?;
-        self.site.device(m).map(|x| (x, *p))
+        let x = self.site.device(m)?;
+        if x.kind == DeviceKind::Other
+            || self.is_off(x)
+            || self.is_port_down(x, &format!("port/{p}"))
+        {
+            return None;
+        }
+        Some((x, *p))
+    }
+
+    /// The root of the live uplink tree containing `d`.
+    fn root(&self, d: &'a Device) -> &'a Device {
+        let mut cur = d;
+        for _ in 0..self.site.devices.len() {
+            match self.parent(cur) {
+                Some((p, _)) => cur = p,
+                None => return cur,
+            }
+        }
+        cur
     }
 
     /// The device below `d` on the way to `target`, if `target` is below
-    /// `d`.
+    /// `d` in the live uplink tree.
     fn child_toward(&self, d: &Device, target: &'a Device) -> Option<(&'a Device, u32)> {
         let mut cur = target;
         for _ in 0..self.site.devices.len() {
@@ -192,21 +277,44 @@ impl<'a> L<'a> {
 
     /// The port of `d` toward a MAC at `loc`. `None` for the router, which
     /// is above the device with no uplink peer.
-    fn port_toward(&self, d: &Device, loc: Option<&Location>) -> Option<String> {
+    fn port_toward(&self, d: &'a Device, loc: Option<&Location>) -> Option<String> {
+        if self.is_off(d) {
+            return None;
+        }
         match loc {
-            Some((dev, port)) if *dev == d.mac => Some(port.clone()),
-            Some((dev, _)) => {
+            Some((dev, port)) if *dev == d.mac => {
+                (!self.is_port_down(d, port)).then(|| port.clone())
+            }
+            Some((dev, port)) => {
                 let target = self.site.device(dev)?;
+                if self.is_off(target) || self.is_port_down(target, port) {
+                    return None;
+                }
                 match self.child_toward(d, target) {
                     Some((_, port)) => Some(format!("port/{port}")),
-                    None => d.uplink_port.map(|p| format!("port/{p}")),
+                    None if self.parent(d).is_some()
+                        && self.root(d).mac == self.root(target).mac =>
+                    {
+                        d.uplink_port.map(|p| format!("port/{p}"))
+                    }
+                    None => None,
                 }
             }
-            None => match (self.parent(d), self.router) {
-                (Some(_), _) => d.uplink_port.map(|p| format!("port/{p}")),
-                (None, Some(_)) => self.router_link_port(d).map(|p| format!("port/{p}")),
-                (None, None) => None,
-            },
+            None => {
+                let r = self.router?;
+                if r.switch == d.mac {
+                    return self.router_link_port(d).map(|p| format!("port/{p}"));
+                }
+                let root = self.root(d);
+                if self.parent(d).is_some()
+                    && root.mac == r.switch
+                    && self.router_link_port(root).is_some()
+                {
+                    d.uplink_port.map(|p| format!("port/{p}"))
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -223,7 +331,9 @@ impl<'a> L<'a> {
 
     /// The port of the device on the link to the router.
     fn router_link_port(&self, d: &Device) -> Option<u32> {
-        self.router.filter(|r| r.switch == d.mac).map(|r| r.port)
+        self.router
+            .filter(|r| r.switch == d.mac && !self.is_port_down(d, &format!("port/{}", r.port)))
+            .map(|r| r.port)
     }
 }
 
@@ -260,6 +370,70 @@ fn ports(d: &Device) -> Vec<Port> {
         }],
         _ => Vec::new(),
     }
+}
+
+/// The port names of a device: its physical ports and its SSID ports.
+pub fn port_names(site: &Site, d: &Device) -> Vec<String> {
+    let mut out: Vec<String> = ports(d)
+        .into_iter()
+        .map(|p| format!("port/{}", p.idx))
+        .collect();
+    let (ssids, errs) = ssid_ports(site, &d.vaps);
+    out.extend(ssids.into_iter().map(|s| s.port));
+    out.extend(errs.into_keys().map(|ssid| format!("wlan/{ssid}")));
+    out
+}
+
+/// The links between lowered devices of a site, from their uplink records.
+pub fn intra_links(site: &Site) -> Vec<((String, String), (String, String))> {
+    let mut out = Vec::new();
+    for d in site.devices.iter().filter(|d| d.kind != DeviceKind::Other) {
+        let (Some(up), Some((pmac, pport))) = (d.uplink_port, d.uplink_peer.as_ref()) else {
+            continue;
+        };
+        let Some(parent) = site.device(pmac) else {
+            continue;
+        };
+        if parent.kind == DeviceKind::Other {
+            continue;
+        }
+        out.push((
+            (device_name(d), format!("port/{up}")),
+            (device_name(parent), format!("port/{pport}")),
+        ));
+    }
+    out
+}
+
+/// The VLANs of each non-edge port of the lowered devices of a site. `None`
+/// for a port that carries an untagged network with no VLAN number.
+pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u16>>> {
+    let mut out = BTreeMap::new();
+    for d in site.devices.iter().filter(|d| d.kind != DeviceKind::Other) {
+        for p in ports(d) {
+            let (native, tagged) = membership_of(site, &p);
+            let below = site.devices.iter().any(|x| {
+                x.kind != DeviceKind::Other
+                    && x.uplink_peer.as_ref() == Some(&(d.mac.clone(), p.idx))
+            });
+            let is_bridge = Some(p.idx) == d.uplink_port || below || !tagged.is_empty();
+            if !is_bridge {
+                continue;
+            }
+            let vlans = if native.is_some_and(|n| n.vlan.is_none()) {
+                None
+            } else {
+                let set: BTreeSet<u16> = native
+                    .into_iter()
+                    .chain(tagged)
+                    .filter_map(|n| n.vlan)
+                    .collect();
+                Some(set)
+            };
+            out.insert((device_name(d), format!("port/{}", p.idx)), vlans);
+        }
+    }
+    out
 }
 
 /// The enabled WLAN of an SSID on an access point: the WLAN that the access
@@ -354,12 +528,14 @@ pub fn lower(
     next_hops: &BTreeSet<IpAddr>,
     joins: Joins<'_>,
 ) -> Lowered {
+    let base_router = joins.scenario.and_then(|s| s.base_router);
     let mut l = L {
         site,
         profile,
         prefix,
         files,
         router,
+        scenario: joins.scenario,
         out: Lowered::default(),
     };
     let devices: Vec<&Device> = site
@@ -490,7 +666,7 @@ pub fn lower(
     // the MACs that the far devices declare behind them.
     let mut joined: BTreeMap<(String, String), &crate::links::Peer> = BTreeMap::new();
     let mut declared: BTreeSet<Mac> = BTreeSet::new();
-    for d in &devices {
+    for &d in &devices {
         let Some(ext) = joins.external.get(&d.name) else {
             continue;
         };
@@ -500,7 +676,7 @@ pub fn lower(
             None
         };
         for (port, peers) in &ext.peers {
-            if Some(port) == router_link.as_ref() {
+            if Some(port) == router_link.as_ref() || l.is_port_down(d, port) {
                 continue;
             }
             if let [p] = peers.as_slice() {
@@ -532,6 +708,19 @@ pub fn lower(
             );
         }
     }
+    if let Some(base) = base_router {
+        for addrs in base.vlans.values() {
+            for (a, _) in addrs {
+                hosts.insert(
+                    Prefix::host(*a),
+                    HostMac {
+                        mac: base.mac,
+                        spans: base.provenance.clone(),
+                    },
+                );
+            }
+        }
+    }
     if let Some(r) = router {
         for addrs in r.vlans.values() {
             for (a, _) in addrs {
@@ -546,7 +735,7 @@ pub fn lower(
         }
     }
 
-    for d in &devices {
+    for &d in &devices {
         let dports = ports(d);
         let mut mac_tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
@@ -569,7 +758,9 @@ pub fn lower(
             .collect();
         for p in &dports {
             let (native, tagged) = l.membership(p);
-            let pid = PortId::new(format!("port/{}", p.idx));
+            let pid_str = format!("port/{}", p.idx);
+            let pid = PortId::new(&pid_str);
+            let p_down = l.is_port_down(d, &pid_str);
             let span = l.dev_span(d);
             if p.aggregated {
                 l.out.notes.push(format!(
@@ -591,7 +782,9 @@ pub fn lower(
             }));
             // The peer of the port.
             let local = l.port_facts(d, p.idx);
-            let (peer, remote) = if Some(p.idx) == d.uplink_port
+            let (peer, remote) = if p_down {
+                (None, None)
+            } else if Some(p.idx) == d.uplink_port
                 && let Some((up, rp)) = parent
             {
                 (
@@ -602,12 +795,13 @@ pub fn lower(
                 let r = router.expect("a router port has a router");
                 l.out.router_peer = Some((r.interface.clone(), l.id(d, &in_id), local.clone()));
                 (Some(r.handoff.clone()), r.facts.clone())
-            } else if let Some(j) = joined.get(&(d.mac.clone(), pid.to_string())) {
+            } else if let Some(j) = joined.get(&(d.mac.clone(), pid_str.clone())) {
                 (Some(j.target.clone()), j.remote.clone())
             } else {
                 match site.devices.iter().find(|c| {
                     c.uplink_peer.as_ref() == Some(&(d.mac.clone(), p.idx))
                         && c.kind != DeviceKind::Other
+                        && l.parent(c).is_some()
                 }) {
                     Some(c) => match c.uplink_port {
                         Some(up) => (
@@ -620,13 +814,17 @@ pub fn lower(
                 }
             };
             let link = peer.as_ref().map(|_| LinkFacts { local, remote });
-            let port_hosts: BTreeMap<Mac, EndpointId> = located
-                .iter()
-                .filter(|(c, _, _)| !is_router(c))
-                .filter(|(c, loc, _)| !behind(c, loc))
-                .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid.to_string())
-                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
-                .collect();
+            let port_hosts: BTreeMap<Mac, EndpointId> = if p_down {
+                BTreeMap::new()
+            } else {
+                located
+                    .iter()
+                    .filter(|(c, _, _)| !is_router(c))
+                    .filter(|(c, loc, _)| !behind(c, loc))
+                    .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid_str)
+                    .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
+                    .collect()
+            };
             let has_peer = peer.is_some();
             let out_name = format!("port/{}/out", p.idx);
             let meta = l.meta(d, &out_name, vec![span]);
@@ -646,7 +844,13 @@ pub fn lower(
             }));
             let out_id = l.id(d, &out_name);
             egress.insert(pid.clone(), out_id.clone());
-            if p.forwarding() {
+            let forwarding = !p_down
+                && (p.forwarding()
+                    || (l.is_added_port(d, &pid_str)
+                        && p.enabled
+                        && p.forward != Forward::Disabled
+                        && p.stp_state.as_deref().is_none_or(|s| s == "forwarding")));
+            if forwarding {
                 let mut stale_topo: Vec<&Network> = Vec::new();
                 for n in native.into_iter().chain(tagged.iter().copied()) {
                     if has_peer
@@ -693,7 +897,7 @@ pub fn lower(
                             .push((pid.clone(), id.clone()));
                     }
                 }
-            } else if let Some((stp, layers)) = joins.stp.filter(|_| p.blocked()) {
+            } else if !p_down && let Some((stp, layers)) = joins.stp.filter(|_| p.blocked()) {
                 let mut stale_down: Vec<&Network> = Vec::new();
                 let mut stale_topo: Vec<&Network> = Vec::new();
                 for n in native.into_iter().chain(tagged.iter().copied()) {
@@ -755,7 +959,8 @@ pub fn lower(
                 .push(format!("{}: {e}, SSID not lowered", d.name));
             // A flood of each network of the SSID reaches the SSID, where
             // the frame is unknown.
-            let pid = PortId::new(format!("wlan/{ssid}"));
+            let port_name = format!("wlan/{ssid}");
+            let pid = PortId::new(&port_name);
             let nets: BTreeSet<&str> = site
                 .wlans
                 .iter()
@@ -765,10 +970,12 @@ pub fn lower(
             for n in nets.into_iter().filter_map(|id| site.network(id)) {
                 let name = format!("wlan/{ssid}/out/{}", n.name);
                 let out_id = l.id(d, &name);
-                flood
-                    .entry(l.bd(n))
-                    .or_default()
-                    .push((pid.clone(), out_id));
+                if !l.is_port_down(d, &port_name) {
+                    flood
+                        .entry(l.bd(n))
+                        .or_default()
+                        .push((pid.clone(), out_id));
+                }
                 let meta = l.meta(d, &name, vec![l.dev_span(d)]);
                 l.out.functions.push(Arc::new(PortEgress {
                     meta,
@@ -785,6 +992,7 @@ pub fn lower(
             let Some(n) = site.network(&w.network) else {
                 continue;
             };
+            let sp_down = l.is_port_down(d, &sp.port);
             let pid = PortId::new(&sp.port);
             let span = SourceSpan::row(
                 &l.files.wlans,
@@ -797,12 +1005,16 @@ pub fn lower(
                 bridge_domain: l.bd(n),
                 next: l.id(d, "mac"),
             }));
-            let hosts_on: BTreeMap<Mac, EndpointId> = located
-                .iter()
-                .filter(|(c, _, _)| !is_router(c))
-                .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == pid.to_string())
-                .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
-                .collect();
+            let hosts_on: BTreeMap<Mac, EndpointId> = if sp_down {
+                BTreeMap::new()
+            } else {
+                located
+                    .iter()
+                    .filter(|(c, _, _)| !is_router(c))
+                    .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == sp.port)
+                    .filter_map(|(c, _, _)| Some((mac(&c.mac)?, EndpointId::new(endpoint_id(c)))))
+                    .collect()
+            };
             let out_name = format!("{}/out", sp.port);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
@@ -815,7 +1027,9 @@ pub fn lower(
             }));
             let out_id = l.id(d, &out_name);
             egress.insert(pid.clone(), out_id.clone());
-            flood.entry(l.bd(n)).or_default().push((pid, out_id));
+            if !sp_down {
+                flood.entry(l.bd(n)).or_default().push((pid, out_id));
+            }
         }
 
         // The MAC table from the client attachment and the topology.
@@ -1014,8 +1228,30 @@ pub fn lower(
                 .notes
                 .push(format!("{} {}: guest policy not lowered", d.name, loc.1));
         }
-        let (local, gateway) = network_facts(router, net);
-        let next = format!("{}/in", loc.1);
+        let (local, gateway) = network_facts(router, base_router, net);
+        let next = if l.is_port_down(d, &loc.1) {
+            let down_name = format!("{}/down", loc.1);
+            let reason = if l.is_off(d) {
+                format!("device {} is down", d.name)
+            } else {
+                format!("port {} is down", loc.1)
+            };
+            let mut spans = vec![l.dev_span(d)];
+            if let Some(sc) = l.scenario {
+                spans.extend(sc.spans.iter().cloned());
+            }
+            let meta = l.meta(d, &down_name, spans);
+            l.out.functions.push(Arc::new(HostPort {
+                meta,
+                port: PortId::new(&loc.1),
+                state: PortState::Down(reason),
+                addresses: Vec::new(),
+                next: None,
+            }));
+            down_name
+        } else {
+            format!("{}/in", loc.1)
+        };
         let meta = l.meta(d, &format!("host/{}", loc.1), vec![l.client_span(c)]);
         l.out.functions.push(Arc::new(HostResolution {
             meta,
@@ -1044,7 +1280,7 @@ pub fn lower(
             .into_iter()
             .chain(tagged.iter().filter_map(|n| n.vlan.map(|v| (Some(v), *n))))
         {
-            let (local, gateway) = network_facts(router, net);
+            let (local, gateway) = network_facts(router, base_router, net);
             l.out.segments.insert(
                 (x.name.clone(), port.clone(), tag),
                 VlanInfo {
@@ -1094,9 +1330,17 @@ pub fn lower(
 
 /// The networks and the gateway of the hosts of a network: the networks of
 /// the router on the VLAN of the network, else the subnet of the network,
-/// and the router as the gateway.
-fn network_facts(router: Option<&RouterPort>, net: &Network) -> (Vec<Prefix>, Option<HostMac>) {
-    let local: Vec<Prefix> = match router.and_then(|r| r.vlans.get(&net.vlan)) {
+/// and the router as the gateway. When a scenario takes the router link down,
+/// `base_router` supplies the host network configuration from the base pass.
+fn network_facts(
+    router: Option<&RouterPort>,
+    base_router: Option<&RouterFacts>,
+    net: &Network,
+) -> (Vec<Prefix>, Option<HostMac>) {
+    let router_addrs = router
+        .and_then(|r| r.vlans.get(&net.vlan))
+        .or_else(|| base_router.and_then(|r| r.vlans.get(&net.vlan)));
+    let local: Vec<Prefix> = match router_addrs {
         Some(addrs) => addrs
             .iter()
             .filter(|(a, len)| *len < if a.is_ipv4() { 32 } else { 128 })
@@ -1117,6 +1361,14 @@ fn network_facts(router: Option<&RouterPort>, net: &Network) -> (Vec<Prefix>, Op
         .map(|r| HostMac {
             mac: r.mac,
             spans: r.provenance.clone(),
+        })
+        .or_else(|| {
+            base_router
+                .filter(|r| r.vlans.contains_key(&net.vlan))
+                .map(|r| HostMac {
+                    mac: r.mac,
+                    spans: r.provenance.clone(),
+                })
         });
     (local, gateway)
 }

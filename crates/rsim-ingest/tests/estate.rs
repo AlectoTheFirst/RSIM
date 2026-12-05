@@ -1359,3 +1359,89 @@ fn a_replaced_vyos_config_changes_the_path_and_the_spans_of_its_changed_stanzas(
         steps
     );
 }
+
+#[test]
+fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_paths() {
+    let build = |texts: &[&str]| {
+        let layers: Vec<Layer> = texts
+            .iter()
+            .map(|t| Layer::parse(t).expect("a valid layer"))
+            .collect();
+        let inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds")
+    };
+    let is_exit = |a: &Answer| {
+        a.verdict()
+            == Some(&Verdict::Exit(ExitPoint {
+                device: "r1".into(),
+                interface: "pppoe0".into(),
+            }))
+    };
+    let is_drop = |a: &Answer| matches!(a.verdict(), Some(Verdict::Drop(_)));
+    let is_deliver = |a: &Answer| matches!(a.verdict(), Some(Verdict::Deliver(_)));
+
+    // Link down on the VyOS trunk to the UniFi switch breaks routed traffic
+    // for LAN and wireless hosts while local WLAN traffic keeps delivering.
+    for text in [
+        "link-down r1:eth0",
+        "link-down sw1:port/1",
+        "fail-selector links r1,sw1",
+    ] {
+        let t = build(&[text]);
+        assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
+        assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
+        assert!(
+            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            "{text}"
+        );
+    }
+
+    // Link down on the intra-site UniFi trunk breaks wireless egress while
+    // wired LAN egress and local wireless traffic stay up.
+    for text in ["link-down sw1:port/3", "fail-selector links ap1,sw1"] {
+        let t = build(&[text]);
+        assert!(is_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
+        assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
+        assert!(
+            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            "{text}"
+        );
+    }
+
+    // Link down on a UniFi client access port drops frames with the layer span.
+    let t = build(&["link-down sw1:port/2"]);
+    let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert!(is_drop(&a), "{:?}", a.verdict());
+    let last = a.branches()[0].steps.last().expect("a step");
+    assert_eq!(last.function.as_str(), "sw1/port/2/down");
+    assert!(
+        last.provenance
+            .iter()
+            .any(|p| &*p.file == "layer 1: link-down sw1:port/2"),
+        "{:?}",
+        last.provenance
+    );
+
+    // Device down on the UniFi switch drops wired traffic and isolates the AP
+    // from the router while local wireless traffic still delivers.
+    let t = build(&["device-down sw1"]);
+    assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)));
+    assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)));
+    assert!(is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
+
+    // Unknown UniFi port names are still refused.
+    let missing = [Layer::parse("link-down sw1:port/999").unwrap()];
+    let err = assemble_scenario(
+        inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new()),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &missing,
+    )
+    .err()
+    .expect("missing port refused");
+    assert!(err.contains("no interface port/999"), "{err}");
+}

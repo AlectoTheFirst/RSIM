@@ -18,6 +18,7 @@ use rsim_functions::{
     RuleAction, VendorProfile,
 };
 
+use super::lower::Scenario;
 use super::reader::{Account, EdgeDevice, EdgeInterface, LinkGroup};
 
 /// The status of a device link group that carries traffic, from the HST
@@ -154,6 +155,32 @@ pub fn sink(
     })
 }
 
+/// A drop sink: an `AclMatch` whose one deny rule drops each frame with the
+/// reason and the spans.
+pub fn drop_sink(
+    device: &str,
+    profile: &VendorProfile,
+    f: &str,
+    reason: &str,
+    span: &SourceSpan,
+    extra: &[SourceSpan],
+) -> Arc<dyn NetFunction> {
+    let id = fid(device, f);
+    let mut spans = vec![span.clone()];
+    spans.extend(extra.iter().cloned());
+    let mut meta = Meta::new(id.clone(), device, profile);
+    meta.provenance = spans.clone();
+    let mut rule = Rule::new(reason, RulePredicate::exact(Match::any()), RuleAction::Deny);
+    rule.spans = spans;
+    Arc::new(AclMatch {
+        meta,
+        acl: ObjectId::new(format!("{device}:{f}")),
+        rules: vec![rule],
+        default: RuleAction::Deny,
+        next: id,
+    })
+}
+
 /// The function after the account port `port` of a Network Edge interface:
 /// the ingress function of its link peer, else a sink with the reason. The
 /// sink goes into `functions`.
@@ -250,8 +277,26 @@ pub fn groups(
     profile: &VendorProfile,
     peers: &BTreeMap<String, FunctionId>,
     circuit_ports: &BTreeSet<String>,
+    scenario: Option<Scenario<'_>>,
 ) -> Groups {
     let device = account.device.as_str();
+    let sc_spans = scenario.map_or(&[][..], |s| s.spans);
+    let acct_off = scenario.is_some_and(|s| s.off.contains(device));
+    let is_port_down = |port: &str| {
+        acct_off
+            || scenario.is_some_and(|s| {
+                s.down
+                    .get(device)
+                    .is_some_and(|set| crate::scenario::is_down(set, port))
+            })
+    };
+    let down_reason = |port: &str| {
+        if acct_off {
+            format!("device {device} is down")
+        } else {
+            format!("port {port} is down")
+        }
+    };
     let mut out = Groups {
         functions: Vec::new(),
         ports: BTreeMap::new(),
@@ -307,13 +352,24 @@ pub fn groups(
         }
         if let Some(r) = reason {
             for m in members.iter().filter(|m| m.local.is_some()) {
-                out.functions.push(sink(
-                    device,
-                    profile,
-                    &format!("{}/in", m.port),
-                    &r,
-                    &g.span,
-                ));
+                if is_port_down(&m.port) {
+                    out.functions.push(drop_sink(
+                        device,
+                        profile,
+                        &format!("{}/in", m.port),
+                        &down_reason(&m.port),
+                        &g.span,
+                        sc_spans,
+                    ));
+                } else {
+                    out.functions.push(sink(
+                        device,
+                        profile,
+                        &format!("{}/in", m.port),
+                        &r,
+                        &g.span,
+                    ));
+                }
             }
             continue;
         }
@@ -326,6 +382,17 @@ pub fn groups(
         let mut table: BTreeMap<Mac, MacEntry> = BTreeMap::new();
         let mut repeated: BTreeSet<Mac> = BTreeSet::new();
         for m in &members {
+            if m.local.is_some() && is_port_down(&m.port) {
+                out.functions.push(drop_sink(
+                    device,
+                    profile,
+                    &format!("{}/in", m.port),
+                    &down_reason(&m.port),
+                    &g.span,
+                    sc_spans,
+                ));
+                continue;
+            }
             let port = PortId::new(&m.port);
             let out_f = match m.local {
                 Some((d, i)) => {
@@ -467,7 +534,9 @@ pub fn unbound_devices(
     account: &Account,
     profile: &VendorProfile,
     bound: &BTreeMap<String, String>,
+    scenario: Option<Scenario<'_>>,
 ) -> Vec<Arc<dyn NetFunction>> {
+    let sc_spans = scenario.map_or(&[][..], |s| s.spans);
     let mut out = Vec::new();
     for d in account
         .edge_devices
@@ -475,18 +544,42 @@ pub fn unbound_devices(
         .filter(|d| !bound.contains_key(&d.uuid))
     {
         let twin = twin_device(&account.device, d);
+        let twin_off =
+            scenario.is_some_and(|s| s.off.contains(&twin) || s.off.contains(&account.device));
         let mut done: BTreeSet<&str> = BTreeSet::new();
         for i in &d.interfaces {
             if !done.insert(i.name.as_str()) {
                 continue;
             }
-            out.push(sink(
-                &twin,
-                profile,
-                &format!("{}/in", i.name),
-                &format!("the Network Edge device {} is not collected", d.name),
-                &d.span,
-            ));
+            let iface_down = twin_off
+                || scenario.is_some_and(|s| {
+                    s.down
+                        .get(&twin)
+                        .is_some_and(|set| crate::scenario::is_down(set, &i.name))
+                });
+            if iface_down {
+                let reason = if twin_off {
+                    format!("device {twin} is down")
+                } else {
+                    format!("port {} is down", i.name)
+                };
+                out.push(drop_sink(
+                    &twin,
+                    profile,
+                    &format!("{}/in", i.name),
+                    &reason,
+                    &d.span,
+                    sc_spans,
+                ));
+            } else {
+                out.push(sink(
+                    &twin,
+                    profile,
+                    &format!("{}/in", i.name),
+                    &format!("the Network Edge device {} is not collected", d.name),
+                    &d.span,
+                ));
+            }
         }
     }
     out

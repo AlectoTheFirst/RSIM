@@ -8,7 +8,11 @@ use std::net::IpAddr;
 use rsim_core::{Header, PROTO_TCP, Verdict, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
+#[path = "support/delta.rs"]
+mod delta;
+use delta::assemble_scenario;
 use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::scenario::Layer;
 use serde_json::json;
 
 const ACCT: &str = "equinix-lab";
@@ -157,8 +161,8 @@ fn account() -> BTreeMap<String, (Vec<u8>, String)> {
     .collect()
 }
 
-fn estate() -> Estate {
-    assemble(vec![
+fn inputs() -> Vec<Input> {
+    vec![
         Input::Nxos {
             name: "sw-a".into(),
             config: switch("sw-a", 100, "192.0.2.1").into_bytes(),
@@ -177,7 +181,11 @@ fn estate() -> Estate {
             name: ACCT.into(),
             sections: account(),
         },
-    ])
+    ]
+}
+
+fn estate() -> Estate {
+    assemble(inputs())
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -443,4 +451,52 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
         "{s:#?}"
     );
     assert!(s.iter().any(|x| x.starts_with("r1/handoff/eth1")), "{s:#?}");
+}
+
+#[test]
+fn a_link_down_and_device_down_on_equinix_fabric_drop_circuit_traffic() {
+    let build = |text: &str| {
+        let layers = [Layer::parse(text).expect("a valid layer")];
+        assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+            .expect("the scenario builds")
+            .builder
+            .build()
+            .expect("the twin builds")
+    };
+
+    let eq_link = format!("link-down {ACCT}:port/p1");
+    for text in ["link-down sw-a:Ethernet1/49", eq_link.as_str()] {
+        let t = build(text);
+        let a = run(&t, "192.0.2.10", "192.0.2.20");
+        assert!(
+            !matches!(a.verdict(), Some(Verdict::Deliver(_))),
+            "{text}: {:?}",
+            a.verdict()
+        );
+        let b = run(&t, "192.0.2.20", "192.0.2.10");
+        assert!(
+            matches!(b.verdict(), Some(Verdict::Drop(_))),
+            "{text}: {:?}",
+            b.verdict()
+        );
+        let last = b.branches()[0].steps.last().expect("a step");
+        assert_eq!(last.function.as_str(), format!("{ACCT}/port/p1/down"));
+        assert!(
+            last.provenance
+                .iter()
+                .any(|p| p.file.to_string() == format!("layer 1: {text}")),
+            "{:?}",
+            last.provenance
+        );
+    }
+
+    let t = build(&format!("device-down {ACCT}"));
+    for (src, dst) in [("192.0.2.10", "192.0.2.20"), ("192.0.2.20", "192.0.2.10")] {
+        let a = run(&t, src, dst);
+        assert!(
+            !matches!(a.verdict(), Some(Verdict::Deliver(_))),
+            "{src} -> {dst}: {:?}",
+            a.verdict()
+        );
+    }
 }
