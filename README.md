@@ -9,25 +9,41 @@
 [![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.2-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
-rsim is a Rust engine for a network digital twin. It compiles device configs and collected state into network functions, computes routing tables, and sends packets or packet sets through the functions. Each answer has a trace.
+rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Every trace step keeps the config file and line range that produced it, and any result the engine cannot prove returns `Unknown` with a reason.
 
 ## How it works
 
 ```mermaid
 flowchart TD
-  D[Devices] -->|rsim-collect| S[Snapshot store]
-  S -->|rsim-ingest| W[Twin]
-  W --> X[Executor]
-  Q[Query] --> X
-  X --> A[Answer with trace]
+  DEV["Network devices<br/>read-only SSH and HTTPS"] -->|"rsim-collect"| STORE[("Snapshot store<br/>versioned configs and tables")]
+  LAYERS["What-if layers<br/>config patches, failures, routing edits"]
+
+  subgraph BUILD["Twin build (rsim-ingest, rsim-routing, rsim-guard)"]
+    LOW["Classify stanzas and lower<br/>into typed functions"] --> CONV["Join links across vendors<br/>and converge OSPF and BGP"]
+    CONV --> GUARD["Compare computed routes and OSPF<br/>against collected tables"]
+  end
+
+  STORE -->|"snapshot"| LOW
+  LAYERS -.->|"scenario twin<br/>store unchanged"| LOW
+  CONV --> TWIN["Immutable twin in memory"]
+  GUARD --> TWIN
+
+  subgraph EVAL["Evaluation (rsim-engine)"]
+    Q["Path or packet-set query"] --> EX["Executor<br/>forward branches and reply with FlowState"]
+    EX --> ANS["Traced outcome<br/>Deliver, Drop, Exit or Unknown"]
+    ANL["Tables, claims, suites,<br/>impact reports and sweeps"]
+  end
+
+  TWIN --> EX
+  TWIN --> ANL
+  ANS --> OUT["CLI, MCP, REST API, browser UI, TUI"]
+  ANL --> OUT
 ```
 
-1. `rsim-collect` reads each device with read-only commands or API calls and writes the answers to a snapshot store. The store keeps the snapshots of the last 30 days by default and always keeps the newest snapshot.
-2. `rsim-ingest` reads one snapshot. It classifies each config stanza as handled, known-irrelevant or unhandled, lowers the handled stanzas and the collected rows into function instances, and joins links across all vendors. It computes the OSPF and BGP routes with `rsim-routing` and compares them against the collected state with `rsim-guard`.
-3. The twin build checks the composition of the functions. The twin is immutable and is built again from the store. Link-down layers build a scenario twin on a snapshot without writing to the store.
-4. The executor sends the packet set of the query from the ingress function. Each function splits its input into branches, and the executor follows each branch to its outcome. For each delivered branch, the executor then runs the reply.
-
-Sessions and NAT translations stay in a `FlowState` value passed through each function. Each function keeps the file and the line range from which it came. A result that the engine cannot decide is `Unknown` with a reason.
+1. `rsim-collect` reads each device with read-only SSH or HTTPS commands and writes the answers to a snapshot store. The store keeps 30 days of history by default and always keeps the newest snapshot.
+2. `rsim-ingest` loads one snapshot and classifies every config stanza as handled, known-irrelevant or unhandled. It lowers the handled stanzas and collected rows into function instances, joins links across all vendors, computes OSPF and BGP routes with `rsim-routing`, and compares them against collected tables with `rsim-guard`.
+3. `TwinBuilder` validates function composition and builds an immutable twin in memory. What-if layers (`link-down`, `device-down`, `link-add`, `add-device`, session and external-route edits, config patches, OSPF cost changes and macros) build scenario twins on top of a snapshot without writing to the store.
+4. The executor sends a single packet or a packet set from the resolved ingress function. Each function partitions its input into branches, the executor follows every branch to its outcome, and each delivered branch runs its reply with sessions and NAT translations held in `FlowState`.
 
 ### Modules
 
@@ -54,7 +70,7 @@ flowchart TD
     PR["profile.rs<br/>VendorProfile"]
     LW["lower.rs<br/>lowering into functions"]
     LK["links.rs<br/>link join"]
-    ES["estate.rs, scenario.rs<br/>assembly and link-down scenarios"]
+    ES["estate.rs, scenario.rs<br/>assembly and what-if scenarios"]
     SZ --> CV --> CF --> LW
     CO --> LW
     PR --> LW
@@ -79,6 +95,7 @@ flowchart TD
     AN["answer.rs<br/>Answer with trace"]
     TW --> EX --> AN
   end
+  SCN["rsim-scenario<br/>named scenarios and layers"]
   D --> T
   CL --> ST
   ST --> SZ
@@ -92,79 +109,78 @@ flowchart TD
   Q --> EX
   AN --> CLI["rsim-cli, rsim-mcp"]
   AN --> API["rsim-api"]
+  SCN -.->|"used by"| CLI
+  SCN -.->|"used by"| API
   API --> UI["browser UI, rsim-tui"]
 ```
 
-### Router functions
+### Function graph
 
-The function chain of a VyOS router behind a switch port. Each box is one function instance with its id.
+All 8 vendors lower directly into typed functions from `rsim-functions` and connect across links in one graph.
 
 ```mermaid
 flowchart TD
-  subgraph SW["Switch, layer 2"]
-    PI["PortIngress<br/>port/1/in"] --> ML["MacLookup<br/>mac"]
-    ML -->|"known MAC"| PE["PortEgress<br/>port/2/out"]
-    ML -->|"broadcast or unknown MAC"| FL["Flood<br/>flood"]
-    FL -->|"each copy"| PE
+  subgraph L2["Host and layer 2 (Proxmox VE, UniFi, IOS-XE, NX-OS)"]
+    HR["HostResolution / HostPort"] --> PI["PortIngress"]
+    PI --> ML["MacLookup"]
+    ML --> PE["PortEgress"]
+    ML --> FL["Flood"]
+    FL --> PE
   end
-  subgraph R["VyOS router, layer 3"]
-    HO["Layer3HandOff<br/>handoff/eth1"] --> IN["Ingress<br/>in/eth1"]
-    IN --> VRF["VrfSelection<br/>vrf"]
-    VRF --> ZS["ZoneLookup<br/>zone-src"]
-    ZS --> SL["SessionLookup<br/>session-lookup"]
-    SL --> DN["DestinationNat<br/>dnat"]
-    DN -->|"with a policy route"| PBR["PolicyRoute<br/>pbr"]
-    PBR --> RLK["RouteLookup<br/>route"]
-    DN -->|"with no policy route"| RLK
-    RLK -->|"to the router"| LI["LocalInput<br/>local"]
-    LI -->|"with a local zone"| PL["FirewallPolicy<br/>policy-local"]
-    PL --> DD["DeviceDelivery<br/>deliver"]
-    LI -->|"with no local zone"| DD
-    RLK -->|"each next hop"| ZD["ZoneLookup<br/>zone-dst"]
-    ZD --> FP["FirewallPolicy<br/>policy"]
-    FP --> SN["SourceNat<br/>snat"]
-    SN --> SC["SessionCommit<br/>session-commit"]
-    SC --> NH["NextHopResolution<br/>nexthop"]
-    NH -->|"with egress QoS"| QS["QosNotEvaluated<br/>qos/eth2"]
-    QS --> EG["Egress<br/>out/eth2"]
-    NH -->|"with no egress QoS"| EG
+
+  subgraph L3["Layer 3 router and firewall (VyOS, NX-OS, IOS-XE, IOS-XR)"]
+    HO["Layer3HandOff"] --> IN["Ingress"]
+    IN --> VRF["VrfSelection"]
+    VRF --> PRE["Input filter, session and DNAT"]
+    PRE --> RL["RouteLookup"]
+    RL --> POST["Output filter, SNAT and NextHopResolution"]
+    POST --> EG["Egress"]
+    RL --> LI["LocalInput"]
+    LI --> DD["DeviceDelivery"]
   end
+
+  subgraph TUN["Tunnels (NX-OS VXLAN, VyOS WireGuard)"]
+    TE["VxlanEncap / WireguardEncap"] --> UR["Underlay RouteLookup"]
+    UR --> TD["VxlanDecap"]
+  end
+
+  subgraph SDW["SD-WAN (VeloCloud)"]
+    OS["PolicyRoute / OverlaySelect"] --> VE["VcmpEncap"]
+    VE --> TL["TransportLookup"]
+    TL --> VD["VcmpDecap"]
+  end
+
+  subgraph EQX["Provider L2 (Equinix)"]
+    GA["AclMatch"] --> CI["Circuit (VLAN push or pop)"]
+  end
+
   PE -->|"link"| HO
-  EG -->|"link"| NX["PortIngress or Layer3HandOff<br/>of the next device"]
-  EG -->|"edge interface with no link"| EXIT["Exit"]
-  EG -->|"other interface with no link"| UNK["Unknown"]
+  RL -->|"tunnel route"| TE
+  RL -->|"overlay or internet"| OS
+  EG -->|"carrier link"| GA
+  TD -->|"L2 VNI"| ML
+  TD -->|"L3 VNI"| IN
+  VD -->|"inner packet"| RL
+  CI -->|"bound peer"| PI
+  PRE -->|"deny"| DROP["Drop"]
+  EG -->|"edge interface"| EXIT["Exit"]
+  EG -->|"unlinked or unhandled"| UNK["Unknown"]
 ```
 
-| Function | Action on the packet set |
-|---|---|
-| `Ingress` | Records the ingress interface. |
-| `VrfSelection` | Sets the VRF from the interface. |
-| `ZoneLookup` | Sets the source zone. |
-| `SessionLookup` | Passes the packets of a session in the flow state. |
-| `DestinationNat` | Rewrites the destination address and port. |
-| `PolicyRoute` | Selects a route table by policy. |
-| `RouteLookup` | Splits the set by next-hop group. Equal-cost paths give a forwarding choice. Packets to the router go to `LocalInput`. |
-| `ZoneLookup` | Sets the destination zone. |
-| `FirewallPolicy` | Splits the set into accepted and dropped packets, with the rule that decided. |
-| `SourceNat` | Rewrites the source address and port. |
-| `SessionCommit` | Adds the session to the flow state. |
-| `NextHopResolution` | Finds the egress interface and the MAC of the next hop. |
-| `QosNotEvaluated` | Forwards the packets of a QoS stanza that is not evaluated. Makes the DSCP, the ECN, the traffic class and the queue unknown. |
-| `Egress` | Sends the set on the link to the next device. |
-| `LocalInput` | Sets the local zone as the destination zone of the packets to the router. |
-| `DeviceDelivery` | Delivers the packets to the router. An encapsulated packet is `Unknown`. |
-
-A switch uses `PortIngress`, `MacLookup`, and `PortEgress` or `Flood`. `Layer3HandOff` gives the packets from a switch port to a router.
-
-A VXLAN tunnel end uses `VxlanEncap` and `VxlanDecap`. `VxlanEncap` puts the packets of a VRF or a bridge domain in an outer header to the peer tunnel end, and the underlay routes the outer header. `VxlanDecap` takes the packets to a local tunnel end out of the tunnel, and the VNI selects the VRF or the bridge domain. `WireguardEncap` encapsulates packets to a WireGuard peer. `MulticastLookup` replicates packets for a multicast group to the outgoing interfaces of the collected multicast routes after the reverse path check.
-
-VeloCloud SD-WAN edges use `OverlaySelect`, `VcmpEncap`, `VcmpDecap`, `TransportLookup` and `SessionBypass`. `OverlaySelect` chooses the WAN tunnels of an overlay segment, `VcmpEncap` and `VcmpDecap` handle the VCMP tunnel headers, and `TransportLookup` routes underlay packets across a public or private transport network.
-
-Equinix Fabric ports use `Circuit` to forward EVPL legs with VLAN tag push and pop operations. Proxmox VE nodes use `HostPort` on a bridge to represent the state and addresses of each guest NIC.
+| Vendor | Roles | Function chain and vendor-specific functions |
+|---|---|---|
+| VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `QosNotEvaluated`, `Egress` |
+| NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood`, `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
+| IOS-XE | L2/L3 router, Catalyst | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (HSRP and VRRP), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `RouteLookup`, `QosNotEvaluated` |
+| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
+| UniFi | L2 switch, WLAN | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood` (spanning tree), `PortEgress` |
+| Proxmox VE | Hypervisor bridge | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood`, `PortEgress` |
+| VeloCloud | SD-WAN edge, transport | `Ingress`, `VrfSelection`, `SessionLookup`, `SessionBypass`, `AclMatch`, `RouteLookup`, `PolicyRoute`, `OverlaySelect`, `SessionCommit`, `VcmpEncap`, `TransportLookup`, `VcmpDecap`, `SourceNat` |
+| Equinix | Fabric, Network Edge | `AclMatch` (tag gate) and `Circuit` (EVPL VLAN push and pop), plus `PortIngress`, `MacLookup`, `Flood` and `PortEgress` for device link groups |
 
 ## Crates
 
-The Cargo workspace holds 17 crates.
+The Cargo workspace holds 18 crates.
 
 | Crate | Contents |
 |---|---|
@@ -174,9 +190,10 @@ The Cargo workspace holds 17 crates.
 | `rsim-engine` | The twin, the executor, verdict aggregation and the return path |
 | `rsim-store` | The snapshot store format, writer, reader and prune |
 | `rsim-collect` | The SSH and HTTPS transports, jump hosts, proxies and the 8 vendor sources |
-| `rsim-ingest` | The stanza reader, the coverage report, the link join, the lowering of each vendor and the link-down scenarios |
+| `rsim-ingest` | The stanza reader, the coverage report, the link join, the lowering of each vendor and what-if scenario builds |
 | `rsim-routing` | The OSPF and BGP calculations, route installation with recursive next-hop resolution, redistribution, VRF leaking, EVPN import and convergence detection |
 | `rsim-guard` | The comparison of computed route tables and OSPF databases against collected state |
+| `rsim-scenario` | Named scenario files, revisions, layer edits and the scenario folder |
 | `rsim-textfsm` | A TextFSM engine, the ntc-templates index and the IOS-XR and IOS-XE templates |
 | `rsim-topologies` | The hand-built topologies for tests and benchmarks |
 | `rsim-contract` | The contract types, the table and claim catalogs, and the operation registry with JSON Schemas |
@@ -203,6 +220,7 @@ Rust 1.99 or later is required.
 | Memory per device | `cargo bench -p rsim-engine --bench memory` |
 | Decision diagram operations | `cargo bench -p rsim-dd --bench ops` |
 | Routing benchmark | `RSIM_ROUTING_SITES=1 cargo bench -p rsim-routing --bench routing` |
+| Scenario build benchmark | `cargo bench -p rsim-collect --bench delta` |
 
 ## CLI
 
@@ -213,6 +231,7 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | List devices, functions, endpoints and attachment records | `cargo run -p rsim-cli -- devices store:<data folder>` |
 | Run a path query with its reply | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --source.port 40000 --destination.port 53` |
 | Run a path query with a link down | Add `--down <device>:<interface>` (repeatable) |
+| Run a query on a named scenario | Add `--scenario <name> --scenarios <folder>` (on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim run`) |
 | Show one trace step | `cargo run -p rsim-cli -- explain store:<data folder> --source.ip <source> --destination.ip <destination> --network.transport udp --destination.port 53 --branch 0 --step 7` |
 | Show one trace step of the reply of branch 0 | Add `--reply-of 0` to `explain` |
 | Show masked source lines of a trace step | Add `--source-lines` to `explain` or `explain-set` |
@@ -224,6 +243,11 @@ The twin argument is `store:<data folder>`, which opens the newest snapshot of t
 | Search all tables | `cargo run -p rsim-cli -- store:<data folder> search <text>` |
 | Print or export the topology | `cargo run -p rsim-cli -- store:<data folder> topology` (optional `--as mermaid`, `d2` or `graphml`, `--device`, `--around`, `--hops`, `--level`, `--layer`) |
 | List or run claims | `cargo run -p rsim-cli -- store:<data folder> claim list` and `claim run <claim>` |
+| Manage named scenarios | `cargo run -p rsim-cli -- scenario <list\|show\|create\|clone\|add-layer\|change-layer\|delete-layer\|rebase\|revert> --scenarios <folder>` (writes also take `--store <data folder>`) |
+| Run a guardrail suite | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>` |
+| Run an impact report | `cargo run -p rsim-cli -- impact store:<data folder> --scenario <name> --scenarios <folder> --suite <suite file>` (or `--down <device>:<interface>`) |
+| Compute blast radius of a scenario | `cargo run -p rsim-cli -- blast-radius store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --scenario <name> --scenarios <folder>` (or `--down <device>:<interface>`) |
+| Sweep single-link failures | `cargo run -p rsim-cli -- sweep store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --device <device>` |
 | Show all flags | `cargo run -p rsim-cli -- path --help` |
 
 The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, `--network.transport`, `--source.port`, `--destination.port`, `--source.mac`, `--destination.mac`, `--network.vlan.id`, `--l2_priority`, `--network.vlan.tpid`, `--network.inner.vlan.id`, `--inner_l2_priority`, `--network.inner.vlan.tpid`, `--tcp_flags`, `--icmp_type`, `--icmp_code`, `--dscp`, `--ecn`, `--fragment`, `--ingress`, `--no-reply`, `--unstated` (`all` or `defaults`, on `path`) and `--down`. `--tcp_flags` takes a comma-separated list on `path`, for example `syn,ack`, and flag names joined with `+` on `set`, for example `syn+ack`.
@@ -232,37 +256,41 @@ The query flags are `--source.ip`, `--destination.ip`, `--network.iana_number`, 
 - `--ingress <device>/<interface>` sets the ingress. Without it, the attachment records of the source address give the ingress.
 - In a path query, an unstated field is not known by default, or takes its default value with `--unstated defaults`. If the result depends on an unknown field, the summary is `unknown`.
 - In a set query, each flag takes an address, a prefix, a number, a range such as `1-1023`, or a comma list. A field that is not given has all values. The answer has a part for each different result.
-- `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search` and `claim`.
+- `--down <device>:<interface>` takes down the interface and the far end of its link in a store twin without writing to the store. It can repeat on `path`, `set`, `explain`, `explain-set`, table commands, `search`, `claim`, `suite`, `impact`, `blast-radius` and `sweep`.
 
-The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown.
+The exit code is 0 for an answer, 1 for a query error and 2 for a usage error. `Drop` and `Unknown` are answers. `claim run` returns 0 for confirmed, 1 for refuted and 3 for unknown. `suite` and `impact` return 0 for pass, 1 for fail and 3 for unknown.
 
 The JSON output has the field `rsim_json` with the version number 2. A packet set is a list of members, and each member is a product of field values.
 
 ## MCP server
 
-`rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. It writes no files.
+`rsim-mcp` is a Model Context Protocol server on stdio. It supports the protocol revisions `2026-07-28` and `2025-11-25`. Without `--scenarios <folder>`, it writes no files.
 
 1. Build the server with `cargo build --release -p rsim-mcp`.
-2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` to use the topology `store`.
+2. Add `target/release/rsim-mcp` to the MCP client as a stdio server. Add `--store <data folder>` for the topology `store`, `--scenarios <folder>` for named scenarios, and `--suites <folder>` for guardrail suites.
 
 | Tool | Arguments | Result |
 |---|---|---|
 | `list_devices` | `topology` | The devices, functions, endpoints, attachment records and edge interfaces |
-| `path_query` | `topology`, the query fields of `rsim path` and optional `down` | The answer with the ingress, the trace and the reply |
-| `set_query` | `topology`, the set query fields and optional `down` | The parts of the set with their results, traces and replies |
-| `explain_step` | The query fields, `branch`, `step`, optional `reply_of`, `mode` (`path` or `set`), `source_lines` and `down` | One trace step with optional masked source lines |
+| `path_query` | `topology`, the query fields of `rsim path` and optional `down` or `scenario` | The answer with the ingress, the trace and the reply |
+| `set_query` | `topology`, the set query fields and optional `down` or `scenario` | The parts of the set with their results, traces and replies |
+| `explain_step` | The query fields, `branch`, `step`, optional `reply_of`, `mode` (`path` or `set`), `source_lines` and `down` or `scenario` | One trace step with optional masked source lines |
 | `list_tables` | None | The catalog of the 19 tables, their columns and their verbs |
-| `table_query` | `topology`, `table`, `verb`, optional filters, selection parameters and `down` | The table rows, summary, unique values, top values, LPM match or description |
-| `search` | `topology`, `q` and optional `down` | The matching groups and rows across all tables of the twin |
-| `list_claims` | None | The catalog of the 6 claims and their scopes |
-| `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` | The claim verdict and evidence rows |
+| `table_query` | `topology`, `table`, `verb`, optional filters, selection parameters and `down` or `scenario` | The table rows, summary, unique values, top values, LPM match or description |
+| `search` | `topology`, `q` and optional `down` or `scenario` | The matching groups and rows across all tables of the twin |
+| `list_claims` | None | The catalog of the 9 claims and their scopes |
+| `run_claim` | `topology`, `claim`, optional scope (`devices` or query fields), `min` and `down` or `scenario` | The claim verdict and evidence rows |
 | `get_topology` | `topology` and optional `device`, `around`, `hops`, `level`, `layer`, `claims` and `format` | The topology graph of the scope |
+| `list_suites`, `run_suite` | `topology`, `suite` and optional `down` or `scenario` (requires `--suites <folder>`) | The guardrail suite catalog or suite verdict and assertion results |
+| `impact_report` | `topology`, optional `suites`, `limit` and `down` or `scenario` | Confirmed changes, uncertain changes by cause and unchanged items |
+| `blast_radius`, `sweep` | `topology`, set query fields, optional `limit` and `down` or `scenario` (`sweep` also takes `devices`, `links` and `members`) | Changed packet sets and paths for a scenario or across single-link failures |
+| `list_scenarios`, `get_scenario`, `create_scenario`, `clone_scenario`, `rebase_scenario`, `revert_scenario`, `add_layer`, `change_layer`, `delete_layer` | Scenario name, revision or layer edits (requires `--scenarios <folder>`) | Read and manage named scenarios in the scenario folder |
 
 The JSON of a tool result is the same as the output of `rsim` with `--format json`.
 
 ## REST API
 
-`rsim-api` serves the twins, tables, search, topology, queries, claims and differences as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`.
+`rsim-api` serves the twins, tables, search, topology, queries, claims, differences, named scenarios, guardrail suites, impact reports, blast radius and link-failure sweeps as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`.
 
 ```sh
 cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
@@ -284,9 +312,13 @@ cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
 | The claim catalog | `GET /v1/claims` |
 | A claim on the twin or on a query | `GET /v1/twins/store/claims/<claim>` or `GET <query resource>/claims/no-unknown` |
 | A claim difference | `GET /v1/twins/store/claims/<claim>/diff?against=<twin>` |
+| Named scenarios and layers | `GET /v1/scenarios`, `POST /v1/scenarios`, `GET /v1/scenarios/<name>`, `POST /v1/scenarios/<name>/layers` (plus `PATCH`, `DELETE`, `clone`, `rebase` and `revert`, with `--scenarios <folder>`) |
+| Guardrail suites | `GET /v1/suites` and `GET /v1/twins/store/suites/<suite>` (with `--suites <folder>`) |
+| An impact report | `GET /v1/twins/<twin>/impact` (optional `against`, `suite`, `limit` and `down`) |
+| A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
 | Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
 
-The routes under `/queries`, `/tables`, `/claims` and `/search` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot.
+The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. Named scenario twins use `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
 
 The same server exposes the MCP tools at `POST /mcp` over the Streamable HTTP transport of MCP revision `2026-07-28`. The twin `store` redirects to its snapshot `snapshot-YYYY-MM-DD-HHMMSS`, identified by its UTC second. When a newer snapshot appears in the store, `rsim-api` builds it on a background thread while the current twin keeps serving requests, and holds at most 2 snapshots (current and previous). A request for an older replaced snapshot returns 410 `snapshot_replaced`. A page of another origin needs `--allow-origin <origin>`.
 
