@@ -36,6 +36,20 @@ export default defineConfig({
             href: '/RSIM/llms.txt',
           },
         },
+        {
+          tag: 'meta',
+          attrs: {
+            property: 'og:image',
+            content: 'https://alectothefirst.github.io/RSIM/rsim-banner1.png',
+          },
+        },
+        {
+          tag: 'meta',
+          attrs: {
+            name: 'twitter:image',
+            content: 'https://alectothefirst.github.io/RSIM/rsim-banner1.png',
+          },
+        },
       ],
       plugins: [
         starlightOpenAPI([
