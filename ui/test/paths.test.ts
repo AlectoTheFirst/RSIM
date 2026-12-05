@@ -4,9 +4,11 @@
 // 500 copies, the outcomes with their counts, the filter and the path strip.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { Answer, Branch, PathAnswer, TraceStep } from "../src/api/types";
+import type { Answer, Branch, PacketSet, PathAnswer, TraceStep } from "../src/api/types";
+import type { BranchChange } from "../src/whatif/model";
 import { ladder } from "../src/ladder/layout";
 import { collapseFloodAnswer, deviceSite, forwardPaths, pathIndex, replyPaths, selectedPath, stripOf, tally, withKind } from "../src/ladder/paths";
+import { type SummaryPart, collapseDiffBranches, summarizeDiffParts } from "../src/ladder/traceDiff";
 
 function golden(name: string): PathAnswer {
   const url = new URL(`../../crates/rsim-cli/tests/golden/${name}.json`, import.meta.url);
@@ -195,6 +197,7 @@ describe("collapsing L2 flood copies", () => {
     const tailStep: TraceStep = {
       ...tplStep,
       index: 2,
+      kind: bystanderDevice ? "mac_lookup" : "port_egress",
       device: bystanderDevice ?? "sw-01",
       function: bystanderDevice ? `${bystanderDevice}/mac` : `sw-01/${port}/out`,
       flood_copy: null,
@@ -259,5 +262,179 @@ describe("collapsing L2 flood copies", () => {
     const collapsed = collapseFloodAnswer(baseAnswer);
     expect(collapsed.hiddenCopies).toBe(0);
     expect(collapsed.answer).toBe(baseAnswer);
+  });
+
+  it("skips 1-port pass-through floods, surfaces router hand-off drops, and hides bystander trunk drops", () => {
+    const mkPkt = (srcIp: string): PacketSet => {
+      const h = {
+        ...tplStep.input.members[0]!.original,
+        "source.ip": { known: srcIp },
+      };
+      return { members: [{ original: h, current: h }] };
+    };
+    const hostPkt = mkPkt("198.51.100.10");
+    const commonPrefix: TraceStep[] = [
+      { ...tplStep, index: 0, kind: "mac_lookup", device: "ap-01", function: "ap-01/mac", input: hostPkt, flood_copy: null },
+      {
+        ...tplStep,
+        index: 1,
+        kind: "flood",
+        device: "ap-01",
+        function: "ap-01/flood",
+        input: hostPkt,
+        flood_copy: { flood: "ap-01/flood", port: "port/1", index: 0, count: 1 },
+      },
+      { ...tplStep, index: 2, kind: "mac_lookup", device: "sw-01", function: "sw-01/mac", input: hostPkt, flood_copy: null },
+    ];
+    const mkBranch = (index: number, port: string, verdictKind: string, tail: Partial<TraceStep>): Branch => ({
+      ...tplBranch,
+      index,
+      packets: hostPkt,
+      steps: [
+        ...commonPrefix,
+        {
+          ...tplStep,
+          index: 3,
+          kind: "flood",
+          device: "sw-01",
+          function: "sw-01/flood",
+          input: hostPkt,
+          flood_copy: { flood: "sw-01/flood", port, index, count: 4 },
+        },
+        {
+          ...tplStep,
+          index: 4,
+          input: hostPkt,
+          flood_copy: null,
+          outcome: { kind: verdictKind, next: null, destination: null },
+          ...tail,
+        },
+      ],
+      verdict: {
+        kind: verdictKind,
+        destination: null,
+        reason: tail.reason ?? { code: verdictKind, detail: "unknown" },
+      },
+    });
+    const answer: Answer = {
+      ...baseAnswer,
+      input: hostPkt,
+      branches: [
+        mkBranch(0, "port/1", "unknown", { kind: "port_egress", device: "sw-01", function: "sw-01/port/1/out", reason: { code: "no_link", detail: "no known host or link on port port/1" } }),
+        mkBranch(1, "port/2", "drop", { kind: "port_ingress", device: "hv-01", function: "hv-01/nic0/in", reason: { code: "denied", detail: "VLAN not on port nic0" } }),
+        mkBranch(2, "port/3", "drop", { kind: "layer3_hand_off", device: "r2", function: "r2/handoff/eth0", reason: { code: "denied", detail: "destination MAC not a MAC of the router" } }),
+        mkBranch(3, "port/4", "drop", { kind: "layer3_hand_off", device: "r1", function: "r1/handoff/eth0", reason: { code: "denied", detail: "no router interface for the VLAN" } }),
+      ],
+      replies: [],
+    };
+    const collapsed = collapseFloodAnswer(answer);
+    expect(collapsed.hiddenCopies).toBe(3);
+    expect(collapsed.answer.branches).toHaveLength(1);
+    const only = collapsed.answer.branches[0]!;
+    expect(only.steps.at(-1)!.function).toBe("sw-01/flood");
+    expect(forwardPaths(collapsed.answer)[0]!.devices).toEqual(["ap-01", "sw-01"]);
+    const detail = only.verdict.reason?.detail ?? "";
+    expect(detail).toBe("flooded across 4 ports, r1 dropped (no router interface for the VLAN)");
+    expect(only.steps.at(-1)!.reason.detail).toBe(detail);
+    expect(detail).not.toContain("hv-01");
+    expect(detail).not.toContain("r2");
+    expect(collapsed.representativeOf.get(0)).toBe(0);
+    expect(collapsed.representativeOf.get(3)).toBe(0);
+  });
+
+  it("keeps distinct hosts separate when collapsing flood copies in a set answer", () => {
+    const mkPkt = (srcIp: string): PacketSet => {
+      const h = {
+        ...tplStep.input.members[0]!.original,
+        "source.ip": { known: srcIp },
+      };
+      return { members: [{ original: h, current: h }] };
+    };
+    const mkHostFlood = (baseIdx: number, srcIp: string): Branch[] => {
+      const pkt = mkPkt(srcIp);
+      return [0, 1].map((i) => ({
+        ...floodBranch(baseIdx + i, `port/${i + 1}`, 2, "unknown"),
+        packets: pkt,
+        steps: floodBranch(baseIdx + i, `port/${i + 1}`, 2, "unknown").steps.map((s) => ({ ...s, input: pkt })),
+      }));
+    };
+    const answer: Answer = {
+      ...baseAnswer,
+      branches: [...mkHostFlood(0, "198.51.100.10"), ...mkHostFlood(2, "198.51.100.11")],
+      replies: [],
+    };
+    const collapsed = collapseFloodAnswer(answer);
+    expect(collapsed.hiddenCopies).toBe(2);
+    expect(collapsed.answer.branches).toHaveLength(2);
+    expect(collapsed.answer.branches.map((b) => b.index)).toEqual([0, 2]);
+  });
+
+  it("summarizes diff parts compactly and collapses flood copies in branch diffs", () => {
+    const mkPkt = (srcIps: string[]): PacketSet => ({
+      members: srcIps.map((ip) => {
+        const h = {
+          ...tplStep.input.members[0]!.original,
+          "source.ip": ip.includes("/") ? { in: [ip] } : { known: ip },
+        };
+        return { original: h, current: h };
+      }),
+    });
+    const queryIn = mkPkt(["198.51.100.0/24"]);
+    const removed: SummaryPart[] = [
+      { packets: queryIn, result: { kind: "same", verdict: { kind: "exit", destination: null, reason: { code: "exit", detail: "r1 wan0" } }, verdict_kind: "exit" } },
+    ];
+    const added: SummaryPart[] = [
+      {
+        packets: {
+          members: [
+            {
+              original: {
+                ...tplStep.input.members[0]!.original,
+                "source.ip": { in: ["198.51.100.1/32", "198.51.100.2/32", "198.51.100.3/32", "198.51.100.4/32"] },
+              },
+              current: {
+                ...tplStep.input.members[0]!.original,
+                "source.ip": { in: ["198.51.100.1/32", "198.51.100.2/32", "198.51.100.3/32", "198.51.100.4/32"] },
+              },
+            },
+          ],
+        },
+        result: { kind: "same", verdict: { kind: "unknown", destination: null, reason: null }, verdict_kind: "unknown" },
+      },
+    ];
+    const partRows = summarizeDiffParts(queryIn, removed, added);
+    expect(partRows).toHaveLength(2);
+    expect(partRows[0]!.shortPackets).toBe("all packets");
+    expect(partRows[0]!.expandable).toBe(false);
+    expect(partRows[1]!.shortPackets).toBe("source.ip (4 prefixes)");
+    expect(partRows[1]!.expandable).toBe(true);
+    expect(partRows[1]!.fullPackets).toContain("198.51.100.4/32");
+
+    const answer: Answer = {
+      ...baseAnswer,
+      input: queryIn,
+      branches: [
+        floodBranch(0, "port/2", 3, "unknown"),
+        floodBranch(1, "port/4", 3, "unknown"),
+        floodBranch(2, "port/6", 3, "drop", "hv-01"),
+      ],
+      replies: [],
+    };
+    const collapsed = collapseFloodAnswer(answer);
+    const diffBranches: BranchChange[] = answer.branches.map((b, i) => ({
+      change: i === 0 ? "changed" : "added",
+      branch: { index: b.index, verdict: b.verdict, packets: b.packets, delay: b.delay, step: b.steps[1]! },
+      before: i === 0 ? { index: 0, verdict: { kind: "exit", destination: null, reason: null }, packets: b.packets, delay: b.delay, step: null } : null,
+      first_step: i === 0 ? 1 : null,
+      reply: null,
+    }));
+    const cd = collapseDiffBranches(diffBranches, answer, collapsed, false);
+    expect(cd.rawCount).toBe(3);
+    expect(cd.hiddenCopies).toBe(2);
+    expect(cd.rows).toHaveLength(1);
+    expect(cd.rows[0]!.change).toBe("changed");
+    expect(cd.rows[0]!.beforeVerdict).toBe("exit");
+    expect(cd.rows[0]!.afterVerdict).toBe("unknown");
+    expect(cd.rows[0]!.detail).toContain("flooded across 3 ports");
   });
 });
