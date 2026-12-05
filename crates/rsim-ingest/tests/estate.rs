@@ -1362,12 +1362,23 @@ fn a_replaced_vyos_config_changes_the_path_and_the_spans_of_its_changed_stanzas(
 
 #[test]
 fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_paths() {
+    let config = String::from_utf8(VYOS.to_vec()).unwrap().replacen(
+        "\"static\": {\n      \"table\"",
+        r#""static": {"route": {"198.18.0.0/15": {"interface": {"pppoe0": {}}}}, "table""#,
+        1,
+    );
+    assert_ne!(config.as_bytes(), VYOS);
     let build = |texts: &[&str]| {
         let layers: Vec<Layer> = texts
             .iter()
             .map(|t| Layer::parse(t).expect("a valid layer"))
             .collect();
-        let inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+        let inputs = inputs_from(
+            config.as_bytes(),
+            |_, b| b,
+            vec![route("198.18.0.0/15", "static", "pppoe0")],
+            Vec::new(),
+        );
         assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
             .expect("the scenario builds")
             .builder
