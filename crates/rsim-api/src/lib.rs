@@ -5,6 +5,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod auth;
+pub mod drafts;
 pub mod handler;
 pub mod inventory;
 pub mod oidc;

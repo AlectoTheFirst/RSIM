@@ -315,6 +315,41 @@ pub struct ScenarioPatchIn {
     pub rename: Option<String>,
 }
 
+/// The most drafts of one user.
+pub const MAX_DRAFTS: usize = 8;
+
+/// True if `name` is the name of a draft: `d-` and 16 lower-case hex
+/// digits.
+pub fn is_draft_name(name: &str) -> bool {
+    name.strip_prefix("d-").is_some_and(|h| {
+        h.len() == 16
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// New draft
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftIn {
+    /// Base snapshot
+    pub base: Option<String>,
+    /// Scenario to copy
+    pub clone_from: Option<String>,
+    /// Revision of the scenario to copy
+    pub revision: Option<String>,
+    /// First layer
+    pub layer: Option<LayerIn>,
+}
+
+/// Promotion
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromoteIn {
+    /// Scenario name
+    pub name: String,
+}
+
 /// The named scenario of a query on a store twin
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -611,6 +646,20 @@ mod tests {
         assert!(!ScenarioOrigin::Draft.read_only());
         let meta = serde_json::to_value(ScenarioMeta::default()).unwrap();
         assert_eq!(meta, serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_draft_name_is_d_and_16_hex_digits() {
+        assert!(is_draft_name("d-0123456789abcdef"));
+        for bad in [
+            "d-0123456789abcde",
+            "d-0123456789ABCDEF",
+            "x-0123456789abcdef",
+            "d-",
+        ] {
+            assert!(!is_draft_name(bad), "{bad}");
+        }
+        assert!(is_scenario_name("d-0123456789abcdef"));
     }
 
     #[test]

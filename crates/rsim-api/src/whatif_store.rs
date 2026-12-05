@@ -68,21 +68,52 @@ fn write_of(file: &File) -> Result<ScenarioWrite, QueryError> {
     })
 }
 
-/// The shared scenarios of the inventory database: the origins
-/// `workspace`, `github_branch` and `github_pr`. A new scenario has the
-/// origin `workspace`. A draft is not in this store.
+/// The scenarios of a [`PgScenarioStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// The origins `workspace`, `github_branch` and `github_pr`. A new
+    /// scenario has the origin `workspace`.
+    Shared,
+    /// The drafts of one user. A new scenario is a draft of that user.
+    Drafts(i64),
+}
+
+/// The scenarios of the inventory database: the shared scenarios, or the
+/// drafts of one user.
 #[derive(Clone, Debug)]
 pub struct PgScenarioStore {
     db: Arc<Db>,
     rt: tokio::runtime::Handle,
+    scope: Scope,
 }
 
 impl PgScenarioStore {
-    /// The store on a new connection to the database of `db`.
+    /// The shared scenarios on a new connection to the database of `db`.
     pub fn new(db: &Db, rt: tokio::runtime::Handle) -> PgScenarioStore {
         PgScenarioStore {
             db: Arc::new(db.reopen()),
             rt,
+            scope: Scope::Shared,
+        }
+    }
+
+    /// The drafts of the user `user` on the connection of this store.
+    pub fn drafts(&self, user: i64) -> PgScenarioStore {
+        PgScenarioStore {
+            scope: Scope::Drafts(user),
+            ..self.clone()
+        }
+    }
+
+    /// The database of the store and the runtime of its connection.
+    pub fn db(&self) -> (&Db, &tokio::runtime::Handle) {
+        (&self.db, &self.rt)
+    }
+
+    fn visible(&self, r: &ScenarioRow) -> bool {
+        match self.scope {
+            Scope::Shared => r.origin != "draft",
+            Scope::Drafts(user) => r.origin == "draft" && r.owner_user_id == Some(user),
         }
     }
 
@@ -94,7 +125,7 @@ impl PgScenarioStore {
             .rt
             .block_on(self.db.get_scenario(name))
             .map_err(store_error(ErrorCode::UnknownScenario))?;
-        Ok(row.filter(|r| r.origin != "draft"))
+        Ok(row.filter(|r| self.visible(r)))
     }
 }
 
@@ -104,11 +135,19 @@ fn unknown(name: &str) -> QueryError {
 
 impl ScenarioStore for PgScenarioStore {
     fn names(&self) -> Result<Vec<String>, QueryError> {
+        let origins = match self.scope {
+            Scope::Shared => SHARED,
+            Scope::Drafts(_) => &["draft"],
+        };
         let rows = self
             .rt
-            .block_on(self.db.list_scenarios(SHARED))
+            .block_on(self.db.list_scenarios(origins))
             .map_err(store_error(ErrorCode::UnknownScenario))?;
-        Ok(rows.into_iter().map(|r| r.name).collect())
+        Ok(rows
+            .into_iter()
+            .filter(|r| self.visible(r))
+            .map(|r| r.name)
+            .collect())
     }
 
     fn read(&self, name: &str) -> Result<Stored, QueryError> {
@@ -124,10 +163,17 @@ impl ScenarioStore for PgScenarioStore {
                 ),
             ));
         }
-        let new = NewScenario::workspace();
+        let new = match self.scope {
+            Scope::Shared => NewScenario::workspace(),
+            Scope::Drafts(user) => NewScenario {
+                origin: "draft".into(),
+                owner_user_id: Some(user),
+                owner_session: None,
+            },
+        };
         let mut write = |row: Option<ScenarioRow>| {
             let old = match row {
-                Some(r) if r.origin == "draft" => {
+                Some(r) if !self.visible(&r) => {
                     return Err(QueryError::new(
                         ErrorCode::ScenarioExists,
                         format!("the scenario {name} exists"),
@@ -158,10 +204,10 @@ impl ScenarioStore for PgScenarioStore {
         if self.row(from)?.is_none() {
             return Err(unknown(from));
         }
-        if !is_scenario_name(to) {
+        if self.scope != Scope::Shared || !is_scenario_name(to) {
             return Err(QueryError::new(
                 ErrorCode::InvalidQuery,
-                format!("{to:?} is not a scenario name"),
+                format!("{from} cannot take the name {to:?}"),
             ));
         }
         self.rt

@@ -155,10 +155,12 @@ pub const HEADERS: &[(&str, &str, bool, &str)] = &[
     ("addLayer", "Idempotency-Key", false, "Idempotency key"),
     ("changeLayer", "If-Match", true, "ETag of the layer"),
     ("deleteLayer", "If-Match", true, "ETag of the layer"),
+    ("changeDraftLayer", "If-Match", true, "ETag of the layer"),
+    ("deleteDraftLayer", "If-Match", true, "ETag of the layer"),
 ];
 
 /// The ETag of the header `If-Match`.
-fn if_match(req: &Request) -> Result<&str, Problem> {
+pub(crate) fn if_match(req: &Request) -> Result<&str, Problem> {
     req.headers
         .get("if-match")
         .map(String::as_str)
@@ -172,7 +174,7 @@ fn if_match(req: &Request) -> Result<&str, Problem> {
 }
 
 /// The number of the layer of a path segment.
-fn layer(seg: &str) -> Result<usize, Problem> {
+pub(crate) fn layer(seg: &str) -> Result<usize, Problem> {
     seg.parse()
         .ok()
         .filter(|n| *n > 0 && !seg.starts_with(['0', '+']))
@@ -188,7 +190,7 @@ fn layer(seg: &str) -> Result<usize, Problem> {
 /// The state of the base of a scenario: the current twin, the previous
 /// twin, or a snapshot that the server does not hold. `None` for a server
 /// with no store.
-fn base_state(state: &State, base: &str) -> Option<BaseState> {
+pub(crate) fn base_state(state: &State, base: &str) -> Option<BaseState> {
     let st = state.tools().store_status()?;
     Some(if st.held.as_deref() == Some(base) {
         BaseState::Current
@@ -199,7 +201,7 @@ fn base_state(state: &State, base: &str) -> Option<BaseState> {
     })
 }
 
-fn with_status(out: &ScenarioOut, status: u16, location: Option<String>) -> Response {
+pub(crate) fn with_status(out: &ScenarioOut, status: u16, location: Option<String>) -> Response {
     let mut res = json_out(out);
     res.status = status;
     if let Some(l) = location {

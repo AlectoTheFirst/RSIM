@@ -75,6 +75,8 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
             Gate::Scope(SCOPE_INVENTORY_WRITE)
         }
         ["v1", "inventory", ..] => Gate::Scope(SCOPE_INVENTORY_READ),
+        ["v1", "drafts", _, "promote"] => Gate::Scope(SCOPE_WHATIF_WRITE),
+        ["v1", "drafts", ..] => Gate::Scope(SCOPE_WHATIF_READ),
         ["v1", "scenarios", ..] if method != "GET" => Gate::Scope(SCOPE_WHATIF_WRITE),
         ["v1", "suites", _] => Gate::Scope(SCOPE_WHATIF_WRITE),
         ["v1", "scenarios", ..] => Gate::Scope(SCOPE_WHATIF_READ),
@@ -1369,6 +1371,14 @@ mod tests {
             assert_eq!(gate_of(r), Gate::Scope(SCOPE_WHATIF_WRITE), "{}", r.id);
         }
         assert_eq!(crate::scenarios::ROUTES.len(), 12);
+        for r in crate::drafts::ROUTES {
+            let want = if r.id == "promoteDraft" {
+                SCOPE_WHATIF_WRITE
+            } else {
+                SCOPE_WHATIF_READ
+            };
+            assert_eq!(gate_of(r), Gate::Scope(want), "{}", r.id);
+        }
         for method in ["PUT", "DELETE"] {
             assert_eq!(
                 gate(method, &["v1", "suites", "{suite}"]),
