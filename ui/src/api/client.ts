@@ -5,6 +5,8 @@ import type {
   AdminTokenInfo,
   AuthEventPage,
   AuthSettings,
+  GithubSource,
+  GithubSourcePut,
   GroupMapping,
   GroupMappingIn,
   Me,
@@ -484,6 +486,26 @@ export async function getResolvedDevices(): Promise<ResolvedDevice[]> {
 /** Whether the server has the secret key of the managed credentials, and its id. */
 export async function getSecretKey(): Promise<SecretKeyOut> {
   return getJson("/v1/inventory/secret-key");
+}
+
+/** The Git sources of the scenarios and the suites. */
+export async function listGithubSources(): Promise<GithubSource[]> {
+  const body = await getJson<{ sources: GithubSource[] }>("/v1/github-sources");
+  return body.sources;
+}
+
+export async function putGithubSource(slug: string, body: GithubSourcePut): Promise<GithubSource> {
+  return sendJson("PUT", `/v1/github-sources/${encodeURIComponent(slug)}`, body);
+}
+
+export async function deleteGithubSource(slug: string): Promise<void> {
+  await send(`/v1/github-sources/${encodeURIComponent(slug)}`, { method: "DELETE", headers: { accept: "application/json" } });
+}
+
+/** Syncs the Git source `slug` and gives its state after the sync. */
+export async function syncGithubSource(slug: string): Promise<GithubSource> {
+  const r = await send(`/v1/github-sources/${encodeURIComponent(slug)}/sync`, { method: "POST", headers: { accept: "application/json" } });
+  return (await r.json()) as GithubSource;
 }
 
 /** The vendors that have a collector, with their transport. */
