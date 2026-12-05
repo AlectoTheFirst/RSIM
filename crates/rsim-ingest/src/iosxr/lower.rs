@@ -427,6 +427,10 @@ pub fn lower(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
+        &cfg.vrrp
+            .iter()
+            .map(|(i, x)| (i.clone(), "VRRP", *x))
+            .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
     (l.out, sum)
@@ -867,6 +871,7 @@ pub(crate) fn handoffs(
     sum: &Summary,
     ext: &External,
     unlowered: &[Unlowered],
+    other_fhrp: &[(String, &str, Lines)],
 ) {
     for (port, peers) in &ext.peers {
         if !sum.entries.contains_key(port) || peers.is_empty() {
@@ -1032,9 +1037,25 @@ pub(crate) fn handoffs(
             next
         };
         let meta = l.meta(&entry, spans);
+        let unread: Vec<&(String, &str, Lines)> = other_fhrp
+            .iter()
+            .filter(|(i, _, _)| parent(i) == port)
+            .collect();
+        let unknown_mac_reason = (!unread.is_empty()).then(|| {
+            let what: BTreeSet<String> = unread
+                .iter()
+                .map(|(i, w, _)| format!("{w} group of {i}"))
+                .collect();
+            let what: Vec<String> = what.into_iter().collect();
+            (
+                format!("{port}: virtual MAC not known: {}", what.join(", ")),
+                unread.iter().map(|(_, _, x)| l.span(*x)).collect(),
+            )
+        });
         l.add(Layer3HandOff {
             meta,
             macs,
+            unknown_mac_reason,
             untagged: mine
                 .iter()
                 .find(|p| p.i.name == *port)

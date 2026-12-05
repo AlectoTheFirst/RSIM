@@ -431,6 +431,10 @@ pub fn lower(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
+        &cfg.interfaces
+            .iter()
+            .flat_map(|i| i.glbp.iter().map(|x| (i.name.clone(), "GLBP", *x)))
+            .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
     (l.out, sum)

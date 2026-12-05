@@ -80,6 +80,8 @@ pub struct Interface {
     pub hsrp_version: Option<(u8, Lines)>,
     /// The HSRP and VRRP groups, in the order of their first lines.
     pub fhrp: Vec<FhrpGroup>,
+    /// The lines of the `glbp` groups.
+    pub glbp: Vec<Lines>,
     /// The text of the `description` line.
     pub description: Option<(String, Lines)>,
     /// The masked lines that the handlers do not read: the unhandled
@@ -401,6 +403,9 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
         ..Interface::default()
     };
     for c in s.children() {
+        if words(&c.key).first() == Some(&"glbp") {
+            i.glbp.push(lines_of(c));
+        }
         if r.state(&[&s.key, &c.key]) != State::Handled {
             continue;
         }

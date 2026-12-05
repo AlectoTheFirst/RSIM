@@ -17,7 +17,7 @@ use rsim_functions::{
     MacLookup, PortEgress, PortIngress, PortPeer, Rule as FRule, RuleAction,
 };
 
-use super::config::{FhrpKind, Interface, PortMode, VpcPort};
+use super::config::{FhrpKind, Interface, Lines, PortMode, VpcPort};
 use super::lower::{L, iface_addr};
 use super::names::Names;
 use super::profile::{ACCESS_VLAN, DEFAULT_MODE_IS_ACCESS, NATIVE_VLAN, STATE_WORDS, VPC_GUIDE};
@@ -819,8 +819,32 @@ impl L<'_> {
                     let mut spans = vec![span.clone()];
                     spans.extend(g.active.iter().flat_map(|a| a.2.clone()));
                     let meta = self.meta(&handoff, spans);
+                    let unread: Vec<Lines> = cfg
+                        .interfaces
+                        .iter()
+                        .filter(|i| i.name == *name)
+                        .flat_map(|i| i.fhrp_unread.iter())
+                        .map(|(_, x)| *x)
+                        .collect();
+                    let what: BTreeSet<&str> = cfg
+                        .interfaces
+                        .iter()
+                        .filter(|i| i.name == *name)
+                        .flat_map(|i| i.fhrp_unread.iter().map(|(w, _)| *w))
+                        .collect();
+                    let unknown_mac_reason = (!unread.is_empty()).then(|| {
+                        let what: Vec<&str> = what.into_iter().collect();
+                        (
+                            format!(
+                                "{name}: virtual MAC not known: {} group",
+                                what.join(" and ")
+                            ),
+                            unread.iter().map(|x| self.span(*x)).collect(),
+                        )
+                    });
                     self.add(Layer3HandOff {
                         meta,
+                        unknown_mac_reason,
                         macs: std::iter::once(*m)
                             .chain(g.active.iter().map(|a| a.0))
                             .chain(g.passive.iter().map(|a| a.0))

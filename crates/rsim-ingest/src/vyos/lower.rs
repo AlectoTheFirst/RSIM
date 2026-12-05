@@ -727,9 +727,25 @@ pub fn lower_in(
         };
         let has = |n: &str| active.iter().any(|i| i.name == n);
         let meta = l.meta(&format!("handoff/{phys}"), prov.clone());
+        let vrrp: Vec<&(String, Lines)> = cfg
+            .vrrp
+            .iter()
+            .filter(|(i, _)| physical(i).0 == phys.as_str())
+            .collect();
+        let unknown_mac_reason = (!vrrp.is_empty()).then(|| {
+            let names: Vec<&str> = vrrp.iter().map(|(i, _)| i.as_str()).collect();
+            (
+                format!(
+                    "{phys}: virtual MAC not known: VRRP group of {}",
+                    names.join(", ")
+                ),
+                vrrp.iter().map(|(_, x)| l.span(*x)).collect(),
+            )
+        });
         l.add(Layer3HandOff {
             meta,
             macs: BTreeSet::from([m]),
+            unknown_mac_reason,
             untagged: has(phys).then(|| l.id(&format!("in/{phys}"))),
             tagged: active
                 .iter()

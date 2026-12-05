@@ -2199,3 +2199,38 @@ fn the_mtu_of_show_interfaces_is_the_layer_3_mtu() {
         m.span
     );
 }
+
+#[test]
+fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_glbp() {
+    let standby = replace(
+        "hsrp",
+        "100   Active  local           192.0.2.4",
+        "100   Standby 192.0.2.4       local    ",
+    );
+    let text = String::from_utf8(EDGE1.to_vec()).unwrap();
+    let from = " description RED users\n";
+    assert!(text.contains(from));
+    let config = text.replacen(from, &format!("{from} glbp 1 ip 192.0.2.5\n"), 1);
+    let mut sections = fixtures("edge1", "");
+    standby(&mut sections);
+    let t = twin_of(assemble(vec![
+        xe("edge1", config.as_bytes(), sections),
+        pe1(),
+        pe3(),
+    ]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe3",
+        "GigabitEthernet0/0/0/0.100",
+        "192.0.2.20",
+        "192.0.2.3",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "GigabitEthernet0/0/1: virtual MAC not known: GLBP group of GigabitEthernet0/0/1.100"
+        ),
+        "{steps:#?}"
+    );
+}

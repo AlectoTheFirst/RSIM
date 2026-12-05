@@ -251,6 +251,9 @@ pub struct Config {
     /// The children of `protocols` that can add routes, for example `bgp`
     /// or `ospf`.
     pub routing_protocols: Vec<(String, Lines)>,
+    /// The interface of each group of `high-availability vrrp group`, with
+    /// the lines of the group.
+    pub vrrp: Vec<(String, Lines)>,
     /// The BGP processes, neighbours and listen ranges.
     pub bgp: crate::bgp_peers::BgpConfig,
     /// The BGP processes and the gaps for the BGP calculation, with no file
@@ -378,6 +381,17 @@ pub fn read(doc: &Document) -> Config {
                     rules,
                     lines: Lines::of(p),
                 });
+            }
+        }
+    }
+    if let Some(groups) = root
+        .get("high-availability")
+        .and_then(|h| h.get("vrrp"))
+        .and_then(|v| v.get("group"))
+    {
+        for g in members(groups) {
+            if let Some(i) = g.get("interface").and_then(Stanza::text) {
+                c.vrrp.push((i.to_string(), Lines::of(g)));
             }
         }
     }

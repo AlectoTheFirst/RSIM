@@ -630,6 +630,7 @@ pub fn lower(
                             .collect(),
                         untagged: Some(l.id(&format!("in/{}", i.name))),
                         tagged: BTreeMap::new(),
+                        unknown_mac_reason: None,
                     });
                 }
                 (why, _) => {
