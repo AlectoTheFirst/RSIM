@@ -324,11 +324,16 @@ fn user_token(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
         "",
     );
     let c = session(&login);
+    let token_scopes: Vec<&str> = scopes
+        .iter()
+        .copied()
+        .filter(|s| *s != "rsim.tokens.own")
+        .collect();
     let r = send_cookie(
         s,
         "POST",
         "/v1/auth/tokens",
-        &json!({"name": "t", "scopes": scopes}),
+        &json!({"name": "t", "scopes": token_scopes}),
         &c,
     );
     assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
