@@ -3013,7 +3013,7 @@
             "type": "boolean"
           },
           "last_error": {
-            "description": "Error of the last sync",
+            "description": "Error of the last sync, for rsim.admin",
             "type": [
               "string",
               "null"
