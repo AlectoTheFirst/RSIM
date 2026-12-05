@@ -1,7 +1,7 @@
 // The paths of an answer: one item for each forward branch and each branch
 // of a reply, the outcomes that occur with their counts, and the path strip
 // of one path. No drawing code.
-import type { Answer, Branch, Verdict } from "../api/types";
+import type { Answer, Branch, TraceStep, Verdict } from "../api/types";
 import {
   type DecidingStep,
   type Dir,
@@ -31,6 +31,137 @@ export interface PathItem {
   at: DecidingStep | null;
   /** The tunnel of an outer packet that exits or is delivered. */
   tunnel: string | null;
+}
+
+/** Metadata of a dead-end L2 flood collapsed into one logical branch. */
+export interface CollapsedFlood {
+  branch: number;
+  flood: string;
+  device: string | null;
+  ports: number;
+  copies: number;
+}
+
+/** Result of collapsing L2 flood copies in an answer. */
+export interface CollapsedAnswer {
+  answer: Answer;
+  /** Raw branches hidden by collapsing flood copies or bystander drops. */
+  hiddenCopies: number;
+  /** Total raw branches in flood groups that were collapsed. */
+  floodBranchCount: number;
+  /** Collapsed dead-end floods keyed by representative branch index. */
+  floods: ReadonlyMap<number, CollapsedFlood>;
+}
+
+function floodVerdictRank(kind: string): number {
+  if (kind === "deliver") return 3;
+  if (kind === "unknown") return 2;
+  if (kind === "exit") return 1;
+  return 0;
+}
+
+function prefixKey(steps: readonly TraceStep[], end: number): string {
+  const parts: string[] = [];
+  for (let i = 0; i < end; i++) {
+    const s = steps[i]!;
+    parts.push(`${s.function}\u0000${s.outcome.kind}\u0000${s.reason.code}\u0000${s.reason.detail}`);
+  }
+  return parts.join("\u0001");
+}
+
+/**
+ * Collapses L2 flood copies in an answer under RSIM's flood precedence
+ * (`drop < exit < unknown < deliver`). Winning `deliver` or `exit` copies
+ * stay as normal paths and hide bystander drops; dead-end `unknown` or
+ * `drop` floods collapse to one logical branch stopping at the flood step.
+ */
+export function collapseFloodAnswer(a: Answer): CollapsedAnswer {
+  type Item = { kind: "single"; b: Branch } | { kind: "flood"; idx: number };
+  const items: Item[] = [];
+  const groupIdx = new Map<string, number>();
+  const groups: { fIdx: number; b: Branch }[][] = [];
+
+  for (const b of a.branches) {
+    const fIdx = b.steps.findIndex((s) => s.flood_copy != null);
+    if (fIdx < 0) {
+      items.push({ kind: "single", b });
+      continue;
+    }
+    const fc = b.steps[fIdx]!.flood_copy!;
+    const key = `${prefixKey(b.steps, fIdx)}\u0002${fc.flood}`;
+    const existing = groupIdx.get(key);
+    if (existing !== undefined) {
+      groups[existing]!.push({ fIdx, b });
+    } else {
+      const idx = groups.length;
+      groupIdx.set(key, idx);
+      groups.push([{ fIdx, b }]);
+      items.push({ kind: "flood", idx });
+    }
+  }
+
+  const branches: Branch[] = [];
+  const floods = new Map<number, CollapsedFlood>();
+  let hiddenCopies = 0;
+  let floodBranchCount = 0;
+
+  for (const it of items) {
+    if (it.kind === "single") {
+      branches.push(it.b);
+      continue;
+    }
+    const group = groups[it.idx]!;
+    if (group.length <= 1) {
+      branches.push(group[0]!.b);
+      continue;
+    }
+    const maxRank = group.reduce((m, g) => Math.max(m, floodVerdictRank(g.b.verdict.kind)), 0);
+    if (maxRank === 3 || maxRank === 1) {
+      const winners = group.filter((g) => floodVerdictRank(g.b.verdict.kind) === maxRank);
+      for (const w of winners) branches.push(w.b);
+      const dropped = group.length - winners.length;
+      if (dropped > 0) {
+        hiddenCopies += dropped;
+        floodBranchCount += group.length;
+      }
+      continue;
+    }
+    const winner = group.find((g) => floodVerdictRank(g.b.verdict.kind) === maxRank) ?? group[0]!;
+    const floodStep = winner.b.steps[winner.fIdx]!;
+    const fc = floodStep.flood_copy!;
+    const distinctPorts = new Set(group.map((g) => g.b.steps[g.fIdx]!.flood_copy!.port)).size;
+    const ports = Math.max(fc.count, distinctPorts);
+    const portWord = ports === 1 ? "port" : "ports";
+    const collapsedStep: TraceStep = {
+      ...floodStep,
+      outcome: { kind: winner.b.verdict.kind, next: null, destination: null },
+      reason: {
+        code: "flood",
+        detail: `flooded across ${ports} ${portWord}`,
+      },
+    };
+    const collapsedBranch: Branch = {
+      ...winner.b,
+      steps: [...winner.b.steps.slice(0, winner.fIdx), collapsedStep],
+    };
+    branches.push(collapsedBranch);
+    floods.set(collapsedBranch.index, {
+      branch: collapsedBranch.index,
+      flood: fc.flood,
+      device: floodStep.device ?? null,
+      ports,
+      copies: group.length,
+    });
+    hiddenCopies += group.length - 1;
+    floodBranchCount += group.length;
+  }
+
+  return {
+    answer: hiddenCopies > 0 ? { ...a, branches } : a,
+    hiddenCopies,
+    floodBranchCount,
+    floods,
+  };
 }
 
 function item(b: Branch, ref: PathRef, number: string): PathItem {

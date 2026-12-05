@@ -220,6 +220,18 @@ describe("the requests", () => {
     expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503")).toBe("/v1/twins/store");
     expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503/queries/q1/steps/0/7")).toBeNull();
     expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503/sources?file=x&lines=1-2")).toBeNull();
+    expect(
+      onNewestRun("/v1/twins/snapshot-2026-11-22-140503/blast-radius?against=snapshot-2026-11-22-140503&down=core1%3Aeth0"),
+    ).toBe("/v1/twins/store/blast-radius?against=store&down=core1%3Aeth0");
+    expect(
+      onNewestRun("/v1/twins/snapshot-2026-11-22-140503/impact?against=snapshot-2026-11-22-140000", "snapshot-2026-11-22-140503"),
+    ).toBe("/v1/twins/store/impact?against=snapshot-2026-11-22-140000");
+    expect(
+      onNewestRun("/v1/twins/snapshot-2026-11-22-140503/queries/diff?against=snapshot-2026-11-22-140000&down=core1%3Aeth0", "snapshot-2026-11-22-140000"),
+    ).toBe("/v1/twins/snapshot-2026-11-22-140503/queries/diff?against=store&down=core1%3Aeth0");
+    expect(
+      onNewestRun("/v1/twins/store/queries/diff?against=snapshot-2026-11-22-140000&down=core1%3Aeth0"),
+    ).toBe("/v1/twins/store/queries/diff?against=store&down=core1%3Aeth0");
     expect(onNewestRun("/v1/twins/builtin.ecmp/tables")).toBeNull();
   });
 

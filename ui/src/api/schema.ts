@@ -1529,6 +1529,58 @@ export interface components {
             /** Format: uint64 */
             version: number;
         };
+        /** @description Grouped cause of changed forwarding */
+        BlastCause: {
+            /** @description Verdict kind in the twin, or `none` for removed flows */
+            after: string;
+            /** @description Verdict detail in the twin */
+            after_detail?: string | null;
+            /** @description Devices of an example path in the twin, stopping at a collapsed flood */
+            after_devices: string[];
+            /** @description First differing step in the twin */
+            after_step?: components["schemas"]["StepLineJson"] | null;
+            /** @description Verdict kind in `against`, or `none` for added flows */
+            before: string;
+            /** @description Verdict detail in `against` */
+            before_detail?: string | null;
+            /** @description Devices of an example path in `against` */
+            before_devices: string[];
+            /** @description First differing step in `against` */
+            before_step?: components["schemas"]["StepLineJson"] | null;
+            /** @description Device of the first differing step */
+            device?: string | null;
+            /** @description Distinct ingress points affected by this cause */
+            entry_points: string[];
+            /**
+             * Format: uint
+             * @description Count of distinct ingress points affected by this cause
+             */
+            entry_points_total: number;
+            /** @description Collapsed flood when the divergence ends in an L2 flood */
+            flood?: components["schemas"]["BlastFlood"] | null;
+            /**
+             * Format: uint
+             * @description Logical flow count
+             */
+            flow_count: number;
+            /** @description Function of the first differing step */
+            function?: string | null;
+            impact: components["schemas"]["ImpactKind"];
+            /** @description Affected packets */
+            packets: components["schemas"]["PacketSetJson"];
+        };
+        /** @description Collapsed L2 flood at a divergence point */
+        BlastFlood: {
+            /** @description Flooding device */
+            device?: string | null;
+            /** @description Flood function */
+            function: string;
+            /**
+             * Format: uint
+             * @description Number of ports flooded
+             */
+            ports: number;
+        };
         /**
          * BlastRadiusArgs
          * @description Blast radius of a set query
@@ -1595,6 +1647,13 @@ export interface components {
         BlastRadiusOut: {
             /** @description Compared twin */
             against: components["schemas"]["TwinJson"];
+            /** @description Grouped causes of changed forwarding */
+            causes: components["schemas"]["BlastCause"][];
+            /**
+             * Format: uint
+             * @description Count of the grouped causes
+             */
+            causes_total: number;
             /** @description Packets with a changed result */
             changed: components["schemas"]["ResultChange"][];
             /**
@@ -2211,6 +2270,11 @@ export interface components {
         IcmpName: "echo-request" | "echo-reply";
         /** @description ICMP type */
         IcmpTypeArg: components["schemas"]["IcmpName"] | number;
+        /**
+         * @description Impact class of a cause
+         * @enum {string}
+         */
+        ImpactKind: "broken" | "unverified" | "rerouted" | "recovered" | "changed";
         /**
          * ImpactOut
          * @description Impact report

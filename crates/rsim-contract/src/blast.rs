@@ -106,6 +106,66 @@ pub struct PathDiff {
     pub paths: Vec<PathChange>,
 }
 
+/// Impact class of a cause
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactKind {
+    Broken,
+    Unverified,
+    Rerouted,
+    Recovered,
+    Changed,
+}
+
+/// Collapsed L2 flood at a divergence point
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlastFlood {
+    /// Flood function
+    pub function: String,
+    /// Flooding device
+    pub device: Option<String>,
+    /// Number of ports flooded
+    pub ports: usize,
+}
+
+/// Grouped cause of changed forwarding
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BlastCause {
+    pub impact: ImpactKind,
+    /// Verdict kind in `against`, or `none` for added flows
+    pub before: String,
+    /// Verdict kind in the twin, or `none` for removed flows
+    pub after: String,
+    /// Device of the first differing step
+    pub device: Option<String>,
+    /// Function of the first differing step
+    pub function: Option<String>,
+    /// First differing step in `against`
+    pub before_step: Option<StepLineJson>,
+    /// First differing step in the twin
+    pub after_step: Option<StepLineJson>,
+    /// Collapsed flood when the divergence ends in an L2 flood
+    pub flood: Option<BlastFlood>,
+    /// Verdict detail in `against`
+    pub before_detail: Option<String>,
+    /// Verdict detail in the twin
+    pub after_detail: Option<String>,
+    /// Devices of an example path in `against`
+    pub before_devices: Vec<String>,
+    /// Devices of an example path in the twin, stopping at a collapsed flood
+    pub after_devices: Vec<String>,
+    /// Affected packets
+    pub packets: PacketSetJson,
+    /// Logical flow count
+    pub flow_count: usize,
+    /// Distinct ingress points affected by this cause
+    pub entry_points: Vec<String>,
+    /// Count of distinct ingress points affected by this cause
+    pub entry_points_total: usize,
+}
+
 /// Blast radius
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BlastRadiusOut {
@@ -125,6 +185,10 @@ pub struct BlastRadiusOut {
     pub symmetry: SymmetryDiff,
     /// Changed paths
     pub paths: PathDiff,
+    /// Grouped causes of changed forwarding
+    pub causes: Vec<BlastCause>,
+    /// Count of the grouped causes
+    pub causes_total: usize,
 }
 
 impl BlastRadiusOut {

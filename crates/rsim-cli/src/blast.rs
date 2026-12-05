@@ -7,16 +7,18 @@ use std::sync::Arc;
 
 use rsim_contract::args::Form;
 use rsim_contract::blast::{
-    BlastRadiusOut, MEMBER_LIMIT, MEMBER_LIMIT_MAX, PathChange, PathDiff, PathSide, ROW_LIMIT,
-    ROW_LIMIT_MAX, ResultChange, SweepMember, SweepOut, SymmetryDiff,
+    BlastCause, BlastFlood, BlastRadiusOut, ImpactKind, MEMBER_LIMIT, MEMBER_LIMIT_MAX, PathChange,
+    PathDiff, PathSide, ROW_LIMIT, ROW_LIMIT_MAX, ResultChange, SweepMember, SweepOut,
+    SymmetryDiff,
 };
 use rsim_contract::claim::{ClaimResult, Evidence};
 use rsim_contract::json::{
-    AnswerBriefJson, BranchBriefJson, PacketSetJson, ReplyBriefJson, SummaryResultJson, VERSION,
+    AnswerBriefJson, BranchBriefJson, OutcomeJson, PacketSetJson, ReasonJson, ReplyBriefJson,
+    StepLineJson, SummaryResultJson, VERSION, VerdictJson,
 };
 use rsim_contract::table::{DiffCounts, RowChange};
-use rsim_core::{PacketSet, SetArena};
-use rsim_engine::{Answer, ExecOptions};
+use rsim_core::{PacketSet, SetArena, TraceStep, VerdictKind};
+use rsim_engine::{Answer, BranchView, ExecOptions, Ingress};
 use rsim_ingest::scenario::Layer;
 use serde_json::{Value, json};
 
@@ -271,6 +273,655 @@ pub fn path_diff(before: &AnswerBriefJson, after: &AnswerBriefJson) -> PathDiff 
     }
 }
 
+/// The step fields that distinguish one step from another.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StepKey {
+    function: String,
+    outcome: String,
+    code: String,
+    detail: String,
+}
+
+fn step_key(s: &StepLineJson) -> StepKey {
+    StepKey {
+        function: s.function.clone(),
+        outcome: s.outcome.clone(),
+        code: s.reason.code.clone(),
+        detail: s.reason.detail.clone(),
+    }
+}
+
+fn step_line(index: usize, s: &TraceStep) -> StepLineJson {
+    StepLineJson {
+        index,
+        function: s.function.to_string(),
+        device: s.device.as_ref().map(ToString::to_string),
+        outcome: OutcomeJson::new(&s.outcome).kind,
+        reason: ReasonJson::new(&s.reason),
+    }
+}
+
+fn step_devices(steps: &[StepLineJson]) -> Vec<String> {
+    let mut devices: Vec<String> = Vec::new();
+    for d in steps.iter().filter_map(|s| s.device.as_ref()) {
+        if devices.last() != Some(d) {
+            devices.push(d.clone());
+        }
+    }
+    devices
+}
+
+fn ingress_label(i: &Ingress) -> String {
+    match i {
+        Ingress::Found {
+            device, interface, ..
+        } => format!("{device}/{interface}"),
+        Ingress::NotFound(_) => "no ingress".to_string(),
+    }
+}
+
+fn flood_rank(k: VerdictKind) -> u8 {
+    match k {
+        VerdictKind::Drop => 0,
+        VerdictKind::Exit => 1,
+        VerdictKind::Unknown => 2,
+        VerdictKind::Deliver => 3,
+    }
+}
+
+fn verdict_key(v: &VerdictJson) -> (&str, Option<&str>, Option<&str>, Option<&str>, Option<&str>) {
+    (
+        v.kind.as_str(),
+        v.destination.as_ref().and_then(|d| d.endpoint.as_deref()),
+        v.destination.as_ref().and_then(|d| d.device.as_deref()),
+        v.reason.as_ref().map(|r| r.code.as_str()),
+        v.reason.as_ref().map(|r| r.detail.as_str()),
+    )
+}
+
+fn verdict_code(v: &VerdictJson) -> Option<String> {
+    v.reason.as_ref().map(|r| r.code.clone())
+}
+
+fn verdict_detail(v: &VerdictJson) -> Option<String> {
+    if let Some(r) = &v.reason {
+        return Some(r.detail.clone());
+    }
+    if let Some(d) = &v.destination {
+        if let Some(e) = &d.endpoint {
+            return Some(format!("endpoint {e}"));
+        }
+        if let Some(dev) = &d.device {
+            return Some(format!("device {dev}"));
+        }
+    }
+    None
+}
+
+/// One flow of an answer after collapsing dead-end L2 flood copies.
+#[derive(Clone, Debug)]
+struct LogicalFlow {
+    entry_point: String,
+    packets: PacketSet,
+    verdict: VerdictJson,
+    steps: Vec<StepLineJson>,
+    devices: Vec<String>,
+    flood: Option<BlastFlood>,
+}
+
+fn branch_flow(entry_point: &str, b: &BranchView<'_>, arena: &Arc<SetArena>) -> LogicalFlow {
+    let steps: Vec<StepLineJson> = b
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| step_line(i, s))
+        .collect();
+    let devices = step_devices(&steps);
+    LogicalFlow {
+        entry_point: entry_point.to_string(),
+        packets: b.packets.project_original().copy_to(arena),
+        verdict: VerdictJson::new(b.verdict),
+        steps,
+        devices,
+        flood: None,
+    }
+}
+
+fn same_flow(a: &LogicalFlow, b: &LogicalFlow) -> bool {
+    a.flood == b.flood
+        && verdict_key(&a.verdict) == verdict_key(&b.verdict)
+        && a.steps.len() == b.steps.len()
+        && a.steps
+            .iter()
+            .zip(&b.steps)
+            .all(|(x, y)| step_key(x) == step_key(y))
+}
+
+/// Collapses L2 flood copies in each run of `a` under RSIM's flood
+/// precedence (`Drop < Exit < Unknown < Deliver`). Winning `Deliver` or
+/// `Exit` copies stay as normal flows; dead-end `Unknown` or `Drop` floods
+/// collapse to one logical flow ending at the flooding switch.
+fn collapse_answer(a: &Answer, arena: &Arc<SetArena>) -> Vec<LogicalFlow> {
+    type FloodKey = (Vec<StepKey>, String, String);
+    enum RunItem<'a> {
+        Single(BranchView<'a>),
+        Flood(usize),
+    }
+
+    let mut out = Vec::new();
+    for (run_idx, run) in a.runs.iter().enumerate() {
+        let entry_point = ingress_label(&run.ingress);
+        let branches = run.branches(run_idx);
+        let mut items: Vec<RunItem<'_>> = Vec::new();
+        let mut flood_idx: BTreeMap<FloodKey, usize> = BTreeMap::new();
+        let mut flood_groups: Vec<Vec<(usize, BranchView<'_>)>> = Vec::new();
+
+        for b in branches {
+            let first_flood = b.steps.iter().position(|s| s.flood_copy.is_some());
+            match first_flood {
+                None => items.push(RunItem::Single(b)),
+                Some(f_idx) => {
+                    let Some(fc) = b.steps[f_idx].flood_copy.as_ref() else {
+                        items.push(RunItem::Single(b));
+                        continue;
+                    };
+                    let prefix: Vec<StepKey> = b.steps[..f_idx]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| step_key(&step_line(i, s)))
+                        .collect();
+                    let key: FloodKey = (prefix, fc.flood.to_string(), fc.key.clone());
+                    match flood_idx.get(&key).copied() {
+                        Some(idx) => flood_groups[idx].push((f_idx, b)),
+                        None => {
+                            let idx = flood_groups.len();
+                            flood_idx.insert(key, idx);
+                            flood_groups.push(vec![(f_idx, b)]);
+                            items.push(RunItem::Flood(idx));
+                        }
+                    }
+                }
+            }
+        }
+
+        for item in items {
+            match item {
+                RunItem::Single(b) => out.push(branch_flow(&entry_point, &b, arena)),
+                RunItem::Flood(g_idx) => {
+                    let group = &flood_groups[g_idx];
+                    let max_rank = group
+                        .iter()
+                        .map(|(_, b)| flood_rank(b.verdict.kind()))
+                        .max()
+                        .unwrap_or(0);
+                    if max_rank == flood_rank(VerdictKind::Deliver)
+                        || max_rank == flood_rank(VerdictKind::Exit)
+                    {
+                        for (_, b) in group {
+                            if flood_rank(b.verdict.kind()) == max_rank {
+                                out.push(branch_flow(&entry_point, b, arena));
+                            }
+                        }
+                        continue;
+                    }
+                    let Some((f_idx, winner)) = group
+                        .iter()
+                        .find(|(_, b)| flood_rank(b.verdict.kind()) == max_rank)
+                    else {
+                        continue;
+                    };
+                    let flood_step = winner.steps[*f_idx];
+                    let Some(fc) = flood_step.flood_copy.as_ref() else {
+                        out.push(branch_flow(&entry_point, winner, arena));
+                        continue;
+                    };
+                    let distinct_ports: BTreeSet<String> = group
+                        .iter()
+                        .filter_map(|(i, b)| {
+                            b.steps[*i].flood_copy.as_ref().map(|c| c.port.to_string())
+                        })
+                        .collect();
+                    let ports = (fc.count as usize).max(distinct_ports.len());
+                    let flood_fn = fc.flood.to_string();
+                    let flood_dev = flood_step.device.as_ref().map(ToString::to_string);
+                    let winner_verdict = VerdictJson::new(winner.verdict);
+                    let mut steps: Vec<StepLineJson> = winner.steps[..*f_idx]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| step_line(i, s))
+                        .collect();
+                    steps.push(StepLineJson {
+                        index: *f_idx,
+                        function: flood_fn.clone(),
+                        device: flood_dev.clone(),
+                        outcome: winner_verdict.kind.clone(),
+                        reason: ReasonJson {
+                            code: "flood".to_string(),
+                            detail: format!(
+                                "{ports} {}",
+                                if ports == 1 { "port" } else { "ports" }
+                            ),
+                        },
+                    });
+                    let devices = step_devices(&steps);
+                    let mut packets = winner.packets.project_original().copy_to(arena);
+                    for (_, b) in group {
+                        let p = b.packets.project_original().copy_to(arena);
+                        packets = packets.union(&p);
+                    }
+                    out.push(LogicalFlow {
+                        entry_point: entry_point.clone(),
+                        packets,
+                        verdict: winner_verdict,
+                        steps,
+                        devices,
+                        flood: Some(BlastFlood {
+                            function: flood_fn,
+                            device: flood_dev,
+                            ports,
+                        }),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_pass(v: &str) -> bool {
+    matches!(v, "deliver" | "exit")
+}
+
+fn is_fail(v: &str) -> bool {
+    matches!(v, "drop" | "loop" | "blackhole" | "ttl_exceeded")
+}
+
+fn impact_kind(before: &str, after: &str) -> ImpactKind {
+    if before == after {
+        return ImpactKind::Rerouted;
+    }
+    if is_pass(before) && is_fail(after) {
+        return ImpactKind::Broken;
+    }
+    if is_pass(before) && after == "unknown" {
+        return ImpactKind::Unverified;
+    }
+    if is_pass(after) && (is_fail(before) || matches!(before, "unknown" | "none")) {
+        return ImpactKind::Recovered;
+    }
+    ImpactKind::Changed
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CauseKey {
+    impact: ImpactKind,
+    before: String,
+    after: String,
+    device: Option<String>,
+    function: Option<String>,
+    before_step_code: Option<String>,
+    after_step_code: Option<String>,
+    before_verdict_code: Option<String>,
+    after_verdict_code: Option<String>,
+    flood_function: Option<String>,
+}
+
+struct CauseAcc {
+    before_step: Option<StepLineJson>,
+    after_step: Option<StepLineJson>,
+    flood: Option<BlastFlood>,
+    before_detail: Option<String>,
+    after_detail: Option<String>,
+    before_devices: Vec<String>,
+    after_devices: Vec<String>,
+    packets: PacketSet,
+    flow_count: usize,
+    entry_points: BTreeSet<String>,
+}
+
+struct CauseSample {
+    before_step: Option<StepLineJson>,
+    after_step: Option<StepLineJson>,
+    flood: Option<BlastFlood>,
+    before_detail: Option<String>,
+    after_detail: Option<String>,
+    before_devices: Vec<String>,
+    after_devices: Vec<String>,
+    packets: PacketSet,
+    entry_point: String,
+}
+
+fn record_sample(acc: &mut BTreeMap<CauseKey, CauseAcc>, key: CauseKey, sample: CauseSample) {
+    match acc.get_mut(&key) {
+        Some(existing) => {
+            existing.packets = existing.packets.union(&sample.packets);
+            existing.flow_count += 1;
+            existing.entry_points.insert(sample.entry_point);
+            if let (Some(ef), Some(nf)) = (&mut existing.flood, &sample.flood) {
+                ef.ports = ef.ports.max(nf.ports);
+            }
+        }
+        None => {
+            let mut entry_points = BTreeSet::new();
+            entry_points.insert(sample.entry_point);
+            acc.insert(
+                key,
+                CauseAcc {
+                    before_step: sample.before_step,
+                    after_step: sample.after_step,
+                    flood: sample.flood,
+                    before_detail: sample.before_detail,
+                    after_detail: sample.after_detail,
+                    before_devices: sample.before_devices,
+                    after_devices: sample.after_devices,
+                    packets: sample.packets,
+                    flow_count: 1,
+                    entry_points,
+                },
+            );
+        }
+    }
+}
+
+fn record_pair(
+    acc: &mut BTreeMap<CauseKey, CauseAcc>,
+    b: &LogicalFlow,
+    a: &LogicalFlow,
+    packets: PacketSet,
+) {
+    let diff_idx =
+        (0..b.steps.len().max(a.steps.len())).find(|&i| match (b.steps.get(i), a.steps.get(i)) {
+            (Some(p), Some(q)) => step_key(p) != step_key(q),
+            _ => true,
+        });
+    let before_step = diff_idx.and_then(|i| b.steps.get(i).cloned());
+    let after_step = diff_idx.and_then(|i| a.steps.get(i).cloned());
+    let device = after_step
+        .as_ref()
+        .and_then(|s| s.device.clone())
+        .or_else(|| before_step.as_ref().and_then(|s| s.device.clone()))
+        .or_else(|| a.devices.last().cloned())
+        .or_else(|| b.devices.last().cloned());
+    let function = after_step
+        .as_ref()
+        .map(|s| s.function.clone())
+        .or_else(|| before_step.as_ref().map(|s| s.function.clone()));
+    let flood = a.flood.clone().or_else(|| b.flood.clone());
+    let impact = impact_kind(&b.verdict.kind, &a.verdict.kind);
+    let key = CauseKey {
+        impact,
+        before: b.verdict.kind.clone(),
+        after: a.verdict.kind.clone(),
+        device,
+        function,
+        before_step_code: before_step.as_ref().map(|s| s.reason.code.clone()),
+        after_step_code: after_step.as_ref().map(|s| s.reason.code.clone()),
+        before_verdict_code: verdict_code(&b.verdict),
+        after_verdict_code: verdict_code(&a.verdict),
+        flood_function: flood.as_ref().map(|f| f.function.clone()),
+    };
+    record_sample(
+        acc,
+        key,
+        CauseSample {
+            before_step,
+            after_step,
+            flood,
+            before_detail: verdict_detail(&b.verdict),
+            after_detail: verdict_detail(&a.verdict),
+            before_devices: b.devices.clone(),
+            after_devices: a.devices.clone(),
+            packets,
+            entry_point: a.entry_point.clone(),
+        },
+    );
+}
+
+fn record_added(acc: &mut BTreeMap<CauseKey, CauseAcc>, a: &LogicalFlow, packets: PacketSet) {
+    let after_step = a.steps.last().cloned();
+    let device = after_step
+        .as_ref()
+        .and_then(|s| s.device.clone())
+        .or_else(|| a.devices.last().cloned());
+    let function = after_step.as_ref().map(|s| s.function.clone());
+    let impact = impact_kind("none", &a.verdict.kind);
+    let key = CauseKey {
+        impact,
+        before: "none".to_string(),
+        after: a.verdict.kind.clone(),
+        device,
+        function,
+        before_step_code: None,
+        after_step_code: after_step.as_ref().map(|s| s.reason.code.clone()),
+        before_verdict_code: None,
+        after_verdict_code: verdict_code(&a.verdict),
+        flood_function: a.flood.as_ref().map(|f| f.function.clone()),
+    };
+    record_sample(
+        acc,
+        key,
+        CauseSample {
+            before_step: None,
+            after_step,
+            flood: a.flood.clone(),
+            before_detail: None,
+            after_detail: verdict_detail(&a.verdict),
+            before_devices: Vec::new(),
+            after_devices: a.devices.clone(),
+            packets,
+            entry_point: a.entry_point.clone(),
+        },
+    );
+}
+
+fn record_removed(acc: &mut BTreeMap<CauseKey, CauseAcc>, b: &LogicalFlow, packets: PacketSet) {
+    let before_step = b.steps.last().cloned();
+    let device = before_step
+        .as_ref()
+        .and_then(|s| s.device.clone())
+        .or_else(|| b.devices.last().cloned());
+    let function = before_step.as_ref().map(|s| s.function.clone());
+    let impact = impact_kind(&b.verdict.kind, "none");
+    let key = CauseKey {
+        impact,
+        before: b.verdict.kind.clone(),
+        after: "none".to_string(),
+        device,
+        function,
+        before_step_code: before_step.as_ref().map(|s| s.reason.code.clone()),
+        after_step_code: None,
+        before_verdict_code: verdict_code(&b.verdict),
+        after_verdict_code: None,
+        flood_function: b.flood.as_ref().map(|f| f.function.clone()),
+    };
+    record_sample(
+        acc,
+        key,
+        CauseSample {
+            before_step,
+            after_step: None,
+            flood: b.flood.clone(),
+            before_detail: verdict_detail(&b.verdict),
+            after_detail: None,
+            before_devices: b.devices.clone(),
+            after_devices: Vec::new(),
+            packets,
+            entry_point: b.entry_point.clone(),
+        },
+    );
+}
+
+/// Pairs collapsed logical flows of `before` and `after` by original packet
+/// set (same entry point first, then cross-entry-point for leftover packets)
+/// and groups forwarding changes by divergence cause.
+pub fn causes(
+    before: &Answer,
+    after: &Answer,
+    arena: &Arc<SetArena>,
+    limit: usize,
+) -> Result<(Vec<BlastCause>, usize), QueryError> {
+    let b_all = collapse_answer(before, arena);
+    let a_all = collapse_answer(after, arena);
+
+    let mut by_ep: BTreeMap<String, (Vec<LogicalFlow>, Vec<LogicalFlow>)> = BTreeMap::new();
+    for f in b_all {
+        by_ep.entry(f.entry_point.clone()).or_default().0.push(f);
+    }
+    for f in a_all {
+        by_ep.entry(f.entry_point.clone()).or_default().1.push(f);
+    }
+
+    let mut acc: BTreeMap<CauseKey, CauseAcc> = BTreeMap::new();
+    let mut b_left: Vec<(LogicalFlow, PacketSet)> = Vec::new();
+    let mut a_left: Vec<(LogicalFlow, PacketSet)> = Vec::new();
+
+    for (_, (b_flows, a_flows)) in by_ep {
+        let mut b_rem: Vec<PacketSet> = b_flows.iter().map(|f| f.packets.clone()).collect();
+        let mut a_rem: Vec<PacketSet> = a_flows.iter().map(|f| f.packets.clone()).collect();
+
+        // Cancel identical flows first so unchanged packets do not pair.
+        for (bi, b) in b_flows.iter().enumerate() {
+            if b_rem[bi].is_empty() {
+                continue;
+            }
+            for (ai, a) in a_flows.iter().enumerate() {
+                if a_rem[ai].is_empty() {
+                    continue;
+                }
+                if same_flow(b, a) {
+                    let inter = b_rem[bi].intersect(&a_rem[ai]);
+                    if !inter.is_empty() {
+                        b_rem[bi] = b_rem[bi].difference(&inter);
+                        a_rem[ai] = a_rem[ai].difference(&inter);
+                    }
+                }
+            }
+        }
+
+        // Pair remaining flows of the same entry point by packet intersection.
+        let mut b_matched: Vec<PacketSet> = b_rem.iter().map(PacketSet::empty).collect();
+        let mut a_matched: Vec<PacketSet> = a_rem.iter().map(PacketSet::empty).collect();
+        for (bi, b) in b_flows.iter().enumerate() {
+            if b_rem[bi].is_empty() {
+                continue;
+            }
+            for (ai, a) in a_flows.iter().enumerate() {
+                if a_rem[ai].is_empty() {
+                    continue;
+                }
+                let inter = b_rem[bi].intersect(&a_rem[ai]);
+                if !inter.is_empty() {
+                    b_matched[bi] = b_matched[bi].union(&inter);
+                    a_matched[ai] = a_matched[ai].union(&inter);
+                    record_pair(&mut acc, b, a, inter);
+                }
+            }
+        }
+
+        for (b, (rem, matched)) in b_flows
+            .into_iter()
+            .zip(b_rem.into_iter().zip(b_matched.into_iter()))
+        {
+            let rest = rem.difference(&matched);
+            if !rest.is_empty() {
+                b_left.push((b, rest));
+            }
+        }
+        for (a, (rem, matched)) in a_flows
+            .into_iter()
+            .zip(a_rem.into_iter().zip(a_matched.into_iter()))
+        {
+            let rest = rem.difference(&matched);
+            if !rest.is_empty() {
+                a_left.push((a, rest));
+            }
+        }
+    }
+
+    // Pair packets whose entry point changed across twins.
+    let mut b_cross: Vec<PacketSet> = b_left.iter().map(|(_, p)| p.empty()).collect();
+    let mut a_cross: Vec<PacketSet> = a_left.iter().map(|(_, p)| p.empty()).collect();
+    for (bi, (b, bp)) in b_left.iter().enumerate() {
+        for (ai, (a, ap)) in a_left.iter().enumerate() {
+            let inter = bp.intersect(ap);
+            if !inter.is_empty() {
+                b_cross[bi] = b_cross[bi].union(&inter);
+                a_cross[ai] = a_cross[ai].union(&inter);
+                if !same_flow(b, a) {
+                    record_pair(&mut acc, b, a, inter);
+                }
+            }
+        }
+    }
+    for ((b, bp), matched) in b_left.into_iter().zip(b_cross.into_iter()) {
+        let rest = bp.difference(&matched);
+        if !rest.is_empty() {
+            record_removed(&mut acc, &b, rest);
+        }
+    }
+    for ((a, ap), matched) in a_left.into_iter().zip(a_cross.into_iter()) {
+        let rest = ap.difference(&matched);
+        if !rest.is_empty() {
+            record_added(&mut acc, &a, rest);
+        }
+    }
+
+    if let Some(fault) = arena.fault() {
+        return Err(QueryError::new(ErrorCode::Internal, fault.to_string()));
+    }
+
+    let mut out: Vec<BlastCause> = acc
+        .into_iter()
+        .map(|(k, v)| {
+            let entry_points_total = v.entry_points.len();
+            let entry_points = v.entry_points.into_iter().take(limit).collect();
+            BlastCause {
+                impact: k.impact,
+                before: k.before,
+                after: k.after,
+                device: k.device,
+                function: k.function,
+                before_step: v.before_step,
+                after_step: v.after_step,
+                flood: v.flood,
+                before_detail: v.before_detail,
+                after_detail: v.after_detail,
+                before_devices: v.before_devices,
+                after_devices: v.after_devices,
+                packets: PacketSetJson::new(&v.packets),
+                flow_count: v.flow_count,
+                entry_points,
+                entry_points_total,
+            }
+        })
+        .collect();
+    out.sort_by(|x, y| {
+        (
+            x.impact,
+            Reverse(x.flow_count),
+            &x.device,
+            &x.function,
+            &x.before,
+            &x.after,
+            &x.before_detail,
+            &x.after_detail,
+        )
+            .cmp(&(
+                y.impact,
+                Reverse(y.flow_count),
+                &y.device,
+                &y.function,
+                &y.before,
+                &y.after,
+                &y.before_detail,
+                &y.after_detail,
+            ))
+    });
+    let total = out.len();
+    out.truncate(limit);
+    Ok((out, total))
+}
+
 /// The brief form of an answer with its step lines.
 fn brief(a: &Answer) -> AnswerBriefJson {
     crate::json::brief_json(a, Form::Steps)
@@ -283,8 +934,9 @@ fn arena(t: &Loaded) -> Arc<SetArena> {
 
 /// The blast radius of the twin `twin` against the twin `against` for the
 /// set query `input`: the packets of the query whose result differs, the
-/// regressions of the stateful symmetry, and the changed paths of
-/// [`path_diff`]. Each list holds `limit` rows at most.
+/// regressions of the stateful symmetry, the changed paths of [`path_diff`],
+/// and the grouped forwarding causes of [`causes`]. Each list holds `limit`
+/// rows at most.
 pub fn radius(
     input: &SetInput,
     twin: &Loaded,
@@ -294,8 +946,10 @@ pub fn radius(
     let limit = limit_of(limit, ROW_LIMIT, ROW_LIMIT_MAX)?;
     let before = commands::run_set(input, against)?;
     let after = commands::run_set(input, twin)?;
-    let (compared, changed) = changes(&before, &after, &arena(twin))?;
+    let shared_arena = arena(twin);
+    let (compared, changed) = changes(&before, &after, &shared_arena)?;
     let (changed, changed_total) = changes_json(&changed, limit);
+    let (causes, causes_total) = causes(&before, &after, &shared_arena, limit)?;
     let mut paths = path_diff(&brief(&before), &brief(&after));
     paths.paths.truncate(limit);
     Ok(BlastRadiusOut {
@@ -310,6 +964,8 @@ pub fn radius(
         changed_total,
         symmetry: symmetry(&before, &after, limit),
         paths,
+        causes,
+        causes_total,
     })
 }
 
@@ -573,5 +1229,20 @@ mod tests {
             select(&[], &["a:e9"]).unwrap_err().detail,
             "a:e9 has no link in the twin"
         );
+    }
+
+    #[test]
+    fn impact_classifies_verdict_transitions() {
+        assert_eq!(impact_kind("deliver", "drop"), ImpactKind::Broken);
+        assert_eq!(impact_kind("exit", "drop"), ImpactKind::Broken);
+        assert_eq!(impact_kind("exit", "unknown"), ImpactKind::Unverified);
+        assert_eq!(impact_kind("deliver", "unknown"), ImpactKind::Unverified);
+        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::Rerouted);
+        assert_eq!(impact_kind("unknown", "unknown"), ImpactKind::Rerouted);
+        assert_eq!(impact_kind("drop", "deliver"), ImpactKind::Recovered);
+        assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Recovered);
+        assert_eq!(impact_kind("none", "deliver"), ImpactKind::Recovered);
+        assert_eq!(impact_kind("drop", "unknown"), ImpactKind::Changed);
+        assert_eq!(impact_kind("deliver", "exit"), ImpactKind::Changed);
     }
 }

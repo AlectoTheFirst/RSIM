@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import { stepUrl } from "../src/api/client";
 import { explainCommand, rsimCommand as queryRsimCommand } from "../src/page/query";
 import {
+  type BlastCause,
   type ImpactOut,
   type PacketSetJson,
+  type PathChange,
+  type ResultChange,
   type ScenarioOut,
   type SummaryResultJson,
   type SweepOut,
@@ -12,15 +15,21 @@ import {
   activeTwinId,
   buildBlastQueryBody,
   buildEditIn,
+  causeSummaryStats,
   defaultCategory,
   editSummary,
   emptyBlastDraft,
   emptyDraft,
   enabledLayerCount,
   filterByQuery,
+  filterPathChanges,
+  groupResultChanges,
   impactCounts,
+  impactKindOf,
   isPairDown,
+  isSymmetryIrrelevant,
   layerKindLabel,
+  packetSetDiffSummary,
   packetSetSummary,
   parseEditsOverlay,
   routeSideText,
@@ -341,6 +350,10 @@ describe("blast radius and sweep helpers", () => {
     expect("error" in buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", limit: "0" }, "blast")).toBe(true);
     expect("error" in buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", members: "-2" }, "sweep")).toBe(true);
     expect("error" in buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", links: "core1" }, "sweep")).toBe(true);
+    expect("error" in buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", ingress: "core1:eth0" }, "blast")).toBe(true);
+    expect(buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "10.0.0.1", ingress: "core1/eth0" }, "blast")).toEqual({
+      body: { "destination.ip": "10.0.0.1", ingress: "core1/eth0" },
+    });
   });
 
   it("formats packet sets, summary results and sweep counts", () => {
@@ -367,6 +380,31 @@ describe("blast radius and sweep helpers", () => {
       "source.ip=10.0.0.0/24, destination.ip=10.20.0.0/24, network.transport=tcp, destination.port=443",
     );
     expect(packetSetSummary({ members: [] })).toBe("empty");
+
+    const fullRangeHeader = {
+      ...sampleHeader,
+      "source.mac": { in: [["00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"]] },
+      "destination.mac": { in: [["00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"]] },
+      "network.vlan.id": { in: [[0, 4095]] },
+      l2_priority: { in: [[0, 7]] },
+      dscp: { in: [[0, 63]] },
+      ecn: { in: [[0, 3]] },
+      "source.port": { in: [[0, 65535]] },
+      tcp_flags: { in: [[0, 255]] },
+    } as unknown as PacketSetJson["members"][number]["original"];
+    const comparedSet: PacketSetJson = { members: [{ original: fullRangeHeader, current: fullRangeHeader }] };
+    expect(packetSetSummary(comparedSet)).toBe(
+      "source.ip=10.0.0.0/24, destination.ip=10.20.0.0/24, network.transport=tcp, destination.port=443",
+    );
+    const narrowedHeader = {
+      ...fullRangeHeader,
+      "source.ip": { known: "10.0.0.5" },
+    } as unknown as PacketSetJson["members"][number]["original"];
+    const narrowedSet: PacketSetJson = { members: [{ original: narrowedHeader, current: narrowedHeader }] };
+    expect(packetSetDiffSummary(comparedSet, narrowedSet)).toBe("source.ip=10.0.0.5");
+    expect(packetSetDiffSummary(comparedSet, comparedSet)).toBe(
+      "source.ip=10.0.0.0/24, destination.ip=10.20.0.0/24, network.transport=tcp, destination.port=443",
+    );
 
     const deliver: SummaryResultJson = {
       kind: "same",
@@ -482,5 +520,100 @@ describe("config source discovery and window chunking", () => {
     expect(filterConfigLines(lines, "ospf").map((l) => l.number)).toEqual([11]);
     expect(filterConfigLines(lines, "12").map((l) => l.number)).toEqual([12]);
     expect(selectedLinesText(lines, new Set([12, 10]))).toBe("interface Ethernet1/1\n  no shutdown");
+  });
+});
+
+describe("blast radius summary grouping and filters", () => {
+  const pkt = (srcIp: string): PacketSetJson => {
+    const h = {
+      "source.ip": srcIp.includes("/") ? { in: [srcIp] } : { known: srcIp },
+      "destination.ip": { known: "1.1.1.1" },
+      "destination.port": { known: 53 },
+      encap: [],
+    } as unknown as PacketSetJson["members"][number]["original"];
+    return { members: [{ original: h, current: h }] };
+  };
+
+  const compared = pkt("192.0.2.0/24");
+
+  it("classifies verdict transitions by impact severity", () => {
+    expect(impactKindOf("deliver", "drop")).toBe("broken");
+    expect(impactKindOf("exit", "none")).toBe("broken");
+    expect(impactKindOf("exit", "unknown")).toBe("unverified");
+    expect(impactKindOf("deliver", "deliver")).toBe("rerouted");
+    expect(impactKindOf("deliver", "exit")).toBe("changed");
+    expect(impactKindOf("drop", "deliver")).toBe("recovered");
+    expect(impactKindOf("drop", "unknown")).toBe("changed");
+  });
+
+  it("groups ResultChange rows by verdict transition ordered by severity", () => {
+    const r = (kind: string, detail?: string): SummaryResultJson => ({
+      kind: "same",
+      verdict: { kind, destination: null, reason: detail ? { code: "r", detail } : null },
+      verdict_kind: kind,
+    });
+    const rows: ResultChange[] = [
+      { packets: pkt("192.0.2.10"), before: r("drop"), after: r("unknown", "no host") },
+      { packets: pkt("192.0.2.1"), before: r("exit", "wan"), after: r("unknown", "no host") },
+      { packets: pkt("192.0.2.2"), before: r("exit", "wan"), after: r("unknown", "no host") },
+      { packets: pkt("192.0.2.3"), before: r("deliver"), after: r("drop", "acl") },
+    ];
+    const grouped = groupResultChanges(compared, rows);
+    expect(grouped.map((g) => [g.impact, g.beforeKind, g.afterKind, g.items.length])).toEqual([
+      ["broken", "deliver", "drop", 1],
+      ["unverified", "exit", "unknown", 2],
+      ["changed", "drop", "unknown", 1],
+    ]);
+    expect(grouped[0]!.packetsSummary).toBe("source.ip=192.0.2.3");
+    expect(grouped[1]!.packetsSummary).toBe("2 packet sets");
+    expect(grouped[1]!.beforeText).toBe("exit wan");
+  });
+
+  it("counts causes by impact kind and detects irrelevant symmetry", () => {
+    const mk = (impact: BlastCause["impact"]): BlastCause => ({
+      impact,
+      before: "exit",
+      after: "unknown",
+      before_devices: ["sw1"],
+      after_devices: ["sw1"],
+      flow_count: 1,
+      entry_points: ["sw1/port1"],
+      entry_points_total: 1,
+      packets: compared,
+    });
+    expect(causeSummaryStats([mk("broken"), mk("unverified"), mk("unverified"), mk("rerouted")])).toEqual({
+      total: 4,
+      broken: 1,
+      unverified: 2,
+      rerouted: 1,
+      recovered: 0,
+      changed: 0,
+    });
+    expect(isSymmetryIrrelevant({ before: "not delivered", after: "unknown", regressions: [], regressions_total: 0 })).toBe(true);
+    expect(isSymmetryIrrelevant({ before: "symmetric", after: "asymmetric", regressions: [], regressions_total: 0 })).toBe(false);
+    expect(isSymmetryIrrelevant({ before: "not delivered", after: "asymmetric", regressions: [], regressions_total: 1 })).toBe(false);
+  });
+
+  it("filters raw path changes by kind and reason text", () => {
+    const mkPath = (change: PathChange["change"], index: number, detail: string): PathChange => ({
+      change,
+      first_step: change === "changed" ? 2 : null,
+      reply_changed: false,
+      before: change === "changed" ? { index, devices: ["sw1"], verdict: { kind: "exit", destination: null, reason: null }, step: null } : null,
+      path: {
+        index,
+        devices: ["sw1"],
+        verdict: { kind: "unknown", destination: null, reason: { code: "unknown", detail } },
+        step: null,
+      },
+    });
+    const list = [
+      mkPath("changed", 0, "no known host on port/2"),
+      mkPath("added", 1, "flood copy on port/4"),
+      mkPath("removed", 2, "old uplink"),
+    ];
+    expect(filterPathChanges(list, "added", "").map((p) => p.path.index)).toEqual([1]);
+    expect(filterPathChanges(list, "all", "port/2").map((p) => p.path.index)).toEqual([0]);
+    expect(filterPathChanges(list, "changed", "port/4")).toEqual([]);
   });
 });

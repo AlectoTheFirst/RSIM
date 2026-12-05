@@ -661,6 +661,159 @@
         "title": "BindingsOut",
         "type": "object"
       },
+      "BlastCause": {
+        "description": "Grouped cause of changed forwarding",
+        "properties": {
+          "after": {
+            "description": "Verdict kind in the twin, or `none` for removed flows",
+            "type": "string"
+          },
+          "after_detail": {
+            "description": "Verdict detail in the twin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "after_devices": {
+            "description": "Devices of an example path in the twin, stopping at a collapsed flood",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "after_step": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StepLineJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "First differing step in the twin"
+          },
+          "before": {
+            "description": "Verdict kind in `against`, or `none` for added flows",
+            "type": "string"
+          },
+          "before_detail": {
+            "description": "Verdict detail in `against`",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before_devices": {
+            "description": "Devices of an example path in `against`",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "before_step": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StepLineJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "First differing step in `against`"
+          },
+          "device": {
+            "description": "Device of the first differing step",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry_points": {
+            "description": "Distinct ingress points affected by this cause",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "entry_points_total": {
+            "description": "Count of distinct ingress points affected by this cause",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flood": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BlastFlood"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Collapsed flood when the divergence ends in an L2 flood"
+          },
+          "flow_count": {
+            "description": "Logical flow count",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "function": {
+            "description": "Function of the first differing step",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "impact": {
+            "$ref": "#/components/schemas/ImpactKind"
+          },
+          "packets": {
+            "$ref": "#/components/schemas/PacketSetJson",
+            "description": "Affected packets"
+          }
+        },
+        "required": [
+          "impact",
+          "before",
+          "after",
+          "before_devices",
+          "after_devices",
+          "packets",
+          "flow_count",
+          "entry_points",
+          "entry_points_total"
+        ],
+        "type": "object"
+      },
+      "BlastFlood": {
+        "description": "Collapsed L2 flood at a divergence point",
+        "properties": {
+          "device": {
+            "description": "Flooding device",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "function": {
+            "description": "Flood function",
+            "type": "string"
+          },
+          "ports": {
+            "description": "Number of ports flooded",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "function",
+          "ports"
+        ],
+        "type": "object"
+      },
       "BlastRadiusArgs": {
         "description": "Blast radius of a set query",
         "properties": {
@@ -936,6 +1089,19 @@
             "$ref": "#/components/schemas/TwinJson",
             "description": "Compared twin"
           },
+          "causes": {
+            "description": "Grouped causes of changed forwarding",
+            "items": {
+              "$ref": "#/components/schemas/BlastCause"
+            },
+            "type": "array"
+          },
+          "causes_total": {
+            "description": "Count of the grouped causes",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "changed": {
             "description": "Packets with a changed result",
             "items": {
@@ -989,7 +1155,9 @@
           "changed",
           "changed_total",
           "symmetry",
-          "paths"
+          "paths",
+          "causes",
+          "causes_total"
         ],
         "title": "BlastRadiusOut",
         "type": "object"
@@ -2986,6 +3154,17 @@
           }
         ],
         "description": "ICMP type"
+      },
+      "ImpactKind": {
+        "description": "Impact class of a cause",
+        "enum": [
+          "broken",
+          "unverified",
+          "rerouted",
+          "recovered",
+          "changed"
+        ],
+        "type": "string"
       },
       "ImpactOut": {
         "description": "Impact report",

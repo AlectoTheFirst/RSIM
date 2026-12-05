@@ -11,6 +11,7 @@ use rsim_cli::blast::{self, Layers, Selector};
 use rsim_cli::commands::{self, Loaded};
 use rsim_cli::json::FromEngine;
 use rsim_cli::{SetInput, args};
+use rsim_contract::blast::ImpactKind;
 use rsim_contract::json::SummaryResultJson;
 use rsim_engine::{Answer, Executor, Query};
 use rsim_ingest::scenario::Layer;
@@ -134,6 +135,14 @@ fn the_blast_radius_has_the_packets_with_a_changed_result_and_the_moved_paths() 
     );
     assert_eq!(change["after"]["verdict_kind"], "unknown");
     assert_ne!(change["before"]["verdict_kind"], "unknown");
+    // The 2 grouped causes pair each destination by packet set.
+    assert_eq!(o.causes_total, 2);
+    assert_eq!(o.causes.len(), 2);
+    assert_eq!(o.causes[0].impact, ImpactKind::Rerouted);
+    assert_eq!(o.causes[0].after_devices, ["r1", "r3", "r2"]);
+    assert_eq!(o.causes[1].impact, ImpactKind::Changed);
+    assert_eq!(o.causes[1].before, "drop");
+    assert_eq!(o.causes[1].after, "unknown");
     // The 2 paths of the query: the moved path and the path with the
     // route that is not computed.
     assert_eq!(
@@ -168,8 +177,9 @@ fn the_blast_radius_has_the_packets_with_a_changed_result_and_the_moved_paths() 
 
     // A limit cuts the lists and keeps the counts.
     let cut = blast::radius(&input(), &twin, &base, Some(0)).unwrap();
-    assert!(cut.changed.is_empty() && cut.paths.paths.is_empty());
+    assert!(cut.changed.is_empty() && cut.paths.paths.is_empty() && cut.causes.is_empty());
     assert_eq!(cut.changed_total, 1);
+    assert_eq!(cut.causes_total, 2);
     assert_eq!(cut.paths.counts, o.paths.counts);
     let e = blast::radius(&input(), &twin, &base, Some(1001)).unwrap_err();
     assert_eq!(e.detail, "limit is 1001, and the most is 1000");
@@ -314,9 +324,11 @@ fn the_commands_take_the_layers_of_a_twin_and_give_json_and_text() {
     assert_eq!(v["kind"], "blast_radius");
     assert_eq!(v["topology"], topology.as_str());
     assert_eq!(v["changed_total"], 1);
+    assert_eq!(v["causes_total"], 2);
     assert_eq!(run("blast-radius", &[down, json].concat()).stdout, o.stdout);
     let text = String::from_utf8(run("blast-radius", &down).stdout).unwrap();
     assert!(text.starts_with("blast radius of "), "{text}");
+    assert!(text.contains("causes 2\n"), "{text}");
     assert!(text.contains("changed results 1\n"), "{text}");
     assert!(
         text.contains("paths: 0 added, 0 removed, 2 changed\n"),
