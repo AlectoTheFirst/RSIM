@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md']
+    paths-ignore: ['**.md', 'docs/**']
   pull_request:
 
 permissions:
@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check whether non-Markdown files changed
+      - name: Check whether code files changed
         id: diff
         env:
           EVENT: ${{ github.event_name }}
@@ -47,7 +47,7 @@ jobs:
           code=false
           while IFS= read -r path; do
             case "$path" in
-              *.md) ;;
+              *.md|docs/*) ;;
               *) code=true; break ;;
             esac
           done <<< "$files"
