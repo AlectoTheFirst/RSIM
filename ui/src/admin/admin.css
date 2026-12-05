@@ -153,6 +153,23 @@
     minmax(max-content, 1fr);
 }
 
+.admin-row.github {
+  grid-template-columns:
+    var(--admin-name) var(--admin-medium) var(--admin-small) var(--admin-medium) var(--admin-small)
+    var(--admin-small) var(--token-time) var(--admin-wide) var(--admin-wide) var(--admin-wide)
+    minmax(max-content, 1fr);
+}
+
+.admin-error {
+  white-space: pre-wrap;
+}
+
+.admin-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--button-gap);
+}
+
 .admin-row.tokens {
   grid-template-columns:
     var(--admin-name) var(--admin-small) var(--token-name) var(--token-scopes) var(--token-tables)
