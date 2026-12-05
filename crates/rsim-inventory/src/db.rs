@@ -77,6 +77,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         "whatif_storage",
         include_str!("../migrations/0011_whatif_storage.sql"),
     ),
+    (
+        12,
+        "github_api_base",
+        include_str!("../migrations/0012_github_api_base.sql"),
+    ),
 ];
 
 /// The schema version of this build: the last migration.
