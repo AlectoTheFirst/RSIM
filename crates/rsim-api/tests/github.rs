@@ -489,7 +489,7 @@ fn user(s: &State, admin: &str, name: &str, scopes: &[&str]) -> String {
         ),
         200,
     );
-    let body = json!({"tier": tier, "password": PASSWORD});
+    let body = json!({"tier": tier, "password": PASSWORD, "manage_own_api_keys": true});
     expect(
         call(
             s,
@@ -709,6 +709,33 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
         expect(hook(&s, "pull_request", &pr_event, None), 202)["queued"],
         true
     );
+    // A delivery of the content type application/x-www-form-urlencoded has
+    // the JSON in the field payload.
+    let form = format!("payload={}", "%7B%22ref%22%3A%22refs%2Fheads%2Fmain%22%7D");
+    let sig = sign(form.as_bytes());
+    let r = send(
+        &s,
+        "POST",
+        "/v1/webhooks/github/infra",
+        Some(form.as_bytes()),
+        &[
+            ("x-github-event", "push"),
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("x-hub-signature-256", &sig),
+        ],
+    );
+    assert_eq!(expect(r, 202)["queued"], true);
+    let r = send(
+        &s,
+        "POST",
+        "/v1/webhooks/github/infra",
+        Some(b"not json"),
+        &[
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign(b"not json")),
+        ],
+    );
+    assert_eq!(expect(r, 422)["code"], "invalid_body");
     assert_eq!(s.github().pending(), ["infra"]);
     let done = rsim_api::github::run_due(&s);
     assert_eq!(done, [("infra".to_string(), Ok(()))]);

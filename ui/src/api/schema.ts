@@ -2496,7 +2496,7 @@ export interface components {
             has_webhook_secret?: boolean | null;
             /** @description Pull request sync */
             include_prs: boolean;
-            /** @description Error of the last sync */
+            /** @description Error of the last sync, for rsim.admin */
             last_error?: string | null;
             /** @description Commit of the last sync */
             last_sha?: string | null;

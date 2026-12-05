@@ -241,6 +241,7 @@ fn main() -> ExitCode {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
                         _ = every.tick() => {}
