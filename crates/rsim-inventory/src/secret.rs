@@ -119,6 +119,21 @@ fn aad_sso(slug: &str) -> Vec<u8> {
     a
 }
 
+/// The part of a Git source that a sealed secret belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GithubSecret {
+    Token,
+    Webhook,
+}
+
+fn aad_github(slug: &str, part: GithubSecret) -> Vec<u8> {
+    let part = match part {
+        GithubSecret::Token => "token",
+        GithubSecret::Webhook => "webhook",
+    };
+    format!("github-source:{slug}:{part}").into_bytes()
+}
+
 impl SecretKey {
     /// The key of 64 hex digits, with spaces and line ends around them.
     pub fn parse(text: &str) -> Result<SecretKey, String> {
@@ -200,6 +215,34 @@ impl SecretKey {
     /// Opens the sealed client secret of an SSO provider `slug`.
     pub fn open_sso(&self, slug: &str, sealed: &Sealed) -> Result<String, String> {
         let plain = self.open_bytes(&aad_sso(slug), sealed)?;
+        String::from_utf8(plain).map_err(|_| "the sealed secret is not UTF-8".to_string())
+    }
+
+    /// Seals the token or the webhook secret of the Git source `slug`.
+    pub fn seal_github(
+        &self,
+        slug: &str,
+        part: GithubSecret,
+        secret: &str,
+    ) -> Result<Sealed, String> {
+        if secret.is_empty() {
+            return Err("the secret is empty".into());
+        }
+        if secret.len() > MAX_SECRET {
+            return Err(format!("the secret is longer than {MAX_SECRET} bytes"));
+        }
+        let mut data = secret.as_bytes().to_vec();
+        self.seal_bytes(&aad_github(slug, part), &mut data)
+    }
+
+    /// Opens the sealed token or webhook secret of the Git source `slug`.
+    pub fn open_github(
+        &self,
+        slug: &str,
+        part: GithubSecret,
+        sealed: &Sealed,
+    ) -> Result<String, String> {
+        let plain = self.open_bytes(&aad_github(slug, part), sealed)?;
         String::from_utf8(plain).map_err(|_| "the sealed secret is not UTF-8".to_string())
     }
 
@@ -307,6 +350,23 @@ mod tests {
         let other = key();
         assert!(other.open_sso("corp-oidc", &s).is_err());
         assert!(k.seal_sso("corp-oidc", "").is_err());
+    }
+
+    #[test]
+    fn a_sealed_git_secret_opens_only_with_its_key_slug_and_part() {
+        let k = key();
+        let s = k
+            .seal_github("infra", GithubSecret::Token, "ghp_value")
+            .unwrap();
+        assert!(!s.bytes.windows(9).any(|w| w == b"ghp_value"));
+        assert_eq!(
+            k.open_github("infra", GithubSecret::Token, &s).unwrap(),
+            "ghp_value"
+        );
+        assert!(k.open_github("infra", GithubSecret::Webhook, &s).is_err());
+        assert!(k.open_github("other", GithubSecret::Token, &s).is_err());
+        assert!(key().open_github("infra", GithubSecret::Token, &s).is_err());
+        assert!(k.seal_github("infra", GithubSecret::Webhook, "").is_err());
     }
 
     #[test]

@@ -2,9 +2,10 @@
 //! print that they are skipped and pass.
 
 use rsim_inventory::{
-    Action, CaptureBgp, Change, Collection, Credential, CredentialKind, CredentialSource, Device,
-    EdgeDeviceBinding, Error, FabricPortBinding, Group, Ha, JumpHost, Origin, Route, SecretInput,
-    SecretKey, Settings, SshAlgorithms, env, import_changes, test_database,
+    Action, CaptureBgp, Change, Collection, Credential, CredentialKind, CredentialSource, Db,
+    Device, EdgeDeviceBinding, Error, FabricPortBinding, GithubSecret, GithubSourceInput,
+    GithubSync, Group, Ha, JumpHost, NewScenario, Origin, Route, ScenarioWrite, SecretChange,
+    SecretInput, SecretKey, Settings, SshAlgorithms, env, import_changes, test_database,
 };
 
 fn credential(name: &str, key: &str) -> Credential {
@@ -677,4 +678,298 @@ async fn a_collection_request_wakes_the_listener_and_is_taken_once() {
         Err(Error::NotFound(_))
     ));
     listener.abort();
+}
+
+/// Runs `sql` in the schema of the test database `name`.
+async fn raw_sql(name: &str, sql: &str) {
+    let url = std::env::var(rsim_inventory::TEST_URL_VAR).unwrap();
+    let schema = format!(
+        "t_{}_{}",
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            })
+            .collect::<String>(),
+        std::process::id()
+    );
+    let mut config: tokio_postgres::Config = url.parse().unwrap();
+    config.options(format!("-c search_path={schema}"));
+    let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client.batch_execute(sql).await.unwrap();
+}
+
+fn scenario_body(name: &str, n: u64) -> serde_json::Value {
+    serde_json::json!({"name": name, "n": n, "revisions": [{}], "keys": {"k": 1}})
+}
+
+fn write_of(body: serde_json::Value) -> ScenarioWrite {
+    ScenarioWrite {
+        body,
+        description: String::new(),
+        suites: vec![],
+    }
+}
+
+/// Writes the scenario `name` with the counter `n` of its body plus 1.
+async fn step(db: &Db, name: &str, new: &NewScenario) -> Result<u64, Error> {
+    db.update_scenario(name, "tester", new, |old| {
+        let n = old.map_or(0, |o| o.body["n"].as_u64().unwrap()) + 1;
+        Ok::<_, Error>((Some(write_of(scenario_body(name, n))), n))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_workspace_scenario_is_written_renamed_and_removed_with_its_audit() {
+    let Some(db) = test_database("whatif_scenarios").await else {
+        return;
+    };
+    let ws = NewScenario::workspace();
+    assert_eq!(step(&db, "a", &ws).await.unwrap(), 1);
+    assert_eq!(step(&db, "a", &ws).await.unwrap(), 2);
+    // A change that gives no write and a change that fails write nothing.
+    let n = db
+        .update_scenario("a", "tester", &ws, |old| {
+            Ok::<_, Error>((None, old.unwrap().body["n"].as_u64().unwrap()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    let e = db
+        .update_scenario("a", "tester", &ws, |_| {
+            Err::<(Option<ScenarioWrite>, ()), _>(Error::Invalid("refused".into()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e, Error::Invalid("refused".into()));
+    let a = db.get_scenario("a").await.unwrap().unwrap();
+    assert_eq!(
+        (a.origin.as_str(), a.body["n"].as_u64()),
+        ("workspace", Some(2))
+    );
+    assert_eq!(a.expires_at, None);
+    assert_eq!(a.updated_by, "tester");
+    assert!(a.updated_at.ends_with('Z'));
+    db.update_scenario("b", "ann", &ws, |_| {
+        let w = ScenarioWrite {
+            body: scenario_body("b", 0),
+            description: "Drain wan1".into(),
+            suites: vec!["edge".into()],
+        };
+        Ok::<_, Error>((Some(w), ()))
+    })
+    .await
+    .unwrap();
+    let names: Vec<_> = db.list_scenarios(&[]).await.unwrap();
+    assert_eq!(
+        names.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(names[1].suites, ["edge"]);
+    assert!(db.list_scenarios(&["draft"]).await.unwrap().is_empty());
+
+    let e = db.rename_scenario("a", "b", "tester").await.unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    let e = db.rename_scenario("x", "y", "tester").await.unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+    db.rename_scenario("a", "c", "tester").await.unwrap();
+    assert_eq!(db.get_scenario("a").await.unwrap(), None);
+    let c = db.get_scenario("c").await.unwrap().unwrap();
+    assert_eq!(c.body["name"], "c");
+    assert!(c.body.get("keys").is_none());
+
+    assert!(db.delete_scenario("c", "tester").await.unwrap());
+    assert!(!db.delete_scenario("c", "tester").await.unwrap());
+    let audit = db.audit(10, None).await.unwrap().records;
+    let kinds: Vec<_> = audit
+        .iter()
+        .map(|r| (r.kind.as_str(), r.key.as_str(), r.action))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("scenario", "c", Action::Delete),
+            ("scenario", "c", Action::Create),
+            ("scenario", "a", Action::Delete),
+            ("scenario", "b", Action::Create),
+            ("scenario", "a", Action::Update),
+            ("scenario", "a", Action::Create),
+        ]
+    );
+    assert_eq!(audit[4].new.as_ref().unwrap()["revisions"], 1);
+}
+
+#[tokio::test]
+async fn the_writes_of_one_scenario_on_several_connections_take_turns() {
+    let Some(db) = test_database("whatif_lock").await else {
+        return;
+    };
+    let ws = NewScenario::workspace();
+    step(&db, "a", &ws).await.unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let db = db.reopen();
+        let ws = ws.clone();
+        tasks.push(tokio::spawn(async move {
+            for _ in 0..5 {
+                step(&db, "a", &ws).await.unwrap();
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let a = db.get_scenario("a").await.unwrap().unwrap();
+    assert_eq!(a.body["n"], 21);
+}
+
+#[tokio::test]
+async fn a_draft_lives_24_hours_after_its_last_use_and_the_prune_removes_it() {
+    let Some(db) = test_database("whatif_drafts").await else {
+        return;
+    };
+    let draft = NewScenario {
+        origin: "draft".into(),
+        owner_user_id: None,
+        owner_session: Some("local".into()),
+    };
+    step(&db, "d-0123456789abcdef", &draft).await.unwrap();
+    step(&db, "d-1123456789abcdef", &draft).await.unwrap();
+    let d = db
+        .get_scenario("d-0123456789abcdef")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.origin, "draft");
+    assert_eq!(d.owner_session.as_deref(), Some("local"));
+    assert!(d.expires_at.is_some());
+    assert_eq!(db.list_scenarios(&["draft"]).await.unwrap().len(), 2);
+    assert_eq!(db.count_drafts(1).await.unwrap(), 0);
+
+    raw_sql(
+        "whatif_drafts",
+        "UPDATE scenarios SET expires_at = now() - interval '1 second'
+         WHERE name = 'd-0123456789abcdef'",
+    )
+    .await;
+    assert_eq!(db.get_scenario("d-0123456789abcdef").await.unwrap(), None);
+    assert_eq!(db.list_scenarios(&["draft"]).await.unwrap().len(), 1);
+    assert!(!db.delete_scenario("d-0123456789abcdef", "t").await.unwrap());
+    assert_eq!(
+        db.prune_expired_drafts().await.unwrap(),
+        ["d-0123456789abcdef"]
+    );
+    assert!(db.prune_expired_drafts().await.unwrap().is_empty());
+    // A draft writes no audit record.
+    assert!(db.audit(10, None).await.unwrap().records.is_empty());
+}
+
+#[tokio::test]
+async fn a_workspace_suite_is_written_and_a_suite_of_a_git_source_is_refused() {
+    let Some(db) = test_database("whatif_suites").await else {
+        return;
+    };
+    let body = serde_json::json!({"rsim_suite": 1, "name": "edge", "assertions": []});
+    assert!(db.put_suite("edge", &body, "ann").await.unwrap());
+    assert!(!db.put_suite("edge", &body, "ann").await.unwrap());
+    let s = db.get_suite("edge").await.unwrap().unwrap();
+    assert_eq!(
+        (s.origin.as_str(), s.body["name"].as_str()),
+        ("workspace", Some("edge"))
+    );
+    raw_sql(
+        "whatif_suites",
+        "INSERT INTO suites (name, origin, body, updated_by)
+         VALUES ('git', 'github_branch', '{}', 'github:ann')",
+    )
+    .await;
+    assert_eq!(db.list_suites().await.unwrap().len(), 2);
+    let e = db.put_suite("git", &body, "ann").await.unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    let e = db.delete_suite("git", "ann").await.unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    assert!(db.delete_suite("edge", "ann").await.unwrap());
+    assert!(!db.delete_suite("edge", "ann").await.unwrap());
+    assert_eq!(db.get_suite("edge").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_git_source_keeps_its_sealed_secrets_and_takes_its_scenarios_with_it() {
+    let Some(db) = test_database("whatif_sources").await else {
+        return;
+    };
+    let key = SecretKey::parse(&SecretKey::generate().unwrap()).unwrap();
+    let token = key
+        .seal_github("infra", GithubSecret::Token, "ghp_value")
+        .unwrap();
+    let mut input = GithubSourceInput {
+        slug: "infra".into(),
+        repo: "example/network".into(),
+        branch: "main".into(),
+        scenarios_path: "scenarios".into(),
+        suites_path: "suites".into(),
+        include_prs: true,
+        api_base: "https://api.github.com".into(),
+        ca_pem: None,
+        poll_seconds: 300,
+        token: SecretChange::Set(token.clone()),
+        webhook_secret: SecretChange::Keep,
+    };
+    assert!(db.put_github_source(&input, "admin").await.unwrap());
+    let s = db.get_github_source("infra").await.unwrap().unwrap();
+    assert!(s.has_token && !s.has_webhook_secret);
+    let (t, w) = db.github_secrets("infra").await.unwrap();
+    assert_eq!(t, Some(token.clone()));
+    assert_eq!(w, None);
+
+    input.token = SecretChange::Keep;
+    input.branch = "trunk".into();
+    assert!(!db.put_github_source(&input, "admin").await.unwrap());
+    let (t, _) = db.github_secrets("infra").await.unwrap();
+    assert_eq!(t, Some(token));
+    input.token = SecretChange::Clear;
+    db.put_github_source(&input, "admin").await.unwrap();
+    assert!(
+        !db.get_github_source("infra")
+            .await
+            .unwrap()
+            .unwrap()
+            .has_token
+    );
+    input.poll_seconds = 10;
+    let e = db.put_github_source(&input, "admin").await.unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+
+    let sync = GithubSync {
+        etag: Some("\"abc\"".into()),
+        sha: Some("0123abc".into()),
+        error: None,
+    };
+    db.record_github_sync("infra", &sync).await.unwrap();
+    db.record_github_sync("infra", &GithubSync::default())
+        .await
+        .unwrap();
+    let s = db.get_github_source("infra").await.unwrap().unwrap();
+    assert_eq!(s.etag.as_deref(), Some("\"abc\""));
+    assert_eq!(s.last_sha.as_deref(), Some("0123abc"));
+    assert!(s.last_synced_at.is_some());
+    assert_eq!(db.list_github_sources().await.unwrap(), [s]);
+
+    raw_sql(
+        "whatif_sources",
+        "INSERT INTO scenarios (name, origin, body, source_slug, updated_by)
+         VALUES ('git', 'github_branch', '{}', 'infra', 'github:ann')",
+    )
+    .await;
+    assert!(db.delete_github_source("infra", "admin").await.unwrap());
+    assert!(!db.delete_github_source("infra", "admin").await.unwrap());
+    assert_eq!(db.get_scenario("git").await.unwrap(), None);
+    let e = db
+        .record_github_sync("infra", &GithubSync::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{e:?}");
 }

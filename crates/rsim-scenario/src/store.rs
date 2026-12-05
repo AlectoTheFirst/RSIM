@@ -30,17 +30,17 @@ pub trait ScenarioStore: Send + Sync + std::fmt::Debug {
     fn read(&self, name: &str) -> Result<Stored, QueryError>;
 
     /// Calls `change` once with the scenario `name`, and writes the
-    /// scenario that it gives. No other write of the scenario runs in that
-    /// time. A change that fails writes nothing.
-    fn update(&self, name: &str, change: &mut Change<'_>) -> Result<(), QueryError>;
+    /// scenario that it gives as `author`. No other write of the scenario
+    /// runs in that time. A change that fails writes nothing.
+    fn update(&self, name: &str, author: &str, change: &mut Change<'_>) -> Result<(), QueryError>;
 
-    /// Removes the scenario `name`. False if the store has no such
-    /// scenario.
-    fn delete(&self, name: &str) -> Result<bool, QueryError>;
+    /// Removes the scenario `name` as `author`. False if the store has no
+    /// such scenario.
+    fn delete(&self, name: &str, author: &str) -> Result<bool, QueryError>;
 
-    /// Gives the scenario `from` the name `to`. A name that the store has
-    /// is `scenario_exists`.
-    fn rename(&self, from: &str, to: &str) -> Result<(), QueryError>;
+    /// Gives the scenario `from` the name `to` as `author`. A name that the
+    /// store has is `scenario_exists`.
+    fn rename(&self, from: &str, to: &str, author: &str) -> Result<(), QueryError>;
 }
 
 pub(crate) fn unknown(name: &str) -> QueryError {
@@ -105,7 +105,7 @@ impl ScenarioStore for MemoryStore {
         })
     }
 
-    fn update(&self, name: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
+    fn update(&self, name: &str, _author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
         if !is_scenario_name(name) {
             return Err(not_a_name(name));
         }
@@ -117,12 +117,12 @@ impl ScenarioStore for MemoryStore {
         Ok(())
     }
 
-    fn delete(&self, name: &str) -> Result<bool, QueryError> {
+    fn delete(&self, name: &str, _author: &str) -> Result<bool, QueryError> {
         let _write = self.lock();
         Ok(self.files_mut().remove(name).is_some())
     }
 
-    fn rename(&self, from: &str, to: &str) -> Result<(), QueryError> {
+    fn rename(&self, from: &str, to: &str, _author: &str) -> Result<(), QueryError> {
         let _write = self.lock();
         let mut files = self.files_mut();
         if files.contains_key(to) {
@@ -142,7 +142,7 @@ pub(crate) mod tests {
     const BASE: &str = "snapshot-2026-11-22-140512";
 
     fn create(store: &dyn ScenarioStore, name: &str) -> Result<(), QueryError> {
-        store.update(name, &mut |old| {
+        store.update(name, "ann", &mut |old| {
             assert!(old.is_none());
             File::create(name, BASE, "ann").map(Some)
         })
@@ -165,7 +165,7 @@ pub(crate) mod tests {
         create(store, "a").unwrap();
         assert_eq!(store.names().unwrap(), ["a", "b"]);
         let before = store.read("a").unwrap();
-        let refused = store.update("a", &mut |old| {
+        let refused = store.update("a", "ann", &mut |old| {
             let mut f = old.unwrap();
             f.revert("ann", "base")?;
             Err(QueryError::new(ErrorCode::LayerConflict, "layer 1"))
@@ -183,25 +183,25 @@ pub(crate) mod tests {
             store.read("../a").unwrap_err().code,
             ErrorCode::UnknownScenario
         );
-        let bad = store.update("../a", &mut |_| Ok(None));
+        let bad = store.update("../a", "ann", &mut |_| Ok(None));
         assert_eq!(bad.unwrap_err().code, ErrorCode::InvalidQuery);
 
         assert_eq!(
-            store.rename("a", "b").unwrap_err().code,
+            store.rename("a", "b", "ann").unwrap_err().code,
             ErrorCode::ScenarioExists
         );
         assert_eq!(
-            store.rename("x", "y").unwrap_err().code,
+            store.rename("x", "y", "ann").unwrap_err().code,
             ErrorCode::UnknownScenario
         );
-        store.rename("a", "c").unwrap();
+        store.rename("a", "c", "ann").unwrap();
         assert_eq!(store.names().unwrap(), ["b", "c"]);
         let c = store.read("c").unwrap().file;
         assert_eq!(c.name, "c");
         assert_eq!(c.revisions.len(), 2);
 
-        assert!(store.delete("c").unwrap());
-        assert!(!store.delete("c").unwrap());
+        assert!(store.delete("c", "ann").unwrap());
+        assert!(!store.delete("c", "ann").unwrap());
         assert_eq!(store.names().unwrap(), ["b"]);
     }
 

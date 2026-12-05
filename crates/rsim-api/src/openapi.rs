@@ -11,7 +11,7 @@ use rsim_contract::impact::ImpactOut;
 use rsim_contract::json::{PathAnswerOut, PathBriefOut, SetAnswerOut, SetBriefOut, StepOut};
 use rsim_contract::schema;
 use rsim_contract::source::SourceLinesOut;
-use rsim_contract::suite::{SuiteOut, SuitesOut};
+use rsim_contract::suite::{SuiteFile, SuiteOut, SuitesOut};
 use rsim_contract::table::{SearchOut, SummarizeOut, TableDiffOut, TableOut, TablesOut, UniqueOut};
 use rsim_contract::topology::TopologyOut;
 
@@ -303,6 +303,24 @@ pub const ROUTES: &[Route] = &[
         query: &[],
         body: &[],
         ok: (200, &[schema::<SuitesOut>]),
+    },
+    Route {
+        method: "put",
+        path: "/v1/suites/{suite}",
+        id: "putSuite",
+        summary: "Suite",
+        query: &[],
+        body: &[schema::<SuiteFile>],
+        ok: (200, &[schema::<SuiteFile>]),
+    },
+    Route {
+        method: "delete",
+        path: "/v1/suites/{suite}",
+        id: "deleteSuite",
+        summary: "Suite removal",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
     },
     Route {
         method: "get",

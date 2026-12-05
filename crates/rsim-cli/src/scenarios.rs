@@ -12,8 +12,8 @@ use rsim_contract::scenario::{
 use rsim_contract::twin::{ScenarioRef, TwinJson, snapshot_second};
 pub use rsim_scenario::Plan;
 use rsim_scenario::file::request_hash;
-use rsim_scenario::{File, Folder, layers};
-pub use rsim_scenario::{MemoryStore, ScenarioStore, Stored};
+pub use rsim_scenario::{File, MemoryStore, ScenarioStore, Stored, store::Change};
+use rsim_scenario::{Folder, layers};
 
 use crate::commands::{self, Loaded};
 
@@ -153,14 +153,15 @@ impl Scenarios {
         Ok(())
     }
 
-    /// Runs `change` once in [`ScenarioStore::update`].
+    /// Runs `change` once in [`ScenarioStore::update`] as `author`.
     fn update<T>(
         &self,
         name: &str,
+        author: &str,
         change: impl FnOnce(Option<File>) -> Result<(Option<File>, T), QueryError>,
     ) -> Result<T, QueryError> {
         let (mut change, mut value) = (Some(change), None);
-        self.store.update(name, &mut |old| {
+        self.store.update(name, author, &mut |old| {
             let change = change
                 .take()
                 .ok_or_else(|| QueryError::new(ErrorCode::Internal, "a second call"))?;
@@ -207,10 +208,10 @@ impl Scenarios {
         resolved(&file, file.head())
     }
 
-    /// Removes the scenario `name`.
-    pub fn delete(&self, name: &str) -> Result<(), QueryError> {
+    /// Removes the scenario `name` as `author`.
+    pub fn delete(&self, name: &str, author: &str) -> Result<(), QueryError> {
         self.writable(name)?;
-        if self.store.delete(name)? {
+        if self.store.delete(name, author)? {
             Ok(())
         } else {
             Err(unknown(name))
@@ -269,7 +270,7 @@ impl Scenarios {
             _ => return Err(invalid("an import has spec or file")),
         };
         let name = file.name.clone();
-        self.start(&name, bases, None, "", || Ok(file))
+        self.start(&name, bases, author, None, "", || Ok(file))
     }
 
     /// Changes the base, the base hashes, the description, the suites and
@@ -299,7 +300,7 @@ impl Scenarios {
         let text = |f: &mut File| f.describe(body.description.as_deref(), body.suites.as_deref());
         let mut written = if rebase {
             let hashes = body.base_hashes.as_deref().unwrap_or_default();
-            self.write(name, bases, None, "", |f| {
+            self.write(name, bases, author, None, "", |f| {
                 text(f)?;
                 let base = match &body.base {
                     Some(b) => b.clone(),
@@ -308,7 +309,7 @@ impl Scenarios {
                 f.rebase(author, &base, hashes)
             })?
         } else if describe {
-            self.update(name, |old| {
+            self.update(name, author, |old| {
                 let mut f = old.ok_or_else(|| unknown(name))?;
                 text(&mut f)?;
                 let out = layers::out(&f, f.head(), None)?;
@@ -320,7 +321,7 @@ impl Scenarios {
             Written { out, twin: None }
         };
         if let Some(to) = rename {
-            self.store.rename(name, to)?;
+            self.store.rename(name, to, author)?;
             let file = self.read(to)?;
             let previews = written.out.previews.take();
             written.out = layers::out(&file, file.head(), previews)?;
@@ -357,12 +358,13 @@ impl Scenarios {
         &self,
         name: &str,
         bases: &dyn Bases,
+        author: &str,
         key: Option<&str>,
         request: &str,
         change: impl FnOnce(&mut File) -> Result<(), QueryError>,
     ) -> Result<Written, QueryError> {
         self.writable(name)?;
-        self.update(name, |old| {
+        self.update(name, author, |old| {
             let Some(mut file) = old else {
                 return Err(unknown(name));
             };
@@ -381,11 +383,12 @@ impl Scenarios {
         &self,
         name: &str,
         bases: &dyn Bases,
+        author: &str,
         key: Option<&str>,
         request: &str,
         make: impl FnOnce() -> Result<File, QueryError>,
     ) -> Result<Written, QueryError> {
-        self.update(name, |old| {
+        self.update(name, author, |old| {
             if let Some(file) = old {
                 return match file.replay(key, request)? {
                     Some(index) => Ok((None, replayed(&file, index, bases)?)),
@@ -412,7 +415,7 @@ impl Scenarios {
         body: &ScenarioIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("createScenario", body);
-        self.start(&body.name, bases, key, &request, || {
+        self.start(&body.name, bases, author, key, &request, || {
             let base = match &body.base {
                 Some(b) => b.clone(),
                 None => bases.newest()?,
@@ -433,7 +436,7 @@ impl Scenarios {
     ) -> Result<Written, QueryError> {
         let source = self.read(name)?;
         let request = request_hash("cloneScenario", &(name, body));
-        self.start(&body.name, bases, key, &request, || {
+        self.start(&body.name, bases, author, key, &request, || {
             source.clone_as(&body.name, body.revision.as_deref(), author)
         })
     }
@@ -447,7 +450,9 @@ impl Scenarios {
         body: &LayerIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("addLayer", body);
-        self.write(name, bases, key, &request, |f| f.add_layer(author, body))
+        self.write(name, bases, author, key, &request, |f| {
+            f.add_layer(author, body)
+        })
     }
 
     pub fn change_layer(
@@ -459,7 +464,7 @@ impl Scenarios {
         etag: &str,
         body: &LayerChange,
     ) -> Result<Written, QueryError> {
-        self.write(name, bases, None, "", |f| {
+        self.write(name, bases, author, None, "", |f| {
             f.change_layer(author, layer, etag, body)
         })
     }
@@ -472,7 +477,7 @@ impl Scenarios {
         layer: usize,
         etag: &str,
     ) -> Result<Written, QueryError> {
-        self.write(name, bases, None, "", |f| {
+        self.write(name, bases, author, None, "", |f| {
             f.delete_layer(author, layer, etag)
         })
     }
@@ -485,7 +490,7 @@ impl Scenarios {
         body: &RebaseIn,
     ) -> Result<Written, QueryError> {
         let hashes = body.base_hashes.as_deref().unwrap_or_default();
-        self.write(name, bases, None, "", |f| {
+        self.write(name, bases, author, None, "", |f| {
             f.rebase(author, &body.base, hashes)
         })
     }
@@ -499,7 +504,7 @@ impl Scenarios {
         body: &RevertIn,
     ) -> Result<Written, QueryError> {
         let request = request_hash("revertScenario", body);
-        self.write(name, bases, key, &request, |f| {
+        self.write(name, bases, author, key, &request, |f| {
             f.revert(author, &body.revision)
         })
     }

@@ -189,7 +189,7 @@ impl ScenarioStore for Folder {
         })
     }
 
-    fn update(&self, name: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
+    fn update(&self, name: &str, _author: &str, change: &mut Change<'_>) -> Result<(), QueryError> {
         let _lock = self.lock(name)?;
         if let Some(file) = change(self.find(name)?)? {
             self.write(name, &file)?;
@@ -197,7 +197,7 @@ impl ScenarioStore for Folder {
         Ok(())
     }
 
-    fn delete(&self, name: &str) -> Result<bool, QueryError> {
+    fn delete(&self, name: &str, _author: &str) -> Result<bool, QueryError> {
         if !is_scenario_name(name) {
             return Ok(false);
         }
@@ -206,7 +206,7 @@ impl ScenarioStore for Folder {
     }
 
     /// Takes the locks of both names in name order.
-    fn rename(&self, from: &str, to: &str) -> Result<(), QueryError> {
+    fn rename(&self, from: &str, to: &str, _author: &str) -> Result<(), QueryError> {
         if !is_scenario_name(from) {
             return Err(unknown(from));
         }
@@ -238,7 +238,9 @@ mod tests {
 
     fn create(folder: &Folder, name: &str) {
         folder
-            .update(name, &mut |_| File::create(name, BASE, "ann").map(Some))
+            .update(name, "ann", &mut |_| {
+                File::create(name, BASE, "ann").map(Some)
+            })
             .unwrap();
     }
 
@@ -351,10 +353,10 @@ mod tests {
         create(&folder, "b");
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _ = folder.rename("a", "b");
+                let _ = folder.rename("a", "b", "ann");
             });
             s.spawn(|| {
-                let _ = folder.rename("b", "a");
+                let _ = folder.rename("b", "a", "ann");
             });
         });
         assert_eq!(folder.names().unwrap(), ["a", "b"]);

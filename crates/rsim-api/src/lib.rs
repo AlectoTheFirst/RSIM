@@ -16,3 +16,4 @@ pub mod scenarios;
 pub mod server;
 pub mod sso;
 pub mod ui;
+pub mod whatif_store;

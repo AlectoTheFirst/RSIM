@@ -776,6 +776,46 @@ fn route(
             let suites = state.mcp.suites().map_err(from_query_error)?;
             Ok(json_response(&suites.list().map_err(from_query_error)?))
         }
+        ["v1", "suites", name] => {
+            let suites = state.mcp.suites().map_err(from_query_error)?;
+            if !suites.writable() {
+                return Err(problem(
+                    405,
+                    "method_not_allowed",
+                    "the suite folder of the server is read only".into(),
+                ));
+            }
+            let author = user.map_or(crate::inventory::ACTOR, |u| u.name.as_str());
+            match req.method.as_str() {
+                "PUT" => {
+                    let s: rsim_contract::suite::SuiteFile = crate::inventory::body(req)?;
+                    if s.name != *name {
+                        return Err(problem(
+                            422,
+                            "invalid_suite",
+                            format!("the body holds the suite {}", s.name),
+                        ));
+                    }
+                    let created = suites.put(&s, author).map_err(from_query_error)?;
+                    let mut res = json_response(&s);
+                    res.status = if created { 201 } else { 200 };
+                    Ok(res)
+                }
+                "DELETE" => {
+                    suites.delete(name, author).map_err(from_query_error)?;
+                    Ok(Response {
+                        status: 204,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    })
+                }
+                m => Err(problem(
+                    405,
+                    "method_not_allowed",
+                    format!("{m} not allowed, allowed PUT, DELETE"),
+                )),
+            }
+        }
         ["v1", "inventory", rest @ ..] => crate::inventory::route(state, req, rest, user),
         ["v1", "twins", twin, rest @ ..] => {
             let down = down(req);
