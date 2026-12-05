@@ -18,11 +18,11 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::handler::{Request, Response, State};
+use crate::http_client::sso_request;
 use crate::problem::Problem;
 use crate::sso::{
-    PENDING_TTL, complete_federated_sign_in, encode_form_urlencoded, eq_const_time, http_request,
-    prune_pending, public_origin, random_base64url, read_sso_cookie, redirect_error,
-    set_sso_cookie,
+    PENDING_TTL, complete_federated_sign_in, encode_form_urlencoded, eq_const_time, prune_pending,
+    public_origin, random_base64url, read_sso_cookie, redirect_error, set_sso_cookie,
 };
 
 const CACHE_TTL: Duration = Duration::from_secs(3600);
@@ -134,7 +134,7 @@ async fn fetch_discovery(
         }
     }
     let url = format!("{key}/.well-known/openid-configuration");
-    let (status, body) = http_request("GET", &url, &[], None, ca_file).await?;
+    let (status, body) = sso_request("GET", &url, &[], None, ca_file).await?;
     if status != 200 {
         return Err(format!("OIDC discovery returned HTTP {status}"));
     }
@@ -184,7 +184,7 @@ async fn fetch_jwks(
             }
         }
     }
-    let (status, body) = http_request("GET", jwks_uri, &[], None, ca_file).await?;
+    let (status, body) = sso_request("GET", jwks_uri, &[], None, ca_file).await?;
     if status != 200 {
         return Err(format!("OIDC JWKS endpoint returned HTTP {status}"));
     }
@@ -388,7 +388,7 @@ pub(crate) fn callback(
         form_pairs.push(("client_secret", secret.as_str()));
     }
     let token_body = encode_form_urlencoded(&form_pairs);
-    let (status, resp_bytes) = match inv.run(http_request(
+    let (status, resp_bytes) = match inv.run(sso_request(
         "POST",
         &discovery.token_endpoint,
         &[("content-type", "application/x-www-form-urlencoded")],
@@ -474,7 +474,7 @@ pub(crate) fn callback(
         )
     {
         let auth_header = format!("Bearer {access_token}");
-        if let Ok((200, ui_bytes)) = inv.run(http_request(
+        if let Ok((200, ui_bytes)) = inv.run(sso_request(
             "GET",
             userinfo_url,
             &[("authorization", &auth_header)],

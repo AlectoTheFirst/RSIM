@@ -3,9 +3,10 @@
 
 use rsim_inventory::{
     Action, CaptureBgp, Change, Collection, Credential, CredentialKind, CredentialSource, Db,
-    Device, EdgeDeviceBinding, Error, FabricPortBinding, GithubSecret, GithubSourceInput,
-    GithubSync, Group, Ha, JumpHost, NewScenario, Origin, Route, ScenarioWrite, SecretChange,
-    SecretInput, SecretKey, Settings, SshAlgorithms, env, import_changes, test_database,
+    Device, EdgeDeviceBinding, Error, FabricPortBinding, GithubScenario, GithubScenarioWrite,
+    GithubSecret, GithubSourceInput, GithubSync, Group, Ha, JumpHost, NewScenario, Origin, Route,
+    ScenarioWrite, SecretChange, SecretInput, SecretKey, Settings, SshAlgorithms, env,
+    import_changes, test_database,
 };
 
 fn credential(name: &str, key: &str) -> Credential {
@@ -994,4 +995,239 @@ async fn a_git_source_keeps_its_sealed_secrets_and_takes_its_scenarios_with_it()
         .await
         .unwrap_err();
     assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+}
+
+fn source_input(slug: &str, poll_seconds: i32) -> GithubSourceInput {
+    GithubSourceInput {
+        slug: slug.into(),
+        repo: "example/network".into(),
+        branch: "main".into(),
+        scenarios_path: "scenarios".into(),
+        suites_path: "suites".into(),
+        include_prs: true,
+        api_base: "https://api.github.com".into(),
+        ca_pem: None,
+        poll_seconds,
+        token: SecretChange::Keep,
+        webhook_secret: SecretChange::Keep,
+    }
+}
+
+fn synced(name: &str, origin: &str, slug: &str, sha: &str) -> GithubScenario {
+    GithubScenario {
+        name: name.into(),
+        origin: origin.into(),
+        source_slug: slug.into(),
+        source_path: format!("scenarios/{name}.json"),
+        source_ref: "main".into(),
+        source_sha: sha.into(),
+        pr_number: None,
+        pr_url: None,
+    }
+}
+
+fn sync_write(name: &str, error: Option<&str>) -> GithubScenarioWrite {
+    GithubScenarioWrite {
+        write: ScenarioWrite {
+            body: serde_json::json!({"name": name}),
+            description: "from git".into(),
+            suites: vec!["edge".into()],
+        },
+        sync_error: error.map(str::to_string),
+    }
+}
+
+#[tokio::test]
+async fn a_sync_writes_the_scenarios_and_suites_of_its_source_only() {
+    let Some(db) = test_database("whatif_sync").await else {
+        return;
+    };
+    db.put_github_source(&source_input("infra", 300), "admin")
+        .await
+        .unwrap();
+    db.put_github_source(&source_input("other", 0), "admin")
+        .await
+        .unwrap();
+
+    let meta = synced("wan", "github_branch", "infra", "aaa");
+    let seen = db
+        .sync_scenario(&meta, "github:ann", |old| {
+            Ok::<_, Error>((Some(sync_write("wan", None)), old.is_some()))
+        })
+        .await
+        .unwrap();
+    assert!(!seen);
+    let row = db.get_scenario("wan").await.unwrap().unwrap();
+    assert_eq!(row.origin, "github_branch");
+    assert_eq!(row.source_slug.as_deref(), Some("infra"));
+    assert_eq!(row.source_sha.as_deref(), Some("aaa"));
+    assert_eq!(row.suites, ["edge"]);
+    assert_eq!(GithubScenario::of(&row), meta);
+
+    let meta = synced("wan", "github_branch", "infra", "bbb");
+    let old = db
+        .sync_scenario(&meta, "github:ann", |old| {
+            Ok::<_, Error>((Some(sync_write("wan", Some("layer 1: conflict"))), old))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.source_sha.as_deref(), Some("aaa"));
+    let row = db.get_scenario("wan").await.unwrap().unwrap();
+    assert_eq!(row.source_sha.as_deref(), Some("bbb"));
+    assert_eq!(row.sync_error.as_deref(), Some("layer 1: conflict"));
+    assert!(db.set_scenario_sync_error("wan", None).await.unwrap());
+    assert_eq!(
+        db.get_scenario("wan").await.unwrap().unwrap().sync_error,
+        None
+    );
+
+    // A change that gives no write writes nothing.
+    let meta_new = synced("idle", "github_branch", "infra", "aaa");
+    db.sync_scenario(&meta_new, "github:ann", |_| Ok::<_, Error>((None, ())))
+        .await
+        .unwrap();
+    assert_eq!(db.get_scenario("idle").await.unwrap(), None);
+
+    // A workspace scenario and a scenario of another source keep their rows.
+    db.update_scenario("mine", "ann", &NewScenario::workspace(), |_| {
+        Ok::<_, Error>((
+            Some(ScenarioWrite {
+                body: serde_json::json!({"name": "mine"}),
+                description: String::new(),
+                suites: Vec::new(),
+            }),
+            (),
+        ))
+    })
+    .await
+    .unwrap();
+    for (meta, name) in [
+        (synced("mine", "github_branch", "infra", "aaa"), "mine"),
+        (synced("wan", "github_branch", "other", "aaa"), "wan"),
+        (synced("wan", "github_pr", "infra", "aaa"), "wan"),
+    ] {
+        let e = db
+            .sync_scenario(&meta, "github:ann", |_| {
+                Ok::<_, Error>((Some(sync_write(name, None)), ()))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    }
+    assert_eq!(
+        db.get_scenario("mine").await.unwrap().unwrap().origin,
+        "workspace"
+    );
+    assert!(!db.set_scenario_sync_error("mine", Some("x")).await.unwrap());
+
+    let mut pr = synced("wan--pr-7", "github_pr", "infra", "ccc");
+    pr.pr_number = Some(7);
+    pr.pr_url = Some("https://github.example.com/example/network/pull/7".into());
+    db.sync_scenario(&pr, "github:bob", |_| {
+        Ok::<_, Error>((Some(sync_write("wan--pr-7", None)), ()))
+    })
+    .await
+    .unwrap();
+    let rows = db.github_scenarios("infra").await.unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["wan", "wan--pr-7"]);
+    assert_eq!(rows[1].pr_number, Some(7));
+
+    // The removal keeps the names of `keep`, the other origin and the other
+    // sources.
+    let gone = db
+        .delete_github_scenarios("infra", "github_pr", &[])
+        .await
+        .unwrap();
+    assert_eq!(gone, ["wan--pr-7"]);
+    let gone = db
+        .delete_github_scenarios("infra", "github_branch", &["wan".into()])
+        .await
+        .unwrap();
+    assert!(gone.is_empty());
+    let gone = db
+        .delete_github_scenarios("infra", "github_branch", &[])
+        .await
+        .unwrap();
+    assert_eq!(gone, ["wan"]);
+    assert!(db.get_scenario("mine").await.unwrap().is_some());
+
+    let body = serde_json::json!({"rsim_suite": 1, "name": "edge", "assertions": []});
+    db.sync_suite(
+        "edge",
+        &body,
+        "infra",
+        "suites/edge.json",
+        "aaa",
+        "github:ann",
+    )
+    .await
+    .unwrap();
+    db.sync_suite(
+        "edge",
+        &body,
+        "infra",
+        "suites/edge.json",
+        "bbb",
+        "github:ann",
+    )
+    .await
+    .unwrap();
+    let s = db.get_suite("edge").await.unwrap().unwrap();
+    assert_eq!(
+        (s.origin.as_str(), s.source_sha.as_deref()),
+        ("github_branch", Some("bbb"))
+    );
+    let e = db
+        .sync_suite(
+            "edge",
+            &body,
+            "other",
+            "suites/edge.json",
+            "aaa",
+            "github:ann",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    db.put_suite("local", &body, "ann").await.unwrap();
+    let e = db
+        .sync_suite(
+            "local",
+            &body,
+            "infra",
+            "suites/local.json",
+            "aaa",
+            "github:ann",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    assert_eq!(
+        db.delete_github_suites("infra", &["edge".into()])
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        db.delete_github_suites("infra", &[]).await.unwrap(),
+        ["edge"]
+    );
+    assert!(db.get_suite("local").await.unwrap().is_some());
+
+    // The source `infra` polls and has no sync yet. The source `other`
+    // does not poll.
+    assert_eq!(db.due_github_sources().await.unwrap(), ["infra"]);
+    db.record_github_sync("infra", &GithubSync::default())
+        .await
+        .unwrap();
+    assert!(db.due_github_sources().await.unwrap().is_empty());
+    raw_sql(
+        "whatif_sync",
+        "UPDATE github_sources SET last_synced_at = now() - interval '301 seconds'
+         WHERE slug = 'infra'",
+    )
+    .await;
+    assert_eq!(db.due_github_sources().await.unwrap(), ["infra"]);
 }

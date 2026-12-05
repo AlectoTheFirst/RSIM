@@ -1,0 +1,1699 @@
+//! The Git sources of the scenarios and the suites: the routes
+//! `/v1/github-sources`, the webhook `/v1/webhooks/github/{slug}`, the sync
+//! of a source with the GitHub REST API, and the rebase of a scenario of a
+//! source onto the held snapshot. A sync reads the files of the branch of
+//! the source and of its open pull requests, and writes the scenarios of
+//! the origins `github_branch` and `github_pr` and the suites of the origin
+//! `github_branch`. One sync runs at a time.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use ring::hmac;
+use rsim_cli::scenarios::{Bases, File, Plan};
+use rsim_contract::error::{ErrorCode, QueryError};
+use rsim_contract::scenario::{ScenarioSpec, is_draft_name, is_scenario_name};
+use rsim_inventory::{
+    Db, GithubScenario, GithubScenarioWrite, GithubSecret, GithubSource, GithubSourceInput,
+    GithubSync, Principal, SCOPE_ADMIN, SCOPE_WHATIF_READ, SCOPE_WHATIF_WRITE, ScenarioRow,
+    ScenarioWrite, SecretChange,
+};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+
+use crate::handler::{Request, Response, State, from_query_error};
+use crate::http_client::{self, Call, Policy, Trust};
+use crate::inventory::{InventoryHandle, allow, body, decode, from_error, json_out};
+use crate::openapi::Route;
+use crate::problem::{Problem, problem};
+use crate::whatif_store::Failed;
+
+/// The most scenario files of the branch of a source.
+pub const MAX_SCENARIO_FILES: usize = 200;
+/// The most bytes of a scenario file or a suite file.
+pub const MAX_FILE_BYTES: usize = 256 * 1024;
+/// The most open pull requests of a source that a sync reads.
+pub const MAX_PULLS: usize = 30;
+/// The most bytes of a list of the GitHub REST API.
+const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
+/// The most bytes of the error of a source or of a scenario.
+const MAX_ERROR_BYTES: usize = 2000;
+/// The most bytes of a token, a webhook secret and a CA PEM text.
+const MAX_SECRET_BYTES: usize = 1024;
+const MAX_CA_BYTES: usize = 64 * 1024;
+/// The API base of github.com.
+pub const GITHUB_API: &str = "https://api.github.com";
+/// The author of a rebase onto the held snapshot.
+const AUTHOR: &str = "rsim-api";
+/// The actions of a `pull_request` event that start a sync.
+const PULL_ACTIONS: [&str; 4] = ["opened", "synchronize", "reopened", "closed"];
+
+const SOURCES_READ: &[&str] = &[SCOPE_ADMIN, SCOPE_WHATIF_READ];
+const SOURCES_SYNC: &[&str] = &[SCOPE_ADMIN, SCOPE_WHATIF_WRITE];
+
+/// The scopes of `GET /v1/github-sources`, each enough.
+pub const READ_SCOPES: &[&str] = SOURCES_READ;
+/// The scopes of `POST /v1/github-sources/{slug}/sync`, each enough.
+pub const SYNC_SCOPES: &[&str] = SOURCES_SYNC;
+
+/// The sync state of a server: the sources whose webhook asked for a sync,
+/// the lock of the running sync, the database connections of the sync and
+/// of the rebase, and the test mode.
+#[derive(Default)]
+pub struct Runtime {
+    pending: Mutex<BTreeSet<String>>,
+    notify: tokio::sync::Notify,
+    running: Mutex<()>,
+    db: Option<Arc<Db>>,
+    rebase_db: Option<Arc<Db>>,
+    test: bool,
+}
+
+impl Runtime {
+    /// The runtime with new connections to the database of `db`.
+    pub(crate) fn with_db(mut self, db: &Db) -> Runtime {
+        self.db = Some(Arc::new(db.reopen()));
+        self.rebase_db = Some(Arc::new(db.reopen()));
+        self
+    }
+
+    /// The runtime in test mode: an API base can be a loopback host, also
+    /// over plain HTTP.
+    pub(crate) fn test_mode(mut self) -> Runtime {
+        self.test = true;
+        self
+    }
+
+    /// Waits for a webhook that asks for a sync.
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    /// The sources whose webhook asked for a sync, in slug order.
+    pub fn pending(&self) -> Vec<String> {
+        lock(&self.pending).iter().cloned().collect()
+    }
+
+    fn queue(&self, slug: &str) {
+        lock(&self.pending).insert(slug.to_string());
+        self.notify.notify_one();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Git source
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GithubSourceOut {
+    pub slug: String,
+    /// Repository, owner/name
+    pub repo: String,
+    pub branch: String,
+    /// Scenario folder
+    pub scenarios_path: String,
+    /// Suite folder
+    pub suites_path: String,
+    /// Pull request sync
+    pub include_prs: bool,
+    /// API base, for rsim.admin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    /// CA certificates, PEM, for rsim.admin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+    /// Poll interval, for rsim.admin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_seconds: Option<i32>,
+    /// Token present, for rsim.admin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_token: Option<bool>,
+    /// Webhook secret present, for rsim.admin
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_webhook_secret: Option<bool>,
+    /// Last sync, UTC
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    /// Commit of the last sync
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sha: Option<String>,
+    /// Error of the last sync
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Git sources
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GithubSourcesOut {
+    pub sources: Vec<GithubSourceOut>,
+}
+
+/// Git source body
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GithubSourcePut {
+    /// Repository, owner/name
+    pub repo: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Scenario folder
+    #[serde(default)]
+    pub scenarios_path: Option<String>,
+    /// Suite folder
+    #[serde(default)]
+    pub suites_path: Option<String>,
+    /// Pull request sync
+    #[serde(default)]
+    pub include_prs: Option<bool>,
+    /// API base
+    #[serde(default)]
+    pub api_base: Option<String>,
+    /// CA certificates, PEM
+    #[serde(default)]
+    pub ca_pem: Option<String>,
+    /// Poll interval, 0 or 30 to 86400
+    #[serde(default)]
+    pub poll_seconds: Option<i32>,
+    /// Token; empty keeps the stored token
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Webhook secret; empty keeps the stored secret
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+}
+
+/// Webhook result
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookOut {
+    /// Sync queued
+    pub queued: bool,
+}
+
+/// The routes of the Git sources and of the webhook.
+pub const ROUTES: &[Route] = &[
+    Route {
+        method: "get",
+        path: "/v1/github-sources",
+        id: "listGithubSources",
+        summary: "Git sources",
+        query: &[],
+        body: &[],
+        ok: (200, &[rsim_contract::schema::<GithubSourcesOut>]),
+    },
+    Route {
+        method: "put",
+        path: "/v1/github-sources/{slug}",
+        id: "putGithubSource",
+        summary: "Git source write",
+        query: &[],
+        body: &[rsim_contract::schema::<GithubSourcePut>],
+        ok: (200, &[rsim_contract::schema::<GithubSourceOut>]),
+    },
+    Route {
+        method: "delete",
+        path: "/v1/github-sources/{slug}",
+        id: "deleteGithubSource",
+        summary: "Git source removal",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    Route {
+        method: "post",
+        path: "/v1/github-sources/{slug}/sync",
+        id: "syncGithubSource",
+        summary: "Git source sync",
+        query: &[],
+        body: &[],
+        ok: (200, &[rsim_contract::schema::<GithubSourceOut>]),
+    },
+    Route {
+        method: "post",
+        path: "/v1/webhooks/github/{slug}",
+        id: "githubWebhook",
+        summary: "GitHub webhook",
+        query: &[],
+        body: &[],
+        ok: (202, &[rsim_contract::schema::<WebhookOut>]),
+    },
+];
+
+/// The answer of a source: each field for an admin or a server with no
+/// sign-in, else no API base, CA, poll interval or secret flag.
+fn source_out(s: GithubSource, full: bool) -> GithubSourceOut {
+    GithubSourceOut {
+        slug: s.slug,
+        repo: s.repo,
+        branch: s.branch,
+        scenarios_path: s.scenarios_path,
+        suites_path: s.suites_path,
+        include_prs: s.include_prs,
+        api_base: full.then_some(s.api_base),
+        ca_pem: if full { s.ca_pem } else { None },
+        poll_seconds: full.then_some(s.poll_seconds),
+        has_token: full.then_some(s.has_token),
+        has_webhook_secret: full.then_some(s.has_webhook_secret),
+        last_synced_at: s.last_synced_at,
+        last_sha: s.last_sha,
+        last_error: s.last_error,
+    }
+}
+
+fn is_admin(user: Option<&Principal>) -> bool {
+    user.is_none_or(|u| u.has(SCOPE_ADMIN))
+}
+
+fn inventory(state: &State) -> Result<&InventoryHandle, Problem> {
+    state
+        .inventory
+        .as_ref()
+        .ok_or_else(|| problem(404, "no_inventory", "no inventory database".into()))
+}
+
+fn no_source(slug: &str) -> Problem {
+    problem(404, "not_found", format!("no Git source {slug}"))
+}
+
+fn invalid(detail: String) -> Problem {
+    problem(422, "invalid_record", detail)
+}
+
+/// True for a name of a repository, `<owner>/<name>`, each part of 1 to
+/// 100 letters, digits, `.`, `_` and `-`.
+pub fn is_repo(repo: &str) -> bool {
+    let part = |p: &str| {
+        (1..=100).contains(&p.len())
+            && p != "."
+            && p != ".."
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    matches!(repo.split_once('/'), Some((o, n)) if part(o) && part(n))
+}
+
+/// True for a name of a branch: 1 to 255 letters, digits, `.`, `_`, `-`
+/// and `/`, with no empty part and no part `..`.
+pub fn is_branch(branch: &str) -> bool {
+    (1..=255).contains(&branch.len())
+        && branch.split('/').all(|p| {
+            !p.is_empty()
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+/// True for a folder of a repository: 1 to 200 bytes of parts of letters,
+/// digits, `.`, `_` and `-`, joined by `/`, with no part `.` or `..`.
+pub fn is_folder(path: &str) -> bool {
+    (1..=200).contains(&path.len())
+        && path.split('/').all(|p| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+/// The API base `base` with no `/` at its end, or the reason that it is
+/// refused: a URL of HTTPS with no user, query or fragment, whose host the
+/// policy of a pinned request allows.
+pub fn api_base(base: &str, test: bool) -> Result<String, String> {
+    let base = base.trim_end_matches('/');
+    let url = Url::parse(base).map_err(|e| format!("the API base {base:?}: {e}"))?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("the API base has a query or a fragment".into());
+    }
+    let path = url.path().trim_matches('/');
+    if !path.is_empty() && !is_folder(path) {
+        return Err(format!("the API base has the path {path:?}"));
+    }
+    let host = url.host_str().unwrap_or_default().to_string();
+    http_client::check(&url, Policy::Pinned { host: &host, test })?;
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The scenario name of a file `<stem>.json`, or `None`.
+pub fn stem(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_suffix(".json")
+        .filter(|s| is_scenario_name(s))
+}
+
+/// The name of the scenario of the file `<stem>.json` of the pull request
+/// `number`, `<stem>--pr-<number>`, or `None` above 63 bytes.
+pub fn pr_name(stem: &str, number: u64) -> Option<String> {
+    let name = format!("{stem}--pr-{number}");
+    is_scenario_name(&name).then_some(name)
+}
+
+/// Checks the signature `X-Hub-Signature-256`, `sha256=<hex>`, of the body
+/// `body` with the webhook secret `secret`.
+pub fn signature_ok(secret: &str, body: &[u8], header: Option<&str>) -> bool {
+    let Some(hex) = header.and_then(|h| h.strip_prefix("sha256=")) else {
+        return false;
+    };
+    if hex.len() != 64 {
+        return false;
+    }
+    let tag: Option<Vec<u8>> = (0..32)
+        .map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect();
+    let Some(tag) = tag else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    hmac::verify(&key, body, &tag).is_ok()
+}
+
+/// The text `text` cut to at most [`MAX_ERROR_BYTES`] bytes at a char
+/// boundary.
+fn cut(mut text: String) -> String {
+    if text.len() > MAX_ERROR_BYTES {
+        let mut end = MAX_ERROR_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+fn check_secret(what: &str, v: &str) -> Result<(), Problem> {
+    if v.len() > MAX_SECRET_BYTES || v.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "the {what} has at most {MAX_SECRET_BYTES} bytes and no control character"
+        )));
+    }
+    Ok(())
+}
+
+fn check_ca(pem: &str) -> Result<(), Problem> {
+    if pem.len() > MAX_CA_BYTES {
+        return Err(invalid(format!(
+            "the CA PEM has at most {MAX_CA_BYTES} bytes"
+        )));
+    }
+    let mut n = 0;
+    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        c.map_err(|e| invalid(format!("the CA PEM: {e}")))?;
+        n += 1;
+    }
+    if n == 0 {
+        return Err(invalid("the CA PEM has no certificate".into()));
+    }
+    Ok(())
+}
+
+/// The input of a source write from the body of a PUT, with the secrets
+/// sealed with the key of the server.
+fn source_input(
+    state: &State,
+    inv: &InventoryHandle,
+    slug: &str,
+    put: GithubSourcePut,
+) -> Result<GithubSourceInput, Problem> {
+    if !is_scenario_name(slug) {
+        return Err(invalid(format!(
+            "{slug:?} is not a slug: 1 to 63 lower-case letters, digits and '-'"
+        )));
+    }
+    if !is_repo(&put.repo) {
+        return Err(invalid(format!(
+            "{:?} is not a repository: <owner>/<name>",
+            put.repo
+        )));
+    }
+    let branch = put.branch.unwrap_or_else(|| "main".into());
+    if !is_branch(&branch) {
+        return Err(invalid(format!("{branch:?} is not a branch name")));
+    }
+    let folder = |v: Option<String>, default: &str| -> Result<String, Problem> {
+        let v = v.unwrap_or_else(|| default.into());
+        let v = v.trim_matches('/').to_string();
+        if is_folder(&v) {
+            Ok(v)
+        } else {
+            Err(invalid(format!("{v:?} is not a folder of a repository")))
+        }
+    };
+    let scenarios_path = folder(put.scenarios_path, "scenarios")?;
+    let suites_path = folder(put.suites_path, "suites")?;
+    let api_base = api_base(
+        put.api_base.as_deref().unwrap_or(GITHUB_API),
+        state.github.test,
+    )
+    .map_err(invalid)?;
+    let ca_pem = put.ca_pem.filter(|p| !p.trim().is_empty());
+    if let Some(p) = &ca_pem {
+        check_ca(p)?;
+    }
+    let poll_seconds = put.poll_seconds.unwrap_or(300);
+    if !(poll_seconds == 0 || (30..=86_400).contains(&poll_seconds)) {
+        return Err(invalid(format!(
+            "the poll interval {poll_seconds} is not 0 or 30 to 86400 seconds"
+        )));
+    }
+    let seal =
+        |what: &str, part: GithubSecret, v: Option<String>| -> Result<SecretChange, Problem> {
+            let Some(v) = v.filter(|v| !v.is_empty()) else {
+                return Ok(SecretChange::Keep);
+            };
+            check_secret(what, &v)?;
+            let key = inv.secret_key().ok_or_else(|| {
+                problem(
+                    409,
+                    "no_secret_key",
+                    "rsim-api has no RSIM_SECRET_KEY".into(),
+                )
+            })?;
+            let sealed = key
+                .seal_github(slug, part, &v)
+                .map_err(|e| problem(500, "internal", format!("the {what}: {e}")))?;
+            Ok(SecretChange::Set(sealed))
+        };
+    Ok(GithubSourceInput {
+        slug: slug.to_string(),
+        repo: put.repo,
+        branch,
+        scenarios_path,
+        suites_path,
+        include_prs: put.include_prs.unwrap_or(true),
+        api_base,
+        ca_pem,
+        poll_seconds,
+        token: seal("token", GithubSecret::Token, put.token)?,
+        webhook_secret: seal("webhook secret", GithubSecret::Webhook, put.webhook_secret)?,
+    })
+}
+
+fn no_content() -> Response {
+    Response {
+        status: 204,
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+}
+
+/// The route of the segments after `/v1/github-sources`.
+pub fn route_sources(
+    state: &State,
+    req: &Request,
+    rest: &[&str],
+    user: Option<&Principal>,
+) -> Result<Response, Problem> {
+    let inv = inventory(state)?;
+    let db = inv.db();
+    let actor = user.map_or(crate::inventory::ACTOR, |u| u.name.as_str());
+    match rest {
+        [] => {
+            allow(req, &["GET"])?;
+            let full = is_admin(user);
+            let list = inv.run(db.list_github_sources()).map_err(from_error)?;
+            Ok(json_out(&GithubSourcesOut {
+                sources: list.into_iter().map(|s| source_out(s, full)).collect(),
+            }))
+        }
+        [slug] => {
+            allow(req, &["PUT", "DELETE"])?;
+            let slug = decode(slug)?;
+            if req.method == "PUT" {
+                let put: GithubSourcePut = body(req)?;
+                let input = source_input(state, inv, &slug, put)?;
+                let created = inv
+                    .run(db.put_github_source(&input, actor))
+                    .map_err(from_error)?;
+                let s = inv
+                    .run(db.get_github_source(&slug))
+                    .map_err(from_error)?
+                    .ok_or_else(|| no_source(&slug))?;
+                let mut res = json_out(&source_out(s, true));
+                if created {
+                    res.status = 201;
+                }
+                Ok(res)
+            } else {
+                let rows = inv.run(db.github_scenarios(&slug)).map_err(from_error)?;
+                if !inv
+                    .run(db.delete_github_source(&slug, actor))
+                    .map_err(from_error)?
+                {
+                    return Err(no_source(&slug));
+                }
+                for r in rows {
+                    state.tools().forget_scenario(&r.name);
+                }
+                Ok(no_content())
+            }
+        }
+        [slug, "sync"] => {
+            allow(req, &["POST"])?;
+            let slug = decode(slug)?;
+            let s = sync(state, &slug)?;
+            Ok(json_out(&source_out(s, is_admin(user))))
+        }
+        _ => Err(problem(
+            404,
+            "not_found",
+            format!("{} is not a resource", req.path),
+        )),
+    }
+}
+
+fn unauthorized(detail: &str) -> Problem {
+    problem(401, "invalid_signature", detail.into())
+}
+
+/// The route `POST /v1/webhooks/github/{slug}`.
+pub fn route_webhook(state: &State, req: &Request, slug: &str) -> Result<Response, Problem> {
+    allow(req, &["POST"])?;
+    let inv = inventory(state)?;
+    let db = inv.db();
+    let slug = decode(slug)?;
+    let source = inv
+        .run(db.get_github_source(&slug))
+        .map_err(from_error)?
+        .ok_or_else(|| no_source(&slug))?;
+    let (_, sealed) = inv.run(db.github_secrets(&slug)).map_err(from_error)?;
+    let secret = match (sealed, inv.secret_key()) {
+        (Some(s), Some(key)) => key
+            .open_github(&slug, GithubSecret::Webhook, &s)
+            .map_err(|_| unauthorized("the webhook secret does not open"))?,
+        _ => return Err(unauthorized("the source has no webhook secret")),
+    };
+    let header = req.headers.get("x-hub-signature-256").map(String::as_str);
+    if !signature_ok(&secret, &req.body, header) {
+        return Err(unauthorized("the signature does not match"));
+    }
+    let event = req.headers.get("x-github-event").map(String::as_str);
+    let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let branch_ref = format!("refs/heads/{}", source.branch);
+    let queued = match event {
+        Some("push") => v["ref"].as_str() == Some(branch_ref.as_str()),
+        Some("pull_request") => {
+            source.include_prs
+                && v["action"]
+                    .as_str()
+                    .is_some_and(|a| PULL_ACTIONS.contains(&a))
+                && v["pull_request"]["base"]["ref"].as_str() == Some(source.branch.as_str())
+        }
+        _ => false,
+    };
+    if queued {
+        state.github.queue(&slug);
+    }
+    let mut res = json_out(&WebhookOut { queued });
+    res.status = if queued { 202 } else { 200 };
+    Ok(res)
+}
+
+/// A file of the repository: its path and its text, or the reason that
+/// it has no text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    pub path: String,
+    pub stem: String,
+    pub text: Result<String, String>,
+}
+
+/// The files of a folder of the branch at a commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Folder {
+    /// The files that the sync read, at most the limit.
+    pub files: Vec<Fetched>,
+    /// The stem of each `.json` file of the folder.
+    pub stems: Vec<String>,
+    /// True if the read of a file failed.
+    pub failed: bool,
+}
+
+/// The branch of a source at a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    pub sha: String,
+    pub etag: Option<String>,
+    /// `github:<login>`, or `github:<name>` of a commit with no login.
+    pub author: String,
+    /// `None` if the list failed.
+    pub scenarios: Option<Folder>,
+    pub suites: Option<Folder>,
+}
+
+/// An open pull request and its scenario files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pull {
+    pub number: u64,
+    pub url: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub author: String,
+    /// The scenario files of the pull request, or `None` if the sync did
+    /// not read them.
+    pub files: Option<Vec<Fetched>>,
+}
+
+/// The open pull requests of a source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pulls {
+    pub pulls: Vec<Pull>,
+    /// True if the list holds each open pull request.
+    pub complete: bool,
+}
+
+/// What a sync read from GitHub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    /// `None` if the branch has the ETag of the last sync.
+    pub branch: Option<Branch>,
+    /// `None` with no pull request sync, or if the list failed.
+    pub pulls: Option<Pulls>,
+    pub errors: Vec<String>,
+}
+
+/// The GitHub REST API of a source.
+struct Github<'a> {
+    base: &'a str,
+    host: String,
+    repo: &'a str,
+    token: Option<String>,
+    ca_pem: Option<&'a str>,
+    test: bool,
+}
+
+impl Github<'_> {
+    async fn get(
+        &self,
+        path_and_query: &str,
+        accept: &str,
+        etag: Option<&str>,
+        max: usize,
+    ) -> Result<http_client::Reply, String> {
+        let url = format!("{}/repos/{}/{path_and_query}", self.base, self.repo);
+        let auth = self.token.as_ref().map(|t| format!("Bearer {t}"));
+        let mut headers: Vec<(&str, &str)> =
+            vec![("accept", accept), ("x-github-api-version", "2022-11-28")];
+        if let Some(a) = &auth {
+            headers.push(("authorization", a));
+        }
+        if let Some(e) = etag {
+            headers.push(("if-none-match", e));
+        }
+        let trust = match self.ca_pem {
+            Some(p) => Trust::Pem(p),
+            None => Trust::Public,
+        };
+        http_client::send(&Call {
+            method: "GET",
+            url: &url,
+            headers: &headers,
+            body: None,
+            trust,
+            policy: Policy::Pinned {
+                host: &self.host,
+                test: self.test,
+            },
+            max_body: max,
+        })
+        .await
+        .map_err(|e| format!("GET {path_and_query}: {e}"))
+    }
+
+    async fn json(&self, path_and_query: &str) -> Result<Option<Value>, String> {
+        let r = self
+            .get(
+                path_and_query,
+                "application/vnd.github+json",
+                None,
+                MAX_LIST_BYTES,
+            )
+            .await?;
+        match r.status {
+            200 => serde_json::from_slice(&r.body)
+                .map(Some)
+                .map_err(|e| format!("GET {path_and_query}: {e}")),
+            404 => Ok(None),
+            s => Err(format!("GET {path_and_query}: HTTP {s}")),
+        }
+    }
+
+    /// The commit of the branch with its ETag and author, or `None` for
+    /// the ETag `etag`.
+    async fn get_branch_sha(
+        &self,
+        branch: &str,
+        etag: Option<&str>,
+    ) -> Result<Option<(String, Option<String>, String)>, String> {
+        let path = format!("commits/{branch}");
+        let r = self
+            .get(&path, "application/vnd.github+json", etag, MAX_LIST_BYTES)
+            .await?;
+        match r.status {
+            304 => Ok(None),
+            200 => {
+                let v: Value =
+                    serde_json::from_slice(&r.body).map_err(|e| format!("GET {path}: {e}"))?;
+                let sha = v["sha"]
+                    .as_str()
+                    .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| format!("GET {path}: no commit"))?
+                    .to_string();
+                let who = v["author"]["login"]
+                    .as_str()
+                    .or(v["commit"]["author"]["name"].as_str())
+                    .unwrap_or("unknown");
+                Ok(Some((
+                    sha,
+                    r.header("etag").map(str::to_string),
+                    format!("github:{who}"),
+                )))
+            }
+            s => Err(format!("GET {path}: HTTP {s}")),
+        }
+    }
+
+    /// The `.json` files of the folder `path` at the commit `sha`, in name
+    /// order. A folder that does not exist has no file.
+    async fn list_dir(&self, path: &str, sha: &str) -> Result<Vec<(String, u64)>, String> {
+        let Some(v) = self.json(&format!("contents/{path}?ref={sha}")).await? else {
+            return Ok(Vec::new());
+        };
+        let items = v
+            .as_array()
+            .ok_or_else(|| format!("{path} is not a folder"))?;
+        let mut out: Vec<(String, u64)> = items
+            .iter()
+            .filter(|i| i["type"].as_str() == Some("file"))
+            .filter_map(|i| Some((i["name"].as_str()?.to_string(), i["size"].as_u64()?)))
+            .filter(|(n, _)| n.ends_with(".json"))
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// The text of the file `path` at the commit `sha`.
+    async fn get_raw_file(&self, path: &str, sha: &str) -> Result<String, String> {
+        let p = format!("contents/{path}?ref={sha}");
+        let r = self
+            .get(&p, "application/vnd.github.raw+json", None, MAX_FILE_BYTES)
+            .await?;
+        if r.status != 200 {
+            return Err(format!("GET {p}: HTTP {}", r.status));
+        }
+        String::from_utf8(r.body).map_err(|_| format!("{path} is not UTF-8"))
+    }
+
+    async fn list_open_prs(&self, branch: &str) -> Result<(Vec<Value>, bool), String> {
+        let p = format!("pulls?state=open&base={branch}&per_page=100");
+        let v = self.json(&p).await?.unwrap_or(Value::Array(Vec::new()));
+        let list = v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| format!("GET {p}: not a list"))?;
+        let complete = list.len() < 100;
+        Ok((list, complete))
+    }
+
+    async fn list_pr_files(&self, number: u64) -> Result<Vec<Value>, String> {
+        let p = format!("pulls/{number}/files?per_page=100");
+        let v = self.json(&p).await?.unwrap_or(Value::Array(Vec::new()));
+        v.as_array()
+            .cloned()
+            .ok_or_else(|| format!("GET {p}: not a list"))
+    }
+
+    /// The files `names` of the folder `path`, each with its text or the
+    /// reason that it has none.
+    async fn read_folder(
+        &self,
+        path: &str,
+        sha: &str,
+        limit: usize,
+        errors: &mut Vec<String>,
+    ) -> Result<Folder, String> {
+        let list = self.list_dir(path, sha).await?;
+        let mut folder = Folder::default();
+        let mut read = 0;
+        for (name, size) in list {
+            let Some(stem) = stem(&name) else {
+                errors.push(format!("{path}/{name}: the name is not a scenario name"));
+                continue;
+            };
+            folder.stems.push(stem.to_string());
+            if read == limit {
+                continue;
+            }
+            read += 1;
+            let file_path = format!("{path}/{name}");
+            let text = if size > MAX_FILE_BYTES as u64 {
+                Err(format!(
+                    "the file has {size} bytes, more than {MAX_FILE_BYTES}"
+                ))
+            } else {
+                let t = self.get_raw_file(&file_path, sha).await;
+                folder.failed |= t.is_err();
+                t
+            };
+            folder.files.push(Fetched {
+                path: file_path,
+                stem: stem.to_string(),
+                text,
+            });
+        }
+        if folder.stems.len() > limit {
+            errors.push(format!(
+                "{path} has {} files; the sync reads the first {limit}",
+                folder.stems.len()
+            ));
+        }
+        Ok(folder)
+    }
+}
+
+/// Reads the branch of `source` with the token `token` and the open pull
+/// requests whose head commit is not the commit in `known`. In test mode
+/// the API base can be plain HTTP to a loopback host.
+pub async fn read_source(
+    source: &GithubSource,
+    token: Option<String>,
+    test: bool,
+    known: &BTreeMap<u64, String>,
+) -> Reading {
+    let host = Url::parse(&source.api_base)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let gh = Github {
+        base: source.api_base.trim_end_matches('/'),
+        host,
+        repo: &source.repo,
+        token,
+        ca_pem: source.ca_pem.as_deref(),
+        test,
+    };
+    read(&gh, source, known).await
+}
+
+/// The held snapshot of the twin `store`, loaded on the first call, or
+/// `None` for a server with no store.
+fn held(state: &State) -> Option<String> {
+    state.settings.store.as_ref()?;
+    state.tools().newest().ok()
+}
+
+async fn read(gh: &Github<'_>, source: &GithubSource, known: &BTreeMap<u64, String>) -> Reading {
+    let mut errors = Vec::new();
+    let branch = match gh
+        .get_branch_sha(&source.branch, source.etag.as_deref())
+        .await
+    {
+        Ok(None) => None,
+        Ok(Some((sha, etag, author))) => {
+            let folder = |r: Result<Folder, String>, errors: &mut Vec<String>| match r {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            };
+            let r = gh
+                .read_folder(
+                    &source.scenarios_path,
+                    &sha,
+                    MAX_SCENARIO_FILES,
+                    &mut errors,
+                )
+                .await;
+            let scenarios = folder(r, &mut errors);
+            let r = gh
+                .read_folder(&source.suites_path, &sha, MAX_SCENARIO_FILES, &mut errors)
+                .await;
+            let suites = folder(r, &mut errors);
+            Some(Branch {
+                sha,
+                etag,
+                author,
+                scenarios,
+                suites,
+            })
+        }
+        Err(e) => {
+            errors.push(e);
+            return Reading {
+                branch: None,
+                pulls: None,
+                errors,
+            };
+        }
+    };
+    let pulls = if source.include_prs {
+        match gh.list_open_prs(&source.branch).await {
+            Ok((list, complete)) => {
+                let mut pulls = Vec::new();
+                for p in &list {
+                    let (Some(number), Some(head_sha)) =
+                        (p["number"].as_u64(), p["head"]["sha"].as_str())
+                    else {
+                        continue;
+                    };
+                    pulls.push(Pull {
+                        number,
+                        url: p["html_url"].as_str().unwrap_or_default().to_string(),
+                        head_ref: p["head"]["ref"].as_str().unwrap_or_default().to_string(),
+                        head_sha: head_sha.to_string(),
+                        author: format!(
+                            "github:{}",
+                            p["user"]["login"].as_str().unwrap_or("unknown")
+                        ),
+                        files: None,
+                    });
+                }
+                pulls.sort_by_key(|p| std::cmp::Reverse(p.number));
+                for (i, p) in pulls.iter_mut().enumerate() {
+                    if i >= MAX_PULLS || known.get(&p.number) == Some(&p.head_sha) {
+                        continue;
+                    }
+                    match read_pull(gh, source, p).await {
+                        Ok(files) => p.files = Some(files),
+                        Err(e) => errors.push(format!("pull request {}: {e}", p.number)),
+                    }
+                }
+                if pulls.len() > MAX_PULLS {
+                    errors.push(format!(
+                        "{} open pull requests; the sync reads the newest {MAX_PULLS}",
+                        pulls.len()
+                    ));
+                }
+                Some(Pulls { pulls, complete })
+            }
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Reading {
+        branch,
+        pulls,
+        errors,
+    }
+}
+
+/// The scenario files that the pull request `p` adds or changes.
+async fn read_pull(
+    gh: &Github<'_>,
+    source: &GithubSource,
+    p: &Pull,
+) -> Result<Vec<Fetched>, String> {
+    let prefix = format!("{}/", source.scenarios_path);
+    let mut out = Vec::new();
+    for f in gh.list_pr_files(p.number).await? {
+        let (Some(path), Some(status)) = (f["filename"].as_str(), f["status"].as_str()) else {
+            continue;
+        };
+        let Some(name) = path.strip_prefix(&prefix).filter(|n| !n.contains('/')) else {
+            continue;
+        };
+        if status == "removed" || !name.ends_with(".json") {
+            continue;
+        }
+        let Some(stem) = stem(name) else {
+            return Err(format!("{path}: the name is not a scenario name"));
+        };
+        out.push(Fetched {
+            path: path.to_string(),
+            stem: stem.to_string(),
+            text: gh.get_raw_file(path, &p.head_sha).await,
+        });
+        if out.len() == MAX_SCENARIO_FILES {
+            break;
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// The portable scenario of the text of the file `<stem>.json`: a
+/// portable scenario, or the newest revision of a scenario file.
+pub fn parse_scenario(text: &str, stem: &str) -> Result<ScenarioSpec, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("the file: {e}"))?;
+    let spec = if v.get("rsim_scenario_spec").is_some() {
+        serde_json::from_value::<ScenarioSpec>(v).map_err(|e| format!("the file: {e}"))?
+    } else if v.get("rsim_scenario").is_some() {
+        let file: File = serde_json::from_value(v).map_err(|e| format!("the file: {e}"))?;
+        let file = file.imported(None).map_err(|e| e.detail)?;
+        file.to_spec(file.head())
+    } else {
+        return Err("the file has no rsim_scenario_spec and no rsim_scenario".into());
+    };
+    if spec.name != stem {
+        return Err(format!("the file holds the scenario {}", spec.name));
+    }
+    Ok(spec)
+}
+
+/// Refuses a scenario whose newest revision does not build on its base.
+fn build(state: &State, file: &File) -> Result<(), QueryError> {
+    let tools = state.tools();
+    let head = &file.revisions[file.head()];
+    let plan = Plan::of(file, head)?;
+    if plan.layers.is_empty() {
+        return tools.check(&head.base);
+    }
+    tools.build(&file.name, &head.base, &plan).map(|_| ())
+}
+
+fn write_of(file: &File, sync_error: Option<String>) -> Result<GithubScenarioWrite, QueryError> {
+    Ok(GithubScenarioWrite {
+        write: ScenarioWrite {
+            body: serde_json::to_value(file)
+                .map_err(|e| QueryError::new(ErrorCode::Internal, e.to_string()))?,
+            description: file.description.clone().unwrap_or_default(),
+            suites: file.suites.clone(),
+        },
+        sync_error: sync_error.map(cut),
+    })
+}
+
+/// The file of a row, or `None` for a body that is not a scenario file of
+/// that name.
+fn file_of(row: &ScenarioRow) -> Option<File> {
+    let f: File = serde_json::from_value(row.body.clone()).ok()?;
+    (f.check().is_ok() && f.name == row.name).then_some(f)
+}
+
+/// The scenario `name` after a sync with the portable scenario `spec` or
+/// with its error: a new revision on `base` for a change, and the error of
+/// the sync or of the build of the newest revision.
+fn synced_file(
+    old: Option<&File>,
+    name: &str,
+    spec: Result<ScenarioSpec, String>,
+    base: &str,
+    author: &str,
+    action: &str,
+    build: &dyn Fn(&File) -> Result<(), QueryError>,
+) -> Result<(File, Option<String>), QueryError> {
+    let fresh = || File::create(name, base, author);
+    let spec = match spec {
+        Ok(s) => s,
+        Err(e) => return Ok((old.cloned().map_or_else(fresh, Ok)?, Some(e))),
+    };
+    let result = match old {
+        Some(f) => {
+            let mut f = f.clone();
+            f.sync_spec(&spec, base, author, action).map(|_| f)
+        }
+        None => {
+            let mut s = spec.clone();
+            s.name = name.to_string();
+            File::from_spec(&s, base, author).map(|mut f| {
+                f.revisions[0].action = action.to_string();
+                f
+            })
+        }
+    };
+    match result {
+        Ok(f) => {
+            let error = build(&f).err().map(|e| e.detail);
+            Ok((f, error))
+        }
+        Err(e) => Ok((old.cloned().map_or_else(fresh, Ok)?, Some(e.detail))),
+    }
+}
+
+/// Writes the scenario of the file `f` with the source `meta`. An error
+/// that keeps the row from its write goes to `errors`.
+#[allow(clippy::too_many_arguments)]
+fn write_scenario(
+    state: &State,
+    inv: &InventoryHandle,
+    db: &Db,
+    meta: &GithubScenario,
+    f: &Fetched,
+    base: &str,
+    author: &str,
+    errors: &mut Vec<String>,
+) {
+    let action = format!("sync {}", &meta.source_sha[..meta.source_sha.len().min(7)]);
+    let spec = f.text.clone().and_then(|t| parse_scenario(&t, &f.stem));
+    let r = inv.run(db.sync_scenario(meta, author, |old| {
+        let old_file = old.as_ref().and_then(file_of);
+        let (file, error) = synced_file(
+            old_file.as_ref(),
+            &meta.name,
+            spec,
+            base,
+            author,
+            &action,
+            &|file| build(state, file),
+        )
+        .map_err(Failed)?;
+        Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
+    }));
+    match r {
+        Ok(()) => state.tools().forget_scenario(&meta.name),
+        Err(e) => errors.push(format!("{}: {}", f.path, e.0.detail)),
+    }
+}
+
+/// Syncs the source `slug` and gives its state after the sync. The errors
+/// of the files and of the reads are in `last_error` and in the
+/// `sync_error` of each scenario.
+pub fn sync(state: &State, slug: &str) -> Result<GithubSource, Problem> {
+    let inv = inventory(state)?;
+    let db = state
+        .github
+        .db
+        .as_deref()
+        .ok_or_else(|| problem(404, "no_inventory", "no inventory database".into()))?;
+    let _running = lock(&state.github.running);
+    let source = inv
+        .run(db.get_github_source(slug))
+        .map_err(from_error)?
+        .ok_or_else(|| no_source(slug))?;
+    let mut errors: Vec<String> = Vec::new();
+    let token = match (source.has_token, inv.secret_key()) {
+        (false, _) => None,
+        (true, Some(key)) => {
+            let (sealed, _) = inv.run(db.github_secrets(slug)).map_err(from_error)?;
+            match sealed.map(|s| key.open_github(slug, GithubSecret::Token, &s)) {
+                Some(Ok(t)) => Some(t),
+                Some(Err(e)) => {
+                    errors.push(format!("the token: {e}"));
+                    None
+                }
+                None => None,
+            }
+        }
+        (true, None) => {
+            errors.push("rsim-api has no RSIM_SECRET_KEY to open the token".into());
+            None
+        }
+    };
+    let rows = inv.run(db.github_scenarios(slug)).map_err(from_error)?;
+    // A pull request with a sync error is read again.
+    let mut known: BTreeMap<u64, String> = BTreeMap::new();
+    let mut failed: BTreeSet<u64> = BTreeSet::new();
+    for r in rows.iter().filter(|r| r.origin == "github_pr") {
+        let Some(n) = r.pr_number.and_then(|n| u64::try_from(n).ok()) else {
+            continue;
+        };
+        match (&r.source_sha, &r.sync_error) {
+            (Some(sha), None) => {
+                known.insert(n, sha.clone());
+            }
+            _ => {
+                failed.insert(n);
+            }
+        }
+    }
+    for n in failed {
+        known.remove(&n);
+    }
+    let reading = inv.run(read_source(&source, token, state.github.test, &known));
+    errors.extend(reading.errors.iter().cloned());
+    let held = held(state);
+    let complete = apply(
+        state,
+        inv,
+        db,
+        &source,
+        &rows,
+        &reading,
+        held.as_deref(),
+        &mut errors,
+    );
+    let branch = reading.branch.as_ref();
+    let record = GithubSync {
+        etag: branch.filter(|_| complete).and_then(|b| b.etag.clone()),
+        sha: branch.map(|b| b.sha.clone()),
+        error: (!errors.is_empty()).then(|| cut(errors.join("\n"))),
+    };
+    inv.run(db.record_github_sync(slug, &record))
+        .map_err(from_error)?;
+    inv.run(db.get_github_source(slug))
+        .map_err(from_error)?
+        .ok_or_else(|| no_source(slug))
+}
+
+/// Writes the scenarios and the suites of a reading and removes those
+/// whose files or pull requests are gone. True if the branch part is
+/// complete.
+#[allow(clippy::too_many_arguments)]
+fn apply(
+    state: &State,
+    inv: &InventoryHandle,
+    db: &Db,
+    source: &GithubSource,
+    rows: &[ScenarioRow],
+    reading: &Reading,
+    held: Option<&str>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let slug = source.slug.as_str();
+    let mut complete = true;
+    let forget = |names: Vec<String>| {
+        for n in names {
+            state.tools().forget_scenario(&n);
+        }
+    };
+    if let Some(b) = &reading.branch {
+        match (&b.scenarios, held) {
+            (Some(folder), Some(base)) => {
+                complete &= !folder.failed;
+                for f in &folder.files {
+                    let meta = GithubScenario {
+                        name: f.stem.clone(),
+                        origin: "github_branch".into(),
+                        source_slug: slug.to_string(),
+                        source_path: f.path.clone(),
+                        source_ref: source.branch.clone(),
+                        source_sha: b.sha.clone(),
+                        pr_number: None,
+                        pr_url: None,
+                    };
+                    write_scenario(state, inv, db, &meta, f, base, &b.author, errors);
+                }
+                match inv.run(db.delete_github_scenarios(slug, "github_branch", &folder.stems)) {
+                    Ok(gone) => forget(gone),
+                    Err(e) => {
+                        errors.push(e.to_string());
+                        complete = false;
+                    }
+                }
+            }
+            (Some(_), None) => {
+                errors.push("the server holds no snapshot for the scenarios".into());
+                complete = false;
+            }
+            (None, _) => complete = false,
+        }
+        match &b.suites {
+            Some(folder) => {
+                complete &= !folder.failed;
+                for f in &folder.files {
+                    let r = f.text.clone().and_then(|t| {
+                        let s = rsim_cli::suites::parse(&t, &f.path).map_err(|e| e.detail)?;
+                        if s.name != f.stem {
+                            return Err(format!("the file holds the suite {}", s.name));
+                        }
+                        serde_json::to_value(&s).map_err(|e| e.to_string())
+                    });
+                    let r = r.and_then(|body| {
+                        inv.run(db.sync_suite(&f.stem, &body, slug, &f.path, &b.sha, &b.author))
+                            .map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = r {
+                        errors.push(format!("{}: {e}", f.path));
+                    }
+                }
+                if let Err(e) = inv.run(db.delete_github_suites(slug, &folder.stems)) {
+                    errors.push(e.to_string());
+                    complete = false;
+                }
+            }
+            None => complete = false,
+        }
+    }
+    let keep_pr = |n: u64| -> Vec<String> {
+        rows.iter()
+            .filter(|r| r.origin == "github_pr" && r.pr_number == Some(n as i32))
+            .map(|r| r.name.clone())
+            .collect()
+    };
+    match (&reading.pulls, source.include_prs) {
+        (_, false) => match inv.run(db.delete_github_scenarios(slug, "github_pr", &[])) {
+            Ok(gone) => forget(gone),
+            Err(e) => errors.push(e.to_string()),
+        },
+        (None, true) => {}
+        (Some(pulls), true) => {
+            let mut keep: Vec<String> = Vec::new();
+            if !pulls.complete {
+                let open: BTreeSet<u64> = pulls.pulls.iter().map(|p| p.number).collect();
+                for r in rows.iter().filter(|r| r.origin == "github_pr") {
+                    if r.pr_number.is_none_or(|n| !open.contains(&(n as u64))) {
+                        keep.push(r.name.clone());
+                    }
+                }
+            }
+            for p in &pulls.pulls {
+                let Some(files) = &p.files else {
+                    keep.extend(keep_pr(p.number));
+                    continue;
+                };
+                for f in files {
+                    let Some(name) = pr_name(&f.stem, p.number) else {
+                        errors.push(format!(
+                            "pull request {}: {}: the scenario name is longer than 63 bytes",
+                            p.number, f.path
+                        ));
+                        continue;
+                    };
+                    let Some(base) = held else {
+                        keep.extend(keep_pr(p.number));
+                        break;
+                    };
+                    let meta = GithubScenario {
+                        name: name.clone(),
+                        origin: "github_pr".into(),
+                        source_slug: slug.to_string(),
+                        source_path: f.path.clone(),
+                        source_ref: p.head_ref.clone(),
+                        source_sha: p.head_sha.clone(),
+                        pr_number: i32::try_from(p.number).ok(),
+                        pr_url: Some(p.url.clone()).filter(|u| !u.is_empty()),
+                    };
+                    write_scenario(state, inv, db, &meta, f, base, &p.author, errors);
+                    keep.push(name);
+                }
+            }
+            match inv.run(db.delete_github_scenarios(slug, "github_pr", &keep)) {
+                Ok(gone) => forget(gone),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+    }
+    complete
+}
+
+/// Syncs each source whose webhook asked for a sync and each source whose
+/// poll interval has passed. Gives the slug and the result of each sync.
+pub fn run_due(state: &State) -> Vec<(String, Result<(), String>)> {
+    let Some(inv) = state.inventory.as_ref() else {
+        return Vec::new();
+    };
+    let mut slugs: BTreeSet<String> = std::mem::take(&mut *lock(&state.github.pending));
+    if let Some(db) = state.github.db.as_deref() {
+        match inv.run(db.due_github_sources()) {
+            Ok(due) => slugs.extend(due),
+            Err(e) => return vec![(String::new(), Err(e.to_string()))],
+        }
+    }
+    slugs
+        .into_iter()
+        .map(|slug| {
+            let r = sync(state, &slug).map(|_| ()).map_err(|p| p.detail);
+            (slug, r)
+        })
+        .collect()
+}
+
+/// Moves the scenario `name` of a Git source whose newest revision has a
+/// base older than the held snapshot onto the held snapshot. A layer
+/// conflict is the sync error of the scenario and a 409 `layer_conflict`.
+/// A scenario of another origin does not change.
+pub(crate) fn rebase_held(state: &State, name: &str) -> Result<(), Problem> {
+    if is_draft_name(name) || !is_scenario_name(name) {
+        return Ok(());
+    }
+    let (Some(inv), Some(db)) = (state.inventory.as_ref(), state.github.rebase_db.as_deref())
+    else {
+        return Ok(());
+    };
+    let row = inv.run(inv.db().get_scenario(name)).map_err(from_error)?;
+    let Some(row) = row.filter(|r| matches!(r.origin.as_str(), "github_branch" | "github_pr"))
+    else {
+        return Ok(());
+    };
+    let Some(held) = held(state) else {
+        return Ok(());
+    };
+    let Ok(held_second) = rsim_cli::scenarios::base_second(&held) else {
+        return Ok(());
+    };
+    let older = |f: &File| {
+        rsim_cli::scenarios::base_second(&f.revisions[f.head()].base).is_ok_and(|s| s < held_second)
+    };
+    if !file_of(&row).is_some_and(|f| older(&f)) {
+        return Ok(());
+    }
+    let meta = GithubScenario::of(&row);
+    let r = inv.run(db.sync_scenario(&meta, AUTHOR, |old| {
+        let Some(mut file) = old.as_ref().and_then(file_of).filter(|f| older(f)) else {
+            return Ok::<_, Failed>((None, Ok(())));
+        };
+        file.rebase(AUTHOR, &held, &[]).map_err(Failed)?;
+        match build(state, &file) {
+            Ok(()) => Ok((Some(write_of(&file, None).map_err(Failed)?), Ok(()))),
+            Err(e) if e.code == ErrorCode::LayerConflict => Ok((None, Err(e))),
+            Err(e) => Err(Failed(e)),
+        }
+    }));
+    match r {
+        Ok(Ok(())) => {
+            state.tools().forget_scenario(name);
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let detail = cut(e.detail.clone());
+            inv.run(db.set_scenario_sync_error(name, Some(&detail)))
+                .map_err(from_error)?;
+            Err(from_query_error(e))
+        }
+        Err(f) => Err(from_query_error(f.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sign(secret: &str, body: &[u8]) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let tag = hmac::sign(&key, body);
+        let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256={hex}")
+    }
+
+    #[test]
+    fn the_signature_is_the_hmac_sha256_of_the_raw_body() {
+        let body = br#"{"zen":"x"}"#;
+        let good = sign("s3cret", body);
+        assert!(signature_ok("s3cret", body, Some(&good)));
+        assert!(!signature_ok("other", body, Some(&good)));
+        assert!(!signature_ok("s3cret", b"{\"zen\": \"x\"}", Some(&good)));
+        assert!(!signature_ok("s3cret", body, None));
+        assert!(!signature_ok(
+            "s3cret",
+            body,
+            Some(&good.replace("sha256=", "sha1="))
+        ));
+        assert!(!signature_ok("s3cret", body, Some("sha256=zz")));
+        let upper = good.to_ascii_uppercase().replace("SHA256=", "sha256=");
+        assert!(signature_ok("s3cret", body, Some(&upper)));
+    }
+
+    #[test]
+    fn the_names_of_a_source_are_checked() {
+        assert!(is_repo("example/network"));
+        assert!(is_repo("example-org/net.work_1"));
+        for bad in ["example", "a/b/c", "/b", "a/", "a/..", "a b/c", "a/c?x"] {
+            assert!(!is_repo(bad), "{bad}");
+        }
+        assert!(is_branch("main"));
+        assert!(is_branch("release/2026.12"));
+        for bad in ["", "a//b", "../x", "a b", "a?b", "/main"] {
+            assert!(!is_branch(bad), "{bad}");
+        }
+        assert!(is_folder("scenarios"));
+        assert!(is_folder("net/scenarios"));
+        for bad in ["", "a/../b", "./a", "a b", "a?x", "a//b"] {
+            assert!(!is_folder(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_api_base_is_https_to_a_public_host_outside_test_mode() {
+        assert_eq!(
+            api_base("https://api.github.com/", false).unwrap(),
+            "https://api.github.com"
+        );
+        assert_eq!(
+            api_base("https://github.example.com/api/v3", false).unwrap(),
+            "https://github.example.com/api/v3"
+        );
+        for bad in [
+            "http://api.github.com",
+            "https://127.0.0.1",
+            "https://10.0.0.8/api/v3",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://localhost",
+            "https://api.github.com/?x=1",
+            "https://user@api.github.com",
+            "file:///etc/passwd",
+        ] {
+            assert!(api_base(bad, false).is_err(), "{bad}");
+        }
+        assert_eq!(
+            api_base("https://api.github.com/a/../b", false).unwrap(),
+            "https://api.github.com/b"
+        );
+        assert!(api_base("http://127.0.0.1:9000", true).is_ok());
+        assert!(api_base("http://192.0.2.10", true).is_err());
+        assert!(api_base("https://169.254.169.254", true).is_err());
+    }
+
+    #[test]
+    fn a_file_name_gives_a_scenario_name_and_a_pull_request_name() {
+        assert_eq!(stem("wan1.json"), Some("wan1"));
+        assert_eq!(stem("Wan1.json"), None);
+        assert_eq!(stem("wan1.yaml"), None);
+        assert_eq!(stem(".json"), None);
+        assert_eq!(pr_name("wan1", 42).as_deref(), Some("wan1--pr-42"));
+        let long = "a".repeat(55);
+        assert_eq!(pr_name(&long, 7).as_deref().map(str::len), Some(61));
+        assert_eq!(pr_name(&long, 1234), None);
+    }
+
+    const BASE: &str = "snapshot-2026-11-22-140512";
+    const LATER: &str = "snapshot-2026-11-23-140512";
+
+    fn spec_text(name: &str, layer: &str) -> String {
+        serde_json::json!({
+            "rsim_scenario_spec": 1,
+            "name": name,
+            "layers": [{"edits": [{"kind": "state", "text": layer}]}]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_scenario_file_is_a_portable_scenario_or_a_scenario_file() {
+        let spec = parse_scenario(&spec_text("wan1", "link-down r1:eth0"), "wan1").unwrap();
+        assert_eq!(spec.layers.len(), 1);
+        let e = parse_scenario(&spec_text("wan2", "link-down r1:eth0"), "wan1").unwrap_err();
+        assert_eq!(e, "the file holds the scenario wan2");
+        let file = File::from_spec(&spec, BASE, "ann").unwrap();
+        let text = serde_json::to_string(&file).unwrap();
+        assert_eq!(parse_scenario(&text, "wan1").unwrap(), spec);
+        assert!(parse_scenario("{}", "wan1").is_err());
+        assert!(parse_scenario("not json", "wan1").is_err());
+        let extra = r#"{"rsim_scenario_spec": 1, "name": "wan1", "layers": [], "x": 1}"#;
+        assert!(parse_scenario(extra, "wan1").is_err());
+    }
+
+    #[test]
+    fn a_sync_adds_a_revision_for_a_change_and_keeps_the_file_on_an_error() {
+        let ok = |_: &File| Ok(());
+        let spec = |layer: &str| parse_scenario(&spec_text("wan1", layer), "wan1");
+        let (f, e) = synced_file(
+            None,
+            "wan1",
+            spec("link-down r1:eth0"),
+            BASE,
+            "github:ann",
+            "sync 0123abc",
+            &ok,
+        )
+        .unwrap();
+        assert_eq!(e, None);
+        assert_eq!(f.revisions.len(), 1);
+        assert_eq!(f.revisions[0].action, "sync 0123abc");
+        assert_eq!(f.revisions[0].author, "github:ann");
+
+        let (same, e) = synced_file(
+            Some(&f),
+            "wan1",
+            spec("link-down r1:eth0"),
+            BASE,
+            "github:bob",
+            "sync 4567def",
+            &ok,
+        )
+        .unwrap();
+        assert_eq!((same.revisions.len(), e), (1, None));
+
+        let (next, _) = synced_file(
+            Some(&f),
+            "wan1",
+            spec("link-down r1:eth1"),
+            LATER,
+            "github:bob",
+            "sync 4567def",
+            &ok,
+        )
+        .unwrap();
+        assert_eq!(next.revisions.len(), 2);
+        assert_eq!(next.revisions[1].base, LATER);
+
+        // A parse error keeps the old file. A new file with an error is a
+        // scenario with no layer.
+        let (kept, e) = synced_file(
+            Some(&next),
+            "wan1",
+            Err("the file: x".into()),
+            LATER,
+            "github:bob",
+            "sync 89abcde",
+            &ok,
+        )
+        .unwrap();
+        assert_eq!(kept, next);
+        assert_eq!(e.as_deref(), Some("the file: x"));
+        let (empty, e) = synced_file(
+            None,
+            "wan9",
+            Err("the file: x".into()),
+            LATER,
+            "github:bob",
+            "sync 89abcde",
+            &ok,
+        )
+        .unwrap();
+        assert_eq!(empty.name, "wan9");
+        assert!(empty.revisions[0].layers.is_empty());
+        assert!(e.is_some());
+
+        // A layer that is not valid keeps the old file with the error.
+        let (kept, e) = synced_file(
+            Some(&next),
+            "wan1",
+            spec("drain-device r1"),
+            LATER,
+            "github:bob",
+            "sync 89abcde",
+            &ok,
+        )
+        .unwrap();
+        assert_eq!(kept, next);
+        assert!(e.unwrap().starts_with("layer 1"));
+
+        // A build error is the sync error of the new revision.
+        let conflict = |_: &File| {
+            Err(QueryError::new(
+                ErrorCode::LayerConflict,
+                "layer 1: conflict",
+            ))
+        };
+        let (f2, e) = synced_file(
+            Some(&next),
+            "wan1",
+            spec("link-down r1:eth2"),
+            LATER,
+            "github:bob",
+            "sync 89abcde",
+            &conflict,
+        )
+        .unwrap();
+        assert_eq!(f2.revisions.len(), 3);
+        assert_eq!(e.as_deref(), Some("layer 1: conflict"));
+    }
+
+    #[test]
+    fn an_error_is_cut_at_a_char_boundary() {
+        let long = "é".repeat(MAX_ERROR_BYTES);
+        let c = cut(long);
+        assert!(c.len() <= MAX_ERROR_BYTES);
+        assert!(c.chars().all(|ch| ch == 'é'));
+    }
+}
