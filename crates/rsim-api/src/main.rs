@@ -213,10 +213,7 @@ fn main() -> ExitCode {
             }
             state = state.with_inventory(handle);
         }
-        state = state.with_scenarios(scenarios.unwrap_or_else(|| {
-            eprintln!("rsim-api keeps the named scenarios in memory");
-            Scenarios::memory()
-        }));
+        state = state.with_scenarios(scenarios.unwrap_or_else(Scenarios::memory));
         if let Some(s) = suites {
             state = state.with_suites(s);
         }
