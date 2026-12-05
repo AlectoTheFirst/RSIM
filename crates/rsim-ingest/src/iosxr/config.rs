@@ -63,6 +63,15 @@ pub struct L2Transport {
     pub name: String,
     /// The VLAN of an `encapsulation dot1q <vlan>` line with no other word.
     pub dot1q: Option<u16>,
+    /// False only with an `encapsulation dot1q <vlan>` line that gives
+    /// `dot1q` or an `encapsulation untagged` line: frames with no tag can
+    /// match the sub-interface.
+    pub untagged: bool,
+    /// False only with an `encapsulation untagged` line: tagged frames can
+    /// match the sub-interface.
+    pub tagged: bool,
+    /// The line `shutdown`.
+    pub shutdown: bool,
     /// The masked key of the stanza.
     pub key: String,
     pub lines: Lines,
@@ -304,19 +313,33 @@ fn ipv4_prefix<'a, 'b>(w: &'a [&'b str]) -> Option<(String, &'a [&'b str])> {
 }
 
 fn l2transport(r: &R, s: &Stanza, name: &str) -> L2Transport {
-    let dot1q = s
+    let encap: Vec<Vec<&str>> = s
         .children()
         .iter()
-        .find_map(|c| match words(&c.key).as_slice() {
-            ["encapsulation", "dot1q", v] => Some(v.parse::<u16>().ok()),
-            ["encapsulation", ..] => Some(None),
-            _ => None,
-        })
-        .flatten()
-        .filter(|v| (1..=4094).contains(v));
+        .map(|c| words(&c.key))
+        .filter(|w| w.first() == Some(&"encapsulation"))
+        .collect();
+    let (dot1q, untagged, tagged) = match encap.as_slice() {
+        [w] => match w.as_slice() {
+            ["encapsulation", "dot1q", v] => match v.parse::<u16>() {
+                Ok(v) if (1..=4094).contains(&v) => (Some(v), false, true),
+                _ => (None, true, true),
+            },
+            ["encapsulation", "untagged"] => (None, true, false),
+            _ => (None, true, true),
+        },
+        _ => (None, true, true),
+    };
+    let shutdown = s
+        .children()
+        .iter()
+        .any(|c| words(&c.key).as_slice() == ["shutdown"]);
     L2Transport {
         name: name.to_string(),
         dot1q,
+        untagged,
+        tagged,
+        shutdown,
         key: r.table.report_key(&s.key),
         lines: lines_of(s),
     }

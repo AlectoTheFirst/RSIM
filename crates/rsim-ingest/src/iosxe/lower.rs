@@ -490,7 +490,10 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
             continue;
         }
         let lowered = active.iter().any(|p| p.i.name == i.name);
-        let l3 = i.dynamic_address.is_some() || !i.ipv6.is_empty() || !i.unhandled.is_empty();
+        let l3 = i.dynamic_address.is_some()
+            || !i.ipv6.is_empty()
+            || i.ipv6_enable.is_some()
+            || !i.unhandled.is_empty();
         if lowered || !l3 {
             continue;
         }

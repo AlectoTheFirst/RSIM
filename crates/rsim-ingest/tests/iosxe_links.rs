@@ -2234,3 +2234,21 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_glbp() {
         "{steps:#?}"
     );
 }
+
+#[test]
+fn an_ipv6_traffic_filter_makes_its_switch_port_unknown() {
+    let config = String::from_utf8(acc1_clean()).unwrap().replace(
+        "interface GigabitEthernet1/0/2\n switchport access vlan 10\n switchport mode access\n",
+        "interface GigabitEthernet1/0/2\n switchport access vlan 10\n switchport mode access\n ipv6 traffic-filter V6IN in\n",
+    );
+    let t = with_host(campus_with(config.as_bytes()));
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(says(&steps, "ipv6 traffic-filter"), "{steps:#?}");
+}

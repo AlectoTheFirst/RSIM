@@ -445,12 +445,13 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
     let mut out: Vec<Unlowered> = cfg
         .l2transport
         .iter()
+        .filter(|t| !t.shutdown)
         .map(|t| Unlowered {
             name: t.name.clone(),
             vlan: t.dot1q,
             routed: false,
-            tagged: true,
-            untagged: false,
+            tagged: t.tagged,
+            untagged: t.untagged,
             reason: format!("{} not lowered", t.key),
             lines: t.lines,
         })
@@ -1848,5 +1849,49 @@ fn routes(
     }
     for (p, r) in out {
         t.insert(p, r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route_tables::RouteTables;
+
+    #[test]
+    fn an_l2transport_sub_interface_takes_the_frames_of_its_encapsulation() {
+        let text = "interface Bundle-Ether20.100 l2transport
+ encapsulation dot1q 100
+!
+interface Bundle-Ether20.200 l2transport
+ encapsulation untagged
+!
+interface Bundle-Ether20.300 l2transport
+ encapsulation default
+!
+interface Bundle-Ether20.400 l2transport
+ encapsulation dot1q 400 second-dot1q 5
+!
+interface Bundle-Ether20.500 l2transport
+ shutdown
+ encapsulation untagged
+!
+";
+        let doc = crate::iosxr::read_text(text.as_bytes());
+        let table = crate::iosxr::table(&RouteTables::uniform(true, Default::default()));
+        let cfg = crate::iosxr::read(&doc, &table);
+        let got: Vec<(String, Option<u16>, bool, bool)> =
+            unlowered(&cfg, &state::State::default(), &[])
+                .into_iter()
+                .map(|u| (u.name, u.vlan, u.tagged, u.untagged))
+                .collect();
+        assert_eq!(
+            got,
+            [
+                ("Bundle-Ether20.100".into(), Some(100), true, false),
+                ("Bundle-Ether20.200".into(), None, false, true),
+                ("Bundle-Ether20.300".into(), None, true, true),
+                ("Bundle-Ether20.400".into(), None, true, true),
+            ]
+        );
     }
 }
