@@ -264,6 +264,7 @@ pub fn route(
             Ok(with_status(&out, 201, Some(location)))
         }
         ([name], "GET") => {
+            crate::github::rebase_held(state, name)?;
             let mut out = scenarios
                 .get(name, param("revision"))
                 .map_err(from_query_error)?;

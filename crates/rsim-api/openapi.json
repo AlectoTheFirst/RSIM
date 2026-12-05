@@ -2974,6 +2974,203 @@
         ],
         "type": "string"
       },
+      "GithubSourceOut": {
+        "description": "Git source",
+        "properties": {
+          "api_base": {
+            "description": "API base, for rsim.admin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "type": "string"
+          },
+          "ca_pem": {
+            "description": "CA certificates, PEM, for rsim.admin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "has_token": {
+            "description": "Token present, for rsim.admin",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "has_webhook_secret": {
+            "description": "Webhook secret present, for rsim.admin",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "include_prs": {
+            "description": "Pull request sync",
+            "type": "boolean"
+          },
+          "last_error": {
+            "description": "Error of the last sync, for rsim.admin",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_sha": {
+            "description": "Commit of the last sync",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_synced_at": {
+            "description": "Last sync, UTC",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "poll_seconds": {
+            "description": "Poll interval, for rsim.admin",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "Repository, owner/name",
+            "type": "string"
+          },
+          "scenarios_path": {
+            "description": "Scenario folder",
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "suites_path": {
+            "description": "Suite folder",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "repo",
+          "branch",
+          "scenarios_path",
+          "suites_path",
+          "include_prs"
+        ],
+        "title": "GithubSourceOut",
+        "type": "object"
+      },
+      "GithubSourcePut": {
+        "additionalProperties": false,
+        "description": "Git source body",
+        "properties": {
+          "api_base": {
+            "default": null,
+            "description": "API base",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ca_pem": {
+            "default": null,
+            "description": "CA certificates, PEM",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_prs": {
+            "default": null,
+            "description": "Pull request sync",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "poll_seconds": {
+            "default": null,
+            "description": "Poll interval, 0 or 30 to 86400",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "Repository, owner/name",
+            "type": "string"
+          },
+          "scenarios_path": {
+            "default": null,
+            "description": "Scenario folder",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suites_path": {
+            "default": null,
+            "description": "Suite folder",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "default": null,
+            "description": "Token; empty keeps the stored token",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhook_secret": {
+            "default": null,
+            "description": "Webhook secret; empty keeps the stored secret",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "title": "GithubSourcePut",
+        "type": "object"
+      },
+      "GithubSourcesOut": {
+        "description": "Git sources",
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/GithubSourceOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "title": "GithubSourcesOut",
+        "type": "object"
+      },
       "Group": {
         "additionalProperties": false,
         "description": "Device group",
@@ -9358,6 +9555,20 @@
         ],
         "type": "object"
       },
+      "WebhookOut": {
+        "description": "Webhook result",
+        "properties": {
+          "queued": {
+            "description": "Sync queued",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queued"
+        ],
+        "title": "WebhookOut",
+        "type": "object"
+      },
       "WrittenOut": {
         "description": "Write result",
         "properties": {
@@ -11300,6 +11511,218 @@
           }
         ],
         "summary": "Draft revert"
+      }
+    },
+    "/v1/github-sources": {
+      "get": {
+        "operationId": "listGithubSources",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubSourcesOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Git sources"
+      }
+    },
+    "/v1/github-sources/{slug}": {
+      "delete": {
+        "operationId": "deleteGithubSource",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Git source removal"
+      },
+      "put": {
+        "operationId": "putGithubSource",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GithubSourcePut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubSourceOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          }
+        ],
+        "summary": "Git source write"
+      }
+    },
+    "/v1/github-sources/{slug}/sync": {
+      "post": {
+        "operationId": "syncGithubSource",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GithubSourceOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "token": [
+              "rsim.admin"
+            ]
+          },
+          {
+            "session": [
+              "rsim.whatif.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.write"
+            ]
+          }
+        ],
+        "summary": "Git source sync"
       }
     },
     "/v1/inventory": {
@@ -15875,6 +16298,45 @@
           }
         ],
         "summary": "Topology"
+      }
+    },
+    "/v1/webhooks/github/{slug}": {
+      "post": {
+        "operationId": "githubWebhook",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [],
+        "summary": "GitHub webhook"
       }
     }
   }

@@ -492,6 +492,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/github-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Git sources */
+        get: operations["listGithubSources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/github-sources/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Git source write */
+        put: operations["putGithubSource"];
+        post?: never;
+        /** Git source removal */
+        delete: operations["deleteGithubSource"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/github-sources/{slug}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Git source sync */
+        post: operations["syncGithubSource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/inventory": {
         parameters: {
             query?: never;
@@ -1493,6 +1545,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/webhooks/github/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** GitHub webhook */
+        post: operations["githubWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2389,6 +2458,99 @@ export interface components {
          * @enum {string}
          */
         FragmentName: "unfragmented" | "first" | "later";
+        /**
+         * GithubSourceOut
+         * @description Git source
+         */
+        GithubSourceOut: {
+            /** @description API base, for rsim.admin */
+            api_base?: string | null;
+            branch: string;
+            /** @description CA certificates, PEM, for rsim.admin */
+            ca_pem?: string | null;
+            /** @description Token present, for rsim.admin */
+            has_token?: boolean | null;
+            /** @description Webhook secret present, for rsim.admin */
+            has_webhook_secret?: boolean | null;
+            /** @description Pull request sync */
+            include_prs: boolean;
+            /** @description Error of the last sync, for rsim.admin */
+            last_error?: string | null;
+            /** @description Commit of the last sync */
+            last_sha?: string | null;
+            /** @description Last sync, UTC */
+            last_synced_at?: string | null;
+            /**
+             * Format: int32
+             * @description Poll interval, for rsim.admin
+             */
+            poll_seconds?: number | null;
+            /** @description Repository, owner/name */
+            repo: string;
+            /** @description Scenario folder */
+            scenarios_path: string;
+            slug: string;
+            /** @description Suite folder */
+            suites_path: string;
+        };
+        /**
+         * GithubSourcePut
+         * @description Git source body
+         */
+        GithubSourcePut: {
+            /**
+             * @description API base
+             * @default null
+             */
+            api_base: string | null;
+            /** @default null */
+            branch: string | null;
+            /**
+             * @description CA certificates, PEM
+             * @default null
+             */
+            ca_pem: string | null;
+            /**
+             * @description Pull request sync
+             * @default null
+             */
+            include_prs: boolean | null;
+            /**
+             * Format: int32
+             * @description Poll interval, 0 or 30 to 86400
+             * @default null
+             */
+            poll_seconds: number | null;
+            /** @description Repository, owner/name */
+            repo: string;
+            /**
+             * @description Scenario folder
+             * @default null
+             */
+            scenarios_path: string | null;
+            /**
+             * @description Suite folder
+             * @default null
+             */
+            suites_path: string | null;
+            /**
+             * @description Token; empty keeps the stored token
+             * @default null
+             */
+            token: string | null;
+            /**
+             * @description Webhook secret; empty keeps the stored secret
+             * @default null
+             */
+            webhook_secret: string | null;
+        };
+        /**
+         * GithubSourcesOut
+         * @description Git sources
+         */
+        GithubSourcesOut: {
+            sources: components["schemas"]["GithubSourceOut"][];
+        };
         /**
          * Group
          * @description Device group
@@ -4348,6 +4510,14 @@ export interface components {
             vrf: string;
         };
         /**
+         * WebhookOut
+         * @description Webhook result
+         */
+        WebhookOut: {
+            /** @description Sync queued */
+            queued: boolean;
+        };
+        /**
          * WrittenOut
          * @description Write result
          */
@@ -5616,6 +5786,130 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGithubSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubSourcesOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putGithubSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GithubSourcePut"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubSourceOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteGithubSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    syncGithubSource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GithubSourceOut"];
                 };
             };
             /** @description Problem */
@@ -8124,6 +8418,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TopologyOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    githubWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookOut"];
                 };
             };
             /** @description Problem */

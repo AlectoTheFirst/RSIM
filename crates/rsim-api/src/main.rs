@@ -236,8 +236,32 @@ fn main() -> ExitCode {
         if let Some(s) = suites {
             state = state.with_suites(s);
         }
+        let state = Arc::new(state);
+        if inventory.is_some() {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
+                every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = every.tick() => {}
+                        _ = st.github().notified() => {}
+                    }
+                    let s = Arc::clone(&st);
+                    let done = tokio::task::spawn_blocking(move || rsim_api::github::run_due(&s));
+                    for (slug, r) in done.await.unwrap_or_default() {
+                        if let Err(e) = r {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "error: the sync of the Git source {slug}: {e}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
         tokio::select! {
-            r = rsim_api::server::serve(listener, Arc::new(state)) => r,
+            r = rsim_api::server::serve(listener, state) => r,
             _ = stop_signal() => {
                 eprintln!("rsim-api stops");
                 Ok(())

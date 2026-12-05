@@ -26,7 +26,7 @@ fn store_error(code: ErrorCode) -> impl Fn(Error) -> QueryError {
 }
 
 /// The error of a scenario write in the database.
-struct Failed(QueryError);
+pub(crate) struct Failed(pub(crate) QueryError);
 
 impl From<Error> for Failed {
     fn from(e: Error) -> Self {
