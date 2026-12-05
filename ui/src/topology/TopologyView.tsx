@@ -31,15 +31,21 @@ export interface TopologyProps {
   search: string;
   /** Opens the URL with a new search part. */
   navigate: (search: string) => void;
-  /** Opens the table `functions` for a device. */
-  onFunctions: (device: string) => void;
+  /** Opens the table `functions` for a device, omitted when not permitted. */
+  onFunctions?: (device: string) => void;
   /** Sets the entry point of the query, `<device>` or `<device>/<interface>`, and opens the Trace view. */
-  onEntryPoint: (ingress: string) => void;
+  onEntryPoint?: (ingress: string) => void;
   /** Active what-if overlay marks for downed links and edited devices. */
   whatIf?: TopologyOverlay | null;
   whatIfNamed?: boolean;
   onWhatIfNamed?: (title: string | null, edits: EditIn[]) => Promise<void>;
   onWhatIfDown?: (target: string) => void;
+  canExport?: boolean;
+  canReadSources?: boolean;
+  canReadInventory?: boolean;
+  canReadDevices?: boolean;
+  canReadGuests?: boolean;
+  canReadAttachments?: boolean;
 }
 
 interface Drawn {
@@ -82,10 +88,16 @@ async function guestsOfNode(twin: string, device: string): Promise<PathEndpoint[
 
 export function TopologyView(props: TopologyProps) {
   const { twin, qid } = props;
+  const canExport = props.canExport !== false;
+  const canReadSources = props.canReadSources !== false;
+  const canReadInventory = props.canReadInventory !== false;
+  const canReadDevices = props.canReadDevices !== false;
+  const canReadGuests = props.canReadGuests !== false;
+  const canReadAttachments = props.canReadAttachments !== false;
   const down = props.down ?? [];
   const scope = useMemo(() => scopeOf(props.search), [props.search]);
   const scopeKey = JSON.stringify(scope);
-  const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(undefined);
+  const [inventory, setInventory] = useState<{ name: string; site?: string | null }[] | null | undefined>(canReadInventory ? undefined : null);
   const [paths, setPaths] = useState<{ key: string; list: MapPath[]; text: string; overlay: Map<number, string[]> } | null>(null);
   const [shown, setShown] = useState<Shown | null>(null);
   const [layer, setLayer] = useState<Layer>("physical");
@@ -98,6 +110,10 @@ export function TopologyView(props: TopologyProps) {
   const drawKey = `${pathKey}\u0000${scopeKey}`;
 
   useEffect(() => {
+    if (!canReadInventory) {
+      setInventory(null);
+      return;
+    }
     let live = true;
     getInventory()
       .then((inv) => {
@@ -109,7 +125,7 @@ export function TopologyView(props: TopologyProps) {
     return () => {
       live = false;
     };
-  }, []);
+  }, [canReadInventory]);
 
   useEffect(() => {
     if (!twin || !qid) {
@@ -142,8 +158,11 @@ export function TopologyView(props: TopologyProps) {
     (async (): Promise<Shown> => {
       const r = await resolveScope(scope, api, inventory ?? null, pathList);
       if (r.state !== "draw") return r.state === "too-many" ? { state: "too-many", key: drawKey, count: r.count } : { state: "none", key: drawKey };
-      const [extras, vendors] = await Promise.all([scopeExtras(api, r.devices), vendorsOfDevices(twin, r.devices)]);
-      const guests = scope.kind === "device" && vendors.get(scope.device) === "pve" ? await guestsOfNode(twin, scope.device) : [];
+      const [extras, vendors] = await Promise.all([
+        canReadAttachments ? scopeExtras(api, r.devices) : Promise.resolve({ endpoints: new Map(), neighbours: [] }),
+        canReadDevices ? vendorsOfDevices(twin, r.devices) : Promise.resolve(new Map<string, string>()),
+      ]);
+      const guests = canReadGuests && scope.kind === "device" && vendors.get(scope.device) === "pve" ? await guestsOfNode(twin, scope.device) : [];
       const fromPaths = pathList ? pathGraphInput(pathList) : { pathEndpoints: [], pathHops: [], pathExits: [] };
       const pathEndpoints = [...fromPaths.pathEndpoints, ...guests];
       const graph = buildGraph({ topology: r.topology, ...extras, ...fromPaths, pathEndpoints });
@@ -221,45 +240,42 @@ export function TopologyView(props: TopologyProps) {
     </span>
   );
 
-  const exportMenu = drawn ? (
-    <MenuButton
-      kind="menu"
-      label="Export"
-      align="end"
-      button={
-        <span class="with-icon map-export">
-          Export
-          <Icon name="menu" />
-        </span>
-      }
-    >
-      {(close) =>
-        EXPORTS.map((x) => (
-          <button
-            type="button"
-            class="menu-item"
-            role="menuitem"
-            tabIndex={-1}
-            onClick={() => {
-              saveFile(topologyFileUrl(twin, exportParams(scope, drawn.devices, x.format)), `${twin}-topology.${x.ext}`);
-              close();
-            }}
-          >
-            {x.label}
-          </button>
-        ))
-      }
-    </MenuButton>
-  ) : null;
+  const exportMenu =
+    drawn && canExport ? (
+      <MenuButton
+        kind="menu"
+        label="Export"
+        align="end"
+        button={
+          <span class="with-icon map-export">
+            Export
+            <Icon name="menu" />
+          </span>
+        }
+      >
+        {(close) =>
+          EXPORTS.map((x) => (
+            <button
+              type="button"
+              class="menu-item"
+              role="menuitem"
+              tabIndex={-1}
+              onClick={() => {
+                saveFile(topologyFileUrl(twin, exportParams(scope, drawn.devices, x.format)), `${twin}-topology.${x.ext}`);
+                close();
+              }}
+            >
+              {x.label}
+            </button>
+          ))
+        }
+      </MenuButton>
+    ) : null;
 
   let body;
   if (!current) body = null;
   else if (current.state === "too-many") {
-    body = (
-      <div class="map-state">
-        {deviceField}
-      </div>
-    );
+    body = <div class="map-state">{deviceField}</div>;
   } else if (current.state === "none") {
     body = (
       <div class="map-state">
@@ -312,6 +328,9 @@ export function TopologyView(props: TopologyProps) {
         whatIfNamed={props.whatIfNamed}
         onWhatIfNamed={props.onWhatIfNamed}
         onWhatIfDown={props.onWhatIfDown}
+        canReadSources={canReadSources}
+        canReadDevices={canReadDevices}
+        canReadAttachments={canReadAttachments}
       />
     ) : null;
 

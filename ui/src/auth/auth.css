@@ -1,29 +1,134 @@
 /* The styles of the setup page, the sign-in page and the Tokens view. Each
    colour, font and size is a custom property of the theme. */
 
-/* The sign-in page and the setup page: one card on the page ground. */
+/* The sign-in page and the setup page: one elevated card on a patterned ground. */
 .auth-ground {
   min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: var(--margin);
-  background: var(--ground);
+  background-color: var(--ground);
+  background-image:
+    radial-gradient(65% 45% at 50% 0%, var(--auth-glow), transparent 70%),
+    radial-gradient(var(--auth-grid-dot) var(--hairline), transparent 0);
+  background-size:
+    100% 100%,
+    var(--auth-grid) var(--auth-grid);
 }
 
 .auth-card {
   width: var(--auth-card);
   max-width: 100%;
+  border-top: var(--selected-bar) solid var(--action);
+  box-shadow: var(--shadow-menu);
 }
 
 .auth-card > .card-body {
   display: flex;
   flex-direction: column;
-  gap: var(--button-pad);
+  gap: var(--auth-gap);
+  padding: var(--auth-pad);
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--card-pad);
+}
+
+.auth-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--auth-mark);
+  height: var(--auth-mark);
+  border-radius: var(--card-radius);
+  background: var(--action-tint);
+  color: var(--action-ink);
+  border: var(--hairline) solid var(--rule);
+}
+
+.auth-brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--hairline);
 }
 
 .auth-card h1 {
   margin: 0;
+}
+
+.auth-alert {
+  padding: var(--group-gap) var(--card-pad);
+  border-radius: var(--button-radius);
+  border: var(--hairline) solid var(--danger-line);
+  border-left: var(--selected-bar) solid var(--drop);
+  background: var(--drop-tint);
+  color: var(--drop);
+  font-family: var(--body-family);
+  font-size: var(--body-size);
+  line-height: var(--body-line);
+  overflow-wrap: anywhere;
+}
+
+.auth-sso-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+}
+
+.auth-sso-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--group-gap);
+  min-height: var(--auth-button);
+  padding: var(--button-gap) var(--card-pad);
+  border-radius: var(--button-radius);
+  border: var(--hairline) solid var(--control);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: var(--weight-control);
+  text-decoration: none;
+  box-shadow: var(--shadow-card);
+  transition:
+    background-color var(--motion),
+    border-color var(--motion),
+    box-shadow var(--motion);
+}
+
+.auth-sso-btn:hover {
+  background: var(--raise);
+  border-color: var(--action-ink);
+  box-shadow: var(--shadow-panel);
+}
+
+.auth-sso-btn:focus-visible {
+  outline: var(--focus-ring) solid var(--action-ink);
+  outline-offset: var(--focus-offset);
+}
+
+.auth-sso-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--group-gap);
+  min-width: 0;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--card-pad);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1 1 0;
+  height: var(--hairline);
+  background: var(--rule);
 }
 
 .auth-form {
@@ -34,6 +139,7 @@
 
 .auth-form input {
   width: 100%;
+  height: var(--auth-button);
 }
 
 /* A field: its name above the input, and the message of a refusal below it. */
@@ -56,8 +162,10 @@
   overflow-wrap: anywhere;
 }
 
-.auth-form button[type="submit"] {
+.auth-form button[type="submit"],
+.auth-submit {
   width: 100%;
+  height: var(--auth-button);
 }
 
 /* The Tokens view */
@@ -77,6 +185,19 @@
   width: var(--token-days);
 }
 
+.token-scope-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--group-gap);
+  width: 100%;
+}
+
+.token-scope-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--button-gap);
+}
+
 .token-form .scopes {
   display: flex;
   flex-wrap: wrap;
@@ -85,7 +206,8 @@
   align-items: center;
 }
 
-.token-form .scopes label {
+.token-form .scopes label,
+.token-check {
   display: inline-flex;
   align-items: center;
   gap: var(--mark-gap);
@@ -122,7 +244,7 @@
 .token-row {
   display: grid;
   grid-template-columns:
-    var(--token-name) var(--token-scopes) var(--token-time) var(--token-time) var(--token-time)
+    var(--token-name) var(--token-scopes) var(--token-tables) var(--token-time) var(--token-time) var(--token-time)
     var(--token-state) minmax(max-content, 1fr);
   align-items: center;
   width: max-content;

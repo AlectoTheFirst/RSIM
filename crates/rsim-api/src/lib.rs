@@ -7,9 +7,12 @@
 pub mod auth;
 pub mod handler;
 pub mod inventory;
+pub mod oidc;
 pub mod openapi;
 pub mod problem;
 pub mod qid;
+pub mod saml;
 pub mod scenarios;
 pub mod server;
+pub mod sso;
 pub mod ui;

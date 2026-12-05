@@ -52,7 +52,7 @@ function template(rows: readonly CoverageRow[]): string {
     .join(" ");
 }
 
-function Paths(props: { twin: string; device: string; onClose: () => void; onTables: () => void }) {
+function Paths(props: { twin: string; device: string; onClose: () => void; onTables?: () => void }) {
   const [st, setSt] = useState<PathsState>(() => ({ want: syncPages(null, null, PATHS_LIMIT), shown: null, problem: null }));
   const [current, setCurrent] = useState<number | null>(null);
   const want = st.want;
@@ -82,22 +82,26 @@ function Paths(props: { twin: string; device: string; onClose: () => void; onTab
       onClose={props.onClose}
       class="cov-panel"
       foot={
-        <>
-          {paged ? (
-            <>
-              <span class="muted cov-place">{problem ? null : asked ? pageWords(want, asked.rows.length, asked.total) : "loading"}</span>
-              <PageButtons
-                onPrevious={() => go(previousPage(want, PATHS_LIMIT))}
-                onNext={() => asked?.next_cursor && go(nextPage(want, asked.next_cursor, asked.rows.length))}
-                previous={want.back.length > 0}
-                next={!!asked?.next_cursor}
-              />
-            </>
-          ) : null}
-          <button type="button" onClick={props.onTables}>
-            Show in Tables
-          </button>
-        </>
+        paged || props.onTables ? (
+          <>
+            {paged ? (
+              <>
+                <span class="muted cov-place">{problem ? null : asked ? pageWords(want, asked.rows.length, asked.total) : "loading"}</span>
+                <PageButtons
+                  onPrevious={() => go(previousPage(want, PATHS_LIMIT))}
+                  onNext={() => asked?.next_cursor && go(nextPage(want, asked.next_cursor, asked.rows.length))}
+                  previous={want.back.length > 0}
+                  next={!!asked?.next_cursor}
+                />
+              </>
+            ) : null}
+            {props.onTables ? (
+              <button type="button" onClick={props.onTables}>
+                Show in Tables
+              </button>
+            ) : null}
+          </>
+        ) : undefined
       }
     >
       {problem ? (
@@ -150,8 +154,9 @@ function Paths(props: { twin: string; device: string; onClose: () => void; onTab
   );
 }
 
-export function CoverageView(props: { twin: string; row: RowHeight; search: string; navigate: (search: string) => void }) {
+export function CoverageView(props: { twin: string; row: RowHeight; search: string; navigate: (search: string) => void; canOpenTables?: boolean }) {
   const { twin, search, navigate } = props;
+  const canOpenTables = props.canOpenTables !== false;
   const st = readCoverage(search);
   const [pages, setPages] = useState<Pages>(() => syncPages(null, st.cursor, st.limit));
   // The answer and the problem, each with the key of the request that gave it.
@@ -248,7 +253,7 @@ export function CoverageView(props: { twin: string; row: RowHeight; search: stri
       <PanelLayout
         fill
         panel={
-          opened ? (
+          opened && canOpenTables ? (
             <Paths
               key={opened.device}
               twin={twin}
@@ -298,7 +303,7 @@ export function CoverageView(props: { twin: string; row: RowHeight; search: stri
                 headHeight={props.row}
                 current={selected}
                 onCurrent={setSelected}
-                onActivate={select}
+                onActivate={canOpenTables ? select : undefined}
                 resetKey={key}
                 head={
                   <div class="cov-row cov-head t-label" aria-hidden="true">

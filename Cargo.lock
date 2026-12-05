@@ -3162,12 +3162,15 @@ dependencies = [
 name = "rsim-api"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "boon",
  "bytes",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rcgen",
+ "ring",
  "rsim-cli",
  "rsim-collect",
  "rsim-contract",
@@ -3175,10 +3178,14 @@ dependencies = [
  "rsim-inventory",
  "rsim-mcp",
  "rsim-store",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]

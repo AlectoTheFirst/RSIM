@@ -55,6 +55,164 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/admin/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Group mappings */
+        get: operations["listGroupMappings"];
+        put?: never;
+        /** New group mapping */
+        post: operations["createGroupMapping"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/groups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put group mapping */
+        put: operations["putGroupMapping"];
+        post?: never;
+        /** Delete group mapping */
+        delete: operations["deleteGroupMapping"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Authentication settings */
+        get: operations["getAuthSettings"];
+        /** Put authentication settings */
+        put: operations["putAuthSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/sso/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** SSO providers */
+        get: operations["listSsoProviders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/sso/providers/{slug}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put SSO provider */
+        put: operations["putSsoProvider"];
+        post?: never;
+        /** Delete SSO provider */
+        delete: operations["deleteSsoProvider"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/tiers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Access tiers */
+        get: operations["listTiers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/tiers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put access tier */
+        put: operations["putTier"];
+        post?: never;
+        /** Delete access tier */
+        delete: operations["deleteTier"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** All API tokens */
+        get: operations["listAllTokens"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke any API token */
+        delete: operations["revokeAnyToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/admin/users": {
         parameters: {
             query?: never;
@@ -1164,10 +1322,43 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
+         * AccessTier
+         * @description Access tier
+         */
+        AccessTier: {
+            allowed_tables?: string[] | null;
+            built_in: boolean;
+            created_at: string;
+            default_own_tokens: boolean;
+            name: string;
+            scopes: string[];
+        };
+        /**
          * @description Change kind
          * @enum {string}
          */
         Action: "create" | "update" | "delete";
+        /** @description API token with owner metadata for admin views. */
+        AdminTokenInfo: {
+            allowed_tables?: string[] | null;
+            auth_source: components["schemas"]["AuthSource"];
+            created_at: string;
+            expires_at?: string | null;
+            /** Format: int64 */
+            id: number;
+            last_used_at?: string | null;
+            name: string;
+            revoked: boolean;
+            scopes: string[];
+            user: string;
+        };
+        /**
+         * AdminTokensOut
+         * @description Admin API tokens
+         */
+        AdminTokensOut: {
+            tokens: components["schemas"]["AdminTokenInfo"][];
+        };
         AlternativeJson: {
             choice: string;
             /** Format: uint32 */
@@ -1298,6 +1489,17 @@ export interface components {
             /** Format: int64 */
             next_before?: number | null;
         };
+        /**
+         * AuthSettings
+         * @description Authentication settings
+         */
+        AuthSettings: {
+            local_enabled: boolean;
+            /** Format: uint32 */
+            sso_token_max_days: number;
+        };
+        /** @description Identity source of a user account. */
+        AuthSource: "local" | "oidc" | "saml";
         /** @description Base hash of a section replacement */
         BaseHash: {
             /** @description Hash of the section in the new base snapshot */
@@ -1930,6 +2132,40 @@ export interface components {
             vendor: string;
         };
         /**
+         * GroupMapping
+         * @description Group mapping from an IdP group to an access tier.
+         */
+        GroupMapping: {
+            created_at: string;
+            enabled: boolean;
+            external_group: string;
+            /** Format: int64 */
+            id: number;
+            manage_own_api_keys: boolean;
+            provider: string;
+            tier: string;
+        };
+        /**
+         * GroupMappingIn
+         * @description Group mapping body
+         */
+        GroupMappingIn: {
+            /** @default true */
+            enabled: boolean;
+            external_group: string;
+            /** @default false */
+            manage_own_api_keys: boolean;
+            provider: string;
+            tier: string;
+        };
+        /**
+         * GroupMappingsOut
+         * @description Group mappings
+         */
+        GroupMappingsOut: {
+            mappings: components["schemas"]["GroupMapping"][];
+        };
+        /**
          * GroupsOut
          * @description Device groups
          */
@@ -2103,9 +2339,17 @@ export interface components {
          * @description Current user
          */
         MeOut: {
+            auth_source: components["schemas"]["AuthSource"];
             name: string;
-            role: components["schemas"]["Role"];
             scopes: string[];
+            /**
+             * Format: uint32
+             * @description Maximum API token lifetime in days for federated users
+             */
+            sso_token_max_days?: number | null;
+            /** @description Permitted table names, or null for all tables */
+            tables?: string[] | null;
+            tiers: string[];
             /** @description Sign-in method */
             via: string;
         };
@@ -2582,8 +2826,6 @@ export interface components {
             /** @description Twin */
             twin: string;
         };
-        /** @description Role */
-        Role: "viewer" | "operator" | "admin";
         /**
          * Route
          * @description Route
@@ -2964,10 +3206,14 @@ export interface components {
          * @description Setup state
          */
         SetupOut: {
+            /** @description Local password sign-in enabled */
+            local_enabled: boolean;
             /** @description Setup open */
             open: boolean;
-            /** @description Sign-in */
+            /** @description Sign-in enabled */
             sign_in: boolean;
+            /** @description Enabled SSO providers */
+            sso_providers: components["schemas"]["SsoProviderPublic"][];
         };
         /**
          * SignInIn
@@ -3020,6 +3266,94 @@ export interface components {
         SshAlgorithms: "modern" | "legacy";
         /** @description SSH command mode */
         SshMode: "exec" | "shell" | "connection";
+        /** @description Protocol of an SSO identity provider. */
+        SsoProtocol: "oidc" | "saml";
+        /**
+         * SsoProvider
+         * @description SSO provider configuration (admin view, without secret plaintext).
+         */
+        SsoProvider: {
+            ca_file?: string | null;
+            client_id?: string | null;
+            created_at: string;
+            display_name: string;
+            enabled: boolean;
+            group_attribute: string;
+            group_claim: string;
+            has_secret: boolean;
+            idp_certificates: string[];
+            idp_entity_id?: string | null;
+            idp_sso_url?: string | null;
+            issuer_url?: string | null;
+            oidc_scopes: string;
+            protocol: components["schemas"]["SsoProtocol"];
+            /** Format: int64 */
+            secret_revision: number;
+            slug: string;
+            sp_entity_id?: string | null;
+            username_attribute: string;
+            username_claim: string;
+            want_assertions_signed: boolean;
+        };
+        /** @description Public SSO provider entry for the sign-in screen. */
+        SsoProviderPublic: {
+            display_name: string;
+            protocol: components["schemas"]["SsoProtocol"];
+            slug: string;
+        };
+        /**
+         * SsoProviderPut
+         * @description SSO provider body
+         */
+        SsoProviderPut: {
+            /** @default null */
+            ca_file: string | null;
+            /**
+             * @description Clear the stored client secret
+             * @default false
+             */
+            clear_secret: boolean;
+            /** @default null */
+            client_id: string | null;
+            /**
+             * @description OIDC client secret
+             * @default null
+             */
+            client_secret: string | null;
+            display_name: string;
+            /** @default false */
+            enabled: boolean;
+            /** @default null */
+            group_attribute: string | null;
+            /** @default null */
+            group_claim: string | null;
+            /** @default [] */
+            idp_certificates: string[];
+            /** @default null */
+            idp_entity_id: string | null;
+            /** @default null */
+            idp_sso_url: string | null;
+            /** @default null */
+            issuer_url: string | null;
+            /** @default null */
+            oidc_scopes: string | null;
+            protocol: components["schemas"]["SsoProtocol"];
+            /** @default null */
+            sp_entity_id: string | null;
+            /** @default null */
+            username_attribute: string | null;
+            /** @default null */
+            username_claim: string | null;
+            /** @default null */
+            want_assertions_signed: boolean | null;
+        };
+        /**
+         * SsoProvidersOut
+         * @description SSO providers
+         */
+        SsoProvidersOut: {
+            providers: components["schemas"]["SsoProvider"][];
+        };
         /** @description Brief trace step */
         StepLineJson: {
             device?: string | null;
@@ -3328,6 +3662,24 @@ export interface components {
          * @enum {string}
          */
         TcpFlag: "fin" | "syn" | "rst" | "psh" | "ack" | "urg" | "ece" | "cwr";
+        /**
+         * TierIn
+         * @description Access tier body
+         */
+        TierIn: {
+            /** @default null */
+            allowed_tables: string[] | null;
+            /** @default false */
+            default_own_tokens: boolean;
+            scopes: string[];
+        };
+        /**
+         * TiersOut
+         * @description Access tiers
+         */
+        TiersOut: {
+            tiers: components["schemas"]["AccessTier"][];
+        };
         /** @description TLS trust */
         TlsTrust: "pin" | "ca" | "public" | "none";
         /**
@@ -3335,6 +3687,11 @@ export interface components {
          * @description New API token body
          */
         TokenIn: {
+            /**
+             * @description Optional table allowlist
+             * @default null
+             */
+            allowed_tables: string[] | null;
             /**
              * Format: uint32
              * @description Days to expiry
@@ -3346,6 +3703,7 @@ export interface components {
         };
         /** @description API token */
         TokenInfo: {
+            allowed_tables?: string[] | null;
             created_at: string;
             expires_at?: string | null;
             /** Format: int64 */
@@ -3535,10 +3893,14 @@ export interface components {
          * @description User
          */
         User: {
+            auth_source: components["schemas"]["AuthSource"];
             created_at: string;
             disabled: boolean;
+            manage_own_api_keys: boolean;
             name: string;
-            role: components["schemas"]["Role"];
+            provider?: string | null;
+            tier?: string | null;
+            tiers: string[];
         };
         /**
          * UserIn
@@ -3548,11 +3910,20 @@ export interface components {
             /** @default false */
             disabled: boolean;
             /**
+             * @description Permit the user to create and revoke own API tokens
+             * @default null
+             */
+            manage_own_api_keys: boolean | null;
+            /**
              * @description Password
              * @default null
              */
             password: string | null;
-            role: components["schemas"]["Role"];
+            /**
+             * @description Access tier name for a local user
+             * @default null
+             */
+            tier: string | null;
         };
         /**
          * UsersOut
@@ -3685,6 +4056,438 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["AuthEventPage"];
                 };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listGroupMappings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupMappingsOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    createGroupMapping: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupMappingIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupMapping"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putGroupMapping: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupMappingIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GroupMapping"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteGroupMapping: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    getAuthSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettings"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putAuthSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthSettings"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSettings"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listSsoProviders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoProvidersOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putSsoProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SsoProviderPut"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SsoProvider"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteSsoProvider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listTiers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TiersOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putTier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TierIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessTier"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteTier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    listAllTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTokensOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    revokeAnyToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Problem */
             default: {

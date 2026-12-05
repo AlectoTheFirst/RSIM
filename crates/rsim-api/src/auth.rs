@@ -1,8 +1,8 @@
-//! The sign-in of the API: the gate of each route, the session cookie, the
-//! API tokens, the one-time setup of the first admin, the routes
-//! `/v1/auth` and `/v1/admin`, the limit of the request rate and the client
-//! address. The users, the sessions and the tokens are in the inventory
-//! database; with no database the server has no sign-in.
+//! Sign-in, route authorization gates, session cookies, API tokens, one-time
+//! admin setup, `/v1/auth` and `/v1/admin` routes, rate limiting and client
+//! address extraction. Users, tiers, SSO providers, group mappings, sessions
+//! and tokens live in the inventory database; with no database the server has
+//! no sign-in.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -10,10 +10,16 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use rsim_contract::schema;
+use rsim_contract::table::TABLES;
 use rsim_inventory::{
-    Attempt, AuthEventPage, Principal, Role, SCOPE_ADMIN, SCOPE_INVENTORY_WRITE, SCOPE_READ,
-    SCOPE_SCENARIO_WRITE, SESSION_MAX_SECONDS, TOKEN_PREFIX, TokenInfo, User, Via, hash_password,
-    new_secret, secret_hash, verify_nothing, verify_password,
+    AccessTier, AdminTokenInfo, Attempt, AuthEventPage, AuthSettings, AuthSource, CreateTokenInput,
+    GroupMapping, GroupMappingInput, Principal, PutTierInput, PutUserInput, SCOPE_ADMIN,
+    SCOPE_INVENTORY_COLLECT, SCOPE_INVENTORY_READ, SCOPE_INVENTORY_WRITE, SCOPE_MCP,
+    SCOPE_TOKENS_OWN, SCOPE_TWIN_CLAIMS, SCOPE_TWIN_COVERAGE, SCOPE_TWIN_EXPORT, SCOPE_TWIN_QUERY,
+    SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES, SCOPE_TWIN_TOPOLOGY, SCOPE_WHATIF_READ,
+    SCOPE_WHATIF_WRITE, SESSION_MAX_SECONDS, SsoProtocol, SsoProvider, SsoProviderInput,
+    SsoProviderPublic, TOKEN_PREFIX, TokenInfo, User, Via, hash_password, new_secret, secret_hash,
+    verify_nothing, verify_password,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -41,8 +47,8 @@ pub enum Gate {
     Open,
     /// A signed-in user, whatever the scopes.
     SignedIn,
-    /// A signed-in user from a browser session, not an API token.
-    Session,
+    /// A signed-in user from a browser session with a required scope.
+    SessionScope(&'static str),
     /// A user with the scope.
     Scope(&'static str),
 }
@@ -54,15 +60,44 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
     match segs {
         [] | ["index.html"] | ["assets", _] | ["fonts", _] => Gate::Open,
         ["healthz"] | ["readyz"] => Gate::Open,
-        ["v1", "auth", "login"] | ["v1", "auth", "setup"] => Gate::Open,
+        ["v1", "auth", "login"] | ["v1", "auth", "setup"] | ["v1", "auth", "sso", ..] => Gate::Open,
         ["v1", "auth", "logout"] | ["v1", "auth", "me"] => Gate::SignedIn,
-        ["v1", "auth", "tokens", ..] => Gate::Session,
+        ["v1", "auth", "tokens", ..] => Gate::SessionScope(SCOPE_TOKENS_OWN),
         ["v1", "admin", ..] => Gate::Scope(SCOPE_ADMIN),
-        ["v1", "inventory", ..] if method == "PUT" || method == "DELETE" || method == "POST" => {
+        ["mcp"] => Gate::Scope(SCOPE_MCP),
+        ["v1", "inventory", "devices", _, "collect"]
+        | ["v1", "inventory", "groups", _, "collect"]
+            if method == "POST" =>
+        {
+            Gate::Scope(SCOPE_INVENTORY_COLLECT)
+        }
+        ["v1", "inventory", ..] if matches!(method.as_str(), "PUT" | "DELETE" | "POST") => {
             Gate::Scope(SCOPE_INVENTORY_WRITE)
         }
-        ["v1", "scenarios", ..] if method != "GET" => Gate::Scope(SCOPE_SCENARIO_WRITE),
-        _ => Gate::Scope(SCOPE_READ),
+        ["v1", "inventory", ..] => Gate::Scope(SCOPE_INVENTORY_READ),
+        ["v1", "scenarios", ..] if method != "GET" => Gate::Scope(SCOPE_WHATIF_WRITE),
+        ["v1", "scenarios", ..] => Gate::Scope(SCOPE_WHATIF_READ),
+        ["v1"] | ["v1", "openapi.json"] | ["v1", "twins"] | ["v1", "twins", _] => Gate::SignedIn,
+        ["v1", "tables"] => Gate::Scope(SCOPE_TWIN_TABLES),
+        ["v1", "claims"] | ["v1", "suites"] => Gate::Scope(SCOPE_TWIN_CLAIMS),
+        ["v1", "twins", _, "topology"] | ["v1", "twins", _, "queries", _, "topology"] => {
+            Gate::Scope(SCOPE_TWIN_TOPOLOGY)
+        }
+        ["v1", "twins", _, "tables", _, "export"] => Gate::Scope(SCOPE_TWIN_EXPORT),
+        ["v1", "twins", _, "tables", ..] | ["v1", "twins", _, "search"] => {
+            Gate::Scope(SCOPE_TWIN_TABLES)
+        }
+        ["v1", "twins", _, "sources"] => Gate::Scope(SCOPE_TWIN_SOURCES),
+        ["v1", "twins", _, "coverage"] => Gate::Scope(SCOPE_TWIN_COVERAGE),
+        ["v1", "twins", _, "claims", ..]
+        | ["v1", "twins", _, "suites", ..]
+        | ["v1", "twins", _, "queries", _, "claims", _] => Gate::Scope(SCOPE_TWIN_CLAIMS),
+        ["v1", "twins", _, "impact"]
+        | ["v1", "twins", _, "blast-radius"]
+        | ["v1", "twins", _, "sweep"] => Gate::Scope(SCOPE_WHATIF_READ),
+        ["v1", "twins", _, "batch"] => Gate::SignedIn,
+        ["v1", "twins", _, "queries", ..] => Gate::Scope(SCOPE_TWIN_QUERY),
+        _ => Gate::Scope(SCOPE_TWIN_QUERY),
     }
 }
 
@@ -86,8 +121,6 @@ pub struct Rate {
 }
 
 impl Rate {
-    /// Takes one request of a key. Gives the seconds to wait when the
-    /// bucket is empty.
     fn take(&self, key: &str) -> Option<u64> {
         let now = Instant::now();
         let mut m = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
@@ -168,15 +201,11 @@ fn trusted(state: &State, ip: IpAddr) -> bool {
         .any(|p| p.contains(ip))
 }
 
-/// True if the connection comes from a trusted proxy.
 fn via_proxy(state: &State, req: &Request) -> bool {
     req.peer.is_some_and(|p| trusted(state, p))
 }
 
-/// The address of the client: for a connection from a trusted proxy, the
-/// last address of `X-Forwarded-For` that is not a trusted proxy, else the
-/// address of the connection. An IPv6 client is its /64, the network that
-/// one client holds.
+/// The address of the client.
 pub fn client_addr(state: &State, req: &Request) -> String {
     match client_ip(state, req) {
         Some(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_none() => {
@@ -207,8 +236,7 @@ fn client_ip(state: &State, req: &Request) -> Option<IpAddr> {
     Some(peer)
 }
 
-/// True for a request that reached the server over HTTPS: through a
-/// trusted proxy that sets `X-Forwarded-Proto: https`.
+/// True for a request that reached the server over HTTPS via a trusted proxy.
 pub fn https(state: &State, req: &Request) -> bool {
     via_proxy(state, req)
         && req
@@ -225,7 +253,6 @@ fn cookie_name(state: &State, req: &Request) -> &'static str {
     }
 }
 
-/// The value of the session cookie of the scheme of the request.
 fn session_cookie<'a>(state: &State, req: &'a Request) -> Option<&'a str> {
     let name = cookie_name(state, req);
     req.headers.get("cookie")?.split(';').find_map(|c| {
@@ -234,7 +261,12 @@ fn session_cookie<'a>(state: &State, req: &'a Request) -> Option<&'a str> {
     })
 }
 
-fn set_cookie(state: &State, req: &Request, value: &str, max_age: u64) -> (String, String) {
+pub(crate) fn set_cookie(
+    state: &State,
+    req: &Request,
+    value: &str,
+    max_age: u64,
+) -> (String, String) {
     let secure = if https(state, req) { "; Secure" } else { "" };
     (
         "set-cookie".into(),
@@ -245,7 +277,6 @@ fn set_cookie(state: &State, req: &Request, value: &str, max_age: u64) -> (Strin
     )
 }
 
-/// The credentials that a request presents.
 enum Presented<'a> {
     None,
     Bearer(&'a str),
@@ -271,9 +302,7 @@ fn unauthorized(detail: &str) -> Problem {
     problem(401, "unauthorized", detail.to_string())
 }
 
-/// The user of a request and its check against the gate of the route.
-/// `Ok(None)` for an open route with no credentials. With no inventory
-/// database, the server has no sign-in, and each request passes.
+/// Authenticates and authorizes a request against the route gate.
 pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Principal>, Response> {
     let Some(inv) = &state.inventory else {
         return Ok(None);
@@ -321,7 +350,8 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
             return Err(r);
         }
     }
-    if let Some(u) = &user
+    if g != Gate::Open
+        && let Some(u) = &user
         && u.via == Via::Session
         && !matches!(req.method.as_str(), "GET" | "HEAD")
         && !req.headers.contains_key("origin")
@@ -337,40 +367,68 @@ pub fn check(state: &State, req: &Request, segs: &[&str]) -> Result<Option<Princ
             return Err(unauthorized("sign in, or give an API token").response());
         }
         (Gate::SignedIn, Some(_)) => true,
-        (Gate::Session, Some(u)) => u.via == Via::Session,
+        (Gate::SessionScope(s), Some(u)) => u.via == Via::Session && u.has(s),
         (Gate::Scope(s), Some(u)) => u.has(s),
     };
     if !ok {
-        let u = user.as_ref().map(|u| u.name.as_str());
-        let detail = match g {
-            Gate::Session => "this route needs a browser session, not an API token".to_string(),
-            Gate::Scope(s) => format!("this route needs the scope {s}"),
+        let actor = user.as_ref().map(|u| u.name.as_str());
+        let detail = match (g, &user) {
+            (Gate::SessionScope(_), Some(u)) if u.via != Via::Session => {
+                "this route needs a browser session, not an API token".to_string()
+            }
+            (Gate::SessionScope(s), _) | (Gate::Scope(s), _) => {
+                format!("this route needs the scope {s}")
+            }
             _ => "this route is not allowed".to_string(),
         };
-        return Err(refuse(u, problem(403, "forbidden", detail)));
+        return Err(refuse(actor, problem(403, "forbidden", detail)));
     }
     Ok(user)
+}
+
+fn check_known_tables(tables: Option<&[String]>) -> Result<(), Problem> {
+    let Some(list) = tables else {
+        return Ok(());
+    };
+    for t in list {
+        if !TABLES.iter().any(|def| def.name == t) {
+            return Err(problem(
+                422,
+                "invalid_query",
+                format!("{t} is not a known table"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Current user
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MeOut {
     pub name: String,
-    pub role: Role,
+    pub auth_source: AuthSource,
+    pub tiers: Vec<String>,
     pub scopes: Vec<String>,
+    /// Permitted table names, or null for all tables
+    pub tables: Option<Vec<String>>,
     /// Sign-in method
     pub via: String,
+    /// Maximum API token lifetime in days for federated users
+    pub sso_token_max_days: Option<u32>,
 }
 
-fn me(p: &Principal) -> MeOut {
+fn me(p: &Principal, sso_token_max_days: u32) -> MeOut {
     MeOut {
         name: p.name.clone(),
-        role: p.role,
+        auth_source: p.auth_source,
+        tiers: p.tiers.clone(),
         scopes: p.scopes.clone(),
+        tables: p.allowed_tables.clone(),
         via: match p.via {
             Via::Session => "session".into(),
             Via::Token(_) => "token".into(),
         },
+        sso_token_max_days: (p.auth_source != AuthSource::Local).then_some(sso_token_max_days),
     }
 }
 
@@ -386,8 +444,12 @@ pub struct SignInIn {
 pub struct SetupOut {
     /// Setup open
     pub open: bool,
-    /// Sign-in
+    /// Sign-in enabled
     pub sign_in: bool,
+    /// Local password sign-in enabled
+    pub local_enabled: bool,
+    /// Enabled SSO providers
+    pub sso_providers: Vec<SsoProviderPublic>,
 }
 
 /// New API token body
@@ -395,6 +457,9 @@ pub struct SetupOut {
 pub struct TokenIn {
     pub name: String,
     pub scopes: Vec<String>,
+    /// Optional table allowlist
+    #[serde(default)]
+    pub allowed_tables: Option<Vec<String>>,
     /// Days to expiry
     #[serde(default)]
     pub expires_days: Option<u32>,
@@ -413,6 +478,12 @@ pub struct TokensOut {
     pub tokens: Vec<TokenInfo>,
 }
 
+/// Admin API tokens
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdminTokensOut {
+    pub tokens: Vec<AdminTokenInfo>,
+}
+
 /// Users
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UsersOut {
@@ -422,7 +493,12 @@ pub struct UsersOut {
 /// User body
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UserIn {
-    pub role: Role,
+    /// Access tier name for a local user
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Permit the user to create and revoke own API tokens
+    #[serde(default)]
+    pub manage_own_api_keys: Option<bool>,
     #[serde(default)]
     pub disabled: bool,
     /// Password
@@ -430,7 +506,93 @@ pub struct UserIn {
     pub password: Option<String>,
 }
 
-/// The routes of the sign-in and of the admin, in a fixed order.
+/// Access tiers
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TiersOut {
+    pub tiers: Vec<AccessTier>,
+}
+
+/// Access tier body
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TierIn {
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub allowed_tables: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_own_tokens: bool,
+}
+
+/// SSO providers
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SsoProvidersOut {
+    pub providers: Vec<SsoProvider>,
+}
+
+/// SSO provider body
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SsoProviderPut {
+    pub display_name: String,
+    pub protocol: SsoProtocol,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub issuer_url: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// OIDC client secret
+    #[serde(default)]
+    #[schemars(extend("writeOnly" = true))]
+    pub client_secret: Option<String>,
+    /// Clear the stored client secret
+    #[serde(default)]
+    pub clear_secret: bool,
+    #[serde(default)]
+    pub oidc_scopes: Option<String>,
+    #[serde(default)]
+    pub group_claim: Option<String>,
+    #[serde(default)]
+    pub username_claim: Option<String>,
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    #[serde(default)]
+    pub sp_entity_id: Option<String>,
+    #[serde(default)]
+    pub idp_entity_id: Option<String>,
+    #[serde(default)]
+    pub idp_sso_url: Option<String>,
+    #[serde(default)]
+    pub idp_certificates: Vec<String>,
+    #[serde(default)]
+    pub group_attribute: Option<String>,
+    #[serde(default)]
+    pub username_attribute: Option<String>,
+    #[serde(default)]
+    pub want_assertions_signed: Option<bool>,
+}
+
+/// Group mappings
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GroupMappingsOut {
+    pub mappings: Vec<GroupMapping>,
+}
+
+/// Group mapping body
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GroupMappingIn {
+    pub provider: String,
+    pub external_group: String,
+    pub tier: String,
+    #[serde(default)]
+    pub manage_own_api_keys: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Sign-in and admin routes in a fixed order.
 pub const ROUTES: &[ApiRoute] = &[
     ApiRoute {
         method: "post",
@@ -533,6 +695,132 @@ pub const ROUTES: &[ApiRoute] = &[
     },
     ApiRoute {
         method: "get",
+        path: "/v1/admin/tiers",
+        id: "listTiers",
+        summary: "Access tiers",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<TiersOut>]),
+    },
+    ApiRoute {
+        method: "put",
+        path: "/v1/admin/tiers/{name}",
+        id: "putTier",
+        summary: "Put access tier",
+        query: &[],
+        body: &[schema::<TierIn>],
+        ok: (200, &[schema::<AccessTier>]),
+    },
+    ApiRoute {
+        method: "delete",
+        path: "/v1/admin/tiers/{name}",
+        id: "deleteTier",
+        summary: "Delete access tier",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    ApiRoute {
+        method: "get",
+        path: "/v1/admin/sso/providers",
+        id: "listSsoProviders",
+        summary: "SSO providers",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<SsoProvidersOut>]),
+    },
+    ApiRoute {
+        method: "put",
+        path: "/v1/admin/sso/providers/{slug}",
+        id: "putSsoProvider",
+        summary: "Put SSO provider",
+        query: &[],
+        body: &[schema::<SsoProviderPut>],
+        ok: (200, &[schema::<SsoProvider>]),
+    },
+    ApiRoute {
+        method: "delete",
+        path: "/v1/admin/sso/providers/{slug}",
+        id: "deleteSsoProvider",
+        summary: "Delete SSO provider",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    ApiRoute {
+        method: "get",
+        path: "/v1/admin/groups",
+        id: "listGroupMappings",
+        summary: "Group mappings",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<GroupMappingsOut>]),
+    },
+    ApiRoute {
+        method: "post",
+        path: "/v1/admin/groups",
+        id: "createGroupMapping",
+        summary: "New group mapping",
+        query: &[],
+        body: &[schema::<GroupMappingIn>],
+        ok: (201, &[schema::<GroupMapping>]),
+    },
+    ApiRoute {
+        method: "put",
+        path: "/v1/admin/groups/{id}",
+        id: "putGroupMapping",
+        summary: "Put group mapping",
+        query: &[],
+        body: &[schema::<GroupMappingIn>],
+        ok: (200, &[schema::<GroupMapping>]),
+    },
+    ApiRoute {
+        method: "delete",
+        path: "/v1/admin/groups/{id}",
+        id: "deleteGroupMapping",
+        summary: "Delete group mapping",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    ApiRoute {
+        method: "get",
+        path: "/v1/admin/tokens",
+        id: "listAllTokens",
+        summary: "All API tokens",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<AdminTokensOut>]),
+    },
+    ApiRoute {
+        method: "delete",
+        path: "/v1/admin/tokens/{id}",
+        id: "revokeAnyToken",
+        summary: "Revoke any API token",
+        query: &[],
+        body: &[],
+        ok: (204, &[]),
+    },
+    ApiRoute {
+        method: "get",
+        path: "/v1/admin/settings",
+        id: "getAuthSettings",
+        summary: "Authentication settings",
+        query: &[],
+        body: &[],
+        ok: (200, &[schema::<AuthSettings>]),
+    },
+    ApiRoute {
+        method: "put",
+        path: "/v1/admin/settings",
+        id: "putAuthSettings",
+        summary: "Put authentication settings",
+        query: &[],
+        body: &[schema::<AuthSettings>],
+        ok: (200, &[schema::<AuthSettings>]),
+    },
+    ApiRoute {
+        method: "get",
         path: "/v1/admin/events",
         id: "listAuthEvents",
         summary: "Sign-in events",
@@ -570,6 +858,8 @@ pub fn route_auth(
         return Ok(json_out(&SetupOut {
             open: false,
             sign_in: false,
+            local_enabled: false,
+            sso_providers: Vec::new(),
         }));
     }
     let inv = state.inventory.as_ref().ok_or_else(no_sign_in)?;
@@ -579,6 +869,14 @@ pub fn route_auth(
     match rest {
         ["login"] => {
             allow(req, &["POST"])?;
+            let settings = inv.run(db.auth_settings()).map_err(from_error)?;
+            if !settings.local_enabled {
+                return Err(problem(
+                    403,
+                    "local_disabled",
+                    "local sign-in is disabled".into(),
+                ));
+            }
             let b: SignInIn = body(req)?;
             let attempt = match inv
                 .run(db.begin_sign_in(&b.name, &client))
@@ -622,12 +920,13 @@ pub fn route_auth(
             let (session, hash) = new_secret("").map_err(from_error)?;
             inv.run(db.start_session(a.user_id, &b.name, &hash, &client))
                 .map_err(from_error)?;
-            let mut r = json_out(&MeOut {
-                name: b.name.clone(),
-                role: a.role,
-                scopes: a.role.scopes().iter().map(|s| s.to_string()).collect(),
-                via: "session".into(),
-            });
+            let principal = inv
+                .run(db.principal_for_session(a.user_id))
+                .map_err(from_error)?
+                .ok_or_else(|| {
+                    problem(401, "sign_in_failed", "user has no active access".into())
+                })?;
+            let mut r = json_out(&me(&principal, settings.sso_token_max_days));
             r.headers
                 .push(set_cookie(state, req, &session, SESSION_MAX_SECONDS));
             Ok(r)
@@ -644,15 +943,23 @@ pub fn route_auth(
         }
         ["me"] => {
             allow(req, &["GET"])?;
-            Ok(json_out(&me(signed()?)))
+            let u = signed()?;
+            let settings = inv.run(db.auth_settings()).map_err(from_error)?;
+            Ok(json_out(&me(u, settings.sso_token_max_days)))
         }
         ["setup"] => {
             allow(req, &["GET", "POST"])?;
             if req.method == "GET" {
                 let open = inv.run(db.setup_open()).map_err(from_error)?;
+                let settings = inv.run(db.auth_settings()).map_err(from_error)?;
+                let sso_providers = inv
+                    .run(db.enabled_sso_providers_public())
+                    .map_err(from_error)?;
                 return Ok(json_out(&SetupOut {
                     open,
                     sign_in: true,
+                    local_enabled: settings.local_enabled,
+                    sso_providers,
                 }));
             }
             let b: SignInIn = body(req)?;
@@ -664,7 +971,8 @@ pub fn route_auth(
             let p = inv
                 .run(db.setup(&b.name, &hash, &session_hash, &client))
                 .map_err(from_error)?;
-            let mut r = with_status(json_out(&me(&p)), 201);
+            let settings = inv.run(db.auth_settings()).map_err(from_error)?;
+            let mut r = with_status(json_out(&me(&p, settings.sso_token_max_days)), 201);
             r.headers
                 .push(set_cookie(state, req, &session, SESSION_MAX_SECONDS));
             Ok(r)
@@ -677,9 +985,19 @@ pub fn route_auth(
                 return Ok(json_out(&TokensOut { tokens }));
             }
             let b: TokenIn = body(req)?;
+            check_known_tables(b.allowed_tables.as_deref())?;
             let (token, hash) = new_secret(TOKEN_PREFIX).map_err(from_error)?;
             let info = inv
-                .run(db.create_token(u, &b.name, &b.scopes, b.expires_days, &hash))
+                .run(db.create_token(
+                    u,
+                    &CreateTokenInput {
+                        name: &b.name,
+                        scopes: &b.scopes,
+                        allowed_tables: b.allowed_tables.as_deref(),
+                        expires_days: b.expires_days,
+                        token_hash: &hash,
+                    },
+                ))
                 .map_err(from_error)?;
             Ok(with_status(json_out(&NewTokenOut { token, info }), 201))
         }
@@ -692,6 +1010,7 @@ pub fn route_auth(
             inv.run(db.revoke_token(u, id)).map_err(from_error)?;
             Ok(no_content())
         }
+        ["sso", sso_rest @ ..] => crate::sso::route_sso(state, req, sso_rest),
         _ => Err(problem(
             404,
             "not_found",
@@ -731,9 +1050,173 @@ pub fn route_admin(
                 .transpose()
                 .map_err(from_error)?;
             let u = inv
-                .run(db.put_user(actor, &name, b.role, b.disabled, hash.as_deref()))
+                .run(db.put_user(
+                    actor,
+                    &name,
+                    &PutUserInput {
+                        tier: b.tier.as_deref(),
+                        manage_own_api_keys: b.manage_own_api_keys,
+                        disabled: b.disabled,
+                        password_hash: hash.as_deref(),
+                    },
+                ))
                 .map_err(from_error)?;
             Ok(json_out(&u))
+        }
+        ["tiers"] => {
+            allow(req, &["GET"])?;
+            let tiers = inv.run(db.tiers()).map_err(from_error)?;
+            Ok(json_out(&TiersOut { tiers }))
+        }
+        ["tiers", name] => {
+            allow(req, &["PUT", "DELETE"])?;
+            let name = decode(name)?;
+            if req.method == "DELETE" {
+                inv.run(db.delete_tier(actor, &name)).map_err(from_error)?;
+                return Ok(no_content());
+            }
+            let b: TierIn = body(req)?;
+            check_known_tables(b.allowed_tables.as_deref())?;
+            let tier = inv
+                .run(db.put_tier(
+                    actor,
+                    &name,
+                    &PutTierInput {
+                        scopes: &b.scopes,
+                        allowed_tables: b.allowed_tables.as_deref(),
+                        default_own_tokens: b.default_own_tokens,
+                    },
+                ))
+                .map_err(from_error)?;
+            Ok(json_out(&tier))
+        }
+        ["sso", "providers"] => {
+            allow(req, &["GET"])?;
+            let providers = inv.run(db.sso_providers()).map_err(from_error)?;
+            Ok(json_out(&SsoProvidersOut { providers }))
+        }
+        ["sso", "providers", slug] => {
+            allow(req, &["PUT", "DELETE"])?;
+            let slug = decode(slug)?;
+            if req.method == "DELETE" {
+                inv.run(db.delete_sso_provider(actor, &slug))
+                    .map_err(from_error)?;
+                return Ok(no_content());
+            }
+            let b: SsoProviderPut = body(req)?;
+            let sealed = match b.client_secret.as_deref().filter(|s| !s.is_empty()) {
+                Some(secret) => {
+                    let key = inv.secret_key().ok_or_else(|| {
+                        problem(
+                            503,
+                            "no_secret_key",
+                            "RSIM_SECRET_KEY is not configured".into(),
+                        )
+                    })?;
+                    Some(
+                        key.seal_sso(&slug, secret)
+                            .map_err(|e| problem(422, "invalid_secret", e))?,
+                    )
+                }
+                None => None,
+            };
+            let input = SsoProviderInput {
+                display_name: b.display_name,
+                protocol: b.protocol,
+                enabled: b.enabled,
+                issuer_url: b.issuer_url,
+                client_id: b.client_id,
+                sealed,
+                clear_secret: b.clear_secret,
+                oidc_scopes: b.oidc_scopes,
+                group_claim: b.group_claim,
+                username_claim: b.username_claim,
+                ca_file: b.ca_file,
+                sp_entity_id: b.sp_entity_id,
+                idp_entity_id: b.idp_entity_id,
+                idp_sso_url: b.idp_sso_url,
+                idp_certificates: b.idp_certificates,
+                group_attribute: b.group_attribute,
+                username_attribute: b.username_attribute,
+                want_assertions_signed: b.want_assertions_signed,
+            };
+            let prov = inv
+                .run(db.put_sso_provider(actor, &slug, &input))
+                .map_err(from_error)?;
+            Ok(json_out(&prov))
+        }
+        ["groups"] => {
+            allow(req, &["GET", "POST"])?;
+            if req.method == "GET" {
+                let mappings = inv.run(db.group_mappings()).map_err(from_error)?;
+                return Ok(json_out(&GroupMappingsOut { mappings }));
+            }
+            let b: GroupMappingIn = body(req)?;
+            let m = inv
+                .run(db.create_group_mapping(
+                    actor,
+                    &GroupMappingInput {
+                        provider: &b.provider,
+                        external_group: &b.external_group,
+                        tier: &b.tier,
+                        manage_own_api_keys: b.manage_own_api_keys,
+                        enabled: b.enabled,
+                    },
+                ))
+                .map_err(from_error)?;
+            Ok(with_status(json_out(&m), 201))
+        }
+        ["groups", id] => {
+            allow(req, &["PUT", "DELETE"])?;
+            let id: i64 = decode(id)?
+                .parse()
+                .map_err(|_| problem(404, "not_found", format!("{id} is not a mapping id")))?;
+            if req.method == "DELETE" {
+                inv.run(db.delete_group_mapping(actor, id))
+                    .map_err(from_error)?;
+                return Ok(no_content());
+            }
+            let b: GroupMappingIn = body(req)?;
+            let m = inv
+                .run(db.put_group_mapping(
+                    actor,
+                    id,
+                    &GroupMappingInput {
+                        provider: &b.provider,
+                        external_group: &b.external_group,
+                        tier: &b.tier,
+                        manage_own_api_keys: b.manage_own_api_keys,
+                        enabled: b.enabled,
+                    },
+                ))
+                .map_err(from_error)?;
+            Ok(json_out(&m))
+        }
+        ["tokens"] => {
+            allow(req, &["GET"])?;
+            let tokens = inv.run(db.all_tokens()).map_err(from_error)?;
+            Ok(json_out(&AdminTokensOut { tokens }))
+        }
+        ["tokens", id] => {
+            allow(req, &["DELETE"])?;
+            let id: i64 = decode(id)?
+                .parse()
+                .map_err(|_| problem(404, "not_found", format!("{id} is not a token id")))?;
+            inv.run(db.admin_revoke_token(actor, id))
+                .map_err(from_error)?;
+            Ok(no_content())
+        }
+        ["settings"] => {
+            allow(req, &["GET", "PUT"])?;
+            if req.method == "GET" {
+                let s = inv.run(db.auth_settings()).map_err(from_error)?;
+                return Ok(json_out(&s));
+            }
+            let b: AuthSettings = body(req)?;
+            let s = inv
+                .run(db.put_auth_settings(actor, &b))
+                .map_err(from_error)?;
+            Ok(json_out(&s))
         }
         ["events"] => {
             allow(req, &["GET"])?;
@@ -762,8 +1245,7 @@ pub fn route_admin(
     }
 }
 
-/// The probes of a container platform. `readyz` reads the inventory
-/// database when the server has one.
+/// Container platform probes.
 pub fn probe(state: &State, req: &Request, ready: bool) -> Result<Response, Problem> {
     allow(req, &["GET"])?;
     if ready && let Some(inv) = &state.inventory {
@@ -800,10 +1282,21 @@ mod tests {
     fn gates() {
         assert_eq!(gate("GET", &[]), Gate::Open);
         assert_eq!(gate("POST", &["v1", "auth", "login"]), Gate::Open);
+        assert_eq!(
+            gate("GET", &["v1", "auth", "sso", "corp", "login"]),
+            Gate::Open
+        );
         assert_eq!(gate("GET", &["v1", "auth", "me"]), Gate::SignedIn);
-        assert_eq!(gate("POST", &["v1", "auth", "tokens"]), Gate::Session);
+        assert_eq!(
+            gate("POST", &["v1", "auth", "tokens"]),
+            Gate::SessionScope(SCOPE_TOKENS_OWN)
+        );
         assert_eq!(
             gate("GET", &["v1", "admin", "users"]),
+            Gate::Scope(SCOPE_ADMIN)
+        );
+        assert_eq!(
+            gate("GET", &["v1", "admin", "tiers"]),
             Gate::Scope(SCOPE_ADMIN)
         );
         assert_eq!(
@@ -815,20 +1308,64 @@ mod tests {
                 "POST",
                 &["v1", "inventory", "devices", "{device}", "collect"]
             ),
-            Gate::Scope(SCOPE_INVENTORY_WRITE)
+            Gate::Scope(SCOPE_INVENTORY_COLLECT)
         );
-        assert_eq!(gate("GET", &["v1", "inventory"]), Gate::Scope(SCOPE_READ));
-        assert_eq!(gate("POST", &["mcp"]), Gate::Scope(SCOPE_READ));
-        assert_eq!(gate("GET", &["v1", "scenarios"]), Gate::Scope(SCOPE_READ));
+        assert_eq!(
+            gate("GET", &["v1", "inventory"]),
+            Gate::Scope(SCOPE_INVENTORY_READ)
+        );
+        assert_eq!(gate("POST", &["mcp"]), Gate::Scope(SCOPE_MCP));
+        assert_eq!(
+            gate("GET", &["v1", "scenarios"]),
+            Gate::Scope(SCOPE_WHATIF_READ)
+        );
         assert_eq!(
             gate("GET", &["v1", "scenarios", "{scenario}"]),
-            Gate::Scope(SCOPE_READ)
+            Gate::Scope(SCOPE_WHATIF_READ)
+        );
+        assert_eq!(
+            gate("GET", &["v1", "twins", "{twin}", "topology"]),
+            Gate::Scope(SCOPE_TWIN_TOPOLOGY)
+        );
+        assert_eq!(
+            gate(
+                "GET",
+                &["v1", "twins", "{twin}", "tables", "{table}", "export"]
+            ),
+            Gate::Scope(SCOPE_TWIN_EXPORT)
+        );
+        assert_eq!(
+            gate(
+                "GET",
+                &["v1", "twins", "{twin}", "tables", "{table}", "rows"]
+            ),
+            Gate::Scope(SCOPE_TWIN_TABLES)
+        );
+        assert_eq!(
+            gate("GET", &["v1", "twins", "{twin}", "sources"]),
+            Gate::Scope(SCOPE_TWIN_SOURCES)
+        );
+        assert_eq!(
+            gate("GET", &["v1", "twins", "{twin}", "coverage"]),
+            Gate::Scope(SCOPE_TWIN_COVERAGE)
+        );
+        assert_eq!(
+            gate("GET", &["v1", "twins", "{twin}", "claims", "{claim}"]),
+            Gate::Scope(SCOPE_TWIN_CLAIMS)
+        );
+        assert_eq!(
+            gate("POST", &["v1", "twins", "{twin}", "blast-radius"]),
+            Gate::Scope(SCOPE_WHATIF_READ)
+        );
+        assert_eq!(
+            gate("POST", &["v1", "twins", "{twin}", "batch"]),
+            Gate::SignedIn
         );
         for r in crate::scenarios::ROUTES
             .iter()
             .filter(|r| r.method != "get")
         {
-            assert_eq!(gate_of(r), Gate::Scope(SCOPE_SCENARIO_WRITE), "{}", r.id);
+            assert_eq!(gate_of(r), Gate::Scope(SCOPE_WHATIF_WRITE), "{}", r.id);
         }
         assert_eq!(crate::scenarios::ROUTES.len(), 9);
     }

@@ -464,7 +464,7 @@ fn security(g: crate::auth::Gate) -> Value {
     use crate::auth::Gate;
     match g {
         Gate::Open => json!([]),
-        Gate::Session => json!([{"session": []}]),
+        Gate::SessionScope(s) => json!([{"session": [s]}]),
         Gate::SignedIn => json!([{"session": []}, {"token": []}]),
         Gate::Scope(s) => json!([{"session": [s]}, {"token": [s]}]),
     }

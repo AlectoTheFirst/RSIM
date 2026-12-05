@@ -1,7 +1,7 @@
 //! The inventory of rsim in PostgreSQL: the device groups, the devices, the
 //! credential references, the routes, the Equinix bindings, the inventory
-//! version, the audit log, and the users of `rsim-api` with their sessions
-//! and API tokens.
+//! version, the audit log, and the users of `rsim-api` with their access
+//! tiers, SSO providers, group mappings, sessions and API tokens.
 //!
 //! `rsim-api` writes the inventory and `rsim-collect` reads it at the start
 //! of each cycle. The engine does not read it. A credential names a key of
@@ -19,11 +19,18 @@ mod secret;
 mod types;
 
 pub use db::{
-    Account, Attempt, AuthEvent, AuthEventPage, COLLECT_CHANNEL, Change, Db, Error, MAX_PASSWORD,
-    MIGRATIONS, Principal, Role, SCOPE_ADMIN, SCOPE_INVENTORY_WRITE, SCOPE_READ,
-    SCOPE_SCENARIO_WRITE, SCOPES, SESSION_MAX_SECONDS, TOKEN_PREFIX, TokenInfo, User, Via,
+    AccessTier, Account, AdminTokenInfo, Attempt, AuthEvent, AuthEventPage, AuthSettings,
+    AuthSource, BUILT_IN_TIERS, COLLECT_CHANNEL, Change, CreateTokenInput,
+    DEFAULT_SSO_TOKEN_MAX_DAYS, Db, Error, FederatedSignIn, FederatedSignInInput, GroupMapping,
+    GroupMappingInput, MAX_PASSWORD, MIGRATIONS, Principal, PutTierInput, PutUserInput,
+    SCOPE_ADMIN, SCOPE_INVENTORY_COLLECT, SCOPE_INVENTORY_READ, SCOPE_INVENTORY_WRITE, SCOPE_MCP,
+    SCOPE_TOKENS_OWN, SCOPE_TWIN_CLAIMS, SCOPE_TWIN_COVERAGE, SCOPE_TWIN_EXPORT, SCOPE_TWIN_QUERY,
+    SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES, SCOPE_TWIN_TOPOLOGY, SCOPE_WHATIF_READ,
+    SCOPE_WHATIF_WRITE, SCOPES, SESSION_MAX_SECONDS, SsoProtocol, SsoProvider, SsoProviderInput,
+    SsoProviderPublic, SsoProviderRecord, TIER_ADMIN, TIER_CHANGE_ASSESSOR, TIER_MCP_ACCESS,
+    TIER_READ_ALL, TIER_SRE, TIER_SUPERUSER, TOKEN_PREFIX, TOKEN_SCOPES, TokenInfo, User, Via,
     check_password, hash_password, import_changes, new_secret, schema_version, secret_hash,
-    valid_user_name, verify_nothing, verify_password,
+    valid_provider_slug, valid_tier_name, valid_user_name, verify_nothing, verify_password,
 };
 pub use resolve::{
     DEFAULT_CONCURRENCY, DEFAULT_INTERVAL_SECONDS, DEFAULT_PAGE_SIZE,

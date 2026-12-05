@@ -203,8 +203,12 @@ export function TablesView(props: {
   navigate: (search: string) => void;
   /** Opens the Trace view with an address of an endpoint as a field of the query. */
   onUseAddress?: (field: "source.ip" | "destination.ip", address: string) => void;
+  canExport?: boolean;
+  canReadSources?: boolean;
 }) {
   const { twin, catalog, search, navigate } = props;
+  const canExport = props.canExport ?? true;
+  const canReadSources = props.canReadSources ?? true;
   const down = props.down ?? [];
   const url = readState(search);
   const st: TablesState = { ...url, table: url.table || catalog?.[0]?.name || "" };
@@ -618,15 +622,17 @@ export function TablesView(props: {
     </>
   );
 
+  const allowedTables = useMemo(() => new Set((catalog ?? []).map((t) => t.name)), [catalog]);
+
   let panel: JSX.Element | null = null;
   if (opened !== null && grid && tableOut) {
     const row = grid.rows[opened]!;
-    const device = st.table === "devices" ? deviceFunctions(grid.columns, row) : null;
+    const device = st.table === "devices" && allowedTables.has("functions") ? deviceFunctions(grid.columns, row) : null;
     const addresses = st.table === "endpoints" ? endpointAddresses(grid.columns, row) : [];
     const one = addresses.length === 1;
     const refers = grid.columns
       .map((c, j) => ({ c, d: grid.defs[j], v: row[j] }))
-      .filter((x) => x.d?.refers_to && typeof x.v === "string" && x.v !== "");
+      .filter((x) => x.d?.refers_to && allowedTables.has(x.d.refers_to[0]) && typeof x.v === "string" && x.v !== "");
     const prev = stepRow(opened, -1, count);
     const after = stepRow(opened, 1, count);
     panel = (
@@ -639,7 +645,7 @@ export function TablesView(props: {
         onClose={() => setOpen(false)}
         onPrevious={prev === null ? null : () => setSelected(prev)}
         onNext={after === null ? null : () => setSelected(after)}
-        load={(s) => getSourceLines(twin, s)}
+        load={canReadSources ? (s) => getSourceLines(twin, s) : undefined}
         returnFocus={rowsRef}
         actions={
           <>
@@ -696,37 +702,39 @@ export function TablesView(props: {
               ) : null}
               {tools}
               <span class="grow" />
-              <MenuButton
-                kind="menu"
-                label="Export"
-                buttonClass="ghost"
-                align="end"
-                button={
-                  <span class="with-icon">
-                    Export
-                    <Icon name="menu" />
-                  </span>
-                }
-              >
-                {(close) =>
-                  EXPORT_FORMATS.map((f) => (
-                    <button
-                      type="button"
-                      class="menu-item"
-                      role="menuitem"
-                      tabIndex={-1}
-                      disabled={!def}
-                      onClick={() => {
-                        close();
-                        const url = exportUrl(twin, st, def, f, down);
-                        if (url) saveFile(url, `${st.table}.${f}`);
-                      }}
-                    >
-                      {EXPORT_LABELS[f]}
-                    </button>
-                  ))
-                }
-              </MenuButton>
+              {canExport ? (
+                <MenuButton
+                  kind="menu"
+                  label="Export"
+                  buttonClass="ghost"
+                  align="end"
+                  button={
+                    <span class="with-icon">
+                      Export
+                      <Icon name="menu" />
+                    </span>
+                  }
+                >
+                  {(close) =>
+                    EXPORT_FORMATS.map((f) => (
+                      <button
+                        type="button"
+                        class="menu-item"
+                        role="menuitem"
+                        tabIndex={-1}
+                        disabled={!def}
+                        onClick={() => {
+                          close();
+                          const url = exportUrl(twin, st, def, f, down);
+                          if (url) saveFile(url, `${st.table}.${f}`);
+                        }}
+                      >
+                        {EXPORT_LABELS[f]}
+                      </button>
+                    ))
+                  }
+                </MenuButton>
+              ) : null}
               <MenuButton
                 kind="menu"
                 label="Copy"

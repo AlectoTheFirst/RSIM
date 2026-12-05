@@ -82,11 +82,15 @@ export interface WhatIfProps {
   suites: string[];
   onSuites: (names: string[]) => void;
   /** Opens Trace with a pre-filled destination prefix on the evaluated twin. */
-  onTracePrefix: (prefix: string) => void;
+  onTracePrefix?: (prefix: string) => void;
   /** Opens Topology focused on a device on the evaluated twin. */
-  onTopologyDevice: (device: string) => void;
+  onTopologyDevice?: (device: string) => void;
   /** Opens Tables on a table with optional filters on the evaluated twin. */
-  onTables: (table: string, filters?: Record<string, string>) => void;
+  onTables?: (table: string, filters?: Record<string, string>) => void;
+  /** Whether the user can create and edit named scenarios (`rsim.whatif.write`). */
+  canWrite?: boolean;
+  /** Whether the user can export JSON reports (`rsim.twin.export`). */
+  canExport?: boolean;
 }
 
 type Detail =
@@ -128,6 +132,8 @@ function downloadJson(name: string, data: unknown) {
 
 export function WhatIfView(props: WhatIfProps) {
   const { twin, session, onSession } = props;
+  const canWrite = props.canWrite ?? true;
+  const canExport = props.canExport ?? true;
   const [scenarios, setScenarios] = useState<ScenarioBrief[] | null>(null);
   const [namedSupported, setNamedSupported] = useState<boolean>(true);
   const [availableSuites, setAvailableSuites] = useState<SuiteBrief[]>([]);
@@ -350,6 +356,7 @@ export function WhatIfView(props: WhatIfProps) {
 
   const handleCreate = async (e: Event) => {
     e.preventDefault();
+    if (!canWrite) return;
     const err = scenarioNameError(newName);
     if (err) {
       toast(err);
@@ -373,7 +380,7 @@ export function WhatIfView(props: WhatIfProps) {
 
   const handleClone = async (e: Event) => {
     e.preventDefault();
-    if (!session || session.kind !== "named") return;
+    if (!canWrite || !session || session.kind !== "named") return;
     const err = scenarioNameError(cloneName);
     if (err) {
       toast(err);
@@ -395,7 +402,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleRebase = async () => {
-    if (!session || session.kind !== "named" || !props.latest) return;
+    if (!canWrite || !session || session.kind !== "named" || !props.latest) return;
     setBusy(true);
     try {
       const sc = await rebaseScenario(session.scenario.scenario, { base: props.latest });
@@ -410,7 +417,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleRevert = async (revision: string) => {
-    if (!session || session.kind !== "named" || !revision) return;
+    if (!canWrite || !session || session.kind !== "named" || !revision) return;
     setBusy(true);
     try {
       const sc = await revertScenario(session.scenario.scenario, { revision });
@@ -425,7 +432,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleAddNamedLayer = async (title: string | null, edits: EditIn[]) => {
-    if (!session || session.kind !== "named") return;
+    if (!canWrite || !session || session.kind !== "named") return;
     setBusy(true);
     try {
       const sc = await addScenarioLayer(session.scenario.scenario, { title, enabled: true, edits });
@@ -441,7 +448,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleAddUnnamedDown = (target: string) => {
-    const base = session?.kind === "unnamed" ? session.base : twin;
+    const base = session?.kind === "unnamed" ? session.base : session?.kind === "named" ? session.scenario.base : twin;
     const prev = session?.kind === "unnamed" ? session.downs : [];
     const nextId = prev.reduce((m, d) => Math.max(m, d.id), 0) + 1;
     onSession({ kind: "unnamed", base, downs: [...prev, { id: nextId, target, enabled: true }] });
@@ -450,7 +457,7 @@ export function WhatIfView(props: WhatIfProps) {
 
   const stageLinkDown = (device: string, iface: string) => {
     const target = `${device}:${iface}`;
-    if (session?.kind === "named") {
+    if (session?.kind === "named" && canWrite) {
       void handleAddNamedLayer(`Link down ${target}`, [{ kind: "state", text: `link-down ${target}` }]);
     } else {
       handleAddUnnamedDown(target);
@@ -459,7 +466,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleToggleNamedLayer = async (layer: LayerOut) => {
-    if (!session || session.kind !== "named") return;
+    if (!canWrite || !session || session.kind !== "named") return;
     setBusy(true);
     try {
       const sc = await changeScenarioLayer(session.scenario.scenario, layer.layer, layer.etag, { enabled: !layer.enabled });
@@ -472,7 +479,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleDeleteNamedLayer = async (layer: LayerOut) => {
-    if (!session || session.kind !== "named") return;
+    if (!canWrite || !session || session.kind !== "named") return;
     setBusy(true);
     try {
       const sc = await deleteScenarioLayer(session.scenario.scenario, layer.layer, layer.etag);
@@ -517,8 +524,9 @@ export function WhatIfView(props: WhatIfProps) {
     return m;
   }, [sc]);
 
-  const canRebase = sc !== null && props.latest !== null && props.latest !== sc.base;
+  const canRebase = canWrite && sc !== null && props.latest !== null && props.latest !== sc.base;
   const activeLayers = enabledLayerCount(session);
+  const showAddChange = sc !== null ? canWrite : true;
 
   const routes = useMemo(
     () => filterByQuery(impact?.confirmed.routes ?? [], query, (r) => [r.device, r.vrf, r.prefix, r.change, routeSideText(r.before), routeSideText(r.after)]),
@@ -562,12 +570,14 @@ export function WhatIfView(props: WhatIfProps) {
           title="Scenario"
           head={
             namedSupported ? (
-              <span class="group">
-                <button type="button" onClick={() => setNewOpen((v) => !v)} disabled={busy}>
-                  <Icon name="add" size={SIZE.iconSmall} />
-                  New
-                </button>
-              </span>
+              canWrite ? (
+                <span class="group">
+                  <button type="button" onClick={() => setNewOpen((v) => !v)} disabled={busy}>
+                    <Icon name="add" size={SIZE.iconSmall} />
+                    New
+                  </button>
+                </span>
+              ) : undefined
             ) : (
               <Pill tone="parameter">session</Pill>
             )
@@ -593,7 +603,7 @@ export function WhatIfView(props: WhatIfProps) {
                   </select>
                 </div>
 
-                {newOpen ? (
+                {canWrite && newOpen ? (
                   <form class="whatif-inline-form" onSubmit={handleCreate}>
                     <span class="t-label">New scenario on {twin || "store"}</span>
                     <div class="whatif-scenario-row">
@@ -622,41 +632,43 @@ export function WhatIfView(props: WhatIfProps) {
                       <span class="t-label">revision</span>
                       <span class="t-value">{sc.revision}</span>
                     </div>
-                    <div class="group">
-                      {canRebase ? (
-                        <button type="button" onClick={() => void handleRebase()} disabled={busy}>
-                          Rebase
+                    {canWrite ? (
+                      <div class="group">
+                        {canRebase ? (
+                          <button type="button" onClick={() => void handleRebase()} disabled={busy}>
+                            Rebase
+                          </button>
+                        ) : null}
+                        <button type="button" onClick={() => setCloneOpen((v) => !v)} disabled={busy}>
+                          Clone
                         </button>
-                      ) : null}
-                      <button type="button" onClick={() => setCloneOpen((v) => !v)} disabled={busy}>
-                        Clone
-                      </button>
-                      {sc.revisions.length > 1 ? (
-                        <select
-                          aria-label="Revert to revision"
-                          class="t-body"
-                          value=""
-                          disabled={busy}
-                          onChange={(e) => {
-                            const v = e.currentTarget.value;
-                            e.currentTarget.value = "";
-                            if (v) void handleRevert(v);
-                          }}
-                        >
-                          <option value="">Revert</option>
-                          <option value="base">base (no layers)</option>
-                          {sc.revisions
-                            .slice(0, -1)
-                            .reverse()
-                            .map((r) => (
-                              <option key={r.revision} value={r.revision}>
-                                {r.revision} ({r.action})
-                              </option>
-                            ))}
-                        </select>
-                      ) : null}
-                    </div>
-                    {cloneOpen ? (
+                        {sc.revisions.length > 1 ? (
+                          <select
+                            aria-label="Revert to revision"
+                            class="t-body"
+                            value=""
+                            disabled={busy}
+                            onChange={(e) => {
+                              const v = e.currentTarget.value;
+                              e.currentTarget.value = "";
+                              if (v) void handleRevert(v);
+                            }}
+                          >
+                            <option value="">Revert</option>
+                            <option value="base">base (no layers)</option>
+                            {sc.revisions
+                              .slice(0, -1)
+                              .reverse()
+                              .map((r) => (
+                                <option key={r.revision} value={r.revision}>
+                                  {r.revision} ({r.action})
+                                </option>
+                              ))}
+                          </select>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {canWrite && cloneOpen ? (
                       <form class="whatif-inline-form" onSubmit={handleClone}>
                         <span class="t-label">Clone {sc.scenario}</span>
                         <div class="whatif-scenario-row">
@@ -709,28 +721,32 @@ export function WhatIfView(props: WhatIfProps) {
                         onClick={() => setDetail({ kind: "layer", layer, previews })}
                       >
                         <div class="whatif-layer-head">
-                          <input
-                            type="checkbox"
-                            checked={layer.enabled}
-                            aria-label={`Toggle layer ${layer.layer}`}
-                            disabled={busy}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={() => void handleToggleNamedLayer(layer)}
-                          />
+                          {canWrite ? (
+                            <input
+                              type="checkbox"
+                              checked={layer.enabled}
+                              aria-label={`Toggle layer ${layer.layer}`}
+                              disabled={busy}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={() => void handleToggleNamedLayer(layer)}
+                            />
+                          ) : null}
                           <span class="t-index muted">{layer.layer}</span>
                           <span class="whatif-layer-title strong">{layer.title ?? layerKindLabel(layer.edits)}</span>
-                          <button
-                            type="button"
-                            class="icon small"
-                            aria-label={`Remove layer ${layer.layer}`}
-                            disabled={busy}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteNamedLayer(layer);
-                            }}
-                          >
-                            <Icon name="remove" size={SIZE.iconSmall} />
-                          </button>
+                          {canWrite ? (
+                            <button
+                              type="button"
+                              class="icon small"
+                              aria-label={`Remove layer ${layer.layer}`}
+                              disabled={busy}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDeleteNamedLayer(layer);
+                              }}
+                            >
+                              <Icon name="remove" size={SIZE.iconSmall} />
+                            </button>
+                          ) : null}
                         </div>
                         <div class="whatif-layer-edits">
                           {layer.edits.map((ed, i) => (
@@ -773,29 +789,31 @@ export function WhatIfView(props: WhatIfProps) {
                 ))}
               </div>
             ) : (
-              <Empty>{namedSupported ? "create or select a scenario" : "add a link-down layer"}</Empty>
+              <Empty>{namedSupported ? (canWrite ? "create or select a scenario" : "select a scenario or add a link-down layer") : "add a link-down layer"}</Empty>
             )}
 
-            {editorOpen ? (
-              <LayerEditor
-                named={namedSupported && sc !== null}
-                twin={sc ? sc.base : twin}
-                busy={busy}
-                onSubmitNamed={(title, edits) => void handleAddNamedLayer(title, edits)}
-                onSubmitDown={handleAddUnnamedDown}
-                onCancel={() => setEditorOpen(false)}
-              />
-            ) : (
-              <button
-                type="button"
-                class="ghost"
-                disabled={busy || (namedSupported && sc === null)}
-                onClick={() => setEditorOpen(true)}
-              >
-                <Icon name="add" size={SIZE.iconSmall} />
-                Add change
-              </button>
-            )}
+            {showAddChange ? (
+              editorOpen ? (
+                <LayerEditor
+                  named={namedSupported && canWrite && sc !== null}
+                  twin={sc ? sc.base : twin}
+                  busy={busy}
+                  onSubmitNamed={(title, edits) => void handleAddNamedLayer(title, edits)}
+                  onSubmitDown={handleAddUnnamedDown}
+                  onCancel={() => setEditorOpen(false)}
+                />
+              ) : (
+                <button
+                  type="button"
+                  class="ghost"
+                  disabled={busy || (namedSupported && canWrite && sc === null)}
+                  onClick={() => setEditorOpen(true)}
+                >
+                  <Icon name="add" size={SIZE.iconSmall} />
+                  Add change
+                </button>
+              )
+            ) : null}
           </div>
         </Card>
 
@@ -830,9 +848,11 @@ export function WhatIfView(props: WhatIfProps) {
                 <span class="t-label">unchanged devices</span>
                 <span class="t-value">{counts.unchangedDevices}</span>
               </div>
-              <button type="button" onClick={() => props.onTables("fib")}>
-                View RIB / FIB tables
-              </button>
+              {props.onTables ? (
+                <button type="button" onClick={() => props.onTables!("fib")}>
+                  View RIB / FIB tables
+                </button>
+              ) : null}
             </div>
           </Card>
         ) : null}
@@ -940,7 +960,7 @@ export function WhatIfView(props: WhatIfProps) {
                       <button type="button" class="primary" disabled={impactBusy || activeLayers === 0} onClick={() => void runImpact()}>
                         {impactBusy ? "Running" : "Run impact"}
                       </button>
-                      {impact ? (
+                      {canExport && impact ? (
                         <button
                           type="button"
                           onClick={() => downloadJson(`${sc ? sc.scenario : "session"}-impact.json`, impact)}
@@ -989,7 +1009,7 @@ export function WhatIfView(props: WhatIfProps) {
                 canRun={activeLayers > 0}
                 formErr={blastFormErr}
                 onRun={() => void handleRunBlast()}
-                onExport={blast ? () => downloadJson(`${sc ? sc.scenario : "session"}-blast-radius.json`, blast) : undefined}
+                onExport={canExport && blast ? () => downloadJson(`${sc ? sc.scenario : "session"}-blast-radius.json`, blast) : undefined}
               />
               <BlastReportView
                 blast={blast}
@@ -1015,7 +1035,7 @@ export function WhatIfView(props: WhatIfProps) {
                 canRun={Boolean(sc ? sc.twin.id : twin)}
                 formErr={blastFormErr}
                 onRun={() => void handleRunSweep()}
-                onExport={sweep ? () => downloadJson(`${sc ? sc.scenario : twin || "session"}-sweep.json`, sweep) : undefined}
+                onExport={canExport && sweep ? () => downloadJson(`${sc ? sc.scenario : twin || "session"}-sweep.json`, sweep) : undefined}
               />
               <SweepReportView
                 sweep={sweep}
@@ -1291,7 +1311,7 @@ function UncertainList(props: { items: readonly ImpactOut["uncertain"][number][]
   );
 }
 
-function UnchangedScope(props: { impact: ImpactOut; query: string; onTopologyDevice: (device: string) => void }) {
+function UnchangedScope(props: { impact: ImpactOut; query: string; onTopologyDevice?: (device: string) => void }) {
   const devices = filterByQuery(props.impact.unchanged.devices, props.query, (d) => [d]);
   const vrfs = filterByQuery(props.impact.unchanged.vrfs, props.query, (v) => [v.device, v.vrf]);
   return (
@@ -1313,11 +1333,17 @@ function UnchangedScope(props: { impact: ImpactOut; query: string; onTopologyDev
             <Empty>none</Empty>
           ) : (
             <div class="whatif-tag-list">
-              {devices.map((d) => (
-                <button key={d} type="button" class="t-value" onClick={() => props.onTopologyDevice(d)}>
-                  {d}
-                </button>
-              ))}
+              {devices.map((d) =>
+                props.onTopologyDevice ? (
+                  <button key={d} type="button" class="t-value" onClick={() => props.onTopologyDevice!(d)}>
+                    {d}
+                  </button>
+                ) : (
+                  <Pill key={d} tone="muted">
+                    {d}
+                  </Pill>
+                ),
+              )}
             </div>
           )}
         </div>
@@ -1342,31 +1368,40 @@ function DetailPanel(props: {
   detail: Detail;
   stageBusy: boolean;
   onClose: () => void;
-  onTracePrefix: (prefix: string) => void;
-  onTopologyDevice: (device: string) => void;
-  onTables: (table: string, filters?: Record<string, string>) => void;
+  onTracePrefix?: (prefix: string) => void;
+  onTopologyDevice?: (device: string) => void;
+  onTables?: (table: string, filters?: Record<string, string>) => void;
   onStageLinkDown: (device: string, iface: string) => void;
 }) {
   const d = props.detail;
   if (d.kind === "route") {
     const r = d.item;
+    const hasFoot = Boolean(props.onTracePrefix || props.onTopologyDevice || props.onTables);
     return (
       <Panel
         title={<span class="t-value strong">{r.prefix}</span>}
         label="Route change"
         onClose={props.onClose}
         foot={
-          <>
-            <button type="button" onClick={() => props.onTracePrefix(r.prefix)}>
-              Trace prefix
-            </button>
-            <button type="button" onClick={() => props.onTopologyDevice(r.device)}>
-              Topology
-            </button>
-            <button type="button" onClick={() => props.onTables("fib", { device: r.device })}>
-              FIB table
-            </button>
-          </>
+          hasFoot ? (
+            <>
+              {props.onTracePrefix ? (
+                <button type="button" onClick={() => props.onTracePrefix!(r.prefix)}>
+                  Trace prefix
+                </button>
+              ) : null}
+              {props.onTopologyDevice ? (
+                <button type="button" onClick={() => props.onTopologyDevice!(r.device)}>
+                  Topology
+                </button>
+              ) : null}
+              {props.onTables ? (
+                <button type="button" onClick={() => props.onTables!("fib", { device: r.device })}>
+                  FIB table
+                </button>
+              ) : null}
+            </>
+          ) : undefined
         }
       >
         <div class="whatif-detail">
@@ -1400,9 +1435,11 @@ function DetailPanel(props: {
         label="Session change"
         onClose={props.onClose}
         foot={
-          <button type="button" onClick={() => props.onTopologyDevice(s.device)}>
-            Topology
-          </button>
+          props.onTopologyDevice ? (
+            <button type="button" onClick={() => props.onTopologyDevice!(s.device)}>
+              Topology
+            </button>
+          ) : undefined
         }
       >
         <div class="whatif-detail">
@@ -1555,8 +1592,8 @@ function DetailPanel(props: {
         label="Changed path"
         onClose={props.onClose}
         foot={
-          focusDevice ? (
-            <button type="button" onClick={() => props.onTopologyDevice(focusDevice)}>
+          focusDevice && props.onTopologyDevice ? (
+            <button type="button" onClick={() => props.onTopologyDevice!(focusDevice)}>
               Topology
             </button>
           ) : undefined
@@ -1623,9 +1660,11 @@ function DetailPanel(props: {
             <button type="button" class="primary" disabled={props.stageBusy} onClick={() => props.onStageLinkDown(m.device, m.interface)}>
               Stage link-down
             </button>
-            <button type="button" onClick={() => props.onTopologyDevice(m.device)}>
-              Topology
-            </button>
+            {props.onTopologyDevice ? (
+              <button type="button" onClick={() => props.onTopologyDevice!(m.device)}>
+                Topology
+              </button>
+            ) : null}
           </>
         }
       >

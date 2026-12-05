@@ -223,13 +223,25 @@ export const SIZE = {
   invSeenAction: 136,
   // Coverage
   covPathCount: 72,
-  // Sign-in and tokens
-  authCard: 360,
+  // Sign-in, tokens and admin
+  authCard: 400,
+  authPad: 24,
+  authGap: 16,
+  authMark: 36,
+  authButton: 34,
+  authGrid: 28,
   tokenDays: 96,
   tokenName: 160,
   tokenScopes: 250,
+  tokenTables: 160,
   tokenTime: 144,
   tokenState: 76,
+  adminName: 152,
+  adminSmall: 96,
+  adminMedium: 144,
+  adminWide: 240,
+  adminField: 280,
+  adminTextarea: 96,
   // Topology
   mapCard: 144,
   mapCardMax: 220,
@@ -367,6 +379,8 @@ export function properties(s: Scheme, p: Prefs): Record<string, string> {
   for (const [k, v] of Object.entries(WEIGHT)) out[`--weight-${k}`] = String(v);
   out["--action-hover"] = `color-mix(in srgb, var(--ink) ${HOVER_SHARE}, var(--action))`;
   out["--danger-line"] = `color-mix(in srgb, var(--drop) ${DANGER_LINE_SHARE}, var(--surface))`;
+  out["--auth-grid-dot"] = `color-mix(in srgb, var(--control) 28%, transparent)`;
+  out["--auth-glow"] = `color-mix(in srgb, var(--action) 9%, transparent)`;
   for (const [k, v] of Object.entries(SHADOWS)) out[`--shadow-${k}`] = v;
   out["--motion"] = MOTION;
   out["--row"] = `${p.row}px`;

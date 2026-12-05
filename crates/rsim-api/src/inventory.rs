@@ -54,6 +54,11 @@ impl InventoryHandle {
     pub(crate) fn db(&self) -> &Db {
         &self.db
     }
+
+    /// The secret key that seals managed credentials and SSO client secrets.
+    pub(crate) fn secret_key(&self) -> Option<&SecretKey> {
+        self.key.as_deref()
+    }
 }
 
 /// Write result

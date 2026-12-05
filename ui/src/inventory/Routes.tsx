@@ -76,7 +76,7 @@ function RouteEdit(props: { inv: Inventory; f: RouteFields; onChange: (f: RouteF
   );
 }
 
-function RouteRow(props: { inv: Inventory; r: Route; editing: boolean; onEdit: (on: boolean) => void; write: Write }) {
+function RouteRow(props: { inv: Inventory; r: Route; editing: boolean; canWrite: boolean; onEdit: (on: boolean) => void; write: Write }) {
   const { inv, r } = props;
   const [f, setF] = useState<RouteFields>(() => routeFields(r));
   const save = () => void props.write(() => putRoute(routeBody(r, f))).then((ok) => ok && props.onEdit(false));
@@ -86,7 +86,7 @@ function RouteRow(props: { inv: Inventory; r: Route; editing: boolean; onEdit: (
   return (
     <div class="inv-t route" role="row">
       <span class="t-value">{r.name}</span>
-      {props.editing ? (
+      {props.editing && props.canWrite ? (
         <RouteEdit inv={inv} f={f} onChange={setF} keys={keys} autoFocus />
       ) : (
         <>
@@ -103,7 +103,7 @@ function RouteRow(props: { inv: Inventory; r: Route; editing: boolean; onEdit: (
         </>
       )}
       <span class="group">
-        {props.editing ? (
+        {!props.canWrite ? null : props.editing ? (
           <>
             <button type="button" class="primary" onClick={save}>
               Save
@@ -131,8 +131,9 @@ function RouteRow(props: { inv: Inventory; r: Route; editing: boolean; onEdit: (
   );
 }
 
-export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () => void; onClose: () => void; writeNew: WriteNew; write: Write }) {
+export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () => void; onClose: () => void; writeNew: WriteNew; write: Write; canWrite?: boolean }) {
   const { inv } = props;
+  const canWrite = props.canWrite ?? true;
   const empty = { name: "", proxy: "", proxyCredential: "", jumps: [] as string[] };
   const [f, setF] = useState(empty);
   const [editing, setEditing] = useState<string | null>(null);
@@ -148,7 +149,7 @@ export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () =>
       title="Routes"
       flush
       foot={
-        !props.adding ? (
+        canWrite && !props.adding ? (
           <button type="button" onClick={props.onAdding}>
             Add route
           </button>
@@ -156,7 +157,7 @@ export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () =>
       }
     >
       <div class="inv-table route" role="table" aria-label="Routes">
-        {inv.routes.length || props.adding ? (
+        {inv.routes.length || (canWrite && props.adding) ? (
           <div class="inv-t route inv-head" role="row">
             <span>name</span>
             <span>hops</span>
@@ -167,9 +168,9 @@ export function Routes(props: { inv: Inventory; adding: boolean; onAdding: () =>
           <Empty role="row">no route</Empty>
         )}
         {inv.routes.map((r) => (
-          <RouteRow key={r.name} inv={inv} r={r} editing={editing === r.name} onEdit={(on) => setEditing(on ? r.name : null)} write={props.write} />
+          <RouteRow key={r.name} inv={inv} r={r} editing={canWrite && editing === r.name} canWrite={canWrite} onEdit={(on) => setEditing(on ? r.name : null)} write={props.write} />
         ))}
-        {props.adding ? (
+        {canWrite && props.adding ? (
           <div class="inv-t route" role="row" aria-label="New route">
             <span class="edit">
               <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
@@ -234,7 +235,7 @@ function JumpHostEdit(props: { inv: Inventory; f: JumpHostFields; onChange: (f: 
 
 const jumpFields = (j: JumpHost): JumpHostFields => ({ address: j.address, credential: j.credential, ssh_algorithms: j.ssh_algorithms });
 
-function JumpHostRow(props: { inv: Inventory; j: JumpHost; editing: boolean; onEdit: (on: boolean) => void; write: Write }) {
+function JumpHostRow(props: { inv: Inventory; j: JumpHost; editing: boolean; canWrite: boolean; onEdit: (on: boolean) => void; write: Write }) {
   const { inv, j } = props;
   const [f, setF] = useState<JumpHostFields>(() => jumpFields(j));
   const save = () => void props.write(() => putJumpHost(jumpHostBody(j, f))).then((ok) => ok && props.onEdit(false));
@@ -244,7 +245,7 @@ function JumpHostRow(props: { inv: Inventory; j: JumpHost; editing: boolean; onE
   return (
     <div class="inv-t jump" role="row">
       <span class="t-value">{j.name}</span>
-      {props.editing ? (
+      {props.editing && props.canWrite ? (
         <JumpHostEdit inv={inv} f={f} onChange={setF} keys={keys} autoFocus />
       ) : (
         <>
@@ -255,7 +256,7 @@ function JumpHostRow(props: { inv: Inventory; j: JumpHost; editing: boolean; onE
       )}
       <Names names={routes} />
       <span class="group">
-        {props.editing ? (
+        {!props.canWrite ? null : props.editing ? (
           <>
             <button type="button" class="primary" onClick={save}>
               Save
@@ -283,8 +284,9 @@ function JumpHostRow(props: { inv: Inventory; j: JumpHost; editing: boolean; onE
   );
 }
 
-export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: () => void; onClose: () => void; writeNew: WriteNew; write: Write }) {
+export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: () => void; onClose: () => void; writeNew: WriteNew; write: Write; canWrite?: boolean }) {
   const { inv } = props;
+  const canWrite = props.canWrite ?? true;
   const empty = (): JumpHostFields & { name: string } => ({ name: "", address: "", credential: inv.credentials[0]?.name ?? "", ssh_algorithms: "modern" });
   const [f, setF] = useState(empty);
   const [editing, setEditing] = useState<string | null>(null);
@@ -300,7 +302,7 @@ export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: ()
       title="Jump hosts"
       flush
       foot={
-        !props.adding ? (
+        canWrite && !props.adding ? (
           <button type="button" onClick={props.onAdding}>
             Add jump host
           </button>
@@ -308,7 +310,7 @@ export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: ()
       }
     >
       <div class="inv-table jump" role="table" aria-label="Jump hosts">
-        {inv.jump_hosts.length || props.adding ? (
+        {inv.jump_hosts.length || (canWrite && props.adding) ? (
           <div class="inv-t jump inv-head" role="row">
             <span>name</span>
             <span>address</span>
@@ -321,9 +323,9 @@ export function JumpHosts(props: { inv: Inventory; adding: boolean; onAdding: ()
           <Empty role="row">no jump host</Empty>
         )}
         {inv.jump_hosts.map((j) => (
-          <JumpHostRow key={j.name} inv={inv} j={j} editing={editing === j.name} onEdit={(on) => setEditing(on ? j.name : null)} write={props.write} />
+          <JumpHostRow key={j.name} inv={inv} j={j} editing={canWrite && editing === j.name} canWrite={canWrite} onEdit={(on) => setEditing(on ? j.name : null)} write={props.write} />
         ))}
-        {props.adding ? (
+        {canWrite && props.adding ? (
           <div class="inv-t jump" role="row" aria-label="New jump host">
             <span class="edit">
               <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />

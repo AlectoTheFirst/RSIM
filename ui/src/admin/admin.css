@@ -1,0 +1,172 @@
+/* The styles of the Admin Settings view. Each colour, font and size is a
+   custom property of the theme. */
+
+.admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-pad);
+}
+
+.admin-form-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--card-pad) var(--fact-gap);
+  align-items: flex-end;
+}
+
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--button-gap);
+  min-width: 0;
+}
+
+.admin-field > label {
+  font-weight: var(--weight-control);
+}
+
+.admin-field input[type="text"],
+.admin-field input[type="password"],
+.admin-field input[type="url"],
+.admin-field select {
+  width: var(--admin-field);
+  max-width: 100%;
+}
+
+.admin-field input.short {
+  width: var(--token-days);
+}
+
+.admin-field textarea {
+  width: 100%;
+  min-height: var(--admin-textarea);
+  padding: var(--input-pad);
+  color: var(--ink);
+  background: var(--surface);
+  border: var(--hairline) solid var(--control);
+  border-radius: var(--input-radius);
+  resize: vertical;
+  font-family: var(--value-family);
+  font-size: var(--value-size);
+  line-height: var(--value-line);
+}
+
+.admin-field textarea:focus-visible {
+  outline: var(--focus-ring) solid var(--action-ink);
+  outline-offset: var(--focus-offset);
+}
+
+.admin-field-wide {
+  width: 100%;
+}
+
+.admin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mark-gap);
+  min-height: var(--input);
+}
+
+.admin-form input[type="checkbox"] {
+  height: auto;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--action);
+}
+
+.admin-form input[type="checkbox"]:focus-visible {
+  outline: var(--focus-ring) solid var(--action-ink);
+  outline-offset: var(--focus-offset);
+}
+
+.admin-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--button-gap) var(--fact-gap);
+  align-items: center;
+}
+
+.admin-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--mark-gap);
+}
+
+.admin-table-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.admin-row {
+  display: grid;
+  align-items: center;
+  width: max-content;
+  min-width: 100%;
+  min-height: var(--row);
+  padding: var(--button-gap) 0;
+  border-bottom: var(--hairline) solid var(--rule);
+}
+
+.admin-row > * {
+  padding: 0 var(--cell-pad);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-row:hover {
+  background: var(--raise);
+}
+
+.admin-row.admin-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  min-height: var(--button);
+  padding: 0;
+  background: var(--raise);
+  font-weight: var(--weight-control);
+}
+
+.admin-row.users {
+  grid-template-columns:
+    var(--admin-name) var(--admin-medium) var(--admin-wide) var(--admin-small) var(--admin-small)
+    var(--token-time) minmax(max-content, 1fr);
+}
+
+.admin-row.tiers {
+  grid-template-columns:
+    var(--admin-name) var(--admin-small) var(--token-scopes) var(--token-tables) var(--admin-small)
+    minmax(max-content, 1fr);
+}
+
+.admin-row.groups {
+  grid-template-columns:
+    var(--admin-medium) var(--admin-wide) var(--admin-name) var(--admin-small) var(--admin-small)
+    minmax(max-content, 1fr);
+}
+
+.admin-row.providers {
+  grid-template-columns:
+    var(--admin-name) var(--admin-medium) var(--admin-small) var(--admin-small) var(--admin-wide)
+    minmax(max-content, 1fr);
+}
+
+.admin-row.tokens {
+  grid-template-columns:
+    var(--admin-name) var(--admin-small) var(--token-name) var(--token-scopes) var(--token-tables)
+    var(--token-time) var(--token-time) var(--token-state) minmax(max-content, 1fr);
+}
+
+.admin-row.events {
+  grid-template-columns:
+    var(--token-time) var(--admin-medium) var(--admin-name) var(--admin-name) var(--admin-medium)
+    minmax(var(--admin-wide), 1fr);
+}
+
+.admin-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--button-gap);
+}

@@ -87,6 +87,7 @@ pub struct State {
     long_queries: Mutex<LongQueries>,
     pub(crate) inventory: Option<crate::inventory::InventoryHandle>,
     pub(crate) rate: crate::auth::Rate,
+    pub(crate) sso: crate::sso::SsoRuntime,
 }
 
 impl State {
@@ -107,6 +108,7 @@ impl State {
             long_queries: Mutex::new(LongQueries::default()),
             inventory: None,
             rate: crate::auth::Rate::default(),
+            sso: crate::sso::SsoRuntime::default(),
         }
     }
 
@@ -462,7 +464,14 @@ pub fn handle(state: &State, req: &Request) -> Response {
     if let Some(p) = check_host(state, req) {
         return p.response();
     }
-    let origin = req.headers.get("origin").cloned();
+    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').skip(1).collect();
+    let is_saml_acs =
+        req.method == "POST" && matches!(segs.as_slice(), ["v1", "auth", "sso", _, "acs"]);
+    let origin = if is_saml_acs {
+        None
+    } else {
+        req.headers.get("origin").cloned()
+    };
     if let Some(o) = &origin
         && !state.settings.allow_origins.contains(o)
         && !own_origin(state, o)
@@ -482,7 +491,6 @@ pub fn handle(state: &State, req: &Request) -> Response {
         )
         .response();
     }
-    let segs: Vec<&str> = req.path.trim_end_matches('/').split('/').skip(1).collect();
     let user = if req.method == "OPTIONS" {
         None
     } else {
@@ -692,6 +700,30 @@ fn route(
         }
         ["v1", "tables"] => {
             method(req, "GET")?;
+            if let Some(u) = user
+                && u.allowed_tables.is_some()
+            {
+                #[derive(serde::Serialize)]
+                struct FilteredTablesOut<'a> {
+                    rsim_json: u32,
+                    kind: &'a str,
+                    tables: Vec<&'static rsim_contract::table::TableDef>,
+                }
+                let cat = tables::catalog();
+                let filtered = FilteredTablesOut {
+                    rsim_json: cat.rsim_json,
+                    kind: &cat.kind,
+                    tables: cat
+                        .tables
+                        .iter()
+                        .filter(|def| u.allows_table(def.name))
+                        .collect(),
+                };
+                let mut r = json_response(&filtered);
+                r.headers
+                    .push(("cache-control".into(), "private, no-store".into()));
+                return Ok(r);
+            }
             Ok(cached(req, contract, json_response(&tables::catalog())))
         }
         ["v1", "claims"] => {
@@ -751,6 +783,16 @@ fn route(
                     format!("down is not a parameter of {}", req.path),
                 ));
             }
+            let whatif = !down.is_empty()
+                || twin.contains('~')
+                || params(req).get("against").is_some_and(|a| a.contains('~'));
+            if whatif && user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_WHATIF_READ)) {
+                return Err(problem(
+                    403,
+                    "forbidden",
+                    "what-if twins require the scope rsim.whatif.read".into(),
+                ));
+            }
             let t = match state.twin(twin)? {
                 Resolved::Twin(t) => t,
                 // A new query on the alias gets its resource on the snapshot
@@ -791,8 +833,10 @@ fn route(
             // The ETag of a request with `against` holds the compared twin.
             // A request whose `against` names no held twin gets no ETag,
             // and a request that reads the suite folder gets none.
+            let restricted_search =
+                rest == ["search"] && user.is_some_and(|u| u.allowed_tables.is_some());
             let etag = match params(req).get("against") {
-                _ if crate::openapi::reads_suites(rest) => None,
+                _ if crate::openapi::reads_suites(rest) || restricted_search => None,
                 None => Some(format!("{}.{contract}", t.loaded.identity.id)),
                 Some(a) => state
                     .held(a)
@@ -802,7 +846,7 @@ fn route(
             if let Some(res) = etag.as_deref().and_then(|e| not_modified(req, e)) {
                 return Ok(res);
             }
-            let res = twin_route(state, req, &t, rest)?;
+            let res = twin_route(state, req, &t, rest, user)?;
             Ok(match etag {
                 Some(e) if res.status == 200 && req.method == "GET" => cached(req, e, res),
                 _ => res,
@@ -882,6 +926,7 @@ fn twin_route(
     req: &Request,
     t: &TwinRef,
     rest: &[&str],
+    user: Option<&rsim_inventory::Principal>,
 ) -> Result<Response, Problem> {
     let top = t.topology.as_str();
     let l = t.loaded.as_ref();
@@ -908,7 +953,13 @@ fn twin_route(
         ["search"] => {
             method(req, "GET")?;
             let q = p.get("q").copied().unwrap_or_default();
-            Ok(json_response(&tables::search(top, l, q).map_err(err)?))
+            let mut out = tables::search(top, l, q).map_err(err)?;
+            if let Some(u) = user
+                && u.allowed_tables.is_some()
+            {
+                out.groups.retain(|g| u.allows_table(&g.table));
+            }
+            Ok(json_response(&out))
         }
         ["coverage"] => {
             method(req, "GET")?;
@@ -916,6 +967,13 @@ fn twin_route(
         }
         ["tables", table, verb] => {
             method(req, "GET")?;
+            if user.is_some_and(|u| !u.allows_table(table)) {
+                return Err(problem(
+                    403,
+                    "forbidden",
+                    format!("access to table {table} is not permitted"),
+                ));
+            }
             let reserved: &[&str] = match *verb {
                 "top" => &["column", "count", "ascending"],
                 "diff" => &["against"],
@@ -1077,7 +1135,16 @@ fn twin_route(
             };
             match p.get("source_lines").copied() {
                 None | Some("false") | Some("0") => {}
-                Some("true") | Some("1") => rsim_cli::sources::attach(&mut o, l),
+                Some("true") | Some("1") => {
+                    if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_SOURCES)) {
+                        return Err(problem(
+                            403,
+                            "forbidden",
+                            "source_lines requires the scope rsim.twin.sources".into(),
+                        ));
+                    }
+                    rsim_cli::sources::attach(&mut o, l);
+                }
                 Some(v) => {
                     return Err(problem(
                         422,
@@ -1183,7 +1250,7 @@ fn twin_route(
         }
         ["batch"] => {
             method(req, "POST")?;
-            batch(state, req, t)
+            batch(state, req, t, user)
         }
         ["suites", suite] => {
             method(req, "GET")?;
@@ -1383,7 +1450,12 @@ pub const MAX_BATCH: usize = 100;
 /// "claim", "claim": ..., "query": {...} | "devices": [...]}` or `{"op":
 /// "table", "table": ..., "verb": ..., ...}`. The answer has one JSON line
 /// for each item: its result, or its problem object.
-fn batch(state: &State, req: &Request, t: &TwinRef) -> Result<Response, Problem> {
+fn batch(
+    state: &State,
+    req: &Request,
+    t: &TwinRef,
+    user: Option<&rsim_inventory::Principal>,
+) -> Result<Response, Problem> {
     let top = t.topology.as_str();
     let l = t.loaded.as_ref();
     let body: Value = serde_json::from_slice(&req.body)
@@ -1405,6 +1477,13 @@ fn batch(state: &State, req: &Request, t: &TwinRef) -> Result<Response, Problem>
             let err = from_query_error;
             match item["op"].as_str() {
                 Some("query") => {
+                    if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_QUERY)) {
+                        return Err(problem(
+                            403,
+                            "forbidden",
+                            "batch query requires the scope rsim.twin.query".into(),
+                        ));
+                    }
                     let Some(Value::Object(m)) = item.get("query") else {
                         return Err(problem(
                             422,
@@ -1440,6 +1519,13 @@ fn batch(state: &State, req: &Request, t: &TwinRef) -> Result<Response, Problem>
                     })
                 }
                 Some("claim") => {
+                    if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_CLAIMS)) {
+                        return Err(problem(
+                            403,
+                            "forbidden",
+                            "batch claim requires the scope rsim.twin.claims".into(),
+                        ));
+                    }
                     let mut m = item.as_object().cloned().unwrap_or_default();
                     m.remove("op");
                     m.insert("topology".into(), json!(top));
@@ -1448,12 +1534,26 @@ fn batch(state: &State, req: &Request, t: &TwinRef) -> Result<Response, Problem>
                     Ok(to_text(&claims::run(top, l, &a).map_err(err)?, false))
                 }
                 Some("table") => {
+                    if user.is_some_and(|u| !u.has(rsim_inventory::SCOPE_TWIN_TABLES)) {
+                        return Err(problem(
+                            403,
+                            "forbidden",
+                            "batch table requires the scope rsim.twin.tables".into(),
+                        ));
+                    }
                     let mut m = item.as_object().cloned().unwrap_or_default();
                     m.remove("op");
                     m.insert("topology".into(), json!(top));
                     let a: rsim_contract::args::TableQueryArgs =
                         serde_json::from_value(Value::Object(m))
                             .map_err(|e| problem(422, "invalid_query", e.to_string()))?;
+                    if user.is_some_and(|u| !u.allows_table(&a.table)) {
+                        return Err(problem(
+                            403,
+                            "forbidden",
+                            format!("access to table {} is not permitted", a.table),
+                        ));
+                    }
                     let s = &a.selection;
                     use rsim_contract::args::TableVerb;
                     Ok(match a.verb.unwrap_or_default() {
@@ -1602,11 +1702,14 @@ fn mcp(
             }
         }
     }
-    let author = user.map_or(rsim_mcp::tools::AUTHOR, |u| u.name.as_str());
-    let tools = state
-        .mcp
-        .clone()
-        .for_author(author, crate::scenarios::can_write(user));
+    let tools = match user {
+        Some(u) => state.mcp.clone().with_access(rsim_mcp::tools::ToolAccess {
+            author: u.name.clone(),
+            scopes: Some(u.scopes.clone()),
+            allowed_tables: u.allowed_tables.clone(),
+        }),
+        None => state.mcp.clone().for_author(rsim_mcp::tools::AUTHOR, true),
+    };
     let mut server = rsim_mcp::server::Server::without_handshake(tools);
     Ok(match server.handle_line(&req.body) {
         Some(line) => Response {

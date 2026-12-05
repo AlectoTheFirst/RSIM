@@ -100,11 +100,20 @@ export function DevicePanel(props: {
   refuse: Refuse;
   onClose: () => void;
   returnFocus?: Focus;
+  canWrite?: boolean;
+  canCollect?: boolean;
 }) {
   const { stored, inv } = props;
+  const canWrite = props.canWrite ?? true;
+  const canCollect = props.canCollect ?? true;
   const [draft, set, revert, reset] = useDraft(deviceDraft(stored));
-  const save = () => saveBody(deviceBody(stored, draft), stored, putDevice, props.write, props.refuse);
-  const h = panelHandlers((k, v) => void set(k, v), save, revert);
+  const save = () => {
+    if (!canWrite) return;
+    saveBody(deviceBody(stored, draft), stored, putDevice, props.write, props.refuse);
+  };
+  const h = panelHandlers((k, v) => {
+    if (canWrite) void set(k, v);
+  }, save, revert);
   const id = `dev-${stored.name}`;
   const group = inv.groups.find((g) => g.name === draft.group) ?? null;
   const vendor = group?.vendor ?? props.vendor;
@@ -116,9 +125,11 @@ export function DevicePanel(props: {
       returnFocus={props.returnFocus}
       foot={
         <>
-          <button type="button" class="primary" onClick={save}>
-            Save
-          </button>
+          {canWrite ? (
+            <button type="button" class="primary" onClick={save}>
+              Save
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => {
@@ -126,20 +137,22 @@ export function DevicePanel(props: {
               props.onClose();
             }}
           >
-            Cancel
+            {canWrite ? "Cancel" : "Close"}
           </button>
-          <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} />
+          {canCollect ? <CollectButton run={() => collectDevice(stored.name)} refuse={props.refuse} /> : null}
           <span class="inv-grow" />
-          <DeleteButton
-            name={stored.name}
-            named
-            onDelete={() =>
-              props.write(() => deleteDevice(stored.name)).then((ok) => {
-                if (ok) props.onClose();
-                return ok;
-              })
-            }
-          />
+          {canWrite ? (
+            <DeleteButton
+              name={stored.name}
+              named
+              onDelete={() =>
+                props.write(() => deleteDevice(stored.name)).then((ok) => {
+                  if (ok) props.onClose();
+                  return ok;
+                })
+              }
+            />
+          ) : null}
         </>
       }
     >
@@ -165,11 +178,29 @@ export function DevicePanel(props: {
 }
 
 /** The panel of a stored group. */
-export function GroupPanel(props: { g: Group; inv: Inventory; vendors: Vendors | null; defaults: SettingDefaults; write: Write; refuse: Refuse; onClose: () => void; returnFocus?: Focus }) {
+export function GroupPanel(props: {
+  g: Group;
+  inv: Inventory;
+  vendors: Vendors | null;
+  defaults: SettingDefaults;
+  write: Write;
+  refuse: Refuse;
+  onClose: () => void;
+  returnFocus?: Focus;
+  canWrite?: boolean;
+  canCollect?: boolean;
+}) {
   const { g, inv } = props;
+  const canWrite = props.canWrite ?? true;
+  const canCollect = props.canCollect ?? true;
   const [draft, set, revert, reset] = useDraft(groupDraft(g));
-  const save = () => saveBody(groupBody(g, draft), g, putGroup, props.write, props.refuse);
-  const h = panelHandlers((k, v) => void set(k, v), save, revert);
+  const save = () => {
+    if (!canWrite) return;
+    saveBody(groupBody(g, draft), g, putGroup, props.write, props.refuse);
+  };
+  const h = panelHandlers((k, v) => {
+    if (canWrite) void set(k, v);
+  }, save, revert);
   const id = `grp-${g.name}`;
   return (
     <Panel
@@ -179,9 +210,11 @@ export function GroupPanel(props: { g: Group; inv: Inventory; vendors: Vendors |
       returnFocus={props.returnFocus}
       foot={
         <>
-          <button type="button" class="primary" onClick={save}>
-            Save
-          </button>
+          {canWrite ? (
+            <button type="button" class="primary" onClick={save}>
+              Save
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => {
@@ -189,20 +222,22 @@ export function GroupPanel(props: { g: Group; inv: Inventory; vendors: Vendors |
               props.onClose();
             }}
           >
-            Cancel
+            {canWrite ? "Cancel" : "Close"}
           </button>
-          <CollectButton run={() => collectGroup(g.name)} refuse={props.refuse} />
+          {canCollect ? <CollectButton run={() => collectGroup(g.name)} refuse={props.refuse} /> : null}
           <span class="inv-grow" />
-          <DeleteButton
-            name={g.name}
-            named
-            onDelete={() =>
-              props.write(() => deleteGroup(g.name)).then((ok) => {
-                if (ok) props.onClose();
-                return ok;
-              })
-            }
-          />
+          {canWrite ? (
+            <DeleteButton
+              name={g.name}
+              named
+              onDelete={() =>
+                props.write(() => deleteGroup(g.name)).then((ok) => {
+                  if (ok) props.onClose();
+                  return ok;
+                })
+              }
+            />
+          ) : null}
         </>
       }
     >

@@ -241,11 +241,7 @@ impl Server {
         if self.legacy {
             return match method {
                 "ping" => Ok("{}".to_string()),
-                "tools/list" => Ok(to_line(&json!({"tools": definitions(
-                    &self.tools.names(),
-                    self.tools.has_scenarios(),
-                    self.tools.has_suites(),
-                )}))),
+                "tools/list" => Ok(to_line(&json!({"tools": self.visible_definitions()}))),
                 "tools/call" => self.tools_call(params, None),
                 _ => Err(not_found(method)),
             };
@@ -265,16 +261,37 @@ impl Server {
             }))),
             "tools/list" => Ok(to_line(&json!({
                 "resultType": "complete",
-                "tools": definitions(
-                        &self.tools.names(),
-                        self.tools.has_scenarios(),
-                        self.tools.has_suites(),
-                    ),
+                "tools": self.visible_definitions(),
                 "ttlMs": TTL_MS,
-                "cacheScope": "public"
+                "cacheScope": if self.tools.is_scoped() { "private" } else { "public" }
             }))),
             _ => self.tools_call(params, Some("complete")),
         }
+    }
+
+    fn visible_definitions(&self) -> Value {
+        let all = definitions(
+            &self.tools.names(),
+            self.tools.has_scenarios(),
+            self.tools.has_suites(),
+        );
+        if !self.tools.is_scoped() {
+            return all;
+        }
+        let Value::Array(items) = all else {
+            return all;
+        };
+        Value::Array(
+            items
+                .into_iter()
+                .filter(|item| {
+                    item.get("name")
+                        .and_then(Value::as_str)
+                        .and_then(Tools::required_scope)
+                        .is_none_or(|scope| self.tools.has_scope(scope))
+                })
+                .collect(),
+        )
     }
 
     fn tools_call(

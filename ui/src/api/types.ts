@@ -36,8 +36,24 @@ export type FieldValue =
   | "unknown"
   | "absent"
   | "original";
+
+export type AuthSource = S["AuthSource"];
+export type SsoProtocol = S["SsoProtocol"];
+export type SsoProviderPublic = S["SsoProviderPublic"];
+export type SsoProvider = S["SsoProvider"];
+export type SsoProviderPut = S["SsoProviderPut"];
+export type AccessTier = S["AccessTier"];
+export type TierIn = S["TierIn"];
+export type GroupMapping = S["GroupMapping"];
+export type GroupMappingIn = S["GroupMappingIn"];
+export type User = S["User"];
+export type UserIn = S["UserIn"];
 export type Me = S["MeOut"];
 export type SetupState = S["SetupOut"];
 export type TokenInfo = S["TokenInfo"];
 export type TokenIn = S["TokenIn"];
 export type NewToken = S["NewTokenOut"];
+export type AdminTokenInfo = S["AdminTokenInfo"];
+export type AuthSettings = S["AuthSettings"];
+export type AuthEvent = S["AuthEvent"];
+export type AuthEventPage = S["AuthEventPage"];

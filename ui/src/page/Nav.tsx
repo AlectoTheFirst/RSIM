@@ -1,7 +1,7 @@
 // The navigation of the top bar: the views of the page.
 import { NAV, type View } from "./frame";
 
-function Item(props: { view: View; current: View; href: string; onView: (v: View) => void; badge?: number }) {
+function Item(props: { view: View; current: View | null; href: string; onView: (v: View) => void; badge?: number }) {
   return (
     <a
       class="nav-item"
@@ -20,10 +20,11 @@ function Item(props: { view: View; current: View; href: string; onView: (v: View
 }
 
 /** The views as links. `href` gives the URL of a view. */
-export function Nav(props: { view: View; href: (v: View) => string; onView: (v: View) => void; whatIfCount?: number }) {
+export function Nav(props: { view: View | null; views?: readonly View[]; href: (v: View) => string; onView: (v: View) => void; whatIfCount?: number }) {
+  const views = props.views ?? NAV;
   return (
     <nav class="nav" aria-label="Views">
-      {NAV.map((v) => (
+      {views.map((v) => (
         <Item view={v} current={props.view} href={props.href(v)} onView={props.onView} badge={v === "What-If" ? props.whatIfCount : undefined} />
       ))}
     </nav>

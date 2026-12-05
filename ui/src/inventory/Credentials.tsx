@@ -109,7 +109,7 @@ function SourceCell(props: { c: Credential }) {
   );
 }
 
-function CredentialRow(props: { inv: Inventory; c: Credential; keyPresent: boolean; editing: boolean; onEdit: (on: boolean) => void; write: Write; refuse: Refuse }) {
+function CredentialRow(props: { inv: Inventory; c: Credential; keyPresent: boolean; editing: boolean; canWrite: boolean; onEdit: (on: boolean) => void; write: Write; refuse: Refuse }) {
   const { inv, c } = props;
   const [f, setF] = useState<CredentialFields>(() => credentialFields(c));
   const save = () => {
@@ -123,7 +123,7 @@ function CredentialRow(props: { inv: Inventory; c: Credential; keyPresent: boole
   return (
     <div class="inv-t cred" role="row">
       <span class="t-value">{c.name}</span>
-      {props.editing ? (
+      {props.editing && props.canWrite ? (
         <CredentialEdit f={f} stored={c} keyPresent={props.keyPresent} onChange={(x) => setF({ ...f, ...x })} keys={keys} autoFocus />
       ) : (
         <>
@@ -132,7 +132,7 @@ function CredentialRow(props: { inv: Inventory; c: Credential; keyPresent: boole
         </>
       )}
       <span class="group">
-        {props.editing ? (
+        {!props.canWrite ? null : props.editing ? (
           <>
             <button type="button" class="primary" onClick={save}>
               Save
@@ -160,8 +160,9 @@ function CredentialRow(props: { inv: Inventory; c: Credential; keyPresent: boole
   );
 }
 
-export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: () => void; onClose: () => void; writeNew: WriteNew; write: Write; refuse: Refuse }) {
+export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: () => void; onClose: () => void; writeNew: WriteNew; write: Write; refuse: Refuse; canWrite?: boolean }) {
   const { inv } = props;
+  const canWrite = props.canWrite ?? true;
   const [key, setKey] = useState<SecretKeyOut | null>(null);
   useEffect(() => {
     getSecretKey()
@@ -191,7 +192,7 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
       head={key && !keyPresent ? <HatchMark title="rsim-api has no RSIM_SECRET_KEY">no secret key</HatchMark> : undefined}
       flush
       foot={
-        !props.adding ? (
+        canWrite && !props.adding ? (
           <button type="button" onClick={props.onAdding}>
             Add credential
           </button>
@@ -199,7 +200,7 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
       }
     >
       <div class="inv-table cred" role="table" aria-label="Credentials">
-        {inv.credentials.length || props.adding ? (
+        {inv.credentials.length || (canWrite && props.adding) ? (
           <div class="inv-t cred inv-head" role="row">
             <span>name</span>
             <span>source</span>
@@ -210,9 +211,9 @@ export function Credentials(props: { inv: Inventory; adding: boolean; onAdding: 
           <Empty role="row">no credential</Empty>
         )}
         {inv.credentials.map((c) => (
-          <CredentialRow key={c.name} inv={inv} c={c} keyPresent={keyPresent} editing={editing === c.name} onEdit={(on) => setEditing(on ? c.name : null)} write={props.write} refuse={props.refuse} />
+          <CredentialRow key={c.name} inv={inv} c={c} keyPresent={keyPresent} editing={canWrite && editing === c.name} canWrite={canWrite} onEdit={(on) => setEditing(on ? c.name : null)} write={props.write} refuse={props.refuse} />
         ))}
-        {props.adding ? (
+        {canWrite && props.adding ? (
           <div class="inv-t cred" role="row" aria-label="New credential">
             <span class="edit">
               <input class="t-value" aria-label="name" value={f.name} spellcheck={false} autoFocus onInput={(e) => setF({ ...f, name: e.currentTarget.value })} onKeyDown={keys} />
