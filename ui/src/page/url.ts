@@ -30,6 +30,20 @@ export function scenarioOf(search: string): string | null {
   return new URLSearchParams(search).get("scenario");
 }
 
+/** The draft name of a URL, or null. */
+export function draftOf(search: string): string | null {
+  return new URLSearchParams(search).get("draft");
+}
+
+/** The URL `search` with the parameter `draft` set to `draft`, or removed with null. */
+export function withDraft(search: string, draft: string | null): string {
+  const u = new URLSearchParams(search);
+  if (draft) u.set("draft", draft);
+  else u.delete("draft");
+  const s = u.toString();
+  return s ? `?${s}` : "";
+}
+
 /** The query id of a URL, or null. */
 export function queryOf(search: string): string | null {
   return new URLSearchParams(search).get("q");
@@ -45,11 +59,12 @@ export function deviceTopologySearch(twin: string, device: string): string {
   return `?${new URLSearchParams({ view: "topology", twin, device }).toString()}`;
 }
 
-/** The URL of the What-If view, optionally pinned to a named scenario. */
-export function whatIfSearch(twin: string, scenario?: string | null): string {
+/** The URL of the What-If view, optionally pinned to a named scenario or a draft. */
+export function whatIfSearch(twin: string, scenario?: string | null, draft?: string | null): string {
   const u = new URLSearchParams({ view: "whatif" });
   if (twin) u.set("twin", twin);
   if (scenario) u.set("scenario", scenario);
+  if (draft) u.set("draft", draft);
   return `?${u.toString()}`;
 }
 

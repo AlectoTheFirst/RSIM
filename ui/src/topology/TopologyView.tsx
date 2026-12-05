@@ -37,9 +37,7 @@ export interface TopologyProps {
   onEntryPoint?: (ingress: string) => void;
   /** Active what-if overlay marks for downed links and edited devices. */
   whatIf?: TopologyOverlay | null;
-  whatIfNamed?: boolean;
-  onWhatIfNamed?: (title: string | null, edits: EditIn[]) => Promise<void>;
-  onWhatIfDown?: (target: string) => void;
+  onWhatIfEdit?: (title: string | null, edits: EditIn[]) => Promise<void>;
   canExport?: boolean;
   canReadSources?: boolean;
   canReadInventory?: boolean;
@@ -325,9 +323,7 @@ export function TopologyView(props: TopologyProps) {
           const next = expandScope(scope, d);
           return next ? () => setScope(next) : null;
         }}
-        whatIfNamed={props.whatIfNamed}
-        onWhatIfNamed={props.onWhatIfNamed}
-        onWhatIfDown={props.onWhatIfDown}
+        onWhatIfEdit={props.onWhatIfEdit}
         canReadSources={canReadSources}
         canReadDevices={canReadDevices}
         canReadAttachments={canReadAttachments}
