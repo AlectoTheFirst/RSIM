@@ -1,31 +1,38 @@
 // The Settings view: administration of users, access tiers, SSO providers,
-// group mappings, API tokens, authentication settings and audit events.
+// group mappings, API tokens, authentication settings, Git sources and audit
+// events.
 import { useEffect, useState } from "preact/hooks";
 import {
   createGroupMapping,
+  deleteGithubSource,
   deleteGroupMapping,
   deleteSsoProvider,
   deleteTier,
   deleteUser,
   getAuthSettings,
+  getSecretKey,
   listAdminTokens,
   listAuthEvents,
+  listGithubSources,
   listGroupMappings,
   listSsoProviders,
   listTiers,
   listUsers,
   putAuthSettings,
+  putGithubSource,
   putGroupMapping,
   putSsoProvider,
   putTier,
   putUser,
   revokeAdminToken,
+  syncGithubSource,
 } from "../api/client";
 import type {
   AccessTier,
   AdminTokenInfo,
   AuthEvent,
   AuthSettings,
+  GithubSource,
   GroupMapping,
   Me,
   SsoProtocol,
@@ -38,9 +45,10 @@ import { Icon } from "../page/Icon";
 import { Pill } from "../page/Pill";
 import { Tabs } from "../page/Tabs";
 import { toast } from "../page/notes";
+import { type GithubFields, githubBody, githubFields, webhookUrl } from "./github";
 import "./admin.css";
 
-type AdminTab = "users" | "tiers" | "groups" | "providers" | "tokens" | "settings" | "events";
+type AdminTab = "users" | "tiers" | "groups" | "providers" | "tokens" | "github" | "settings" | "events";
 
 const ADMIN_TABS: readonly { id: AdminTab; label: string }[] = [
   { id: "users", label: "Users" },
@@ -48,6 +56,7 @@ const ADMIN_TABS: readonly { id: AdminTab; label: string }[] = [
   { id: "groups", label: "Group mappings" },
   { id: "providers", label: "SSO providers" },
   { id: "tokens", label: "API tokens" },
+  { id: "github", label: "GitHub" },
   { id: "settings", label: "Settings" },
   { id: "events", label: "Events" },
 ];
@@ -1165,6 +1174,270 @@ function ProvidersTab(props: { providers: SsoProvider[] | null; problem: string 
   );
 }
 
+function GithubTab() {
+  const [sources, setSources] = useState<GithubSource[] | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [secrets, setSecrets] = useState(false);
+  const [editing, setEditing] = useState<GithubSource | "new" | null>(null);
+  const [fields, setFields] = useState<GithubFields>(() => githubFields(null));
+  const [busy, setBusy] = useState(false);
+  const [syncing, setSyncing] = useState<string | null>(null);
+  const [formErr, setFormErr] = useState<string | null>(null);
+
+  const reload = () =>
+    listGithubSources()
+      .then((list) => {
+        setSources(list);
+        setProblem(null);
+      })
+      .catch((x: unknown) => setProblem(problemText(x)));
+
+  useEffect(() => {
+    void reload();
+    getSecretKey()
+      .then((k) => setSecrets(k.present))
+      .catch(() => setSecrets(false));
+  }, []);
+
+  const set = <K extends keyof GithubFields>(k: K, v: GithubFields[K]) => setFields((f) => ({ ...f, [k]: v }));
+
+  const open = (s: GithubSource | "new") => {
+    setEditing(s);
+    setFields(githubFields(s === "new" ? null : s));
+    setFormErr(null);
+  };
+
+  const save = (e: Event) => {
+    e.preventDefault();
+    const r = githubBody(fields, secrets);
+    if (!r.ok) {
+      setFormErr(r.error);
+      return;
+    }
+    setBusy(true);
+    setFormErr(null);
+    putGithubSource(fields.slug, r.body)
+      .then(() => {
+        toast(`${fields.slug} saved`);
+        setEditing(null);
+        return reload();
+      })
+      .catch((x: unknown) => setFormErr(problemText(x)))
+      .finally(() => setBusy(false));
+  };
+
+  const remove = (s: GithubSource) => {
+    deleteGithubSource(s.slug)
+      .then(() => {
+        toast(`${s.slug} deleted`);
+        if (editing !== "new" && editing?.slug === s.slug) setEditing(null);
+        return reload();
+      })
+      .catch((x: unknown) => toast(problemText(x)));
+  };
+
+  const sync = (s: GithubSource) => {
+    setSyncing(s.slug);
+    syncGithubSource(s.slug)
+      .then((out) => {
+        toast(out.last_error ? `${s.slug} synced with errors` : `${s.slug} synced`);
+        return reload();
+      })
+      .catch((x: unknown) => toast(problemText(x)))
+      .finally(() => setSyncing(null));
+  };
+
+  const copyWebhook = (s: GithubSource) =>
+    navigator.clipboard
+      .writeText(webhookUrl(window.location.origin, s.slug))
+      .then(() => toast("webhook URL copied"))
+      .catch(() => toast("webhook URL not copied"));
+
+  const text = (id: keyof GithubFields, label: string, required = false) => (
+    <div class="admin-field">
+      <label class="t-label" for={`admin-gh-${id}`}>
+        {label}
+      </label>
+      <input
+        id={`admin-gh-${id}`}
+        type="text"
+        class="t-query"
+        value={fields[id] as string}
+        required={required}
+        spellcheck={false}
+        onInput={(e) => set(id, e.currentTarget.value)}
+      />
+    </div>
+  );
+
+  const secret = (id: "token" | "webhookSecret", label: string, stored: boolean) => (
+    <div class="admin-field">
+      <label class="t-label" for={`admin-gh-${id}`}>
+        {label}
+      </label>
+      <input
+        id={`admin-gh-${id}`}
+        type="password"
+        value={fields[id]}
+        placeholder={stored ? "unchanged" : ""}
+        autoComplete="new-password"
+        onInput={(e) => set(id, e.currentTarget.value)}
+      />
+    </div>
+  );
+
+  return (
+    <>
+      {editing !== null ? (
+        <Card title={editing === "new" ? "New GitHub source" : `Edit ${editing.slug}`}>
+          <form class="admin-form" onSubmit={save}>
+            <div class="admin-form-grid">
+              {editing === "new" ? text("slug", "Slug", true) : null}
+              {text("repo", "Repository", true)}
+              {text("branch", "Branch")}
+              {text("scenariosPath", "Scenario folder")}
+              {text("suitesPath", "Suite folder")}
+              <label class="admin-check">
+                <input type="checkbox" checked={fields.includePrs} onChange={(e) => set("includePrs", e.currentTarget.checked)} />
+                <span>Pull request sync</span>
+              </label>
+              <div class="admin-field">
+                <label class="t-label" for="admin-gh-poll">
+                  Poll interval
+                </label>
+                <span class="admin-unit">
+                  <input
+                    id="admin-gh-poll"
+                    type="number"
+                    min={0}
+                    max={86400}
+                    value={fields.pollSeconds}
+                    onInput={(e) => set("pollSeconds", e.currentTarget.value)}
+                  />
+                  <span class="muted">s</span>
+                </span>
+              </div>
+              {text("apiBase", "API base")}
+              {secrets ? secret("token", "Token", editing !== "new" && editing.has_token === true) : null}
+              {secrets ? secret("webhookSecret", "Webhook secret", editing !== "new" && editing.has_webhook_secret === true) : null}
+            </div>
+            <div class="admin-field admin-field-wide">
+              <label class="t-label" for="admin-gh-ca">
+                CA certificates
+              </label>
+              <textarea
+                id="admin-gh-ca"
+                value={fields.caPem}
+                spellcheck={false}
+                placeholder="-----BEGIN CERTIFICATE-----"
+                onInput={(e) => set("caPem", e.currentTarget.value)}
+              />
+            </div>
+            {formErr ? (
+              <span class="auth-message" role="alert">
+                {formErr}
+              </span>
+            ) : null}
+            <span class="group">
+              <button type="submit" disabled={busy}>
+                Save
+              </button>
+              <button type="button" onClick={() => setEditing(null)}>
+                Cancel
+              </button>
+            </span>
+          </form>
+        </Card>
+      ) : null}
+      <Card
+        title="GitHub sources"
+        head={
+          <span class="page-actions">
+            <button type="button" onClick={() => open("new")}>
+              <span class="with-icon">
+                <Icon name="add" />
+                Add source
+              </span>
+            </button>
+          </span>
+        }
+        flush
+        fill
+      >
+        {problem ? (
+          <Empty problem>{problem}</Empty>
+        ) : !sources ? (
+          <Empty>loading</Empty>
+        ) : !sources.length ? (
+          <Empty>no GitHub source</Empty>
+        ) : (
+          <div class="admin-table-wrap" role="table" aria-label="GitHub sources">
+            <div class="admin-row github admin-head t-label" role="row">
+              <span role="columnheader">slug</span>
+              <span role="columnheader">repository</span>
+              <span role="columnheader">branch</span>
+              <span role="columnheader">folders</span>
+              <span role="columnheader">pull requests</span>
+              <span role="columnheader">poll interval</span>
+              <span role="columnheader">last sync</span>
+              <span role="columnheader">commit</span>
+              <span role="columnheader">webhook URL</span>
+              <span role="columnheader">last error</span>
+              <span role="columnheader" />
+            </div>
+            {sources.map((s) => (
+              <div key={s.slug} class="admin-row github" role="row">
+                <span class="t-value" role="cell">
+                  {s.slug}
+                </span>
+                <span class="t-value" role="cell">
+                  {s.repo}
+                </span>
+                <span class="t-value" role="cell">
+                  {s.branch}
+                </span>
+                <span class="t-value" role="cell">
+                  {s.scenarios_path}
+                  <br />
+                  {s.suites_path}
+                </span>
+                <span role="cell">{s.include_prs ? <Pill tone="deliver">on</Pill> : <span class="muted">off</span>}</span>
+                <span class="t-value" role="cell">
+                  {s.poll_seconds ? `${s.poll_seconds} s` : <span class="muted">off</span>}
+                </span>
+                <span class="t-value" role="cell">
+                  {timeText(s.last_synced_at, "never")}
+                </span>
+                <span class="t-value" role="cell">
+                  {s.last_sha ?? <span class="muted">none</span>}
+                </span>
+                <span class="t-value" role="cell">
+                  {webhookUrl(window.location.origin, s.slug)}
+                </span>
+                <span class="admin-error" role="cell">
+                  {s.last_error ?? <span class="muted">none</span>}
+                </span>
+                <span class="admin-actions" role="cell">
+                  <button type="button" onClick={() => void copyWebhook(s)}>
+                    Copy webhook URL
+                  </button>
+                  <button type="button" disabled={syncing !== null} onClick={() => sync(s)}>
+                    {syncing === s.slug ? "Syncing" : "Sync"}
+                  </button>
+                  <button type="button" onClick={() => open(s)}>
+                    Edit
+                  </button>
+                  <ArmedButton label="Delete" name={s.slug} onConfirm={() => remove(s)} />
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </>
+  );
+}
+
 function AdminTokensTab() {
   const [tokens, setTokens] = useState<AdminTokenInfo[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -1458,6 +1731,7 @@ export function AdminView(props: { user: Me }) {
       {tab === "groups" ? <GroupMappingsTab providers={providers ?? []} tiers={tiers ?? []} /> : null}
       {tab === "providers" ? <ProvidersTab providers={providers} problem={providersErr} reload={reloadProviders} /> : null}
       {tab === "tokens" ? <AdminTokensTab /> : null}
+      {tab === "github" ? <GithubTab /> : null}
       {tab === "settings" ? <SettingsTab /> : null}
       {tab === "events" ? <EventsTab /> : null}
     </>
