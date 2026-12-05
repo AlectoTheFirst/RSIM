@@ -273,6 +273,13 @@
   align-items: center;
 }
 
+.whatif-kv-wide {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--button-gap) var(--group-gap);
+  align-items: baseline;
+}
+
 /* Impact summary banner */
 
 .whatif-summary {
@@ -536,6 +543,70 @@
 
 .whatif-path-chain {
   overflow-wrap: anywhere;
+}
+
+.whatif-packets {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.whatif-verdict {
+  white-space: nowrap;
+}
+
+.whatif-count-muted {
+  opacity: 0.65;
+}
+
+.whatif-summary-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  padding: var(--card-pad);
+}
+
+.whatif-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--group-gap);
+}
+
+.whatif-cause-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--button-gap);
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: var(--card-pad);
+  background: var(--raise);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--input-radius);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--motion), background var(--motion);
+}
+
+.whatif-cause-card:hover {
+  border-color: var(--control);
+}
+
+.whatif-cause-card.selected {
+  border-color: var(--action-ink);
+  background: var(--selected);
+}
+
+.whatif-cause-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--focus-ring);
+}
+
+.whatif-group-child {
+  background: var(--raise);
 }
 
 /* Inline config source viewer */

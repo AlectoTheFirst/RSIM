@@ -108,6 +108,49 @@ fn result_changes(s: &mut String, list: &[rsim_contract::blast::ResultChange], t
     }
 }
 
+fn impact_word(impact: rsim_contract::blast::ImpactKind) -> &'static str {
+    match impact {
+        rsim_contract::blast::ImpactKind::Broken => "broken",
+        rsim_contract::blast::ImpactKind::Unverified => "unverified",
+        rsim_contract::blast::ImpactKind::Rerouted => "rerouted",
+        rsim_contract::blast::ImpactKind::Recovered => "recovered",
+        rsim_contract::blast::ImpactKind::Changed => "changed",
+    }
+}
+
+fn blast_causes(s: &mut String, list: &[rsim_contract::blast::BlastCause], total: usize) {
+    for c in list {
+        let place = match (&c.device, &c.function) {
+            (Some(d), Some(f)) if f.starts_with(&format!("{d}/")) => f.clone(),
+            (Some(d), Some(f)) => format!("{d} {f}"),
+            (Some(d), None) => d.clone(),
+            (None, Some(f)) => f.clone(),
+            (None, None) => "-".to_string(),
+        };
+        let _ = write!(
+            s,
+            "  {} {} to {} at {place} ({} flows, {} entry points)",
+            impact_word(c.impact),
+            c.before,
+            c.after,
+            c.flow_count,
+            c.entry_points_total
+        );
+        if let Some(fl) = &c.flood {
+            let _ = write!(
+                s,
+                ", flooded across {} {}",
+                fl.ports,
+                if fl.ports == 1 { "port" } else { "ports" }
+            );
+        }
+        let _ = writeln!(s);
+    }
+    if total > list.len() {
+        let _ = writeln!(s, "  {} of {total} causes", list.len());
+    }
+}
+
 fn symmetry_diff(s: &mut String, d: &rsim_contract::blast::SymmetryDiff) {
     let _ = writeln!(s, "  symmetry {}, before {}", d.after, d.before);
     for e in &d.regressions {
@@ -127,6 +170,8 @@ pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "blast radius of {} against {}", o.twin.id, o.against.id);
     let _ = writeln!(s, "compared {}", packets(&o.compared));
+    let _ = writeln!(s, "causes {}", o.causes_total);
+    blast_causes(&mut s, &o.causes, o.causes_total);
     let _ = writeln!(s, "changed results {}", o.changed_total);
     result_changes(&mut s, &o.changed, o.changed_total);
     let c = &o.paths.counts;

@@ -27,10 +27,11 @@ import { Pill, type PillTone } from "../page/Pill";
 import { Segmented } from "../page/Segmented";
 import { toast } from "../page/notes";
 import { SIZE } from "../theme";
-import { BlastQueryCard, BlastReportView, SweepReportView, verdictTone } from "./BlastPanels";
+import { BlastQueryCard, BlastReportView, SweepReportView, impactTone, verdictTone } from "./BlastPanels";
 import { LayerEditor } from "./LayerEditor";
 import {
   type AssertionChange,
+  type BlastCause,
   type BlastQueryDraft,
   type BlastRadiusOut,
   type ConvergenceChange,
@@ -99,6 +100,7 @@ type Detail =
   | { kind: "convergence"; item: ConvergenceChange }
   | { kind: "assertion"; item: AssertionChange }
   | { kind: "symmetry"; item: SymmetryChange }
+  | { kind: "blast-cause"; item: BlastCause }
   | { kind: "blast-result"; item: ResultChange }
   | { kind: "blast-path"; item: PathChange }
   | { kind: "sweep"; item: SweepMember }
@@ -233,8 +235,8 @@ export function WhatIfView(props: WhatIfProps) {
               against: target.scenario.base,
               suites: suiteNames.length > 0 ? suiteNames : undefined,
             })
-          : await getImpact(target.base || twin, {
-              against: target.base || twin,
+          : await getImpact(twin || target.base, {
+              against: twin || target.base,
               suites: suiteNames.length > 0 ? suiteNames : undefined,
               down: target.downs.filter((d) => d.enabled).map((d) => d.target),
             });
@@ -276,8 +278,8 @@ export function WhatIfView(props: WhatIfProps) {
       const out =
         session.kind === "named"
           ? await runBlastRadius(session.scenario.twin.id, built.body, { against: session.scenario.base })
-          : await runBlastRadius(session.base || twin, built.body, {
-              against: session.base || twin,
+          : await runBlastRadius(twin || session.base, built.body, {
+              against: twin || session.base,
               down: session.downs.filter((d) => d.enabled).map((d) => d.target),
             });
       setBlast(out);
@@ -297,7 +299,7 @@ export function WhatIfView(props: WhatIfProps) {
     }
     setBlastFormErr(null);
     const targetTwin =
-      session?.kind === "named" ? session.scenario.twin.id : session?.kind === "unnamed" ? session.base || twin : twin;
+      session?.kind === "named" ? session.scenario.twin.id : twin || (session?.kind === "unnamed" ? session.base : "");
     if (!targetTwin) {
       setSweepErr("select a snapshot to run sweep");
       return;
@@ -326,7 +328,7 @@ export function WhatIfView(props: WhatIfProps) {
       ? `base:${twin}`
       : session.kind === "named"
         ? `named:${session.scenario.twin.id}:${props.suites.join(",")}`
-        : `unnamed:${session.base}:${session.downs
+        : `unnamed:${twin || session.base}:${session.downs
             .filter((d) => d.enabled)
             .map((d) => d.target)
             .join(",")}:${props.suites.join(",")}`;
@@ -448,7 +450,7 @@ export function WhatIfView(props: WhatIfProps) {
   };
 
   const handleAddUnnamedDown = (target: string) => {
-    const base = session?.kind === "unnamed" ? session.base : session?.kind === "named" ? session.scenario.base : twin;
+    const base = twin || (session?.kind === "unnamed" ? session.base : session?.kind === "named" ? session.scenario.base : "");
     const prev = session?.kind === "unnamed" ? session.downs : [];
     const nextId = prev.reduce((m, d) => Math.max(m, d.id), 0) + 1;
     onSession({ kind: "unnamed", base, downs: [...prev, { id: nextId, target, enabled: true }] });
@@ -1016,8 +1018,10 @@ export function WhatIfView(props: WhatIfProps) {
                 busy={blastBusy}
                 error={blastErr}
                 hasLayers={activeLayers > 0}
+                selectedCause={detail?.kind === "blast-cause" ? detail.item : null}
                 selectedResult={detail?.kind === "blast-result" ? detail.item : null}
                 selectedPath={detail?.kind === "blast-path" ? detail.item : null}
+                onSelectCause={(item) => setDetail({ kind: "blast-cause", item })}
                 onSelectResult={(item) => setDetail({ kind: "blast-result", item })}
                 onSelectPath={(item) => setDetail({ kind: "blast-path", item })}
               />
@@ -1550,6 +1554,114 @@ function DetailPanel(props: {
       </Panel>
     );
   }
+  if (d.kind === "blast-cause") {
+    const c = d.item;
+    const fields = packetSetFields(c.packets);
+    const focusDevice = c.device ?? c.after_devices[0] ?? c.before_devices[0] ?? null;
+    const moreEntries = Math.max(0, c.entry_points_total - c.entry_points.length);
+    return (
+      <Panel
+        title={c.device ? <span class="t-value strong">{c.device}</span> : <span class="strong">Forwarding cause</span>}
+        label="Forwarding cause"
+        onClose={props.onClose}
+        foot={
+          focusDevice && props.onTopologyDevice ? (
+            <button type="button" onClick={() => props.onTopologyDevice!(focusDevice)}>
+              Topology
+            </button>
+          ) : undefined
+        }
+      >
+        <div class="whatif-detail">
+          <div class="whatif-kv">
+            <span class="t-label">impact</span>
+            <Pill tone={impactTone(c.impact)}>{c.impact}</Pill>
+            <span class="t-label">before</span>
+            <Pill tone={verdictTone(c.before)}>{c.before}</Pill>
+            <span class="t-label">after</span>
+            <Pill tone={verdictTone(c.after)}>{c.after}</Pill>
+            <span class="t-label">flows</span>
+            <span class="t-value">{c.flow_count}</span>
+            <span class="t-label">entry points</span>
+            <span class="t-value">{c.entry_points_total}</span>
+            {c.device ? (
+              <>
+                <span class="t-label">device</span>
+                <span class="t-value">{c.device}</span>
+              </>
+            ) : null}
+            {c.function ? (
+              <>
+                <span class="t-label">function</span>
+                <span class="t-value">{c.function}</span>
+              </>
+            ) : null}
+          </div>
+          {c.flood ? (
+            <div class="whatif-section">
+              <span class="t-label">Collapsed flood</span>
+              <div class="whatif-diff-block t-body">
+                {c.flood.device ? `${c.flood.device} ` : ""}
+                {c.flood.function}, flooded across {c.flood.ports} {c.flood.ports === 1 ? "port" : "ports"}
+              </div>
+            </div>
+          ) : null}
+          <div class="whatif-section">
+            <span class="t-label">Before</span>
+            <div class="whatif-diff-block">
+              <Pill tone={verdictTone(c.before)}>{c.before_detail ? `${c.before} (${c.before_detail})` : c.before}</Pill>
+              <span class="t-value whatif-path-chain">{c.before_devices.join(" -> ") || "none"}</span>
+              {c.before_step ? (
+                <span class="t-body muted">
+                  step {c.before_step.index}: {c.before_step.device ? `${c.before_step.device} ` : ""}
+                  {c.before_step.function} ({c.before_step.reason.detail || c.before_step.outcome})
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <div class="whatif-section">
+            <span class="t-label">After</span>
+            <div class="whatif-diff-block">
+              <Pill tone={verdictTone(c.after)}>{c.after_detail ? `${c.after} (${c.after_detail})` : c.after}</Pill>
+              <span class="t-value whatif-path-chain">{c.after_devices.join(" -> ") || "none"}</span>
+              {c.after_step ? (
+                <span class="t-body muted">
+                  step {c.after_step.index}: {c.after_step.device ? `${c.after_step.device} ` : ""}
+                  {c.after_step.function} ({c.after_step.reason.detail || c.after_step.outcome})
+                </span>
+              ) : null}
+            </div>
+          </div>
+          {fields.length > 0 ? (
+            <div class="whatif-section">
+              <span class="t-label">Packets</span>
+              <div class="whatif-kv-wide">
+                {fields.map(([k, v]) => (
+                  <>
+                    <span class="t-label">{k}</span>
+                    <span class="t-value whatif-packets">{v}</span>
+                  </>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {c.entry_points.length > 0 ? (
+            <div class="whatif-section">
+              <span class="t-label">Entry points ({c.entry_points_total})</span>
+              <div class="whatif-tag-list">
+                {c.entry_points.map((ep) => (
+                  <Pill key={ep} tone="muted">
+                    {ep}
+                  </Pill>
+                ))}
+                {moreEntries > 0 ? <span class="t-label muted">and {moreEntries} more</span> : null}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </Panel>
+    );
+  }
   if (d.kind === "blast-result") {
     const r = d.item;
     const fields = packetSetFields(r.packets);
@@ -1558,11 +1670,11 @@ function DetailPanel(props: {
         <div class="whatif-detail">
           <div class="whatif-section">
             <span class="t-label">Packets</span>
-            <div class="whatif-kv">
+            <div class="whatif-kv-wide">
               {fields.map(([k, v]) => (
                 <>
                   <span class="t-label">{k}</span>
-                  <span class="t-value">{v}</span>
+                  <span class="t-value whatif-packets">{v}</span>
                 </>
               ))}
             </div>

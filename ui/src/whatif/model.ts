@@ -2,7 +2,7 @@
 // layer edit builders and validators, topology overlay extraction, impact
 // summaries and filtering, and CLI command formatting.
 import type { components } from "../api/schema";
-import { headerValues } from "../ladder/setLayout";
+import { headerValues, partFields } from "../ladder/setLayout";
 
 export type ScenarioBrief = components["schemas"]["ScenarioBrief"];
 export type ScenarioOut = components["schemas"]["ScenarioOut"];
@@ -22,6 +22,9 @@ export type Uncertain = components["schemas"]["Uncertain"];
 export type UnhandledChange = components["schemas"]["UnhandledChange"];
 export type SuiteBrief = components["schemas"]["SuiteBrief"];
 export type BlastRadiusOut = components["schemas"]["BlastRadiusOut"];
+export type BlastCause = components["schemas"]["BlastCause"];
+export type BlastFlood = components["schemas"]["BlastFlood"];
+export type ImpactKind = components["schemas"]["ImpactKind"];
 export type ResultChange = components["schemas"]["ResultChange"];
 export type PathChange = components["schemas"]["PathChange"];
 export type PathSide = components["schemas"]["PathSide"];
@@ -610,7 +613,12 @@ export function buildBlastQueryBody(
   if (d.transport.trim()) body["network.transport"] = d.transport.trim();
   if (d.destinationPort.trim()) body["destination.port"] = d.destinationPort.trim();
   if (d.sourcePort.trim()) body["source.port"] = d.sourcePort.trim();
-  if (d.ingress.trim()) body["ingress"] = d.ingress.trim();
+  const ing = d.ingress.trim();
+  if (ing) {
+    const slash = ing.indexOf("/");
+    if (slash <= 0 || slash === ing.length - 1) return { error: "ingress must be <device>/<interface>" };
+    body["ingress"] = ing;
+  }
   if (!d.reply) body["reply"] = false;
   if (d.limit.trim()) {
     const n = Number(d.limit.trim());
@@ -638,17 +646,52 @@ export function buildBlastQueryBody(
   return { body };
 }
 
-/** Constrained key-value header fields of a `PacketSetJson`. */
-export function packetSetFields(ps: PacketSetJson): [string, string][] {
-  return [...headerValues(ps)].filter(([, v]) => v !== "unknown" && v !== "absent");
+/** Full-domain values of unconstrained packet header fields. */
+const FULL_DOMAINS: Record<string, readonly string[]> = {
+  "source.mac": ["00:00:00:00:00:00-ff:ff:ff:ff:ff:ff"],
+  "destination.mac": ["00:00:00:00:00:00-ff:ff:ff:ff:ff:ff"],
+  "network.vlan.id": ["0-4095"],
+  l2_priority: ["0-7"],
+  mpls_tc: ["0-7"],
+  dscp: ["0-63"],
+  ecn: ["0-3"],
+  fragment: ["unfragmented-later"],
+  "source.port": ["0-65535"],
+  "destination.port": ["0-65535"],
+  tcp_flags: ["0-255"],
+  icmp_type: ["0-255"],
+  icmp_code: ["0-255"],
+  "network.transport": ["0-255"],
+  "source.ip": ["0.0.0.0/0", "::/0"],
+  "destination.ip": ["0.0.0.0/0", "::/0"],
+};
+
+function isUnconstrained(field: string, value: string): boolean {
+  if (value === "unknown" || value === "absent") return true;
+  const domains = FULL_DOMAINS[field];
+  if (!domains) return false;
+  return value.split(" or ").every((p) => p === "absent" || domains.includes(p));
 }
 
-/** Compact one-line description of a `PacketSetJson`. */
+/** Constrained key-value header fields of a `PacketSetJson`. */
+export function packetSetFields(ps: PacketSetJson): [string, string][] {
+  return [...headerValues(ps)].filter(([k, v]) => !isUnconstrained(k, v));
+}
+
+/** One-line description of a `PacketSetJson`. */
 export function packetSetSummary(ps: PacketSetJson): string {
   if (!ps.members || ps.members.length === 0) return "empty";
   const entries = packetSetFields(ps);
   if (entries.length === 0) return "any";
   return entries.map(([k, v]) => `${k}=${v}`).join(", ");
+}
+
+/** One-line description of the fields in which `ps` differs from `compared`. */
+export function packetSetDiffSummary(compared: PacketSetJson, ps: PacketSetJson): string {
+  if (!ps.members || ps.members.length === 0) return "empty";
+  const diff = partFields(compared, ps);
+  if (diff.length === 0) return packetSetSummary(ps);
+  return diff.map(([k, v]) => `${k}=${v}`).join(", ");
 }
 
 /** The verdict kind of a `SummaryResultJson`, or its result kind. */
@@ -674,6 +717,132 @@ export function summaryResultText(r: SummaryResultJson | null | undefined): stri
   }
   if (r.verdict_kind) return r.verdict_kind;
   return r.kind === "depends_on_path" ? "depends on path" : r.kind;
+}
+
+const IMPACT_ORDER: readonly ImpactKind[] = ["broken", "unverified", "rerouted", "recovered", "changed"];
+
+function impactRank(kind: ImpactKind): number {
+  const i = IMPACT_ORDER.indexOf(kind);
+  return i >= 0 ? i : IMPACT_ORDER.length;
+}
+
+function isPositiveVerdict(kind: string): boolean {
+  return kind === "deliver" || kind === "exit";
+}
+
+function isFailureVerdict(kind: string): boolean {
+  return kind === "drop" || kind === "blackhole" || kind === "loop" || kind === "ttl_exceeded" || kind === "none";
+}
+
+function isUnknownVerdict(kind: string): boolean {
+  return kind === "unknown" || kind === "depends_on_path";
+}
+
+/** Classifies a verdict transition into a blast-radius impact severity. */
+export function impactKindOf(before: string, after: string): ImpactKind {
+  if (before === after) return "rerouted";
+  if (isPositiveVerdict(before)) {
+    if (isFailureVerdict(after)) return "broken";
+    if (isUnknownVerdict(after)) return "unverified";
+    return "changed";
+  }
+  if (isPositiveVerdict(after)) return "recovered";
+  return "changed";
+}
+
+/** One transition group of `ResultChange` rows sharing before and after verdict kinds. */
+export interface GroupedResultChange {
+  key: string;
+  beforeKind: string;
+  afterKind: string;
+  beforeText: string;
+  afterText: string;
+  impact: ImpactKind;
+  items: ResultChange[];
+  packetsSummary: string;
+}
+
+/** Groups `ResultChange` rows by verdict transition, ordered by impact severity. */
+export function groupResultChanges(compared: PacketSetJson, changed: readonly ResultChange[]): GroupedResultChange[] {
+  const buckets = new Map<string, ResultChange[]>();
+  for (const item of changed) {
+    const bk = summaryResultKind(item.before);
+    const ak = summaryResultKind(item.after);
+    const key = `${bk}\0${ak}`;
+    const list = buckets.get(key);
+    if (list) list.push(item);
+    else buckets.set(key, [item]);
+  }
+  const out: GroupedResultChange[] = [];
+  for (const [key, items] of buckets) {
+    const first = items[0]!;
+    const beforeKind = summaryResultKind(first.before);
+    const afterKind = summaryResultKind(first.after);
+    const beforeTexts = new Set(items.map((r) => summaryResultText(r.before)));
+    const afterTexts = new Set(items.map((r) => summaryResultText(r.after)));
+    const beforeText = beforeTexts.size === 1 ? summaryResultText(first.before) : beforeKind === "depends_on_path" ? "depends on path" : beforeKind;
+    const afterText = afterTexts.size === 1 ? summaryResultText(first.after) : afterKind === "depends_on_path" ? "depends on path" : afterKind;
+    const packetsSummary = items.length === 1 ? packetSetDiffSummary(compared, first.packets) : `${items.length} packet sets`;
+    out.push({
+      key,
+      beforeKind,
+      afterKind,
+      beforeText,
+      afterText,
+      impact: impactKindOf(beforeKind, afterKind),
+      items,
+      packetsSummary,
+    });
+  }
+  out.sort((a, b) => {
+    const rankDiff = impactRank(a.impact) - impactRank(b.impact);
+    if (rankDiff !== 0) return rankDiff;
+    if (b.items.length !== a.items.length) return b.items.length - a.items.length;
+    if (a.beforeKind !== b.beforeKind) return a.beforeKind.localeCompare(b.beforeKind);
+    return a.afterKind.localeCompare(b.afterKind);
+  });
+  return out;
+}
+
+export interface CauseSummaryStats {
+  total: number;
+  broken: number;
+  unverified: number;
+  rerouted: number;
+  recovered: number;
+  changed: number;
+}
+
+/** Counts grouped blast causes by impact severity. */
+export function causeSummaryStats(causes: readonly BlastCause[]): CauseSummaryStats {
+  const stats: CauseSummaryStats = { total: causes.length, broken: 0, unverified: 0, rerouted: 0, recovered: 0, changed: 0 };
+  for (const c of causes) stats[c.impact] += 1;
+  return stats;
+}
+
+export type PathChangeFilter = "all" | "changed" | "added" | "removed";
+
+/** Filters raw path changes by change kind and substring query. */
+export function filterPathChanges(paths: readonly PathChange[], changeFilter: PathChangeFilter, query: string): PathChange[] {
+  const byKind = changeFilter === "all" ? paths : paths.filter((p) => p.change === changeFilter);
+  return filterByQuery(byKind, query, (p) => [
+    p.change,
+    String(p.path.index),
+    p.change === "removed" ? p.path.verdict.kind : p.before ? p.before.verdict.kind : "none",
+    p.change === "removed" ? "none" : p.path.verdict.kind,
+    p.path.devices.join(" "),
+    p.before?.devices.join(" "),
+    p.path.step?.device,
+    p.path.step?.function,
+    p.path.step?.reason.detail,
+    p.path.verdict.reason?.detail,
+    p.before?.verdict.reason?.detail,
+  ]);
+}
+
+/** True when symmetry did not apply before the change and produced no regressions. */
+export function isSymmetryIrrelevant(sym: SymmetryDiff): boolean {
+  return sym.before === "not delivered" && sym.regressions_total === 0;
 }
 
 export interface SweepCounts {

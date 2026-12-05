@@ -166,6 +166,9 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     getTwin(usable)
       .then((t) => setInfo(t.twin))
       .catch(() => setInfo(null));
+    setWhatIfSession((prev) =>
+      prev?.kind === "unnamed" && prev.base !== usable ? { ...prev, base: usable } : prev,
+    );
   }, [usable]);
 
   async function load(t: string, qid: string, since: number = performance.now(), down: readonly string[] = []) {
@@ -349,7 +352,7 @@ export function App(props: { user?: Me | null; onSignOut?: () => void } = {}) {
     whatIfSession && whatIfMode === "scenario"
       ? whatIfSession.kind === "named"
         ? whatIfSession.scenario.base
-        : whatIfSession.base || usable || null
+        : usable || whatIfSession.base || null
       : null;
 
   let content;

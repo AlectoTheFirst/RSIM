@@ -35,13 +35,27 @@ import {
   rowKeyOfStep,
   verdictWord,
 } from "./layout";
-import { type PathItem, type Strip, deviceSite, forwardPaths, pathIndex, replyPaths, replyState, selectedPath, stripOf, tally, withKind } from "./paths";
+import {
+  type PathItem,
+  type Strip,
+  collapseFloodAnswer,
+  deviceSite,
+  forwardPaths,
+  pathIndex,
+  replyPaths,
+  replyState,
+  selectedPath,
+  stripOf,
+  tally,
+  withKind,
+} from "./paths";
 import { PartList, PathList } from "./SetLadder";
 import { partAnswer, partList } from "./setLayout";
 import { StepPanel } from "./StepPanel";
 
 const RECENT_KEY = "rsim.recent.v1";
 const RECENT_MAX = 8;
+const DIFF_BRANCH_PREVIEW = 12;
 
 interface RecentQuery {
   key: string;
@@ -283,6 +297,8 @@ export function TraceView(props: {
   const [part, setPart] = useState<number | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const [showFloodCopies, setShowFloodCopies] = useState(false);
+  const [showAllDiff, setShowAllDiff] = useState(false);
   const [askIngress, setAskIngress] = useState(0);
   const [recent, setRecent] = useState<RecentQuery[]>(loadRecent);
   const [pendingRun, setPendingRun] = useState(false);
@@ -303,14 +319,17 @@ export function TraceView(props: {
 
   const resultDown = result?.down ?? [];
   const diffBase =
-    result && props.baseTwin && (result.twin !== props.baseTwin || resultDown.length > 0)
-      ? props.baseTwin
-      : result && result.out.twin.base && result.out.twin.base !== result.out.twin.id
-        ? result.out.twin.base
-        : null;
+    result && resultDown.length > 0
+      ? result.out.twin.base || props.baseTwin || null
+      : result && props.baseTwin && result.twin !== props.baseTwin
+        ? props.baseTwin
+        : result && result.out.twin.base && result.out.twin.base !== result.out.twin.id
+          ? result.out.twin.base
+          : null;
   const diffKey = result && diffBase ? `${result.twin}\u0000${result.qid}\u0000${diffBase}\u0000${resultDown.join(",")}` : "";
 
   useEffect(() => {
+    setShowAllDiff(false);
     if (!result || !diffBase) {
       setDiffState({ key: "", out: null, err: null, busy: false });
       return;
@@ -362,6 +381,7 @@ export function TraceView(props: {
     setPart(answer && setMode ? (answer.branches[0]?.index ?? null) : null);
     setSelected(null);
     setOpen(false);
+    setShowFloodCopies(false);
     autoOpen.current = true;
   }, [result]);
 
@@ -369,7 +389,11 @@ export function TraceView(props: {
   const partsShown = useMemo(() => withKind(parts.map((p) => ({ ...p, verdict: { kind: p.kind } })), setMode ? filter.forward : null), [parts, filter.forward, setMode]);
   const partSel = partsShown.some((p) => p.branch === part) ? part : (partsShown[0]?.branch ?? null);
   // The answer of the ladder: the path answer, or the selected part of a set answer.
-  const shown = useMemo(() => (answer && setMode ? (partSel === null ? null : partAnswer(answer, partSel)) : answer), [answer, setMode, partSel]);
+  const shownRaw = useMemo(() => (answer && setMode ? (partSel === null ? null : partAnswer(answer, partSel)) : answer), [answer, setMode, partSel]);
+  const collapsed = useMemo(() => (shownRaw ? collapseFloodAnswer(shownRaw) : null), [shownRaw]);
+  const hiddenFloodCopies = collapsed?.hiddenCopies ?? 0;
+  const floodBranchCount = collapsed?.floodBranchCount ?? 0;
+  const shown = shownRaw && collapsed && !showFloodCopies ? collapsed.answer : shownRaw;
 
   const fwdAll = useMemo(() => (shown ? forwardPaths(shown) : []), [shown]);
   const fwdList = useMemo(() => withKind(fwdAll, setMode ? null : filter.forward), [fwdAll, filter.forward, setMode]);
@@ -426,10 +450,12 @@ export function TraceView(props: {
       selectPart(b.branch.index);
       return;
     }
+    const targetAnswer = !showFloodCopies && shown && !shown.branches.some((x) => x.index === b.branch.index) ? answer : (shown ?? answer);
+    if (targetAnswer === answer && !showFloodCopies && hiddenFloodCopies > 0) setShowFloodCopies(true);
     setDir("forward");
     setFwdSel(ref);
     if (b.first_step !== null && b.first_step !== undefined) {
-      const key = rowKeyOfStep(ladder(answer, level, ref, false).rows, ref, b.first_step);
+      const key = rowKeyOfStep(ladder(targetAnswer, level, ref, false).rows, ref, b.first_step);
       if (key) {
         setSelected(key);
         setOpen(true);
@@ -628,6 +654,8 @@ export function TraceView(props: {
       diffOut.diff.added_parts.length +
       diffOut.diff.removed_parts.length
     : 0;
+  const diffBranches = diffOut?.diff.branches ?? [];
+  const visibleDiffBranches = showAllDiff ? diffBranches : diffBranches.slice(0, DIFF_BRANCH_PREVIEW);
 
   return (
     <div class="page">
@@ -682,6 +710,18 @@ export function TraceView(props: {
             {answer && !props.busy && !props.problem ? (
               <span class="group outcome-controls">
                 {props.timing ? <span class="t-index muted">{props.timing}</span> : null}
+                {hiddenFloodCopies > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowFloodCopies((v) => !v);
+                      setFilter((f) => ({ ...f, forward: null }));
+                      resetRow();
+                    }}
+                  >
+                    {showFloodCopies ? "Collapse flood copies" : `Show flood copies (${floodBranchCount})`}
+                  </button>
+                ) : null}
                 {hasReply ? <Segmented<Shown> label="Direction" value={view} options={SHOWN} onChange={setDirection} /> : null}
                 <Segmented<Level> label="Level" value={level} options={LEVELS} onChange={setLevel} />
                 {result && props.onTopology ? (
@@ -741,6 +781,11 @@ export function TraceView(props: {
                       summary parts +{diffOut.diff.added_parts.length} / -{diffOut.diff.removed_parts.length}
                     </span>
                   ) : null}
+                  {diffBranches.length > DIFF_BRANCH_PREVIEW ? (
+                    <button type="button" onClick={() => setShowAllDiff((v) => !v)}>
+                      {showAllDiff ? `Show first ${DIFF_BRANCH_PREVIEW}` : `Show all ${diffBranches.length} branches`}
+                    </button>
+                  ) : null}
                 </span>
               )
             ) : null}
@@ -759,7 +804,7 @@ export function TraceView(props: {
               ))}
             </div>
           ) : null}
-          {diffOut && diffOut.diff.branches.length > 0 ? (
+          {diffOut && visibleDiffBranches.length > 0 ? (
             <div class="whatif-table-wrap">
               <table class="whatif-table">
                 <thead>
@@ -773,7 +818,7 @@ export function TraceView(props: {
                   </tr>
                 </thead>
                 <tbody>
-                  {diffOut.diff.branches.map((b, i) => {
+                  {visibleDiffBranches.map((b, i) => {
                     const beforeV = b.change === "removed" ? b.branch.verdict.kind : b.before ? b.before.verdict.kind : "none";
                     const afterV = b.change === "removed" ? "none" : b.branch.verdict.kind;
                     const step = b.branch.step;

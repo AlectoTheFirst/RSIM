@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Answer, Branch, PathAnswer, TraceStep } from "../src/api/types";
 import { ladder } from "../src/ladder/layout";
-import { deviceSite, forwardPaths, pathIndex, replyPaths, selectedPath, stripOf, tally, withKind } from "../src/ladder/paths";
+import { collapseFloodAnswer, deviceSite, forwardPaths, pathIndex, replyPaths, selectedPath, stripOf, tally, withKind } from "../src/ladder/paths";
 
 function golden(name: string): PathAnswer {
   const url = new URL(`../../crates/rsim-cli/tests/golden/${name}.json`, import.meta.url);
@@ -175,5 +175,89 @@ describe("a flood of 500 copies", () => {
     expect(p[499]!.verdict.destination?.endpoint).toBe("host-500");
     expect(tally(p.map((x) => x.verdict.kind))).toEqual([["deliver", 500]]);
     expect(a.branches[499]!.steps.at(-1)!.flood_copy).toEqual({ flood: "sw-01/flood", port: "port/500", index: 499, count: 500 });
+  });
+});
+
+describe("collapsing L2 flood copies", () => {
+  const baseAnswer = golden("ecmp").answer;
+  const tplBranch = baseAnswer.branches[0]!;
+  const tplStep = tplBranch.steps[0]!;
+
+  function floodBranch(index: number, port: string, count: number, verdictKind: string, bystanderDevice?: string): Branch {
+    const macStep: TraceStep = { ...tplStep, index: 0, device: "sw-01", function: "sw-01/mac", flood_copy: null };
+    const floodStep: TraceStep = {
+      ...tplStep,
+      index: 1,
+      device: "sw-01",
+      function: "sw-01/flood",
+      flood_copy: { flood: "sw-01/flood", port, index, count },
+    };
+    const tailStep: TraceStep = {
+      ...tplStep,
+      index: 2,
+      device: bystanderDevice ?? "sw-01",
+      function: bystanderDevice ? `${bystanderDevice}/mac` : `sw-01/${port}/out`,
+      flood_copy: null,
+      outcome: { kind: verdictKind, next: null, destination: null },
+      reason: { code: verdictKind, detail: bystanderDevice ? "wrong destination mac" : `no known host on ${port}` },
+    };
+    return {
+      ...tplBranch,
+      index,
+      steps: [macStep, floodStep, tailStep],
+      verdict: {
+        kind: verdictKind,
+        destination: verdictKind === "deliver" ? { endpoint: "dst-host", device: null } : null,
+        reason: { code: verdictKind, detail: bystanderDevice ? "wrong destination mac" : `no known host on ${port}` },
+      },
+    };
+  }
+
+  it("collapses dead-end unknown and bystander drop flood copies into one branch at the flood step", () => {
+    const answer: Answer = {
+      ...baseAnswer,
+      branches: [
+        floodBranch(0, "port/2", 4, "unknown"),
+        floodBranch(1, "port/4", 4, "unknown"),
+        floodBranch(2, "port/6", 4, "drop", "host-b"),
+        floodBranch(3, "port/8", 4, "unknown"),
+      ],
+      replies: [],
+    };
+    const collapsed = collapseFloodAnswer(answer);
+    expect(collapsed.hiddenCopies).toBe(3);
+    expect(collapsed.floodBranchCount).toBe(4);
+    expect(collapsed.answer.branches).toHaveLength(1);
+    const only = collapsed.answer.branches[0]!;
+    expect(only.verdict.kind).toBe("unknown");
+    expect(only.steps).toHaveLength(2);
+    expect(only.steps[1]!.function).toBe("sw-01/flood");
+    expect(only.steps[1]!.reason).toEqual({ code: "flood", detail: "flooded across 4 ports" });
+    expect(forwardPaths(collapsed.answer)[0]!.devices).toEqual(["sw-01"]);
+    expect(collapsed.floods.get(only.index)?.ports).toBe(4);
+  });
+
+  it("keeps a winning deliver copy and hides bystander drop copies", () => {
+    const answer: Answer = {
+      ...baseAnswer,
+      branches: [
+        floodBranch(0, "port/2", 3, "drop", "host-b"),
+        floodBranch(1, "port/4", 3, "deliver", "sw-02"),
+        floodBranch(2, "port/6", 3, "unknown"),
+      ],
+      replies: [],
+    };
+    const collapsed = collapseFloodAnswer(answer);
+    expect(collapsed.hiddenCopies).toBe(2);
+    expect(collapsed.answer.branches).toHaveLength(1);
+    expect(collapsed.answer.branches[0]!.verdict.kind).toBe("deliver");
+    expect(collapsed.answer.branches[0]!.index).toBe(1);
+    expect(collapsed.answer.branches[0]!.steps).toHaveLength(3);
+  });
+
+  it("leaves answers without flood copies unchanged", () => {
+    const collapsed = collapseFloodAnswer(baseAnswer);
+    expect(collapsed.hiddenCopies).toBe(0);
+    expect(collapsed.answer).toBe(baseAnswer);
   });
 });

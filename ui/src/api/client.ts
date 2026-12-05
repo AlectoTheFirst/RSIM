@@ -97,17 +97,39 @@ export function onReplaced(handler: (() => void) | null): void {
   replacedRun = handler;
 }
 
+const SNAPSHOT_RE = /^snapshot-\d{4}-\d{2}-\d{2}-\d{6}$/;
+const REPLACED_RE = /\b(snapshot-\d{4}-\d{2}-\d{2}-\d{6})\b/;
+
 /**
  * The path of a request on the alias `store` in place of a replaced
  * snapshot, or null for a path that must stay on its snapshot: a trace step
- * and source lines belong to the answer of that snapshot.
+ * and source lines belong to the answer of that snapshot. When `replaced` is
+ * given, only that snapshot ID is rewritten in the path twin or `against`.
  */
-export function onNewestRun(path: string): string | null {
-  const m = /^\/v1\/twins\/snapshot-\d{4}-\d{2}-\d{2}-\d{6}(\/.*)?$/.exec(path);
+export function onNewestRun(path: string, replaced?: string): string | null {
+  const m = /^\/v1\/twins\/([^/?]+)(\/.*)?$/.exec(path);
   if (!m) return null;
-  const rest = m[1] ?? "";
+  const twin = m[1]!;
+  let rest = m[2] ?? "";
   if (/\/(steps|sources)(\/|\?|$)/.test(rest)) return null;
-  return `/v1/twins/store${rest}`;
+  const match = (id: string) => (replaced ? id === replaced : SNAPSHOT_RE.test(id));
+  let nextTwin = twin;
+  let changed = false;
+  if (match(twin)) {
+    nextTwin = "store";
+    changed = true;
+  }
+  const q = rest.indexOf("?");
+  if (q >= 0) {
+    const params = new URLSearchParams(rest.slice(q + 1));
+    const against = params.get("against");
+    if (against && match(against)) {
+      params.set("against", "store");
+      rest = `${rest.slice(0, q)}?${params.toString()}`;
+      changed = true;
+    }
+  }
+  return changed ? `/v1/twins/${nextTwin}${rest}` : null;
 }
 
 /**
@@ -124,7 +146,8 @@ async function send(path: string, init: RequestInit = {}, expect401 = false): Pr
   const p = await problem(r);
   if (p.code !== "snapshot_replaced") throw p;
   replacedRun?.();
-  const again = onNewestRun(path);
+  const replaced = REPLACED_RE.exec(p.detail)?.[1];
+  const again = onNewestRun(path, replaced) ?? onNewestRun(path);
   if (again === null) throw p;
   return send(again, init, expect401);
 }
