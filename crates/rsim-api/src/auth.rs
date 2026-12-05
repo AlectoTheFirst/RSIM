@@ -1368,6 +1368,16 @@ mod tests {
         {
             assert_eq!(gate_of(r), Gate::Scope(SCOPE_WHATIF_WRITE), "{}", r.id);
         }
-        assert_eq!(crate::scenarios::ROUTES.len(), 9);
+        assert_eq!(crate::scenarios::ROUTES.len(), 12);
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(
+                gate(method, &["v1", "suites", "{suite}"]),
+                Gate::Scope(SCOPE_WHATIF_WRITE)
+            );
+        }
+        assert_eq!(
+            gate("GET", &["v1", "suites"]),
+            Gate::Scope(SCOPE_TWIN_CLAIMS)
+        );
     }
 }
