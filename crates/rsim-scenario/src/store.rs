@@ -150,7 +150,7 @@ pub(crate) mod tests {
 
     fn revert(store: &dyn ScenarioStore, name: &str) {
         store
-            .update(name, &mut |old| {
+            .update(name, "ann", &mut |old| {
                 let mut f = old.unwrap();
                 f.revert("ann", "base")?;
                 Ok(Some(f))
