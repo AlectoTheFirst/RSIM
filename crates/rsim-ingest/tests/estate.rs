@@ -1461,9 +1461,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
 fn handoff_reason(t: &Twin) -> Option<String> {
     let f = t.function(&FunctionId::new("r1/handoff/eth0")).unwrap();
     let any: &dyn std::any::Any = f.as_ref();
-    let h = any
-        .downcast_ref::<rsim_functions::Layer3HandOff>()
-        .unwrap();
+    let h = any.downcast_ref::<rsim_functions::Layer3HandOff>().unwrap();
     h.unknown_mac_reason.as_ref().map(|r| r.0.clone())
 }
 
