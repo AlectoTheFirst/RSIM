@@ -194,6 +194,9 @@ fn a_rule() -> impl Strategy<Value = Rule<RuleAction>> {
             Rule::new("bounded", RulePredicate::bounded(Match { ecn: ValueCond::one(1), ..m.clone() }, m), a)
         }),
         1 => Just(Rule::unhandled("unhandled", SourceSpan::line("x.conf", 1))),
+        1 => a_match().prop_map(|m| {
+            Rule::unhandled_within("within", RulePredicate::exact(m), SourceSpan::line("x.conf", 2))
+        }),
     ]
 }
 
@@ -208,6 +211,12 @@ fn oracle(rules: &[Rule<RuleAction>], default: RuleAction, h: &Header) -> Option
             // action is not known.
             RuleBody::Unhandled => {
                 possible.push(None);
+            }
+            // An unhandled rule for the packets of its upper bound.
+            RuleBody::UnhandledWithin { within } => {
+                if within.classify(h) != MatchClass::NoMatch {
+                    possible.push(None);
+                }
             }
             RuleBody::Handled { predicate, action } => match predicate.classify(h) {
                 MatchClass::NoMatch => {}
@@ -248,6 +257,7 @@ proptest! {
         };
         let base = SetBase::build(acl.rules.iter().filter_map(|r| match &r.body {
             RuleBody::Handled { predicate, .. } => Some(predicate),
+            RuleBody::UnhandledWithin { within } => Some(within),
             RuleBody::Unhandled => None,
         }))
         .unwrap();

@@ -750,3 +750,63 @@ fn a_collected_static_route_of_a_vrf_with_no_static_route_of_the_config_is_seede
         rsim_guard::Category::Match
     );
 }
+
+fn twin_of_config(from: &str, to: &str) -> Twin {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    assert!(text.contains(from), "{from}");
+    assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: text.replacen(from, to, 1).into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds")
+}
+
+#[test]
+fn an_acl_entry_with_a_next_hop_is_unknown_before_a_wider_permit() {
+    let t = twin_of_config(
+        " 30 permit tcp any host 203.0.113.10 eq 443\n",
+        " 25 permit ipv4 any host 203.0.113.10 nexthop1 ipv4 192.0.2.1\n 30 permit tcp any host 203.0.113.10 eq 443\n",
+    );
+    let (verdict, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/0/3",
+        "198.51.100.77",
+        "203.0.113.10",
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acl-in/GigabitEthernet0/0/0/3"));
+    assert!(!has(&steps, "pe1/route"));
+    // A packet of an entry before it is permitted.
+    let (_, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/0/3",
+        "198.51.100.77",
+        "203.0.113.10",
+        80,
+    ));
+    assert!(
+        has(&steps, "permitted, ACL pe1:acl:EDGE-IN rule EDGE-IN/20"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn an_unreadable_acl_entry_is_unknown_before_a_wider_permit() {
+    let t = twin_of_config(" 70 deny ipv4 any any log\n", " 70 permit ipv4 any any\n");
+    let (verdict, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/0/3",
+        "198.51.100.77",
+        "203.0.113.10",
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acl-in/GigabitEthernet0/0/0/3"));
+    assert!(!has(&steps, "pe1/route"));
+}

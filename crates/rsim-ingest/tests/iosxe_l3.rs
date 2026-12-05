@@ -1472,3 +1472,27 @@ fn a_replace_section_layer_with_another_base_hash_or_section_is_refused() {
         "replace-section edge1/config: 2 layers replace the section"
     );
 }
+
+#[test]
+fn an_acl_entry_with_a_word_that_is_not_read_is_unknown_before_a_wider_permit() {
+    for entry in [
+        " 15 permit tcp any host 203.0.113.20 eq 443 not-a-keyword\n",
+        " 15 permit ip not-an-address any\n",
+    ] {
+        let config = config_with(
+            " 20 permit tcp any host 203.0.113.20 eq 443\n",
+            &format!("{entry} 20 permit tcp any host 203.0.113.20 eq 443\n"),
+        );
+        let t = twin_of_config(&config);
+        let (verdict, steps) = only(&run(
+            &t,
+            "GigabitEthernet0/0/4",
+            "198.51.100.77",
+            "203.0.113.20",
+            443,
+        ));
+        assert_eq!(verdict, VerdictKind::Unknown, "{entry} {steps:#?}");
+        assert!(has(&steps, "acl-in/GigabitEthernet0/0/4"), "{steps:#?}");
+        assert!(!has(&steps, "edge1/route"), "{steps:#?}");
+    }
+}

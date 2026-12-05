@@ -582,7 +582,7 @@ fn fhrp_line(i: &mut Interface, kind: FhrpKind, n: u32, w: &[&str], key: &str, l
 }
 
 /// Reads an entry of a standard access list: a source address, with an
-/// address alone as a host, and `log`.
+/// address alone as a host, and the words of the profile after it.
 fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Option<Ace> {
     let mut i = 0;
     let source = match w {
@@ -595,13 +595,7 @@ fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Optio
         }
         _ => addr_spec(w, &mut i)?,
     };
-    let mut unhandled = Vec::new();
-    for word in &w[i..] {
-        if *word != "log" {
-            unhandled.push((*word).to_string());
-        }
-    }
-    Some(Ace {
+    let mut e = Ace {
         seq: seq.to_string(),
         action,
         protocol: "ip".into(),
@@ -611,9 +605,12 @@ fn standard_ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Optio
         destination_port: PortSpec::Any,
         icmp: None,
         established: false,
-        unhandled,
+        unhandled: Vec::new(),
+        other: Vec::new(),
         lines,
-    })
+    };
+    crate::nxos::config::ace_options(&mut e, w, i, &super::profile::ACE_WORDS);
+    Some(e)
 }
 
 /// Reads an entry with its action and its words after the action, and adds
@@ -646,7 +643,7 @@ fn add_entry(
     let entry = if standard {
         standard_ace(&seq, action, rest, lines)
     } else {
-        ace(&seq, action, rest, lines)
+        ace(&seq, action, rest, lines, &super::profile::ACE_WORDS)
     };
     match entry {
         Some(e) => {

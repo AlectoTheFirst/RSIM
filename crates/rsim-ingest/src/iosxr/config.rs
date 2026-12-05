@@ -590,7 +590,13 @@ fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                match crate::nxos::config::ace(seq, action, rest, lines_of(c)) {
+                match crate::nxos::config::ace(
+                    seq,
+                    action,
+                    rest,
+                    lines_of(c),
+                    &super::profile::ACE_WORDS,
+                ) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),
                 }

@@ -290,6 +290,7 @@ impl NetFunction for OverlaySelect {
             .iter()
             .filter_map(|r| match &r.body {
                 RuleBody::Handled { predicate, .. } => Some(predicate),
+                RuleBody::UnhandledWithin { within } => Some(within),
                 RuleBody::Unhandled => None,
             })
             .collect()
@@ -318,6 +319,9 @@ impl NetFunction for OverlaySelect {
                             action: (action.clone(), mandatory),
                         },
                         RuleBody::Unhandled => RuleBody::Unhandled,
+                        RuleBody::UnhandledWithin { within } => RuleBody::UnhandledWithin {
+                            within: within.clone(),
+                        },
                     },
                     spans: r.spans.clone(),
                 }

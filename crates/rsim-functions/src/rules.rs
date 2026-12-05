@@ -29,6 +29,11 @@ pub enum RuleBody<A> {
     },
     /// The stanza of the rule was not handled by the parser.
     Unhandled,
+    /// The stanza of the rule was not handled by the parser, and the rule
+    /// can apply only to the packets of `within`: those in its upper bound.
+    UnhandledWithin {
+        within: RulePredicate,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +56,20 @@ impl<A> Rule<A> {
         Rule {
             name: name.into(),
             body: RuleBody::Unhandled,
+            spans: vec![span],
+        }
+    }
+
+    /// An unhandled rule that can apply only to the packets in the upper
+    /// bound of `within`. The other packets pass it with no match.
+    pub fn unhandled_within(
+        name: impl Into<String>,
+        within: RulePredicate,
+        span: SourceSpan,
+    ) -> Self {
+        Rule {
+            name: name.into(),
+            body: RuleBody::UnhandledWithin { within },
             spans: vec![span],
         }
     }
@@ -111,6 +130,9 @@ pub fn evaluate<A: Clone + Eq>(
             action: &'a A,
         },
         Unhandled,
+        UnhandledWithin {
+            outside: PacketSet,
+        },
     }
 
     let mut out = Vec::new();
@@ -143,6 +165,27 @@ pub fn evaluate<A: Clone + Eq>(
                 definite = input.empty();
                 reach = input.empty();
                 break;
+            }
+            RuleBody::UnhandledWithin { within } => {
+                let split = reach.split(within);
+                let inside = split.matched.union(&split.uncertain);
+                let def_inside = definite.intersect(&inside);
+                if !def_inside.is_empty() {
+                    out.push((
+                        def_inside,
+                        Decision::Unknown {
+                            cause: UnknownCause::Unhandled { rule: i },
+                        },
+                    ));
+                }
+                if any_uncertain {
+                    steps.push(Step::UnhandledWithin {
+                        outside: split.unmatched.clone(),
+                    });
+                }
+                definite = definite.intersect(&split.unmatched);
+                reach = split.unmatched;
+                continue;
             }
             RuleBody::Handled { predicate, action } => (predicate, action),
         };
@@ -226,6 +269,13 @@ pub fn evaluate<A: Clone + Eq>(
             Step::Unhandled => {
                 by_action.clear();
             }
+            Step::UnhandledWithin { outside } => {
+                let mut next_actions: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+                for (a, s, by) in &by_action {
+                    merge_action(&mut next_actions, a, s.intersect(&outside), by);
+                }
+                by_action = next_actions;
+            }
             Step::Handled {
                 rule,
                 def_uncertain,
@@ -304,6 +354,7 @@ pub fn predicates_of<A>(rules: &[Rule<A>]) -> Vec<&RulePredicate> {
         .iter()
         .filter_map(|r| match &r.body {
             RuleBody::Handled { predicate, .. } => Some(predicate),
+            RuleBody::UnhandledWithin { within } => Some(within),
             RuleBody::Unhandled => None,
         })
         .collect()
@@ -462,6 +513,61 @@ mod tests {
                     Decision::Action {
                         action: true,
                         decided_by: vec![RuleRef::Rule(0), RuleRef::Rule(2)],
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unhandled_rule_within_a_match_makes_only_its_packets_unknown() {
+        let arena = SetArena::standalone();
+        let udp = PacketSet::single(
+            &arena,
+            &Header::request(
+                "192.0.2.1".parse().unwrap(),
+                "198.51.100.1".parse().unwrap(),
+                PROTO_UDP,
+            )
+            .untagged(),
+        );
+        let tcp = PacketSet::single(
+            &arena,
+            &Header::request(
+                "192.0.2.1".parse().unwrap(),
+                "198.51.100.1".parse().unwrap(),
+                PROTO_TCP,
+            )
+            .untagged(),
+        );
+        let rules = vec![
+            Rule::unhandled_within(
+                "r0",
+                RulePredicate::exact(Match {
+                    protocol: ValueCond::one(PROTO_UDP),
+                    ..Match::any()
+                }),
+                SourceSpan::line("acl", 1),
+            ),
+            Rule::new("r1", RulePredicate::exact(Match::any()), true),
+        ];
+        let parts = evaluate(&rules, &false, &udp.union(&tcp), &|_| Tri::True);
+        assert_eq!(parts.len(), 2);
+        for (set, decision) in parts {
+            if set == udp {
+                assert_eq!(
+                    decision,
+                    Decision::Unknown {
+                        cause: UnknownCause::Unhandled { rule: 0 }
+                    }
+                );
+            } else {
+                assert_eq!(set, tcp);
+                assert_eq!(
+                    decision,
+                    Decision::Action {
+                        action: true,
+                        decided_by: vec![RuleRef::Rule(1)],
                     }
                 );
             }
