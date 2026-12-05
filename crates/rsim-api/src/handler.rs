@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::problem::{Problem, problem};
 use crate::qid;
+use rsim_inventory::Principal;
 
 /// The version of the contract in an ETag: the crate version and the JSON
 /// version.
@@ -88,6 +89,7 @@ pub struct State {
     pub(crate) inventory: Option<crate::inventory::InventoryHandle>,
     pub(crate) rate: crate::auth::Rate,
     pub(crate) sso: crate::sso::SsoRuntime,
+    pub(crate) drafts: Option<crate::drafts::Drafts>,
 }
 
 impl State {
@@ -109,6 +111,7 @@ impl State {
             inventory: None,
             rate: crate::auth::Rate::default(),
             sso: crate::sso::SsoRuntime::default(),
+            drafts: None,
         }
     }
 
@@ -125,6 +128,13 @@ impl State {
     /// tools of the MCP transport.
     pub fn with_scenarios(mut self, scenarios: rsim_cli::scenarios::Scenarios) -> Self {
         self.mcp = self.mcp.with_scenarios(scenarios);
+        self
+    }
+
+    /// The server with the drafts of `drafts`: the routes `/v1/drafts` and
+    /// the twins of the drafts.
+    pub fn with_drafts(mut self, drafts: crate::drafts::Drafts) -> Self {
+        self.drafts = Some(drafts);
         self
     }
 
@@ -233,9 +243,9 @@ impl State {
 
     /// The twin of a path segment: `snapshot-YYYY-MM-DD-HHMMSS`, the alias
     /// `store`, `<snapshot>~<scenario>~<hash>` for a revision of a named
-    /// scenario, or `builtin.<topology>` for a hand-built topology of the
-    /// tests.
-    fn twin(&self, segment: &str) -> Result<Resolved, Problem> {
+    /// scenario or of a draft of `user`, or `builtin.<topology>` for a
+    /// hand-built topology of the tests.
+    fn twin(&self, segment: &str, user: Option<&Principal>) -> Result<Resolved, Problem> {
         let unknown = |d: String| problem(404, "unknown_twin", d);
         let store = |s: &Self| -> Result<Arc<Loaded>, Problem> {
             match &s.settings.store {
@@ -249,7 +259,12 @@ impl State {
         }
         if let Some(r) = rsim_contract::twin::ScenarioRef::parse(segment) {
             let no_twin = || unknown(format!("{segment} is not a twin of a scenario"));
-            let scenarios = self.mcp.scenarios().map_err(|_| no_twin())?;
+            let scenarios = if rsim_contract::scenario::is_draft_name(&r.scenario) {
+                self.drafts.as_ref().and_then(|d| d.of(user))
+            } else {
+                self.mcp.scenarios().ok().cloned()
+            }
+            .ok_or_else(no_twin)?;
             let revision = scenarios
                 .resolve(&r)
                 .map_err(from_query_error)?
@@ -307,15 +322,23 @@ impl State {
 
     /// The topology and the twin of the parameter `against`: a twin that
     /// the server holds, resolved as a path segment.
-    fn held(&self, segment: &str) -> Result<(String, Arc<Loaded>), Problem> {
-        Ok(match self.twin(segment)? {
+    fn held(
+        &self,
+        segment: &str,
+        user: Option<&Principal>,
+    ) -> Result<(String, Arc<Loaded>), Problem> {
+        Ok(match self.twin(segment, user)? {
             Resolved::Twin(r) => (r.topology, r.loaded),
             Resolved::Redirect(t) => (rsim_mcp::tools::STORE.to_string(), t),
         })
     }
 
     /// The twin of the required parameter `against`.
-    fn against(&self, p: &BTreeMap<&str, &str>) -> Result<(String, Arc<Loaded>), Problem> {
+    fn against(
+        &self,
+        p: &BTreeMap<&str, &str>,
+        user: Option<&Principal>,
+    ) -> Result<(String, Arc<Loaded>), Problem> {
         let a = p.get("against").ok_or_else(|| {
             problem(
                 422,
@@ -323,7 +346,7 @@ impl State {
                 "the parameter against is missing".into(),
             )
         })?;
-        self.held(a)
+        self.held(a, user)
     }
 
     fn remember(&self, text: &str) -> String {
@@ -771,6 +794,7 @@ fn route(
         ["v1", "admin", rest @ ..] => crate::auth::route_admin(state, req, rest, user),
         ["mcp"] => mcp(state, req, user),
         ["v1", "scenarios", rest @ ..] => crate::scenarios::route(state, req, rest, user),
+        ["v1", "drafts", rest @ ..] => crate::drafts::route(state, req, rest, user),
         ["v1", "suites"] => {
             method(req, "GET")?;
             let suites = state.mcp.suites().map_err(from_query_error)?;
@@ -836,7 +860,7 @@ fn route(
                     "what-if twins require the scope rsim.whatif.read".into(),
                 ));
             }
-            let t = match state.twin(twin)? {
+            let t = match state.twin(twin, user)? {
                 Resolved::Twin(t) => t,
                 // A new query on the alias gets its resource on the snapshot
                 // at once, with no redirect before the 303.
@@ -882,7 +906,7 @@ fn route(
                 _ if crate::openapi::reads_suites(rest) || restricted_search => None,
                 None => Some(format!("{}.{contract}", t.loaded.identity.id)),
                 Some(a) => state
-                    .held(a)
+                    .held(a, user)
                     .ok()
                     .map(|(_, o)| format!("{}.{}.{contract}", t.loaded.identity.id, o.identity.id)),
             };
@@ -1084,7 +1108,7 @@ fn twin_route(
                     })
                 }
                 "diff" => {
-                    let (_, other) = state.against(&p)?;
+                    let (_, other) = state.against(&p, user)?;
                     Ok(json_response(
                         &tables::diff(top, l, &other, table, &sel).map_err(err)?,
                     ))
@@ -1200,7 +1224,7 @@ fn twin_route(
         }
         ["queries", q, "diff"] => {
             method(req, "GET")?;
-            let (other_top, other) = state.against(&p)?;
+            let (other_top, other) = state.against(&p, user)?;
             let m = state.recall(q)?;
             let answer = |top: &str, tw: &Loaded| -> Result<AnswerJson, Problem> {
                 let (a, set) = query_args(m.clone(), top)?;
@@ -1309,7 +1333,7 @@ fn twin_route(
         ["impact"] => {
             method(req, "GET")?;
             let other = match p.get("against") {
-                Some(a) => state.held(a)?.1,
+                Some(a) => state.held(a, user)?.1,
                 None => state.mcp.base_of(l).map_err(err)?,
             };
             let names: Option<Vec<String>> = p
@@ -1343,7 +1367,7 @@ fn twin_route(
             let q = args::set_query(&m, &["limit"]).map_err(err)?;
             let limit = args::count(&m, "limit").map_err(err)?;
             let other = match p.get("against") {
-                Some(a) => state.held(a)?.1,
+                Some(a) => state.held(a, user)?.1,
                 None => state.mcp.base_of(l).map_err(err)?,
             };
             Ok(json_response(
@@ -1423,7 +1447,7 @@ fn twin_route(
         }
         ["claims", claim, "diff"] => {
             method(req, "GET")?;
-            let (other_top, other) = state.against(&p)?;
+            let (other_top, other) = state.against(&p, user)?;
             let a = |top: &str| -> Result<ClaimArgs, Problem> {
                 Ok(ClaimArgs {
                     topology: top.to_string(),

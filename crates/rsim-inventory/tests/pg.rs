@@ -865,6 +865,28 @@ async fn a_draft_lives_24_hours_after_its_last_use_and_the_prune_removes_it() {
     assert!(db.prune_expired_drafts().await.unwrap().is_empty());
     // A draft writes no audit record.
     assert!(db.audit(10, None).await.unwrap().records.is_empty());
+
+    let ws = NewScenario::workspace();
+    step(&db, "taken", &ws).await.unwrap();
+    let e = db
+        .promote_draft("d-1123456789abcdef", None, "taken", "ann")
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e:?}");
+    let e = db
+        .promote_draft("d-1123456789abcdef", Some(7), "kept", "ann")
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+    db.promote_draft("d-1123456789abcdef", None, "kept", "ann")
+        .await
+        .unwrap();
+    assert_eq!(db.get_scenario("d-1123456789abcdef").await.unwrap(), None);
+    let kept = db.get_scenario("kept").await.unwrap().unwrap();
+    assert_eq!(kept.origin, "workspace");
+    assert_eq!((kept.expires_at, kept.owner_session), (None, None));
+    assert_eq!(kept.body["name"], "kept");
+    assert!(kept.body.get("keys").is_none());
 }
 
 #[tokio::test]

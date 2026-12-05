@@ -2276,6 +2276,46 @@
         ],
         "type": "object"
       },
+      "DraftIn": {
+        "additionalProperties": false,
+        "description": "New draft",
+        "properties": {
+          "base": {
+            "description": "Base snapshot",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clone_from": {
+            "description": "Scenario to copy",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LayerIn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "First layer"
+          },
+          "revision": {
+            "description": "Revision of the scenario to copy",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "DraftIn",
+        "type": "object"
+      },
       "EdgeDeviceBinding": {
         "additionalProperties": false,
         "description": "Edge device binding",
@@ -4410,6 +4450,21 @@
         ],
         "type": "object"
       },
+      "PromoteIn": {
+        "additionalProperties": false,
+        "description": "Promotion",
+        "properties": {
+          "name": {
+            "description": "Scenario name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "PromoteIn",
+        "type": "object"
+      },
       "QosJson": {
         "properties": {
           "drop_precedence": {
@@ -5835,6 +5890,7 @@
           "rsim_scenario_spec",
           "name"
         ],
+        "title": "ScenarioSpec",
         "type": "object"
       },
       "ScenariosOut": {
@@ -10615,6 +10671,635 @@
           }
         ],
         "summary": "Claim catalog"
+      }
+    },
+    "/v1/drafts": {
+      "get": {
+        "operationId": "listDrafts",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenariosOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Drafts"
+      },
+      "post": {
+        "operationId": "createDraft",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "New draft"
+      }
+    },
+    "/v1/drafts/{draft}": {
+      "delete": {
+        "operationId": "deleteDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft removal"
+      },
+      "get": {
+        "operationId": "getDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Revision",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft"
+      },
+      "patch": {
+        "operationId": "patchDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScenarioPatchIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft change"
+      }
+    },
+    "/v1/drafts/{draft}/export": {
+      "get": {
+        "operationId": "exportDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Revision",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioSpec"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft export"
+      }
+    },
+    "/v1/drafts/{draft}/layers": {
+      "post": {
+        "operationId": "addDraftLayer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LayerIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "New draft layer"
+      }
+    },
+    "/v1/drafts/{draft}/layers/{n}": {
+      "delete": {
+        "operationId": "deleteDraftLayer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "n",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the layer",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft layer removal"
+      },
+      "patch": {
+        "operationId": "changeDraftLayer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "n",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ETag of the layer",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LayerChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft layer change"
+      }
+    },
+    "/v1/drafts/{draft}/promote": {
+      "post": {
+        "operationId": "promoteDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromoteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.write"
+            ]
+          }
+        ],
+        "summary": "Promotion"
+      }
+    },
+    "/v1/drafts/{draft}/revert": {
+      "post": {
+        "operationId": "revertDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevertIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Draft revert"
       }
     },
     "/v1/inventory": {

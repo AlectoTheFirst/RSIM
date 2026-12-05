@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use rsim_contract::error::{ErrorCode, QueryError};
-use rsim_contract::scenario::{ScenarioMeta, is_scenario_name};
+use rsim_contract::scenario::{ScenarioMeta, ScenarioOrigin, is_scenario_name};
 
 use crate::file::File;
 
@@ -62,17 +62,27 @@ pub(crate) fn not_a_name(name: &str) -> QueryError {
 }
 
 /// The scenarios of a server with no scenario folder and no database. The
-/// clones share the scenarios.
+/// clones share the scenarios. Each scenario has the origin of the store.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStore {
+    origin: ScenarioOrigin,
     files: Arc<RwLock<BTreeMap<String, File>>>,
     /// The lock that each write holds for the time of its change.
     write: Arc<Mutex<()>>,
 }
 
 impl MemoryStore {
+    /// A store of the origin `workspace`.
     pub fn new() -> MemoryStore {
         MemoryStore::default()
+    }
+
+    /// A store of the origin `origin`.
+    pub fn with_origin(origin: ScenarioOrigin) -> MemoryStore {
+        MemoryStore {
+            origin,
+            ..MemoryStore::default()
+        }
     }
 
     fn files(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, File>> {
@@ -101,7 +111,10 @@ impl ScenarioStore for MemoryStore {
             .ok_or_else(|| unknown(name))?;
         Ok(Stored {
             file,
-            meta: ScenarioMeta::default(),
+            meta: ScenarioMeta {
+                origin: self.origin,
+                ..ScenarioMeta::default()
+            },
         })
     }
 

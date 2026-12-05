@@ -3,14 +3,17 @@
 //! database, each route except the open routes needs a session or an API
 //! token, and the server can listen on any address.
 
+use std::io::Write;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use rsim_api::drafts::Drafts;
 use rsim_api::handler::{Settings, State};
 use rsim_api::inventory::InventoryHandle;
 use rsim_api::whatif_store::{PgScenarioStore, PgSuiteStore};
-use rsim_cli::scenarios::Scenarios;
+use rsim_cli::scenarios::{MemoryStore, Scenarios};
+use rsim_contract::scenario::ScenarioOrigin;
 
 const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
 
@@ -168,6 +171,7 @@ fn main() -> ExitCode {
         });
         let mut scenarios = scenarios;
         let mut suites = suites.as_deref().map(rsim_cli::suites::Suites::open);
+        let mut drafts = None;
         if let Some(url) = &inventory {
             let ca = inventory_ca
                 .as_deref()
@@ -185,11 +189,22 @@ fn main() -> ExitCode {
                 eprintln!("no user exists: open the UI to make the first admin");
             }
             let rt = tokio::runtime::Handle::current();
+            let store = PgScenarioStore::new(&db, rt.clone());
             if scenarios.is_none() {
-                let store = PgScenarioStore::new(&db, rt.clone());
-                scenarios = Some(Scenarios::with_store(Arc::new(store)));
+                scenarios = Some(Scenarios::with_store(Arc::new(store.clone())));
                 eprintln!("rsim-api keeps the named scenarios in the inventory database");
             }
+            drafts = Some(Drafts::Database(store));
+            let prune = db.reopen();
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(std::time::Duration::from_secs(600));
+                loop {
+                    every.tick().await;
+                    if let Err(e) = prune.prune_expired_drafts().await {
+                        let _ = writeln!(std::io::stderr(), "error: the prune of the drafts: {e}");
+                    }
+                }
+            });
             if suites.is_none() {
                 let store = PgSuiteStore::new(&db, rt.clone());
                 suites = Some(rsim_cli::suites::Suites::with_store(Arc::new(store)));
@@ -214,6 +229,10 @@ fn main() -> ExitCode {
             state = state.with_inventory(handle);
         }
         state = state.with_scenarios(scenarios.unwrap_or_else(Scenarios::memory));
+        state = state
+            .with_drafts(drafts.unwrap_or_else(|| {
+                Drafts::Memory(MemoryStore::with_origin(ScenarioOrigin::Draft))
+            }));
         if let Some(s) = suites {
             state = state.with_suites(s);
         }

@@ -476,6 +476,51 @@ impl Db {
         Ok(())
     }
 
+    /// Makes the draft `draft` of the user `owner` the scenario `name` of
+    /// the origin `workspace`, in its row and in its body, with no
+    /// idempotency key. `NotFound` if the user has no such draft, and
+    /// `Conflict` if the name `name` exists.
+    pub async fn promote_draft(
+        &self,
+        draft: &str,
+        owner: Option<i64>,
+        name: &str,
+        actor: &str,
+    ) -> Result<()> {
+        let mut slot = self.client.lock().await;
+        let client = self.client(&mut slot).await?;
+        let tx = client.transaction().await?;
+        check_schema(&tx).await?;
+        tx.execute(
+            "DELETE FROM scenarios WHERE name = $1 AND expires_at <= now()",
+            &[&name],
+        )
+        .await?;
+        let row = tx
+            .query_opt(
+                "UPDATE scenarios
+                 SET name = $3, origin = 'workspace', owner_user_id = NULL,
+                     owner_session = NULL, expires_at = NULL,
+                     body = jsonb_set(body - 'keys', '{name}', to_jsonb($3::text)),
+                     updated_by = $4, updated_at = now()
+                 WHERE name = $1 AND origin = 'draft'
+                   AND owner_user_id IS NOT DISTINCT FROM $2 AND expires_at > now()
+                 RETURNING body",
+                &[&draft, &owner, &name, &actor],
+            )
+            .await
+            .map_err(|e| match Error::from(e) {
+                Error::Conflict(_) => Error::Conflict(format!("the scenario {name} exists")),
+                e => e,
+            })?
+            .ok_or_else(|| Error::NotFound(format!("no draft {draft}")))?;
+        let body: Value = row.get(0);
+        let value = Some(audit_value(&body));
+        audit(&tx, actor, "scenario", name, "create", None, value).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The number of drafts of the user `user` whose time has not passed.
     pub async fn count_drafts(&self, user: i64) -> Result<i64> {
         let mut slot = self.client.lock().await;

@@ -471,6 +471,7 @@ pub fn all_routes() -> impl Iterator<Item = &'static Route> {
     ROUTES
         .iter()
         .chain(crate::scenarios::ROUTES)
+        .chain(crate::drafts::ROUTES)
         .chain(crate::inventory::ROUTES)
         .chain(crate::auth::ROUTES)
 }

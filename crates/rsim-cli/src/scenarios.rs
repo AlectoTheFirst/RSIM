@@ -137,6 +137,11 @@ impl Scenarios {
         Ok(self.store.read(name)?.file)
     }
 
+    /// The scenario file of the scenario `name`.
+    pub fn file(&self, name: &str) -> Result<File, QueryError> {
+        self.read(name)
+    }
+
     /// Refuses a write of a scenario that only the sync of its repository
     /// writes.
     fn writable(&self, name: &str) -> Result<(), QueryError> {
@@ -151,6 +156,13 @@ impl Scenarios {
             ));
         }
         Ok(())
+    }
+
+    /// The answer of a write with the origin and the source of its
+    /// scenario.
+    fn with_meta(&self, mut w: Written) -> Result<Written, QueryError> {
+        w.out.meta = self.store.read(&w.out.scenario)?.meta;
+        Ok(w)
     }
 
     /// Runs `change` once in [`ScenarioStore::update`] as `author`.
@@ -376,6 +388,7 @@ impl Scenarios {
             file.remember(key, request);
             Ok((Some(file), Written { out, twin }))
         })
+        .and_then(|w| self.with_meta(w))
     }
 
     /// Writes a scenario that the folder does not have.
@@ -403,6 +416,7 @@ impl Scenarios {
             file.remember(key, request);
             Ok((Some(file), Written { out, twin }))
         })
+        .and_then(|w| self.with_meta(w))
     }
 
     /// A scenario with no layer on the base of `body`, or on the newest
