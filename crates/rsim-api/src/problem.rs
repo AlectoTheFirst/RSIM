@@ -54,6 +54,7 @@ pub fn title(code: &str) -> &'static str {
         "forbidden" => "Not allowed",
         "draft_limit" => "Draft limit reached",
         "read_only_scenario" => "Scenario read only",
+        "invalid_signature" => "Signature not valid",
         "inventory_unavailable" => "Inventory database not usable",
         _ => "Internal error",
     }

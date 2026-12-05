@@ -142,7 +142,7 @@ pub struct GithubSourceOut {
     /// Commit of the last sync
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sha: Option<String>,
-    /// Error of the last sync
+    /// Error of the last sync, for rsim.admin
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -244,7 +244,7 @@ pub const ROUTES: &[Route] = &[
 ];
 
 /// The answer of a source: each field for an admin or a server with no
-/// sign-in, else no API base, CA, poll interval or secret flag.
+/// sign-in, else no API base, CA, poll interval, secret flag or error.
 fn source_out(s: GithubSource, full: bool) -> GithubSourceOut {
     GithubSourceOut {
         slug: s.slug,
@@ -260,7 +260,7 @@ fn source_out(s: GithubSource, full: bool) -> GithubSourceOut {
         has_webhook_secret: full.then_some(s.has_webhook_secret),
         last_synced_at: s.last_synced_at,
         last_sha: s.last_sha,
-        last_error: s.last_error,
+        last_error: if full { s.last_error } else { None },
     }
 }
 
@@ -337,6 +337,11 @@ pub fn api_base(base: &str, test: bool) -> Result<String, String> {
     let host = url.host_str().unwrap_or_default().to_string();
     http_client::check(&url, Policy::Pinned { host: &host, test })?;
     Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// True for a commit hash: 7 to 64 hex digits.
+pub fn is_sha(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The scenario name of a file `<stem>.json`, or `None`.
@@ -592,7 +597,26 @@ pub fn route_webhook(state: &State, req: &Request, slug: &str) -> Result<Respons
         return Err(unauthorized("the signature does not match"));
     }
     let event = req.headers.get("x-github-event").map(String::as_str);
-    let v: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let form = req
+        .headers
+        .get("content-type")
+        .is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
+    let payload = if form {
+        url::form_urlencoded::parse(&req.body)
+            .find(|(k, _)| k == "payload")
+            .map(|(_, v)| v.into_owned().into_bytes())
+            .unwrap_or_default()
+    } else {
+        req.body.clone()
+    };
+    let v: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+    if matches!(event, Some("push" | "pull_request")) && !v.is_object() {
+        return Err(problem(
+            422,
+            "invalid_body",
+            "the payload of the event is not a JSON object".into(),
+        ));
+    }
     let branch_ref = format!("refs/heads/{}", source.branch);
     let queued = match event {
         Some("push") => v["ref"].as_str() == Some(branch_ref.as_str()),
@@ -760,7 +784,7 @@ impl Github<'_> {
                     serde_json::from_slice(&r.body).map_err(|e| format!("GET {path}: {e}"))?;
                 let sha = v["sha"]
                     .as_str()
-                    .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .filter(|s| is_sha(s))
                     .ok_or_else(|| format!("GET {path}: no commit"))?
                     .to_string();
                 let who = v["author"]["login"]
@@ -956,9 +980,10 @@ async fn read(gh: &Github<'_>, source: &GithubSource, known: &BTreeMap<u64, Stri
             Ok((list, complete)) => {
                 let mut pulls = Vec::new();
                 for p in &list {
-                    let (Some(number), Some(head_sha)) =
-                        (p["number"].as_u64(), p["head"]["sha"].as_str())
-                    else {
+                    let (Some(number), Some(head_sha)) = (
+                        p["number"].as_u64().filter(|n| i32::try_from(*n).is_ok()),
+                        p["head"]["sha"].as_str().filter(|s| is_sha(s)),
+                    ) else {
                         continue;
                     };
                     pulls.push(Pull {
@@ -1091,9 +1116,12 @@ fn file_of(row: &ScenarioRow) -> Option<File> {
 
 /// The scenario `name` after a sync with the portable scenario `spec` or
 /// with its error: a new revision on `base` for a change, and the error of
-/// the sync or of the build of the newest revision.
+/// the sync or of the build of the newest revision. With `built`, the old
+/// file built with no error, and a file with no change is not built again.
+#[allow(clippy::too_many_arguments)]
 fn synced_file(
     old: Option<&File>,
+    built: bool,
     name: &str,
     spec: Result<ScenarioSpec, String>,
     base: &str,
@@ -1109,20 +1137,25 @@ fn synced_file(
     let result = match old {
         Some(f) => {
             let mut f = f.clone();
-            f.sync_spec(&spec, base, author, action).map(|_| f)
+            f.sync_spec(&spec, base, author, action)
+                .map(|changed| (f, changed))
         }
         None => {
             let mut s = spec.clone();
             s.name = name.to_string();
             File::from_spec(&s, base, author).map(|mut f| {
                 f.revisions[0].action = action.to_string();
-                f
+                (f, true)
             })
         }
     };
     match result {
-        Ok(f) => {
-            let error = build(&f).err().map(|e| e.detail);
+        Ok((f, changed)) => {
+            let error = if changed || !built {
+                build(&f).err().map(|e| e.detail)
+            } else {
+                None
+            };
             Ok((f, error))
         }
         Err(e) => Ok((old.cloned().map_or_else(fresh, Ok)?, Some(e.detail))),
@@ -1130,7 +1163,8 @@ fn synced_file(
 }
 
 /// Writes the scenario of the file `f` with the source `meta`. An error
-/// that keeps the row from its write goes to `errors`.
+/// that keeps the row from its write goes to `errors`, and the result is
+/// false.
 #[allow(clippy::too_many_arguments)]
 fn write_scenario(
     state: &State,
@@ -1141,13 +1175,16 @@ fn write_scenario(
     base: &str,
     author: &str,
     errors: &mut Vec<String>,
-) {
-    let action = format!("sync {}", &meta.source_sha[..meta.source_sha.len().min(7)]);
+) -> bool {
+    let short: String = meta.source_sha.chars().take(7).collect();
+    let action = format!("sync {short}");
     let spec = f.text.clone().and_then(|t| parse_scenario(&t, &f.stem));
     let r = inv.run(db.sync_scenario(meta, author, |old| {
         let old_file = old.as_ref().and_then(file_of);
+        let built = old.as_ref().is_some_and(|o| o.sync_error.is_none());
         let (file, error) = synced_file(
             old_file.as_ref(),
+            built,
             &meta.name,
             spec,
             base,
@@ -1159,8 +1196,14 @@ fn write_scenario(
         Ok::<_, Failed>((Some(write_of(&file, error).map_err(Failed)?), ()))
     }));
     match r {
-        Ok(()) => state.tools().forget_scenario(&meta.name),
-        Err(e) => errors.push(format!("{}: {}", f.path, e.0.detail)),
+        Ok(()) => {
+            state.tools().forget_scenario(&meta.name);
+            true
+        }
+        Err(e) => {
+            errors.push(format!("{}: {}", f.path, e.0.detail));
+            false
+        }
     }
 }
 
@@ -1244,6 +1287,52 @@ pub fn sync(state: &State, slug: &str) -> Result<GithubSource, Problem> {
         .ok_or_else(|| no_source(slug))
 }
 
+/// The scenarios of the pull requests `pulls` after a sync: the names of
+/// the rows of `rows` to keep, and the name, the pull request and the file
+/// of each scenario to write, whose names are also kept. A pull request
+/// that the sync did not read keeps its rows. With an incomplete list, a
+/// row of a pull request that is not in the list is kept.
+pub fn pull_plan<'a>(
+    rows: &[ScenarioRow],
+    pulls: &'a Pulls,
+    errors: &mut Vec<String>,
+) -> (Vec<String>, Vec<(String, &'a Pull, &'a Fetched)>) {
+    let rows: Vec<&ScenarioRow> = rows.iter().filter(|r| r.origin == "github_pr").collect();
+    let number = |r: &ScenarioRow| r.pr_number.and_then(|n| u64::try_from(n).ok());
+    let mut keep: Vec<String> = Vec::new();
+    let mut writes = Vec::new();
+    if !pulls.complete {
+        let open: BTreeSet<u64> = pulls.pulls.iter().map(|p| p.number).collect();
+        for r in &rows {
+            if number(r).is_none_or(|n| !open.contains(&n)) {
+                keep.push(r.name.clone());
+            }
+        }
+    }
+    for p in &pulls.pulls {
+        let Some(files) = &p.files else {
+            for r in rows.iter().filter(|r| number(r) == Some(p.number)) {
+                keep.push(r.name.clone());
+            }
+            continue;
+        };
+        for f in files {
+            let Some(name) = pr_name(&f.stem, p.number) else {
+                errors.push(format!(
+                    "pull request {}: {}: the scenario name is longer than 63 bytes",
+                    p.number, f.path
+                ));
+                continue;
+            };
+            keep.push(name.clone());
+            writes.push((name, p, f));
+        }
+    }
+    keep.sort();
+    keep.dedup();
+    (keep, writes)
+}
+
 /// Writes the scenarios and the suites of a reading and removes those
 /// whose files or pull requests are gone. True if the branch part is
 /// complete.
@@ -1280,7 +1369,7 @@ fn apply(
                         pr_number: None,
                         pr_url: None,
                     };
-                    write_scenario(state, inv, db, &meta, f, base, &b.author, errors);
+                    complete &= write_scenario(state, inv, db, &meta, f, base, &b.author, errors);
                 }
                 match inv.run(db.delete_github_scenarios(slug, "github_branch", &folder.stems)) {
                     Ok(gone) => forget(gone),
@@ -1307,12 +1396,16 @@ fn apply(
                         }
                         serde_json::to_value(&s).map_err(|e| e.to_string())
                     });
-                    let r = r.and_then(|body| {
+                    let written = r.map(|body| {
                         inv.run(db.sync_suite(&f.stem, &body, slug, &f.path, &b.sha, &b.author))
-                            .map_err(|e| e.to_string())
                     });
-                    if let Err(e) = r {
-                        errors.push(format!("{}: {e}", f.path));
+                    match written {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            errors.push(format!("{}: {e}", f.path));
+                            complete = false;
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", f.path)),
                     }
                 }
                 if let Err(e) = inv.run(db.delete_github_suites(slug, &folder.stems)) {
@@ -1323,58 +1416,26 @@ fn apply(
             None => complete = false,
         }
     }
-    let keep_pr = |n: u64| -> Vec<String> {
-        rows.iter()
-            .filter(|r| r.origin == "github_pr" && r.pr_number == Some(n as i32))
-            .map(|r| r.name.clone())
-            .collect()
-    };
-    match (&reading.pulls, source.include_prs) {
-        (_, false) => match inv.run(db.delete_github_scenarios(slug, "github_pr", &[])) {
+    match (&reading.pulls, source.include_prs, held) {
+        (_, false, _) => match inv.run(db.delete_github_scenarios(slug, "github_pr", &[])) {
             Ok(gone) => forget(gone),
             Err(e) => errors.push(e.to_string()),
         },
-        (None, true) => {}
-        (Some(pulls), true) => {
-            let mut keep: Vec<String> = Vec::new();
-            if !pulls.complete {
-                let open: BTreeSet<u64> = pulls.pulls.iter().map(|p| p.number).collect();
-                for r in rows.iter().filter(|r| r.origin == "github_pr") {
-                    if r.pr_number.is_none_or(|n| !open.contains(&(n as u64))) {
-                        keep.push(r.name.clone());
-                    }
-                }
-            }
-            for p in &pulls.pulls {
-                let Some(files) = &p.files else {
-                    keep.extend(keep_pr(p.number));
-                    continue;
+        (None, true, _) | (Some(_), true, None) => {}
+        (Some(pulls), true, Some(base)) => {
+            let (keep, writes) = pull_plan(rows, pulls, errors);
+            for (name, p, f) in writes {
+                let meta = GithubScenario {
+                    name,
+                    origin: "github_pr".into(),
+                    source_slug: slug.to_string(),
+                    source_path: f.path.clone(),
+                    source_ref: p.head_ref.clone(),
+                    source_sha: p.head_sha.clone(),
+                    pr_number: i32::try_from(p.number).ok(),
+                    pr_url: Some(p.url.clone()).filter(|u| !u.is_empty()),
                 };
-                for f in files {
-                    let Some(name) = pr_name(&f.stem, p.number) else {
-                        errors.push(format!(
-                            "pull request {}: {}: the scenario name is longer than 63 bytes",
-                            p.number, f.path
-                        ));
-                        continue;
-                    };
-                    let Some(base) = held else {
-                        keep.extend(keep_pr(p.number));
-                        break;
-                    };
-                    let meta = GithubScenario {
-                        name: name.clone(),
-                        origin: "github_pr".into(),
-                        source_slug: slug.to_string(),
-                        source_path: f.path.clone(),
-                        source_ref: p.head_ref.clone(),
-                        source_sha: p.head_sha.clone(),
-                        pr_number: i32::try_from(p.number).ok(),
-                        pr_url: Some(p.url.clone()).filter(|u| !u.is_empty()),
-                    };
-                    write_scenario(state, inv, db, &meta, f, base, &p.author, errors);
-                    keep.push(name);
-                }
+                write_scenario(state, inv, db, &meta, f, base, &p.author, errors);
             }
             match inv.run(db.delete_github_scenarios(slug, "github_pr", &keep)) {
                 Ok(gone) => forget(gone),
@@ -1588,6 +1649,7 @@ mod tests {
         let spec = |layer: &str| parse_scenario(&spec_text("wan1", layer), "wan1");
         let (f, e) = synced_file(
             None,
+            false,
             "wan1",
             spec("link-down r1:eth0"),
             BASE,
@@ -1603,6 +1665,7 @@ mod tests {
 
         let (same, e) = synced_file(
             Some(&f),
+            true,
             "wan1",
             spec("link-down r1:eth0"),
             BASE,
@@ -1615,6 +1678,7 @@ mod tests {
 
         let (next, _) = synced_file(
             Some(&f),
+            true,
             "wan1",
             spec("link-down r1:eth1"),
             LATER,
@@ -1630,6 +1694,7 @@ mod tests {
         // scenario with no layer.
         let (kept, e) = synced_file(
             Some(&next),
+            true,
             "wan1",
             Err("the file: x".into()),
             LATER,
@@ -1642,6 +1707,7 @@ mod tests {
         assert_eq!(e.as_deref(), Some("the file: x"));
         let (empty, e) = synced_file(
             None,
+            false,
             "wan9",
             Err("the file: x".into()),
             LATER,
@@ -1657,6 +1723,7 @@ mod tests {
         // A layer that is not valid keeps the old file with the error.
         let (kept, e) = synced_file(
             Some(&next),
+            true,
             "wan1",
             spec("drain-device r1"),
             LATER,
@@ -1677,6 +1744,7 @@ mod tests {
         };
         let (f2, e) = synced_file(
             Some(&next),
+            true,
             "wan1",
             spec("link-down r1:eth2"),
             LATER,
@@ -1687,6 +1755,105 @@ mod tests {
         .unwrap();
         assert_eq!(f2.revisions.len(), 3);
         assert_eq!(e.as_deref(), Some("layer 1: conflict"));
+    }
+
+    fn row(name: &str, pr: i32) -> ScenarioRow {
+        ScenarioRow {
+            name: name.into(),
+            origin: "github_pr".into(),
+            owner_user_id: None,
+            owner_session: None,
+            description: String::new(),
+            suites: Vec::new(),
+            body: Value::Null,
+            source_slug: Some("infra".into()),
+            source_path: None,
+            source_ref: None,
+            source_sha: None,
+            pr_number: Some(pr),
+            pr_url: None,
+            sync_error: None,
+            expires_at: None,
+            updated_at: String::new(),
+            updated_by: String::new(),
+        }
+    }
+
+    fn pull(number: u64, files: Option<&[&str]>) -> Pull {
+        Pull {
+            number,
+            url: String::new(),
+            head_ref: "topic".into(),
+            head_sha: "0123abc".into(),
+            author: "github:bob".into(),
+            files: files.map(|f| {
+                f.iter()
+                    .map(|stem| Fetched {
+                        path: format!("scenarios/{stem}.json"),
+                        stem: stem.to_string(),
+                        text: Ok(String::new()),
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    #[test]
+    fn the_plan_of_the_pull_requests_keeps_the_rows_that_it_did_not_read() {
+        let rows = [
+            row("a--pr-1", 1),
+            row("b--pr-1", 1),
+            row("a--pr-2", 2),
+            row("a--pr-3", 3),
+        ];
+        // Pull request 1 drops the file b, pull request 2 is not read, and
+        // pull request 3 is closed.
+        let pulls = Pulls {
+            pulls: vec![pull(1, Some(&["a", "c"])), pull(2, None)],
+            complete: true,
+        };
+        let mut errors = Vec::new();
+        let (keep, writes) = pull_plan(&rows, &pulls, &mut errors);
+        assert_eq!(keep, ["a--pr-1", "a--pr-2", "c--pr-1"]);
+        let names: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
+        assert_eq!(names, ["a--pr-1", "c--pr-1"]);
+        assert!(errors.is_empty());
+
+        // With an incomplete list, the closed pull request keeps its row.
+        let pulls = Pulls {
+            complete: false,
+            ..pulls
+        };
+        let (keep, _) = pull_plan(&rows, &pulls, &mut errors);
+        assert_eq!(keep, ["a--pr-1", "a--pr-2", "a--pr-3", "c--pr-1"]);
+
+        // A name above 63 bytes is an error and is not written.
+        let long = "a".repeat(60);
+        let pulls = Pulls {
+            pulls: vec![pull(1234, Some(&[long.as_str()]))],
+            complete: true,
+        };
+        let (keep, writes) = pull_plan(&[], &pulls, &mut errors);
+        assert!(keep.is_empty() && writes.is_empty());
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn a_commit_hash_is_hex() {
+        assert!(is_sha("0123abc"));
+        assert!(is_sha(&"f".repeat(40)));
+        assert!(!is_sha("0123ab"));
+        assert!(!is_sha("0123abg"));
+        assert!(!is_sha("é123abcd"));
+    }
+
+    #[test]
+    fn a_suite_with_no_assertion_is_valid() {
+        let text = r#"{"rsim_suite": 1, "name": "edge", "assertions": []}"#;
+        assert_eq!(
+            rsim_cli::suites::parse(text, "edge.json").unwrap().name,
+            "edge"
+        );
     }
 
     #[test]
