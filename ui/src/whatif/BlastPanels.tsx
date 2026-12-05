@@ -447,7 +447,9 @@ export function BlastReportView(props: {
                             {c.function ? <span class="t-value muted">{c.function}</span> : null}
                             {c.flood ? (
                               <Pill tone="unknown">
-                                flooded across {c.flood.ports} {c.flood.ports === 1 ? "port" : "ports"}
+                                {c.flood.device && c.flood.device !== c.device
+                                  ? `flooded on ${c.flood.device} across ${c.flood.ports} ${c.flood.ports === 1 ? "port" : "ports"}`
+                                  : `flooded across ${c.flood.ports} ${c.flood.ports === 1 ? "port" : "ports"}`}
                               </Pill>
                             ) : null}
                             <span class="whatif-toolbar-end t-label muted">

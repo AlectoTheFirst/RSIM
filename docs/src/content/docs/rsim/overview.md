@@ -8,11 +8,12 @@ rsim builds an in-memory digital twin of a network from collected device configs
 ## Pipeline
 
 ```mermaid
-flowchart TD
+flowchart LR
   DEV["Network devices<br/>read-only SSH and HTTPS"] -->|"rsim-collect"| STORE[("Snapshot store<br/>versioned configs and tables")]
   LAYERS["What-if layers<br/>config patches, failures, routing edits"]
 
   subgraph BUILD["Twin build (rsim-ingest, rsim-routing, rsim-guard)"]
+    direction TB
     LOW["Classify stanzas and lower<br/>into typed functions"] --> CONV["Join links across vendors<br/>and converge OSPF and BGP"]
     CONV --> GUARD["Compare computed routes and OSPF<br/>against collected tables"]
   end
@@ -23,6 +24,7 @@ flowchart TD
   GUARD --> TWIN
 
   subgraph EVAL["Evaluation (rsim-engine)"]
+    direction TB
     Q["Path or packet-set query"] --> EX["Executor<br/>forward branches and reply with FlowState"]
     EX --> ANS["Traced outcome<br/>Deliver, Drop, Exit or Unknown"]
     ANL["Tables, claims, suites,<br/>impact reports and sweeps"]

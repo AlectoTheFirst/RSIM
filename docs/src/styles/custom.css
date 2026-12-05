@@ -1,8 +1,12 @@
-/* Palette and typography tokens aligned with ui/src/theme.ts. */
+/* Palette, typography and full-width layout tokens aligned with ui/src/theme.ts. */
 
 :root {
   --sl-font: Inter, system-ui, sans-serif;
   --sl-font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --sl-sidebar-width: 17rem;
+  --sl-content-width: 100%;
+  --sl-content-pad-x: 2rem;
 
   --sl-color-accent-low: #1e2b4a;
   --sl-color-accent: #3565e0;
@@ -30,4 +34,45 @@
   --sl-color-gray-6: #f4f5f8;
   --sl-color-gray-7: #f8f9fb;
   --sl-color-black: #ffffff;
+}
+
+html:not([data-has-sidebar]) {
+  --sl-content-width: 100%;
+}
+
+.content-panel > .sl-container {
+  max-width: none;
+}
+
+@media (min-width: 72rem) {
+  .right-sidebar-container {
+    width: var(--sl-sidebar-width);
+  }
+
+  [data-has-sidebar][data-has-toc] .main-pane {
+    --sl-content-margin-inline: 0;
+    width: calc(100% - var(--sl-sidebar-width));
+  }
+}
+
+@media (min-width: 64rem) {
+  .sl-markdown-content table:not(:where(.not-content *)) {
+    display: table;
+    width: 100%;
+  }
+}
+
+.sl-markdown-content pre.mermaid {
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+  padding: 1.25rem;
+  background: var(--sl-color-gray-6);
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.5rem;
+}
+
+.sl-markdown-content pre.mermaid svg {
+  max-width: 100%;
+  height: auto;
 }
