@@ -1485,3 +1485,98 @@ fn a_vrrp_group_makes_a_frame_to_another_mac_unknown_at_the_hand_off() {
         Some("eth0: virtual MAC not known: VRRP group of eth0.10")
     );
 }
+
+/// The twin with the router config changed by `f`.
+fn twin_edited(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
+    let mut v: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    f(&mut v);
+    let config = serde_json::to_vec_pretty(&v).unwrap();
+    estate_from(&config, |_, b| b, Vec::new(), Vec::new())
+        .builder
+        .build()
+        .expect("the twin builds")
+}
+
+fn kind_and_steps(a: &Answer) -> (rsim_core::VerdictKind, Vec<String>) {
+    assert_eq!(a.branches().len(), 1);
+    let b = &a.branches()[0];
+    (
+        b.verdict.kind(),
+        b.steps
+            .iter()
+            .map(|s| format!("{} {}", s.function, s.reason.detail))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_global_input_filter_with_no_local_zone_makes_the_packets_to_the_router_unknown() {
+    let (kind, _) = kind_and_steps(&run(&twin(), "192.0.2.50", "192.0.2.1", 22));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown);
+    let t = twin_edited(|v| {
+        v["firewall"].as_object_mut().unwrap().remove("zone");
+        v["firewall"]["ipv4"]["input"] =
+            serde_json::json!({"filter": {"default-action": "accept"}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "192.0.2.1", 22));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps.iter().any(|s| s.starts_with("r1/policy-local")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_forwarding_setting_of_the_system_makes_each_packet_of_the_router_unknown() {
+    let t = twin_edited(|v| {
+        v["system"]["ip"] = serde_json::json!({"disable-forwarding": {}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("r1/in/eth0.10/unhandled ")
+                && s.contains("r1: system/ip not lowered")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_vif_s_makes_the_frames_of_its_port_unknown() {
+    let t = twin_edited(|v| {
+        v["interfaces"]["ethernet"]["eth0"]["vif-s"] =
+            serde_json::json!({"200": {"address": "198.51.100.1/30"}});
+    });
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("r1/handoff/eth0 ") && s.contains("vif-s")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_broadcast_relay_makes_only_the_udp_packets_to_its_port_unknown() {
+    let t = twin_edited(|v| {
+        v["service"]["broadcast-relay"] = serde_json::json!({
+            "id": {"1": {"port": "1900", "interface": ["eth0.10", "eth0.110"]}}
+        });
+    });
+    let udp = |port: u16| {
+        let h = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), 17)
+            .with_src_port(40000)
+            .with_dst_port(port);
+        Executor::new(&t)
+            .run(&Query::path(&t, &h))
+            .expect("the query runs")
+    };
+    let (kind, steps) = kind_and_steps(&udp(1900));
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&udp(53));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 1900));
+    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+}

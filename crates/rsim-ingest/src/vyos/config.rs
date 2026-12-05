@@ -55,7 +55,51 @@ pub struct Interface {
     pub peers: Vec<WireguardPeer>,
     /// The text of the `description` option.
     pub description: Option<(String, Lines)>,
+    /// The path and the lines of each unhandled stanza of the interface,
+    /// from the coverage report ([`set_unhandled`]).
+    pub unhandled: Vec<(String, Lines)>,
     pub lines: Lines,
+}
+
+/// Gives each interface the unhandled stanzas of the coverage report
+/// inside its lines and outside the lines of its subinterfaces, and the
+/// config the unhandled stanzas of [`super::profile::DEVICE_GATE`]. `at`
+/// holds the first line, the last line and the path of each unhandled
+/// stanza.
+pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
+    for (first, last, path) in at {
+        let gate = super::profile::DEVICE_GATE.iter().any(|g| {
+            path.strip_prefix(g)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        });
+        if gate {
+            c.device_unhandled.push((
+                path.clone(),
+                Lines {
+                    first: *first,
+                    last: *last,
+                },
+            ));
+            continue;
+        }
+        if !path.starts_with("interfaces/") {
+            continue;
+        }
+        let inner = c
+            .interfaces
+            .iter_mut()
+            .filter(|i| i.lines.first <= *first && *last <= i.lines.last)
+            .min_by_key(|i| i.lines.last - i.lines.first);
+        if let Some(i) = inner {
+            i.unhandled.push((
+                path.clone(),
+                Lines {
+                    first: *first,
+                    last: *last,
+                },
+            ));
+        }
+    }
 }
 
 /// A peer of a WireGuard interface. The keys are not read.
@@ -254,6 +298,12 @@ pub struct Config {
     /// The interface of each group of `high-availability vrrp group`, with
     /// the lines of the group.
     pub vrrp: Vec<(String, Lines)>,
+    /// The path and the lines of each unhandled stanza of
+    /// [`super::profile::DEVICE_GATE`] ([`set_unhandled`]).
+    pub device_unhandled: Vec<(String, Lines)>,
+    /// The UDP ports of `service broadcast-relay id * port`, `None` when an
+    /// id has no port that the reader can read.
+    pub broadcast_relay_ports: Option<Vec<u16>>,
     /// The BGP processes, neighbours and listen ranges.
     pub bgp: crate::bgp_peers::BgpConfig,
     /// The BGP processes and the gaps for the BGP calculation, with no file
@@ -345,7 +395,17 @@ pub fn read(doc: &Document) -> Config {
         read: BTreeSet::new(),
     };
     let root = &doc.root;
-    let mut c = Config::default();
+    let mut c = Config {
+        broadcast_relay_ports: root
+            .at(&["service", "broadcast-relay", "id"])
+            .and_then(|ids| {
+                members(ids)
+                    .iter()
+                    .map(|id| id.get("port")?.text()?.parse::<u16>().ok())
+                    .collect()
+            }),
+        ..Config::default()
+    };
     if let Some(ifs) = r.at(root, &["interfaces"]) {
         read_interfaces(&mut r, ifs, &mut c);
     }
@@ -542,6 +602,7 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
         vrf: r.text(s, "vrf"),
         port: r.text(s, "port"),
         peers,
+        unhandled: Vec::new(),
         lines: Lines::of(s),
     }
 }

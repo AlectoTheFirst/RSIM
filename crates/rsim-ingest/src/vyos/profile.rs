@@ -6,6 +6,40 @@ use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
+/// The paths of the unhandled stanzas that can change the forward result
+/// of each packet of the router: forwarding and kernel settings, proxies
+/// and relays, other NAT forms, WAN load balancing, IPsec and the virtual
+/// servers of `high-availability`. Each packet that enters the router is
+/// `Unknown` when the config has one. The VyOS 1.4 and 1.5 configuration
+/// guides describe these stanzas. Not confirmed against a device.
+pub const DEVICE_GATE: &[&str] = &[
+    "system/ip",
+    "system/ipv6",
+    "system/sysctl",
+    "system/conntrack",
+    "service/haproxy",
+    "service/webproxy",
+    "service/dhcp-relay",
+    "service/dhcpv6-relay",
+    "service/broadcast-relay",
+    "nat/static",
+    "nat/cgnat",
+    "nat66",
+    "nat64",
+    "load-balancing",
+    "vpn/ipsec",
+    "high-availability/virtual-server",
+];
+
+/// The UDP ports of the packets that a gate path of a relay changes, by
+/// path. The DHCP relay takes the DHCP ports of RFC 2131 section 4.1, and
+/// the DHCPv6 relay the ports of RFC 8415 section 7.2. The broadcast relay
+/// takes the ports of its config.
+pub const RELAY_PORTS: &[(&str, (u16, u16))] = &[
+    ("service/dhcp-relay", (67, 68)),
+    ("service/dhcpv6-relay", (546, 547)),
+];
+
 /// VyOS 1.4 and 1.5.
 ///
 /// - `firewall_default`: the default action of a zone is `drop`.

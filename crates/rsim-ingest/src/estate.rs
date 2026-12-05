@@ -2348,6 +2348,7 @@ fn assemble_pass(
                     &cfg.read,
                     vyos::unread,
                 );
+                vyos::config::set_unhandled(&mut cfg, &coverage.at);
                 e.coverage.insert(name.clone(), coverage);
                 e.unread.insert(name.clone(), unread);
                 e.vendors.insert(name.clone(), "vyos".into());
