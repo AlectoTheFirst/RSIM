@@ -158,6 +158,163 @@ pub struct CloneIn {
     pub revision: Option<String>,
 }
 
+/// Origin
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioOrigin {
+    /// Private draft
+    Draft,
+    #[default]
+    Workspace,
+    /// Branch of a Git repository
+    GithubBranch,
+    /// Pull request of a Git repository
+    GithubPr,
+}
+
+impl ScenarioOrigin {
+    pub const ALL: [ScenarioOrigin; 4] = [
+        ScenarioOrigin::Draft,
+        ScenarioOrigin::Workspace,
+        ScenarioOrigin::GithubBranch,
+        ScenarioOrigin::GithubPr,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScenarioOrigin::Draft => "draft",
+            ScenarioOrigin::Workspace => "workspace",
+            ScenarioOrigin::GithubBranch => "github_branch",
+            ScenarioOrigin::GithubPr => "github_pr",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<ScenarioOrigin> {
+        ScenarioOrigin::ALL.into_iter().find(|o| o.as_str() == text)
+    }
+
+    /// True for a scenario that only the sync of its repository writes.
+    pub fn read_only(self) -> bool {
+        matches!(
+            self,
+            ScenarioOrigin::GithubBranch | ScenarioOrigin::GithubPr
+        )
+    }
+
+    fn is_workspace(&self) -> bool {
+        *self == ScenarioOrigin::Workspace
+    }
+}
+
+/// Base state
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseState {
+    /// Base is the current twin
+    Current,
+    /// Base is the previous twin
+    Previous,
+    /// Base is not held
+    Stale,
+}
+
+/// The version number of the portable scenario.
+pub const SPEC_VERSION: u32 = 1;
+
+/// The most bytes of a scenario description.
+pub const DESCRIPTION_BYTES: usize = 1000;
+
+/// The most layers of a portable scenario.
+pub const SPEC_LAYERS: usize = 256;
+
+/// Portable scenario
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioSpec {
+    /// Version, 1
+    pub rsim_scenario_spec: u32,
+    /// Scenario name
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Suite names
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suites: Vec<String>,
+    #[serde(default)]
+    pub layers: Vec<SpecLayer>,
+}
+
+/// Portable layer
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecLayer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    pub edits: Vec<EditIn>,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+/// Origin and source of a scenario
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScenarioMeta {
+    #[serde(default, skip_serializing_if = "ScenarioOrigin::is_workspace")]
+    pub origin: ScenarioOrigin,
+    /// Time of the last write, UTC
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Git source
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_slug: Option<String>,
+    /// Git branch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<String>,
+    /// Git commit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha: Option<String>,
+    /// Pull request number
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u32>,
+    /// Pull request URL
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Sync error
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_error: Option<String>,
+}
+
+/// Import
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioImportIn {
+    /// Portable scenario
+    pub spec: Option<ScenarioSpec>,
+    /// Scenario file with rsim_scenario 1
+    pub file: Option<serde_json::Value>,
+    /// Name of the new scenario
+    pub name: Option<String>,
+    /// Base snapshot of a portable scenario
+    pub base: Option<String>,
+}
+
+/// Scenario change
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioPatchIn {
+    /// Base snapshot
+    pub base: Option<String>,
+    pub base_hashes: Option<Vec<BaseHash>>,
+    pub description: Option<String>,
+    /// Suite names
+    pub suites: Option<Vec<String>>,
+    /// New scenario name
+    pub rename: Option<String>,
+}
+
 /// The named scenario of a query on a store twin
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -320,6 +477,18 @@ pub struct ScenarioOut {
     /// Previews of the source edits of the enabled layers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previews: Option<Vec<PreviewOut>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Suite names
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suites: Vec<String>,
+    /// Author of the newest revision
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_state: Option<BaseState>,
+    #[serde(flatten)]
+    pub meta: ScenarioMeta,
 }
 
 impl ScenarioOut {
@@ -338,6 +507,18 @@ pub struct ScenarioBrief {
     pub twin: String,
     /// Layer count
     pub layers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Suite names
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suites: Vec<String>,
+    /// Author of the newest revision
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_state: Option<BaseState>,
+    #[serde(flatten)]
+    pub meta: ScenarioMeta,
 }
 
 /// Scenarios
@@ -401,6 +582,35 @@ mod tests {
             assert_eq!(serde_json::to_value(&e).unwrap()["kind"], kind);
         }
         assert!(serde_json::from_str::<EditIn>(r#"{"kind":"state","text":"a","more":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_portable_scenario_reads_with_defaults_and_refuses_an_unknown_key() {
+        let s: ScenarioSpec = serde_json::from_str(
+            r#"{"rsim_scenario_spec":1,"name":"a","layers":[{"edits":[{"kind":"macro","text":"drain-device r1"}]}]}"#,
+        )
+        .unwrap();
+        assert!(s.layers[0].enabled);
+        assert_eq!(s.description, None);
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["layers"][0]["enabled"], true);
+        assert!(back.get("suites").is_none());
+        assert!(
+            serde_json::from_str::<ScenarioSpec>(r#"{"rsim_scenario_spec":1,"name":"a","x":1}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_origin_reads_from_its_text_and_a_workspace_origin_is_not_written() {
+        for o in ScenarioOrigin::ALL {
+            assert_eq!(ScenarioOrigin::parse(o.as_str()), Some(o));
+            assert_eq!(serde_json::to_value(o).unwrap(), o.as_str());
+        }
+        assert!(ScenarioOrigin::GithubPr.read_only());
+        assert!(!ScenarioOrigin::Draft.read_only());
+        let meta = serde_json::to_value(ScenarioMeta::default()).unwrap();
+        assert_eq!(meta, serde_json::json!({}));
     }
 
     #[test]

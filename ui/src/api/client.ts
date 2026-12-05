@@ -36,7 +36,7 @@ type ScenarioOut = components["schemas"]["ScenarioOut"];
 type ScenarioIn = components["schemas"]["ScenarioIn"];
 type LayerIn = components["schemas"]["LayerIn"];
 type LayerChange = components["schemas"]["LayerChange"];
-type RebaseIn = components["schemas"]["RebaseIn"];
+type ScenarioPatchIn = components["schemas"]["ScenarioPatchIn"];
 type RevertIn = components["schemas"]["RevertIn"];
 type CloneIn = components["schemas"]["CloneIn"];
 type SuitesOut = components["schemas"]["SuitesOut"];
@@ -555,8 +555,8 @@ export async function getScenario(name: string, revision?: string | null): Promi
   return getJson(`/v1/scenarios/${encodeURIComponent(name)}${q}`);
 }
 
-/** Moves a named scenario onto a new base snapshot. */
-export async function rebaseScenario(name: string, body: RebaseIn): Promise<ScenarioOut> {
+/** Changes the base, the description, the suites or the name of a named scenario. */
+export async function patchScenario(name: string, body: ScenarioPatchIn): Promise<ScenarioOut> {
   return sendJson("PATCH", `/v1/scenarios/${encodeURIComponent(name)}`, body);
 }
 

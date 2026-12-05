@@ -30,7 +30,7 @@ pub enum ErrorCode {
     LayerConflict,
     /// Scenario changed by another write
     TwinChanged,
-    /// Scenario files not readable or not writable
+    /// Scenario store not readable or not writable
     ScenarioStore,
     /// Base snapshot not held
     SnapshotReplaced,
@@ -39,6 +39,10 @@ pub enum ErrorCode {
     InvalidSuite,
     /// Scope missing
     Forbidden,
+    /// Draft limit reached
+    DraftLimit,
+    /// Scenario read only
+    ReadOnlyScenario,
 }
 
 impl ErrorCode {
@@ -66,6 +70,8 @@ impl ErrorCode {
             ErrorCode::UnknownSuite => "unknown_suite",
             ErrorCode::InvalidSuite => "invalid_suite",
             ErrorCode::Forbidden => "forbidden",
+            ErrorCode::DraftLimit => "draft_limit",
+            ErrorCode::ReadOnlyScenario => "read_only_scenario",
         }
     }
 }

@@ -77,7 +77,8 @@ persistence:
   storageClass: ""
   accessMode: ReadWriteOnce
 
-# Optional read-write volume for named scenario files (--scenarios /var/lib/rsim/scenarios).
+# The inventory database keeps the named scenarios. With enabled, a read-write volume
+# keeps them as scenario files (--scenarios /var/lib/rsim/scenarios).
 scenarios:
   enabled: false
   existingClaim: ""
@@ -85,8 +86,8 @@ scenarios:
   storageClass: ""
   accessMode: ReadWriteOnce
 
-# Optional read-only volume for guardrail assertion suites (--suites /etc/rsim/suites).
-# Provide either existingConfigMap or existingClaim.
+# The inventory database keeps the guardrail suites. With enabled, a read-only volume
+# holds them as suite files (--suites /etc/rsim/suites) from existingConfigMap or existingClaim.
 suites:
   enabled: false
   existingConfigMap: ""

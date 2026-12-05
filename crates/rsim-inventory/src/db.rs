@@ -16,6 +16,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 mod auth;
 pub use auth::*;
+mod whatif;
+pub use whatif::*;
 
 use crate::secret::Sealed;
 use crate::types::{
@@ -69,6 +71,11 @@ pub const MIGRATIONS: &[(u32, &str, &str)] = &[
         10,
         "access_tiers_and_sso",
         include_str!("../migrations/0010_access_tiers_and_sso.sql"),
+    ),
+    (
+        11,
+        "whatif_storage",
+        include_str!("../migrations/0011_whatif_storage.sql"),
     ),
 ];
 

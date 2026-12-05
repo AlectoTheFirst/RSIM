@@ -86,6 +86,7 @@ Complete:
 - the inventory in PostgreSQL, `rsim-inventory`
 - the sign-in of `rsim-api` and the load of a newer snapshot with no restart
 - the browser UI in `ui/`
+- the named scenarios and the guardrail suites of `rsim-api` in the inventory database or in memory, the change of the description, the suites and the name of a scenario, its removal, and the export and the import of the portable scenario `rsim_scenario_spec: 1`
 - the second VLAN tag with the TPIDs
 - the container images, the compose file, the Helm chart and the CI image build
 - part T1 of the terminal client `rsim-tui`: the env file, the HTTP client, the twin list, the snapshot pin, the table list, the table view with the forms, the row panel, the moves by semantic type and the export, the command line with the table commands, and the load and panel animations

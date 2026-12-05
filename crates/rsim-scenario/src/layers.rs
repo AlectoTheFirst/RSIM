@@ -232,6 +232,11 @@ pub fn out(
         layers,
         revisions,
         previews,
+        description: file.description.clone(),
+        suites: file.suites.clone(),
+        author: Some(revision.author.clone()),
+        base_state: None,
+        meta: Default::default(),
     })
 }
 
@@ -244,6 +249,11 @@ pub fn brief(file: &File) -> Result<ScenarioBrief, QueryError> {
         revision: format!("r{}", file.head() + 1),
         twin: Plan::of(file, head)?.identity(&file.name, &head.base).id,
         layers: head.layers.len(),
+        description: file.description.clone(),
+        suites: file.suites.clone(),
+        author: Some(head.author.clone()),
+        base_state: None,
+        meta: Default::default(),
     })
 }
 

@@ -284,6 +284,63 @@
         ],
         "type": "object"
       },
+      "Assertion": {
+        "additionalProperties": false,
+        "description": "Assertion",
+        "properties": {
+          "claim": {
+            "description": "Claim",
+            "type": "string"
+          },
+          "devices": {
+            "description": "Devices",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "expect": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Expected result, confirmed with no value"
+          },
+          "min": {
+            "description": "Minimum MTU",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Assertion name",
+            "type": "string"
+          },
+          "query": {
+            "additionalProperties": true,
+            "description": "Path query",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "claim"
+        ],
+        "type": "object"
+      },
       "AssertionChange": {
         "description": "Changed assertion",
         "properties": {
@@ -619,6 +676,26 @@
           "base_hash"
         ],
         "type": "object"
+      },
+      "BaseState": {
+        "description": "Base state",
+        "oneOf": [
+          {
+            "const": "current",
+            "description": "Base is the current twin",
+            "type": "string"
+          },
+          {
+            "const": "previous",
+            "description": "Base is the previous twin",
+            "type": "string"
+          },
+          {
+            "const": "stale",
+            "description": "Base is not held",
+            "type": "string"
+          }
+        ]
       },
       "Bindings": {
         "description": "Bindings",
@@ -2527,7 +2604,7 @@
           },
           {
             "const": "scenario_store",
-            "description": "Scenario files not readable or not writable",
+            "description": "Scenario store not readable or not writable",
             "type": "string"
           },
           {
@@ -2543,6 +2620,16 @@
           {
             "const": "forbidden",
             "description": "Scope missing",
+            "type": "string"
+          },
+          {
+            "const": "draft_limit",
+            "description": "Draft limit reached",
+            "type": "string"
+          },
+          {
+            "const": "read_only_scenario",
+            "description": "Scenario read only",
             "type": "string"
           }
         ]
@@ -4661,30 +4748,6 @@
         ],
         "type": "object"
       },
-      "RebaseIn": {
-        "additionalProperties": false,
-        "description": "Rebase",
-        "properties": {
-          "base": {
-            "description": "Base snapshot",
-            "type": "string"
-          },
-          "base_hashes": {
-            "items": {
-              "$ref": "#/components/schemas/BaseHash"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "base"
-        ],
-        "title": "RebaseIn",
-        "type": "object"
-      },
       "ReplyBriefJson": {
         "description": "Brief reply",
         "properties": {
@@ -5342,15 +5405,57 @@
       "ScenarioBrief": {
         "description": "Scenario of a list",
         "properties": {
+          "author": {
+            "description": "Author of the newest revision",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "base": {
             "description": "Base snapshot",
             "type": "string"
+          },
+          "base_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BaseState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "layers": {
             "description": "Layer count",
             "format": "uint",
             "minimum": 0,
             "type": "integer"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ScenarioOrigin"
+          },
+          "pr_number": {
+            "description": "Pull request number",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pr_url": {
+            "description": "Pull request URL",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "revision": {
             "type": "string"
@@ -5359,9 +5464,51 @@
             "description": "Scenario name",
             "type": "string"
           },
+          "source_ref": {
+            "description": "Git branch",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_sha": {
+            "description": "Git commit",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_slug": {
+            "description": "Git source",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suites": {
+            "description": "Suite names",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sync_error": {
+            "description": "Sync error",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "twin": {
             "description": "Twin",
             "type": "string"
+          },
+          "updated_at": {
+            "description": "Time of the last write, UTC",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5371,6 +5518,42 @@
           "twin",
           "layers"
         ],
+        "type": "object"
+      },
+      "ScenarioImportIn": {
+        "additionalProperties": false,
+        "description": "Import",
+        "properties": {
+          "base": {
+            "description": "Base snapshot of a portable scenario",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "description": "Scenario file with rsim_scenario 1"
+          },
+          "name": {
+            "description": "Name of the new scenario",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioSpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Portable scenario"
+          }
+        },
+        "title": "ScenarioImportIn",
         "type": "object"
       },
       "ScenarioIn": {
@@ -5395,12 +5578,61 @@
         "title": "ScenarioIn",
         "type": "object"
       },
+      "ScenarioOrigin": {
+        "description": "Origin",
+        "oneOf": [
+          {
+            "enum": [
+              "workspace"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "draft",
+            "description": "Private draft",
+            "type": "string"
+          },
+          {
+            "const": "github_branch",
+            "description": "Branch of a Git repository",
+            "type": "string"
+          },
+          {
+            "const": "github_pr",
+            "description": "Pull request of a Git repository",
+            "type": "string"
+          }
+        ]
+      },
       "ScenarioOut": {
         "description": "Scenario",
         "properties": {
+          "author": {
+            "description": "Author of the newest revision",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "base": {
             "description": "Base snapshot",
             "type": "string"
+          },
+          "base_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BaseState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "kind": {
             "type": "string"
@@ -5410,6 +5642,25 @@
               "$ref": "#/components/schemas/LayerOut"
             },
             "type": "array"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ScenarioOrigin"
+          },
+          "pr_number": {
+            "description": "Pull request number",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pr_url": {
+            "description": "Pull request URL",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "previews": {
             "description": "Previews of the source edits of the enabled layers",
@@ -5439,8 +5690,50 @@
             "description": "Scenario name",
             "type": "string"
           },
+          "source_ref": {
+            "description": "Git branch",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_sha": {
+            "description": "Git commit",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_slug": {
+            "description": "Git source",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suites": {
+            "description": "Suite names",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sync_error": {
+            "description": "Sync error",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "twin": {
             "$ref": "#/components/schemas/TwinJson"
+          },
+          "updated_at": {
+            "description": "Time of the last write, UTC",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5454,6 +5747,94 @@
           "revisions"
         ],
         "title": "ScenarioOut",
+        "type": "object"
+      },
+      "ScenarioPatchIn": {
+        "additionalProperties": false,
+        "description": "Scenario change",
+        "properties": {
+          "base": {
+            "description": "Base snapshot",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_hashes": {
+            "items": {
+              "$ref": "#/components/schemas/BaseHash"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rename": {
+            "description": "New scenario name",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suites": {
+            "description": "Suite names",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "title": "ScenarioPatchIn",
+        "type": "object"
+      },
+      "ScenarioSpec": {
+        "additionalProperties": false,
+        "description": "Portable scenario",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layers": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SpecLayer"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "Scenario name",
+            "type": "string"
+          },
+          "rsim_scenario_spec": {
+            "description": "Version, 1",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suites": {
+            "description": "Suite names",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rsim_scenario_spec",
+          "name"
+        ],
         "type": "object"
       },
       "ScenariosOut": {
@@ -6634,6 +7015,32 @@
         ],
         "type": "object"
       },
+      "SpecLayer": {
+        "additionalProperties": false,
+        "description": "Portable layer",
+        "properties": {
+          "edits": {
+            "items": {
+              "$ref": "#/components/schemas/EditIn"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "edits"
+        ],
+        "type": "object"
+      },
       "SshAlgorithms": {
         "description": "SSH algorithms",
         "oneOf": [
@@ -7102,6 +7509,35 @@
           "suite",
           "assertions"
         ],
+        "type": "object"
+      },
+      "SuiteFile": {
+        "additionalProperties": false,
+        "description": "Suite",
+        "properties": {
+          "assertions": {
+            "items": {
+              "$ref": "#/components/schemas/Assertion"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "Suite name",
+            "type": "string"
+          },
+          "rsim_suite": {
+            "description": "File version, 1",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rsim_suite",
+          "name",
+          "assertions"
+        ],
+        "title": "SuiteFile",
         "type": "object"
       },
       "SuiteOut": {
@@ -11821,7 +12257,99 @@
         "summary": "New scenario"
       }
     },
+    "/v1/scenarios/import": {
+      "post": {
+        "operationId": "importScenario",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScenarioImportIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioOut"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.write"
+            ]
+          }
+        ],
+        "summary": "Import"
+      }
+    },
     "/v1/scenarios/{scenario}": {
+      "delete": {
+        "operationId": "deleteScenario",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.write"
+            ]
+          }
+        ],
+        "summary": "Scenario removal"
+      },
       "get": {
         "operationId": "getScenario",
         "parameters": [
@@ -11880,7 +12408,7 @@
         "summary": "Scenario"
       },
       "patch": {
-        "operationId": "rebaseScenario",
+        "operationId": "patchScenario",
         "parameters": [
           {
             "in": "path",
@@ -11895,7 +12423,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RebaseIn"
+                "$ref": "#/components/schemas/ScenarioPatchIn"
               }
             }
           },
@@ -11935,7 +12463,7 @@
             ]
           }
         ],
-        "summary": "Rebase"
+        "summary": "Scenario change"
       }
     },
     "/v1/scenarios/{scenario}/clone": {
@@ -12005,6 +12533,74 @@
           }
         ],
         "summary": "Clone"
+      }
+    },
+    "/v1/scenarios/{scenario}/export": {
+      "get": {
+        "operationId": "exportScenario",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scenario",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Revision",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "spec, or file for rsim_scenario 1",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScenarioSpec"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.read"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.read"
+            ]
+          }
+        ],
+        "summary": "Export"
       }
     },
     "/v1/scenarios/{scenario}/layers": {
@@ -12326,6 +12922,107 @@
           }
         ],
         "summary": "Suites"
+      }
+    },
+    "/v1/suites/{suite}": {
+      "delete": {
+        "operationId": "deleteSuite",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "suite",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.write"
+            ]
+          }
+        ],
+        "summary": "Suite removal"
+      },
+      "put": {
+        "operationId": "putSuite",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "suite",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuiteFile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuiteFile"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Problem"
+          }
+        },
+        "security": [
+          {
+            "session": [
+              "rsim.whatif.write"
+            ]
+          },
+          {
+            "token": [
+              "rsim.whatif.write"
+            ]
+          }
+        ],
+        "summary": "Suite"
       }
     },
     "/v1/tables": {

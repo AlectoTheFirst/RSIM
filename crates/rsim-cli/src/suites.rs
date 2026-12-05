@@ -1,8 +1,9 @@
-//! The guardrail suites: the suite files of a suite folder, and the run of
-//! a suite on a loaded twin. The folder is read and never written.
+//! The guardrail suites: the suite store with the suite folder, which is
+//! read and never written, and the run of a suite on a loaded twin.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rsim_contract::claim::{self, ClaimArgs, ClaimOut, ClaimResult};
 use rsim_contract::scenario::is_scenario_name;
@@ -49,7 +50,7 @@ pub fn check(s: &SuiteFile) -> Result<(), String> {
 }
 
 /// The suite of the text of a suite file. `at` is the path for the errors.
-fn parse(text: &str, at: &str) -> Result<SuiteFile, QueryError> {
+pub fn parse(text: &str, at: &str) -> Result<SuiteFile, QueryError> {
     let s: SuiteFile = serde_json::from_str(text).map_err(|e| invalid(format!("{at}: {e}")))?;
     check(&s).map_err(|e| invalid(format!("{at}: {e}")))?;
     Ok(s)
@@ -61,22 +62,58 @@ pub fn read_file(path: &str) -> Result<SuiteFile, QueryError> {
     parse(&text, path)
 }
 
-/// A suite folder: one file `<name>.json` for each suite.
+fn unknown(name: &str) -> QueryError {
+    QueryError::new(ErrorCode::UnknownSuite, format!("no suite {name}"))
+}
+
+/// The suites by name.
+pub trait SuiteStore: Send + Sync + std::fmt::Debug {
+    /// The names of the suites, in order.
+    fn names(&self) -> Result<Vec<String>, QueryError>;
+
+    /// The suite `name`, or `unknown_suite`.
+    fn read(&self, name: &str) -> Result<SuiteFile, QueryError>;
+
+    /// True if [`SuiteStore::put`] and [`SuiteStore::delete`] write.
+    fn writable(&self) -> bool {
+        false
+    }
+
+    /// Writes the suite `suite` as `author`. True if the store had no
+    /// suite of that name.
+    fn put(&self, suite: &SuiteFile, _author: &str) -> Result<bool, QueryError> {
+        Err(invalid(format!(
+            "the suite store cannot write {}",
+            suite.name
+        )))
+    }
+
+    /// Removes the suite `name` as `author`. False if the store has no such
+    /// suite.
+    fn delete(&self, name: &str, _author: &str) -> Result<bool, QueryError> {
+        Err(invalid(format!("the suite store cannot remove {name}")))
+    }
+}
+
+/// A suite folder: one file `<name>.json` for each suite. It is read and
+/// never written.
 #[derive(Clone, Debug)]
-pub struct Suites {
+pub struct SuiteFolder {
     path: PathBuf,
 }
 
-impl Suites {
-    pub fn open(path: &str) -> Suites {
-        Suites {
+impl SuiteFolder {
+    pub fn new(path: &str) -> SuiteFolder {
+        SuiteFolder {
             path: PathBuf::from(path),
         }
     }
+}
 
-    /// The names of the suites, in order. A folder that does not exist has
-    /// none.
-    pub fn names(&self) -> Result<Vec<String>, QueryError> {
+impl SuiteStore for SuiteFolder {
+    /// The names of the suite files, in order. A folder that does not exist
+    /// has none.
+    fn names(&self) -> Result<Vec<String>, QueryError> {
         let at = self.path.display();
         let entries = match std::fs::read_dir(&self.path) {
             Ok(e) => e,
@@ -97,17 +134,15 @@ impl Suites {
         Ok(names)
     }
 
-    /// The suite `name`.
-    pub fn read(&self, name: &str) -> Result<SuiteFile, QueryError> {
-        let unknown = || QueryError::new(ErrorCode::UnknownSuite, format!("no suite {name}"));
+    fn read(&self, name: &str) -> Result<SuiteFile, QueryError> {
         if !is_scenario_name(name) {
-            return Err(unknown());
+            return Err(unknown(name));
         }
         let path = self.path.join(format!("{name}.json"));
         let at = path.display().to_string();
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unknown()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unknown(name)),
             Err(e) => return Err(invalid(format!("{at}: {e}"))),
         };
         let s = parse(&text, &at)?;
@@ -119,8 +154,55 @@ impl Suites {
         }
         Ok(s)
     }
+}
 
-    /// The suites `names`, or each suite of the folder with `None`.
+/// The suites of a suite store.
+#[derive(Clone, Debug)]
+pub struct Suites {
+    store: Arc<dyn SuiteStore>,
+}
+
+impl Suites {
+    /// The suites of the suite folder `path`.
+    pub fn open(path: &str) -> Suites {
+        Suites::with_store(Arc::new(SuiteFolder::new(path)))
+    }
+
+    pub fn with_store(store: Arc<dyn SuiteStore>) -> Suites {
+        Suites { store }
+    }
+
+    /// The names of the suites, in order.
+    pub fn names(&self) -> Result<Vec<String>, QueryError> {
+        self.store.names()
+    }
+
+    /// The suite `name`.
+    pub fn read(&self, name: &str) -> Result<SuiteFile, QueryError> {
+        self.store.read(name)
+    }
+
+    /// True if the store writes suites.
+    pub fn writable(&self) -> bool {
+        self.store.writable()
+    }
+
+    /// Writes the suite `suite` after its check. True for a new suite.
+    pub fn put(&self, suite: &SuiteFile, author: &str) -> Result<bool, QueryError> {
+        check(suite).map_err(invalid)?;
+        self.store.put(suite, author)
+    }
+
+    /// Removes the suite `name`.
+    pub fn delete(&self, name: &str, author: &str) -> Result<(), QueryError> {
+        if self.store.delete(name, author)? {
+            Ok(())
+        } else {
+            Err(unknown(name))
+        }
+    }
+
+    /// The suites `names`, or each suite of the store with `None`.
     pub fn select(&self, names: Option<&[String]>) -> Result<Vec<SuiteFile>, QueryError> {
         let all;
         let names = match names {
@@ -133,7 +215,7 @@ impl Suites {
         names.iter().map(|n| self.read(n)).collect()
     }
 
-    /// The suites of the folder.
+    /// The suites of the store.
     pub fn list(&self) -> Result<SuitesOut, QueryError> {
         let mut out = Vec::new();
         for name in self.names()? {

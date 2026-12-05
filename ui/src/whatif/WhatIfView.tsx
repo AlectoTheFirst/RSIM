@@ -14,7 +14,7 @@ import {
   getScenario,
   listScenarios,
   listSuites,
-  rebaseScenario,
+  patchScenario,
   revertScenario,
   runBlastRadius,
   runSweep,
@@ -407,7 +407,7 @@ export function WhatIfView(props: WhatIfProps) {
     if (!canWrite || !session || session.kind !== "named" || !props.latest) return;
     setBusy(true);
     try {
-      const sc = await rebaseScenario(session.scenario.scenario, { base: props.latest });
+      const sc = await patchScenario(session.scenario.scenario, { base: props.latest });
       onSession({ kind: "named", scenario: sc });
       refreshScenarios();
       toast(`rebased onto ${props.latest}`);

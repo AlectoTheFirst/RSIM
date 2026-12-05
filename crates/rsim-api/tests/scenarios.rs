@@ -743,3 +743,160 @@ fn a_scenario_folder_in_the_data_folder_is_refused() {
     let e = Scenarios::open(&format!("{d}/scenarios"), Some(&d)).unwrap_err();
     assert_eq!(e.code.as_str(), "scenario_store");
 }
+
+fn store_state(data: &Path, scenarios: Scenarios) -> State {
+    State::new(Settings {
+        listen: ([127, 0, 0, 1], PORT).into(),
+        store: Some(data.display().to_string()),
+        allow_origins: Vec::new(),
+        max_body: 64 * 1024,
+        public_origins: Vec::new(),
+        trusted_proxies: Vec::new(),
+    })
+    .with_scenarios(scenarios)
+}
+
+/// The routes of a scenario store: the change of the description, the
+/// suites, the base and the name, the export, the import and the removal.
+fn a_store_changes_exports_imports_and_removes(s: &State) {
+    let base = snapshot_name(fixture_store::TIME);
+    let v = expect(post(s, "/v1/scenarios", &json!({"name": "a"})), 201);
+    assert_eq!(v["base_state"], "current");
+    assert_eq!(v["author"], "rsim-api");
+    let mut layer = state_layer("link-down r1:Ethernet1/1");
+    layer["title"] = json!("drain");
+    expect(post(s, "/v1/scenarios/a/layers", &layer), 201);
+
+    let patch = |name: &str, body: Value| {
+        send(
+            s,
+            "PATCH",
+            &format!("/v1/scenarios/{name}"),
+            Some(&body),
+            &[],
+        )
+    };
+    let v = expect(
+        patch("a", json!({"description": "Drain r1", "suites": ["edge"]})),
+        200,
+    );
+    assert_eq!(
+        (&v["description"], &v["suites"]),
+        (&json!("Drain r1"), &json!(["edge"]))
+    );
+    assert_eq!(v["revision"], "r2");
+    assert_eq!(expect(patch("a", json!({})), 422)["code"], "invalid_query");
+    let bad = patch("a", json!({"suites": ["a b"]}));
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+    let v = expect(patch("a", json!({"base": base})), 422);
+    assert_eq!(v["code"], "invalid_query");
+
+    let spec = expect(get(s, "/v1/scenarios/a/export"), 200);
+    assert_eq!(
+        spec,
+        json!({
+            "rsim_scenario_spec": 1,
+            "name": "a",
+            "description": "Drain r1",
+            "suites": ["edge"],
+            "layers": [{
+                "title": "drain",
+                "enabled": true,
+                "edits": [{"kind": "state", "text": "link-down r1:Ethernet1/1"}]
+            }]
+        })
+    );
+    let r1 = expect(get(s, "/v1/scenarios/a/export?revision=r1"), 200);
+    assert_eq!(r1["layers"], json!([]));
+    let file = expect(get(s, "/v1/scenarios/a/export?format=file"), 200);
+    assert_eq!(file["rsim_scenario"], 1);
+    assert_eq!(file["revisions"].as_array().unwrap().len(), 2);
+    let bad = get(s, "/v1/scenarios/a/export?format=yaml");
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+
+    // The rename keeps the revisions and gives the twin a new identifier.
+    let v = expect(patch("a", json!({"rename": "b"})), 200);
+    assert_eq!(v["scenario"], "b");
+    assert_eq!(v["revision"], "r2");
+    assert!(v["twin"]["id"].as_str().unwrap().contains("~b~"));
+    assert_eq!(
+        expect(get(s, "/v1/scenarios/a"), 404)["code"],
+        "unknown_scenario"
+    );
+    expect(post(s, "/v1/scenarios", &json!({"name": "c"})), 201);
+    let taken = patch("b", json!({"rename": "c"}));
+    assert_eq!(expect(taken, 409)["code"], "scenario_exists");
+
+    // The import of the export gives the same layers.
+    let mut spec = spec;
+    spec["name"] = json!("d");
+    let v = expect(post(s, "/v1/scenarios/import", &json!({"spec": spec})), 201);
+    assert_eq!(
+        (&v["scenario"], &v["revision"]),
+        (&json!("d"), &json!("r1"))
+    );
+    assert_eq!(v["layers"][0]["edits"], json!(["link-down r1:Ethernet1/1"]));
+    assert_eq!(v["revisions"][0]["action"], "import");
+    let again = post(s, "/v1/scenarios/import", &json!({"spec": spec}));
+    assert_eq!(expect(again, 409)["code"], "scenario_exists");
+    let body = json!({"file": file, "name": "e"});
+    let v = expect(post(s, "/v1/scenarios/import", &body), 201);
+    assert_eq!(v["revisions"].as_array().unwrap().len(), 2);
+    let both = json!({"spec": spec, "file": file});
+    let bad = post(s, "/v1/scenarios/import", &both);
+    assert_eq!(expect(bad, 422)["code"], "invalid_query");
+
+    let list = expect(get(s, "/v1/scenarios"), 200);
+    let names: Vec<_> = list["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["scenario"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["b", "c", "d", "e"]);
+    assert_eq!(list["scenarios"][0]["base_state"], "current");
+    assert_eq!(list["scenarios"][0]["layers"], 1);
+
+    for name in ["b", "c", "d", "e"] {
+        let r = send(s, "DELETE", &format!("/v1/scenarios/{name}"), None, &[]);
+        assert_eq!(r.status, 204);
+    }
+    let r = send(s, "DELETE", "/v1/scenarios/b", None, &[]);
+    assert_eq!(expect(r, 404)["code"], "unknown_scenario");
+    assert_eq!(expect(get(s, "/v1/scenarios"), 200)["scenarios"], json!([]));
+}
+
+#[test]
+fn a_server_with_no_scenario_folder_keeps_the_scenarios_in_memory() {
+    let (data, folder) = folders("memory");
+    let s = store_state(&data, Scenarios::memory());
+    let before = files(&data);
+    a_store_changes_exports_imports_and_removes(&s);
+    assert_eq!(files(&data), before);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_scenario_folder_keeps_the_rules_of_a_store() {
+    let (data, folder) = folders("folder-store");
+    let s = state(&data, &folder);
+    a_store_changes_exports_imports_and_removes(&s);
+}
+
+#[test]
+fn the_inventory_database_keeps_the_scenarios() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let Some(db) = rt.block_on(rsim_inventory::test_database("api_scenario_store")) else {
+        return;
+    };
+    let (data, _) = folders("pg-store");
+    let store = rsim_api::whatif_store::PgScenarioStore::new(&db, rt.handle().clone());
+    let s = store_state(&data, Scenarios::with_store(std::sync::Arc::new(store)));
+    a_store_changes_exports_imports_and_removes(&s);
+    let audit = rt.block_on(db.audit(50, None)).unwrap().records;
+    assert!(audit.iter().any(|r| r.kind == "scenario" && r.key == "e"));
+}

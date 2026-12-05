@@ -76,6 +76,7 @@ pub fn gate(method: &str, segs: &[&str]) -> Gate {
         }
         ["v1", "inventory", ..] => Gate::Scope(SCOPE_INVENTORY_READ),
         ["v1", "scenarios", ..] if method != "GET" => Gate::Scope(SCOPE_WHATIF_WRITE),
+        ["v1", "suites", _] => Gate::Scope(SCOPE_WHATIF_WRITE),
         ["v1", "scenarios", ..] => Gate::Scope(SCOPE_WHATIF_READ),
         ["v1"] | ["v1", "openapi.json"] | ["v1", "twins"] | ["v1", "twins", _] => Gate::SignedIn,
         ["v1", "tables"] => Gate::Scope(SCOPE_TWIN_TABLES),
@@ -1367,6 +1368,16 @@ mod tests {
         {
             assert_eq!(gate_of(r), Gate::Scope(SCOPE_WHATIF_WRITE), "{}", r.id);
         }
-        assert_eq!(crate::scenarios::ROUTES.len(), 9);
+        assert_eq!(crate::scenarios::ROUTES.len(), 12);
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(
+                gate(method, &["v1", "suites", "{suite}"]),
+                Gate::Scope(SCOPE_WHATIF_WRITE)
+            );
+        }
+        assert_eq!(
+            gate("GET", &["v1", "suites"]),
+            Gate::Scope(SCOPE_TWIN_CLAIMS)
+        );
     }
 }

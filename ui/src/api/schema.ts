@@ -754,6 +754,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/scenarios/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import */
+        post: operations["importScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/scenarios/{scenario}": {
         parameters: {
             query?: never;
@@ -765,11 +782,12 @@ export interface paths {
         get: operations["getScenario"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** Scenario removal */
+        delete: operations["deleteScenario"];
         options?: never;
         head?: never;
-        /** Rebase */
-        patch: operations["rebaseScenario"];
+        /** Scenario change */
+        patch: operations["patchScenario"];
         trace?: never;
     };
     "/v1/scenarios/{scenario}/clone": {
@@ -783,6 +801,23 @@ export interface paths {
         put?: never;
         /** Clone */
         post: operations["cloneScenario"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/scenarios/{scenario}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export */
+        get: operations["exportScenario"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -853,6 +888,24 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/suites/{suite}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Suite */
+        put: operations["putSuite"];
+        post?: never;
+        /** Suite removal */
+        delete: operations["deleteSuite"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1395,6 +1448,26 @@ export interface components {
             replies: components["schemas"]["ReplyJson"][];
             summary: components["schemas"]["PartJson"][];
         };
+        /** @description Assertion */
+        Assertion: {
+            /** @description Claim */
+            claim: string;
+            /** @description Devices */
+            devices?: string[] | null;
+            /** @description Expected result, confirmed with no value */
+            expect?: components["schemas"]["ClaimResult"] | null;
+            /**
+             * Format: uint64
+             * @description Minimum MTU
+             */
+            min?: number | null;
+            /** @description Assertion name */
+            name: string;
+            /** @description Path query */
+            query?: {
+                [key: string]: unknown;
+            } | null;
+        };
         /** @description Changed assertion */
         AssertionChange: {
             /** @description Result of the twin */
@@ -1515,6 +1588,8 @@ export interface components {
              */
             layer: number;
         };
+        /** @description Base state */
+        BaseState: "current" | "previous" | "stale";
         /** @description Bindings */
         Bindings: {
             edge_devices: components["schemas"]["EdgeDeviceBinding"][];
@@ -2095,7 +2170,7 @@ export interface components {
             vni?: components["schemas"]["Field_uint32"] | null;
         };
         /** @description Error code */
-        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden";
+        ErrorCode: ("unknown_topology" | "unknown_ingress" | "invalid_query" | "no_such_step" | "start_requires_context" | "contract_violation" | "unknown_table" | "invalid_filter" | "internal" | "unknown_scenario" | "scenario_exists" | "unknown_suite") | "store" | "no_source_text" | "not_masked" | "not_a_source_span" | "layer_conflict" | "twin_changed" | "scenario_store" | "snapshot_replaced" | "invalid_suite" | "forbidden" | "draft_limit" | "read_only_scenario";
         /** @description Evidence row */
         Evidence: {
             detail: string;
@@ -2728,15 +2803,6 @@ export interface components {
             code: string;
             detail: string;
         };
-        /**
-         * RebaseIn
-         * @description Rebase
-         */
-        RebaseIn: {
-            /** @description Base snapshot */
-            base: string;
-            base_hashes?: components["schemas"]["BaseHash"][] | null;
-        };
         /** @description Brief reply */
         ReplyBriefJson: {
             answer?: components["schemas"]["AnswerBriefJson"] | null;
@@ -2944,18 +3010,56 @@ export interface components {
         RowChange: "added" | "removed" | "changed";
         /** @description Scenario of a list */
         ScenarioBrief: {
+            /** @description Author of the newest revision */
+            author?: string | null;
             /** @description Base snapshot */
             base: string;
+            base_state?: components["schemas"]["BaseState"] | null;
+            description?: string | null;
             /**
              * Format: uint
              * @description Layer count
              */
             layers: number;
+            origin?: components["schemas"]["ScenarioOrigin"];
+            /**
+             * Format: uint32
+             * @description Pull request number
+             */
+            pr_number?: number | null;
+            /** @description Pull request URL */
+            pr_url?: string | null;
             revision: string;
             /** @description Scenario name */
             scenario: string;
+            /** @description Git branch */
+            source_ref?: string | null;
+            /** @description Git commit */
+            source_sha?: string | null;
+            /** @description Git source */
+            source_slug?: string | null;
+            /** @description Suite names */
+            suites?: string[];
+            /** @description Sync error */
+            sync_error?: string | null;
             /** @description Twin */
             twin: string;
+            /** @description Time of the last write, UTC */
+            updated_at?: string | null;
+        };
+        /**
+         * ScenarioImportIn
+         * @description Import
+         */
+        ScenarioImportIn: {
+            /** @description Base snapshot of a portable scenario */
+            base?: string | null;
+            /** @description Scenario file with rsim_scenario 1 */
+            file?: unknown;
+            /** @description Name of the new scenario */
+            name?: string | null;
+            /** @description Portable scenario */
+            spec?: components["schemas"]["ScenarioSpec"] | null;
         };
         /**
          * ScenarioIn
@@ -2967,15 +3071,29 @@ export interface components {
             /** @description Scenario name */
             name: string;
         };
+        /** @description Origin */
+        ScenarioOrigin: "workspace" | "draft" | "github_branch" | "github_pr";
         /**
          * ScenarioOut
          * @description Scenario
          */
         ScenarioOut: {
+            /** @description Author of the newest revision */
+            author?: string | null;
             /** @description Base snapshot */
             base: string;
+            base_state?: components["schemas"]["BaseState"] | null;
+            description?: string | null;
             kind: string;
             layers: components["schemas"]["LayerOut"][];
+            origin?: components["schemas"]["ScenarioOrigin"];
+            /**
+             * Format: uint32
+             * @description Pull request number
+             */
+            pr_number?: number | null;
+            /** @description Pull request URL */
+            pr_url?: string | null;
             /** @description Previews of the source edits of the enabled layers */
             previews?: components["schemas"]["PreviewOut"][] | null;
             revision: string;
@@ -2984,7 +3102,48 @@ export interface components {
             rsim_json: number;
             /** @description Scenario name */
             scenario: string;
+            /** @description Git branch */
+            source_ref?: string | null;
+            /** @description Git commit */
+            source_sha?: string | null;
+            /** @description Git source */
+            source_slug?: string | null;
+            /** @description Suite names */
+            suites?: string[];
+            /** @description Sync error */
+            sync_error?: string | null;
             twin: components["schemas"]["TwinJson"];
+            /** @description Time of the last write, UTC */
+            updated_at?: string | null;
+        };
+        /**
+         * ScenarioPatchIn
+         * @description Scenario change
+         */
+        ScenarioPatchIn: {
+            /** @description Base snapshot */
+            base?: string | null;
+            base_hashes?: components["schemas"]["BaseHash"][] | null;
+            description?: string | null;
+            /** @description New scenario name */
+            rename?: string | null;
+            /** @description Suite names */
+            suites?: string[] | null;
+        };
+        /** @description Portable scenario */
+        ScenarioSpec: {
+            description?: string | null;
+            /** @default [] */
+            layers: components["schemas"]["SpecLayer"][];
+            /** @description Scenario name */
+            name: string;
+            /**
+             * Format: uint32
+             * @description Version, 1
+             */
+            rsim_scenario_spec: number;
+            /** @description Suite names */
+            suites?: string[];
         };
         /**
          * ScenariosOut
@@ -3326,6 +3485,13 @@ export interface components {
             /** Format: uint32 */
             last_line: number;
         };
+        /** @description Portable layer */
+        SpecLayer: {
+            edits: components["schemas"]["EditIn"][];
+            /** @default true */
+            enabled: boolean;
+            title?: string | null;
+        };
         /** @description SSH algorithms */
         SshAlgorithms: "modern" | "legacy";
         /** @description SSH command mode */
@@ -3464,6 +3630,20 @@ export interface components {
             assertions: number;
             /** @description Suite name */
             suite: string;
+        };
+        /**
+         * SuiteFile
+         * @description Suite
+         */
+        SuiteFile: {
+            assertions: components["schemas"]["Assertion"][];
+            /** @description Suite name */
+            name: string;
+            /**
+             * Format: uint32
+             * @description File version, 1
+             */
+            rsim_suite: number;
         };
         /**
          * SuiteOut
@@ -5969,6 +6149,39 @@ export interface operations {
             };
         };
     };
+    importScenario: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScenarioImportIn"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     getScenario: {
         parameters: {
             query?: {
@@ -6003,7 +6216,36 @@ export interface operations {
             };
         };
     };
-    rebaseScenario: {
+    deleteScenario: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    patchScenario: {
         parameters: {
             query?: never;
             header?: never;
@@ -6014,7 +6256,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RebaseIn"];
+                "application/json": components["schemas"]["ScenarioPatchIn"];
             };
         };
         responses: {
@@ -6063,6 +6305,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScenarioOut"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    exportScenario: {
+        parameters: {
+            query?: {
+                /** @description Revision */
+                revision?: string;
+                /** @description spec, or file for rsim_scenario 1 */
+                format?: string;
+            };
+            header?: never;
+            path: {
+                scenario: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScenarioSpec"];
                 };
             };
             /** @description Problem */
@@ -6243,6 +6521,70 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SuitesOut"];
                 };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    putSuite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                suite: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuiteFile"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SuiteFile"];
+                };
+            };
+            /** @description Problem */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    deleteSuite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                suite: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Problem */
             default: {

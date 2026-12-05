@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use rsim_api::handler::{Settings, State};
 use rsim_api::inventory::InventoryHandle;
+use rsim_api::whatif_store::{PgScenarioStore, PgSuiteStore};
+use rsim_cli::scenarios::Scenarios;
 
 const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
 
@@ -122,7 +124,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let scenarios = match scenarios
-        .map(|f: String| rsim_cli::scenarios::Scenarios::open(&f, store.as_deref()))
+        .map(|f: String| Scenarios::open(&f, store.as_deref()))
         .transpose()
     {
         Ok(s) => s,
@@ -164,12 +166,8 @@ fn main() -> ExitCode {
             public_origins,
             trusted_proxies,
         });
-        if let Some(s) = scenarios {
-            state = state.with_scenarios(s);
-        }
-        if let Some(f) = &suites {
-            state = state.with_suites(rsim_cli::suites::Suites::open(f));
-        }
+        let mut scenarios = scenarios;
+        let mut suites = suites.as_deref().map(rsim_cli::suites::Suites::open);
         if let Some(url) = &inventory {
             let ca = inventory_ca
                 .as_deref()
@@ -186,7 +184,17 @@ fn main() -> ExitCode {
             if db.setup_open().await.map_err(std::io::Error::other)? {
                 eprintln!("no user exists: open the UI to make the first admin");
             }
-            let mut handle = InventoryHandle::new(Arc::new(db), tokio::runtime::Handle::current());
+            let rt = tokio::runtime::Handle::current();
+            if scenarios.is_none() {
+                let store = PgScenarioStore::new(&db, rt.clone());
+                scenarios = Some(Scenarios::with_store(Arc::new(store)));
+                eprintln!("rsim-api keeps the named scenarios in the inventory database");
+            }
+            if suites.is_none() {
+                let store = PgSuiteStore::new(&db, rt.clone());
+                suites = Some(rsim_cli::suites::Suites::with_store(Arc::new(store)));
+            }
+            let mut handle = InventoryHandle::new(Arc::new(db), rt);
             let env = match &env_file {
                 Some(p) => rsim_inventory::env::parse_env(
                     &std::fs::read_to_string(p)
@@ -204,6 +212,10 @@ fn main() -> ExitCode {
                 ),
             }
             state = state.with_inventory(handle);
+        }
+        state = state.with_scenarios(scenarios.unwrap_or_else(Scenarios::memory));
+        if let Some(s) = suites {
+            state = state.with_suites(s);
         }
         tokio::select! {
             r = rsim_api::server::serve(listener, Arc::new(state)) => r,

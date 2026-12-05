@@ -394,7 +394,7 @@ fn a_scenario_write_needs_its_scope_and_a_session_write_needs_its_origin() {
         );
         writes += 1;
     }
-    assert_eq!(writes, 7);
+    assert_eq!(writes, 9);
 
     let list = mcp_call(&s, &read, "list_scenarios", json!({}));
     assert_eq!(list["structuredContent"]["scenarios"], json!([]));
