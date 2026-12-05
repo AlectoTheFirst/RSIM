@@ -29,6 +29,9 @@ use crate::source::SourceFile;
 use crate::stanza::{Document, Stanza, read_json};
 use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 
+/// The addresses observed for declared MACs in the base pass, by twin device.
+type SeenAddresses = BTreeMap<String, pve::lower::NodeSeen>;
+
 /// The twin builder of a snapshot, with the coverage, the unread handled
 /// stanzas, the lowering notes, the BGP peers and the facts of each device.
 pub struct Estate {
@@ -74,9 +77,14 @@ pub struct Estate {
     pub(crate) endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     /// The router facts of each UniFi site in the base pass.
     pub(crate) unifi_routers: BTreeMap<String, unifi::RouterFacts>,
+    /// The clients and ports behind another device of each UniFi site in the
+    /// base pass.
+    pub(crate) unifi_behind: BTreeMap<String, unifi::BehindFacts>,
     /// The segment facts of each bridge domain of each Proxmox VE node in the
     /// base pass.
     pub(crate) pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
+    /// The addresses observed for declared MACs in the base pass, by device.
+    pub(crate) pve_seen: SeenAddresses,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
     /// The preview of each source layer of a scenario, in the order of the
@@ -340,9 +348,14 @@ struct ScenarioPlan {
     base_endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     /// The router facts of each UniFi site in the base snapshot.
     base_unifi_routers: BTreeMap<String, unifi::RouterFacts>,
+    /// The clients and ports behind another device of each UniFi site in the
+    /// base snapshot.
+    base_unifi_behind: BTreeMap<String, unifi::BehindFacts>,
     /// The segment facts of each Proxmox VE node bridge domain in the base
     /// snapshot.
     base_pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
+    /// The addresses observed for declared MACs in the base snapshot, by device.
+    base_pve_seen: SeenAddresses,
     /// The links that the layers add.
     added: Vec<AddedLink>,
     /// The devices added by `add-device` layers.
@@ -989,7 +1002,9 @@ struct BaseParts {
     channels: BTreeMap<(String, String), String>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
     unifi_routers: BTreeMap<String, unifi::RouterFacts>,
+    unifi_behind: BTreeMap<String, unifi::BehindFacts>,
     pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
+    pve_seen: SeenAddresses,
     vendors: BTreeMap<String, String>,
     guard: BTreeMap<String, Vec<rsim_guard::Row>>,
     ospf_guard: BTreeMap<String, Vec<rsim_guard::ospf::LsaRow>>,
@@ -1010,7 +1025,9 @@ impl BaseParts {
             channels: e.channels,
             endpoints: e.endpoints,
             unifi_routers: e.unifi_routers,
+            unifi_behind: e.unifi_behind,
             pve_segments: e.pve_segments,
+            pve_seen: e.pve_seen,
             vendors: e.vendors,
             guard: e.guard,
             ospf_guard: e.ospf_guard,
@@ -1432,7 +1449,9 @@ fn assemble_layers(
         base_bgp: parts.bgp.clone(),
         base_endpoints: parts.endpoints.clone(),
         base_unifi_routers: parts.unifi_routers.clone(),
+        base_unifi_behind: parts.unifi_behind.clone(),
         base_pve_segments: parts.pve_segments.clone(),
+        base_pve_seen: parts.pve_seen.clone(),
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -2161,7 +2180,9 @@ fn assemble_pass(
         channels: BTreeMap::new(),
         endpoints: BTreeMap::new(),
         unifi_routers: BTreeMap::new(),
+        unifi_behind: BTreeMap::new(),
         pve_segments: BTreeMap::new(),
+        pve_seen: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
         covered: BTreeMap::new(),
@@ -3407,12 +3428,16 @@ fn assemble_pass(
             if !ext.endpoints.is_empty() {
                 e.endpoints.insert(d.clone(), ext.endpoints.clone());
             }
+            if !ext.seen_addresses.is_empty() {
+                e.pve_seen.insert(d.clone(), ext.seen_addresses.clone());
+            }
         }
     }
     if let Plan::Scenario(sc) = &plan {
-        // Physical host attachment is a property of the base snapshot: keep
+        // Physical host attachment is a property of the base snapshot. Keep
         // base endpoints whose own access port is still up and an unlinked
-        // edge port, even if an upstream trunk failure broke the MAC walk.
+        // edge port, and restore missing host table entries when an upstream
+        // link failure splits a broadcast domain.
         for (d, eps) in &sc.base_endpoints {
             if sc.off.contains(d) {
                 continue;
@@ -3430,11 +3455,36 @@ fn assemble_pass(
                 if !port_up_edge || ext.peers.contains_key(&ep.port) {
                     continue;
                 }
-                if !ext
+                if let Some(existing) = ext
                     .endpoints
-                    .iter()
-                    .any(|x| x.port == ep.port && x.mac == ep.mac)
+                    .iter_mut()
+                    .find(|x| x.port == ep.port && x.mac == ep.mac)
                 {
+                    let mut hosts = None;
+                    for (prefix, host) in ep.hosts.entries() {
+                        if existing.hosts.get(&prefix).is_none() {
+                            hosts
+                                .get_or_insert_with(|| (*existing.hosts).clone())
+                                .insert(prefix, host.clone());
+                        }
+                    }
+                    if let Some(table) = hosts {
+                        existing.hosts = std::sync::Arc::new(table);
+                    }
+                    if existing.gateway.is_none() {
+                        existing.gateway = ep.gateway.clone();
+                    }
+                    for prefix in &ep.local {
+                        if !existing.local.contains(prefix) {
+                            existing.local.push(*prefix);
+                        }
+                    }
+                    for (addr, span) in &ep.addrs {
+                        if !existing.addrs.iter().any(|(a, _)| a == addr) {
+                            existing.addrs.push((*addr, span.clone()));
+                        }
+                    }
+                } else {
                     ext.endpoints.push(ep.clone());
                     added_any = true;
                 }
@@ -3689,7 +3739,11 @@ fn assemble_pass(
         .collect();
     let mut segments: BTreeMap<(String, String, Option<u16>), crate::links::VlanInfo> =
         BTreeMap::new();
-    let host_routes = pve_host_routes(&pve_clusters, &joined, &routers, &switches);
+    let base_pve_seen = match &plan {
+        Plan::Scenario(sc) => Some(&sc.base_pve_seen),
+        _ => None,
+    };
+    let host_routes = pve_host_routes(&pve_clusters, &joined, base_pve_seen, &routers, &switches);
     let mut l2: BTreeMap<String, vyos::Layer2Links> = BTreeMap::new();
     let mut extra: BTreeMap<String, Vec<collected::NeighbourRow>> = BTreeMap::new();
     let scenario_down: BTreeMap<String, BTreeSet<String>> = match &plan {
@@ -3772,12 +3826,16 @@ fn assemble_pass(
                         off: &off,
                         spans: &sc.spans,
                         base_router: sc.base_unifi_routers.get(device),
+                        base_behind: sc.base_unifi_behind.get(device),
                         added_ports: &added_ports,
                     }),
                     _ => None,
                 },
             },
         );
+        if matches!(plan, Plan::Base) {
+            e.unifi_behind.insert(device.clone(), low.behind);
+        }
         segments.extend(low.segments.clone());
         if let Some(r) = &router {
             // The clients of the site are neighbours of the router on the
@@ -4067,6 +4125,7 @@ fn assemble_pass(
                         off: &off,
                         spans: &sc.spans,
                         base_segments: &sc.base_pve_segments,
+                        base_seen: &sc.base_pve_seen,
                     }),
                     _ => None,
                 },
@@ -4113,6 +4172,7 @@ fn assemble_pass(
 fn pve_host_routes(
     clusters: &[pve::Cluster],
     joined: &crate::links::Joined,
+    base_seen: Option<&SeenAddresses>,
     routers: &BTreeMap<String, Router>,
     switches: &BTreeMap<
         String,
@@ -4132,8 +4192,12 @@ fn pve_host_routes(
     for c in clusters {
         guests.extend(pve::guest_addresses(c));
         for n in &c.nodes {
-            if let Some(ext) = joined.devices.get(&pve::device_name(&c.device, &n.name)) {
+            let dev = pve::device_name(&c.device, &n.name);
+            if let Some(ext) = joined.devices.get(&dev) {
                 guests.extend(ext.seen_addresses.values().flatten().map(|(a, _)| *a));
+            }
+            if let Some(seen) = base_seen.and_then(|m| m.get(&dev)) {
+                guests.extend(seen.values().flatten().map(|(a, _)| *a));
             }
         }
     }

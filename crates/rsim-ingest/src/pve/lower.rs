@@ -76,6 +76,9 @@ pub struct GuestRow {
     pub provenance: Vec<SourceSpan>,
 }
 
+/// The addresses observed for each guest MAC on a node.
+pub type NodeSeen = BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>>;
+
 /// The scenario inputs for the lowering of a cluster.
 #[derive(Clone, Copy)]
 pub struct Scenario<'a> {
@@ -87,6 +90,9 @@ pub struct Scenario<'a> {
     pub spans: &'a [SourceSpan],
     /// The segment facts of each bridge domain from the base pass.
     pub base_segments: &'a BTreeMap<(String, BridgeDomainId), VlanInfo>,
+    /// The addresses observed for each guest MAC in the base pass, by node
+    /// twin device.
+    pub base_seen: &'a BTreeMap<String, NodeSeen>,
 }
 
 /// The facts of the estate for the lowering of a cluster.
@@ -663,7 +669,15 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
                 .nic
                 .mac
                 .and_then(|m| ext.and_then(|e| e.seen_addresses.get(&m)));
-            for (a, span) in seen.into_iter().flatten() {
+            let base_seen = p.nic.mac.and_then(|m| {
+                sc.and_then(|s| s.base_seen.get(&l.dev))
+                    .and_then(|s| s.get(&m))
+            });
+            for (a, span) in seen
+                .into_iter()
+                .flatten()
+                .chain(base_seen.into_iter().flatten())
+            {
                 if !local_only(*a) && !v.iter().any(|(x, _, _)| x == a) {
                     v.push((*a, host_len(*a), vec![span.clone()]));
                     src.push("sighting");

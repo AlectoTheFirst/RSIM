@@ -59,6 +59,16 @@ impl RouterFacts {
     }
 }
 
+/// The clients and ports of a site that sat behind another device of the twin
+/// in the base pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BehindFacts {
+    pub macs: BTreeSet<Mac>,
+    pub ips: BTreeSet<IpAddr>,
+    /// Ports `(device_mac, port)` that had a non-router joined peer.
+    pub ports: BTreeSet<(String, String)>,
+}
+
 /// The scenario inputs for the lowering of a site.
 #[derive(Clone, Copy)]
 pub struct Scenario<'a> {
@@ -70,6 +80,8 @@ pub struct Scenario<'a> {
     pub spans: &'a [SourceSpan],
     /// The router facts of the base pass.
     pub base_router: Option<&'a RouterFacts>,
+    /// The clients and ports behind another device in the base pass.
+    pub base_behind: Option<&'a BehindFacts>,
     /// The ports with a link added by a scenario layer, by twin device.
     pub added_ports: &'a BTreeMap<String, BTreeSet<String>>,
 }
@@ -88,6 +100,8 @@ pub struct Lowered {
     /// link of the join and each VLAN on it, by device, port and tag, `None`
     /// for the untagged frames.
     pub segments: BTreeMap<(String, String, Option<u16>), VlanInfo>,
+    /// The clients and ports that sat behind another device of the twin.
+    pub behind: BehindFacts,
     pub notes: Vec<String>,
 }
 
@@ -685,14 +699,25 @@ pub fn lower(
         }
         declared.extend(ext.declared.values().flatten().map(|x| x.mac));
     }
+    l.out.behind = BehindFacts {
+        macs: declared.clone(),
+        ips: joins.behind.clone(),
+        ports: joined.keys().cloned().collect(),
+    };
     // The clients that are behind a device of the twin.
+    let base_behind = l.scenario.and_then(|sc| sc.base_behind);
     let behind = |c: &Client, loc: &Location| {
-        mac(&c.mac).is_some_and(|m| declared.contains(&m))
-            || c.ip
-                .as_deref()
-                .and_then(|i| i.parse::<IpAddr>().ok())
-                .is_some_and(|ip| joins.behind.contains(&ip))
+        mac(&c.mac).is_some_and(|m| {
+            declared.contains(&m) || base_behind.is_some_and(|b| b.macs.contains(&m))
+        }) || c
+            .ip
+            .as_deref()
+            .and_then(|i| i.parse::<IpAddr>().ok())
+            .is_some_and(|ip| {
+                joins.behind.contains(&ip) || base_behind.is_some_and(|b| b.ips.contains(&ip))
+            })
             || joined.contains_key(loc)
+            || base_behind.is_some_and(|b| b.ports.contains(loc))
     };
 
     // The global host table: the client addresses and the router addresses.
@@ -1187,11 +1212,15 @@ pub fn lower(
             continue;
         }
         if behind(c, loc) {
-            let known = mac(&c.mac).is_some_and(|m| declared.contains(&m))
-                || c.ip
-                    .as_deref()
-                    .and_then(|i| i.parse::<IpAddr>().ok())
-                    .is_some_and(|ip| joins.behind.contains(&ip));
+            let known = mac(&c.mac).is_some_and(|m| {
+                declared.contains(&m) || base_behind.is_some_and(|b| b.macs.contains(&m))
+            }) || c
+                .ip
+                .as_deref()
+                .and_then(|i| i.parse::<IpAddr>().ok())
+                .is_some_and(|ip| {
+                    joins.behind.contains(&ip) || base_behind.is_some_and(|b| b.ips.contains(&ip))
+                });
             if !known {
                 let why = format!("on {} with a link, and no device declares it", loc.1);
                 l.out.notes.push(format!("client {}: {why}", c.name));
