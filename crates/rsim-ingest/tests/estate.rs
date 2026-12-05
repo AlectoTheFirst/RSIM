@@ -1416,7 +1416,8 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     let t = build(&["link-down sw1:port/2"]);
     let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
     assert!(is_drop(&a), "{:?}", a.verdict());
-    let last = a.branches()[0].steps.last().expect("a step");
+    let branches = a.branches();
+    let last = branches[0].steps.last().expect("a step");
     assert_eq!(last.function.as_str(), "sw1/port/2/down");
     assert!(
         last.provenance

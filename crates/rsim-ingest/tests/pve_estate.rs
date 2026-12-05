@@ -542,11 +542,11 @@ fn a_link_down_and_device_down_on_a_pve_node_affect_guest_reachability() {
     let a = run(&t, "192.0.2.31", "192.0.2.30", false);
     assert_eq!(last(&a).0, format!("{N}/tap202i0/check"));
     assert_eq!(last(&a).1, VerdictKind::Drop);
-    let step = a.branches()[0].steps.last().expect("a step");
+    let branches = a.branches();
+    let step = branches[0].steps.last().expect("a step");
+    let want = format!("layer 1: link-down {N}:tap202i0");
     assert!(
-        step.provenance
-            .iter()
-            .any(|p| p.file.to_string() == format!("layer 1: link-down {N}:tap202i0")),
+        step.provenance.iter().any(|p| &*p.file == want.as_str()),
         "{:?}",
         step.provenance
     );

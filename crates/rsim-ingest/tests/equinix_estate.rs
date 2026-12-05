@@ -479,12 +479,12 @@ fn a_link_down_and_device_down_on_equinix_fabric_drop_circuit_traffic() {
             "{text}: {:?}",
             b.verdict()
         );
-        let last = b.branches()[0].steps.last().expect("a step");
+        let branches = b.branches();
+        let last = branches[0].steps.last().expect("a step");
         assert_eq!(last.function.as_str(), format!("{ACCT}/port/p1/down"));
+        let want = format!("layer 1: {text}");
         assert!(
-            last.provenance
-                .iter()
-                .any(|p| p.file.to_string() == format!("layer 1: {text}")),
+            last.provenance.iter().any(|p| &*p.file == want.as_str()),
             "{:?}",
             last.provenance
         );
