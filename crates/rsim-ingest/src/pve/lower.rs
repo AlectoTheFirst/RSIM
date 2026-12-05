@@ -558,14 +558,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
     let node = l.node;
     let sc = joins.scenario;
     let node_off = sc.is_some_and(|s| s.off.contains(&l.dev) || s.off.contains(&l.cluster.device));
-    let is_port_down = |port: &str| {
-        node_off
-            || sc.is_some_and(|s| {
-                s.down
-                    .get(&l.dev)
-                    .is_some_and(|set| crate::scenario::is_down(set, port))
-            })
-    };
+    let dev_down = sc.and_then(|s| s.down.get(&l.dev));
+    let is_port_down =
+        |port: &str| node_off || dev_down.is_some_and(|set| crate::scenario::is_down(set, port));
     if let Err(e) = &node.interfaces {
         l.note(format!("network not collected: {e}"));
     }
