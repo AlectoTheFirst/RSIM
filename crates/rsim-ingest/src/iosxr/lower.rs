@@ -182,8 +182,8 @@ fn acls(cfg: &Config) -> BTreeMap<String, nxos::config::Acl> {
 
 /// Places each entry of an ACL that the config reader cannot read and that
 /// starts with a sequence number and an action at its place, as an entry
-/// whose match set is not known, so the match bounds decide the packets
-/// that reach it. The other unreadable lines stay unreadable.
+/// that is an unhandled rule for each IP packet that reaches it. The other
+/// unreadable lines stay unreadable.
 pub(crate) fn place_unreadable(acl: &mut nxos::config::Acl) {
     let seq = |s: &str| s.parse::<u64>().ok();
     let mut rest = Vec::new();
@@ -220,7 +220,8 @@ pub(crate) fn place_unreadable(acl: &mut nxos::config::Acl) {
                 destination_port: PortSpec::Any,
                 icmp: None,
                 established: false,
-                unhandled: vec![format!("entry not read: {text}")],
+                unhandled: Vec::new(),
+                other: vec![format!("entry not read: {text}")],
                 lines: acl.lines,
             },
         );

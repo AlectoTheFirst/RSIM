@@ -862,7 +862,7 @@ impl NetFunction for PolicyRoute {
             .iter()
             .filter_map(|r| match &r.body {
                 RuleBody::Handled { action, .. } => Some(action.clone()),
-                RuleBody::Unhandled => None,
+                RuleBody::Unhandled | RuleBody::UnhandledWithin { .. } => None,
             })
             .chain([self.main.clone()])
             .collect();
@@ -875,6 +875,7 @@ impl NetFunction for PolicyRoute {
             .iter()
             .filter_map(|r| match &r.body {
                 RuleBody::Handled { predicate, .. } => Some(predicate),
+                RuleBody::UnhandledWithin { within } => Some(within),
                 RuleBody::Unhandled => None,
             })
             .collect()

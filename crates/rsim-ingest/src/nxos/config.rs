@@ -213,9 +213,78 @@ pub struct Ace {
     /// The ICMP type as written, with the code if there is one.
     pub icmp: Option<(String, Option<String>)>,
     pub established: bool,
-    /// The words of the options that the lowering does not read.
+    /// The words of the match options of [`AceWords::narrow`] that the
+    /// lowering does not read. They give match bounds.
     pub unhandled: Vec<String>,
+    /// The words that are not a match option or an inert word of the
+    /// profile. They can change the action, so the entry is an unhandled
+    /// rule for the packets of its match.
+    pub other: Vec<String>,
     pub lines: Lines,
+}
+
+/// The count of words after an option word of an ACL entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionArgs {
+    Words(usize),
+    /// An operator: `range` with 2 words, or another operator with 1 word.
+    Operator,
+    /// The words that start with `+` or `-`.
+    Flags,
+}
+
+/// The words after the match of an ACL entry that the vendor profile knows.
+#[derive(Clone, Copy, Debug)]
+pub struct AceWords {
+    /// The options that narrow the match set of the entry.
+    pub narrow: &'static [(&'static str, OptionArgs)],
+    /// The options that change neither the match set nor the action.
+    pub inert: &'static [(&'static str, OptionArgs)],
+}
+
+/// The count of words of the option at `w[i]` with its arguments, or `None`
+/// when `w` has too few words.
+fn option_len(w: &[&str], i: usize, args: OptionArgs) -> Option<usize> {
+    let n = match args {
+        OptionArgs::Words(n) => n,
+        OptionArgs::Operator => match *w.get(i + 1)? {
+            "range" => 3,
+            _ => 2,
+        },
+        OptionArgs::Flags => w[i + 1..]
+            .iter()
+            .take_while(|x| x.starts_with('+') || x.starts_with('-'))
+            .count(),
+    };
+    (i + n < w.len()).then_some(n + 1)
+}
+
+/// Sorts the words of an ACL entry from `w[i]` into the match options and
+/// the other words of `e`.
+pub(crate) fn ace_options(e: &mut Ace, w: &[&str], mut i: usize, known: &AceWords) {
+    let tcp = e.protocol == "tcp" || e.protocol == "6";
+    while let Some(word) = w.get(i) {
+        if *word == "established" && tcp {
+            e.established = true;
+            i += 1;
+            continue;
+        }
+        let find = |list: &[(&str, OptionArgs)]| {
+            list.iter()
+                .find(|(k, _)| k == word)
+                .and_then(|(_, a)| option_len(w, i, *a))
+        };
+        if let Some(n) = find(known.inert) {
+            i += n;
+        } else if let Some(n) = find(known.narrow) {
+            e.unhandled
+                .extend(w[i..i + n].iter().map(|x| (*x).to_string()));
+            i += n;
+        } else {
+            e.other.push((*word).to_string());
+            i += 1;
+        }
+    }
 }
 
 /// An IP access list.
@@ -917,7 +986,7 @@ fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                match ace(seq, action, rest, Lines::of(c)) {
+                match ace(seq, action, rest, Lines::of(c), &super::profile::ACE_WORDS) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),
                 }
@@ -1022,7 +1091,13 @@ const PORT_PROTOCOLS: &[&str] = &["tcp", "udp", "sctp", "6", "17", "132"];
 
 /// Reads an ACL entry: `<protocol> <source> [<port>] <destination> [<port>]
 /// [<options>]`.
-pub(crate) fn ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Option<Ace> {
+pub(crate) fn ace(
+    seq: &str,
+    action: AclAction,
+    w: &[&str],
+    lines: Lines,
+    known: &AceWords,
+) -> Option<Ace> {
     let protocol = (*w.first()?).to_string();
     let mut i = 1;
     let ports = PORT_PROTOCOLS.contains(&protocol.as_str());
@@ -1049,6 +1124,7 @@ pub(crate) fn ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Opt
         icmp: None,
         established: false,
         unhandled: Vec::new(),
+        other: Vec::new(),
         lines,
     };
     if protocol == "icmp"
@@ -1062,14 +1138,7 @@ pub(crate) fn ace(seq: &str, action: AclAction, w: &[&str], lines: Lines) -> Opt
         i += 1 + usize::from(code.is_some());
         e.icmp = Some(((*t).to_string(), code));
     }
-    while let Some(word) = w.get(i) {
-        match *word {
-            "log" => {}
-            "established" if protocol == "tcp" || protocol == "6" => e.established = true,
-            other => e.unhandled.push(other.to_string()),
-        }
-        i += 1;
-    }
+    ace_options(&mut e, w, i, known);
     Some(e)
 }
 
@@ -1231,10 +1300,21 @@ mod tests {
         assert_eq!(mask_len("255.0.255.0"), None);
     }
 
+    const K: AceWords = crate::nxos::profile::ACE_WORDS;
+
+    #[test]
+    fn an_entry_sorts_its_options_by_the_profile() {
+        let w = words("ip any any packet-length range 100 200 redirect Ethernet1/1 log dscp");
+        let e = ace("10", AclAction::Permit, &w, Lines::default(), &K).unwrap();
+        assert_eq!(e.unhandled, ["packet-length", "range", "100", "200"]);
+        // An option with too few words is another word.
+        assert_eq!(e.other, ["redirect", "Ethernet1/1", "dscp"]);
+    }
+
     #[test]
     fn an_entry_gives_its_parts() {
         let w = words("tcp 192.0.2.0/26 any eq 443 log");
-        let e = ace("10", AclAction::Permit, &w, Lines::default()).unwrap();
+        let e = ace("10", AclAction::Permit, &w, Lines::default(), &K).unwrap();
         assert_eq!(e.source, AddrSpec::Prefix("192.0.2.0/26".into()));
         assert_eq!(e.destination, AddrSpec::Any);
         assert_eq!(e.destination_port, PortSpec::Eq(vec!["443".into()]));
@@ -1242,7 +1322,7 @@ mod tests {
         let w = words(
             "tcp host 192.0.2.1 range 1000 2000 addrgroup WEB eq www https established dscp ef",
         );
-        let e = ace("20", AclAction::Deny, &w, Lines::default()).unwrap();
+        let e = ace("20", AclAction::Deny, &w, Lines::default(), &K).unwrap();
         assert_eq!(e.source, AddrSpec::Prefix("192.0.2.1/32".into()));
         assert_eq!(e.source_port, PortSpec::Range("1000".into(), "2000".into()));
         assert_eq!(e.destination, AddrSpec::Group("WEB".into()));
@@ -1250,9 +1330,10 @@ mod tests {
         // option.
         assert_eq!(e.destination_port, PortSpec::Eq(vec!["www".into()]));
         assert!(e.established);
-        assert_eq!(e.unhandled, ["https", "dscp", "ef"]);
+        assert_eq!(e.unhandled, ["dscp", "ef"]);
+        assert_eq!(e.other, ["https"]);
         let w = words("icmp any 192.0.2.0 0.0.0.255 echo");
-        let e = ace("30", AclAction::Permit, &w, Lines::default()).unwrap();
+        let e = ace("30", AclAction::Permit, &w, Lines::default(), &K).unwrap();
         assert_eq!(
             e.destination,
             AddrSpec::Wildcard("192.0.2.0".into(), "0.0.0.255".into())
@@ -1263,7 +1344,8 @@ mod tests {
                 "40",
                 AclAction::Permit,
                 &words("ip bogus any"),
-                Lines::default()
+                Lines::default(),
+                &K
             )
             .is_none()
         );

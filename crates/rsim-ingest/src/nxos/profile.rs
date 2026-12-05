@@ -1,5 +1,7 @@
 //! The vendor behaviour profile of NX-OS.
 
+use crate::nxos::config::AceWords;
+use crate::nxos::config::OptionArgs::{Operator, Words};
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
@@ -76,6 +78,34 @@ pub const VXLAN_GUIDE: &str = "Cisco Nexus 9000 Series NX-OS VXLAN Configuration
 /// The UDP destination port of a VXLAN packet with no `vxlan udp port`
 /// line: the IANA port 4789. Not confirmed against a device.
 pub const VXLAN_UDP_PORT: u16 = 4789;
+
+/// The words after the match of an IPv4 ACL entry, from the command
+/// `permit (IPv4)` of the Cisco Nexus 9000 Series NX-OS Security Command
+/// Reference. The match options narrow the match set. `log` changes neither
+/// the match set nor the action. Each other word, for example `redirect`,
+/// makes the entry an unhandled rule for its packets. Not confirmed against
+/// a device.
+pub const ACE_WORDS: AceWords = AceWords {
+    narrow: &[
+        ("dscp", Words(1)),
+        ("precedence", Words(1)),
+        ("fragments", Words(0)),
+        ("time-range", Words(1)),
+        ("packet-length", Operator),
+        ("ttl", Words(1)),
+        ("ack", Words(0)),
+        ("fin", Words(0)),
+        ("psh", Words(0)),
+        ("rst", Words(0)),
+        ("syn", Words(0)),
+        ("urg", Words(0)),
+        ("tcp-flags-mask", Words(1)),
+        ("tcp-option-length", Words(1)),
+        ("http-method", Words(1)),
+        ("vlan", Words(1)),
+    ],
+    inert: &[("log", Words(0))],
+};
 
 /// NX-OS keeps state only for a NAT translation: a flow that no rule
 /// translates gets no session. The NX-OS interface and system management

@@ -20,6 +20,7 @@ pub(crate) fn qos_reads_of<A>(rules: &[Rule<A>]) -> Vec<HeaderField> {
         .iter()
         .flat_map(|r| match &r.body {
             crate::rules::RuleBody::Handled { predicate, .. } => predicate.reads(),
+            crate::rules::RuleBody::UnhandledWithin { within } => within.reads(),
             crate::rules::RuleBody::Unhandled => Vec::new(),
         })
         .filter(|f| HeaderField::QOS.contains(f))

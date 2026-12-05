@@ -1018,6 +1018,12 @@ impl L<'_> {
             let rname = format!("{name}/{}", e.seq);
             let p = self.ace_predicate(e, &rname);
             let span = self.span(e.lines);
+            if !e.other.is_empty() {
+                let msg = format!("{rname}: {} not lowered", e.other.join(" "));
+                self.note(msg.clone());
+                out.push(FRule::unhandled_within(msg, p, span));
+                continue;
+            }
             let action = match (e.action, &deny) {
                 (AclAction::Permit, _) => permit.clone(),
                 (AclAction::Deny, Some(d)) => d.clone(),

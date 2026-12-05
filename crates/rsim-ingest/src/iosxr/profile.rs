@@ -1,5 +1,7 @@
 //! The vendor behaviour profile of IOS-XR.
 
+use crate::nxos::config::AceWords;
+use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
@@ -39,6 +41,36 @@ pub fn profile() -> VendorProfile {
         )],
     }
 }
+
+/// The words after the match of an IPv4 ACL entry, from the command
+/// `permit (IPv4)` of the Cisco IOS XR IP Addresses and Services Command
+/// Reference. The match options narrow the match set. `log`, `log-input`
+/// and `counter` change neither the match set nor the action. Each other
+/// word, for example `nexthop1` of ACL-based forwarding, makes the entry an
+/// unhandled rule for its packets. Not confirmed against a device.
+pub const ACE_WORDS: AceWords = AceWords {
+    narrow: &[
+        ("dscp", Words(1)),
+        ("precedence", Words(1)),
+        ("fragments", Words(0)),
+        ("fragment-type", Words(1)),
+        ("packet-length", Operator),
+        ("ttl", Operator),
+        ("ack", Words(0)),
+        ("fin", Words(0)),
+        ("psh", Words(0)),
+        ("rst", Words(0)),
+        ("syn", Words(0)),
+        ("urg", Words(0)),
+        ("match-any", Flags),
+        ("match-all", Flags),
+    ],
+    inert: &[
+        ("log", Words(0)),
+        ("log-input", Words(0)),
+        ("counter", Words(1)),
+    ],
+};
 
 /// The interface types of IOS-XR with their short forms, in lower case.
 pub const INTERFACE_TYPES: Types = &[
