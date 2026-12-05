@@ -2,8 +2,8 @@ apiVersion: v2
 name: rsim
 description: The rsim network digital twin with its REST API, its sign-in, its inventory database and the collector.
 type: application
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.1.2
+appVersion: "0.1.2"
 kubeVersion: ">=1.27.0-0"
 home: https://github.com/AlectoTheFirst/RSIM
 sources:
