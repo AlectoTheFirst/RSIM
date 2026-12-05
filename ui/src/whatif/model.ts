@@ -472,6 +472,27 @@ export function buildEditIn(d: EditDraft): { edit: EditIn } | { error: string } 
   }
 }
 
+/**
+ * The edits of a layer with the form edit in place: in `edits[slot]` for a
+ * form bound to a slot, else after the last edit. A form bound to a slot, a
+ * changed form and the form of an empty list must build. An unchanged form
+ * with no slot after at least 1 edit is left out.
+ */
+export function assembleLayer(
+  edits: readonly EditIn[],
+  slot: number | null,
+  form: EditDraft,
+  touched: boolean,
+): { edits: EditIn[] } | { error: string } {
+  if (slot === null && !touched && edits.length > 0) return { edits: [...edits] };
+  const built = buildEditIn(form);
+  if ("error" in built) return built;
+  if (slot === null) return { edits: [...edits, built.edit] };
+  const out = [...edits];
+  out[slot] = built.edit;
+  return { edits: out };
+}
+
 /** A short display line for a staged `EditIn`. */
 export function editSummary(e: EditIn): string {
   switch (e.kind) {

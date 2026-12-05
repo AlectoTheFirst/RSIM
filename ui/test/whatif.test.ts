@@ -16,6 +16,7 @@ import {
   EDIT_GROUPS,
   EDIT_KINDS,
   activeTwinId,
+  assembleLayer,
   buildBlastQueryBody,
   buildEditIn,
   causeSummaryStats,
@@ -256,6 +257,43 @@ describe("the layer composer", () => {
       expect(d).not.toBeNull();
       expect(buildEditIn(d!)).toEqual({ edit: e });
     }
+  });
+
+  it("keeps the order of a layer when its first edit changes", () => {
+    const edits: EditIn[] = [
+      { kind: "state", text: "link-down r1:eth0" },
+      { kind: "state", text: "device-down r2" },
+      { kind: "macro", text: "drain-device r3" },
+    ];
+    const form = { ...draftFromEdit(edits[0]!)!, iface: "eth9" };
+    expect(assembleLayer(edits, 0, form, true)).toEqual({
+      edits: [{ kind: "state", text: "link-down r1:eth9" }, edits[1], edits[2]],
+    });
+  });
+
+  it("refuses a layer whose loaded edit no longer builds", () => {
+    const edits: EditIn[] = [
+      { kind: "state", text: "link-down r1:eth0" },
+      { kind: "state", text: "device-down r2" },
+    ];
+    const form = { ...draftFromEdit(edits[1]!)!, device: "" };
+    expect(assembleLayer(edits, 1, form, true)).toEqual({ error: "device required" });
+  });
+
+  it("passes an edit with no form through unchanged", () => {
+    const shutdown: EditIn = { kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" };
+    const edits: EditIn[] = [shutdown, { kind: "state", text: "device-down r2" }];
+    const form = { ...draftFromEdit(edits[1]!)!, device: "r3" };
+    expect(assembleLayer(edits, 1, form, true)).toEqual({ edits: [shutdown, { kind: "state", text: "device-down r3" }] });
+  });
+
+  it("leaves out an unchanged form with no slot after the first edit", () => {
+    const edits: EditIn[] = [{ kind: "state", text: "device-down r2" }];
+    expect(assembleLayer(edits, null, emptyDraft("device-down", "r2"), false)).toEqual({ edits });
+    expect(assembleLayer(edits, null, emptyDraft("device-down", "r3"), true)).toEqual({
+      edits: [...edits, { kind: "state", text: "device-down r3" }],
+    });
+    expect(assembleLayer([], null, emptyDraft("link-down", "r1", ""), false)).toEqual({ error: "device and interface required" });
   });
 
   it("keeps an edit with no form out of the form", () => {

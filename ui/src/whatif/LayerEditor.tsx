@@ -12,16 +12,17 @@ import {
   type EditIn,
   type LayerOut,
   type PatchOp,
+  assembleLayer,
   buildEditIn,
   draftFromEdit,
   editSummary,
   emptyDraft,
 } from "./model";
 
-/** The staged edits and the form of a layer: the last edit that has a form goes to the form. */
-function initialState(edits: readonly EditIn[]): { staged: EditIn[]; form: EditDraft | null } {
+/** The form slot of a layer: the last edit when it has a form, else none. */
+function initialSlot(edits: readonly EditIn[]): { slot: number | null; form: EditDraft | null } {
   const last = edits.length > 0 ? draftFromEdit(edits[edits.length - 1]!) : null;
-  return last ? { staged: edits.slice(0, -1), form: last } : { staged: [...edits], form: null };
+  return last ? { slot: edits.length - 1, form: last } : { slot: null, form: null };
 }
 
 export function LayerEditor(props: {
@@ -39,10 +40,16 @@ export function LayerEditor(props: {
   /** The full edits of `initialLayer`, from the export of its scenario. */
   initialEdits?: readonly EditIn[];
   busy: boolean;
+  /** The title is null for no title on a new layer, and an empty string clears the title of `initialLayer`. */
   onSubmit: (title: string | null, edits: EditIn[]) => void;
   onCancel: () => void;
 }) {
-  const [init] = useState(() => initialState(props.initialLayer ? (props.initialEdits ?? []) : []));
+  const editMode = props.initialLayer !== undefined;
+  // `edits` holds each edit of the layer in order; the form edits `edits[slot]`, or a new edit with no slot.
+  const [edits, setEdits] = useState<EditIn[]>(() => (editMode ? [...(props.initialEdits ?? [])] : []));
+  const [init] = useState(() => initialSlot(edits));
+  const [slot, setSlot] = useState<number | null>(init.slot);
+  const [touched, setTouched] = useState(false);
   const [title, setTitle] = useState(props.initialLayer?.title ?? "");
   const [draft, setDraft] = useState<EditDraft>(
     () =>
@@ -53,12 +60,12 @@ export function LayerEditor(props: {
         ...(props.initialText ? { text: props.initialText } : {}),
       },
   );
-  const [staged, setStaged] = useState<EditIn[]>(init.staged);
   const [error, setError] = useState<string | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
 
   const patch = (next: Partial<EditDraft>) => {
     setDraft((d) => ({ ...d, ...next }));
+    setTouched(true);
     setError(null);
   };
 
@@ -69,52 +76,55 @@ export function LayerEditor(props: {
       farIface: d.farIface,
       vrf: d.vrf,
     }));
+    setTouched(true);
     setError(null);
   };
 
-  const stageCurrent = (): EditIn | null => {
-    const res = buildEditIn(draft);
+  /** The edits with the form edit in place, or null after an error. */
+  const assembled = (): EditIn[] | null => {
+    const res = assembleLayer(edits, slot, draft, touched);
     if ("error" in res) {
       setError(res.error);
       return null;
     }
-    return res.edit;
+    return res.edits;
   };
 
   const addAnother = () => {
-    const edit = stageCurrent();
-    if (!edit) return;
-    setStaged((s) => [...s, edit]);
+    const built = buildEditIn(draft);
+    if ("error" in built) {
+      setError(built.error);
+      return;
+    }
+    setEdits((list) => (slot === null ? [...list, built.edit] : list.map((x, i) => (i === slot ? built.edit : x))));
+    setSlot(null);
+    setTouched(false);
     setDraft(emptyDraft(draft.kind, draft.device, ""));
   };
 
-  /** Loads staged edit `idx` into the form; a valid form edit takes its place in the list. */
+  /** Puts the form edit back in its place and loads edit `idx` into the form. */
   const loadStaged = (idx: number) => {
-    const next = draftFromEdit(staged[idx]!);
+    const next = draftFromEdit(edits[idx]!);
     if (!next) return;
-    const current = buildEditIn(draft);
-    setStaged((list) => {
-      const out = [...list];
-      if ("edit" in current) out.splice(idx, 1, current.edit);
-      else out.splice(idx, 1);
-      return out;
-    });
+    const list = assembled();
+    if (!list) return;
+    setEdits(list);
+    setSlot(idx);
+    setTouched(false);
     setDraft(next);
     setError(null);
   };
 
+  const removeStaged = (idx: number) => {
+    setEdits((list) => list.filter((_, j) => j !== idx));
+    setSlot((s) => (s !== null && s > idx ? s - 1 : s));
+  };
+
   const submit = (e: Event) => {
     e.preventDefault();
-    let edits = staged;
-    if (staged.length === 0) {
-      const single = stageCurrent();
-      if (!single) return;
-      edits = [single];
-    } else {
-      const extra = buildEditIn(draft);
-      if ("edit" in extra) edits = [...staged, extra.edit];
-    }
-    props.onSubmit(title.trim() || null, edits);
+    const list = assembled();
+    if (!list) return;
+    props.onSubmit(editMode ? title.trim() : title.trim() || null, list);
   };
 
   const k = draft.kind;
@@ -373,26 +383,23 @@ export function LayerEditor(props: {
         </label>
       ) : null}
 
-      {staged.length > 0 ? (
+      {edits.some((_, idx) => idx !== slot) ? (
         <ul class="whatif-staged">
-          {staged.map((s, idx) => (
-            <li key={idx} class="whatif-staged-item">
-              <span class="t-value">{editSummary(s)}</span>
-              {draftFromEdit(s) ? (
-                <button type="button" class="ghost" onClick={() => loadStaged(idx)}>
-                  Edit
+          {edits.map((s, idx) =>
+            idx === slot ? null : (
+              <li key={idx} class="whatif-staged-item">
+                <span class="t-value">{editSummary(s)}</span>
+                {draftFromEdit(s) ? (
+                  <button type="button" class="ghost" onClick={() => loadStaged(idx)}>
+                    Edit
+                  </button>
+                ) : null}
+                <button type="button" class="icon small" aria-label="Remove staged edit" onClick={() => removeStaged(idx)}>
+                  <Icon name="remove" size={SIZE.iconSmall} />
                 </button>
-              ) : null}
-              <button
-                type="button"
-                class="icon small"
-                aria-label="Remove staged edit"
-                onClick={() => setStaged((list) => list.filter((_, j) => j !== idx))}
-              >
-                <Icon name="remove" size={SIZE.iconSmall} />
-              </button>
-            </li>
-          ))}
+              </li>
+            ),
+          )}
         </ul>
       ) : null}
 

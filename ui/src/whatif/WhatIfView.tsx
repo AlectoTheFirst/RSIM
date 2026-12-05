@@ -193,7 +193,7 @@ export function WhatIfView(props: WhatIfProps) {
   const [scenarios, setScenarios] = useState<ScenarioBrief[] | null>(null);
   const [drafts, setDrafts] = useState<ScenarioBrief[]>([]);
   const [listQuery, setListQuery] = useState("");
-  const [availableSuites, setAvailableSuites] = useState<SuiteBrief[]>([]);
+  const [availableSuites, setAvailableSuites] = useState<SuiteBrief[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<WhatIfTab>("impact");
 
@@ -263,6 +263,13 @@ export function WhatIfView(props: WhatIfProps) {
     setEditing(null);
     refreshScenarios();
   }, [sc?.scenario]);
+
+  // The selected suites keep only the suites of the server.
+  useEffect(() => {
+    if (availableSuites === null) return;
+    const known = props.suites.filter((name) => availableSuites.some((s) => s.suite === name));
+    if (known.length !== props.suites.length) props.onSuites(known);
+  }, [availableSuites, props.suites]);
 
   const runImpact = async (target: WhatIfSession | null = session, suiteNames: readonly string[] = props.suites) => {
     if (!target || enabledLayerCount(target) === 0) {
@@ -960,7 +967,7 @@ export function WhatIfView(props: WhatIfProps) {
           </div>
         </Card>
 
-        {availableSuites.length > 0 ? (
+        {availableSuites && availableSuites.length > 0 ? (
           <Card title="Evaluated against">
             <div class="whatif-section">
               {availableSuites.map((s) => (
