@@ -306,6 +306,8 @@ mod twin {
             next_hop: None,
             interface: Some(iface.into()),
             span: row_span("r1", "routes", "b1", 0),
+            distance: None,
+            metric: None,
         }
     }
 
@@ -1000,6 +1002,8 @@ mod twin {
             next_hop: Some("203.0.113.10".into()),
             interface: None,
             span: row_span("r1", "routes", "b1", 9),
+            distance: None,
+            metric: None,
         });
         let low = vyos::lower(
             "r1",

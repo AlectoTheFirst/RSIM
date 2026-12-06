@@ -105,6 +105,8 @@ fn route(prefix: &str, protocol: &str, iface: Option<&str>, hop: Option<&str>, i
         next_hop: hop.map(str::to_string),
         interface: iface.map(str::to_string),
         span: row_span("r1", "routes", "b1", i),
+        distance: None,
+        metric: None,
     }
 }
 

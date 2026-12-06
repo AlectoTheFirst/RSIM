@@ -1654,6 +1654,27 @@ fn assemble_layers(
         }
     }
     at.set(None);
+    let routing = layers.iter().any(|l| {
+        !matches!(
+            l,
+            Layer::State(StateOp::LinkOverride { .. } | StateOp::HaActive { .. })
+        )
+    });
+    let ospf_differs: std::sync::Arc<crate::scenario::OspfDiffers> = std::sync::Arc::new(
+        base.ospf_guard
+            .values()
+            .flatten()
+            .filter(|r| {
+                matches!(
+                    r.category,
+                    rsim_guard::ospf::Category::Differ
+                        | rsim_guard::ospf::Category::OnlyBuilt
+                        | rsim_guard::ospf::Category::OnlyCollected
+                )
+            })
+            .map(|r| (r.vrf.clone(), r.area))
+            .collect(),
+    );
     plan.devices = topo
         .vendors
         .keys()
@@ -1667,6 +1688,8 @@ fn assemble_layers(
                     spans: spans.clone(),
                     stp: crate::scenario::StpChange::default(),
                     added_device: plan.added_devices.contains(d),
+                    routing,
+                    ospf_differs: ospf_differs.clone(),
                 },
             )
         })

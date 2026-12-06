@@ -1311,13 +1311,23 @@ impl L<'_> {
             ),
         ));
         cands.extend(crate::guard::outside(&routes, t, PLATFORM));
-        let computed = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let sides = crate::guard::sides(
+            &cands,
+            &computed,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && r.vrf == VRF)
+                .filter_map(|r| Some((r.prefix.parse().ok()?, r.distance, r.metric))),
+        );
         crate::scenario::finish(
             self.pass,
             VRF,
             t,
             &routes,
             computed,
+            &sides,
+            &ospf,
             &mut self.out.guard,
             &mut self.out.base,
         );

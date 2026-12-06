@@ -34,6 +34,8 @@ fn inputs(mismatch: bool) -> Vec<Input> {
                     next_hop: hop.clone(),
                     interface: iface.clone(),
                     span: row_span(&name, "routes", "b1", i as u64),
+                    distance: None,
+                    metric: None,
                 })
                 .collect();
             let links = d
@@ -245,6 +247,49 @@ fn a_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
     assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
     let t = twin(scenario(true, &["r1:Ethernet1/1"]));
     let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
+    assert!(last_reason(&a).contains(GUARD_MISMATCH), "{:#?}", text(&a));
+}
+
+#[test]
+fn a_kept_route_whose_collected_metric_differs_from_the_base_is_unknown_after_a_link_down() {
+    let target: IpAddr = ip("203.0.113.138");
+    let with_metric = || {
+        let mut inputs = inputs(false);
+        for i in &mut inputs {
+            if let Input::Nxos {
+                name, collected, ..
+            } = i
+                && name == "r1"
+            {
+                for r in &mut collected.routes {
+                    let p: rsim_core::Prefix = r.prefix.parse().unwrap();
+                    if r.protocol == "ospf-1" && p.contains(target) {
+                        r.distance = Some(110);
+                        r.metric = Some(30);
+                    }
+                }
+            }
+        }
+        inputs
+    };
+    let base = assemble(with_metric());
+    let row = base.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.contains(target))
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::Differ, "{row:?}");
+    assert_eq!(row.fields, ["metric"]);
+    let t = twin(
+        assemble_scenario(
+            with_metric(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(&["r1:Ethernet1/1"]),
+        )
+        .expect("the scenario builds"),
+    );
+    let a = run(&t, "203.0.113.138");
     assert_eq!(path(&a), (vec!["r1".to_string()], VerdictKind::Unknown));
     assert!(last_reason(&a).contains(GUARD_MISMATCH), "{:#?}", text(&a));
 }

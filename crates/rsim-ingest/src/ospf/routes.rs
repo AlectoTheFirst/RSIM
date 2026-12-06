@@ -138,16 +138,52 @@ impl OspfRoutes {
                 }
             }
             for (prefix, list) in by_prefix {
-                let computed = if list.len() > 1 {
-                    Route::unknown(
-                        KIND,
-                        "more than one OSPF process gives the route",
-                        list.iter().flat_map(|r| r.spans.iter().cloned()).collect(),
-                    )
-                } else {
-                    route(list[0], hop, interface_of)
+                let c = match list.as_slice() {
+                    [r] => {
+                        let c = Candidate::new(prefix, distance, route(r, hop, interface_of));
+                        if r.unknown.is_none() {
+                            c.with_metric(r.metric)
+                        } else {
+                            c
+                        }
+                    }
+                    _ => Candidate::new(
+                        prefix,
+                        distance,
+                        Route::unknown(
+                            KIND,
+                            "more than one OSPF process gives the route",
+                            list.iter().flat_map(|r| r.spans.iter().cloned()).collect(),
+                        ),
+                    ),
                 };
-                out.push(Candidate::new(prefix, distance, computed));
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// The prefixes of the computed routes of the VRF `vrf` in an area of
+    /// `differs`, and of each external route when `differs` has the VRF.
+    pub fn in_areas(
+        &self,
+        differs: &crate::scenario::OspfDiffers,
+        vrf: &str,
+    ) -> std::collections::BTreeSet<Prefix> {
+        let any = differs.iter().any(|(v, _)| v == vrf);
+        let mut out = std::collections::BTreeSet::new();
+        if !any {
+            return out;
+        }
+        for calcs in self.by_version.values() {
+            let Ok(calcs) = calcs else {
+                continue;
+            };
+            for r in calcs.iter().flat_map(|c| c.routes.iter()) {
+                let external = matches!(r.path_type, PathType::External1 | PathType::External2);
+                if external || differs.contains(&(vrf.to_string(), r.area)) {
+                    out.insert(r.prefix);
+                }
             }
         }
         out

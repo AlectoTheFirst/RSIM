@@ -576,6 +576,8 @@ fn rib(p: &Parsed, text: &str, names: &Names) -> Rib {
             gateway,
             interface: (!iface.is_empty()).then(|| names.resolve(iface)),
             backup: false,
+            distance: p.text(r, "DISTANCE").parse().ok(),
+            metric: p.text(r, "METRIC").parse().ok(),
             span,
         });
     }

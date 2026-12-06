@@ -100,6 +100,8 @@ fn route(
         next_hop: gw.map(Into::into),
         interface: Some(iface.into()),
         span: row_span(dev, "routes", "b1", i),
+        distance: None,
+        metric: None,
     }
 }
 

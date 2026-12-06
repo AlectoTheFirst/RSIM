@@ -20,6 +20,8 @@ pub struct Candidate {
     pub distance: u8,
     pub route: Route,
     pub gateways: Vec<IpAddr>,
+    /// The metric of the route, if the calculation knows it.
+    pub metric: Option<u32>,
 }
 
 impl Candidate {
@@ -30,7 +32,14 @@ impl Candidate {
             distance,
             route,
             gateways: Vec::new(),
+            metric: None,
         }
+    }
+
+    /// The candidate with the metric `metric`.
+    pub fn with_metric(mut self, metric: u32) -> Candidate {
+        self.metric = Some(metric);
+        self
     }
 
     /// A candidate of the kind `kind` whose next hops are the resolutions of
@@ -47,6 +56,7 @@ impl Candidate {
             distance,
             route: Route::new(kind, Vec::new(), spans),
             gateways,
+            metric: None,
         }
     }
 }
@@ -347,6 +357,42 @@ fn order(list: &mut [Candidate]) {
 
 /// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
+
+/// The distance and the metric of each known route of `fib`, the install of
+/// `candidates`, from the candidates of its prefix with its kind. The
+/// distance is known when these candidates have one distance, and the
+/// metric when they have one metric.
+pub fn installed_attributes(
+    candidates: &[Candidate],
+    fib: &Fib,
+) -> BTreeMap<Prefix, (Option<u8>, Option<u32>)> {
+    let mut by_prefix: BTreeMap<Prefix, Vec<&Candidate>> = BTreeMap::new();
+    for c in candidates {
+        by_prefix.entry(c.prefix).or_default().push(c);
+    }
+    let mut out = BTreeMap::new();
+    for (p, r) in fib.entries() {
+        if unknown(&r) {
+            continue;
+        }
+        let same: Vec<&Candidate> = by_prefix
+            .get(&p)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|c| c.route.kind == r.kind)
+            .collect();
+        let one = |values: Vec<Option<u32>>| -> Option<u32> {
+            let first = *values.first()?;
+            values.iter().all(|v| *v == first).then_some(first)?
+        };
+        let distance = one(same.iter().map(|c| Some(u32::from(c.distance))).collect())
+            .and_then(|d| u8::try_from(d).ok());
+        let metric = one(same.iter().map(|c| c.metric).collect());
+        out.insert(p, (distance, metric));
+    }
+    out
+}
 
 /// The route table of the candidates. The install stage runs up to [`PASSES`]
 /// synchronous passes over the routes of the round before and tracks prefix

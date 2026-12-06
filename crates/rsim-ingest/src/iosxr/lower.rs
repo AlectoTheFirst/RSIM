@@ -1687,13 +1687,24 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         ),
     ));
     cands.extend(crate::guard::outside(&routes, t, hops.platform));
-    let computed = install(cands, hops.computed_through_default);
+    let computed = install(cands.clone(), hops.computed_through_default);
+    let sides = crate::guard::sides(
+        &cands,
+        &computed,
+        by_prefix.iter().flat_map(|(p, paths)| {
+            primary(paths)
+                .into_iter()
+                .map(|x| (*p, x.distance.map(u64::from), x.metric.map(u64::from)))
+        }),
+    );
     crate::scenario::finish(
         hops.pass,
         vrf,
         t,
         &routes,
         computed,
+        &sides,
+        &ospf,
         &mut l.out.guard,
         &mut l.out.base,
     );

@@ -29,6 +29,10 @@ pub struct RouteRow {
     pub selected: bool,
     pub next_hop: Option<String>,
     pub interface: Option<String>,
+    /// The administrative distance, `None` in a row that does not hold it.
+    pub distance: Option<u64>,
+    /// The metric, `None` in a row that does not hold it.
+    pub metric: Option<u64>,
     pub span: SourceSpan,
 }
 
@@ -189,6 +193,8 @@ fn collect(
             selected: c.b("selected", i).unwrap_or(false),
             next_hop: c.s("next_hop", i),
             interface: c.s("interface", i),
+            distance: c.u("distance", i),
+            metric: c.u("metric", i),
             span: c.span(d, ROUTES.name, i),
         })
     })?;

@@ -35,6 +35,16 @@ pub const BGP_NOT_COMPUTED: &str = "bgp route not computed";
 /// collected table.
 pub const GUARD_MISMATCH: &str = "route table guard mismatch";
 
+/// The reason of an OSPF route of a scenario in an area whose built database
+/// of the base differs from the collected database.
+pub const OSPF_DATABASE_DIFFERS: &str =
+    "ospf database of the base differs from the collected database";
+
+/// The VRF and the area of each LSA of the database guard of the base that
+/// differs from the collected database or that only one database holds.
+/// The area is `None` for an AS-external LSA.
+pub type OspfDiffers = BTreeSet<(String, Option<rsim_routing::ospf::AreaId>)>;
+
 /// The reason of a flood copy to a port that does not forward in a VLAN of
 /// a port that a layer takes down.
 pub const STP_AFTER_LINK_DOWN: &str = "spanning tree state not known after link down";
@@ -120,6 +130,12 @@ pub struct DeviceScenario {
     /// True if this device was added by an `add-device` layer (so it has no
     /// collected state and uses configured admin state and synthetic MACs).
     pub added_device: bool,
+    /// True if a layer of the scenario can change a route: each layer other
+    /// than `link-override` and `ha-active`.
+    pub routing: bool,
+    /// The VRFs and areas of the database guard of the base, of each device,
+    /// with an LSA that differs.
+    pub ospf_differs: Arc<OspfDiffers>,
 }
 
 /// The tables of one VRF of the base with a guard.
@@ -181,26 +197,30 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
     found
 }
 
-/// The end of the RIB guard of a VRF, with the computed table `computed`
-/// and the collected route of each prefix in `routes`. A snapshot pass
+/// The end of the RIB guard of a VRF, with the computed table `computed`,
+/// the collected route of each prefix in `routes` and the distances and
+/// metrics of both tables in `sides`. A snapshot pass
 /// marks the collected table `t` with the guard rows and adds the rows to
 /// `rows`. A base pass also adds the tables and the collected routes of the
 /// VRF to `tables`. A scenario pass marks `t` with the rows of the base.
 /// It then replaces `t` with the table of [`forward`], or of [`fallback`]
 /// for a VRF with no tables in the base, if that table differs from `t` in
 /// a route or in a guard result.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     pass: &Pass,
     vrf: &str,
     t: &mut Fib,
     routes: &BTreeMap<Prefix, CollectedRoute>,
     computed: Fib,
+    sides: &rsim_guard::Sides,
+    ospf: &crate::ospf::routes::OspfRoutes,
     rows: &mut Vec<Row>,
     tables: &mut Vec<(String, BaseVrf)>,
 ) {
     match pass {
         Pass::Snapshot | Pass::Base => {
-            let r = rsim_guard::compare(vrf, &computed, t, routes);
+            let r = rsim_guard::compare_with(vrf, &computed, t, routes, sides);
             rsim_guard::mark(t, &r);
             if matches!(pass, Pass::Base) {
                 tables.push((
@@ -219,7 +239,8 @@ pub(crate) fn finish(
             let new = match s.base.get(vrf) {
                 Some(b) => {
                     rsim_guard::mark(t, &b.rows);
-                    forward(t, b, &computed, &s.down, &s.spans)
+                    let doubt = ospf.in_areas(&s.ospf_differs, vrf);
+                    forward(t, b, &computed, &s.down, &s.spans, s.routing, &doubt)
                 }
                 None => fallback(t, &s.down, &s.spans),
             };
@@ -282,7 +303,9 @@ fn kept(
 ///   with the reason [`NOT_RECOMPUTED`].
 /// - A seeded route other than a BGP route stays.
 /// - A prefix whose computed route is the same and known in the base and in
-///   the scenario keeps its collected route.
+///   the scenario keeps its collected route. When `routing` is true, the
+///   guard of the base must also match for the prefix, else its route is
+///   unknown with the reason [`GUARD_MISMATCH`].
 /// - A prefix with no route in the base that the scenario computes gets the
 ///   computed route of the scenario.
 /// - A prefix whose computed route changes takes the computed route of the
@@ -303,8 +326,11 @@ pub fn forward(
     computed: &Fib,
     down: &BTreeSet<String>,
     spans: &[SourceSpan],
+    routing: bool,
+    doubt: &BTreeSet<Prefix>,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
+    const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
     let rows: BTreeMap<Prefix, Category> =
         base.rows.iter().map(|r| (r.prefix, r.category)).collect();
     let mine: BTreeMap<Prefix, Route> = t.entries().into_iter().collect();
@@ -318,6 +344,34 @@ pub fn forward(
         .collect();
     let view = |r: Option<&Route>| r.map(View::of);
     let known = |r: Option<&Route>| r.is_none_or(|r| View::of(r).unknown.is_none());
+    // True if the guard of the base matches for the prefix, or if the
+    // collected table has an entry of the lowering with no collected route
+    // and the base computes no route of the prefix.
+    let matches = |p: Prefix| {
+        let b = was.get(&p);
+        if b.is_none() && !base.routes.contains_key(&p) {
+            return true;
+        }
+        let collected_base = base.collected.get(&p);
+        let same = || view(collected_base.as_ref()) == view(b) && known(b);
+        match rows.get(&p) {
+            Some(Category::Match) => true,
+            Some(Category::Seeded) => {
+                collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
+            }
+            Some(_) => false,
+            None => same(),
+        }
+    };
+    // The computed route of the scenario for a prefix that takes it: unknown
+    // for an OSPF route of `doubt`.
+    let taken = |p: Prefix, r: &Route| {
+        if r.kind == OSPF && doubt.contains(&p) {
+            unknown(r, OSPF_DATABASE_DIFFERS, spans)
+        } else {
+            with_layers(r, spans)
+        }
+    };
     let mut out = Fib::new();
     for p in prefixes {
         let col = mine.get(&p);
@@ -333,23 +387,16 @@ pub fn forward(
                 Some((unknown(c, NOT_RECOMPUTED, spans), flag))
             }
             (Some(Class::Seeded), Some(c)) if c.kind != BGP => Some(kept(c, flag, down, spans)),
-            _ if view(b) == view(s) && known(b) => col.map(|c| kept(c, flag, down, spans)),
+            _ if view(b) == view(s) && known(b) && (!routing || matches(p)) => {
+                col.map(|c| kept(c, flag, down, spans))
+            }
             _ if b.is_none() && base.collected.get(&p).is_none() && col.is_none() => {
-                s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
+                s.map(|r| (taken(p, r), RibGuardFlag::NotChecked))
             }
             _ => {
                 let collected_base = base.collected.get(&p);
-                let same = || view(collected_base.as_ref()) == view(b) && known(b);
-                let matches = match rows.get(&p) {
-                    Some(Category::Match) => true,
-                    Some(Category::Seeded) => {
-                        collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
-                    }
-                    Some(_) => false,
-                    None => same(),
-                };
-                if matches {
-                    s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
+                if matches(p) {
+                    s.map(|r| (taken(p, r), RibGuardFlag::NotChecked))
                 } else {
                     let from = col.or(b).or(s).or(collected_base.as_ref());
                     from.map(|r| {
