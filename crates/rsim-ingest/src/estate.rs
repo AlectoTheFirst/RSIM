@@ -1654,6 +1654,12 @@ fn assemble_layers(
         }
     }
     at.set(None);
+    let routing = layers.iter().any(|l| {
+        !matches!(
+            l,
+            Layer::State(StateOp::LinkOverride { .. } | StateOp::HaActive { .. })
+        )
+    });
     plan.devices = topo
         .vendors
         .keys()
@@ -1667,6 +1673,7 @@ fn assemble_layers(
                     spans: spans.clone(),
                     stp: crate::scenario::StpChange::default(),
                     added_device: plan.added_devices.contains(d),
+                    routing,
                 },
             )
         })

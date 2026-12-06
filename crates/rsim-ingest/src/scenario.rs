@@ -120,6 +120,9 @@ pub struct DeviceScenario {
     /// True if this device was added by an `add-device` layer (so it has no
     /// collected state and uses configured admin state and synthetic MACs).
     pub added_device: bool,
+    /// True if a layer of the scenario can change a route: each layer other
+    /// than `link-override` and `ha-active`.
+    pub routing: bool,
 }
 
 /// The tables of one VRF of the base with a guard.
@@ -219,7 +222,7 @@ pub(crate) fn finish(
             let new = match s.base.get(vrf) {
                 Some(b) => {
                     rsim_guard::mark(t, &b.rows);
-                    forward(t, b, &computed, &s.down, &s.spans)
+                    forward(t, b, &computed, &s.down, &s.spans, s.routing)
                 }
                 None => fallback(t, &s.down, &s.spans),
             };
@@ -282,7 +285,9 @@ fn kept(
 ///   with the reason [`NOT_RECOMPUTED`].
 /// - A seeded route other than a BGP route stays.
 /// - A prefix whose computed route is the same and known in the base and in
-///   the scenario keeps its collected route.
+///   the scenario keeps its collected route. When `routing` is true, the
+///   guard of the base must also match for the prefix, else its route is
+///   unknown with the reason [`GUARD_MISMATCH`].
 /// - A prefix with no route in the base that the scenario computes gets the
 ///   computed route of the scenario.
 /// - A prefix whose computed route changes takes the computed route of the
@@ -303,6 +308,7 @@ pub fn forward(
     computed: &Fib,
     down: &BTreeSet<String>,
     spans: &[SourceSpan],
+    routing: bool,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
     let rows: BTreeMap<Prefix, Category> =
@@ -318,6 +324,20 @@ pub fn forward(
         .collect();
     let view = |r: Option<&Route>| r.map(View::of);
     let known = |r: Option<&Route>| r.is_none_or(|r| View::of(r).unknown.is_none());
+    // True if the guard of the base matches for the prefix.
+    let matches = |p: Prefix| {
+        let b = was.get(&p);
+        let collected_base = base.collected.get(&p);
+        let same = || view(collected_base.as_ref()) == view(b) && known(b);
+        match rows.get(&p) {
+            Some(Category::Match) => true,
+            Some(Category::Seeded) => {
+                collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
+            }
+            Some(_) => false,
+            None => same(),
+        }
+    };
     let mut out = Fib::new();
     for p in prefixes {
         let col = mine.get(&p);
@@ -333,22 +353,15 @@ pub fn forward(
                 Some((unknown(c, NOT_RECOMPUTED, spans), flag))
             }
             (Some(Class::Seeded), Some(c)) if c.kind != BGP => Some(kept(c, flag, down, spans)),
-            _ if view(b) == view(s) && known(b) => col.map(|c| kept(c, flag, down, spans)),
+            _ if view(b) == view(s) && known(b) && (!routing || matches(p)) => {
+                col.map(|c| kept(c, flag, down, spans))
+            }
             _ if b.is_none() && base.collected.get(&p).is_none() && col.is_none() => {
                 s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
             }
             _ => {
                 let collected_base = base.collected.get(&p);
-                let same = || view(collected_base.as_ref()) == view(b) && known(b);
-                let matches = match rows.get(&p) {
-                    Some(Category::Match) => true,
-                    Some(Category::Seeded) => {
-                        collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
-                    }
-                    Some(_) => false,
-                    None => same(),
-                };
-                if matches {
+                if matches(p) {
                     s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
                 } else {
                     let from = col.or(b).or(s).or(collected_base.as_ref());

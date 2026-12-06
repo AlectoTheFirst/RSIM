@@ -53,6 +53,17 @@ fn run(
     was: &[(&str, Route)],
     now: &[(&str, Route)],
 ) -> Fib {
+    run_with(col, routes, was, now, true)
+}
+
+/// [`run`] with the flag `routing` of the scenario.
+fn run_with(
+    col: &[(&str, Route)],
+    routes: &[(&str, CollectedRoute)],
+    was: &[(&str, Route)],
+    now: &[(&str, Route)],
+    routing: bool,
+) -> Fib {
     let routes: BTreeMap<Prefix, CollectedRoute> =
         routes.iter().map(|(x, c)| (p(x), c.clone())).collect();
     let mut collected = fib(col);
@@ -66,7 +77,7 @@ fn run(
         routes,
     };
     let down = BTreeSet::from(["eth1".to_string()]);
-    forward(&collected, &base, &fib(now), &down, &layers())
+    forward(&collected, &base, &fib(now), &down, &layers(), routing)
 }
 
 fn files(r: &Route) -> Vec<String> {
@@ -136,6 +147,44 @@ fn a_changed_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
         t.guard(&p("192.0.2.0/24")),
         Some(RibGuardFlag::DiffersFromCollected)
     );
+}
+
+#[test]
+fn an_unchanged_prefix_whose_base_differs_from_the_collected_route_is_unknown() {
+    let args = (
+        [(
+            "192.0.2.0/24",
+            via(OSPF, "eth3", "198.51.100.3", "collected"),
+        )],
+        [("192.0.2.0/24", class("ospf", Class::Compared))],
+        [("192.0.2.0/24", via(OSPF, "eth2", "198.51.100.2", "base"))],
+        [(
+            "192.0.2.0/24",
+            via(OSPF, "eth2", "198.51.100.2", "scenario"),
+        )],
+    );
+    let t = run(&args.0, &args.1, &args.2, &args.3);
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty());
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
+    let t = run_with(&args.0, &args.1, &args.2, &args.3, false);
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(r.next_hops(), [hop("eth3", "198.51.100.3")]);
+}
+
+#[test]
+fn a_collected_route_that_the_base_and_the_scenario_do_not_compute_is_unknown() {
+    let t = run(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth3", "198.51.100.3", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[],
+        &[],
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
 }
 
 #[test]
