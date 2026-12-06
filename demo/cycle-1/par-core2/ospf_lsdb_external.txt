@@ -29,7 +29,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -44,7 +44,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -59,7 +59,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -74,7 +74,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -89,7 +89,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -104,7 +104,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -119,7 +119,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -134,7 +134,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -149,7 +149,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -164,7 +164,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -179,7 +179,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -194,7 +194,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -209,7 +209,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -224,7 +224,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -239,7 +239,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -254,7 +254,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -269,7 +269,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -284,7 +284,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -299,7 +299,7 @@
   Network Mask: /29
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -314,7 +314,7 @@
   Network Mask: /29
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -329,7 +329,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -344,7 +344,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -359,7 +359,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -374,7 +374,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -389,7 +389,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -404,7 +404,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -419,7 +419,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -434,7 +434,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -449,7 +449,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -464,7 +464,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -479,7 +479,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -494,7 +494,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -509,7 +509,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -524,7 +524,7 @@
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -539,7 +539,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -554,7 +554,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -569,7 +569,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -584,7 +584,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -599,7 +599,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -614,7 +614,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -629,7 +629,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -644,7 +644,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -659,7 +659,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -674,7 +674,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -689,7 +689,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -704,7 +704,7 @@
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -719,7 +719,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -734,7 +734,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -749,7 +749,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
@@ -764,7 +764,7 @@
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
-        Metric: 20
+        Metric: 1
         Forward Address: 0.0.0.0
         External Route Tag: 0
 
