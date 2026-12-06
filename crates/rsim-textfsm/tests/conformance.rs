@@ -285,6 +285,11 @@ fn the_index_selects_the_template_of_each_command_of_hst() {
             "show ip bgp summary",
             "cisco_ios_show_ip_bgp_summary.textfsm",
         ),
+        (
+            "cisco_nxos",
+            "show spanning-tree",
+            "cisco_nxos_show_spanning-tree.textfsm",
+        ),
     ];
     for (platform, command, want) in commands {
         let found = library.find(platform, command).map(|(name, _)| name);

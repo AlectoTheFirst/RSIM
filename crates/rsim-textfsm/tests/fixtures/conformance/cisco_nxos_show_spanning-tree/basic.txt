@@ -1,0 +1,36 @@
+
+VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.5301
+             This bridge is the root
+             Hello Time  2  sec  Max Age 20 sec  Forward Delay 15 sec
+
+  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)
+             Address     0000.5e00.5301
+             Hello Time  2  sec  Max Age 20 sec  Forward Delay 15 sec
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 1         128.4096 (vPC) Edge P2p
+Po100            Root FWD 1         128.4195 (vPC peer-link) Network P2p
+Eth1/45          Desg FWD 2         128.177  Edge P2p
+
+VLAN0020
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32788
+             Address     0000.5e00.5302
+             Cost        2
+             Port        177 (Ethernet1/45)
+             Hello Time  2  sec  Max Age 20 sec  Forward Delay 15 sec
+
+  Bridge ID  Priority    32788  (priority 32768 sys-id-ext 20)
+             Address     0000.5e00.5301
+             Hello Time  2  sec  Max Age 20 sec  Forward Delay 15 sec
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Eth1/45          Root FWD 2         128.177  P2p
+Eth1/46          Altn BLK 2         128.178  P2p
+Eth1/47          Desg LRN 2         128.179  P2p
+Eth1/48          Desg BKN*2         128.180  P2p *PVID_Inc

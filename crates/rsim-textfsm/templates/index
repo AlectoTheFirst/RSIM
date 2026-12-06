@@ -5,8 +5,9 @@
 # The first rows are the route tables and the access lists, whose
 # templates differ from ntc-templates (see the comment at the top of each),
 # `show vrrp` of IOS, which ntc-templates does not index and whose answer has
-# the form of `show vrrp all`, and `show vrrp` of IOS-XR, whose template is
-# not from ntc-templates. Their patterns end in `$` or come before the
+# the form of `show vrrp all`, `show vrrp` of IOS-XR, whose template is not
+# from ntc-templates, and NX-OS `show spanning-tree`, which ntc-templates does
+# not have. Their patterns end in `$` or come before the
 # ntc-templates rows, so that they win over a row of the same command
 # prefix. The other rows are the ntc-templates rows, in the order of the
 # ntc-templates index.
@@ -15,6 +16,7 @@
 #
 Template, Hostname, Platform, Command
 
+cisco_nxos_show_spanning-tree.textfsm, .*, cisco_nxos, sh[[ow]] sp[[anning-tree]]$
 cisco_ios_show_ip_access-lists.textfsm, .*, cisco_ios, sh[[ow]] ip acce[[ss-lists]]
 cisco_ios_show_ip_route.textfsm, .*, cisco_ios, sh[[ow]] ip ro[[ute]] vrf \*$
 cisco_ios_show_ip_route.textfsm, .*, cisco_ios, sh[[ow]] ip ro[[ute]]$
