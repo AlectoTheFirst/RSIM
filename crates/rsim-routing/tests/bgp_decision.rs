@@ -183,17 +183,17 @@ fn the_lower_med_wins_within_the_same_neighbour_as_only() {
 }
 
 #[test]
-fn the_med_of_2_member_ases_compares_only_with_med_confed() {
+fn the_med_of_confederation_paths_compares_with_med_confed_on_cisco_and_always_on_frr() {
     let confed = |addr: &str, member: u32, med: u32| {
         let mut p = path(SessionKind::ConfedEbgp, addr, &[]);
         p.as_path = rsim_routing::bgp::AsPath::default().prepend_confed(Asn(member));
         p.med = Some(med);
         p
     };
-    let step = |a: BgpPath, b: BgpPath, options: &BgpOptions| match best_of(
-        &[a, b],
+    let step = |a: &BgpPath, b: &BgpPath, options: &BgpOptions, platform| match best_of(
+        &[a.clone(), b.clone()],
         options,
-        Platform::Iosxe,
+        platform,
     ) {
         Decision::Best { best, step, .. } => (best, step),
         d => panic!("{d:?}"),
@@ -205,16 +205,21 @@ fn the_med_of_2_member_ases_compares_only_with_med_confed() {
     };
     let a = confed("192.0.2.2", 65001, 50);
     let b = confed("192.0.2.1", 65002, 10);
-    assert_ne!(
-        step(a.clone(), b.clone(), &plain).1,
-        Some(DecisionStep::Med)
-    );
-    assert_eq!(
-        step(a.clone(), b, &med_confed),
-        (1, Some(DecisionStep::Med))
-    );
     let c = confed("192.0.2.1", 65001, 10);
-    assert_eq!(step(a, c, &plain), (1, Some(DecisionStep::Med)));
+    for x in [&b, &c] {
+        assert_ne!(
+            step(&a, x, &plain, Platform::Iosxe).1,
+            Some(DecisionStep::Med)
+        );
+        assert_eq!(
+            step(&a, x, &med_confed, Platform::Iosxe),
+            (1, Some(DecisionStep::Med))
+        );
+        assert_eq!(
+            step(&a, x, &plain, Platform::FrrTraditional),
+            (1, Some(DecisionStep::Med))
+        );
+    }
 }
 
 #[test]

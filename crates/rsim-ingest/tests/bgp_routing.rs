@@ -339,21 +339,26 @@ fn n1_tables(empty: &[&str]) -> BTreeMap<String, BTreeMap<String, Section>> {
     )])
 }
 
-#[test]
-fn a_session_whose_collected_state_is_not_established_sends_no_route() {
+/// The session section of x2 with the session to x1 in the state Idle.
+fn x2_idle() -> BTreeMap<String, BTreeMap<String, Section>> {
     let summary = "\
 BGP router identifier 192.0.2.2, local AS number 64502
 
 Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
 192.0.2.1         0 64502       0       0        0    0    0 never    Idle
 ";
-    let sessions = BTreeMap::from([(
+    BTreeMap::from([(
         "x2".to_string(),
         BTreeMap::from([(
             rsim_ingest::bgp::SESSIONS.to_string(),
             Section::Fresh(summary.as_bytes().to_vec(), "x2/bgp_sessions".into()),
         )]),
-    )]);
+    )])
+}
+
+#[test]
+fn a_session_whose_collected_state_is_not_established_sends_no_route() {
+    let sessions = x2_idle();
     let up = assemble(inputs());
     assert_eq!(row(&up, "n1", "192.0.2.64/27").0, Category::Match);
     let e = assemble_with(inputs(), &sessions);
@@ -1062,6 +1067,35 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
             .any(|t| t.contains("options not lowered: rsim test-line 1")),
         "{steps:#?}"
     );
+}
+
+#[test]
+fn a_collected_down_session_of_a_device_with_a_source_layer_is_a_gap() {
+    let layer = Layer::Source(SourcePatch::MergeSnippet {
+        device: "x1".into(),
+        section: "config".into(),
+        text: "hostname x1\n".into(),
+    });
+    let e = assemble_scenario(inputs(), &x2_idle(), &BTreeMap::new(), &[layer])
+        .expect("the scenario builds");
+    let b = e.bgp_routing.as_ref().unwrap();
+    let shut = |d: &str, n: &str| {
+        b.input
+            .processes
+            .iter()
+            .find(|p| p.device == d)
+            .unwrap()
+            .neighbors[&n.parse::<IpAddr>().unwrap()]
+            .shutdown
+    };
+    assert!(!shut("x1", "192.0.2.2") && !shut("x2", "192.0.2.1"));
+    let gaps = gaps(&e);
+    for g in [
+        "x1: bgp gap: neighbor 192.0.2.2: the collected session state is Idle, and a source layer changes the config on x1",
+        "x2: bgp gap: neighbor 192.0.2.1: the collected session state is Idle, and a source layer changes the config on x2",
+    ] {
+        assert!(gaps.iter().any(|x| x == g), "{gaps:#?}");
+    }
 }
 
 /// The scenario with `text` merged into the config of x1.

@@ -22,6 +22,13 @@
 //!   Cisco platforms, the result of an undefined neighbour policy and the
 //!   maximum paths of the Cisco platforms come from HST `simul/platforms.py`
 //!   and `simul/bestpath.py`.
+//! - The MED rule of the paths with only confederation segments: the
+//!   IOS and IOS-XE BGP command reference of `bgp bestpath med confed`
+//!   states that with no such line the MED of the paths from confederation
+//!   peers is not compared. The IOS-XR and NX-OS command references give
+//!   the line as the one that turns the compare on. FRR `bgpd/bgp_route.c`
+//!   `bgp_path_info_cmp` compares the MED of 2 paths with no AS outside the
+//!   confederation segments (`internal_as_route`).
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -69,6 +76,18 @@ pub struct RedistributeDefaults {
     /// True if a redistribution of BGP into an IGP offers the iBGP routes
     /// with no `bgp redistribute-internal`.
     pub ibgp_into_igp: bool,
+}
+
+/// The MED step of 2 paths with only confederation segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfedMed {
+    /// The paths are paths of the local AS, and their MED compares with
+    /// each path of the local AS. `bgp bestpath med confed` changes
+    /// nothing.
+    Local,
+    /// The MED of such a path compares with no other path. With `bgp
+    /// bestpath med confed`, the MED compares among such paths.
+    Knob,
 }
 
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
@@ -119,6 +138,7 @@ pub struct BgpProfile {
     pub undefined_policy: UndefinedPolicy,
     pub match_reads: MatchReads,
     pub redistribute: RedistributeDefaults,
+    pub confed_med: ConfedMed,
 }
 
 impl BgpProfile {
@@ -146,6 +166,7 @@ impl BgpProfile {
                 excludes_default: Some(true),
                 ibgp_into_igp: false,
             },
+            confed_med: ConfedMed::Knob,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
@@ -193,6 +214,7 @@ impl BgpProfile {
                         excludes_default: None,
                         ibgp_into_igp: true,
                     },
+                    confed_med: ConfedMed::Local,
                     ..base
                 }
             }

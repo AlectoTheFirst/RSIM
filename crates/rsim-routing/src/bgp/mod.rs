@@ -31,7 +31,7 @@ pub use converge::{
     compute_on, install_candidates, overlay_candidates,
 };
 pub use decision::{
-    Decision, DecisionStage, DecisionStep, ORDER_WINNERS_LIMIT, decide, order_winners,
+    Decision, DecisionStage, DecisionStep, ORDER_WINNERS_LIMIT, decide, med_group, order_winners,
 };
 pub use leak::{evpn_export, evpn_import, vrf_leak};
 pub use lists::{
@@ -48,7 +48,9 @@ pub use process::{
     Aggregate, BgpOptions, BgpProcess, LocalAs, Neighbor, Network, NextHopSelf, OspfRouteType,
     PolicySet, RedistSource, Redistribution, VrfTargets,
 };
-pub use profile::{BgpProfile, DECISION_ORDER, MatchReads, RedistributeDefaults, UndefinedPolicy};
+pub use profile::{
+    BgpProfile, ConfedMed, DECISION_ORDER, MatchReads, RedistributeDefaults, UndefinedPolicy,
+};
 pub use propagate::{
     BestPath, BgpInput, IgpView, InputError, Observed, OriginateInput, OriginateStage, Resolution,
     Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
@@ -302,8 +304,7 @@ pub enum NeighbourAs {
     /// The path has no AS. The path comes from the local AS.
     Local,
     /// The path has only confederation segments, and the first is an
-    /// AS_CONFED_SEQUENCE: its first AS, the member AS of the neighbour, as
-    /// in FRR `aspath_cmp_left_confed`.
+    /// AS_CONFED_SEQUENCE: its first AS, the member AS of the neighbour.
     Confed(Asn),
     /// The first AS of the first AS_SEQUENCE after the confederation
     /// segments.

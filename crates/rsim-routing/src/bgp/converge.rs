@@ -936,9 +936,9 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
         let Some(profile) = p.profile() else {
             return Err(format!("{at}: no bgp profile"));
         };
-        let first = held[0].1.as_path.neighbour_as();
-        let one_as = first != NeighbourAs::Set
-            && held.iter().all(|(_, x)| x.as_path.neighbour_as() == first);
+        let group = |x: &BgpPath| super::decision::med_group(&profile, p.options.med_confed, x);
+        let first = group(held[0].1);
+        let one_as = first != NeighbourAs::Set && held.iter().all(|(_, x)| group(x) == first);
         let hop = |x: &BgpPath| x.next_hop.map_or("none".to_string(), |h| h.to_string());
         for i in 0..held.len() {
             for j in i + 1..held.len() {
@@ -1107,6 +1107,9 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
     if p.options.always_compare_med {
         return true;
     }
+    let Some(profile) = p.profile() else {
+        return false;
+    };
     let mut first_as: Option<NeighbourAs> = None;
     let mut one_as = true;
     let mut first_med: Option<Option<u32>> = None;
@@ -1115,7 +1118,7 @@ fn var_order_transitive(p: &BgpProcess, all: &[(Option<usize>, Cand)]) -> bool {
         let Ok(path) = &c.offer else {
             return false;
         };
-        let nas = path.as_path.neighbour_as();
+        let nas = super::decision::med_group(&profile, p.options.med_confed, path);
         if nas == NeighbourAs::Set {
             one_as = false;
         } else {

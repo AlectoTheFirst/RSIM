@@ -22,7 +22,10 @@
 //!   the confederation segments are removed and the confederation ID, or else
 //!   the AS of the sender, is prepended. A `local-as` prepends the local AS,
 //!   and the AS of the sender after it unless `replace-as` is set. The next
-//!   hop becomes the local address of the session.
+//!   hop becomes the local address of the session, except for a local EVPN
+//!   IP prefix path, which keeps its tunnel end, and for a next hop that the
+//!   export policy sets or keeps with `unchanged`. A path with no next hop
+//!   gets the local address.
 //! - To a confederation eBGP peer, the member AS of the sender is prepended
 //!   in an AS_CONFED_SEQUENCE (RFC 5065). The next hop becomes the local
 //!   address of the session for a local path, a path with no next hop, and
@@ -236,7 +239,8 @@ pub fn export(
                 Some(l) if l.replace_as => path.prepend(&[l.asn]),
                 Some(l) => path.prepend(&[l.asn, own]),
             };
-            if !effects.next_hop_set && !(local && key.family == Family::EvpnIpPrefix) {
+            let keep = effects.next_hop_set || (local && key.family == Family::EvpnIpPrefix);
+            if !keep || q.next_hop.is_none() {
                 q.next_hop = Some(local_address);
             }
         }
