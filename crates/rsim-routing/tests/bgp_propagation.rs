@@ -15,7 +15,7 @@ use rsim_routing::bgp::{
     RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind, SessionStage, SetAction,
     compute, export, install_candidates, receive,
 };
-use rsim_routing::bgp::{BaseBgp, RemovePrivateAs, compute_on};
+use rsim_routing::bgp::{AsPathLine, AsPathList, BaseBgp, RemovePrivateAs, compute_on};
 use rsim_routing::bgp::{ConvergenceKind, Method, Note, Observed, RouteAt, RoutingStage};
 
 const P: &str = "203.0.113.0/24";
@@ -1311,8 +1311,12 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
         sent_path(&xr, &[65010, 65002]),
         Err(Reason::VendorRuleNotKnown)
     );
-    // An export policy that prepends a private AS: NX-OS and IOS-XR remove
-    // before the policy, FRR after it, and the order of IOS-XE is not known.
+    let xe = lab_of(Platform::Iosxe, false);
+    assert_eq!(sent_path(&xe, &[65010, 65011]), seq(&[65001]));
+    assert_eq!(sent_path(&xe, &[65010, 64500]), seq(&[65001, 65010, 64500]));
+    assert_eq!(sent_path(&xe, &[65010, 65002]), seq(&[65001, 65010, 65002]));
+    // An export policy that prepends a private AS: NX-OS, IOS-XR and IOS-XE
+    // remove before the policy, and FRR after it.
     let nxos = lab_of(Platform::Nxos, true);
     assert_eq!(sent_path(&nxos, &[65010]), seq(&[65001, 65020]));
     let frr = lab_of(Platform::FrrDatacenter, true);
@@ -1321,7 +1325,56 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
     assert_eq!(sent_path(&xr, &[65010]), seq(&[65001, 65020]));
     assert_eq!(sent_path(&xr, &[64500]), seq(&[65001, 65020, 64500]));
     let xe = lab_of(Platform::Iosxe, true);
-    assert_eq!(sent_path(&xe, &[65010]), Err(Reason::VendorRuleNotKnown));
+    assert_eq!(sent_path(&xe, &[65010]), seq(&[65001, 65020]));
+}
+
+#[test]
+fn an_iosxe_export_policy_that_matches_the_as_path_runs_remove_private_as_in_both_orders() {
+    use rsim_routing::bgp::Reason;
+    let lab_of = |platform: Platform| {
+        let mut lab = Lab::default();
+        lab.router("r1", platform, 65001, "10.255.0.1");
+        lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+        lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+        let p = lab.proc("r1");
+        p.policy.as_path_lists.insert(
+            "PRIVATE".to_string(),
+            AsPathList::new(vec![AsPathLine::regex(1, true, "_65010_")]),
+        );
+        let mut c = Clause::new(10, true);
+        c.matches
+            .push(MatchTerm::AsPathList(vec!["PRIVATE".to_string()]));
+        p.policy.policies.insert(
+            "OUT".into(),
+            RoutePolicy {
+                name: "OUT".into(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        lab.neighbor_mut("r1", "10.0.0.2").export_policy = Some("OUT".into());
+        lab.neighbor_mut("r1", "10.0.0.2").remove_private_as = RemovePrivateAs::Plain;
+        lab
+    };
+    let sent = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
+        Offer::Path(p) => Ok(Some(p.as_path)),
+        Offer::None => Ok(None),
+        Offer::Unknown(u) => Err(u.reason),
+    };
+    let xe = lab_of(Platform::Iosxe);
+    // The removal before the match denies the path, and after it permits
+    // the path.
+    assert_eq!(sent(&xe, &[65010, 65011]), Err(Reason::VendorRuleNotKnown));
+    // The removal does not change a path with a public AS, so the 2 orders
+    // agree.
+    assert_eq!(
+        sent(&xe, &[65010, 64500]),
+        Ok(Some(AsPath::sequence(&[65001, 65010, 64500])))
+    );
+    assert_eq!(sent(&xe, &[65011]), Ok(None));
+    // NX-OS removes before the policy.
+    let nxos = lab_of(Platform::Nxos);
+    assert_eq!(sent(&nxos, &[65010, 65011]), Ok(None));
 }
 
 #[test]
@@ -1500,10 +1553,11 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
     let mut mixed = ibgp("10.9.9.9", &[65010, 64500]);
     mixed.local_pref = Some(250);
     mixed.med = Some(40);
-    assert!(matches!(
-        transfer(&lab, &mixed).0,
-        Offer::Unknown(u) if u.reason == rsim_routing::bgp::Reason::VendorRuleNotKnown
-    ));
+    let offer = transfer(&lab, &mixed).0;
+    assert_eq!(
+        sent(&offer).as_path,
+        AsPath::sequence(&[65001, 65010, 64500])
+    );
 
     let mut confed = confederation_pair();
     let mut refl = ibgp("10.9.9.9", &[64500]);

@@ -273,22 +273,34 @@ pub fn export(
     let ran = if out != SessionKind::Ebgp || neighbor.remove_private_as == RemovePrivateAs::Off {
         Ok(policy(&p))
     } else {
+        let both = || match (before(), after()) {
+            (Ok(x), Ok(y)) if x == y => Ok(x),
+            (Err(u), _) | (_, Err(u)) => Err(u),
+            _ => Err(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                format!(
+                    "order of remove-private-as and the export policy of neighbor {} at {}",
+                    neighbor.address, sender.device
+                ),
+            )),
+        };
+        let matches_as_path = || {
+            neighbor
+                .export_policy
+                .as_deref()
+                .is_some_and(|n| super::policy::matches_as_path(&sender.policy, n))
+        };
         match profile.remove_private.before_policy {
+            Some(true)
+                if !profile.remove_private.as_path_match_order_known && matches_as_path() =>
+            {
+                both()
+            }
             Some(true) => before(),
             Some(false) => after(),
             // With no export policy, the 2 orders give the same path.
             None if neighbor.export_policy.is_none() => before(),
-            None => match (before(), after()) {
-                (Ok(x), Ok(y)) if x == y => Ok(x),
-                (Err(u), _) | (_, Err(u)) => Err(u),
-                _ => Err(Unknown::new(
-                    Reason::VendorRuleNotKnown,
-                    format!(
-                        "order of remove-private-as and the export policy of neighbor {} at {}",
-                        neighbor.address, sender.device
-                    ),
-                )),
-            },
+            None => both(),
         }
     };
     let (result, effects) = match ran {
