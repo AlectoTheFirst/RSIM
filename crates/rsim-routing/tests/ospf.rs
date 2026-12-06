@@ -594,6 +594,33 @@ fn a_gap_that_can_give_the_route_of_a_forwarding_address_makes_the_external_rout
     );
 }
 
+#[test]
+fn an_external_route_with_a_forwarding_address_is_unknown_at_an_ios_xr_router() {
+    let mut lsas = single_area();
+    lsas.push(external(
+        "203.0.113.0/26",
+        20,
+        R2,
+        2,
+        Some("198.51.100.130"),
+    ));
+    let d = db(lsas);
+    assert!(
+        route(&run(&d, R1, Platform::Nxos), "203.0.113.0/26")
+            .unknown
+            .is_none()
+    );
+    let c = run(&d, R1, Platform::Iosxr);
+    assert!(
+        route(&c, "203.0.113.0/26")
+            .unknown
+            .as_deref()
+            .is_some_and(|r| r.contains("forwarding address 198.51.100.130")),
+        "{:#?}",
+        c.routes
+    );
+}
+
 /// The database of `single_area` with the external LSAs `externals` and a
 /// gap of the builder of the prefix `gap`.
 fn with_builder_gap(externals: Vec<Lsa>, gap: &str) -> Database {

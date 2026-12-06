@@ -456,6 +456,11 @@ pub struct OspfProfile {
     /// The rule of the forwarding address of an AS-external LSA of a
     /// redistributed route with a gateway.
     pub forwarding_address: ForwardingRule,
+    /// True if a receiver routes an external route through the forwarding
+    /// address of its LSA (RFC 2328 16.4). IOS-XR: false, from "Compare
+    /// OSPF Forwarding Address Behaviour on IOS and IOS-XR" (document
+    /// 213533).
+    pub resolves_forwarding_address: bool,
 }
 
 /// The rule that sets the forwarding address of an AS-external LSA to the
@@ -494,6 +499,7 @@ impl OspfProfile {
             reference_bandwidth_mbps,
             cost_rounds,
             forwarding_address,
+            resolves_forwarding_address: platform != Platform::Iosxr,
         }
     }
 
