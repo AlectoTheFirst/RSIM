@@ -133,7 +133,10 @@ pub const HSRP_ACTIVE: &str = "active";
 /// lower case. Each other word is a state that is not known.
 pub const HSRP_NOT_ACTIVE: &[&str] = &["standby", "speak", "listen", "init"];
 
-/// The VRRP state word of the master in `show vrrp`, in lower case.
+/// The VRRP state word of the master in `show vrrp`, in lower case. The
+/// master installs a route of each virtual address unless the group has
+/// `accept-mode disable` (Cisco IOS-XR command reference, VRRP commands),
+/// so a virtual address of a master is a local route.
 pub const VRRP_MASTER: &str = "master";
 
 /// The VRRP state words of a router that is not the master, in lower case.
