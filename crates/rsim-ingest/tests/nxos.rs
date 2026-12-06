@@ -1756,3 +1756,37 @@ fn the_guard_keeps_no_static_route_note_and_an_unknown_static_route_is_not_compu
         "computed route unknown: static route 198.51.100.128/25 in VRF default, next hop not known"
     );
 }
+
+#[test]
+fn a_pbr_service_policy_makes_the_packets_of_its_interface_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+        "  ip access-group FROM30 in\n",
+        "  ip access-group FROM30 in\n  service-policy type pbr input PBR30\n",
+    );
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(
+            &steps,
+            "Vlan30: options not lowered: service-policy type pbr input PBR30"
+        ),
+        "{steps:#?}"
+    );
+}

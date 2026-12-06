@@ -7,7 +7,7 @@ use crate::coverage::{Entry, Reach, State, Table};
 use crate::route_tables::{RouteTables, VRF, lines, words};
 use crate::stanza::Document;
 use Reach::{Node, Subtree};
-use State::{Handled, Irrelevant};
+use State::{Handled, Irrelevant, Unhandled};
 
 const fn e(path: &'static str, state: State, reach: Reach) -> Entry {
     Entry { path, state, reach }
@@ -174,7 +174,12 @@ const FORWARDING: &[Entry] = &[
     e("interface */no ip unreachables", Irrelevant, Subtree),
     e("interface */no ip proxy-arp", Irrelevant, Subtree),
     e("interface */no snmp trap link-status", Irrelevant, Subtree),
-    e("interface */ipv6 ..", Irrelevant, Subtree),
+    e("interface */ipv6 enable", Handled, Subtree),
+    e("interface */ipv6 nd ..", Irrelevant, Subtree),
+    e("interface */ipv6 redirects", Irrelevant, Subtree),
+    e("interface */no ipv6 redirects", Irrelevant, Subtree),
+    e("interface */ipv6 unreachables", Irrelevant, Subtree),
+    e("interface */no ipv6 unreachables", Irrelevant, Subtree),
     e("vrf definition *", Handled, Node),
     e("vrf definition */description ..", Irrelevant, Subtree),
     e("vrf definition */address-family ipv4", Handled, Node),
@@ -201,6 +206,10 @@ const FORWARDING: &[Entry] = &[
     e("vlan *", Handled, Node),
     e("vlan */name ..", Handled, Subtree),
     e("ipv6 ..", Irrelevant, Subtree),
+    e("ipv6 unicast-routing", Unhandled, Subtree),
+    e("ipv6 multicast-routing ..", Unhandled, Subtree),
+    e("ipv6 route ..", Unhandled, Subtree),
+    e("ipv6 nat ..", Unhandled, Subtree),
 ];
 
 /// The classification table, with the mask of the secrets. The routing

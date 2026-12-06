@@ -78,7 +78,7 @@ fn as_str(v: &[(String, u32, u32)]) -> Vec<(&str, u32, u32)> {
 
 #[test]
 fn the_coverage_shares_of_the_fixtures() {
-    for (config, handled, irrelevant, unhandled) in [(ROUTER, 150, 123, 27), (SWITCH, 49, 57, 4)] {
+    for (config, handled, irrelevant, unhandled) in [(ROUTER, 151, 121, 28), (SWITCH, 49, 57, 4)] {
         let doc = iosxe::read_text(config);
         let cov = classify(
             &doc,
@@ -114,6 +114,7 @@ fn the_coverage_lists_the_unhandled_lines() {
         ("interface */tunnel source GigabitEthernet0/0/0", 1, 1),
         ("interface */zone-member security INSIDE", 1, 1),
         ("interface */zone-member security OUTSIDE", 1, 1),
+        ("ipv6 route ..", 1, 1),
         ("zone security INSIDE", 1, 1),
         ("zone security OUTSIDE", 1, 1),
     ];
@@ -231,7 +232,8 @@ fn the_states_of_key_stanzas() {
         (&[i, "vrrp 10 address-family ipv4"], Unhandled, Unhandled),
         (&[i, "description x"], Handled, Handled),
         (&[i, "speed 1000"], Irrelevant, Irrelevant),
-        (&[i, "ipv6 enable"], Irrelevant, Irrelevant),
+        (&[i, "ipv6 enable"], Handled, Handled),
+        (&[i, "ipv6 traffic-filter V6IN in"], Unhandled, Unhandled),
         (&[i, "ipv6 address 2001:db8::1/64"], Handled, Handled),
         (&[i, "ip ospf cost 10"], Handled, Handled),
         (&[i, "ip ospf hello-interval 5"], Irrelevant, Unhandled),
@@ -365,7 +367,7 @@ fn the_states_of_key_stanzas() {
             Unhandled,
         ),
         (&["mpls label protocol ldp"], Unhandled, Unhandled),
-        (&["ipv6 route ::/0 2001:db8:3::1"], Irrelevant, Irrelevant),
+        (&["ipv6 route ::/0 2001:db8:3::1"], Unhandled, Unhandled),
     ] {
         assert_eq!(with.state(path), rib, "{path:?} with a route table");
         assert_eq!(without.state(path), no_rib, "{path:?} without one");
