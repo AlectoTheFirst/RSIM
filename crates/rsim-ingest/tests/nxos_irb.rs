@@ -35,6 +35,8 @@ struct Opts {
     /// True if the BGP config of leaf1 sends the LAN of VRF RED as an EVPN
     /// IP prefix route to leaf2.
     evpn: bool,
+    /// The protocol word of the collected route to the far tunnel end.
+    underlay: &'static str,
 }
 
 impl Default for Opts {
@@ -45,6 +47,7 @@ impl Default for Opts {
             l3_svi: true,
             suffix: "",
             evpn: false,
+            underlay: "ospf-1",
         }
     }
 }
@@ -230,7 +233,7 @@ fn collected(n: u8, o: &Opts) -> Collected {
                 1,
                 "default",
                 &format!("{far_vtep}/32"),
-                "ospf-1",
+                o.underlay,
                 Some(peer_link),
                 Some("Ethernet1/49"),
             ),
@@ -517,17 +520,9 @@ fn a_vxlan_next_hop_in_the_vrf_of_the_underlay_is_lowered() {
     assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
 }
 
-/// leaf2 as a device of an add-device layer, with no collected state, a
-/// routed LAN port in VRF RED and the EVPN session to leaf1.
-fn added_leaf2() -> Layer {
-    Layer::Source(SourcePatch::AddDevice {
-        device: "leaf2".into(),
-        vendor: "nxos".into(),
-        text: added_leaf2_config(),
-    })
-}
-
-/// The config of leaf2 of [`added_leaf2`].
+/// The config of leaf2 as a device of an add-device layer, with no
+/// collected state, a routed LAN port in VRF RED and the EVPN session to
+/// leaf1.
 fn added_leaf2_config() -> String {
     format!(
         "hostname leaf2
@@ -567,10 +562,13 @@ ip route 192.0.2.1/32 172.16.0.0
     )
 }
 
-#[test]
-fn a_session_of_an_added_tunnel_end_is_a_gap_of_its_evpn_routes() {
+/// The scenario of leaf1 with leaf2 as an added device with the config
+/// `text`, and a `link-add` of their uplinks. leaf1 has a collected static
+/// route to the tunnel end of leaf2.
+fn added_leaf2_scenario(text: String) -> Estate {
     let o = Opts {
         evpn: true,
+        underlay: "static",
         ..Opts::default()
     };
     let inputs = vec![Input::Nxos {
@@ -581,11 +579,19 @@ fn a_session_of_an_added_tunnel_end_is_a_gap_of_its_evpn_routes() {
         sections: sections(1, &o),
     }];
     let layers = [
-        added_leaf2(),
+        Layer::Source(SourcePatch::AddDevice {
+            device: "leaf2".into(),
+            vendor: "nxos".into(),
+            text,
+        }),
         Layer::parse("link-add leaf1:Ethernet1/49 leaf2:Ethernet1/49").unwrap(),
     ];
-    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
-        .expect("the scenario builds");
+    assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds")
+}
+
+/// The path from the LAN of leaf2 to the LAN of leaf1 in VRF RED.
+fn from_added_leaf2(e: Estate) -> Vec<(VerdictKind, Vec<String>)> {
     let t = e.builder.build().expect("the twin builds");
     let h = Header::request(ip("203.0.113.12"), ip("198.51.100.11"), PROTO_TCP)
         .with_src_port(40000)
@@ -593,19 +599,49 @@ fn a_session_of_an_added_tunnel_end_is_a_gap_of_its_evpn_routes() {
     let q = Query::path(&t, &h)
         .with_ingress("leaf2", "Ethernet1/3")
         .without_reply();
-    let a = Executor::new(&t).run(&q).expect("the query runs");
-    // The base does not have the session, so the route is unknown.
-    let branches = show(&a);
+    show(&Executor::new(&t).run(&q).expect("the query runs"))
+}
+
+#[test]
+fn an_added_tunnel_end_with_a_new_link_takes_the_evpn_routes_and_forwards_over_vxlan() {
+    let branches = from_added_leaf2(added_leaf2_scenario(added_leaf2_config()));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
     assert!(
         has(
-            &branches[0].1,
-            "leaf2/route route 198.51.100.0/24 (bgp) in VRF RED, bgp gap: neighbor 192.0.2.2"
+            steps,
+            "leaf2/route 198.51.100.0/24 (bgp) in VRF RED via 192.0.2.1 on nve1"
         ),
+        "{branches:#?}"
+    );
+    assert_eq!(*verdict, VerdictKind::Deliver, "{branches:#?}");
+}
+
+#[test]
+fn an_added_tunnel_end_whose_filter_drops_bgp_has_no_evpn_route() {
+    let text = added_leaf2_config().replace(
+        "interface Ethernet1/49\n  no switchport\n",
+        "ip access-list NO-BGP\n  10 deny tcp any any eq 179\n  20 deny tcp any eq 179 any\n  30 permit ip any any\ninterface Ethernet1/49\n  no switchport\n  ip access-group NO-BGP in\n",
+    );
+    let e = added_leaf2_scenario(text);
+    let notes = e.notes.get("leaf2").cloned().unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n
+                == "bgp neighbor 192.0.2.1: the filters of the scenario take the session down"),
+        "{notes:#?}"
+    );
+    let branches = from_added_leaf2(e);
+    assert!(
+        !branches
+            .iter()
+            .any(|(_, steps)| has(steps, "via 192.0.2.1 on nve1")),
         "{branches:#?}"
     );
 }
 
-/// The lowering of leaf2 of [`added_leaf2`] in a scenario, with the BGP
+/// The lowering of leaf2 of [`added_leaf2_config`] in a scenario, with the BGP
 /// routes `bgp` of VRF RED.
 fn lowered_added_leaf2(bgp: VrfBgp) -> Twin {
     let text = added_leaf2_config();
