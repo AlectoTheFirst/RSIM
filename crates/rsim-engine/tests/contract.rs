@@ -386,12 +386,118 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
     assert_eq!(branches[0].outcome, Outcome::Unknown);
 }
 
+fn vxlan_packet(arena: &Arc<SetArena>, dst: &str) -> PacketSet {
+    let outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("198.51.100.1"), ip(dst), 10010);
+    let inner = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
+    single(arena, inner).encapsulate(&outer).done
+}
+
+fn tenant_decap(profile: &rsim_functions::VendorProfile) -> VxlanDecap {
+    VxlanDecap {
+        meta: Meta::new("r1/vxlan-decap", "r1", profile),
+        underlay: rsim_core::VrfId::new("default"),
+        local_ends: Some(vec![ip("198.51.100.2")]),
+        vnis: BTreeMap::from([(
+            10010,
+            (
+                rsim_functions::Segment::Vrf(rsim_core::VrfId::new("tenant")),
+                fid("r1/in/vlan10"),
+            ),
+        )]),
+        plain: Some(fid("r1/local")),
+        port: None,
+        unmatched: Unmatched::Drop,
+    }
+}
+
+#[test]
+fn a_vxlan_packet_in_a_tenant_vrf_goes_to_the_local_delivery() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let decap = tenant_decap(&profile);
+    let input = vxlan_packet(&arena, "198.51.100.2");
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("tenant")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/local")));
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/in/vlan10")));
+}
+
+#[test]
+fn a_vxlan_packet_to_another_address_of_the_device_is_not_decapsulated() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let decap = tenant_decap(&profile);
+    let input = vxlan_packet(&arena, "198.51.100.3");
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/local")));
+}
+
+#[test]
+fn the_encapsulation_clears_the_ingress_of_the_tenant() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let encap = rsim_functions::VxlanEncap {
+        meta: Meta::new("r1/vxlan-encap", "r1", &profile),
+        source: ip("198.51.100.2"),
+        peer: rsim_functions::TunnelPeer::Fixed(ip("198.51.100.1")),
+        vnis: BTreeMap::from([(
+            rsim_functions::Segment::Vrf(rsim_core::VrfId::new("tenant")),
+            10010,
+        )]),
+        outer: rsim_functions::OuterFields {
+            udp_port: 4789,
+            src_port: FieldValue::Unknown,
+            dscp: FieldValue::Known(0),
+            ecn: FieldValue::Known(0),
+        },
+        underlay: rsim_core::VrfId::new("default"),
+        next: fid("r1/vxlan/route"),
+    };
+    assert!(encap.clears().contains(&ContextAttr::IngressInterface));
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("tenant")),
+        ingress_interface: Attr::Known(InterfaceId::new("Vlan10")),
+        bridge_domain: Attr::Known(BridgeDomainId::new("r1/vlan10")),
+        ingress_port: Attr::Known(PortId::new("Ethernet1/5")),
+        ..Context::default()
+    };
+    let input = single(&arena, udp("10.0.0.2", 53, "10.0.0.1", 40000).untagged());
+    let branches = encap.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    let c = &branches[0].ctx;
+    assert_eq!(c.ingress_interface, Attr::Unset);
+    assert_eq!(c.bridge_domain, Attr::Unset);
+    assert_eq!(c.ingress_port, Attr::Unset);
+}
+
 #[test]
 fn vxlan_decap_passes_wireguard_packets_to_plain() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let decap = VxlanDecap {
         meta: Meta::new("r1/vxlan-decap", "r1", &profile),
+        underlay: rsim_core::VrfId::new("default"),
+        local_ends: Some(vec![ip("198.51.100.2")]),
         vnis: BTreeMap::new(),
         plain: Some(fid("r1/wg-or-local")),
         port: None,

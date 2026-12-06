@@ -45,6 +45,8 @@ struct Opts {
     leaf2_no_macs: bool,
     /// The bytes of the MAC table section of leaf2, if it has one.
     leaf2_mac_section: Option<&'static str>,
+    /// True if leaf1 has no NVE VNI section.
+    leaf1_no_vnis: bool,
 }
 
 impl Default for Opts {
@@ -60,6 +62,7 @@ impl Default for Opts {
             leaf1_peers: None,
             leaf2_no_macs: false,
             leaf2_mac_section: None,
+            leaf1_no_vnis: false,
         }
     }
 }
@@ -270,6 +273,9 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
     if let (1, Some(raw)) = (n, o.leaf1_peers) {
         m.insert("nve_peers".into(), raw.into());
     }
+    if n == 1 && o.leaf1_no_vnis {
+        m.remove("nve_vnis");
+    }
     if let (2, Some(raw)) = (n, o.leaf2_mac_section) {
         m.insert("mac_table".into(), raw.into());
     }
@@ -446,6 +452,23 @@ fn with_no_peer_section_the_flood_into_the_tunnel_is_unknown() {
     let t = estate(&o).builder.build().expect("the twin builds");
     let a = run(&t, "198.51.100.11", "198.51.100.12");
     assert_eq!(show(&a)[0].0, VerdictKind::Deliver);
+}
+
+#[test]
+fn with_no_vni_section_the_tunnel_end_is_unknown() {
+    let o = Opts {
+        leaf1_no_vnis: true,
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert!(
+        branches
+            .iter()
+            .any(|(v, s)| *v == VerdictKind::Unknown && has(s, "no NVE VNI section")),
+        "{branches:#?}"
+    );
 }
 
 #[test]

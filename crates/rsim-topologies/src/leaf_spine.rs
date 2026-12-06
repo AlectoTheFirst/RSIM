@@ -172,6 +172,8 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
             .collect();
     b.add(VxlanDecap {
         meta: d.meta("vxlan-decap", 60, 62),
+        underlay: VrfId::new(UNDERLAY),
+        local_ends: Some(vec![ip(&vtep(n))]),
         vnis,
         plain: None,
         port: None,

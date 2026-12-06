@@ -216,7 +216,8 @@ pub fn lower(
             .collect()
     };
     let gws = l.gateways(&active, &st, col, &names, super::layer2::vpc_ok(cfg, &st));
-    let tunnel = super::vxlan::plan(cfg, &st, &active, &mut l);
+    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+    let tunnel = super::vxlan::plan(cfg, &st, &active, added, &mut l);
     if let super::vxlan::Plan::Exact(t) = &tunnel {
         l.out.evpn_next_hop = Some(t.routed_source);
     }
@@ -1419,6 +1420,7 @@ impl L<'_> {
                 cands.extend(ospf.candidates(PLATFORM, false, &nh, &interface_of));
                 if let Some(b) = vx.bgp.get(vrf) {
                     cands.extend(b.candidates.iter().cloned());
+                    cands.extend(overlay_candidates(b, vrf, vx.tunnel, &nh));
                 }
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
             } else {
@@ -1764,31 +1766,7 @@ impl L<'_> {
         cands.extend(ospf.candidates(PLATFORM, false, &hop, &interface_of));
         if let Some(b) = &bgp {
             cands.extend(b.candidates.iter().cloned());
-            let tunnel = match vx.tunnel {
-                super::vxlan::Plan::Exact(x) if x.l3.contains_key(vrf) => Ok(x),
-                super::vxlan::Plan::Exact(_) => {
-                    Err("EVPN route in a VRF with no layer 3 VNI".to_string())
-                }
-                _ => Err("EVPN route, tunnel end not lowered".to_string()),
-            };
-            for o in &b.overlay {
-                let route = match &tunnel {
-                    Ok(x) => Route::new(
-                        RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        o.tunnel_ends
-                            .iter()
-                            .map(|e| hop(&x.nve, Some(*e)))
-                            .collect(),
-                        o.spans.clone(),
-                    ),
-                    Err(why) => Route::unknown(
-                        RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
-                        why.clone(),
-                        o.spans.clone(),
-                    ),
-                };
-                cands.push(Candidate::new(o.prefix, o.distance, route));
-            }
+            cands.extend(overlay_candidates(b, vrf, vx.tunnel, &hop));
         }
         // A VRF with no static route of the config takes its collected static
         // routes as inputs.
@@ -1955,4 +1933,41 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         out.add(vrf, p, target, spans);
     }
     out
+}
+
+/// The EVPN routes that a VRF imports, as routes to the NVE interface with
+/// each tunnel end as the gateway. A VRF with no layer 3 VNI and a tunnel end
+/// that is not lowered give unknown routes.
+fn overlay_candidates(
+    b: &crate::bgp_build::VrfBgp,
+    vrf: &str,
+    tunnel: &super::vxlan::Plan,
+    hop: &dyn Fn(&str, Option<IpAddr>) -> RouteNextHop,
+) -> Vec<Candidate> {
+    let tunnel = match tunnel {
+        super::vxlan::Plan::Exact(x) if x.l3.contains_key(vrf) => Ok(x),
+        super::vxlan::Plan::Exact(_) => Err("EVPN route in a VRF with no layer 3 VNI".to_string()),
+        _ => Err("EVPN route, tunnel end not lowered".to_string()),
+    };
+    b.overlay
+        .iter()
+        .map(|o| {
+            let route = match &tunnel {
+                Ok(x) => Route::new(
+                    RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+                    o.tunnel_ends
+                        .iter()
+                        .map(|e| hop(&x.nve, Some(*e)))
+                        .collect(),
+                    o.spans.clone(),
+                ),
+                Err(why) => Route::unknown(
+                    RouteKind::Learned(rsim_functions::RouteProtocol::Bgp),
+                    why.clone(),
+                    o.spans.clone(),
+                ),
+            };
+            Candidate::new(o.prefix, o.distance, route)
+        })
+        .collect()
 }

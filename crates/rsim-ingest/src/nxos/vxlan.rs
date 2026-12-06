@@ -72,8 +72,15 @@ pub(super) enum Plan {
 }
 
 /// The plan of the tunnel end from the config, the collected state and the
-/// active layer 3 interfaces.
-pub(super) fn plan(cfg: &Config, st: &State, active: &[Interface], l: &mut L<'_>) -> Plan {
+/// active layer 3 interfaces. A device of an add-device layer has no
+/// collected state, and its config gives the state of each VNI.
+pub(super) fn plan(
+    cfg: &Config,
+    st: &State,
+    active: &[Interface],
+    added: bool,
+    l: &mut L<'_>,
+) -> Plan {
     let Some(n) = &cfg.nve else {
         return Plan::None;
     };
@@ -219,7 +226,10 @@ pub(super) fn plan(cfg: &Config, st: &State, active: &[Interface], l: &mut L<'_>
         );
     }
     if st.nve_vnis.is_none() {
-        l.note("no NVE VNI section, each member VNI up".into());
+        if !added {
+            return unknown("no NVE VNI section, state of the VNIs not known".into());
+        }
+        l.note("device of an add-device layer, each member VNI up".into());
     }
     let peers = match &st.nve_peers {
         None => Err("no NVE peer section, flood peers not known".to_string()),
@@ -585,6 +595,8 @@ impl L<'_> {
                 let plain = Some(self.id(local));
                 self.add(VxlanDecap {
                     meta,
+                    underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                    local_ends: None,
                     vnis: BTreeMap::new(),
                     plain,
                     port: None,
@@ -632,9 +644,18 @@ impl L<'_> {
             Some(_) => Unmatched::Next(self.id("vxlan-decap-l3")),
             None => Unmatched::Drop,
         };
+        let mut ends = vec![t.source, t.routed_source];
+        ends.extend(t.l2.values().filter_map(|x| match &x.replication {
+            Replication::Multicast(g) => g.parse::<IpAddr>().ok(),
+            _ => None,
+        }));
+        ends.sort();
+        ends.dedup();
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
             meta,
+            underlay: VrfId::new(super::lower::DEFAULT_VRF),
+            local_ends: Some(ends.clone()),
             vnis: first,
             plain: plain.clone(),
             port: Some(PortId::new(&t.nve)),
@@ -644,6 +665,8 @@ impl L<'_> {
             let meta = self.meta("vxlan-decap-l3", spans);
             self.add(VxlanDecap {
                 meta,
+                underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                local_ends: Some(ends),
                 vnis: l3,
                 plain,
                 port: None,
