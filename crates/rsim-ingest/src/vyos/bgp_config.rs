@@ -39,7 +39,9 @@ use rsim_routing::bgp::{
 };
 
 use crate::bgp_build::CollectedBgp;
-use crate::bgp_config::{AfSettings, DeviceBgp, UNICAST, neighbor, no_effect, span, unicast_of};
+use crate::bgp_config::{
+    AfSettings, DeviceBgp, UNICAST, lowered, neighbor, no_effect, span, unicast_of,
+};
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
 use crate::links::BgpPeer;
@@ -1094,10 +1096,6 @@ fn process(
                 af.entry(*f).or_default().fill(s);
             }
         }
-        for s in af.values_mut() {
-            s.send_community.get_or_insert(true);
-            s.send_community_extended.get_or_insert(true);
-        }
         for (text, l, fams) in gaps {
             out.gap(
                 vrf,
@@ -1106,7 +1104,7 @@ fn process(
                 vec![span(file, l)],
             );
         }
-        match neighbor(n, asn, &af, file) {
+        match lowered(&p, n, asn, &af, file) {
             Ok(nb) => {
                 p.neighbors.insert(nb.address, nb);
             }

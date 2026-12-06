@@ -41,8 +41,7 @@ use rsim_routing::bgp::{
 
 use crate::bgp_build::CollectedBgp;
 use crate::bgp_config::{
-    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_words, neighbor, no_effect, span,
-    unicast_words,
+    AfSettings, DeviceBgp, FAMILIES, UNICAST, family_words, lowered, no_effect, span, unicast_words,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
@@ -1262,7 +1261,7 @@ impl Scope<'_, '_> {
             for (text, l) in gaps {
                 out.gap(vrf, &UNICAST, text, vec![span(file, l)]);
             }
-            match neighbor(n, asn, &af, file) {
+            match lowered(&p, n, asn, &af, file) {
                 Ok(nb) => {
                     p.neighbors.insert(nb.address, nb);
                 }

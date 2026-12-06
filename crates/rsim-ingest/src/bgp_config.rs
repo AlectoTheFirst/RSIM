@@ -228,6 +228,31 @@ pub fn neighbor(
     Ok(out)
 }
 
+/// The neighbour `n` of the process `p` as [`neighbor`] lowers it, with the
+/// communities of the profile of `p` for its session kind where the
+/// settings state no `send-community` line.
+pub fn lowered(
+    p: &BgpProcess,
+    n: &Neighbour,
+    asn: u32,
+    af: &BTreeMap<Family, AfSettings>,
+    file: SourceFile<'_>,
+) -> Result<Neighbor, String> {
+    let mut nb = neighbor(n, asn, af, file)?;
+    let Some(profile) = p.profile() else {
+        return Ok(nb);
+    };
+    let (standard, extended) = profile.send_community(p.session_kind(&nb));
+    let a = nb.activated.iter().find_map(|f| af.get(f));
+    if a.is_none_or(|a| a.send_community.is_none()) {
+        nb.send_community = standard;
+    }
+    if a.is_none_or(|a| a.send_community_extended.is_none()) {
+        nb.send_community_extended = extended;
+    }
+    Ok(nb)
+}
+
 /// True if the words of a BGP line of a process, a neighbour or an address
 /// family start with a word of a line with no effect on the routes: the
 /// description, the logging, the timers, the passwords, BFD, graceful

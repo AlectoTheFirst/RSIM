@@ -220,7 +220,8 @@ pub fn network_offer(process: &BgpProcess, n: &Network, route_present: Option<bo
             ));
         }
     }
-    let path = local_path(process, LocalOrigin::Network, &n.spans);
+    let mut path = local_path(process, LocalOrigin::Network, &n.spans);
+    path.med = profile.network_med;
     let Some(name) = &n.policy else {
         return Offer::Path(path);
     };
@@ -1129,11 +1130,7 @@ impl<'n, 'a> Group<'n, 'a> {
             let mut path = s.path.clone();
             path.peer.address = Some(s.neighbor);
             path.peer.kind = p.session_kind(n);
-            if n.graceful_shutdown
-                || path
-                    .communities
-                    .contains(&super::Community::GRACEFUL_SHUTDOWN)
-            {
+            if n.graceful_shutdown {
                 path.local_pref = Some(0);
             }
             Offer::Path(path)

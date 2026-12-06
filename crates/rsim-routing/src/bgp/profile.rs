@@ -29,6 +29,35 @@
 //!   the line as the one that turns the compare on. FRR `bgpd/bgp_route.c`
 //!   `bgp_path_info_cmp` compares the MED of 2 paths with no AS outside the
 //!   confederation segments (`internal_as_route`).
+//! - The communities that a neighbour sends with no `send-community` line:
+//!   the IOS and IOS-XE BGP command reference states that no community is
+//!   sent. The IOS-XR BGP command reference states that the communities go
+//!   to each iBGP peer and to an eBGP peer only with
+//!   `send-community-ebgp` and `send-extended-community-ebgp`. FRR sends
+//!   each community by default (`bgpd/bgp_vty.c`, the user guide "Default:
+//!   enabled"). The NX-OS 10.2(x) configuration guide states that a
+//!   `send-community` line is needed to send the GRACEFUL_SHUTDOWN
+//!   community, and gives no other default.
+//! - The plain `remove-private-as`: FRR `bgpd/bgp_route.c`
+//!   `bgp_peer_remove_private_as` acts when each AS is private and keeps
+//!   the AS of the peer, after the outbound route map. The NX-OS 10.2(x)
+//!   configuration guide states the rule of NX-OS and the removal before
+//!   the outbound route map. The IOS-XR BGP command reference removes each
+//!   private AS. The IOS-XE BGP command reference does not settle a path
+//!   with a public AS. The order of the removal and the export policy is
+//!   not known on IOS-XR and IOS-XE.
+//! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` gives the
+//!   local preference 0 to an eBGP path with the community after the
+//!   import policy, and sends the community with `send-community`. The
+//!   NX-OS 10.2(x) configuration guide states that the receiver lowers the
+//!   preference by default and gives no value, and that the sender needs
+//!   `send-community`. The IOS-XR configuration guide states that a
+//!   receiver acts only through a policy, and that the community goes to
+//!   an eBGP peer only with `send-community-gshut-ebgp`. The IOS-XE
+//!   configuration guide gives only a receiver policy. The send rule of
+//!   IOS-XE is not confirmed.
+//! - The MED of a `network` path: FRR `bgpd/bgp_route.c` gives the MED 0.
+//!   The Cisco platforms give no MED, which is not confirmed.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -90,6 +119,58 @@ pub enum ConfedMed {
     Knob,
 }
 
+/// The rule of the plain `remove-private-as` line of a neighbour on an
+/// eBGP session, on the AS numbers outside the confederation segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PrivateRule {
+    /// When each AS of the path is private, each AS other than the AS of
+    /// the peer is removed.
+    AllPrivateKeepPeer,
+    /// When each AS of the path is private and the AS of the peer is not in
+    /// the path, each AS is removed.
+    AllPrivatePeerAbsent,
+    /// Each private AS is removed. A path with the AS of the peer is not
+    /// known.
+    EachPrivate,
+    /// When each AS of the path is private and the AS of the peer is not in
+    /// the path, each AS is removed. Each other path with a private AS is
+    /// not known.
+    AllPrivateElseNotKnown,
+}
+
+/// The removal of the private AS numbers of a platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemovePrivate {
+    pub rule: PrivateRule,
+    /// True if the removal runs before the export policy, false if after
+    /// it. `None` when the order is not known.
+    pub before_policy: Option<bool>,
+}
+
+/// The action of a receiver on a path with the GRACEFUL_SHUTDOWN community.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GshutReceive {
+    /// The path keeps its attributes. Only a policy acts on the community.
+    Ignore,
+    /// A path from an eBGP peer gets the local preference 0 after the
+    /// import policy.
+    EbgpLowest,
+    /// The receiver lowers the preference by a value that is not known.
+    NotKnown,
+}
+
+/// The sessions on which a sender with `graceful-shutdown` sends the
+/// GRACEFUL_SHUTDOWN community.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GshutSend {
+    /// Each session.
+    Always,
+    /// Each session with `send-community`.
+    WithSendCommunity,
+    /// Each session other than an eBGP session.
+    NotEbgp,
+}
+
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
 /// on IOS-XE, NX-OS, IOS-XR and FRR.
 pub const DECISION_ORDER: &[DecisionStep] = &[
@@ -139,9 +220,29 @@ pub struct BgpProfile {
     pub match_reads: MatchReads,
     pub redistribute: RedistributeDefaults,
     pub confed_med: ConfedMed,
+    /// The standard and the extended communities that a neighbour with no
+    /// `send-community` line sends on an iBGP or a confederation session.
+    pub send_community_ibgp: (bool, bool),
+    /// The same on an eBGP session.
+    pub send_community_ebgp: (bool, bool),
+    pub remove_private: RemovePrivate,
+    pub gshut_receive: GshutReceive,
+    pub gshut_send: GshutSend,
+    /// The MED of the path of a `network` statement.
+    pub network_med: Option<u32>,
 }
 
 impl BgpProfile {
+    /// The standard and the extended communities that a neighbour with no
+    /// `send-community` line sends on a session of `kind`.
+    pub fn send_community(&self, kind: SessionKind) -> (bool, bool) {
+        if kind == SessionKind::Ebgp {
+            self.send_community_ebgp
+        } else {
+            self.send_community_ibgp
+        }
+    }
+
     /// The BGP defaults of a platform.
     pub fn of(platform: Platform) -> BgpProfile {
         let base = BgpProfile {
@@ -167,6 +268,15 @@ impl BgpProfile {
                 ibgp_into_igp: false,
             },
             confed_med: ConfedMed::Knob,
+            send_community_ibgp: (false, false),
+            send_community_ebgp: (false, false),
+            remove_private: RemovePrivate {
+                rule: PrivateRule::AllPrivateElseNotKnown,
+                before_policy: None,
+            },
+            gshut_receive: GshutReceive::Ignore,
+            gshut_send: GshutSend::Always,
+            network_med: None,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
@@ -179,6 +289,12 @@ impl BgpProfile {
             },
             Platform::Nxos => BgpProfile {
                 deterministic_med: true,
+                remove_private: RemovePrivate {
+                    rule: PrivateRule::AllPrivatePeerAbsent,
+                    before_policy: Some(true),
+                },
+                gshut_receive: GshutReceive::NotKnown,
+                gshut_send: GshutSend::WithSendCommunity,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute
@@ -191,6 +307,12 @@ impl BgpProfile {
                 ebgp_requires_policy: true,
                 undefined_policy: UndefinedPolicy::NoPolicy,
                 match_reads: MatchReads::Output,
+                send_community_ibgp: (true, true),
+                remove_private: RemovePrivate {
+                    rule: PrivateRule::EachPrivate,
+                    before_policy: None,
+                },
+                gshut_send: GshutSend::NotEbgp,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute
@@ -215,6 +337,15 @@ impl BgpProfile {
                         ibgp_into_igp: true,
                     },
                     confed_med: ConfedMed::Local,
+                    send_community_ibgp: (true, true),
+                    send_community_ebgp: (true, true),
+                    remove_private: RemovePrivate {
+                        rule: PrivateRule::AllPrivateKeepPeer,
+                        before_policy: Some(false),
+                    },
+                    gshut_receive: GshutReceive::EbgpLowest,
+                    gshut_send: GshutSend::WithSendCommunity,
+                    network_med: Some(0),
                     ..base
                 }
             }

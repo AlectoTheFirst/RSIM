@@ -49,7 +49,8 @@ pub use process::{
     PolicySet, RedistSource, Redistribution, VrfTargets,
 };
 pub use profile::{
-    BgpProfile, ConfedMed, DECISION_ORDER, MatchReads, RedistributeDefaults, UndefinedPolicy,
+    BgpProfile, ConfedMed, DECISION_ORDER, GshutReceive, GshutSend, MatchReads, PrivateRule,
+    RedistributeDefaults, RemovePrivate, UndefinedPolicy,
 };
 pub use propagate::{
     BestPath, BgpInput, IgpView, InputError, Observed, OriginateInput, OriginateStage, Resolution,
@@ -618,6 +619,8 @@ pub enum Reason {
     RedistributedRouteNotKnown,
     /// The tunnel end of an EVPN IP prefix route is not known.
     TunnelEndNotKnown,
+    /// A rule of the platform that the result depends on is not known.
+    VendorRuleNotKnown,
     /// The calculation reaches a state that its invariants exclude.
     Internal,
 }
@@ -638,6 +641,7 @@ impl Reason {
             Reason::ConvergenceNotDetermined => "convergence not determined",
             Reason::RedistributedRouteNotKnown => "redistributed route not known",
             Reason::TunnelEndNotKnown => "tunnel end not known",
+            Reason::VendorRuleNotKnown => "vendor rule not known",
             Reason::Internal => "internal error",
         }
     }

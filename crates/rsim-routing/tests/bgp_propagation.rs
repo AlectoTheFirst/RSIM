@@ -249,6 +249,23 @@ fn a_reflector_sends_a_client_path_to_the_other_client_with_the_originator_and_t
 }
 
 #[test]
+fn a_seed_of_an_accepted_table_keeps_its_local_preference_with_the_graceful_shutdown_community() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Nxos, 65001, "10.255.0.1");
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    let s = &mut lab.input.seeds[0];
+    s.received = false;
+    s.path.local_pref = Some(150);
+    s.path.communities.insert(Community::GRACEFUL_SHUTDOWN);
+    let r = lab.run();
+    assert_eq!(best(&r, "r1", P).unwrap().best.local_pref, Some(150));
+    // A drain of the session gives the local preference 0.
+    lab.neighbor_mut("r1", "192.0.2.1").graceful_shutdown = true;
+    let r = lab.run();
+    assert_eq!(best(&r, "r1", P).unwrap().best.local_pref, Some(0));
+}
+
+#[test]
 fn a_confederation_export_prepends_the_member_as_and_keeps_the_med_and_the_next_hop() {
     let mut lab = pair(65102);
     for (d, own, other) in [("r1", 65101, 65102), ("r2", 65102, 65101)] {
@@ -977,6 +994,24 @@ fn two_outside_ibgp_seeds_that_tie_to_the_router_id_step_need_their_router_ids()
 }
 
 #[test]
+fn the_path_of_a_network_has_the_med_0_on_frr_and_no_med_on_ios_xe() {
+    use rsim_routing::bgp::{Network, network_offer};
+    let n = Network {
+        key: key(P),
+        policy: None,
+        spans: Vec::new(),
+    };
+    for (platform, med) in [(Platform::FrrTraditional, Some(0)), (Platform::Iosxe, None)] {
+        let mut lab = Lab::default();
+        lab.router("r1", platform, 65001, "10.255.0.1");
+        match network_offer(lab.get("r1"), &n, Some(true)) {
+            Offer::Path(p) => assert_eq!(p.med, med, "{platform:?}"),
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_network_with_no_import_check_is_originated_with_no_route_of_its_prefix() {
     use rsim_routing::bgp::{Network, network_offer};
     let mut lab = Lab::default();
@@ -1123,6 +1158,122 @@ fn external_evpn_seed_imports_into_vrf_and_shared_rd_works_across_disconnected_i
 }
 
 #[test]
+fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform() {
+    use rsim_routing::bgp::Reason;
+    let lab_of = |platform: Platform, prepend: bool| {
+        let mut lab = Lab::default();
+        lab.router("r1", platform, 65001, "10.255.0.1");
+        lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+        lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+        let mut c = Clause::new(10, true);
+        if prepend {
+            c.sets.push(SetAction::AsPathPrepend(vec![Asn(65020)]));
+        }
+        lab.proc("r1").policy.policies.insert(
+            "OUT".into(),
+            RoutePolicy {
+                name: "OUT".into(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        lab.neighbor_mut("r1", "10.0.0.2").export_policy = Some("OUT".into());
+        lab.neighbor_mut("r1", "10.0.0.2").remove_private_as = true;
+        lab
+    };
+    let sent_path = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
+        Offer::Path(p) => Ok(p.as_path),
+        Offer::Unknown(u) => Err(u.reason),
+        o => panic!("{o:?}"),
+    };
+    let seq = |a: &[u32]| Ok(AsPath::sequence(a));
+    let frr = lab_of(Platform::FrrDatacenter, false);
+    assert_eq!(sent_path(&frr, &[65010, 65002]), seq(&[65001, 65002]));
+    assert_eq!(
+        sent_path(&frr, &[65010, 64500]),
+        seq(&[65001, 65010, 64500])
+    );
+    let nxos = lab_of(Platform::Nxos, false);
+    assert_eq!(sent_path(&nxos, &[65010, 65011]), seq(&[65001]));
+    assert_eq!(
+        sent_path(&nxos, &[65010, 65002]),
+        seq(&[65001, 65010, 65002])
+    );
+    let xr = lab_of(Platform::Iosxr, false);
+    assert_eq!(sent_path(&xr, &[65010, 64500]), seq(&[65001, 64500]));
+    assert_eq!(
+        sent_path(&xr, &[65010, 65002]),
+        Err(Reason::VendorRuleNotKnown)
+    );
+    // An export policy that prepends a private AS: NX-OS removes before the
+    // policy, FRR after it, and the order of IOS-XR is not known.
+    let nxos = lab_of(Platform::Nxos, true);
+    assert_eq!(sent_path(&nxos, &[65010]), seq(&[65001, 65020]));
+    let frr = lab_of(Platform::FrrDatacenter, true);
+    assert_eq!(sent_path(&frr, &[65010]), seq(&[65001]));
+    let xr = lab_of(Platform::Iosxr, true);
+    assert_eq!(sent_path(&xr, &[65010]), Err(Reason::VendorRuleNotKnown));
+    assert_eq!(sent_path(&xr, &[64500]), Err(Reason::VendorRuleNotKnown));
+}
+
+#[test]
+fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform() {
+    let tagged = |sender: Platform, r2_as: u32, send_community: bool| {
+        let mut lab = Lab::default();
+        lab.router("r1", sender, 65001, "10.255.0.1");
+        lab.router("r2", Platform::Iosxe, r2_as, "10.255.0.2");
+        lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+        let c = Clause::new(10, true);
+        lab.proc("r1").policy.policies.insert(
+            "OUT".into(),
+            RoutePolicy {
+                name: "OUT".into(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        let n = lab.neighbor_mut("r1", "10.0.0.2");
+        n.export_policy = Some("OUT".into());
+        n.graceful_shutdown = true;
+        n.send_community = send_community;
+        sent(&transfer(&lab, &ebgp("10.9.9.9", &[64500])).0)
+            .communities
+            .contains(&Community::GRACEFUL_SHUTDOWN)
+    };
+    assert!(!tagged(Platform::Nxos, 65002, false));
+    assert!(tagged(Platform::Nxos, 65002, true));
+    assert!(!tagged(Platform::Iosxr, 65002, true));
+    assert!(tagged(Platform::Iosxr, 65001, true));
+}
+
+#[test]
+fn the_receiver_of_the_graceful_shutdown_community_follows_its_platform() {
+    use rsim_routing::bgp::Reason;
+    let accepted = |receiver: Platform, r2_as: u32| {
+        let mut lab = Lab::default();
+        lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+        lab.router("r2", receiver, r2_as, "10.255.0.2");
+        lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+        lab.neighbor_mut("r1", "10.0.0.2").send_community = true;
+        let mut p = ebgp("10.9.9.9", &[64500]);
+        p.communities.insert(Community::GRACEFUL_SHUTDOWN);
+        match transfer(&lab, &p).1 {
+            Offer::Path(p) => Ok(p.local_pref),
+            Offer::Unknown(u) => Err(u.reason),
+            o => panic!("{o:?}"),
+        }
+    };
+    assert_eq!(accepted(Platform::FrrDatacenter, 65002), Ok(Some(0)));
+    assert_eq!(accepted(Platform::Iosxe, 65002), Ok(None));
+    assert_eq!(
+        accepted(Platform::Nxos, 65002),
+        Err(Reason::VendorRuleNotKnown)
+    );
+    // FRR keeps the local preference of an iBGP path with the community.
+    assert_eq!(accepted(Platform::FrrDatacenter, 65001), Ok(Some(100)));
+}
+
+#[test]
 fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold() {
     use rsim_routing::bgp::{BgpPath, Cmp, LocalOrigin, NextHopSet, Peer};
     let mut lab = pair(65002);
@@ -1163,9 +1314,10 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
     let mut mixed = ibgp("10.9.9.9", &[65010, 64500]);
     mixed.local_pref = Some(250);
     mixed.med = Some(40);
-    let offer = transfer(&lab, &mixed).0;
-    let out = sent(&offer);
-    assert_eq!(out.as_path, AsPath::sequence(&[65001, 65010, 64500]));
+    assert!(matches!(
+        transfer(&lab, &mixed).0,
+        Offer::Unknown(u) if u.reason == rsim_routing::bgp::Reason::VendorRuleNotKnown
+    ));
 
     let mut confed = confederation_pair();
     let mut refl = ibgp("10.9.9.9", &[64500]);
