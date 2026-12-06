@@ -752,10 +752,22 @@ pub fn join(
                 let mut identified = sw.is_some();
                 let end = match sw {
                     Some(other) => {
+                        // When the port name is no port of the named
+                        // device, the far end is the port of the port MAC on
+                        // that device.
                         let o = &switches[*other];
-                        n.remote_port
-                            .as_deref()
-                            .map(|rp| End((*other).to_string(), o.port(rp)))
+                        let named = n.remote_port.as_deref().map(|rp| o.port(rp));
+                        match named {
+                            Some(p) if o.entries.contains_key(&p) => {
+                                Some(End((*other).to_string(), p))
+                            }
+                            _ => n
+                                .port_mac
+                                .and_then(port_of_mac)
+                                .filter(|(dev, _)| dev == *other)
+                                .map(|(dev, p)| End(dev, p))
+                                .or_else(|| named.map(|p| End((*other).to_string(), p))),
+                        }
                     }
                     None => {
                         // The port of the port MAC, else the device of the

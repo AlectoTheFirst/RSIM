@@ -113,6 +113,34 @@ fn one_end_is_enough_when_the_far_device_has_no_section() {
 }
 
 #[test]
+fn a_named_device_with_a_port_mac_as_the_port_id_gives_the_port_of_the_mac() {
+    // The far device is named, and its port id is the MAC of its port.
+    let devices = BTreeMap::from([
+        (
+            "a".to_string(),
+            device(
+                "a",
+                &[("p1", "00:00:5e:00:53:01")],
+                &[("p1", Some("r"), "00:00:5e:00:53:0a", None)],
+                true,
+            ),
+        ),
+        (
+            "r".to_string(),
+            device(
+                "r",
+                &[("eth0", "00:00:5e:00:53:09"), ("eth1", "00:00:5e:00:53:0a")],
+                &[],
+                false,
+            ),
+        ),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["a:p1"], ["r/in/eth1"], "{notes:?}");
+    assert_eq!(p["r:eth1"], ["a/in/p1"]);
+}
+
+#[test]
 fn a_chassis_mac_names_the_device_and_the_port_name_the_port() {
     let devices = BTreeMap::from([
         (
