@@ -1776,6 +1776,13 @@ mod links {
         // confirm it.
         let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
         assert_eq!(peers(r1, cisco(None)), BTreeMap::new());
+        // With no Cisco neighbour section, the VyOS row alone gives the link.
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        let core1 = Summary {
+            neighbour_section: false,
+            ..cisco(None)
+        };
+        assert_eq!(peers(r1, core1), linked());
     }
 
     #[test]
