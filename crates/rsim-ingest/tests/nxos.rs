@@ -2028,6 +2028,27 @@ fn a_routed_port_has_its_layer_3_addresses_in_the_summary() {
 }
 
 #[test]
+fn a_routed_sub_interface_has_its_layer_3_addresses_under_its_vlan_in_the_summary() {
+    let text = format!(
+        "{CHANNELS}interface port-channel2.20
+  encapsulation dot1q 20
+  ip address 192.0.2.13/30
+  no shutdown
+interface port-channel2.30
+  ip address 192.0.2.17/30
+  no shutdown
+"
+    );
+    let sum = nxos_summary(&text, vec![link("port-channel2", "00:00:5e:00:53:92")]);
+    assert_eq!(
+        sum.l3["port-channel2"][&None],
+        [(ip("192.0.2.9"), 30), (ip("2001:db8::9"), 64)]
+    );
+    assert_eq!(sum.l3["port-channel2"][&Some(20)], [(ip("192.0.2.13"), 30)]);
+    assert_eq!(sum.l3["port-channel2"].len(), 2, "{:?}", sum.l3);
+}
+
+#[test]
 fn two_routed_nx_os_ports_of_one_subnet_with_an_arp_row_link() {
     let router = |name: &str, own: &str, own_mac: &str, peer: &str, peer_mac: &str| {
         let text = format!(
