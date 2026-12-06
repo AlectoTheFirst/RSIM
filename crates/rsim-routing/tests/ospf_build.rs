@@ -2105,3 +2105,201 @@ fn a_route_behind_a_router_with_an_interface_of_no_known_cost_is_unknown() {
         c.routes
     );
 }
+
+/// The routers of the OSPFv3 change tests: R1 and R2, R2 and R3 on
+/// point-to-point links, R1, R3 and R4 on segment A with R4 as designated
+/// router, R4 and R5 on segment B with R5 as designated router, and a
+/// loopback on each router. `edit` changes an interface by device before
+/// the build.
+fn v3_delta_twin(edit: impl Fn(&str, &mut OspfInterface)) -> Built {
+    let routers: Vec<(&str, &str, Vec<OspfInterface>)> = vec![
+        (
+            "r1",
+            "203.0.113.1",
+            vec![
+                p2p("eth0", BACKBONE, "2001:db8:12::1/64"),
+                lan("eth1", BACKBONE, "2001:db8:a::1/64"),
+                lo(BACKBONE, "2001:db8:ffff::1/128"),
+            ],
+        ),
+        (
+            "r2",
+            "203.0.113.2",
+            vec![
+                p2p("eth0", BACKBONE, "2001:db8:12::2/64"),
+                p2p("eth1", BACKBONE, "2001:db8:23::2/64"),
+                lo(BACKBONE, "2001:db8:ffff::2/128"),
+            ],
+        ),
+        (
+            "r3",
+            "203.0.113.3",
+            vec![
+                p2p("eth0", BACKBONE, "2001:db8:23::3/64"),
+                lan("eth1", BACKBONE, "2001:db8:a::3/64"),
+                lo(BACKBONE, "2001:db8:ffff::3/128"),
+            ],
+        ),
+        (
+            "r4",
+            "203.0.113.4",
+            vec![
+                lan("eth0", BACKBONE, "2001:db8:a::4/64"),
+                lan("eth1", BACKBONE, "2001:db8:b::4/64"),
+                lo(BACKBONE, "2001:db8:ffff::4/128"),
+            ],
+        ),
+        (
+            "r5",
+            "203.0.113.5",
+            vec![
+                lan("eth0", BACKBONE, "2001:db8:b::5/64"),
+                lo(BACKBONE, "2001:db8:ffff::5/128"),
+            ],
+        ),
+    ];
+    let inputs = routers
+        .into_iter()
+        .enumerate()
+        .map(|(n, (device, rid, mut interfaces))| {
+            for f in &mut interfaces {
+                edit(device, f);
+            }
+            let link_local: Vec<(String, String)> = interfaces
+                .iter()
+                .filter(|f| !f.loopback)
+                .enumerate()
+                .map(|(i, f)| (f.name.clone(), format!("fe80::{}:{}", n + 1, i + 1)))
+                .collect();
+            let pairs: Vec<(&str, &str)> = link_local
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            (device, v3_router(rid, interfaces, &pairs))
+        })
+        .collect();
+    twin(inputs)
+}
+
+const V3_DEVICES: [(&str, &str); 5] = [
+    ("r1", "203.0.113.1"),
+    ("r2", "203.0.113.2"),
+    ("r3", "203.0.113.3"),
+    ("r4", "203.0.113.4"),
+    ("r5", "203.0.113.5"),
+];
+
+type V3Change = Box<dyn Fn(&Database) -> (Database, bool)>;
+
+/// The OSPFv3 calculation of `device` on its database of `base` after
+/// `change`, and on its database of `edited`.
+fn v3_delta(
+    base: &Built,
+    edited: &Built,
+    device: &str,
+    rid: &str,
+    change: &V3Change,
+) -> (Calculation, Calculation) {
+    let profile = OspfProfile::of(Platform::Iosxe);
+    let (changed, touched) = change(db(base, device, Version::V3));
+    assert!(touched, "the change alters nothing at {device}");
+    (
+        compute(&changed, ip(rid), &profile),
+        compute(db(edited, device, Version::V3), ip(rid), &profile),
+    )
+}
+
+#[test]
+fn an_ospfv3_change_gives_the_routes_of_the_build_of_the_changed_configs() {
+    let base = v3_delta_twin(|_, _| {});
+    let segment_a = pfx("2001:db8:a::/64");
+    let given = [pfx("2001:db8:12::/64")];
+    let r1_cost = |d: &str, f: &mut OspfInterface| {
+        if d == "r1" && f.name == "eth0" {
+            f.cost = Some(25);
+        }
+    };
+    let all = vec!["r1", "r2", "r3", "r4", "r5"];
+    let cases: Vec<(&str, Built, V3Change, Vec<&str>)> = vec![
+        (
+            "point-to-point cost with the prefixes of the database",
+            v3_delta_twin(r1_cost),
+            Box::new(|d| d.with_v3_interface_cost(ip("203.0.113.1"), 1, None, 25)),
+            vec!["r1", "r2"],
+        ),
+        (
+            "point-to-point cost with the given prefixes",
+            v3_delta_twin(r1_cost),
+            Box::new(move |d| d.with_v3_interface_cost(ip("203.0.113.1"), 1, Some(&given), 25)),
+            all.clone(),
+        ),
+        (
+            "transit cost",
+            v3_delta_twin(|d, f| {
+                if d == "r3" && f.name == "eth1" {
+                    f.cost = Some(30);
+                }
+            }),
+            Box::new(|d| d.with_v3_interface_cost(ip("203.0.113.3"), 2, None, 30)),
+            all.clone(),
+        ),
+        (
+            "point-to-point adjacency down",
+            v3_delta_twin(|d, f| {
+                if (d == "r2" && f.name == "eth1") || (d == "r3" && f.name == "eth0") {
+                    f.passive = true;
+                }
+            }),
+            Box::new(|d| d.without_adjacency(ip("203.0.113.2"), ip("203.0.113.3"))),
+            all.clone(),
+        ),
+        (
+            "a router leaves a network of 3 routers",
+            v3_delta_twin(|d, f| {
+                if d == "r3" && f.name == "eth1" {
+                    f.passive = true;
+                }
+            }),
+            Box::new(|d| d.without_adjacency(ip("203.0.113.3"), ip("203.0.113.4"))),
+            vec!["r1", "r3", "r4"],
+        ),
+        (
+            "a network of 2 routers collapses",
+            v3_delta_twin(|d, f| {
+                if d == "r4" && f.name == "eth1" {
+                    f.passive = true;
+                }
+            }),
+            Box::new(|d| d.without_adjacency(ip("203.0.113.4"), ip("203.0.113.5"))),
+            all.clone(),
+        ),
+    ];
+    let profile = OspfProfile::of(Platform::Iosxe);
+    for (name, edited, change, exact) in &cases {
+        let mut differs = false;
+        for (device, rid) in V3_DEVICES {
+            let (delta, full) = v3_delta(&base, edited, device, rid, change);
+            let before = compute(db(&base, device, Version::V3), ip(rid), &profile);
+            assert!(!before.routes.is_empty(), "{name} at {device}");
+            differs |= before.routes != full.routes;
+            if exact.contains(&device) {
+                assert!(full.gaps.is_empty(), "{name} at {device}: {:#?}", full.gaps);
+                assert_eq!(delta.gaps, full.gaps, "{name} at {device}");
+                assert_eq!(delta.routes, full.routes, "{name} at {device}");
+            } else {
+                assert!(!delta.gaps.is_empty(), "{name} at {device} has no gap");
+            }
+        }
+        assert!(differs, "{name} changes no route");
+    }
+    let (delta, _) = v3_delta(&base, &cases[4].1, "r2", "203.0.113.2", &cases[4].2);
+    assert_eq!(
+        delta
+            .gaps
+            .iter()
+            .map(|g| g.reach.clone())
+            .collect::<Vec<_>>(),
+        vec![GapReach::Prefixes(vec![segment_a])]
+    );
+    assert!(delta.route(segment_a).is_some_and(|r| r.unknown.is_some()));
+}
