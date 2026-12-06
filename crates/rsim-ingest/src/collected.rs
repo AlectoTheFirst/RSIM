@@ -95,6 +95,8 @@ pub struct Collected {
     pub routes_v1: bool,
     pub neighbours: Vec<NeighbourRow>,
     pub links: Vec<LinkRow>,
+    /// The MTU of each interface whose `links` row holds one.
+    pub link_mtu: BTreeMap<String, u64>,
     pub speeds: Vec<SpeedRow>,
     pub macs: Vec<MacRow>,
     /// The LLDP neighbours of a VyOS router from its section `lldp`, or
@@ -232,7 +234,7 @@ fn collect(
         out.entry(d).or_default().neighbours = v;
     }
     let links = rows(store, snapshot, &LINKS, only, |d, c, i| {
-        Some(LinkRow {
+        let row = LinkRow {
             interface: c.s("interface", i)?,
             mac: c.s("mac", i),
             admin_up: c.b("admin_up", i),
@@ -240,10 +242,17 @@ fn collect(
             parent: c.s("parent", i),
             vlan: c.u("vlan", i),
             span: c.span(d, LINKS.name, i),
-        })
+        };
+        Some((row, c.u("mtu", i)))
     })?;
     for (d, v) in links {
-        out.entry(d).or_default().links = v;
+        let col = out.entry(d).or_default();
+        for (row, mtu) in v {
+            if let Some(m) = mtu {
+                col.link_mtu.entry(row.interface.clone()).or_insert(m);
+            }
+            col.links.push(row);
+        }
     }
     let speeds = rows(store, snapshot, &LINK_SPEEDS, only, |d, c, i| {
         Some(SpeedRow {

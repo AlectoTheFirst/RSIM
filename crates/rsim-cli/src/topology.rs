@@ -827,6 +827,7 @@ mod tests {
             peers,
             WireguardSettings {
                 dscp: rsim_core::FieldValue::Known(0),
+                overhead: rsim_functions::Overhead::default(),
                 listen_port: Some(51820),
                 unknown: None,
                 src_zone: Attr::Unset,
@@ -1128,6 +1129,7 @@ mod tests {
         let profile = rsim_topologies::generic_router();
         let mut b = TwinBuilder::new();
         b.add(rsim_functions::Egress {
+            mtu: None,
             meta: Meta::new("edge1/out/wan0", "edge1", &profile),
             interface: InterfaceId::new("wan0"),
             mode: rsim_functions::EgressMode::Transparent,
@@ -1137,6 +1139,7 @@ mod tests {
             exit: Some(rsim_functions::ExitMark::AccessLink),
         });
         b.add(rsim_functions::Egress {
+            mtu: None,
             meta: Meta::new("r1/out/eth0", "r1", &profile),
             interface: InterfaceId::new("eth0"),
             mode: rsim_functions::EgressMode::Transparent,

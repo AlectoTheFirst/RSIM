@@ -1900,6 +1900,8 @@ export interface components {
             delay: components["schemas"]["DelayJson"];
             /** Format: uint */
             index: number;
+            /** @description Path MTU */
+            mtu?: components["schemas"]["PathMtuJson"] | null;
             packets: components["schemas"]["PacketSetJson"];
             steps: components["schemas"]["TraceStepJson"][];
             verdict: components["schemas"]["VerdictJson"];
@@ -2633,6 +2635,23 @@ export interface components {
             current: components["schemas"]["HeaderJson"];
             original: components["schemas"]["HeaderJson"];
         };
+        MtuBoundJson: {
+            /** Format: uint64 */
+            bytes?: number | null;
+            upper_bound: boolean;
+        };
+        /** @description MTU condition */
+        MtuConditionJson: {
+            /** Format: uint64 */
+            bytes?: number | null;
+            /** @description MTU condition kind */
+            kind: string;
+        };
+        MtuGapJson: {
+            function: string;
+            /** @description MTU gap kind */
+            kind: string;
+        };
         /** @description Network Edge */
         NetworkEdge: "off" | "on";
         /**
@@ -2714,6 +2733,17 @@ export interface components {
             /** @description Counts of all changes */
             counts: components["schemas"]["DiffCounts"];
             paths: components["schemas"]["PathChange"][];
+        };
+        /** @description Path MTU */
+        PathMtuJson: {
+            /** Format: uint64 */
+            bytes?: number | null;
+            /** @description Links inside a tunnel */
+            inside_tunnel?: components["schemas"]["MtuBoundJson"] | null;
+            missing: components["schemas"]["MtuGapJson"][];
+            /** @description Links outside a tunnel */
+            outside_tunnel?: components["schemas"]["MtuBoundJson"] | null;
+            upper_bound: boolean;
         };
         /**
          * PathQueryArgs
@@ -4177,6 +4207,8 @@ export interface components {
             index: number;
             input: components["schemas"]["PacketSetJson"];
             kind: string;
+            /** @description MTU condition */
+            mtu?: components["schemas"]["MtuConditionJson"] | null;
             outcome: components["schemas"]["OutcomeJson"];
             output: components["schemas"]["PacketSetJson"];
             provenance: components["schemas"]["SpanJson"][];

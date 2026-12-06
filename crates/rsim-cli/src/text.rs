@@ -7,7 +7,8 @@ use rsim_contract::source::StepSourceJson;
 use crate::error::QueryError;
 use crate::json::{
     AnswerJson, BranchJson, DelayJson, DevicesOut, FieldJson, HeaderJson, PacketSetJson,
-    PathAnswerOut, QueryJson, SetAnswerOut, StepOut, SummaryResultJson, TraceStepJson, VerdictJson,
+    PathAnswerOut, PathMtuJson, QueryJson, SetAnswerOut, StepOut, SummaryResultJson, TraceStepJson,
+    VerdictJson,
 };
 
 pub fn devices(d: &DevicesOut) -> String {
@@ -269,6 +270,12 @@ pub fn step(st: &StepOut) -> String {
             r.function, r.exceed_action, r.evaluated
         );
     }
+    if let Some(m) = &t.mtu {
+        let bytes = m
+            .bytes
+            .map_or("not known".to_string(), |b| format!("{b} bytes"));
+        let _ = writeln!(s, "mtu        {} {bytes}", m.kind);
+    }
     let _ = writeln!(s, "rib guard  {}", t.rib_guard);
     for src in st.source_lines.iter().flatten() {
         match src {
@@ -342,9 +349,13 @@ fn answer(s: &mut String, a: &AnswerJson, ind: &str) {
 }
 
 fn branch(s: &mut String, b: &BranchJson, ind: &str) {
+    let mtu = b
+        .mtu
+        .as_ref()
+        .map_or(String::new(), |m| format!(", MTU {}", path_mtu(m)));
     let _ = writeln!(
         s,
-        "{ind}branch {}: {}, delay {}",
+        "{ind}branch {}: {}, delay {}{mtu}",
         b.index,
         verdict(&b.verdict),
         delay(&b.delay)
@@ -401,6 +412,14 @@ fn outcome(t: &TraceStepJson) -> String {
         }
     }
     s
+}
+
+fn path_mtu(m: &PathMtuJson) -> String {
+    match (m.bytes, m.upper_bound) {
+        (Some(b), false) => format!("{b} bytes"),
+        (Some(b), true) => format!("{b} bytes or less"),
+        (None, _) => "not known".to_string(),
+    }
 }
 
 fn delay(d: &DelayJson) -> String {

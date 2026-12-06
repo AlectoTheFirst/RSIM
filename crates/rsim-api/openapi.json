@@ -1332,6 +1332,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "mtu": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PathMtuJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Path MTU"
+          },
           "packets": {
             "$ref": "#/components/schemas/PacketSetJson"
           },
@@ -3765,6 +3776,62 @@
         ],
         "type": "object"
       },
+      "MtuBoundJson": {
+        "properties": {
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "upper_bound": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "upper_bound"
+        ],
+        "type": "object"
+      },
+      "MtuConditionJson": {
+        "description": "MTU condition",
+        "properties": {
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "MTU condition kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "MtuGapJson": {
+        "properties": {
+          "function": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "MTU gap kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "function"
+        ],
+        "type": "object"
+      },
       "NetworkEdge": {
         "description": "Network Edge",
         "oneOf": [
@@ -4046,6 +4113,55 @@
         "required": [
           "counts",
           "paths"
+        ],
+        "type": "object"
+      },
+      "PathMtuJson": {
+        "description": "Path MTU",
+        "properties": {
+          "bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "inside_tunnel": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MtuBoundJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Links inside a tunnel"
+          },
+          "missing": {
+            "items": {
+              "$ref": "#/components/schemas/MtuGapJson"
+            },
+            "type": "array"
+          },
+          "outside_tunnel": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MtuBoundJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Links outside a tunnel"
+          },
+          "upper_bound": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "upper_bound",
+          "missing"
         ],
         "type": "object"
       },
@@ -8839,6 +8955,17 @@
           },
           "kind": {
             "type": "string"
+          },
+          "mtu": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MtuConditionJson"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "MTU condition"
           },
           "outcome": {
             "$ref": "#/components/schemas/OutcomeJson"

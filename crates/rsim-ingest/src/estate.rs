@@ -1771,6 +1771,11 @@ fn assemble_layers(
         (None, Some(parts)) => (parts.guard, parts.ospf_guard),
         (None, None) => Default::default(),
     };
+    crate::mtu::attach(&mut e.builder, |d, i| {
+        overrides
+            .get(&(d.to_string(), i.to_string()))
+            .map(|m| m.bytes)
+    });
     e.mtu.extend(overrides);
     for (device, note) in filter_notes {
         e.notes.entry(device).or_default().push(note);
@@ -2310,6 +2315,27 @@ fn assemble_pass(
             Vec<crate::bgp_build::CollectedBgp>,
         ),
     > = BTreeMap::new();
+    // The MTU of the collected `links` rows, by device and interface.
+    let mut link_mtu: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for input in &inputs {
+        if let Input::Vyos {
+            name, collected, ..
+        }
+        | Input::Nxos {
+            name, collected, ..
+        }
+        | Input::Iosxr {
+            name, collected, ..
+        }
+        | Input::Iosxe {
+            name, collected, ..
+        } = input
+        {
+            for (interface, m) in &collected.link_mtu {
+                link_mtu.insert((name.clone(), interface.clone()), *m);
+            }
+        }
+    }
     for input in inputs {
         match input {
             Input::Vyos {
@@ -4309,6 +4335,17 @@ fn assemble_pass(
         .map(crate::control::convergence)
         .unwrap_or_default();
     e.bgp_routing = bgp_build;
+    let mtu = std::mem::take(&mut e.mtu);
+    crate::mtu::attach(&mut e.builder, |d, i| {
+        let key = (d.to_string(), i.to_string());
+        let estate = mtu.get(&key);
+        estate
+            .filter(|m| m.layer)
+            .map(|m| m.bytes)
+            .or_else(|| link_mtu.get(&key).copied())
+            .or_else(|| estate.map(|m| m.bytes))
+    });
+    e.mtu = mtu;
     (e, missing)
 }
 

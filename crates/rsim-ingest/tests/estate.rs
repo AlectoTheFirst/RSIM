@@ -92,6 +92,7 @@ fn inputs_from(
     more: Vec<Input>,
 ) -> Vec<Input> {
     let collected = Collected {
+        link_mtu: Default::default(),
         addresses: vec![AddressRow {
             interface: "pppoe0".into(),
             prefix: "203.0.113.10/32".into(),

@@ -166,6 +166,7 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
         underlay: VrfId::new(UNDERLAY),
         next: d.id("route"),
         router_macs: None,
+        overhead: crate::profiles::VXLAN_OVERHEAD,
     });
     let vnis: BTreeMap<u32, (Segment, rsim_core::FunctionId)> =
         [(VNI, (Segment::Vrf(VrfId::new(TENANT)), d.id("route")))]

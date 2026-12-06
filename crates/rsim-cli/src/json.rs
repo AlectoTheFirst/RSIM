@@ -5,8 +5,9 @@ use std::fmt::Debug;
 
 use rsim_core::{
     Alternative, AlternativeKind, Attr, Delay, DelayGap, Destination, EncapDesc, FieldValue,
-    FloodCopy, HeaderDesc, HeaderField, Outcome, PacketSet, QosView, RateCondition, Reason,
-    ReasonCode, SourceSpan, TraceStep, Uniform, Values, Verdict, VerdictKind, bits,
+    FloodCopy, HeaderDesc, HeaderField, MtuBound, MtuCondition, MtuGap, Outcome, PacketSet,
+    PathMtu, QosView, RateCondition, Reason, ReasonCode, SourceSpan, TraceStep, Uniform, Values,
+    Verdict, VerdictKind, bits,
 };
 use rsim_engine::{Answer, BranchView, Ingress, IngressBasis, Mode, ReplyResult, Summary};
 
@@ -214,12 +215,59 @@ impl<'a> FromEngine<BranchView<'a>> for BranchJson {
             verdict: VerdictJson::new(b.verdict),
             packets: PacketSetJson::new(b.packets),
             delay: DelayJson::new(&b.delay),
+            mtu: b.mtu.as_ref().map(PathMtuJson::new),
             steps: b
                 .steps
                 .iter()
                 .enumerate()
                 .map(|(i, s)| trace_step_json(i, s))
                 .collect(),
+        }
+    }
+}
+
+impl FromEngine<PathMtu> for PathMtuJson {
+    fn new(m: &PathMtu) -> Self {
+        let bound = |b: &MtuBound| MtuBoundJson {
+            bytes: b.bytes,
+            upper_bound: b.upper_bound,
+        };
+        let all = m.all();
+        PathMtuJson {
+            bytes: all.bytes,
+            upper_bound: all.upper_bound,
+            outside_tunnel: m.outside_tunnel.as_ref().map(bound),
+            inside_tunnel: m.inside_tunnel.as_ref().map(bound),
+            missing: m
+                .missing
+                .iter()
+                .map(|g| match g {
+                    MtuGap::Link(f) => MtuGapJson {
+                        kind: "link".into(),
+                        function: f.to_string(),
+                    },
+                    MtuGap::Overhead(f) => MtuGapJson {
+                        kind: "overhead".into(),
+                        function: f.to_string(),
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+impl FromEngine<MtuCondition> for MtuConditionJson {
+    fn new(c: &MtuCondition) -> Self {
+        let (kind, bytes) = match c {
+            MtuCondition::Link(b) => ("link", *b),
+            MtuCondition::Encapsulation(b) => ("encapsulation", *b),
+            MtuCondition::Decapsulation => ("decapsulation", None),
+            MtuCondition::TagPush => ("tag_push", Some(rsim_core::VLAN_TAG_BYTES)),
+            MtuCondition::TagPop => ("tag_pop", Some(rsim_core::VLAN_TAG_BYTES)),
+        };
+        MtuConditionJson {
+            kind: kind.into(),
+            bytes,
         }
     }
 }
@@ -266,6 +314,7 @@ pub fn trace_step_json(index: usize, s: &TraceStep) -> TraceStepJson {
         flood_copy: s.flood_copy.as_ref().map(FloodCopyJson::new),
         qos: QosJson::new(&s.qos),
         rate_condition: s.rate_condition.as_ref().map(RateConditionJson::new),
+        mtu: s.mtu.as_ref().map(MtuConditionJson::new),
         rib_guard: snake(&s.rib_guard),
         assumption: s.assumption.clone(),
     }
