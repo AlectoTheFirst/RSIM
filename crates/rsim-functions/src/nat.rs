@@ -86,8 +86,33 @@ fn nat_apply(
             state,
         )];
     }
+    let untracked = matches!(&ctx.session, Attr::Known(SessionMatch::Untracked { .. }));
     let mut out = Vec::new();
     for (set, d) in evaluate(rules, &NatAction::NoTranslate, input, scope) {
+        // A flow with no session tracking is new, and translated by its
+        // rule, or established by the far end, and not translated. A rule
+        // that changes the header gives 2 possible results.
+        let changes = match &d {
+            Decision::Action {
+                action: NatAction::Translate { addr, port },
+                ..
+            } => set.rewrite(&rewrite_for(side, *addr, *port)) != set,
+            Decision::Action { .. } => false,
+            Decision::Unknown { .. } => true,
+        };
+        if untracked && changes {
+            push_nonempty(
+                &mut out,
+                meta.unknown(
+                    set,
+                    ReasonCode::UnknownAttribute,
+                    format!("flow new or established, {what}"),
+                    ctx,
+                    state,
+                ),
+            );
+            continue;
+        }
         let b = match d {
             Decision::Action { action, decided_by } => {
                 let by = describe_all(rules, &what, &decided_by);

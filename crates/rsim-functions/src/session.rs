@@ -243,9 +243,17 @@ impl NetFunction for SessionCommit {
                 state,
             )];
         }
-        let Attr::Known(SessionMatch::New { entry } | SessionMatch::Untracked { entry }) =
-            &ctx.session
-        else {
+        if let Attr::Known(SessionMatch::Untracked { .. }) = &ctx.session {
+            return vec![self.meta.forward(
+                input.clone(),
+                &self.next,
+                ReasonCode::Passed,
+                "flow with no session tracking",
+                ctx.clone(),
+                state,
+            )];
+        }
+        let Attr::Known(SessionMatch::New { entry }) = &ctx.session else {
             return vec![self.meta.forward(
                 input.clone(),
                 &self.next,
