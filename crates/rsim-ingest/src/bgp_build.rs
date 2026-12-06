@@ -321,6 +321,9 @@ pub struct Installed {
     pub routes: BTreeMap<Prefix, bool>,
     /// The prefix of each unknown BGP route that can be installed.
     pub unknown: BTreeSet<Prefix>,
+    /// The next hops of the best path and the multipath paths of each
+    /// route of `routes`.
+    pub next_hops: BTreeMap<Prefix, BTreeSet<std::net::IpAddr>>,
 }
 
 /// The installed BGP routes of each device and VRF: the state of a round of
@@ -822,6 +825,15 @@ fn installed(
             entry.unknown.insert(prefix);
         } else {
             entry.routes.insert(prefix, internal);
+            if let RouteState::Selected(sel) = state {
+                let hops: BTreeSet<std::net::IpAddr> = std::iter::once(&sel.best)
+                    .chain(sel.multipath.iter())
+                    .filter_map(|p| p.next_hop)
+                    .collect();
+                if !hops.is_empty() {
+                    entry.next_hops.insert(prefix, hops);
+                }
+            }
         }
     }
     out

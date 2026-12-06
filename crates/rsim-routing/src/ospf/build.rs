@@ -54,9 +54,9 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::config::{Area, NetworkType, OspfInterface, Process, RouterConfig, Source};
 use super::{
-    AreaId, AreaType, BACKBONE, Body, Database, Gap, GapReach, Interface, LinkKind, Lsa, LsaKey,
-    LsaType, Neighbor, Note, OspfProfile, PathType, Reference, RouterId, RouterLink, Version,
-    compute,
+    AreaId, AreaType, BACKBONE, Body, Database, ForwardingRule, Gap, GapReach, Interface, LinkKind,
+    Lsa, LsaKey, LsaType, Neighbor, Note, OspfProfile, PathType, Reference, RouterId, RouterLink,
+    Version, compute,
 };
 use crate::platform::Platform;
 
@@ -83,6 +83,8 @@ pub struct RouterInput {
     pub connected: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the prefixes of the static routes for redistribution.
     pub statics: BTreeMap<String, Vec<Prefix>>,
+    /// By VRF: the gateways of each static route.
+    pub static_gateways: BTreeMap<String, BTreeMap<Prefix, BTreeSet<IpAddr>>>,
     /// By VRF: the installed BGP routes for redistribution. A VRF with no
     /// entry has BGP routes that are not known.
     pub bgp: BTreeMap<String, BgpRoutes>,
@@ -103,6 +105,7 @@ impl RouterInput {
             platform,
             connected: BTreeMap::new(),
             statics: BTreeMap::new(),
+            static_gateways: BTreeMap::new(),
             bgp: BTreeMap::new(),
             default_route: BTreeSet::new(),
             addresses: BTreeMap::new(),
@@ -119,6 +122,8 @@ pub struct BgpRoutes {
     pub routes: BTreeMap<Prefix, bool>,
     /// The prefixes of the unknown BGP routes.
     pub unknown: BTreeSet<Prefix>,
+    /// The next hops of each installed BGP route.
+    pub next_hops: BTreeMap<Prefix, BTreeSet<IpAddr>>,
 }
 
 /// The databases of the twin and the notes of the build.
@@ -337,6 +342,8 @@ struct Ext {
     /// default route is not known, and the forwarding address of its NSSA
     /// LSA is not known.
     connected: bool,
+    /// The forwarding address of the AS-external LSA.
+    forwarding: Option<IpAddr>,
     span: SourceSpan,
 }
 
@@ -1179,6 +1186,30 @@ impl<'a> Builder<'a> {
         let usable = |prefix: &Prefix| {
             family_ok(version, prefix.addr()) && prefix.len() > 0 && !own.contains(prefix)
         };
+        // The subnets of the up OSPF interfaces, each with true if the rule
+        // of the profile takes a gateway in it as the forwarding address.
+        let rule = OspfProfile::of(platform).forwarding_address;
+        let ospf_nets: Vec<(Prefix, bool)> = p
+            .cfg
+            .interfaces
+            .iter()
+            .filter(|f| f.up && f.network != NetworkType::Loopback)
+            .flat_map(|f| {
+                let sets = match rule {
+                    ForwardingRule::BroadcastNotPassive => {
+                        !f.passive && f.network == NetworkType::Broadcast
+                    }
+                    ForwardingRule::AnyInterface => true,
+                    ForwardingRule::NotKnown => false,
+                };
+                f.address
+                    .into_iter()
+                    .chain(f.secondaries.iter().copied())
+                    .map(move |a| (a, sets))
+            })
+            .filter(|((a, len), _)| family_ok(version, *a) && *len <= max_len(*a))
+            .map(|((a, len), sets)| (Prefix::new(a, len), sets))
+            .collect();
         let mut out: BTreeMap<Prefix, Ext> = BTreeMap::new();
         let mut notes = Vec::new();
         let mut left = Vec::new();
@@ -1257,11 +1288,67 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
+            // A gateway in the subnet of an up OSPF interface that is not a
+            // loopback can be the forwarding address of the LSA.
+            let gateways = |prefix: &Prefix| -> Option<&BTreeSet<IpAddr>> {
+                match r.source {
+                    Source::Static => p.input.static_gateways.get(vrf)?.get(prefix),
+                    Source::Bgp => bgp?.next_hops.get(prefix),
+                    _ => None,
+                }
+            };
+            // The forwarding address of each prefix: `Ok(None)` for none,
+            // `Ok(Some(_))` for the one gateway that the rule takes, and
+            // `Err(())` when the address is not known.
+            let forwarding = |prefix: &Prefix| -> Result<Option<IpAddr>, ()> {
+                let Some(g) = gateways(prefix) else {
+                    return Ok(None);
+                };
+                let on: Vec<(IpAddr, bool)> = g
+                    .iter()
+                    .filter_map(|a| {
+                        let nets: Vec<bool> = ospf_nets
+                            .iter()
+                            .filter(|(n, _)| n.contains(*a))
+                            .map(|(_, sets)| *sets)
+                            .collect();
+                        (!nets.is_empty()).then(|| (*a, nets.iter().all(|x| *x)))
+                    })
+                    .collect();
+                match (on.as_slice(), rule) {
+                    ([], _) => Ok(None),
+                    (_, ForwardingRule::NotKnown) => Err(()),
+                    _ if on.iter().all(|(_, sets)| !sets) => Ok(None),
+                    ([(a, true)], _) if g.len() == 1 => Ok(Some(*a)),
+                    _ => Err(()),
+                }
+            };
+            let mut with_fa: Vec<(Prefix, Option<IpAddr>)> = Vec::new();
+            let mut no_fa: Vec<Prefix> = Vec::new();
             for prefix in prefixes {
+                match forwarding(&prefix) {
+                    Ok(fa) => with_fa.push((prefix, fa)),
+                    Err(()) => no_fa.push(prefix),
+                }
+            }
+            if !no_fa.is_empty() {
+                let word = match r.source {
+                    Source::Bgp => "bgp",
+                    _ => "static",
+                };
+                left.push((
+                    GapReach::Prefixes(no_fa),
+                    format!(
+                        "the external LSAs of the {word} routes of {rid} with a forwarding address that is not known are left out"
+                    ),
+                ));
+            }
+            for (prefix, forwarding) in with_fa {
                 out.entry(prefix).or_insert(Ext {
                     metric: r.metric.unwrap_or(redistribute_metric(platform, &r.source)),
                     metric_type: r.metric_type.unwrap_or(2),
                     connected: r.source == Source::Connected,
+                    forwarding,
                     span: r.span.clone(),
                 });
             }
@@ -1289,6 +1376,7 @@ impl<'a> Builder<'a> {
                             .unwrap_or(default_originate_metric(platform, d.always)),
                         metric_type: d.metric_type.unwrap_or(2),
                         connected: false,
+                        forwarding: None,
                         span: d.span.clone(),
                     },
                 );
@@ -1475,7 +1563,7 @@ impl<'a> Builder<'a> {
                         &mut self.v3_lsid,
                         as_id,
                         version,
-                        lsa(LsaType::External, None, prefix, e, None, false),
+                        lsa(LsaType::External, None, prefix, e, e.forwarding, false),
                     ) {
                         as_lost.push(prefix);
                     }
