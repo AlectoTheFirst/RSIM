@@ -527,6 +527,19 @@ impl Reader<'_> {
         }
     }
 
+    /// The `cost` of an interface: 1 to 65535, the 16-bit metric of a router
+    /// LSA (RFC 2328 A.4.2) and of an OSPFv3 router LSA (RFC 5340 A.4.3).
+    /// A cost outside that range is an unhandled line.
+    fn cost(&mut self, i: &Stanza, path: &str) -> Option<u32> {
+        let v: u32 = self.value(i, "cost", path)?;
+        if (1..=65_535).contains(&v) {
+            Some(v)
+        } else {
+            self.bad(format!("{path} cost {v}"), i.get("cost").unwrap_or(i));
+            None
+        }
+    }
+
     fn metric_type(&mut self, s: &Stanza, path: &str) -> Option<u8> {
         let v: u8 = self.value(s, "metric-type", path)?;
         if v == 1 || v == 2 {
@@ -614,7 +627,7 @@ impl Reader<'_> {
         };
         Settings {
             area,
-            cost: self.value(i, "cost", &path),
+            cost: self.cost(i, &path),
             bandwidth_kbps,
             network: self.network_type(i, &path),
             passive,
@@ -1621,6 +1634,50 @@ mod tests {
         assert_eq!((a1.kind, a1.no_summary), (AreaType::Stub, true));
         assert_eq!(p.redistribute[0].route_map.as_deref(), Some("RM6"));
         assert!(p.default_originate.is_some());
+    }
+
+    #[test]
+    fn an_interface_cost_outside_1_to_65535_is_unhandled() {
+        for (proto, [eth0, eth1, eth2]) in [
+            (
+                "ospf",
+                ["192.0.2.1/24", "198.51.100.1/24", "203.0.113.1/24"],
+            ),
+            (
+                "ospfv3",
+                [
+                    "2001:db8:0:1::1/64",
+                    "2001:db8:0:2::1/64",
+                    "2001:db8:0:3::1/64",
+                ],
+            ),
+        ] {
+            let json = format!(
+                r#"{{
+                  "interfaces": {{"ethernet": {{
+                    "eth0": {{"address": "{eth0}"}},
+                    "eth1": {{"address": "{eth1}"}},
+                    "eth2": {{"address": "{eth2}"}}
+                  }}}},
+                  "protocols": {{"{proto}": {{
+                    "parameters": {{"router-id": "192.0.2.1"}},
+                    "interface": {{
+                      "eth0": {{"area": "0", "cost": "65536"}},
+                      "eth1": {{"area": "0", "cost": "0"}},
+                      "eth2": {{"area": "0", "cost": "65535"}}
+                    }}
+                  }}}}
+                }}"#
+            );
+            let p = one(&json);
+            assert_eq!(
+                unhandled(&p),
+                ["interface eth0 cost 65536", "interface eth1 cost 0"],
+                "{proto}"
+            );
+            assert_eq!(iface(&p, "eth0").cost, None, "{proto}");
+            assert_eq!(iface(&p, "eth2").cost, Some(65_535), "{proto}");
+        }
     }
 
     #[test]
