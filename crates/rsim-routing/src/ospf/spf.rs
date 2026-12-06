@@ -26,6 +26,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan, TriePrefixTable};
 
@@ -2087,6 +2088,60 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
     calc
 }
 
+/// The calculations of `jobs`, each a database, the router ID and the
+/// profile of [`compute`], in the order of the jobs. Up to `threads` threads
+/// run them. Each thread takes the next job by its number, and each result
+/// goes to the place of its job.
+pub fn compute_all(
+    jobs: &[(&Database, RouterId, OspfProfile)],
+    threads: usize,
+) -> Vec<Calculation> {
+    let threads = threads.clamp(1, jobs.len().max(1));
+    if threads == 1 {
+        return jobs
+            .iter()
+            .map(|(db, rid, profile)| compute(db, *rid, profile))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, Calculation)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                        let Some((db, rid, profile)) = jobs.get(i) else {
+                            break;
+                        };
+                        done.push((i, compute(db, *rid, profile)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut out: Vec<Option<Calculation>> = (0..jobs.len()).map(|_| None).collect();
+    for (i, calc) in parts.into_iter().flatten() {
+        out[i] = Some(calc);
+    }
+    out.into_iter()
+        .map(|c| c.expect("each job has a calculation"))
+        .collect()
+}
+
+/// The thread count of [`compute_all`] for `jobs` calculations: the
+/// available parallelism of the host, at most `jobs`.
+pub fn threads_for(jobs: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs.max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2343,5 +2398,50 @@ mod tests {
             calc.routes
         );
         assert!(calc.route(p).is_some() || calc.absent_gap(p).is_some());
+    }
+
+    #[test]
+    fn the_parallel_calculations_of_an_area_with_equal_cost_paths_equal_the_sequential_ones() {
+        const SIDE: u8 = 4;
+        let rid = |r: u8, c: u8| v4(&format!("203.0.113.{}", r * SIDE + c + 1));
+        let mut links: BTreeMap<Ipv4Addr, Vec<RouterLink>> = BTreeMap::new();
+        let mut k = 0u8;
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                for (r2, c2) in [(r + 1, c), (r, c + 1)] {
+                    if r2 == SIDE || c2 == SIDE {
+                        continue;
+                    }
+                    let (a, b) = (rid(r, c), rid(r2, c2));
+                    let net = format!("192.0.2.{}", 4 * k);
+                    let near = format!("192.0.2.{}", 4 * k + 1);
+                    let far = format!("192.0.2.{}", 4 * k + 2);
+                    links.entry(a).or_default().extend([
+                        p2p_link(&b.to_string(), &near, 10),
+                        stub_link(&net, "255.255.255.252", 10),
+                    ]);
+                    links.entry(b).or_default().extend([
+                        p2p_link(&a.to_string(), &far, 10),
+                        stub_link(&net, "255.255.255.252", 10),
+                    ]);
+                    k += 1;
+                }
+            }
+        }
+        let mut db = Database::new(Version::V2, "default", "1");
+        for (r, mut l) in links {
+            l.push(stub_link(&r.to_string(), "255.255.255.255", 1));
+            db.insert(router_lsa(&r.to_string(), "0.0.0.0", l));
+        }
+        let profile = OspfProfile::of(Platform::Iosxe);
+        let jobs: Vec<(&Database, RouterId, OspfProfile)> = (0..SIDE)
+            .flat_map(|r| (0..SIDE).map(move |c| (r, c)))
+            .map(|(r, c)| (&db, rid(r, c), profile))
+            .collect();
+        let sequential: Vec<Calculation> = jobs.iter().map(|(d, r, p)| compute(d, *r, p)).collect();
+        let opposite: Prefix = "203.0.113.16/32".parse().unwrap();
+        assert_eq!(sequential[0].route(opposite).unwrap().next_hops.len(), 2);
+        assert_eq!(compute_all(&jobs, 1), sequential);
+        assert_eq!(compute_all(&jobs, 4), sequential);
     }
 }
