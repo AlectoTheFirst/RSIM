@@ -21,13 +21,15 @@ pub mod stage;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
 pub use converge::{
     BaseBgp, BgpResult, Convergence, ConvergenceKind, CycleWitness, Event, GroupResult, Method,
-    Note, Outcome, OverlayCandidate, PartResult, RouteAt, RouteState, WheelSpoke, compute,
+    Note, Outcome, OverlayCandidate, PartResult, RouteAt, RouteState, Routes, WheelSpoke, compute,
     compute_on, install_candidates, overlay_candidates,
 };
 pub use decision::{
@@ -53,7 +55,7 @@ pub use profile::{
     PrivateRule, RedistributeDefaults, RemovePrivate, UndefinedPolicy,
 };
 pub use propagate::{
-    BestPath, BgpInput, IgpView, InputError, NetworkRoute, Observed, OriginateInput,
+    BestPath, BgpInput, IgpView, InputError, Multipath, NetworkRoute, Observed, OriginateInput,
     OriginateStage, Resolution, Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
 };
 pub use redistribute::{IgpRoute, IgpSource, RedistributeStage, redistribute_offer};
@@ -478,8 +480,9 @@ impl fmt::Display for AsPath {
 }
 
 /// The ORIGIN attribute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BgpOrigin {
+    #[default]
     Igp,
     Egp,
     Incomplete,
@@ -523,10 +526,11 @@ pub struct Peer {
     pub kind: SessionKind,
 }
 
-/// One path of a route with its attributes.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BgpPath {
-    pub next_hop: Option<IpAddr>,
+/// The attributes of a path that the paths of many routes share: the AS
+/// path, the origin, the MED, the local preference, the weight, the
+/// communities, the ORIGINATOR_ID and the CLUSTER_LIST.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BgpAttr {
     pub as_path: AsPath,
     pub origin: BgpOrigin,
     pub med: Option<u32>,
@@ -538,6 +542,16 @@ pub struct BgpPath {
     pub large_communities: BTreeSet<LargeCommunity>,
     pub originator_id: Option<Ipv4Addr>,
     pub cluster_list: Vec<Ipv4Addr>,
+}
+
+/// One path of a route with its attributes. The fields of [`BgpAttr`] are
+/// reached through `Deref`, and a write of one of them copies the shared
+/// attributes first. The order of 2 paths is the order of their fields as
+/// they are listed, with the fields of [`BgpAttr`] in place of `attr`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BgpPath {
+    pub next_hop: Option<IpAddr>,
+    pub attr: Arc<BgpAttr>,
     pub peer: Peer,
     /// The IGP cost to the next hop. 0 for a local origination and for a
     /// next hop on a connected subnet.
@@ -552,22 +566,31 @@ pub struct BgpPath {
     pub spans: Vec<SourceSpan>,
 }
 
+impl Deref for BgpPath {
+    type Target = BgpAttr;
+
+    fn deref(&self) -> &BgpAttr {
+        &self.attr
+    }
+}
+
+impl DerefMut for BgpPath {
+    fn deref_mut(&mut self) -> &mut BgpAttr {
+        Arc::make_mut(&mut self.attr)
+    }
+}
+
 impl BgpPath {
     /// A path from `peer` with the origin IGP, no optional attribute and
     /// collected attributes.
     pub fn new(peer: Peer, next_hop: Option<IpAddr>, as_path: AsPath) -> BgpPath {
         BgpPath {
             next_hop,
-            as_path,
-            origin: BgpOrigin::Igp,
-            med: None,
-            local_pref: None,
-            weight: 0,
-            communities: BTreeSet::new(),
-            ext_communities: BTreeSet::new(),
-            large_communities: BTreeSet::new(),
-            originator_id: None,
-            cluster_list: Vec::new(),
+            attr: Arc::new(BgpAttr {
+                as_path,
+                origin: BgpOrigin::Igp,
+                ..BgpAttr::default()
+            }),
             peer,
             igp_cost: 0,
             tag: None,

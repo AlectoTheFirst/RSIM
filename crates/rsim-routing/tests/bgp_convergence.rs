@@ -46,7 +46,7 @@ fn good_gadget_converges_to_its_unique_solution() {
     let r = spp_lab(&s).run();
     assert_eq!(only_group(&r), &Convergence::Converged { note: None });
     assert!(r.groups[0].fixed_point);
-    assert_eq!(spp_paths(&s, &r.routes), stable[0]);
+    assert_eq!(spp_paths(&s, &r, None), stable[0]);
 }
 
 #[test]
@@ -81,7 +81,10 @@ fn disagree_has_exactly_2_stable_outcomes() {
     let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
     };
-    let got: BTreeSet<_> = outcomes.iter().map(|o| spp_paths(&s, &o.routes)).collect();
+    let got: BTreeSet<_> = outcomes
+        .iter()
+        .map(|o| spp_paths(&s, &r, Some(o)))
+        .collect();
     let want: BTreeSet<_> = stable.into_iter().collect();
     assert_eq!(got, want);
     assert!(matches!(
@@ -104,9 +107,13 @@ fn a_unique_solution_with_a_dispute_wheel_converges_with_the_note() {
         panic!("{:?}", r.groups[0].convergence);
     };
     assert_eq!(note.text, NOT_SAFE);
-    let wheel: BTreeSet<_> = note.wheel.iter().map(|w| w.at.device.clone()).collect();
+    let wheel: BTreeSet<_> = note
+        .wheel
+        .iter()
+        .map(|w| r.routes.device(w.at).to_string())
+        .collect();
     assert_eq!(wheel, BTreeSet::from(["n2".to_string(), "n3".to_string()]));
-    assert_eq!(spp_paths(&s, &r.routes), stable[0]);
+    assert_eq!(spp_paths(&s, &r, None), stable[0]);
 }
 
 /// Figure 1 of RFC 3345: the route reflectors Ra with the clients Rb and
@@ -303,11 +310,7 @@ fn disagree_between_2_reflector_clusters_has_2_stable_outcomes() {
             ["rr1", "rr2"]
                 .iter()
                 .map(|d| {
-                    let at = rsim_routing::bgp::RouteAt {
-                        device: d.to_string(),
-                        vrf: "default".to_string(),
-                        key: key(SPP_PREFIX),
-                    };
+                    let at = r.routes.at(d, "default", &key(SPP_PREFIX)).unwrap();
                     match &o.routes[&at] {
                         RouteState::Selected(s) => s.best.next_hop,
                         RouteState::Unknown(u) => panic!("{u}"),
@@ -435,14 +438,17 @@ fn generated_instances_give_the_stable_assignments_of_the_definition() {
                     matches!(conv, Convergence::Converged { .. }),
                     "case {case} {s:?}: {conv:?}"
                 );
-                assert_eq!(spp_paths(&s, &r.routes), stable[0], "case {case} {s:?}");
+                assert_eq!(spp_paths(&s, &r, None), stable[0], "case {case} {s:?}");
             }
             _ => {
                 kinds[1] += 1;
                 let Convergence::MultipleStableOutcomes { outcomes } = conv else {
                     panic!("case {case} {s:?}: {conv:?}");
                 };
-                let got: BTreeSet<_> = outcomes.iter().map(|o| spp_paths(&s, &o.routes)).collect();
+                let got: BTreeSet<_> = outcomes
+                    .iter()
+                    .map(|o| spp_paths(&s, &r, Some(o)))
+                    .collect();
                 assert_eq!(got.len(), outcomes.len(), "case {case}");
                 let want: BTreeSet<_> = stable.iter().cloned().collect();
                 assert_eq!(got, want, "case {case} {s:?}");
@@ -451,7 +457,7 @@ fn generated_instances_give_the_stable_assignments_of_the_definition() {
         if let Convergence::Converged { .. } = conv
             && r.groups[0].fixed_point
         {
-            assert_eq!(spp_paths(&s, &r.routes), stable[0], "case {case}");
+            assert_eq!(spp_paths(&s, &r, None), stable[0], "case {case}");
         }
     }
     assert!(kinds.iter().all(|&k| k > 0), "{kinds:?}");
@@ -596,11 +602,7 @@ fn a_med_cycle_with_no_deterministic_med_has_one_outcome_for_each_order_winner()
     let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
     };
-    let at = rsim_routing::bgp::RouteAt {
-        device: "r1".to_string(),
-        vrf: "default".to_string(),
-        key: key(SPP_PREFIX),
-    };
+    let at = r.routes.at("r1", "default", &key(SPP_PREFIX)).unwrap();
     let hops: BTreeSet<_> = outcomes
         .iter()
         .map(|o| match &o.routes[&at] {
@@ -694,7 +696,7 @@ fn no_convergence_makes_a_route_unknown_that_no_round_of_the_cycle_holds() {
     let Convergence::NoConvergence { cycle } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
     };
-    assert!(!cycle.changing.keys().any(|at| at.device == "n4"));
+    assert!(!cycle.changing.keys().any(|&at| r.routes.device(at) == "n4"));
     assert!(matches!(
         state(&r, "n4", SPP_PREFIX),
         Some(RouteState::Unknown(u)) if u.reason == Reason::NoConvergence
@@ -748,11 +750,7 @@ fn a_med_cycle_with_11_more_candidates_has_one_outcome_for_each_order_winner() {
     let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
     };
-    let at = rsim_routing::bgp::RouteAt {
-        device: "r1".to_string(),
-        vrf: "default".to_string(),
-        key: key(SPP_PREFIX),
-    };
+    let at = r.routes.at("r1", "default", &key(SPP_PREFIX)).unwrap();
     let hops: BTreeSet<_> = outcomes
         .iter()
         .map(|o| match &o.routes[&at] {
@@ -882,7 +880,10 @@ fn forward_pass_records_per_component_cycle_witness() {
         panic!("expected NoConvergence: {:?}", r.groups);
     };
     assert!(
-        cycle.changing.keys().all(|k| k.device.starts_with("b_")),
+        cycle
+            .changing
+            .keys()
+            .all(|&k| r.routes.device(k).starts_with("b_")),
         "{:?}",
         cycle.changing.keys().collect::<Vec<_>>()
     );

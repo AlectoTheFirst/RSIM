@@ -70,9 +70,11 @@
 //!    variables and the prefixes of the component, the limit and the steps.
 //!    It never gives one of the 3 results.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
@@ -83,7 +85,9 @@ use super::propagate::{
     BestPath, BgpInput, Cand, Choice, Group, IgpView, InputError, Net, Selection, Source, inside,
 };
 use super::session::Offer;
-use super::{BgpPath, Family, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown};
+use super::{
+    BgpAttr, BgpPath, Family, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown,
+};
 use crate::install::Candidate;
 use crate::platform::{Origin, Platform};
 
@@ -102,12 +106,13 @@ pub const OTHER_STATE: &str = "another stable state is possible";
 /// The steps of the search of one component in [`compute`].
 pub const SEARCH_STEP_LIMIT: usize = 1_000_000;
 
-/// A route key at a process.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A route key at a process: the index of the process in
+/// [`Routes::processes`] and the index of the key in [`Routes::keys`]. The
+/// order of the indices is the order of the device, the VRF and the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RouteAt {
-    pub device: String,
-    pub vrf: String,
-    pub key: RouteKey,
+    pub process: u32,
+    pub key: u32,
 }
 
 /// The computed state of a route at a process.
@@ -279,7 +284,7 @@ pub enum Event {
 pub struct BgpResult {
     /// The state of each route with a path. The routes of a component with
     /// a result other than `Converged` are unknown.
-    pub routes: BTreeMap<RouteAt, RouteState>,
+    pub routes: Routes,
     pub groups: Vec<GroupResult>,
     pub events: Vec<Event>,
     /// The worst result over the groups. `Converged` with no group.
@@ -288,9 +293,160 @@ pub struct BgpResult {
     pub affected: BTreeSet<RouteKey>,
 }
 
+/// The routes of one prefix group: rows that the groups of a prefix
+/// equivalence class share, with the keys of the group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Table {
+    /// The routes in the order of [`RouteAt`], with the key indices of the
+    /// group that computes them.
+    rows: Arc<Vec<(RouteAt, RouteState)>>,
+    /// The key index of the rows and the key index of this group of each
+    /// key that differs, in the order of the key. The map keeps the order.
+    keys: Vec<(u32, u32)>,
+}
+
+impl Table {
+    fn own(rows: Vec<(RouteAt, RouteState)>) -> Table {
+        Table {
+            rows: Arc::new(rows),
+            keys: Vec::new(),
+        }
+    }
+
+    fn to_own(&self, key: u32) -> u32 {
+        self.keys
+            .iter()
+            .find(|&&(r, _)| r == key)
+            .map_or(key, |&(_, o)| o)
+    }
+
+    fn to_rows(&self, key: u32) -> u32 {
+        self.keys
+            .iter()
+            .find(|&&(_, o)| o == key)
+            .map_or(key, |&(r, _)| r)
+    }
+}
+
+/// The state of each route of a [`BgpResult`] by process and key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Routes {
+    /// The device and the VRF of each process, in this order.
+    processes: Vec<(String, String)>,
+    /// The keys of the calculation, in their order.
+    keys: Vec<RouteKey>,
+    /// The table of each key, `u32::MAX` for a key with no table.
+    table_of: Vec<u32>,
+    /// The table of each group, by the index of the group.
+    tables: Vec<Table>,
+}
+
+impl Routes {
+    /// The device and the VRF of each process, in their order.
+    pub fn processes(&self) -> &[(String, String)] {
+        &self.processes
+    }
+
+    /// The keys of the calculation, in their order.
+    pub fn keys(&self) -> &[RouteKey] {
+        &self.keys
+    }
+
+    pub fn device(&self, at: RouteAt) -> &str {
+        &self.processes[at.process as usize].0
+    }
+
+    pub fn vrf(&self, at: RouteAt) -> &str {
+        &self.processes[at.process as usize].1
+    }
+
+    pub fn key(&self, at: RouteAt) -> RouteKey {
+        self.keys[at.key as usize]
+    }
+
+    /// The indices of `key` at the process of `device` and `vrf`, when the
+    /// calculation has both.
+    pub fn at(&self, device: &str, vrf: &str, key: &RouteKey) -> Option<RouteAt> {
+        let process = self
+            .processes
+            .binary_search_by(|(d, v)| (d.as_str(), v.as_str()).cmp(&(device, vrf)))
+            .ok()?;
+        let key = self.keys.binary_search(key).ok()?;
+        Some(RouteAt {
+            process: process as u32,
+            key: key as u32,
+        })
+    }
+
+    /// The state of the route `at`, `None` for a route with no path.
+    pub fn get(&self, at: RouteAt) -> Option<Cow<'_, RouteState>> {
+        let t = &self.tables[*self.table_of.get(at.key as usize)? as usize];
+        let probe = RouteAt {
+            process: at.process,
+            key: t.to_rows(at.key),
+        };
+        let i = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)).ok()?;
+        Some(Cow::Borrowed(&t.rows[i].1))
+    }
+
+    /// The state of the route of `key` at the process of `device` and `vrf`.
+    pub fn route(&self, device: &str, vrf: &str, key: &RouteKey) -> Option<Cow<'_, RouteState>> {
+        self.get(self.at(device, vrf, key)?)
+    }
+
+    pub fn contains(&self, device: &str, vrf: &str, key: &RouteKey) -> bool {
+        self.route(device, vrf, key).is_some()
+    }
+
+    /// Sets the state of the route `at`, which has a path.
+    pub fn set(&mut self, at: RouteAt, state: RouteState) {
+        let Some(&ti) = self.table_of.get(at.key as usize) else {
+            return;
+        };
+        let Some(t) = self.tables.get_mut(ti as usize) else {
+            return;
+        };
+        let probe = RouteAt {
+            process: at.process,
+            key: t.to_rows(at.key),
+        };
+        if let Ok(i) = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)) {
+            Arc::make_mut(&mut t.rows)[i].1 = state;
+        }
+    }
+
+    /// The count of routes.
+    pub fn len(&self) -> usize {
+        self.tables.iter().map(|t| t.rows.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.iter().all(|t| t.rows.is_empty())
+    }
+
+    /// Each route with its state, in the order of [`RouteAt`].
+    pub fn iter(&self) -> impl Iterator<Item = (RouteAt, Cow<'_, RouteState>)> + '_ {
+        let mut order: Vec<(RouteAt, u32, u32)> = Vec::with_capacity(self.len());
+        for (ti, t) in self.tables.iter().enumerate() {
+            for (ri, (a, _)) in t.rows.iter().enumerate() {
+                let at = RouteAt {
+                    process: a.process,
+                    key: t.to_own(a.key),
+                };
+                order.push((at, ti as u32, ri as u32));
+            }
+        }
+        order.sort_unstable();
+        order.into_iter().map(move |(at, ti, ri)| {
+            let t = &self.tables[ti as usize];
+            (at, Cow::Borrowed(&t.rows[ri as usize].1))
+        })
+    }
+}
+
 /// The prefix groups of the input, in the order of their first key.
 pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
-    let keys: Vec<RouteKey> = net.keys().into_iter().collect();
+    let keys = &net.key_list;
     let mut parent: Vec<usize> = (0..keys.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {
@@ -333,11 +489,10 @@ pub(crate) fn key_groups(net: &Net<'_>) -> Vec<BTreeSet<RouteKey>> {
 }
 
 fn route_at(g: &Group<'_, '_>, v: usize) -> RouteAt {
-    let (p, key) = g.at(v);
+    let (i, key) = g.vars[v];
     RouteAt {
-        device: p.device.clone(),
-        vrf: p.vrf.clone(),
-        key,
+        process: i as u32,
+        key: g.net.key_id(&key),
     }
 }
 
@@ -379,7 +534,7 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
             (BestPath::Path(p), c) => match c.selection_of(p) {
                 Some(sel) => {
                     routes.insert(route_at(g, v), RouteState::Selected(Box::new(sel.clone())));
-                    Some(sel.multipath.iter().map(plain).collect())
+                    Some(sel.multipath().map(plain).collect())
                 }
                 None => None,
             },
@@ -1027,10 +1182,10 @@ fn collected_pass(g: &Group<'_, '_>, part: &[usize]) -> Result<Vec<BestPath>, St
             .candidates(v, &get)
             .expect("a closed component gives each variable");
         if g.choose(v, &cands).pick() != state[idx] {
-            let at = route_at(g, v);
-            by.entry((at.device, at.vrf))
+            let (p, key) = g.at(v);
+            by.entry((p.device.clone(), p.vrf.clone()))
                 .or_default()
-                .insert(at.key.prefix.to_string());
+                .insert(key.prefix.to_string());
         }
     }
     let list: Vec<String> = by
@@ -1308,10 +1463,10 @@ impl Derive<'_, '_, '_, '_> {
         match self.assign[li].ok_or(Fail::Missing)? {
             Assign::Empty => Ok(BestPath::None),
             Assign::Unknown => {
-                let at = route_at(g, v);
+                let (p, key) = g.at(v);
                 Ok(BestPath::Unknown(Unknown::new(
                     Reason::SelectionNotKnown,
-                    format!("{} at {} {}", at.key.prefix, at.device, at.vrf),
+                    format!("{} at {} {}", key.prefix, p.device, p.vrf),
                 )))
             }
             Assign::From(Source::Network) => {
@@ -1601,7 +1756,7 @@ fn outcome_key_part(
             (BestPath::Unknown(_), _) => None,
             (BestPath::Path(p), c) => c
                 .selection_of(p)
-                .map(|sel| sel.multipath.iter().map(plain).collect()),
+                .map(|sel| sel.multipath().map(plain).collect()),
         };
         let held = g.suppressed(v, &get).expect("a full state");
         let sent = g.outlinks[v]
@@ -2684,105 +2839,131 @@ fn remap_key(k: RouteKey, to: Prefix) -> RouteKey {
     RouteKey { prefix: to, ..k }
 }
 
-fn remap_route_at(a: &RouteAt, to: Prefix) -> RouteAt {
-    RouteAt {
-        device: a.device.clone(),
-        vrf: a.vrf.clone(),
-        key: remap_key(a.key, to),
+/// A map of the indices of the routes of one group to the indices of the
+/// routes of another group: the process of each process index, and the
+/// key of each key index that differs. Each map keeps the order of
+/// [`RouteAt`].
+struct AtMap {
+    /// `None` when each process index stays.
+    processes: Option<Vec<u32>>,
+    keys: Vec<(u32, u32)>,
+}
+
+impl AtMap {
+    fn at(&self, a: RouteAt) -> RouteAt {
+        RouteAt {
+            process: self
+                .processes
+                .as_ref()
+                .map_or(a.process, |m| m[a.process as usize]),
+            key: self
+                .keys
+                .iter()
+                .find(|&&(from, _)| from == a.key)
+                .map_or(a.key, |&(_, to)| to),
+        }
+    }
+
+    fn convergence(&self, c: &Convergence) -> Convergence {
+        match c {
+            Convergence::Converged { note } => Convergence::Converged {
+                note: note.as_ref().map(|n| Note {
+                    text: n.text,
+                    wheel: n
+                        .wheel
+                        .iter()
+                        .map(|w| WheelSpoke {
+                            at: self.at(w.at),
+                            through: self.at(w.through),
+                            prefers: w.prefers.clone(),
+                        })
+                        .collect(),
+                }),
+            },
+            Convergence::MultipleStableOutcomes { outcomes } => {
+                Convergence::MultipleStableOutcomes {
+                    outcomes: outcomes
+                        .iter()
+                        .map(|o| Outcome {
+                            routes: o
+                                .routes
+                                .iter()
+                                .map(|(a, s)| (self.at(*a), s.clone()))
+                                .collect(),
+                        })
+                        .collect(),
+                }
+            }
+            Convergence::NoConvergence { cycle } => Convergence::NoConvergence {
+                cycle: CycleWitness {
+                    first_round: cycle.first_round,
+                    length: cycle.length,
+                    changing: cycle
+                        .changing
+                        .iter()
+                        .map(|(a, bs)| (self.at(*a), bs.clone()))
+                        .collect(),
+                },
+            },
+            Convergence::Unknown { reason } => Convergence::Unknown {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    /// The result of the group `res` with each key changed by `keys`.
+    fn group(&self, res: &GroupResult, keys: impl Fn(RouteKey) -> RouteKey) -> GroupResult {
+        GroupResult {
+            keys: res.keys.iter().map(|&k| keys(k)).collect(),
+            convergence: self.convergence(&res.convergence),
+            rounds: res.rounds,
+            fixed_point: res.fixed_point,
+            parts: res
+                .parts
+                .iter()
+                .map(|p| PartResult {
+                    keys: p.keys.iter().map(|&k| keys(k)).collect(),
+                    observed: p.observed.iter().map(|&a| self.at(a)).collect(),
+                    ..p.clone()
+                })
+                .collect(),
+            used_observed: res.used_observed,
+        }
+    }
+
+    /// The events `events` as the events of group `gi`.
+    fn events(&self, events: &[Event], gi: usize) -> Vec<Event> {
+        events
+            .iter()
+            .map(|e| match e {
+                Event::Round { round, changed, .. } => Event::Round {
+                    group: gi,
+                    round: *round,
+                    changed: changed.iter().map(|&a| self.at(a)).collect(),
+                },
+                Event::Search {
+                    outcomes, result, ..
+                } => Event::Search {
+                    group: gi,
+                    outcomes: *outcomes,
+                    result: *result,
+                },
+            })
+            .collect()
+    }
+
+    /// The rows `rows` with the indices of this map.
+    fn rows(&self, rows: &[(RouteAt, RouteState)]) -> Vec<(RouteAt, RouteState)> {
+        rows.iter().map(|(a, s)| (self.at(*a), s.clone())).collect()
     }
 }
 
-fn remap_convergence(c: &Convergence, to: Prefix) -> Option<Convergence> {
-    Some(match c {
-        Convergence::Converged { note } => Convergence::Converged {
-            note: note.as_ref().map(|n| Note {
-                text: n.text,
-                wheel: n
-                    .wheel
-                    .iter()
-                    .map(|w| WheelSpoke {
-                        at: remap_route_at(&w.at, to),
-                        through: remap_route_at(&w.through, to),
-                        prefers: w.prefers.clone(),
-                    })
-                    .collect(),
-            }),
-        },
-        Convergence::MultipleStableOutcomes { outcomes } => Convergence::MultipleStableOutcomes {
-            outcomes: outcomes
-                .iter()
-                .map(|o| Outcome {
-                    routes: o
-                        .routes
-                        .iter()
-                        .map(|(a, s)| (remap_route_at(a, to), s.clone()))
-                        .collect(),
-                })
-                .collect(),
-        },
-        Convergence::NoConvergence { cycle } => Convergence::NoConvergence {
-            cycle: CycleWitness {
-                first_round: cycle.first_round,
-                length: cycle.length,
-                changing: cycle
-                    .changing
-                    .iter()
-                    .map(|(a, bs)| (remap_route_at(a, to), bs.clone()))
-                    .collect(),
-            },
-        },
-        Convergence::Unknown { .. } => return None,
-    })
-}
-
-fn remap_group(
-    gi: usize,
-    to: Prefix,
-    rep_res: &GroupResult,
-    rep_routes: &BTreeMap<RouteAt, RouteState>,
-    rep_events: &[Event],
-) -> Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)> {
-    let convergence = remap_convergence(&rep_res.convergence, to)?;
-    let keys: BTreeSet<RouteKey> = rep_res.keys.iter().map(|&k| remap_key(k, to)).collect();
-    let parts: Vec<PartResult> = rep_res
-        .parts
-        .iter()
-        .map(|p| PartResult {
-            keys: p.keys.iter().map(|&k| remap_key(k, to)).collect(),
-            observed: p.observed.iter().map(|a| remap_route_at(a, to)).collect(),
-            ..p.clone()
-        })
-        .collect();
-    let res = GroupResult {
-        keys,
-        convergence,
-        rounds: rep_res.rounds,
-        fixed_point: rep_res.fixed_point,
-        parts,
-        used_observed: rep_res.used_observed,
-    };
-    let routes: BTreeMap<RouteAt, RouteState> = rep_routes
-        .iter()
-        .map(|(a, s)| (remap_route_at(a, to), s.clone()))
-        .collect();
-    let events: Vec<Event> = rep_events
-        .iter()
-        .map(|e| match e {
-            Event::Round { round, changed, .. } => Event::Round {
-                group: gi,
-                round: *round,
-                changed: changed.iter().map(|a| remap_route_at(a, to)).collect(),
-            },
-            Event::Search {
-                outcomes, result, ..
-            } => Event::Search {
-                group: gi,
-                outcomes: *outcomes,
-                result: *result,
-            },
-        })
-        .collect();
-    Some((res, routes, events))
+/// The map of the key indices of the group `from` of `net` to the key
+/// indices of the group of the same keys at the prefix `to`.
+fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u32)> {
+    from.iter()
+        .map(|k| (net.key_id(k), net.key_id(&remap_key(*k, to))))
+        .collect()
 }
 
 /// True if the prefix group `keys` has the same variable set, domains,
@@ -2939,26 +3120,6 @@ fn same_group_inputs(
     true
 }
 
-fn remap_events(events: &[Event], gi: usize) -> Vec<Event> {
-    events
-        .iter()
-        .map(|e| match e {
-            Event::Round { round, changed, .. } => Event::Round {
-                group: gi,
-                round: *round,
-                changed: changed.clone(),
-            },
-            Event::Search {
-                outcomes, result, ..
-            } => Event::Search {
-                group: gi,
-                outcomes: *outcomes,
-                result: *result,
-            },
-        })
-        .collect()
-}
-
 /// [`compute`] with `limit` steps for the search of each component.
 pub fn compute_with_limit(
     input: &BgpInput,
@@ -2966,6 +3127,95 @@ pub fn compute_with_limit(
     limit: usize,
 ) -> Result<BgpResult, InputError> {
     compute_with_limit_on(input, igp, limit, None)
+}
+
+/// The result of one group: the group result, its routes and its events.
+type Slot = (GroupResult, Table, Vec<Event>);
+
+/// The rows of `t` with the key indices of its group.
+fn own_rows(t: &Table) -> Vec<(RouteAt, RouteState)> {
+    t.rows
+        .iter()
+        .map(|(a, s)| {
+            (
+                RouteAt {
+                    process: a.process,
+                    key: t.to_own(a.key),
+                },
+                s.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The slots of the groups of `net` that take the result of their group in
+/// `b`, by group.
+fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) -> Vec<Option<Slot>> {
+    let mut slots: Vec<Option<Slot>> = (0..groups_keys.len()).map(|_| None).collect();
+    let Ok(base_net) = Net::new(b.input, b.igp) else {
+        return slots;
+    };
+    let base_by_keys: BTreeMap<&BTreeSet<RouteKey>, usize> = b
+        .result
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (&g.keys, i))
+        .collect();
+    let routes = &b.result.routes;
+    let processes = (routes.processes.len() != net.procs.len()
+        || routes
+            .processes
+            .iter()
+            .zip(&net.procs)
+            .any(|((d, v), p)| *d != p.device || *v != p.vrf))
+    .then(|| {
+        routes
+            .processes
+            .iter()
+            .map(|(d, v)| {
+                net.procs
+                    .binary_search_by(|p| (p.device.as_str(), p.vrf.as_str()).cmp(&(d, v)))
+                    .map_or(u32::MAX, |i| i as u32)
+            })
+            .collect::<Vec<u32>>()
+    });
+    let mut base_events: BTreeMap<usize, Vec<&Event>> = BTreeMap::new();
+    for ev in &b.result.events {
+        let (Event::Round { group, .. } | Event::Search { group, .. }) = ev;
+        base_events.entry(*group).or_default().push(ev);
+    }
+    for (gi, keys) in groups_keys.iter().enumerate() {
+        let Some(&bgi) = base_by_keys.get(keys) else {
+            continue;
+        };
+        let res = &b.result.groups[bgi];
+        if !same_group_inputs(net, keys, &base_net, res) {
+            continue;
+        }
+        let map = AtMap {
+            processes: processes.clone(),
+            keys: keys
+                .iter()
+                .map(|k| {
+                    let from = routes.keys.binary_search(k).map_or(u32::MAX, |i| i as u32);
+                    (from, net.key_id(k))
+                })
+                .filter(|(from, to)| from != to)
+                .collect(),
+        };
+        let table = match routes.tables.get(bgi) {
+            Some(t) if map.processes.is_none() && map.keys.is_empty() => t.clone(),
+            Some(t) => Table::own(map.rows(&own_rows(t))),
+            None => Table::own(Vec::new()),
+        };
+        let evs: Vec<Event> = base_events
+            .get(&bgi)
+            .map(|e| e.iter().map(|&e| e.clone()).collect())
+            .unwrap_or_default();
+        slots[gi] = Some((map.group(res, |k| k), table, map.events(&evs, gi)));
+    }
+    slots
 }
 
 fn compute_with_limit_on(
@@ -2979,66 +3229,10 @@ fn compute_with_limit_on(
     let total = groups_keys.len();
     let matchers = prefix_matchers(&net);
 
-    type Slot = Option<(GroupResult, BTreeMap<RouteAt, RouteState>, Vec<Event>)>;
-    let mut slots: Vec<Slot> = (0..total).map(|_| None).collect();
-
-    if let Some(b) = base
-        && let Ok(base_net) = Net::new(b.input, b.igp)
-    {
-        let base_by_keys: BTreeMap<&BTreeSet<RouteKey>, usize> = b
-            .result
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| (&g.keys, i))
-            .collect();
-        let mut candidates: Vec<(usize, usize)> = Vec::new();
-        for (gi, keys) in groups_keys.iter().enumerate() {
-            if let Some(&bgi) = base_by_keys.get(keys) {
-                candidates.push((gi, bgi));
-            }
-        }
-        let mut reused_bgi: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (gi, bgi) in candidates {
-            if same_group_inputs(&net, &groups_keys[gi], &base_net, &b.result.groups[bgi]) {
-                reused_bgi.entry(bgi).or_default().push(gi);
-            }
-        }
-        if !reused_bgi.is_empty() {
-            let mut key_to_bgi: BTreeMap<RouteKey, usize> = BTreeMap::new();
-            for &bgi in reused_bgi.keys() {
-                for &k in &b.result.groups[bgi].keys {
-                    key_to_bgi.insert(k, bgi);
-                }
-            }
-            let mut base_routes: BTreeMap<usize, BTreeMap<RouteAt, RouteState>> = BTreeMap::new();
-            for (at, state) in &b.result.routes {
-                if let Some(&bgi) = key_to_bgi.get(&at.key) {
-                    base_routes
-                        .entry(bgi)
-                        .or_default()
-                        .insert(at.clone(), state.clone());
-                }
-            }
-            let mut base_events: BTreeMap<usize, Vec<Event>> = BTreeMap::new();
-            for ev in &b.result.events {
-                let bgi = match ev {
-                    Event::Round { group, .. } | Event::Search { group, .. } => *group,
-                };
-                if reused_bgi.contains_key(&bgi) {
-                    base_events.entry(bgi).or_default().push(ev.clone());
-                }
-            }
-            for (bgi, gis) in reused_bgi {
-                let res = &b.result.groups[bgi];
-                let rs = base_routes.remove(&bgi).unwrap_or_default();
-                let evs = base_events.remove(&bgi).unwrap_or_default();
-                for gi in gis {
-                    slots[gi] = Some((res.clone(), rs.clone(), remap_events(&evs, gi)));
-                }
-            }
-        }
-    }
+    let mut slots: Vec<Option<Slot>> = match base {
+        Some(b) => reused(&net, &groups_keys, b),
+        None => (0..total).map(|_| None).collect(),
+    };
 
     let mut pec_map: BTreeMap<PecSig, Vec<(usize, Prefix)>> = BTreeMap::new();
     let mut work_units: Vec<Vec<(usize, Option<Prefix>)>> = Vec::new();
@@ -3059,39 +3253,43 @@ fn compute_with_limit_on(
         work_units.push(members.into_iter().map(|(gi, p)| (gi, Some(p))).collect());
     }
 
+    let run = |gi: usize| -> Slot {
+        let mut ev = Vec::new();
+        let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
+        (r, Table::own(rs.into_iter().collect()), ev)
+    };
     let solve_unit = |unit: &[(usize, Option<Prefix>)]| -> Vec<(usize, Slot)> {
         let (rep_gi, _) = unit[0];
-        let mut rep_events = Vec::new();
-        let (rep_res, rep_routes) =
-            run_group(&net, rep_gi, &groups_keys[rep_gi], limit, &mut rep_events);
+        let (rep_res, rep_table, rep_events) = run(rep_gi);
         let reusable = unit.len() > 1
             && !matches!(rep_res.convergence, Convergence::Unknown { .. })
             && rep_res.parts.iter().all(|p| p.observed.is_empty())
-            && rep_routes.values().all(|s| match s {
+            && rep_table.rows.iter().all(|(_, s)| match s {
                 RouteState::Selected(_) => true,
                 RouteState::Unknown(u) => !matches!(u.reason, Reason::ConvergenceNotDetermined),
             });
         let mut out = Vec::with_capacity(unit.len());
-        if reusable {
-            for &(gi, p) in &unit[1..] {
-                let to = p.expect("PEC member has a single prefix");
-                if let Some((r, rs, ev)) = remap_group(gi, to, &rep_res, &rep_routes, &rep_events) {
-                    out.push((gi, Some((r, rs, ev))));
-                } else {
-                    let mut ev = Vec::new();
-                    let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
-                    out.push((gi, Some((r, rs, ev))));
-                }
+        for &(gi, p) in &unit[1..] {
+            if !reusable {
+                out.push((gi, run(gi)));
+                continue;
             }
-            out.push((rep_gi, Some((rep_res, rep_routes, rep_events))));
-        } else {
-            out.push((rep_gi, Some((rep_res, rep_routes, rep_events))));
-            for &(gi, _) in &unit[1..] {
-                let mut ev = Vec::new();
-                let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
-                out.push((gi, Some((r, rs, ev))));
-            }
+            let to = p.expect("a member of a class has 1 prefix");
+            let map = AtMap {
+                processes: None,
+                keys: key_map(&net, &groups_keys[rep_gi], to),
+            };
+            let table = Table::own(map.rows(&rep_table.rows));
+            out.push((
+                gi,
+                (
+                    map.group(&rep_res, |k| remap_key(k, to)),
+                    table,
+                    map.events(&rep_events, gi),
+                ),
+            ));
         }
+        out.push((rep_gi, (rep_res, rep_table, rep_events)));
         out
     };
 
@@ -3105,7 +3303,7 @@ fn compute_with_limit_on(
     if num_threads <= 1 {
         for unit in &work_units {
             for (gi, slot) in solve_unit(unit) {
-                slots[gi] = slot;
+                slots[gi] = Some(slot);
             }
         }
     } else {
@@ -3134,17 +3332,25 @@ fn compute_with_limit_on(
         });
         for chunk in chunks {
             for (gi, slot) in chunk {
-                slots[gi] = slot;
+                slots[gi] = Some(slot);
             }
         }
     }
 
-    let mut routes = BTreeMap::new();
+    let mut table_of = vec![u32::MAX; net.key_list.len()];
+    let mut tables = Vec::with_capacity(total);
     let mut groups = Vec::with_capacity(total);
     let mut events = Vec::new();
-    for slot in slots {
-        let (r, rs, ev) = slot.expect("every prefix group ran");
-        routes.extend(rs);
+    let mut attrs = Interner::default();
+    for (gi, slot) in slots.into_iter().enumerate() {
+        let (r, mut t, ev) = slot.expect("every prefix group ran");
+        for k in &groups_keys[gi] {
+            table_of[net.key_id(k) as usize] = gi as u32;
+        }
+        if let Some(rows) = Arc::get_mut(&mut t.rows) {
+            attrs.rows(rows);
+        }
+        tables.push(t);
         groups.push(r);
         events.extend(ev);
     }
@@ -3159,12 +3365,49 @@ fn compute_with_limit_on(
         .flat_map(|g| g.keys.iter().copied())
         .collect();
     Ok(BgpResult {
-        routes,
+        routes: Routes {
+            processes: net
+                .procs
+                .iter()
+                .map(|p| (p.device.clone(), p.vrf.clone()))
+                .collect(),
+            keys: net.key_list.clone(),
+            table_of,
+            tables,
+        },
         groups,
         events,
         worst,
         affected,
     })
+}
+
+/// The shared attributes of the paths of a result, one value of each.
+#[derive(Default)]
+struct Interner {
+    held: std::collections::HashSet<Arc<BgpAttr>>,
+}
+
+impl Interner {
+    fn path(&mut self, p: &mut BgpPath) {
+        match self.held.get(&p.attr) {
+            Some(a) => p.attr = a.clone(),
+            None => {
+                self.held.insert(p.attr.clone());
+            }
+        }
+    }
+
+    fn rows(&mut self, rows: &mut [(RouteAt, RouteState)]) {
+        for (_, s) in rows {
+            if let RouteState::Selected(sel) = s {
+                self.path(&mut sel.best);
+                for p in &mut sel.others {
+                    self.path(p);
+                }
+            }
+        }
+    }
 }
 
 const PLATFORMS: [Platform; 5] = [
@@ -3202,29 +3445,28 @@ pub fn overlay_candidates(
         .collect();
     let lowest = lowest_ebgp();
     let mut out: BTreeMap<(String, String), Vec<OverlayCandidate>> = BTreeMap::new();
-    for (at, state) in &result.routes {
-        let RouteState::Selected(sel) = state else {
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let RouteState::Selected(sel) = &*state else {
             continue;
         };
-        if at.key.family == Family::EvpnIpPrefix
-            || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn)
-        {
+        let key = routes.key(at);
+        if key.family == Family::EvpnIpPrefix || !sel.best.leaked.as_ref().is_some_and(|l| l.evpn) {
             continue;
         }
-        let profile = profiles.get(&(at.device.as_str(), at.vrf.as_str()));
-        let mut tunnel_ends: Vec<IpAddr> =
-            sel.multipath.iter().filter_map(|p| p.next_hop).collect();
+        let (device, vrf) = (routes.device(at), routes.vrf(at));
+        let profile = profiles.get(&(device, vrf));
+        let mut tunnel_ends: Vec<IpAddr> = sel.multipath().filter_map(|p| p.next_hop).collect();
         tunnel_ends.sort();
         tunnel_ends.dedup();
-        out.entry((at.device.clone(), at.vrf.clone()))
+        out.entry((device.to_string(), vrf.to_string()))
             .or_default()
             .push(OverlayCandidate {
-                prefix: at.key.prefix,
+                prefix: key.prefix,
                 distance: profile.map_or(lowest, |p| p.distance(sel.best.peer.kind)),
                 tunnel_ends,
                 spans: sel
-                    .multipath
-                    .iter()
+                    .multipath()
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect(),
             });
@@ -3263,19 +3505,21 @@ pub fn install_candidates(
         .collect();
     let mut out: BTreeMap<(String, String), Vec<Candidate>> = BTreeMap::new();
     let lowest = lowest_ebgp();
-    for (at, state) in &result.routes {
-        if at.key.family == Family::EvpnIpPrefix {
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let key = routes.key(at);
+        if key.family == Family::EvpnIpPrefix {
             continue;
         }
-        let profile = profiles.get(&(at.device.as_str(), at.vrf.as_str()));
-        let prefix = at.key.prefix;
-        let cand = match state {
+        let (device, vrf) = (routes.device(at), routes.vrf(at));
+        let profile = profiles.get(&(device, vrf));
+        let prefix = key.prefix;
+        let cand = match &*state {
             RouteState::Selected(sel) => {
                 let kind = sel.best.peer.kind;
                 let distance = profile.map_or(lowest, |p| p.distance(kind));
                 let spans: Vec<_> = sel
-                    .multipath
-                    .iter()
+                    .multipath()
                     .flat_map(|p| p.spans.iter().cloned())
                     .collect();
                 match (kind, &sel.best.leaked) {
@@ -3297,7 +3541,7 @@ pub fn install_candidates(
                     (SessionKind::Local(_), _) => continue,
                     _ => {
                         let mut gateways: Vec<_> =
-                            sel.multipath.iter().filter_map(|p| p.next_hop).collect();
+                            sel.multipath().filter_map(|p| p.next_hop).collect();
                         gateways.dedup();
                         Candidate::via(
                             prefix,
@@ -3319,7 +3563,7 @@ pub fn install_candidates(
                 ),
             ),
         };
-        out.entry((at.device.clone(), at.vrf.clone()))
+        out.entry((device.to_string(), vrf.to_string()))
             .or_default()
             .push(cand);
     }
@@ -3537,11 +3781,7 @@ mod tests {
                 res.groups[0].convergence
             );
         };
-        let r1_at = RouteAt {
-            device: "r1".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-            key,
-        };
+        let r1_at = res.routes.at("r1", DEFAULT_VRF, &key).unwrap();
         let has_alt = outcomes.iter().any(|o| {
             matches!(
                 o.routes.get(&r1_at),

@@ -16,7 +16,7 @@ use rsim_routing::bgp::{
     compute, export, install_candidates, receive,
 };
 use rsim_routing::bgp::{AsPathLine, AsPathList, BaseBgp, RemovePrivateAs, compute_on};
-use rsim_routing::bgp::{ConvergenceKind, Method, Note, Observed, RouteAt, RoutingStage};
+use rsim_routing::bgp::{ConvergenceKind, Method, Note, Observed, RoutingStage};
 
 const P: &str = "203.0.113.0/24";
 
@@ -464,6 +464,44 @@ fn dual_homed(maximum_paths: Option<u32>) -> Lab {
 }
 
 #[test]
+fn a_selection_holds_its_best_path_once_and_2_prefixes_share_the_attributes() {
+    const Q: &str = "198.51.100.0/24";
+    let mut lab = dual_homed(Some(2));
+    lab.seed("r1", "192.0.2.1", 64500, Q, &[64500], None);
+    lab.seed("r1", "192.0.2.5", 64500, Q, &[64500], None);
+    let r = lab.run();
+    let (p, q) = (best(&r, "r1", P).unwrap(), best(&r, "r1", Q).unwrap());
+    assert_eq!(p.others.len(), 1);
+    assert_ne!(p.others[0].next_hop, p.best.next_hop);
+    assert_eq!(p.multipath().next(), Some(&p.best));
+    let sel = |k: &str| match r.routes.route("r1", "default", &key(k)).unwrap() {
+        std::borrow::Cow::Borrowed(RouteState::Selected(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    assert!(std::sync::Arc::ptr_eq(&sel(P).best.attr, &sel(Q).best.attr));
+    assert!(std::sync::Arc::ptr_eq(
+        &sel(P).others[0].attr,
+        &sel(Q).best.attr
+    ));
+    assert_eq!(p.best.attr, q.best.attr);
+    let names: Vec<(String, String, RouteKey)> = r
+        .routes
+        .iter()
+        .map(|(at, _)| {
+            (
+                r.routes.device(at).to_string(),
+                r.routes.vrf(at).to_string(),
+                r.routes.key(at),
+            )
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    assert_eq!(names.len(), 2);
+}
+
+#[test]
 fn a_dual_homed_ebgp_prefix_under_maximum_paths_converges_with_2_paths() {
     let lab = dual_homed(Some(2));
     let r = lab.run();
@@ -477,7 +515,7 @@ fn a_dual_homed_ebgp_prefix_under_maximum_paths_converges_with_2_paths() {
         }
     );
     let b = best(&r, "r1", P).unwrap();
-    assert_eq!(b.multipath.len(), 2);
+    assert_eq!(b.multipath().len(), 2);
     let inst = install_candidates(&r, &lab.input.processes);
     let c = &inst[&("r1".to_string(), "default".to_string())][0];
     assert_eq!(c.distance, 20);
@@ -530,11 +568,7 @@ fn a_tie_with_a_collected_next_hop_of_1_tied_path_gives_that_path() {
         Some(ip("192.0.2.5"))
     );
     assert_eq!(as_path_of(&r, "r2", P), Some(vec![65001, 64500]));
-    let at = RouteAt {
-        device: "r1".to_string(),
-        vrf: "default".to_string(),
-        key: key(P),
-    };
+    let at = r.routes.at("r1", "default", &key(P)).unwrap();
     assert_eq!(r.groups[0].parts[0].observed, BTreeSet::from([at]));
 }
 
@@ -813,21 +847,18 @@ fn an_evpn_ip_prefix_route_carries_its_route_target_over_an_evpn_session_only() 
     lab.igp
         .routes
         .insert(("r1".to_string(), pfx("198.51.100.0/24")));
-    let at = |d: &str| RouteAt {
-        device: d.to_string(),
-        vrf: "default".to_string(),
-        key: k,
-    };
     let r = lab.run();
-    let Some(RouteState::Selected(s)) = r.routes.get(&at("r2")) else {
+    let r2 = r.routes.route("r2", "default", &k);
+    let Some(RouteState::Selected(s)) = r2.as_deref() else {
         panic!("{:?}", r.routes);
     };
     assert_eq!(s.best.route_targets().collect::<Vec<_>>(), vec![rt]);
-    assert!(!r.routes.contains_key(&at("r3")));
+    assert!(!r.routes.contains("r3", "default", &k));
     assert!(install_candidates(&r, &lab.input.processes).is_empty());
     lab.neighbor_mut("r1", "10.0.0.2").send_community_extended = false;
     let r = lab.run();
-    let Some(RouteState::Selected(s)) = r.routes.get(&at("r2")) else {
+    let r2 = r.routes.route("r2", "default", &k);
+    let Some(RouteState::Selected(s)) = r2.as_deref() else {
         panic!("{:?}", r.routes);
     };
     assert_eq!(s.best.route_targets().count(), 0);
@@ -843,7 +874,7 @@ fn a_platform_with_no_profile_makes_its_routes_and_the_routes_after_it_unknown()
         let Some(RouteState::Unknown(u)) = state(&r, d, P) else {
             panic!("{d}: {:?}", state(&r, d, P));
         };
-        assert_cause(u, Reason::NoBgpProfile);
+        assert_cause(&u, Reason::NoBgpProfile);
     }
     let inst = install_candidates(&r, &lab.input.processes);
     let c = &inst[&("r2".to_string(), "default".to_string())][0];
@@ -883,7 +914,7 @@ fn an_unhandled_import_term_makes_the_route_unknown_only_where_it_decides() {
     let Some(RouteState::Unknown(u)) = state(&r, "r2", P) else {
         panic!("{:?}", state(&r, "r2", P));
     };
-    assert_cause(u, Reason::PolicyClauseNotEvaluated);
+    assert_cause(&u, Reason::PolicyClauseNotEvaluated);
     assert!(state(&r, "r2", "198.51.100.0/24").is_none());
     let g = r.groups.iter().find(|g| g.keys.contains(&key(P))).unwrap();
     assert!(
@@ -912,7 +943,7 @@ fn a_next_hop_that_does_not_resolve_gives_no_candidate_and_an_unknown_one_an_unk
     let Some(RouteState::Unknown(u)) = state(&r, "r1", P) else {
         panic!("{:?}", state(&r, "r1", P));
     };
-    assert_cause(u, Reason::NextHopNotResolved);
+    assert_cause(&u, Reason::NextHopNotResolved);
 }
 
 #[test]
@@ -934,7 +965,10 @@ fn each_round_of_a_chain_records_the_routes_that_it_changes() {
         .events
         .iter()
         .map(|e| match e {
-            Event::Round { changed, .. } => changed.iter().map(|c| c.device.clone()).collect(),
+            Event::Round { changed, .. } => changed
+                .iter()
+                .map(|&c| r.routes.device(c).to_string())
+                .collect(),
             Event::Search { .. } => panic!("no search: {e:?}"),
         })
         .collect();
@@ -1040,7 +1074,7 @@ fn a_sole_seed_with_attributes_not_collected_propagates_and_a_contested_one_is_u
     let Some(RouteState::Unknown(u)) = state(&r, "r1", P) else {
         panic!("{:?}", state(&r, "r1", P));
     };
-    assert_cause(u, Reason::PathAttributesNotCollected);
+    assert_cause(&u, Reason::PathAttributesNotCollected);
 }
 
 #[test]
@@ -1080,7 +1114,7 @@ fn two_outside_ibgp_seeds_that_tie_to_the_router_id_step_need_their_router_ids()
     let Some(RouteState::Unknown(u)) = state(&r, "r1", P) else {
         panic!("{:?}", state(&r, "r1", P));
     };
-    assert_cause(u, Reason::RouterIdNotKnown);
+    assert_cause(&u, Reason::RouterIdNotKnown);
     let r = run([Some("198.51.100.9"), Some("198.51.100.2")]);
     assert_eq!(
         best(&r, "r1", P).unwrap().best.next_hop,
@@ -1211,13 +1245,8 @@ fn external_evpn_seed_imports_into_vrf_and_shared_rd_works_across_disconnected_i
         received: false,
     });
     let r = lab.run();
-    let vrf_at = rsim_routing::bgp::RouteAt {
-        device: "l1".into(),
-        vrf: "A".into(),
-        key: key(P),
-    };
     assert!(matches!(
-        r.routes.get(&vrf_at),
+        r.routes.route("l1", "A", &key(P)).as_deref(),
         Some(RouteState::Selected(_))
     ));
 
@@ -1250,13 +1279,11 @@ fn external_evpn_seed_imports_into_vrf_and_shared_rd_works_across_disconnected_i
     }
     let res = islands.run();
     for d in ["a2", "b2"] {
-        let at = rsim_routing::bgp::RouteAt {
-            device: d.into(),
-            vrf: "A".into(),
-            key: key(P),
-        };
         assert!(
-            matches!(res.routes.get(&at), Some(RouteState::Selected(_))),
+            matches!(
+                res.routes.route(d, "A", &key(P)).as_deref(),
+                Some(RouteState::Selected(_))
+            ),
             "{d} did not import shared-RD EVPN route"
         );
     }
@@ -1288,7 +1315,7 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
         lab
     };
     let sent_path = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
-        Offer::Path(p) => Ok(p.as_path),
+        Offer::Path(p) => Ok(p.as_path.clone()),
         Offer::Unknown(u) => Err(u.reason),
         o => panic!("{o:?}"),
     };
@@ -1357,7 +1384,7 @@ fn an_iosxe_export_policy_that_matches_the_as_path_runs_remove_private_as_in_bot
         lab
     };
     let sent = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
-        Offer::Path(p) => Ok(Some(p.as_path)),
+        Offer::Path(p) => Ok(Some(p.as_path.clone())),
         Offer::None => Ok(None),
         Offer::Unknown(u) => Err(u.reason),
     };
@@ -1403,7 +1430,7 @@ fn remove_private_as_all_and_replace_as_of_nxos_act_before_the_export_policy() {
         lab
     };
     let sent_path = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
-        Offer::Path(p) => Ok(p.as_path),
+        Offer::Path(p) => Ok(p.as_path.clone()),
         Offer::Unknown(u) => Err(u.reason),
         o => panic!("{o:?}"),
     };

@@ -266,33 +266,31 @@ impl Lab {
 }
 
 /// The best path of `prefix` at `device`, `None` for no route.
-pub fn best<'a>(
-    r: &'a rsim_routing::bgp::BgpResult,
+pub fn best(
+    r: &rsim_routing::bgp::BgpResult,
     device: &str,
     prefix: &str,
-) -> Option<&'a rsim_routing::bgp::Selection> {
-    use rsim_routing::bgp::{RouteAt, RouteState};
-    match r.routes.get(&RouteAt {
-        device: device.to_string(),
-        vrf: "default".to_string(),
-        key: key(prefix),
-    })? {
-        RouteState::Selected(s) => Some(s),
+) -> Option<rsim_routing::bgp::Selection> {
+    use rsim_routing::bgp::RouteState;
+    match r
+        .routes
+        .route(device, "default", &key(prefix))?
+        .into_owned()
+    {
+        RouteState::Selected(s) => Some(*s),
         RouteState::Unknown(_) => None,
     }
 }
 
 /// The state of `prefix` at `device`.
-pub fn state<'a>(
-    r: &'a rsim_routing::bgp::BgpResult,
+pub fn state(
+    r: &rsim_routing::bgp::BgpResult,
     device: &str,
     prefix: &str,
-) -> Option<&'a rsim_routing::bgp::RouteState> {
-    r.routes.get(&rsim_routing::bgp::RouteAt {
-        device: device.to_string(),
-        vrf: "default".to_string(),
-        key: key(prefix),
-    })
+) -> Option<rsim_routing::bgp::RouteState> {
+    r.routes
+        .route(device, "default", &key(prefix))
+        .map(|s| s.into_owned())
 }
 
 /// The AS path of the best path of `prefix` at `device` as numbers.
@@ -446,22 +444,25 @@ pub fn spp_stable(spp: &Spp) -> Vec<Vec<Option<Vec<usize>>>> {
 }
 
 /// The path of each node in a map of routes, as nodes.
+/// The routes are the routes of `r`, or the routes of `outcome`, an outcome
+/// of a group of `r`.
 pub fn spp_paths(
     spp: &Spp,
-    routes: &std::collections::BTreeMap<rsim_routing::bgp::RouteAt, rsim_routing::bgp::RouteState>,
+    r: &rsim_routing::bgp::BgpResult,
+    outcome: Option<&rsim_routing::bgp::Outcome>,
 ) -> Vec<Option<Vec<usize>>> {
-    use rsim_routing::bgp::{RouteAt, RouteState};
+    use rsim_routing::bgp::RouteState;
     (0..spp.perm.len())
         .map(|u| {
             if u == 0 {
                 return Some(vec![0]);
             }
-            let at = RouteAt {
-                device: spp_device(u),
-                vrf: "default".to_string(),
-                key: key(SPP_PREFIX),
+            let at = r.routes.at(&spp_device(u), "default", &key(SPP_PREFIX))?;
+            let state = match outcome {
+                Some(o) => o.routes.get(&at)?.clone(),
+                None => r.routes.get(at)?.into_owned(),
             };
-            match routes.get(&at)? {
+            match state {
                 RouteState::Selected(s) => {
                     let mut p = vec![u];
                     p.extend(s.best.as_path.flat().iter().map(|a| (a.0 - 64600) as usize));

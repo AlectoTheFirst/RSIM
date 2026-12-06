@@ -4740,17 +4740,30 @@ fn mark_oscillating(
     let mut route_vrfs: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
     if let Some(Ok(res)) = build.result.as_mut().map(std::sync::Arc::make_mut) {
         let mut changed = false;
-        for (at, state) in res.routes.iter_mut() {
-            let dv = (at.device.clone(), at.vrf.clone());
-            if affected_by_vrf
-                .get(&dv)
-                .is_some_and(|ps| ps.contains(&at.key.prefix))
-            {
-                *state = rsim_routing::bgp::RouteState::Unknown(unknown.clone());
-                res.affected.insert(at.key);
-                route_vrfs.entry(dv).or_default().insert(at.key.prefix);
-                changed = true;
-            }
+        let hit: Vec<rsim_routing::bgp::RouteAt> = res
+            .routes
+            .iter()
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                affected_by_vrf
+                    .get(&(
+                        res.routes.device(at).to_string(),
+                        res.routes.vrf(at).to_string(),
+                    ))
+                    .is_some_and(|ps| ps.contains(&res.routes.key(at).prefix))
+            })
+            .collect();
+        for at in hit {
+            let dv = (
+                res.routes.device(at).to_string(),
+                res.routes.vrf(at).to_string(),
+            );
+            let key = res.routes.key(at);
+            res.routes
+                .set(at, rsim_routing::bgp::RouteState::Unknown(unknown.clone()));
+            res.affected.insert(key);
+            route_vrfs.entry(dv).or_default().insert(key.prefix);
+            changed = true;
         }
         if changed && kind > res.worst {
             res.worst = kind;
@@ -5989,7 +6002,7 @@ mod layer_tests {
             input: Default::default(),
             igp: BTreeMap::from([(("r1".into(), "default".into()), IgpTable::default())]),
             result: Some(std::sync::Arc::new(Ok(rsim_routing::bgp::BgpResult {
-                routes: BTreeMap::new(),
+                routes: Default::default(),
                 groups: vec![
                     rsim_routing::bgp::GroupResult {
                         keys: BTreeSet::from([RouteKey::unicast(p_osc)]),

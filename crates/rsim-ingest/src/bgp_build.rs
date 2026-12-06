@@ -50,8 +50,8 @@ use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
     AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
-    LocalOrigin, Observed, OverlayCandidate, Peer, Resolution, RouteAt, RouteKey, RouteState, Seed,
-    Session, SessionEnd, SessionKind, install_candidates, overlay_candidates,
+    LocalOrigin, Observed, OverlayCandidate, Peer, Resolution, RouteKey, RouteState, Seed, Session,
+    SessionEnd, SessionKind, install_candidates, overlay_candidates,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -820,21 +820,25 @@ fn installed(
     cover: &dyn Fn(&str, &str, Family) -> Option<String>,
 ) -> Rounds {
     let mut out = Rounds::new();
-    for (at, state) in &result.routes {
-        if at.key.family == Family::EvpnIpPrefix {
+    let routes = &result.routes;
+    for (at, state) in routes.iter() {
+        let at_key = routes.key(at);
+        if at_key.family == Family::EvpnIpPrefix {
             continue;
         }
+        let (at_device, at_vrf) = (routes.device(at), routes.vrf(at));
         let profile = processes
             .iter()
-            .find(|p| p.device == at.device && p.vrf == at.vrf)
+            .find(|p| p.device == at_device && p.vrf == at_vrf)
             .and_then(|p| p.profile());
         let lowest = || {
             processes
                 .iter()
-                .find(|p| p.device == at.device)
+                .find(|p| p.device == at_device)
                 .and_then(|p| p.platform)
                 .map_or(20, unknown_distance)
         };
+        let state = &*state;
         let (distance, internal) = match state {
             RouteState::Selected(sel) => match sel.best.peer.kind {
                 SessionKind::Local(LocalOrigin::Network | LocalOrigin::Redistribute)
@@ -849,8 +853,8 @@ fn installed(
             },
             RouteState::Unknown(_) => (lowest(), false),
         };
-        let prefix = at.key.prefix;
-        let key = (at.device.clone(), at.vrf.clone());
+        let prefix = at_key.prefix;
+        let key = (at_device.to_string(), at_vrf.to_string());
         if let Some(t) = igp.get(&key)
             && let Some(r) = t.plain.get(&prefix)
         {
@@ -868,17 +872,15 @@ fn installed(
         let entry = out.entry(key).or_default();
         let unknown = match state {
             RouteState::Unknown(_) => true,
-            RouteState::Selected(_) => cover(&at.device, &at.vrf, family(prefix)).is_some(),
+            RouteState::Selected(_) => cover(at_device, at_vrf, family(prefix)).is_some(),
         };
         if unknown {
             entry.unknown.insert(prefix);
         } else {
             entry.routes.insert(prefix, internal);
             if let RouteState::Selected(sel) = state {
-                let hops: BTreeSet<std::net::IpAddr> = std::iter::once(&sel.best)
-                    .chain(sel.multipath.iter())
-                    .filter_map(|p| p.next_hop)
-                    .collect();
+                let hops: BTreeSet<std::net::IpAddr> =
+                    sel.multipath().filter_map(|p| p.next_hop).collect();
                 if !hops.is_empty() {
                     entry.next_hops.insert(prefix, hops);
                 }
@@ -2008,22 +2010,16 @@ pub fn build(
                     .is_some_and(|a| outside.contains(&(d.clone(), c.vrf.clone(), a)))
             };
             let same_hops = |sel: &rsim_routing::bgp::Selection| {
-                let computed: BTreeSet<IpAddr> = std::iter::once(&sel.best)
-                    .chain(&sel.multipath)
-                    .filter_map(|b| b.next_hop)
-                    .collect();
+                let computed: BTreeSet<IpAddr> =
+                    sel.multipath().filter_map(|b| b.next_hop).collect();
                 computed == c.next_hops.iter().copied().collect::<BTreeSet<IpAddr>>()
             };
-            let at = RouteAt {
-                device: d.clone(),
-                vrf: c.vrf.clone(),
-                key: RouteKey::unicast(c.prefix),
-            };
+            let key = RouteKey::unicast(c.prefix);
             let seeded = matches!(result.as_deref(), Some(Ok(r)) if matches!(
-                r.routes.get(&at),
+                r.routes.route(d, &c.vrf, &key).as_deref(),
                 Some(RouteState::Selected(sel))
                     if from_seed(&sel.best)
-                        && sel.multipath.iter().all(from_seed)
+                        && sel.multipath().all(from_seed)
                         && same_hops(sel)
             ));
             let class = if let Some(why) = comps.cover(d, &c.vrf, family(c.prefix)) {
@@ -2034,7 +2030,7 @@ pub fn build(
                 Class::NotComputed("no bgp process of the vrf".to_string())
             } else {
                 match result.as_deref() {
-                    Some(Ok(r)) => match r.routes.get(&at) {
+                    Some(Ok(r)) => match r.routes.route(d, &c.vrf, &key).as_deref() {
                         Some(RouteState::Unknown(u)) => Class::NotComputed(u.to_string()),
                         _ => Class::Compared,
                     },
@@ -2091,8 +2087,8 @@ pub fn build(
                 match e {
                     Event::Round { group, changed, .. } => {
                         let mut per: BTreeMap<&str, usize> = BTreeMap::new();
-                        for at in changed {
-                            *per.entry(at.device.as_str()).or_default() += 1;
+                        for &at in changed {
+                            *per.entry(r.routes.device(at)).or_default() += 1;
                         }
                         for (d, n) in per {
                             let x = rounds.entry((d.to_string(), *group)).or_default();
@@ -2114,16 +2110,20 @@ pub fn build(
                     "bgp group {g}: {n} rounds with a change, {changed} route changes"
                 ));
             }
-            for at in r
+            for &at in r
                 .groups
                 .iter()
                 .flat_map(|g| g.parts.iter())
                 .flat_map(|p| &p.observed)
             {
-                notes.entry(at.device.clone()).or_default().push(format!(
-                    "bgp route {} in vrf {}: the collected selection decides the tie",
-                    at.key.prefix, at.vrf
-                ));
+                notes
+                    .entry(r.routes.device(at).to_string())
+                    .or_default()
+                    .push(format!(
+                        "bgp route {} in vrf {}: the collected selection decides the tie",
+                        r.routes.key(at).prefix,
+                        r.routes.vrf(at)
+                    ));
             }
             // The method that decides each component of each group.
             for (i, g) in r.groups.iter().enumerate() {

@@ -13,7 +13,7 @@ use rsim_routing::Platform;
 use rsim_routing::bgp::{
     AdminValue, Asn, BgpInput, BgpOrigin, BgpProcess, BgpResult, Clause, ConvergenceKind,
     ExtCommunity, Family, IgpRoute, IgpSource, IgpView, Leaked, LocalOrigin, MatchTerm,
-    OspfRouteType, PolicyBody, PrefixList, RedistSource, Redistribution, Resolution, RouteAt,
+    OspfRouteType, PolicyBody, PrefixList, RedistSource, Redistribution, Resolution,
     RouteDistinguisher, RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind,
     compute, install_candidates, overlay_candidates,
 };
@@ -73,22 +73,23 @@ fn redistribute(source: RedistSource, policy: Option<&str>) -> Redistribution {
     }
 }
 
-fn at(device: &str, vrf: &str, prefix: &str) -> RouteAt {
-    RouteAt {
-        device: device.to_string(),
-        vrf: vrf.to_string(),
-        key: key(prefix),
-    }
+fn at(device: &str, vrf: &str, prefix: &str) -> (String, String, RouteKey) {
+    (device.to_string(), vrf.to_string(), key(prefix))
 }
 
-fn selected<'a>(
-    r: &'a BgpResult,
+/// The state of the route `at` of `r`.
+fn get(r: &BgpResult, (device, vrf, key): &(String, String, RouteKey)) -> Option<RouteState> {
+    r.routes.route(device, vrf, key).map(|s| s.into_owned())
+}
+
+fn selected(
+    r: &BgpResult,
     device: &str,
     vrf: &str,
     prefix: &str,
-) -> Option<&'a rsim_routing::bgp::Selection> {
-    match r.routes.get(&at(device, vrf, prefix))? {
-        RouteState::Selected(s) => Some(s),
+) -> Option<rsim_routing::bgp::Selection> {
+    match get(r, &at(device, vrf, prefix))? {
+        RouteState::Selected(s) => Some(*s),
         RouteState::Unknown(_) => None,
     }
 }
@@ -336,19 +337,19 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
     // The EVPN route at the spine has the route distinguisher of the VRF of
     // l1.
     let rd = RouteDistinguisher("10.0.0.11:3".parse().unwrap());
-    let evpn = RouteAt {
-        device: "s1".to_string(),
-        vrf: "default".to_string(),
-        key: RouteKey::evpn_ip_prefix(rd, pfx("10.1.1.0/24")),
-    };
-    assert!(matches!(r.routes.get(&evpn), Some(RouteState::Selected(_))));
+    let evpn = (
+        "s1".to_string(),
+        "default".to_string(),
+        RouteKey::evpn_ip_prefix(rd, pfx("10.1.1.0/24")),
+    );
+    assert!(matches!(get(&r, &evpn), Some(RouteState::Selected(_))));
     // l1 holds its own route, and l3 imports no route of another target.
     let own = selected(&r, "l1", "A", "10.1.1.0/24").unwrap();
     assert_eq!(
         own.best.peer.kind,
         SessionKind::Local(LocalOrigin::Redistribute)
     );
-    assert!(!r.routes.contains_key(&at("l3", "A", "10.1.1.0/24")));
+    assert!(get(&r, &at("l3", "A", "10.1.1.0/24")).is_none());
     // The VRF installs the imported route through the tunnel end, with the
     // iBGP distance.
     let overlay = overlay_candidates(&r, &input.processes);
@@ -377,8 +378,8 @@ fn the_tunnel_end_of_an_imported_route_resolves_in_the_default_vrf() {
     view.unknown
         .insert(("l2".to_string(), "default".to_string(), ip("192.0.2.11")));
     let r = compute(&input, &view).unwrap();
-    let Some(RouteState::Unknown(u)) = r.routes.get(&at("l2", "A", "10.1.1.0/24")) else {
-        panic!("{:?}", r.routes.get(&at("l2", "A", "10.1.1.0/24")));
+    let Some(RouteState::Unknown(u)) = get(&r, &at("l2", "A", "10.1.1.0/24")) else {
+        panic!("{:?}", get(&r, &at("l2", "A", "10.1.1.0/24")));
     };
     assert!(u.to_string().contains("next hop not resolved"), "{u}");
 }
@@ -401,8 +402,8 @@ fn a_vrf_does_not_import_a_path_with_its_own_tunnel_end_as_the_next_hop() {
         "{:?}",
         r.groups
     );
-    assert!(!r.routes.contains_key(&at("l2", "A", "10.1.1.0/24")));
-    assert!(!r.routes.contains_key(&at("l1", "A", "10.1.2.0/24")));
+    assert!(get(&r, &at("l2", "A", "10.1.1.0/24")).is_none());
+    assert!(get(&r, &at("l1", "A", "10.1.2.0/24")).is_none());
     assert!(selected(&r, "l1", "A", "10.1.1.0/24").is_some());
 }
 
@@ -440,8 +441,8 @@ fn a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes() {
         p.targets.evpn_next_hop = None;
     }
     let r = compute(&input, &View::default()).unwrap();
-    let Some(RouteState::Unknown(u)) = r.routes.get(&at("l2", "A", "10.1.1.0/24")) else {
-        panic!("{:?}", r.routes.get(&at("l2", "A", "10.1.1.0/24")));
+    let Some(RouteState::Unknown(u)) = get(&r, &at("l2", "A", "10.1.1.0/24")) else {
+        panic!("{:?}", get(&r, &at("l2", "A", "10.1.1.0/24")));
     };
     assert!(u.to_string().contains("tunnel end not known"), "{u}");
 }
@@ -474,7 +475,7 @@ fn a_vrf_leak_by_route_target_copies_the_selection_with_weight_0_and_once() {
             .ext_communities
             .contains(&ExtCommunity::RouteTarget(rt("65000:1")))
     );
-    assert!(!r.routes.contains_key(&at("d1", "C", "10.5.0.0/24")));
+    assert!(get(&r, &at("d1", "C", "10.5.0.0/24")).is_none());
     let inst = install_candidates(&r, &input.processes);
     let b = &inst[&("d1".to_string(), "B".to_string())][0];
     assert!(
