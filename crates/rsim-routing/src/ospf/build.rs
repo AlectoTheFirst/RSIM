@@ -2053,6 +2053,12 @@ impl<'a> Builder<'a> {
         let version = p.version();
         let mut db = Database::new(version, &p.cfg.vrf, &p.cfg.process);
         db.max_paths = p.cfg.max_paths;
+        db.own_stubs = p
+            .unknown_stubs
+            .iter()
+            .filter(|(a, ..)| areas.contains(a))
+            .map(|(_, prefix, _)| *prefix)
+            .collect();
         db.router_id = p.rid;
         db.area_types = p.cfg.areas.iter().map(|(a, x)| (*a, x.kind)).collect();
         let link_local = |r: Ref| -> Option<Ipv6Addr> {
