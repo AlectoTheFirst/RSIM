@@ -36,14 +36,14 @@ pub fn loopback_name(name: &str) -> bool {
     n.starts_with("loopback") || n == "lo" || n.starts_with("dum")
 }
 
-/// The builder input of one router. `statics` holds the prefixes of the
-/// static routes of the config by VRF. `defaults` holds the VRFs and OSPF
+/// The builder input of one router. `statics` holds the VRF, the prefix and
+/// the gateway of each next hop of the static routes of the config. `defaults` holds the VRFs and OSPF
 /// versions whose route table has a default route that is not from OSPF.
 pub fn router_input(
     config: RouterConfig,
     platform: Platform,
     ifaces: &[Iface],
-    statics: &[(String, Prefix)],
+    statics: &[(String, Prefix, Option<IpAddr>)],
     defaults: BTreeSet<(String, Version)>,
 ) -> RouterInput {
     let mut input = RouterInput::new(config, platform);
@@ -73,7 +73,16 @@ pub fn router_input(
     }
     let mut static_map: BTreeMap<String, Vec<Prefix>> = BTreeMap::new();
     let mut default_vrfs = defaults;
-    for (vrf, p) in statics {
+    for (vrf, p, gateway) in statics {
+        if let Some(g) = gateway {
+            input
+                .static_gateways
+                .entry(vrf.clone())
+                .or_default()
+                .entry(*p)
+                .or_default()
+                .insert(*g);
+        }
         if p.len() == 0 {
             let version = if p.addr().is_ipv4() {
                 Version::V2

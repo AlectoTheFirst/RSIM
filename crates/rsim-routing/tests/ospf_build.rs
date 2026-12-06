@@ -1530,6 +1530,70 @@ fn appendix_e_assigns_longest_prefix_first_without_collision() {
     );
 }
 
+/// The built database of 1 router of `platform` with the interface `iface`
+/// that redistributes the static route 198.51.100.0/24 through 192.0.2.2.
+fn with_static_gateway(platform: Platform, iface: OspfInterface) -> Database {
+    let mut r = router(
+        platform,
+        vec![process(Version::V2, Some("203.0.113.1"), vec![iface])],
+    );
+    r.config.processes[0].redistribute = vec![redistribute(Source::Static, None, None)];
+    r.statics
+        .insert("default".to_string(), vec![pfx("198.51.100.0/24")]);
+    r.static_gateways.insert(
+        "default".to_string(),
+        BTreeMap::from([(
+            pfx("198.51.100.0/24"),
+            BTreeSet::from([IpAddr::V4(ip("192.0.2.2"))]),
+        )]),
+    );
+    let built = twin(vec![("r1", r)]);
+    db(&built, "r1", Version::V2).clone()
+}
+
+/// The forwarding address of each AS-external LSA of `d`.
+fn forwarding(d: &Database) -> Vec<(Prefix, Option<IpAddr>)> {
+    find(d, LsaType::External, "203.0.113.1")
+        .into_iter()
+        .filter_map(|l| match l.body {
+            Body::External {
+                prefix, forwarding, ..
+            } => Some((prefix, forwarding)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_static_route_with_a_gateway_on_a_broadcast_ospf_network_of_ios_xe_has_the_gateway_as_forwarding_address()
+ {
+    let d = with_static_gateway(Platform::Iosxe, lan("eth0", BACKBONE, "192.0.2.1/24"));
+    assert_eq!(
+        forwarding(&d),
+        [(pfx("198.51.100.0/24"), Some(IpAddr::V4(ip("192.0.2.2"))))]
+    );
+}
+
+#[test]
+fn a_static_route_with_a_gateway_on_a_point_to_point_ospf_link_of_ios_xe_has_no_forwarding_address()
+{
+    let d = with_static_gateway(Platform::Iosxe, p2p("eth0", BACKBONE, "192.0.2.1/30"));
+    assert_eq!(forwarding(&d), [(pfx("198.51.100.0/24"), None)]);
+}
+
+#[test]
+fn a_static_route_with_a_gateway_on_an_ospf_network_of_nx_os_is_a_gap_of_its_prefix() {
+    let d = with_static_gateway(Platform::Nxos, lan("eth0", BACKBONE, "192.0.2.1/24"));
+    assert!(forwarding(&d).is_empty());
+    assert!(
+        d.own_gaps
+            .iter()
+            .any(|g| g.reach == GapReach::Prefixes(vec![pfx("198.51.100.0/24")])),
+        "{:#?}",
+        d.own_gaps
+    );
+}
+
 #[test]
 fn default_route_is_keyed_by_vrf_and_version() {
     let mut p3 = process(

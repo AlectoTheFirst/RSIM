@@ -2353,11 +2353,20 @@ fn assemble_pass(
                             .collect(),
                     })
                     .collect();
-                let statics: Vec<(String, Prefix)> = cfg
+                let statics: Vec<(String, Prefix, Option<IpAddr>)> = cfg
                     .static_routes
                     .iter()
                     .filter(|r| r.table.is_none())
-                    .filter_map(|r| Some(("default".to_string(), r.prefix.parse().ok()?)))
+                    .filter_map(|r| {
+                        let p: Prefix = r.prefix.parse().ok()?;
+                        let gws: Vec<Option<IpAddr>> = if r.gateways.is_empty() {
+                            vec![None]
+                        } else {
+                            r.gateways.iter().map(|g| g.parse().ok()).collect()
+                        };
+                        Some(gws.into_iter().map(move |g| ("default".to_string(), p, g)))
+                    })
+                    .flatten()
                     .collect();
                 ospf_in.insert(
                     name.clone(),
@@ -3577,8 +3586,7 @@ fn assemble_pass(
     if let Some(first) = bgp_build.take() {
         let start = first.installed.clone();
         let mut last = first;
-        let mut tail: std::collections::VecDeque<crate::bgp_build::Rounds> =
-            std::collections::VecDeque::from([start.clone()]);
+        let mut changed: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
         let rounds = rsim_routing::rounds::run(start, rsim_routing::rounds::MAX_ROUNDS, |state| {
             for (d, input) in ospf_in.iter_mut() {
                 input.bgp = bgp_routes(state, d, bgp_vrfs.get(d));
@@ -3604,10 +3612,7 @@ fn assemble_pass(
             );
             last = calls.build(&bgp_devices, &e.bgp, state);
             let next = last.installed.clone();
-            if tail.len() >= 16 {
-                tail.pop_front();
-            }
-            tail.push_back(next.clone());
+            add_changed(&mut changed, state, &next);
             next
         });
         let note = match rounds {
@@ -3662,11 +3667,8 @@ fn assemble_pass(
                 prev,
             } => {
                 let why = format!("routing rounds: did not settle in {rounds} rounds");
-                let mut states: Vec<crate::bgp_build::Rounds> = tail.into_iter().collect();
-                if states.len() < 2 {
-                    states = vec![prev.clone(), last_state];
-                }
-                let oscillating = oscillating_prefixes(&states);
+                add_changed(&mut changed, &prev, &last_state);
+                let oscillating = changed;
                 let settled = settled_with_unknown(&prev, &oscillating);
                 for (d, input) in ospf_in.iter_mut() {
                     input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d));
@@ -4284,6 +4286,18 @@ fn pve_host_routes(
 
 /// The prefixes whose installed BGP state differs across `states`, by
 /// `(device, vrf)`.
+/// Adds to `changed` each prefix of each device and VRF whose installed
+/// route, unknown flag or next hops differ between `prev` and `next`.
+fn add_changed(
+    changed: &mut BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>>,
+    prev: &crate::bgp_build::Rounds,
+    next: &crate::bgp_build::Rounds,
+) {
+    for (k, v) in oscillating_prefixes(&[prev.clone(), next.clone()]) {
+        changed.entry(k).or_default().extend(v);
+    }
+}
+
 fn oscillating_prefixes(
     states: &[crate::bgp_build::Rounds],
 ) -> BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> {
@@ -4305,8 +4319,14 @@ fn oscillating_prefixes(
         }
         let status = |s: &crate::bgp_build::Rounds, p: rsim_core::Prefix| {
             s.get(&key)
-                .map(|i| (i.routes.get(&p).copied(), i.unknown.contains(&p)))
-                .unwrap_or((None, false))
+                .map(|i| {
+                    (
+                        i.routes.get(&p).copied(),
+                        i.unknown.contains(&p),
+                        i.next_hops.get(&p).cloned(),
+                    )
+                })
+                .unwrap_or((None, false, None))
         };
         for p in prefixes {
             let base = status(first, p);
@@ -4555,6 +4575,7 @@ fn bgp_routes(
                 rsim_routing::ospf::build::BgpRoutes {
                     routes: i.map(|x| x.routes.clone()).unwrap_or_default(),
                     unknown: i.map(|x| x.unknown.clone()).unwrap_or_default(),
+                    next_hops: i.map(|x| x.next_hops.clone()).unwrap_or_default(),
                 },
             )
         })
@@ -4973,10 +4994,13 @@ fn cisco_ifaces<'a>(
 
 /// The prefixes of the static routes of an NX-OS, IOS-XR or IOS-XE config by
 /// VRF.
-fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix)> {
+fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix, Option<IpAddr>)> {
     routes
         .iter()
-        .filter_map(|r| Some((r.vrf.clone(), r.prefix.parse().ok()?)))
+        .filter_map(|r| {
+            let gateway = r.next_hop.as_deref().and_then(|g| g.parse().ok());
+            Some((r.vrf.clone(), r.prefix.parse().ok()?, gateway))
+        })
         .collect()
 }
 
@@ -5166,6 +5190,37 @@ mod layer_tests {
     }
 
     #[test]
+    fn a_prefix_that_changes_only_in_an_early_round_is_a_changed_prefix_of_rounds_that_do_not_settle()
+     {
+        use crate::bgp_build::{Installed, Rounds};
+        let early: Prefix = "203.0.113.0/24".parse().unwrap();
+        let late: Prefix = "198.51.100.0/24".parse().unwrap();
+        let key = ("r1".to_string(), "default".to_string());
+        let state = |n: usize| {
+            let mut routes = BTreeMap::new();
+            if n > 0 {
+                routes.insert(early, false);
+            }
+            routes.insert(late, n.is_multiple_of(2));
+            Rounds::from([(
+                key.clone(),
+                Installed {
+                    routes,
+                    unknown: BTreeSet::new(),
+                    next_hops: BTreeMap::new(),
+                },
+            )])
+        };
+        let states: Vec<Rounds> = (0..20).map(state).collect();
+        let mut changed = BTreeMap::new();
+        for w in states.windows(2) {
+            add_changed(&mut changed, &w[0], &w[1]);
+        }
+        assert_eq!(changed[&key], BTreeSet::from([early, late]));
+        assert!(!oscillating_prefixes(&states[4..])[&key].contains(&early));
+    }
+
+    #[test]
     fn cycle_diff_marks_only_oscillating_prefixes_and_attaches_ospf_metric_gaps() {
         use crate::bgp_build::{BgpBuild, DeviceInput, IgpTable, Installed, Rounds, VrfBgp};
         use crate::bgp_config::DeviceBgp;
@@ -5185,6 +5240,7 @@ mod layer_tests {
             Installed {
                 routes: BTreeMap::from([(p_osc, false), (p_stable, false)]),
                 unknown: BTreeSet::new(),
+                next_hops: BTreeMap::new(),
             },
         );
         let mut s1 = Rounds::new();
@@ -5193,6 +5249,7 @@ mod layer_tests {
             Installed {
                 routes: BTreeMap::from([(p_stable, false)]),
                 unknown: BTreeSet::new(),
+                next_hops: BTreeMap::new(),
             },
         );
         let osc = oscillating_prefixes(&[s0.clone(), s1]);

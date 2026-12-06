@@ -453,22 +453,47 @@ pub struct OspfProfile {
     /// True if the interface cost rounds the quotient, false if it
     /// truncates it.
     pub cost_rounds: bool,
+    /// The rule of the forwarding address of an AS-external LSA of a
+    /// redistributed route with a gateway.
+    pub forwarding_address: ForwardingRule,
+}
+
+/// The rule that sets the forwarding address of an AS-external LSA to the
+/// gateway of the redistributed route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardingRule {
+    /// The gateway is in the subnet of an up OSPF interface that is not
+    /// passive and has the network type broadcast. Cisco "Common Routing
+    /// Problem with OSPF Forwarding Address" (document 13682) for IOS, and
+    /// "Compare OSPF Forwarding Address Behaviour on IOS and IOS-XR"
+    /// (document 213533).
+    BroadcastNotPassive,
+    /// The gateway is in the subnet of an up OSPF interface. FRR
+    /// `ospfd/ospf_lsa.c`, `ospf_external_lsa_nexthop_get`.
+    AnyInterface,
+    /// No source. A gateway in the subnet of an up OSPF interface gives a
+    /// forwarding address that is not known.
+    NotKnown,
 }
 
 impl OspfProfile {
     /// The OSPF defaults of a platform.
     pub fn of(platform: Platform) -> OspfProfile {
-        let (rfc1583_compatible, reference_bandwidth_mbps, cost_rounds) = match platform {
-            Platform::Iosxe => (true, 100, false),
-            Platform::Iosxr => (false, 100, false),
-            Platform::Nxos => (false, 40_000, false),
-            Platform::FrrTraditional | Platform::FrrDatacenter => (false, 100, true),
-        };
+        let (rfc1583_compatible, reference_bandwidth_mbps, cost_rounds, forwarding_address) =
+            match platform {
+                Platform::Iosxe => (true, 100, false, ForwardingRule::BroadcastNotPassive),
+                Platform::Iosxr => (false, 100, false, ForwardingRule::BroadcastNotPassive),
+                Platform::Nxos => (false, 40_000, false, ForwardingRule::NotKnown),
+                Platform::FrrTraditional | Platform::FrrDatacenter => {
+                    (false, 100, true, ForwardingRule::AnyInterface)
+                }
+            };
         OspfProfile {
             platform,
             rfc1583_compatible,
             reference_bandwidth_mbps,
             cost_rounds,
+            forwarding_address,
         }
     }
 
