@@ -151,3 +151,37 @@ fn a_host_on_a_local_network_with_no_mac_is_unknown() {
         a.verdict()
     );
 }
+
+/// The assumptions of the first steps of the reply branches.
+fn reply_assumptions(a: &Answer) -> Vec<Option<String>> {
+    a.replies
+        .iter()
+        .filter_map(|r| match &r.result {
+            rsim_engine::ReplyResult::Ran(x) => Some(x),
+            rsim_engine::ReplyResult::NotRun(_) => None,
+        })
+        .flat_map(|x| {
+            x.branches()
+                .into_iter()
+                .map(|b| b.steps[0].assumption.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn a_reply_from_a_host_behind_a_routed_interface_has_the_assumption_of_its_start() {
+    let t = mini_enterprise(MiniOpts::default()).build().unwrap();
+    let h = Header::request(ip("172.31.10.20"), ip("10.20.0.53"), rsim_core::PROTO_UDP)
+        .with_src_port(40000)
+        .with_dst_port(53);
+    let routed = reply_assumptions(&run(&t, h));
+    assert!(!routed.is_empty());
+    assert!(
+        routed
+            .iter()
+            .all(|a| a.as_deref() == Some("fra01-dns sends the reply to fra01-core-01 on vlan100"))
+    );
+    let switched = reply_assumptions(&run(&twin(), tcp_to("192.0.2.10", "198.51.100.20")));
+    assert!(!switched.is_empty());
+    assert!(switched.iter().all(Option::is_none));
+}
