@@ -85,10 +85,13 @@ fn rank(kind: RouteKind) -> (u8, u8) {
 
 /// The result of the resolution of one gateway.
 enum Resolved {
+    /// The next hops, the spans, the dependencies and the selection of the
+    /// route of the gateway.
     Hops(
         Vec<RouteNextHop>,
         Vec<rsim_core::SourceSpan>,
         BTreeSet<Prefix>,
+        Option<String>,
     ),
     /// No route, a local route, a discard route, or a dependency cycle.
     No,
@@ -204,7 +207,12 @@ impl Table<'_> {
                 next: h.next.clone(),
             })
             .collect();
-        Resolved::Hops(hops, r.spans.clone(), next_deps)
+        Resolved::Hops(
+            hops,
+            r.spans.clone(),
+            next_deps,
+            r.selection().map(str::to_string),
+        )
     }
 }
 
@@ -228,11 +236,13 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     let mut hops: Vec<RouteNextHop> = c.route.next_hops().to_vec();
     let mut spans = c.route.spans.clone();
     let mut deps = BTreeSet::new();
+    let mut selection = c.route.selection().map(str::to_string);
     for gw in &c.gateways {
         match table.resolve(*gw, c.prefix) {
-            Resolved::Hops(h, s, d) => {
+            Resolved::Hops(h, s, d, sel) => {
                 hops.extend(h);
                 deps.extend(d);
+                selection = selection.or(sel);
                 for x in s {
                     if !spans.contains(&x) {
                         spans.push(x);
@@ -250,7 +260,7 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
         State::Absent
     } else {
         let r = Route::new(c.route.kind, hops, spans);
-        let r = match c.route.selection() {
+        let r = match selection {
             Some(why) => r.with_selection(why),
             None => r,
         };
@@ -775,6 +785,22 @@ mod tests {
             get(&fib, "100.64.0.0/10").unwrap().next_hops(),
             [via("eth1", "203.0.113.1")]
         );
+    }
+
+    #[test]
+    fn a_gateway_through_a_route_with_a_selection_keeps_the_selection() {
+        let why = "the router installs 1 of the 2 equal-cost paths";
+        let mut ospf = cand(
+            "198.51.100.0/24",
+            110,
+            RouteKind::Learned(rsim_functions::RouteProtocol::Ospf),
+            &["eth0", "eth1"],
+        );
+        ospf.route = ospf.route.with_selection(why);
+        let fib = install(vec![ospf, gw("192.0.2.0/24", 1, "198.51.100.1")], false);
+        let r = get(&fib, "192.0.2.0/24").unwrap();
+        assert_eq!(r.next_hops().len(), 2);
+        assert_eq!(r.selection(), Some(why));
     }
 
     #[test]

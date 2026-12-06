@@ -7,7 +7,7 @@ mod triangle;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, VerdictKind};
+use rsim_core::{AlternativeKind, Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
@@ -1129,4 +1129,39 @@ fn a_scenario_leaves_out_an_ospf_process_whose_adjacency_the_base_neighbours_con
     };
     assert!(!left_out(&run(&["192.0.2.2", "192.0.2.3"])));
     assert!(left_out(&run(&["192.0.2.2"])));
+}
+
+#[test]
+fn an_ospf_route_over_the_maximum_paths_gives_candidates_with_the_assumption() {
+    let mut input = inputs(false);
+    for i in &mut input {
+        if let Input::Nxos { name, config, .. } = i
+            && name == "r1"
+        {
+            let text = String::from_utf8(config.clone()).unwrap();
+            let text = text.replace("router ospf 1\n", "router ospf 1\n  maximum-paths 1\n");
+            *config = text.into_bytes();
+        }
+    }
+    // The cost 20 makes the path through r3 equal to the link to r2.
+    let layers = [Layer::parse("ospf-cost r1:Ethernet1/1 20").unwrap()];
+    let e = assemble_scenario(input, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let a = run(&twin(e), "203.0.113.74");
+    let chosen: Vec<_> = a
+        .branches()
+        .iter()
+        .flat_map(|b| &b.steps)
+        .filter_map(|s| Some((s.alternative.as_ref()?.kind, s.assumption.clone())))
+        .collect();
+    let why = "the router installs 1 of the 2 equal-cost paths".to_string();
+    assert_eq!(
+        chosen,
+        [
+            (AlternativeKind::Candidate, Some(why.clone())),
+            (AlternativeKind::Candidate, Some(why))
+        ],
+        "{:#?}",
+        text(&a)
+    );
 }
