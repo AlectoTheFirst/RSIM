@@ -2808,6 +2808,7 @@ fn assemble_pass(
                     .iter()
                     .filter_map(|f| Some((f.name.clone(), f.cost?))),
             );
+            c.default_originate = collected_default(d);
         }
     }
     match &plan {
@@ -4359,6 +4360,38 @@ fn pve_host_routes(
     out
 }
 
+/// The metric and the metric type of the AS-external LSA of the default
+/// route that the router of the collected database `d` originates, or
+/// `None` when the LSA has a forwarding address.
+fn collected_default(
+    d: &rsim_routing::ospf::Database,
+) -> Option<(u32, rsim_routing::ospf::build::ExternalType)> {
+    let rid = d.router_id?;
+    d.iter_lsas()
+        .find_map(|l| match &l.body {
+            rsim_routing::ospf::Body::External {
+                prefix,
+                metric,
+                metric_type,
+                forwarding,
+                ..
+            } if l.lsa_type == rsim_routing::ospf::LsaType::External
+                && l.adv_router == rid
+                && prefix.len() == 0
+                && !l.expired() =>
+            {
+                Some((*metric, *metric_type, *forwarding))
+            }
+            _ => None,
+        })
+        .and_then(|(metric, kind, forwarding)| {
+            if forwarding.is_some_and(|a| !a.is_unspecified()) {
+                return None;
+            }
+            Some((metric, rsim_routing::ospf::build::ExternalType::of(kind?)?))
+        })
+}
+
 /// The prefixes whose installed BGP state differs across `states`, by
 /// `(device, vrf)`.
 /// Adds to `changed` each prefix of each device and VRF whose installed
@@ -5515,6 +5548,43 @@ mod layer_tests {
         }
         assert_eq!(changed[&key], BTreeSet::from([early, late]));
         assert!(!oscillating_prefixes(&states[4..])[&key].contains(&early));
+    }
+
+    #[test]
+    fn the_collected_default_is_the_default_external_lsa_of_the_own_router() {
+        use rsim_routing::ospf::build::ExternalType;
+        use rsim_routing::ospf::{Body, Database, Lsa, LsaType, Version};
+        let ext = |adv: &str, prefix: &str, metric: u32| Lsa {
+            lsa_type: LsaType::External,
+            area: None,
+            lsid: prefix.split('/').next().unwrap().parse().unwrap(),
+            adv_router: adv.parse().unwrap(),
+            seq: None,
+            age: None,
+            body: Body::External {
+                prefix: prefix.parse().unwrap(),
+                metric,
+                metric_type: Some(1),
+                forwarding: None,
+                tag: None,
+                p_bit: false,
+            },
+            span: SourceSpan::line("r1/ospf", 1),
+        };
+        let mut d = Database::new(Version::V2, "default", "1");
+        d.router_id = Some("192.0.2.1".parse().unwrap());
+        d.insert(ext("192.0.2.2", "0.0.0.0/0", 30));
+        d.insert(ext("192.0.2.1", "198.51.100.0/24", 40));
+        assert_eq!(collected_default(&d), None);
+        d.insert(ext("192.0.2.1", "0.0.0.0/0", 50));
+        assert_eq!(collected_default(&d), Some((50, ExternalType::E1)));
+        let mut with_fa = ext("192.0.2.1", "0.0.0.0/0", 50);
+        with_fa.seq = Some(2);
+        if let Body::External { forwarding, .. } = &mut with_fa.body {
+            *forwarding = Some("192.0.2.9".parse().unwrap());
+        }
+        d.insert(with_fa);
+        assert_eq!(collected_default(&d), None);
     }
 
     #[test]
