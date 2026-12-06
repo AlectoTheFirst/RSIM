@@ -366,6 +366,8 @@ struct ScenarioPlan {
     /// The OSPF processes that the check of the collected neighbours leaves
     /// out in the base.
     base_contradicted: BTreeSet<rsim_routing::ospf::build::ProcessKey>,
+    /// The devices with a source layer.
+    sourced: BTreeSet<String>,
 }
 
 /// The link of a link-add layer.
@@ -1461,6 +1463,7 @@ fn assemble_layers(
         base_pve_segments: parts.pve_segments.clone(),
         base_pve_seen: parts.pve_seen.clone(),
         base_contradicted: parts.ospf_contradicted.clone(),
+        sourced: stacks.keys().cloned().collect(),
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -2781,6 +2784,32 @@ fn assemble_pass(
     }
     collected_ospf.extend(ios_ospf.iter().map(|(d, o)| (d.clone(), o.clone())));
     let ios_names: Vec<String> = xr.keys().chain(xe.keys()).cloned().collect();
+    for (device, o) in &collected_ospf {
+        if let Plan::Scenario(sc) = &plan
+            && sc.sourced.contains(device)
+        {
+            continue;
+        }
+        let Some(input) = ospf_in.get_mut(device) else {
+            continue;
+        };
+        for d in &o.databases {
+            if o.outcomes.get(&d.version).map(|x| x.outcome) != Some(crate::bgp::Outcome::Complete)
+            {
+                continue;
+            }
+            let c = input
+                .collected
+                .entry((d.vrf.clone(), d.version, d.process.clone()))
+                .or_default();
+            c.router_id = d.router_id;
+            c.costs.extend(
+                d.interfaces
+                    .iter()
+                    .filter_map(|f| Some((f.name.clone(), f.cost?))),
+            );
+        }
+    }
     match &plan {
         Plan::Snapshot | Plan::Base => {
             for (device, o) in &collected_ospf {

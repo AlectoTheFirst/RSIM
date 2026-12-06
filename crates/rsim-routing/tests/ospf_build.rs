@@ -5,7 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
-use rsim_routing::ospf::build::{Address, Built, RouterInput, build, default_router_id};
+use rsim_routing::ospf::build::{
+    Address, Built, RouterInput, build, default_originate_metric, default_router_id,
+    redistribute_metric,
+};
 use rsim_routing::ospf::config::{
     Area, DefaultOriginate, NetworkType, OspfInterface, Process, Redistribute, RouterConfig, Source,
 };
@@ -84,8 +87,28 @@ fn process(version: Version, rid: Option<&str>, interfaces: Vec<OspfInterface>) 
     }
 }
 
+/// A router whose collected database gives each loopback the cost 1 in
+/// OSPFv2 and 0 in OSPFv3.
 fn router(platform: Platform, processes: Vec<Process>) -> RouterInput {
-    RouterInput::new(RouterConfig { processes }, platform)
+    let mut r = RouterInput::new(RouterConfig { processes }, platform);
+    for p in &r.config.processes {
+        let cost = match p.version {
+            Version::V2 => 1,
+            Version::V3 => 0,
+        };
+        let c = r
+            .collected
+            .entry((p.vrf.clone(), p.version, p.process.clone()))
+            .or_default();
+        for f in p
+            .interfaces
+            .iter()
+            .filter(|f| f.loopback || f.network == NetworkType::Loopback)
+        {
+            c.costs.insert(f.name.clone(), cost);
+        }
+    }
+    r
 }
 
 fn v2(rid: &str, interfaces: Vec<OspfInterface>) -> RouterInput {
@@ -325,6 +348,118 @@ fn a_passive_interface_and_a_segment_with_no_neighbour_give_stub_links_and_a_dow
 }
 
 #[test]
+fn a_process_with_no_known_router_id_is_a_gap_of_each_route_of_the_processes_on_its_segments() {
+    let r1 = process(
+        Version::V2,
+        None,
+        vec![
+            p2p("eth0", BACKBONE, "192.0.2.1/30"),
+            lo(BACKBONE, "203.0.113.1/32"),
+        ],
+    );
+    let r3 = v2("203.0.113.3", vec![p2p("eth0", BACKBONE, "192.0.2.9/30")]);
+    let built = twin(vec![
+        ("r1", router(Platform::Iosxr, vec![r1.clone()])),
+        (
+            "r2",
+            v2("203.0.113.2", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]),
+        ),
+        ("r3", r3.clone()),
+    ]);
+    assert_eq!(db(&built, "r1", Version::V2).router_id, None);
+    assert_eq!(kinds(&built, "r1"), vec!["ospf-no-router-id".to_string()]);
+    let d2 = db(&built, "r2", Version::V2);
+    assert!(
+        d2.gaps
+            .iter()
+            .any(|g| g.reach == GapReach::All && g.detail.contains("has no known router ID")),
+        "{:?}",
+        d2.gaps
+    );
+    assert!(
+        db(&built, "r3", Version::V2)
+            .gaps
+            .iter()
+            .all(|g| g.reach != GapReach::All)
+    );
+
+    let mut r1 = router(Platform::Iosxr, vec![r1]);
+    r1.collected
+        .get_mut(&("default".to_string(), Version::V2, "1".to_string()))
+        .unwrap()
+        .router_id = Some(ip("203.0.113.1"));
+    let built = twin(vec![
+        ("r1", r1),
+        (
+            "r2",
+            v2("203.0.113.2", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]),
+        ),
+    ]);
+    assert_eq!(
+        db(&built, "r1", Version::V2).router_id,
+        Some(ip("203.0.113.1"))
+    );
+    assert!(db(&built, "r2", Version::V2).gaps.is_empty());
+}
+
+#[test]
+fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_platform() {
+    for (platform, bgp, other) in [
+        (Platform::Iosxe, Some(1), Some(20)),
+        (Platform::Iosxr, Some(1), Some(20)),
+        (Platform::FrrTraditional, Some(20), Some(20)),
+        (Platform::Nxos, None, None),
+    ] {
+        assert_eq!(
+            redistribute_metric(platform, &Source::Bgp),
+            bgp,
+            "{platform:?}"
+        );
+        assert_eq!(
+            redistribute_metric(platform, &Source::Static),
+            other,
+            "{platform:?}"
+        );
+    }
+    for (platform, plain, always) in [
+        (Platform::Iosxe, None, None),
+        (Platform::Iosxr, Some(1), Some(1)),
+        (Platform::FrrTraditional, Some(10), Some(1)),
+        (Platform::Nxos, None, None),
+    ] {
+        assert_eq!(
+            default_originate_metric(platform, false),
+            plain,
+            "{platform:?}"
+        );
+        assert_eq!(
+            default_originate_metric(platform, true),
+            always,
+            "{platform:?}"
+        );
+    }
+
+    let mut r = router(
+        Platform::Nxos,
+        vec![process(
+            Version::V2,
+            Some("203.0.113.1"),
+            vec![p2p("eth0", BACKBONE, "192.0.2.1/30")],
+        )],
+    );
+    r.config.processes[0].redistribute = vec![redistribute(Source::Connected, None, None)];
+    r.connected
+        .insert("default".to_string(), vec![pfx("198.51.100.0/24")]);
+    let built = twin(vec![("r1", r)]);
+    let d = db(&built, "r1", Version::V2);
+    assert!(find(d, LsaType::External, "203.0.113.1").is_empty());
+    assert_eq!(
+        kinds(&built, "r1"),
+        vec!["ospf-redistribute-unknown".to_string()]
+    );
+}
+
+#[test]
 fn the_cost_is_the_configured_cost_else_the_reference_bandwidth_over_the_bandwidth() {
     let mut a = p2p("eth0", BACKBONE, "192.0.2.1/30");
     a.cost = None;
@@ -427,35 +562,83 @@ fn a_loopback_with_the_network_type_point_to_point_has_the_cost_of_a_loopback() 
         Some("203.0.113.1"),
         vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), l],
     );
-    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    let stub = |built: &Built| {
+        router_links(db(built, "r1", Version::V2), BACKBONE, "203.0.113.1")
+            .into_iter()
+            .find(|l| l.id == ip("203.0.113.64"))
+            .map(|l| l.metric)
+    };
+    let mut r = router(Platform::Iosxe, vec![p.clone()]);
+    r.collected
+        .entry(("default".to_string(), Version::V2, "1".to_string()))
+        .or_default()
+        .costs
+        .insert("lo0".to_string(), 5);
+    let built = twin(vec![("r1", r)]);
     assert!(kinds(&built, "r1").is_empty());
-    let links = router_links(db(&built, "r1", Version::V2), BACKBONE, "203.0.113.1");
-    let stub = links.iter().find(|l| l.id == ip("203.0.113.64")).unwrap();
-    assert_eq!(stub.metric, 1);
+    assert_eq!(stub(&built), Some(5));
+
+    let built = twin(vec![(
+        "r1",
+        router(Platform::FrrTraditional, vec![p.clone()]),
+    )]);
+    assert_eq!(stub(&built), Some(0));
+
+    let built = twin(vec![(
+        "r1",
+        RouterInput::new(RouterConfig { processes: vec![p] }, Platform::Iosxe),
+    )]);
+    assert_eq!(stub(&built), Some(1));
 }
 
 #[test]
 fn the_router_id_is_the_configured_one_else_the_rule_of_the_platform() {
-    let addr = |a: &str, loopback: bool| Address {
-        interface: a.to_string(),
+    let addr = |name: &str, a: &str, loopback: bool| Address {
+        interface: name.to_string(),
         address: ip(a),
         loopback,
         up: true,
     };
-    let list = [addr("203.0.113.9", true), addr("203.0.113.200", false)];
-    assert_eq!(
-        default_router_id(Platform::Iosxe, &list),
-        Some(ip("203.0.113.9"))
-    );
-    assert_eq!(
-        default_router_id(Platform::Nxos, &list),
-        Some(ip("203.0.113.9"))
-    );
-    assert_eq!(
-        default_router_id(Platform::FrrTraditional, &list),
-        Some(ip("203.0.113.200"))
-    );
+    let list = [
+        addr("loopback1", "203.0.113.9", true),
+        addr("Ethernet1/1", "203.0.113.200", false),
+    ];
+    for platform in [Platform::Iosxe, Platform::Nxos, Platform::FrrTraditional] {
+        assert_eq!(
+            default_router_id(platform, &list),
+            Some(ip("203.0.113.9")),
+            "{platform:?}"
+        );
+    }
+    assert_eq!(default_router_id(Platform::Iosxr, &list), None);
     assert_eq!(default_router_id(Platform::Iosxe, &[]), None);
+    let two = [
+        addr("loopback1", "203.0.113.9", true),
+        addr("loopback2", "203.0.113.10", true),
+    ];
+    assert_eq!(default_router_id(Platform::Nxos, &two), None);
+    assert_eq!(
+        default_router_id(Platform::Iosxe, &two),
+        Some(ip("203.0.113.10"))
+    );
+    let zero = [
+        two[0].clone(),
+        two[1].clone(),
+        addr("loopback0", "203.0.113.1", true),
+    ];
+    assert_eq!(
+        default_router_id(Platform::Nxos, &zero),
+        Some(ip("203.0.113.1"))
+    );
+    let interfaces = [
+        addr("Ethernet1/1", "203.0.113.200", false),
+        addr("Ethernet1/2", "203.0.113.201", false),
+    ];
+    assert_eq!(default_router_id(Platform::Nxos, &interfaces), None);
+    assert_eq!(
+        default_router_id(Platform::FrrTraditional, &interfaces),
+        Some(ip("203.0.113.201"))
+    );
 
     let p = process(
         Version::V2,
@@ -759,6 +942,7 @@ fn the_database_of_the_router_that_leaves_out_its_external_lsas_has_the_gap_as_a
 fn default_information_originate_needs_always_or_a_default_route() {
     let make = |always: bool, has_default: bool| {
         let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+        r.platform = Platform::Iosxr;
         r.config.processes[0].default_originate = Some(DefaultOriginate {
             always,
             metric: None,
@@ -793,6 +977,30 @@ fn default_information_originate_needs_always_or_a_default_route() {
     )];
     assert_eq!(make(false, true), expected);
     assert_eq!(make(true, false), expected);
+
+    let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+    r.config.processes[0].default_originate = Some(DefaultOriginate {
+        always: true,
+        metric: None,
+        metric_type: None,
+        route_map: None,
+        span: SourceSpan::line("default", 1),
+    });
+    let built = twin(vec![("r1", r)]);
+    let d = db(&built, "r1", Version::V2);
+    assert!(find(d, LsaType::External, "203.0.113.1").is_empty());
+    assert_eq!(
+        kinds(&built, "r1"),
+        vec!["ospf-default-unknown".to_string()]
+    );
+    assert!(
+        d.own_gaps
+            .iter()
+            .chain(&d.gaps)
+            .any(|g| g.reach == GapReach::Prefixes(vec![pfx("0.0.0.0/0")])),
+        "{:?}",
+        d.gaps
+    );
 }
 
 #[test]
@@ -1208,6 +1416,7 @@ fn two_prefixes_with_one_network_address_get_the_link_state_ids_of_rfc_2328_appe
 #[test]
 fn an_as_external_lsa_reaches_only_the_routers_of_the_same_as() {
     let mut r9 = v2("203.0.113.9", vec![p2p("eth0", BACKBONE, "192.0.2.13/30")]);
+    r9.platform = Platform::Iosxr;
     r9.config.processes[0].default_originate = Some(DefaultOriginate {
         always: true,
         metric: None,
@@ -1449,7 +1658,7 @@ fn the_nssa_default_route_is_not_translated() {
     let mut rs = asbr_routers(AreaType::Nssa);
     rs[3].1.config.processes[0].default_originate = Some(DefaultOriginate {
         always: true,
-        metric: None,
+        metric: Some(1),
         metric_type: None,
         route_map: None,
         span: SourceSpan::line("default", 1),
@@ -1477,25 +1686,55 @@ fn the_nssa_default_route_is_not_translated() {
 }
 
 #[test]
-fn the_nssa_forwarding_address_is_the_highest_loopback_else_the_highest_interface_address() {
-    let make = |loopback: bool| {
+fn the_nssa_forwarding_address_is_the_one_loopback_else_the_one_interface_of_the_area() {
+    let make = |platform: Platform, loopback: bool, passive: bool| {
         let mut rs = asbr_routers(AreaType::Nssa);
         rs[2].1.config.processes[0].interfaces[1] = p2p("eth1", AREA2, "203.0.113.65/30");
-        let mut passive = p2p("eth1", AREA2, "192.0.2.13/30");
-        passive.passive = true;
-        let mut ifs = vec![p2p("eth0", AREA2, "203.0.113.66/30"), passive];
+        let mut ifs = vec![p2p("eth0", AREA2, "203.0.113.66/30")];
+        if passive {
+            let mut p = p2p("eth1", AREA2, "192.0.2.13/30");
+            p.passive = true;
+            ifs.push(p);
+        }
         if loopback {
             ifs.push(lo(AREA2, "203.0.113.4/32"));
         }
         rs[3].1.config.processes[0].interfaces = ifs;
+        rs[3].1.platform = platform;
+        rs[3]
+            .1
+            .collected
+            .entry(("default".to_string(), Version::V2, "1".to_string()))
+            .or_default()
+            .costs
+            .insert("lo0".to_string(), 1);
         let built = twin(rs);
-        forwarding_addresses(db(&built, "r4", Version::V2), "203.0.113.4")
+        (
+            forwarding_addresses(db(&built, "r4", Version::V2), "203.0.113.4"),
+            kinds(&built, "r4").contains(&"ospf-nssa-no-forwarding-address".to_string()),
+        )
     };
+    let one = |a: &str| (BTreeSet::from([IpAddr::V4(ip(a))]), false);
+    let none = (BTreeSet::new(), true);
+    for platform in [Platform::Iosxe, Platform::Nxos] {
+        assert_eq!(
+            make(platform, false, false),
+            one("203.0.113.66"),
+            "{platform:?}"
+        );
+        assert_eq!(make(platform, false, true), none, "{platform:?}");
+        assert_eq!(
+            make(platform, true, true),
+            one("203.0.113.4"),
+            "{platform:?}"
+        );
+    }
     assert_eq!(
-        make(false),
-        BTreeSet::from([IpAddr::V4(ip("203.0.113.66"))])
+        make(Platform::FrrTraditional, false, false),
+        one("203.0.113.66")
     );
-    assert_eq!(make(true), BTreeSet::from([IpAddr::V4(ip("203.0.113.4"))]));
+    assert_eq!(make(Platform::FrrTraditional, true, false), none);
+    assert_eq!(make(Platform::Iosxr, false, false), none);
 }
 
 #[test]
