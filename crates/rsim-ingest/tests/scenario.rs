@@ -1073,3 +1073,60 @@ fn a_link_between_switch_ports_of_2_added_devices_joins_and_builds() {
     assert_eq!(e.links.get(&end("s2")), Some(&vec![end("s1")]));
     let _twin = e.builder.build().expect("the twin builds");
 }
+
+/// The inputs where r1 has a collected OSPF neighbour table with the router
+/// IDs `seen`.
+fn inputs_with_neighbours(seen: &[&str]) -> Vec<Input> {
+    use rsim_routing::ospf::{Database, Neighbor, Version};
+    let mut out = inputs(false);
+    for i in &mut out {
+        if let Input::Nxos {
+            name, collected, ..
+        } = i
+            && name == "r1"
+        {
+            let mut db = Database::new(Version::V2, "default", "1");
+            for s in seen {
+                db.neighbors.push(Neighbor {
+                    router_id: s.parse().unwrap(),
+                    address: None,
+                    interface: None,
+                    state: Some("FULL".into()),
+                    span: rsim_core::SourceSpan::line("r1/ospf_neighbors", 1),
+                });
+            }
+            collected.ospf = Some(rsim_ingest::ospf::DeviceOspf::built(vec![db]));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_scenario_leaves_out_an_ospf_process_whose_adjacency_the_base_neighbours_contradict() {
+    let left_out = |e: &Estate| {
+        e.notes.get("r1").is_some_and(|n| {
+            n.iter()
+                .any(|x| x.contains("neighbours of the base contradict"))
+        })
+    };
+    let base = assemble(inputs_with_neighbours(&["192.0.2.2", "192.0.2.3"]));
+    assert!(base.ospf_contradicted.is_empty());
+    let base = assemble(inputs_with_neighbours(&["192.0.2.2"]));
+    let devices: Vec<&str> = base
+        .ospf_contradicted
+        .iter()
+        .map(|k| k.0.as_str())
+        .collect();
+    assert_eq!(devices, ["r1", "r3"]);
+    let run = |seen: &[&str]| {
+        assemble_scenario(
+            inputs_with_neighbours(seen),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers(&["r2:Ethernet1/3"]),
+        )
+        .expect("the scenario builds")
+    };
+    assert!(!left_out(&run(&["192.0.2.2", "192.0.2.3"])));
+    assert!(left_out(&run(&["192.0.2.2"])));
+}

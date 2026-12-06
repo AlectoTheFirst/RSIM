@@ -1767,7 +1767,7 @@ fn neighbour_pair(linked: bool, seen: &[&str]) -> Built {
         )],
     );
     r1.neighbors.insert(
-        ("default".to_string(), Version::V2),
+        ("default".to_string(), Version::V2, "1".to_string()),
         seen.iter().map(|s| s.parse().unwrap()).collect(),
     );
     let r2 = router(
@@ -1799,4 +1799,41 @@ fn a_collected_neighbour_with_no_adjacency_in_the_twin_leaves_out_both_processes
     let built = neighbour_pair(false, &["203.0.113.2"]);
     assert_eq!(built.contradicted.len(), 2);
     assert!(db(&built, "r2", Version::V2).is_empty_lsas());
+}
+
+#[test]
+fn a_route_behind_a_router_with_an_interface_of_no_known_cost_is_unknown() {
+    let mut a = p2p("eth0", BACKBONE, "192.0.2.1/30");
+    a.cost = None;
+    let r1 = process(
+        Version::V2,
+        Some("203.0.113.1"),
+        vec![a, p2p("eth1", BACKBONE, "192.0.2.5/30")],
+    );
+    let r2 = process(
+        Version::V2,
+        Some("203.0.113.2"),
+        vec![p2p("eth0", BACKBONE, "192.0.2.2/30")],
+    );
+    let r3 = process(
+        Version::V2,
+        Some("203.0.113.3"),
+        vec![
+            p2p("eth0", BACKBONE, "192.0.2.6/30"),
+            lo(BACKBONE, "203.0.113.3/32"),
+        ],
+    );
+    let built = twin(vec![
+        ("r1", router(Platform::Iosxe, vec![r1])),
+        ("r2", router(Platform::Iosxe, vec![r2])),
+        ("r3", router(Platform::Iosxe, vec![r3])),
+    ]);
+    let c = calc(&built, "r2", "203.0.113.2");
+    let p = pfx("203.0.113.3/32");
+    assert!(
+        c.route(p)
+            .map_or(c.absent_gap(p).is_some(), |r| r.unknown.is_some()),
+        "{:#?}",
+        c.routes
+    );
 }

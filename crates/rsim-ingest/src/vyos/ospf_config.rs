@@ -732,7 +732,8 @@ fn process(
         .and_then(|p| r.value::<Ipv4Addr>(p, "router-id", "parameters"));
     let reference_bandwidth_mbps = s
         .get("auto-cost")
-        .and_then(|a| r.value::<u32>(a, "reference-bandwidth", "auto-cost"));
+        .and_then(|a| r.value::<u32>(a, "reference-bandwidth", "auto-cost"))
+        .or(Some(super::profile::OSPF_REFERENCE_BANDWIDTH_MBPS));
     let passive_default = match (version, s.get("passive-interface")) {
         (Version::V2, Some(p)) => match p.text() {
             Some("default") => true,

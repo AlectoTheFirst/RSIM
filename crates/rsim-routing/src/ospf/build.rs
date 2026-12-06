@@ -97,10 +97,10 @@ pub struct RouterInput {
     /// By interface name: the collected bandwidth in kbit/s, or `None` if
     /// the device reports that the speed is not known.
     pub bandwidths: BTreeMap<String, Option<u64>>,
-    /// By VRF and version: the router IDs of the collected neighbours in the
-    /// state FULL or 2WAY. A VRF and version with no entry has no collected
-    /// neighbour table.
-    pub neighbors: BTreeMap<(String, Version), BTreeSet<RouterId>>,
+    /// By VRF, version and process: the router IDs of the collected
+    /// neighbours in the state FULL or 2WAY. A process with no entry has no
+    /// collected neighbour table.
+    pub neighbors: BTreeMap<(String, Version, String), BTreeSet<RouterId>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
 }
@@ -644,7 +644,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             for (area, prefix, detail) in self.procs[pi].unknown_stubs.clone() {
-                self.area_gap(
+                self.spread_gap(
                     pi,
                     area,
                     LsaType::Router,
@@ -693,7 +693,11 @@ impl<'a> Builder<'a> {
         for (pi, p) in self.procs.iter().enumerate() {
             let Some(rid) = p.rid else { continue };
             let vrf = &p.cfg.vrf;
-            let Some(seen) = p.input.neighbors.get(&(vrf.clone(), p.version())) else {
+            let Some(seen) =
+                p.input
+                    .neighbors
+                    .get(&(vrf.clone(), p.version(), p.cfg.process.clone()))
+            else {
                 continue;
             };
             let built = self.built_neighbors(pi);
@@ -826,7 +830,7 @@ impl<'a> Builder<'a> {
                 continue;
             } else {
                 no_cost.push(f.name.clone());
-                continue;
+                super::MAX_LINK_COST
             };
             ifs.push(If {
                 cfg: f,
@@ -918,7 +922,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             for (ii, f) in p.ifs.iter().enumerate() {
-                if f.cfg.passive || f.cfg.network == NetworkType::Loopback {
+                if f.cfg.passive || f.cfg.loopback || f.cfg.network == NetworkType::Loopback {
                     continue;
                 }
                 let Some(prefix) = f.prefix else { continue };
