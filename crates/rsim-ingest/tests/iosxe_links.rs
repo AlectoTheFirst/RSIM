@@ -2375,3 +2375,86 @@ fn a_vlan_section_with_no_row_is_not_read() {
     );
     assert!(sum.ports["Port-channel1"].is_some(), "{:?}", sum.ports);
 }
+
+/// The member descriptions and the port channel of each member of a
+/// lowered config.
+fn members(sum: &Summary, ports: &[&str]) -> Vec<(String, Option<String>, bool)> {
+    ports
+        .iter()
+        .map(|p| {
+            (
+                p.to_string(),
+                sum.channel.get(*p).cloned(),
+                sum.descriptions.contains_key(*p),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_lowering_gives_the_port_channel_and_the_description_of_each_member() {
+    let switched = summary_of("acc1", ACC1, &fixtures("acc1", "switch-"));
+    let m = members(
+        &switched,
+        &["GigabitEthernet1/0/47", "GigabitEthernet1/0/48"],
+    );
+    assert!(
+        m.iter()
+            .all(|(_, c, d)| c.as_deref() == Some("Port-channel1") && *d),
+        "{m:?}"
+    );
+
+    let routed = b"hostname r1
+interface Port-channel2
+ no switchport
+ ip address 192.0.2.1 255.255.255.252
+interface GigabitEthernet0/0/1
+ description to EQX-R1
+ no switchport
+ channel-group 2 mode active
+interface GigabitEthernet0/0/2
+ description to EQX-R1
+ no switchport
+ channel-group 2 mode active
+";
+    let sum = summary_of("r1", routed, &Sections::new());
+    let m = members(&sum, &["GigabitEthernet0/0/1", "GigabitEthernet0/0/2"]);
+    assert!(
+        m.iter()
+            .all(|(_, c, d)| c.as_deref() == Some("Port-channel2") && *d),
+        "{m:?}"
+    );
+}
+
+#[test]
+fn the_ios_xr_lowering_gives_the_bundle_and_the_description_of_each_member() {
+    let text = b"hostname pe9
+interface Bundle-Ether3
+ ipv4 address 192.0.2.5 255.255.255.252
+interface TenGigE0/0/0/1
+ description to EQX-R2
+ bundle id 3 mode active
+interface TenGigE0/0/0/2
+ description to EQX-R2
+ bundle id 3 mode active
+";
+    let doc = iosxr::read_text(text);
+    let cfg = iosxr::read(
+        &doc,
+        &iosxr::table(&RouteTables::uniform(true, iosxr::dynamic_vrfs(&doc))),
+    );
+    let (_, sum) = iosxr::lower(
+        "pe9",
+        "pe9/config".into(),
+        &iosxr::profile(),
+        &cfg,
+        &Sections::new(),
+        &Default::default(),
+    );
+    let m = members(&sum, &["TenGigE0/0/0/1", "TenGigE0/0/0/2"]);
+    assert!(
+        m.iter()
+            .all(|(_, c, d)| c.as_deref() == Some("Bundle-Ether3") && *d),
+        "{m:?}"
+    );
+}
