@@ -599,6 +599,16 @@ impl PacketSet {
         })
     }
 
+    /// The members with the current header and the inner header of a member
+    /// of the set and with each original request.
+    pub fn forget_original(&self) -> PacketSet {
+        self.op(&[], |ops| {
+            let all: Vec<u32> = (0..bits::BITS).collect();
+            let cube = ops.cube(&all, Bank::Original)?;
+            ops.dd.exists(self.edge, cube)
+        })
+    }
+
     /// Keeps the members whose original request is in `orig`.
     pub fn filter_original(&self, orig: &PacketSet) -> PacketSet {
         self.op(&[orig], |ops| {

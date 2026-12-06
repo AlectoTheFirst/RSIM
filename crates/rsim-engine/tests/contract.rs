@@ -1576,3 +1576,97 @@ fn an_egress_consumer_after_the_unicast_branch_of_a_multicast_lookup_does_not_bu
         .collect();
     assert_eq!(missing, [(&fid("r1/unicast"), &Some(fid("r1/mroute")))]);
 }
+
+/// 2 routers that route 203.0.113.0/24 to each other on the link eth1. Each
+/// egress sets the source MAC of its interface, and each next-hop
+/// resolution sets the MAC of the peer.
+fn mac_loop() -> TwinBuilder {
+    let mut b = TwinBuilder::new();
+    let routers = [
+        ("r1", "r2", "198.51.100.2", 0x01u8, 0x02u8),
+        ("r2", "r1", "198.51.100.1", 0x02, 0x01),
+    ];
+    for (me, peer, gw, own, peer_mac) in routers {
+        let r = Dev::new(me, generic_router());
+        b.add(r.ingress("eth1", "vrf", 1));
+        b.add(r.vrf(&[], "route", 2));
+        b.add(r.routes(
+            "default",
+            &[(
+                "203.0.113.0/24",
+                rsim_functions::RouteKind::Static,
+                &[("eth1", Some(gw), "nexthop")],
+            )],
+            10,
+        ));
+        let mut nh = r.nexthop(&[(gw, "eth1", Target::Link(peer))], &["eth1"], 20);
+        let mut table: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+        let mut n = nh.neighbours.get(&Prefix::host(ip(gw))).unwrap()[0].clone();
+        n.mac = Some(rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x53, peer_mac]));
+        table.insert(Prefix::host(ip(gw)), vec![n]);
+        nh.neighbours = table;
+        b.add(nh);
+        let mut out = r.egress(
+            "eth1",
+            EgressMode::Routed,
+            Some((&format!("{peer}/in/eth1"), None)),
+            30,
+        );
+        out.rewrite = Rewrite {
+            src_mac: Some(FieldValue::Known(rsim_core::Mac([
+                0x00, 0x00, 0x5e, 0x00, 0x53, own,
+            ]))),
+            ..Rewrite::default()
+        };
+        b.add(out);
+    }
+    b
+}
+
+#[test]
+fn a_routing_loop_that_rewrites_unstated_macs_is_one_branch() {
+    let twin = mac_loop().build().unwrap();
+    let q =
+        Query::path(&twin, &tcp("192.0.2.10", 40000, "203.0.113.1", 80)).with_ingress("r1", "eth1");
+    let a = Executor::new(&twin).run(&q).unwrap();
+    assert_eq!(a.branches().len(), 1);
+    assert!(matches!(
+        a.verdict(),
+        Some(Verdict::Drop(r)) if r.code == ReasonCode::Loop
+    ));
+}
+
+#[test]
+fn a_rewrite_to_the_header_of_another_request_of_the_set_is_not_a_loop() {
+    let profile = generic_router();
+    let r1 = Dev::new("r1", profile.clone());
+    let mut b = TwinBuilder::new();
+    b.add(r1.ingress("eth0", "gate", 1));
+    b.add(Pass {
+        split: Some((1000, fid("r1/rw"))),
+        ..Pass::new("r1/gate", "r1/deliver")
+    });
+    b.add(Pass {
+        rewrite: Rewrite {
+            src_port: Some(FieldValue::Known(2000)),
+            ..Rewrite::default()
+        },
+        ..Pass::new("r1/rw", "r1/gate")
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let twin = b.build().unwrap();
+    let arena = twin.arena(None);
+    let packets = single(&arena, tcp("192.0.2.10", 1000, "198.51.100.1", 80))
+        .union(&single(&arena, tcp("192.0.2.10", 2000, "198.51.100.1", 80)));
+    let q = Query::set(packets).with_ingress("r1", "eth0");
+    let a = Executor::new(&twin).run(&q).unwrap();
+    for br in a.branches() {
+        assert!(
+            matches!(br.verdict, Verdict::Deliver(_)),
+            "{:?}",
+            br.verdict
+        );
+    }
+}
