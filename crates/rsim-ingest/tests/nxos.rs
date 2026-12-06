@@ -1951,3 +1951,143 @@ fn the_bandwidth_of_an_interface_is_the_key_eth_bw_in_kbit() {
         ]
     );
 }
+
+/// The summary of the NX-OS config `text` with the interface rows `links`.
+fn nxos_summary(text: &str, links: Vec<LinkRow>) -> rsim_ingest::links::Summary {
+    let doc = nxos::read_text(text.as_bytes());
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    let col = Collected {
+        links,
+        ..Collected::default()
+    };
+    let (_, sum) = nxos::lower(
+        "sw9",
+        "sw9/config".into(),
+        &nxos::profile(),
+        &cfg,
+        &col,
+        &BTreeMap::new(),
+        &Default::default(),
+    );
+    sum
+}
+
+const CHANNELS: &str = "hostname sw9
+feature lacp
+interface port-channel1
+  switchport mode trunk
+interface port-channel2
+  no switchport
+  ip address 192.0.2.9/30
+  ipv6 address 2001:db8::9/64
+  no shutdown
+interface Ethernet1/1
+  description to EQX-S1
+  switchport mode trunk
+  channel-group 1 mode active
+interface Ethernet1/2
+  description to EQX-S1
+  switchport mode trunk
+  channel-group 1 mode active
+interface Ethernet1/3
+  description to EQX-R3
+  no switchport
+  channel-group 2 mode active
+interface Ethernet1/4
+  description to EQX-R3
+  no switchport
+  channel-group 2 mode active
+";
+
+#[test]
+fn the_lowering_gives_the_port_channel_and_the_description_of_each_member() {
+    let sum = nxos_summary(CHANNELS, vec![link("port-channel2", "00:00:5e:00:53:92")]);
+    for (members, pc) in [
+        (["Ethernet1/1", "Ethernet1/2"], "port-channel1"),
+        (["Ethernet1/3", "Ethernet1/4"], "port-channel2"),
+    ] {
+        for m in members {
+            assert_eq!(sum.channel.get(m).map(String::as_str), Some(pc), "{m}");
+            assert!(sum.descriptions.contains_key(m), "{m}");
+        }
+    }
+}
+
+#[test]
+fn a_routed_port_has_its_layer_3_addresses_in_the_summary() {
+    let sum = nxos_summary(CHANNELS, vec![link("port-channel2", "00:00:5e:00:53:92")]);
+    assert!(sum.routed.contains("port-channel2"), "{:?}", sum.routed);
+    assert_eq!(
+        sum.l3["port-channel2"][&None],
+        [(ip("192.0.2.9"), 30), (ip("2001:db8::9"), 64)]
+    );
+}
+
+#[test]
+fn two_routed_nx_os_ports_of_one_subnet_with_an_arp_row_link() {
+    let router = |name: &str, own: &str, own_mac: &str, peer: &str, peer_mac: &str| {
+        let text = format!(
+            "hostname {name}
+interface Ethernet1/1
+  no switchport
+  ip address {own}/30
+  no shutdown
+"
+        );
+        let doc = nxos::read_text(text.as_bytes());
+        let cfg = nxos::read(
+            &doc,
+            &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+        );
+        let col = Collected {
+            links: vec![link("Ethernet1/1", own_mac)],
+            neighbours: vec![arp("Ethernet1/1", peer, peer_mac, 0)],
+            ..Collected::default()
+        };
+        nxos::lower(
+            name,
+            format!("{name}/config").as_str().into(),
+            &nxos::profile(),
+            &cfg,
+            &col,
+            &BTreeMap::new(),
+            &Default::default(),
+        )
+        .1
+    };
+    let devices = BTreeMap::from([
+        (
+            "r1".to_string(),
+            router(
+                "r1",
+                "192.0.2.9",
+                "00:00:5e:00:53:91",
+                "192.0.2.10",
+                "00:00:5e:00:53:92",
+            ),
+        ),
+        (
+            "r2".to_string(),
+            router(
+                "r2",
+                "192.0.2.10",
+                "00:00:5e:00:53:92",
+                "192.0.2.9",
+                "00:00:5e:00:53:91",
+            ),
+        ),
+    ]);
+    let j = rsim_ingest::links::join(
+        &devices,
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeSet::new(),
+    );
+    let targets: Vec<String> = j.devices["r1"].peers["Ethernet1/1"]
+        .iter()
+        .map(|p| p.target.to_string())
+        .collect();
+    assert_eq!(targets, ["r2/handoff/Ethernet1/1"], "{:?}", j.notes);
+}
