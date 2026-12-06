@@ -1387,6 +1387,28 @@ impl Scope<'_, '_> {
                                     ["retain", "route-target", "all"] => {
                                         read.insert(a.first_line);
                                     }
+                                    ["maximum-paths", "ebgp", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ebgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
+                                    ["maximum-paths", "ibgp", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ibgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
                                     w if no_effect(w) => {}
                                     _ => out.gap(
                                         vrf,
@@ -1751,6 +1773,35 @@ router bgp 64500
         );
         assert_eq!(
             p.options.of_family(Family::Ipv6Unicast).maximum_paths_ebgp,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_vpnv4_family_and_an_unread_line_of_the_evpn_family_are_gaps() {
+        let config = "\
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+ address-family vpnv4 unicast
+ !
+ address-family l2vpn evpn
+  retain route-target all
+  maximum-paths ibgp 2
+  label mode per-vrf
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["address-family vpnv4 unicast", "label mode per-vrf"]
+        );
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        assert_eq!(
+            p.options.of_family(Family::EvpnIpPrefix).maximum_paths_ibgp,
             Some(2)
         );
     }

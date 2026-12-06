@@ -256,6 +256,8 @@ pub fn export(
         match profile.remove_private.before_policy {
             Some(true) => before(),
             Some(false) => after(),
+            // With no export policy, the 2 orders give the same path.
+            None if neighbor.export_policy.is_none() => before(),
             None => match (before(), after()) {
                 (Ok(x), Ok(y)) if x == y => Ok(x),
                 (Err(u), _) | (_, Err(u)) => Err(u),

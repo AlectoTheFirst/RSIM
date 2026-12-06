@@ -1124,6 +1124,28 @@ impl Scope<'_, '_> {
                                     ["retain", "route-target", "all"] => {
                                         read.insert(a.first_line);
                                     }
+                                    ["maximum-paths", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ebgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
+                                    ["maximum-paths", "ibgp", n]
+                                        if n.parse::<u32>().is_ok_and(|n| {
+                                            let m = &mut family_paths
+                                                .entry(Family::EvpnIpPrefix)
+                                                .or_default()
+                                                .ibgp;
+                                            m.is_none_or(|x| x == n).then(|| *m = Some(n)).is_some()
+                                        }) =>
+                                    {
+                                        read.insert(a.first_line);
+                                    }
                                     w if no_effect(w) => {}
                                     _ => out.gap(
                                         vrf,
@@ -1487,7 +1509,7 @@ vrf context RED
     }
 
     #[test]
-    fn a_line_of_the_top_evpn_family_other_than_retain_route_target_all_is_a_gap() {
+    fn a_line_of_the_top_evpn_family_that_is_not_read_is_a_gap() {
         let doc = crate::stanza::read_indented(
             "\
 router bgp 64500
@@ -1495,6 +1517,7 @@ router bgp 64500
   address-family l2vpn evpn
     retain route-target all
     maximum-paths 4
+    dampening
   address-family vpnv4 unicast
 ",
         );
@@ -1516,7 +1539,12 @@ router bgp 64500
             &mut read,
         );
         let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
-        assert_eq!(texts, ["maximum-paths 4", "address-family vpnv4 unicast"]);
+        assert_eq!(texts, ["dampening", "address-family vpnv4 unicast"]);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        assert_eq!(
+            p.options.of_family(Family::EvpnIpPrefix).maximum_paths_ebgp,
+            Some(4)
+        );
     }
 
     #[test]
