@@ -466,7 +466,7 @@ fn the_router_mac_check_of_the_decapsulation_partitions_its_input() {
     let decap = VxlanDecap {
         router_macs: Some(BTreeMap::from([(
             rsim_core::VrfId::new("tenant"),
-            Ok(local),
+            Ok(vec![local]),
         )])),
         ..tenant_decap(&profile)
     };
@@ -477,6 +477,52 @@ fn the_router_mac_check_of_the_decapsulation_partitions_its_input() {
         vrf: Attr::Known(rsim_core::VrfId::new("default")),
         ..Context::default()
     };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    rsim_engine::check_partition(&input, &branches).unwrap();
+    let kinds: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    assert!(
+        kinds.contains(&&Outcome::Forward(fid("r1/in/vlan10"))),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|o| matches!(o, Outcome::Drop)),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|o| matches!(o, Outcome::Unknown)),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn the_decapsulation_with_2_router_macs_takes_both_and_partitions_its_input() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let local: rsim_core::Mac = "00:00:5e:00:53:72".parse().unwrap();
+    let peer: rsim_core::Mac = "00:00:5e:00:53:73".parse().unwrap();
+    let other: rsim_core::Mac = "00:00:5e:00:53:99".parse().unwrap();
+    let decap = VxlanDecap {
+        router_macs: Some(BTreeMap::from([(
+            rsim_core::VrfId::new("tenant"),
+            Ok(vec![local, peer]),
+        )])),
+        ..tenant_decap(&profile)
+    };
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    for mac in [local, peer] {
+        let one = vxlan_packet_to_mac(&arena, FieldValue::Known(mac));
+        let branches = decap.apply(&one, &ctx, &FlowState::new());
+        assert_eq!(branches.len(), 1, "{mac:?}");
+        assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/in/vlan10")));
+    }
+    let input = vxlan_packet_to_mac(&arena, FieldValue::Known(local))
+        .union(&vxlan_packet_to_mac(&arena, FieldValue::Known(peer)))
+        .union(&vxlan_packet_to_mac(&arena, FieldValue::Known(other)))
+        .union(&vxlan_packet_to_mac(&arena, FieldValue::Unknown));
     let branches = decap.apply(&input, &ctx, &FlowState::new());
     rsim_engine::check_partition(&input, &branches).unwrap();
     let kinds: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();

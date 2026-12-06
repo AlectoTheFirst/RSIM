@@ -4,8 +4,11 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, VerdictKind};
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_core::{
+    Attr, Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP,
+    PROTO_UDP, PacketSet, VerdictKind, VrfId,
+};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
 
@@ -14,28 +17,56 @@ const ORPHAN: &str = "00:00:5e:00:53:20";
 /// The host on Ethernet1/5 of leaf3.
 const FAR: &str = "00:00:5e:00:53:30";
 
-fn pair(name: &str, primary: &str, svi: &str, uplink: &str, vpc: bool) -> String {
-    let domain = if vpc {
-        "vpc domain 10\n  peer-keepalive destination 192.0.2.250\n"
+/// The layer 3 VNI 50001 of VRF RED on the pair, with or without
+/// `peer-gateway` on the vPC domain.
+#[derive(Clone, Copy)]
+struct L3 {
+    peer_gateway: bool,
+}
+
+fn pair(name: &str, primary: &str, svi: &str, uplink: &str, vpc: bool, l3: Option<L3>) -> String {
+    let peer_gateway = if l3.is_some_and(|x| x.peer_gateway) {
+        "  peer-gateway\n"
     } else {
         ""
     };
+    let domain = if vpc {
+        format!("vpc domain 10\n  peer-keepalive destination 192.0.2.250\n{peer_gateway}")
+    } else {
+        String::new()
+    };
     let peer_link = if vpc { "  vpc peer-link\n" } else { "" };
+    let (vlans, nve_line, l3_vni, l3_lines) = match l3 {
+        None => ("1,10", "  advertise virtual-rmac\n", "", ""),
+        Some(_) => (
+            "1,10,3001",
+            "",
+            "  member vni 50001 associate-vrf\n",
+            "vlan 3001
+  vn-segment 50001
+vrf context RED
+  vni 50001
+interface Vlan3001
+  no shutdown
+  vrf member RED
+  ip forward
+",
+        ),
+    };
     format!(
         "hostname {name}
 feature nv overlay
 nv overlay evpn
-vlan 1,10
+vlan {vlans}
 vlan 10
   vn-segment 10010
-{domain}interface nve1
+{l3_lines}{domain}interface nve1
   no shutdown
   host-reachability protocol bgp
   source-interface loopback1
-  advertise virtual-rmac
-  member vni 10010
+{nve_line}  member vni 10010
     ingress-replication protocol bgp
-interface loopback1
+{l3_vni}interface loopback1
   ip address {primary}/32
   ip address 192.0.2.10/32 secondary
 interface Vlan10
@@ -150,7 +181,26 @@ fn link(dev: &str, iface: &str, mac: &str, i: u64) -> LinkRow {
 }
 
 /// The collected state of vpca (`a` true) or vpcb.
-fn pair_collected(a: bool) -> Collected {
+fn pair_collected(a: bool, l3: bool) -> Collected {
+    let mut c = pair_collected_l2(a);
+    if !l3 {
+        return c;
+    }
+    let (d, rmac) = if a {
+        ("vpca", RMAC_A)
+    } else {
+        ("vpcb", RMAC_B)
+    };
+    c.links.push(link(d, "Vlan3001", rmac, 2));
+    c
+}
+
+/// The router MAC of vpca, the MAC of its SVI Vlan3001.
+const RMAC_A: &str = "00:00:5e:00:53:7a";
+/// The router MAC of vpcb.
+const RMAC_B: &str = "00:00:5e:00:53:7b";
+
+fn pair_collected_l2(a: bool) -> Collected {
     let (d, primary, net, svi_mac, up_mac, far_up) = if a {
         (
             "vpca",
@@ -257,6 +307,7 @@ fn sections(
     up: &[&str],
     peers: &[&str],
     vpc: bool,
+    vnis: &[u32],
 ) -> BTreeMap<String, (Vec<u8>, String)> {
     let rows: Vec<String> = lldp
         .iter()
@@ -266,6 +317,10 @@ fn sections(
         .iter()
         .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up","svi_admin_state":"up","svi_line_proto":"up"}}"#))
         .collect();
+    let vni_rows: Vec<String> = vnis
+        .iter()
+        .map(|v| format!(r#"{{"if-name":"nve1","vni":"{v}","vni-state":"Up"}}"#))
+        .collect();
     let peer_rows: Vec<String> = peers
         .iter()
         .map(|p| format!(r#"{{"if-name":"nve1","peer-ip":"{p}","peer-state":"Up"}}"#))
@@ -273,21 +328,35 @@ fn sections(
     let mut m = BTreeMap::from([
         (
             "lldp".to_string(),
-            format!(r#"{{"TABLE_nbor_detail":{{"ROW_nbor_detail":[{}]}}}}"#, rows.join(",")),
+            format!(
+                r#"{{"TABLE_nbor_detail":{{"ROW_nbor_detail":[{}]}}}}"#,
+                rows.join(",")
+            ),
         ),
         (
             "interfaces".to_string(),
-            format!(r#"{{"TABLE_interface":{{"ROW_interface":[{}]}}}}"#, ifs.join(",")),
+            format!(
+                r#"{{"TABLE_interface":{{"ROW_interface":[{}]}}}}"#,
+                ifs.join(",")
+            ),
         ),
-        ("version".to_string(), format!(r#"{{"host_name":"{host}"}}"#)),
+        (
+            "version".to_string(),
+            format!(r#"{{"host_name":"{host}"}}"#),
+        ),
         (
             "nve_peers".to_string(),
-            format!(r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{}]}}}}"#, peer_rows.join(",")),
+            format!(
+                r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{}]}}}}"#,
+                peer_rows.join(",")
+            ),
         ),
         (
             "nve_vnis".to_string(),
-            r#"{"TABLE_nve_vni":{"ROW_nve_vni":[{"if-name":"nve1","vni":"10010","vni-state":"Up"}]}}"#
-                .to_string(),
+            format!(
+                r#"{{"TABLE_nve_vni":{{"ROW_nve_vni":[{}]}}}}"#,
+                vni_rows.join(",")
+            ),
         ),
     ]);
     if vpc {
@@ -312,6 +381,19 @@ const PAIR_UP: &[&str] = &[
 ];
 
 fn estate(vpc: bool) -> Estate {
+    estate_l3(vpc, None)
+}
+
+fn estate_l3(vpc: bool, l3: Option<L3>) -> Estate {
+    let vnis: &[u32] = if l3.is_some() {
+        &[10010, 50001]
+    } else {
+        &[10010]
+    };
+    let mut up = PAIR_UP.to_vec();
+    if l3.is_some() {
+        up.push("Vlan3001");
+    }
     let mut inputs = Vec::new();
     for (a, name, primary, svi, uplink, far_port) in [
         (
@@ -334,18 +416,19 @@ fn estate(vpc: bool) -> Estate {
         let other = if a { "vpcb" } else { "vpca" };
         inputs.push(Input::Nxos {
             name: name.into(),
-            config: pair(name, primary, svi, uplink, vpc).into_bytes(),
+            config: pair(name, primary, svi, uplink, vpc, l3).into_bytes(),
             file: format!("{name}/config"),
-            collected: pair_collected(a),
+            collected: pair_collected(a, l3.is_some()),
             sections: sections(
                 name,
                 &[
                     ("Eth1/53", other, "Ethernet1/53"),
                     ("Eth1/49", "leaf3", far_port),
                 ],
-                PAIR_UP,
+                &up,
                 &["192.0.2.3"],
                 vpc,
+                vnis,
             ),
         });
     }
@@ -370,6 +453,7 @@ fn estate(vpc: bool) -> Estate {
             ],
             &["192.0.2.10"],
             false,
+            &[10010],
         ),
     });
     assemble(inputs)
@@ -475,5 +559,85 @@ fn a_secondary_source_address_with_no_vpc_domain_is_unknown() {
             "with a secondary address, no lowered vPC domain"
         ),
         "{branches:#?}"
+    );
+}
+
+/// The branches of the layer 3 decapsulation of vpca on a VXLAN packet of
+/// VNI 50001 to the shared tunnel end, one for each inner destination MAC of
+/// `macs`.
+fn decap_l3(t: &Twin, macs: &[&str]) -> Vec<Branch> {
+    let arena = t.arena(None);
+    let outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("192.0.2.3"), ip("192.0.2.10"), 50001);
+    let input = macs
+        .iter()
+        .map(|m| {
+            let mut h =
+                Header::request(ip("203.0.113.30"), ip("203.0.113.20"), PROTO_UDP).untagged();
+            h.dst_mac = FieldValue::Known(m.parse().unwrap());
+            PacketSet::single(&arena, &h).encapsulate(&outer).done
+        })
+        .reduce(|a, b| a.union(&b))
+        .expect("a MAC");
+    let ctx = Context {
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let f = t
+        .function(&FunctionId::new("vpca/vxlan-decap-l3"))
+        .expect("the layer 3 decapsulation is in the twin");
+    let out = f.apply(&input, &ctx, &FlowState::default());
+    check_partition(&input, &out).unwrap();
+    out
+}
+
+#[test]
+fn a_vpc_tunnel_end_with_peer_gateway_takes_the_router_macs_of_both_switches() {
+    let t = estate_l3(true, Some(L3 { peer_gateway: true }))
+        .builder
+        .build()
+        .expect("the twin builds");
+    for mac in [RMAC_A, RMAC_B] {
+        let b = decap_l3(&t, &[mac]);
+        assert_eq!(b.len(), 1, "{mac}: {b:#?}");
+        assert_eq!(
+            b[0].outcome,
+            Outcome::Forward(FunctionId::new("vpca/in/Vlan3001")),
+            "{mac}"
+        );
+    }
+    let b = decap_l3(&t, &["00:00:5e:00:53:99"]);
+    assert_eq!(b.len(), 1, "{b:#?}");
+    assert_eq!(b[0].outcome, Outcome::Drop);
+    assert_eq!(
+        b[0].reason.detail,
+        "inner destination MAC not a router MAC of [00:00:5e:00:53:7a, 00:00:5e:00:53:7b]"
+    );
+    let b = decap_l3(&t, &[RMAC_A, RMAC_B, "00:00:5e:00:53:99"]);
+    assert_eq!(b.len(), 2, "{b:#?}");
+}
+
+#[test]
+fn a_vpc_tunnel_end_with_no_peer_gateway_has_router_macs_that_are_not_known() {
+    let t = estate_l3(
+        true,
+        Some(L3 {
+            peer_gateway: false,
+        }),
+    )
+    .builder
+    .build()
+    .expect("the twin builds");
+    let b = decap_l3(&t, &[RMAC_A]);
+    assert_eq!(b.len(), 1, "{b:#?}");
+    assert_eq!(b[0].outcome, Outcome::Unknown);
+    assert_eq!(
+        b[0].reason.detail,
+        "VNI 50001: router MAC of a vPC tunnel end with no peer-gateway not known"
     );
 }
