@@ -9,7 +9,10 @@ pub use answer::{
     Answer, BranchView, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply,
     ReplyResult, Run, RunBody, Summary,
 };
-pub use exec::{ExecError, ExecOptions, Executor, Query, check_contract, check_partition};
+pub use exec::{
+    ExecError, ExecOptions, Executor, Query, check_contract, check_partition, check_shape,
+    check_structure,
+};
 pub use twin::{
     AttachmentKind, AttachmentRecord, BuildError, Candidate, EdgeInterface, Endpoint, Functions,
     Twin, TwinBuilder, ingress_of,

@@ -222,6 +222,15 @@ impl NetFunction for RouteLookup {
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::EgressInterface, ContextAttr::NextHop]
     }
+    /// The branches of the packets with no route and of a local route keep
+    /// the context.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.fallback.as_ref() == Some(next) || self.local.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.provides()
+        }
+    }
     fn reads(&self) -> Vec<Dependency> {
         self.tables
             .keys()

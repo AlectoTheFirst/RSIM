@@ -103,6 +103,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Engine tests in a release build with the contract check
+        run: cargo test -p rsim-engine --release --locked --features contract-check
       - name: No test topology in the product
         run: |
           if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp --locked | grep -q rsim-topologies; then
