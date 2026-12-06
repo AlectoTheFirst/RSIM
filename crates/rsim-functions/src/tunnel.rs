@@ -302,6 +302,14 @@ pub enum Unmatched {
     Next(FunctionId),
 }
 
+impl VxlanDecap {
+    /// True if a branch that keeps the context goes to `next`.
+    fn passes_to(&self, next: &FunctionId) -> bool {
+        self.plain.as_ref() == Some(next)
+            || matches!(&self.unmatched, Unmatched::Next(n) if n == next)
+    }
+}
+
 impl NetFunction for VxlanDecap {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
@@ -337,6 +345,37 @@ impl NetFunction for VxlanDecap {
             ContextAttr::NextHop,
             ContextAttr::NeighbourTarget,
         ]
+    }
+    /// A branch of a VNI sets the attribute of its segment. The branches of
+    /// the packets with no VXLAN encapsulation and of the other VNIs keep the
+    /// context.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.passes_to(next) {
+            return Vec::new();
+        }
+        let mut sets = self.vnis.values().filter(|(_, n)| n == next).map(|(s, _)| {
+            let mut v = match s {
+                Segment::Vrf(_) => vec![ContextAttr::Vrf],
+                Segment::BridgeDomain(_) => vec![ContextAttr::BridgeDomain],
+            };
+            if self.port.is_some() && matches!(s, Segment::BridgeDomain(_)) {
+                v.push(ContextAttr::IngressPort);
+            }
+            v
+        });
+        let Some(first) = sets.next() else {
+            return Vec::new();
+        };
+        sets.fold(first, |acc, v| {
+            acc.into_iter().filter(|a| v.contains(a)).collect()
+        })
+    }
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.passes_to(next) {
+            Vec::new()
+        } else {
+            self.clears()
+        }
     }
     fn reads(&self) -> Vec<Dependency> {
         vec![Dependency::Object(rsim_core::ObjectId::new(format!(

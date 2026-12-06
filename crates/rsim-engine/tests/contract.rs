@@ -12,7 +12,7 @@ use rsim_core::{
 };
 use rsim_engine::{
     BuildError, EdgeInterface, ExecOptions, Executor, Ingress, Query, Summary, TwinBuilder,
-    check_contract, check_partition,
+    check_contract, check_partition, check_structure,
 };
 use rsim_functions::{
     AclMatch, Egress, EgressMode, ExitMark, FirewallPolicy, Meta, Neighbour, NextHopResolution,
@@ -1311,4 +1311,268 @@ fn a_firewall_rule_of_an_ingress_interface_requires_the_interface() {
     );
     assert!(fw.requires().contains(&ContextAttr::IngressInterface));
     assert!(!fw.requires().contains(&ContextAttr::EgressInterface));
+}
+
+/// A test function that sends the packets of the source port of `split` to
+/// its function and the other packets to `next` with the rewrite `rewrite`.
+/// It sets the VRF to `vrf`.
+#[derive(Clone, Debug, PartialEq)]
+struct Pass {
+    meta: Meta,
+    next: FunctionId,
+    vrf: Option<rsim_core::VrfId>,
+    requires: Vec<ContextAttr>,
+    provides: Vec<ContextAttr>,
+    split: Option<(u16, FunctionId)>,
+    rewrite: Rewrite,
+}
+
+impl Pass {
+    fn new(id: &str, next: &str) -> Pass {
+        let profile = generic_router();
+        Pass {
+            meta: Meta::new(id, "r1", &profile),
+            next: fid(next),
+            vrf: None,
+            requires: Vec::new(),
+            provides: Vec::new(),
+            split: None,
+            rewrite: Rewrite::default(),
+        }
+    }
+}
+
+impl NetFunction for Pass {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> rsim_core::FunctionKind {
+        rsim_core::FunctionKind::VrfSelection
+    }
+    fn device(&self) -> Option<&DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        self.requires.clone()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        self.provides.clone()
+    }
+    fn reads(&self) -> Vec<rsim_core::Dependency> {
+        Vec::new()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        let mut v: Vec<FunctionId> = self.split.iter().map(|s| s.1.clone()).collect();
+        v.push(self.next.clone());
+        v
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let mut c = ctx.clone();
+        if let Some(v) = &self.vrf {
+            c.vrf = Attr::Known(v.clone());
+        }
+        let mut rest = input.clone();
+        let mut out = Vec::new();
+        if let Some((port, to)) = &self.split {
+            let s = input.split(&RulePredicate::exact(Match {
+                src_port: rsim_core::PortCond::one(*port),
+                ..Match::any()
+            }));
+            if !s.matched.is_empty() {
+                out.push(self.meta.forward(
+                    s.matched,
+                    to,
+                    ReasonCode::Permitted,
+                    "",
+                    c.clone(),
+                    state,
+                ));
+            }
+            rest = s.unmatched.union(&s.uncertain);
+        }
+        if !rest.is_empty() {
+            out.push(self.meta.forward(
+                rest.rewrite(&self.rewrite),
+                &self.next,
+                ReasonCode::Passed,
+                "",
+                c,
+                state,
+            ));
+        }
+        out
+    }
+}
+
+#[test]
+fn an_undeclared_attribute_change_is_a_violation_with_no_partition_check() {
+    let profile = generic_router();
+    let r1 = Dev::new("r1", profile.clone());
+    let mut b = TwinBuilder::new();
+    b.add(r1.ingress("eth0", "set", 1));
+    b.add(Pass {
+        vrf: Some(rsim_core::VrfId::new("blue")),
+        ..Pass::new("r1/set", "r1/deliver")
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let twin = b.build().unwrap();
+    let q = Query::path(
+        &twin,
+        &tcp("192.0.2.1", 40000, "198.51.100.1", 80).untagged(),
+    )
+    .with_ingress("r1", "eth0");
+    let opts = ExecOptions {
+        check_contract: false,
+        ..ExecOptions::default()
+    };
+    let err = Executor::with_options(&twin, opts).run(&q).unwrap_err();
+    assert!(
+        matches!(&err, rsim_engine::ExecError::ContractViolation { function, .. } if *function == fid("r1/set")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn the_structure_check_finds_an_empty_branch_and_a_branch_of_a_choice_and_a_flood() {
+    let f = Pass::new("r1/set", "r1/deliver");
+    let twin = TwinBuilder::new().build().unwrap();
+    let arena = twin.arena(None);
+    let input = single(&arena, tcp("192.0.2.1", 40000, "198.51.100.1", 80));
+    let ctx = Context::default();
+    assert!(check_structure(&f, &ctx, &[branch(input.clone())]).is_ok());
+    assert!(check_structure(&f, &ctx, &[branch(input.empty())]).is_err());
+    let mut both = alt(branch(input.clone()), 0);
+    both.flood_copy = Some(rsim_core::FloodCopy {
+        flood: fid("r1/set"),
+        key: "flood".into(),
+        port: PortId::new("eth0"),
+        index: 0,
+        count: 2,
+    });
+    assert!(check_structure(&f, &ctx, &[both]).is_err());
+}
+
+#[test]
+fn a_forward_branch_that_does_not_set_a_provided_attribute_is_a_violation() {
+    let f = Pass {
+        provides: vec![ContextAttr::Vrf],
+        ..Pass::new("r1/set", "r1/deliver")
+    };
+    let twin = TwinBuilder::new().build().unwrap();
+    let input = single(
+        &twin.arena(None),
+        tcp("192.0.2.1", 40000, "198.51.100.1", 80),
+    );
+    let ctx = Context::default();
+    let unset = f.apply(&input, &ctx, &FlowState::new());
+    assert!(check_structure(&f, &ctx, &unset).is_err());
+    let set = Pass {
+        vrf: Some(rsim_core::VrfId::new("blue")),
+        ..f.clone()
+    }
+    .apply(&input, &ctx, &FlowState::new());
+    assert!(check_structure(&f, &ctx, &set).is_ok());
+}
+
+#[test]
+fn a_vrf_consumer_after_the_plain_branch_of_a_vcmp_decap_does_not_build() {
+    let profile = generic_router();
+    let r1 = Dev::new("r1", profile.clone());
+    let mut b = TwinBuilder::new();
+    b.add(r1.ingress("eth0", "decap", 1));
+    b.add(rsim_functions::VcmpDecap {
+        meta: Meta::new("r1/decap", "r1", &profile),
+        segments: [(1, (rsim_core::VrfId::new("blue"), fid("r1/segment")))].into(),
+        plain: Some(fid("r1/plain")),
+    });
+    b.add(Pass {
+        requires: vec![ContextAttr::Vrf],
+        ..Pass::new("r1/segment", "r1/deliver")
+    });
+    b.add(Pass {
+        requires: vec![ContextAttr::Vrf],
+        ..Pass::new("r1/plain", "r1/deliver")
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let errors = b.build().expect_err("the plain branch has no VRF");
+    let missing: Vec<(&FunctionId, &Option<FunctionId>)> = errors
+        .iter()
+        .filter_map(|e| match e {
+            BuildError::MissingContext {
+                function,
+                attribute: ContextAttr::Vrf,
+                via,
+            } => Some((function, via)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(missing, [(&fid("r1/plain"), &Some(fid("r1/decap")))]);
+}
+
+#[test]
+fn an_egress_consumer_after_the_unicast_branch_of_a_multicast_lookup_does_not_build() {
+    let profile = generic_router();
+    let r1 = Dev::new("r1", profile.clone());
+    let mut b = TwinBuilder::new();
+    b.add(r1.ingress("eth0", "vrf", 1));
+    b.add(r1.vrf(&[], "mroute", 2));
+    b.add(rsim_functions::MulticastLookup {
+        meta: Meta::new("r1/mroute", "r1", &profile),
+        routes: [(
+            rsim_core::VrfId::new("default"),
+            vec![rsim_functions::McastRoute {
+                source: None,
+                group: Prefix::host(ip("233.252.0.1")),
+                iif: Some(InterfaceId::new("eth0")),
+                oifs: vec![(InterfaceId::new("eth1"), fid("r1/multicast"))],
+                spans: Vec::new(),
+            }],
+        )]
+        .into(),
+        unicast: Some(fid("r1/unicast")),
+        rpf_interface: None,
+        unknown: None,
+    });
+    b.add(Pass {
+        requires: vec![ContextAttr::EgressInterface],
+        ..Pass::new("r1/multicast", "r1/deliver")
+    });
+    b.add(Pass {
+        requires: vec![ContextAttr::EgressInterface],
+        ..Pass::new("r1/unicast", "r1/deliver")
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let errors = b
+        .build()
+        .expect_err("the unicast branch has no egress interface");
+    let missing: Vec<(&FunctionId, &Option<FunctionId>)> = errors
+        .iter()
+        .filter_map(|e| match e {
+            BuildError::MissingContext {
+                function,
+                attribute: ContextAttr::EgressInterface,
+                via,
+            } => Some((function, via)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(missing, [(&fid("r1/unicast"), &Some(fid("r1/mroute")))]);
 }

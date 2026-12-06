@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Check the partition rule and the QoS rule of the function contract at each
+# step also in release builds.
+contract-check = []
+
 [dependencies]
 rsim-core.workspace = true
 rsim-functions.workspace = true
