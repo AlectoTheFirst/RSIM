@@ -1955,14 +1955,16 @@ fn show_vlan_brief_gives_the_vlans_of_a_switch_with_no_vtp_mode_line() {
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "acc1/port/Port-channel1/in"), "{steps:#?}");
-    // In VTP mode transparent the running config holds the VLANs, and the
-    // section does not change them.
+    // In VTP mode transparent the running config holds the VLANs, and a
+    // VLAN of the config that is not active in the section makes each port
+    // that carries it unknown.
     let sum = summary_of(
         "acc1",
         &acc1_clean(),
         &acc1_sections(&[("vlans", &suspended)]),
     );
-    assert!(sum.ports.values().all(Option::is_some), "{:?}", sum.ports);
+    assert!(sum.ports["Port-channel1"].is_none(), "{:?}", sum.ports);
+    assert!(sum.ports["GigabitEthernet1/0/2"].is_some(), "{:?}", sum.ports);
 }
 
 /// `show standby` of the group 1 of Vlan10 of acc1 in the state `state`,
