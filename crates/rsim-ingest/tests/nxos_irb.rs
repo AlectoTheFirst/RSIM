@@ -651,16 +651,23 @@ ip route 192.0.2.1/32 172.16.0.0
 /// `text`, and a `link-add` of their uplinks. leaf1 has a collected static
 /// route to the tunnel end of leaf2.
 fn added_leaf2_scenario(text: String) -> Estate {
+    added_leaf2_scenario_with(text, |_| {})
+}
+
+/// [`added_leaf2_scenario`] with the collected state of leaf1 after `edit`.
+fn added_leaf2_scenario_with(text: String, edit: impl Fn(&mut Collected)) -> Estate {
     let o = Opts {
         evpn: true,
         underlay: "static",
         ..Opts::default()
     };
+    let mut leaf1 = collected(1, &o);
+    edit(&mut leaf1);
     let inputs = vec![Input::Nxos {
         name: "leaf1".into(),
         config: config(1, &o).into_bytes(),
         file: "leaf1/config".into(),
-        collected: collected(1, &o),
+        collected: leaf1,
         sections: sections(1, &o),
     }];
     let layers = [
@@ -675,21 +682,50 @@ fn added_leaf2_scenario(text: String) -> Estate {
         .expect("the scenario builds")
 }
 
-/// The path from the LAN of leaf2 to the LAN of leaf1 in VRF RED.
-fn from_added_leaf2(e: Estate) -> Vec<(VerdictKind, Vec<String>)> {
+/// The path from `src` to `dst` in VRF RED that enters `device` on
+/// `port`, with no reply.
+fn path_in(e: Estate, src: &str, dst: &str, device: &str, port: &str) -> Answer {
     let t = e.builder.build().expect("the twin builds");
-    let h = Header::request(ip("203.0.113.12"), ip("198.51.100.11"), PROTO_TCP)
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
         .with_src_port(40000)
         .with_dst_port(443);
     let q = Query::path(&t, &h)
-        .with_ingress("leaf2", "Ethernet1/3")
+        .with_ingress(device, port)
         .without_reply();
-    show(&Executor::new(&t).run(&q).expect("the query runs"))
+    Executor::new(&t).run(&q).expect("the query runs")
+}
+
+/// The path from the LAN of leaf2 to the LAN of leaf1 in VRF RED.
+fn from_added_leaf2(e: Estate) -> Vec<(VerdictKind, Vec<String>)> {
+    show(&path_in(
+        e,
+        "203.0.113.12",
+        "198.51.100.11",
+        "leaf2",
+        "Ethernet1/3",
+    ))
+}
+
+/// The assumption of the step of the function `function` of the first
+/// branch.
+fn assumption_of(a: &Answer, function: &str) -> Option<String> {
+    a.branches()[0]
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == function)
+        .and_then(|s| s.assumption.clone())
 }
 
 #[test]
 fn an_added_tunnel_end_with_a_new_link_takes_the_evpn_routes_and_forwards_over_vxlan() {
-    let branches = from_added_leaf2(added_leaf2_scenario(added_leaf2_config()));
+    let a = path_in(
+        added_leaf2_scenario(added_leaf2_config()),
+        "203.0.113.12",
+        "198.51.100.11",
+        "leaf2",
+        "Ethernet1/3",
+    );
+    let branches = show(&a);
     assert_eq!(branches.len(), 1, "{branches:#?}");
     let (verdict, steps) = &branches[0];
     assert!(
@@ -700,6 +736,141 @@ fn an_added_tunnel_end_with_a_new_link_takes_the_evpn_routes_and_forwards_over_v
         "{branches:#?}"
     );
     assert_eq!(*verdict, VerdictKind::Deliver, "{branches:#?}");
+    assert_eq!(
+        assumption_of(&a, "leaf2/vxlan/encap-l3").as_deref(),
+        Some("peer 192.0.2.1 advertises router MAC 00:00:5e:00:53:71"),
+        "{branches:#?}"
+    );
+    let encap = a.branches()[0]
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "leaf2/vxlan/encap-l3")
+        .map(|s| s.provenance.clone())
+        .unwrap_or_default();
+    assert!(
+        encap.iter().any(|s| s.file.starts_with("leaf1/")),
+        "{encap:?}"
+    );
+}
+
+#[test]
+fn a_collected_tunnel_end_forwards_to_an_added_tunnel_end_with_its_router_mac_from_the_twin() {
+    // The LAN of leaf2 is a prefix that leaf1 has no other route to.
+    let text = added_leaf2_config()
+        .replace("ip address 203.0.113.1/24", "ip address 192.0.2.129/25")
+        .replace("network 203.0.113.0/24", "network 192.0.2.128/25");
+    // The collected ARP row of leaf1 for the uplink of leaf2 holds a MAC
+    // of the collected leaf2.
+    let e = added_leaf2_scenario_with(text, |c| {
+        c.neighbours.retain(|n| n.ip != "172.16.0.1");
+    });
+    let a = path_in(e, "198.51.100.11", "192.0.2.129", "leaf1", "Ethernet1/5");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert!(
+        has(
+            steps,
+            "leaf1/vxlan/encap-l3 VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2, VRF RED"
+        ),
+        "{branches:#?}"
+    );
+    assert!(
+        has(steps, "leaf2/vxlan-decap VXLAN VNI 50001, VRF RED"),
+        "{branches:#?}"
+    );
+    assert_eq!(*verdict, VerdictKind::Deliver, "{branches:#?}");
+    let rmac = rsim_ingest::scenario::synthetic_mac("leaf2", "Vlan3001");
+    assert_eq!(
+        assumption_of(&a, "leaf1/vxlan/encap-l3"),
+        Some(format!("peer 192.0.2.2 advertises router MAC {rmac:?}")),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_collected_peer_with_no_router_mac_is_unknown_in_a_scenario_with_an_added_tunnel_end() {
+    let o = Opts {
+        peer_rmac: Some("n/a"),
+        evpn: true,
+        underlay: "static",
+        ..Opts::default()
+    };
+    // leaf2 sends a LAN in VRF RED that only it has.
+    let leaf2 = config(2, &o)
+        .replace("network 198.51.100.0/24", "network 192.0.2.64/26")
+        .replace(
+            "interface Ethernet1/5\n",
+            "interface Ethernet1/3\n  no switchport\n  vrf member RED\n  ip address 192.0.2.65/26\n  no shutdown\ninterface Ethernet1/5\n",
+        );
+    let inputs = [1u8, 2]
+        .iter()
+        .map(|&n| Input::Nxos {
+            name: format!("leaf{n}"),
+            config: if n == 1 {
+                config(1, &o)
+            } else {
+                leaf2.clone()
+            }
+            .into_bytes(),
+            file: format!("leaf{n}/config"),
+            collected: {
+                let mut c = collected(n, &o);
+                if n == 1 {
+                    c.routes.push(route(
+                        "leaf1",
+                        7,
+                        "RED",
+                        "192.0.2.64/26",
+                        "bgp-65000",
+                        Some("192.0.2.2"),
+                        None,
+                    ));
+                }
+                c
+            },
+            sections: {
+                let mut m = sections(n, &o);
+                if n == 1
+                    && let Some((rib, _)) = m.get_mut("rib")
+                {
+                    let row = r#"{"ipprefix":"192.0.2.64/26","TABLE_path":{"ROW_path":[{"ipnexthop":"192.0.2.2","clientname":"bgp-65000","ubest":"true","segid":"50001","encap":"vxlan"}]}},"#;
+                    *rib = String::from_utf8(rib.clone())
+                        .unwrap()
+                        .replace(r#""ROW_prefix":["#, &format!(r#""ROW_prefix":[{row}"#))
+                        .into_bytes();
+                }
+                m
+            },
+        })
+        .collect();
+    // leaf3 has a tunnel end and no BGP.
+    let leaf3 = added_leaf2_config()
+        .split("router bgp")
+        .next()
+        .unwrap()
+        .replace("hostname leaf2", "hostname leaf3")
+        .replace("192.0.2.2", "192.0.2.3")
+        .replace("172.16.0.1/31", "172.16.0.3/31")
+        .replace("203.0.113.1/24", "192.0.2.129/25");
+    let layers = [Layer::Source(SourcePatch::AddDevice {
+        device: "leaf3".into(),
+        vendor: "nxos".into(),
+        text: leaf3,
+    })];
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let a = path_in(e, "198.51.100.11", "192.0.2.65", "leaf1", "Ethernet1/5");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/encap-l3 router MAC of peer 192.0.2.2 not collected"
+        ),
+        "{branches:#?}"
+    );
 }
 
 #[test]

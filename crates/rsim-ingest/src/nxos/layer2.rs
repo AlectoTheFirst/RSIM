@@ -841,7 +841,8 @@ impl L<'_> {
         let dev = self.dev;
         let bdf = move |v: u16| bd_of(dev, v);
         let vx = self.vxlan_layer2(tunnel, col, &bdf);
-        sum.tunnel = super::vxlan::summary(cfg, st, active, col);
+        let added = matches!(&ext.pass, Pass::Scenario(sc) if sc.added_device);
+        sum.tunnel = super::vxlan::summary(cfg, st, active, col, tunnel, added);
         // A flood copy toward an SVI with no collected MAC gives `Unknown`.
         for (name, v, span) in no_mac {
             let f = format!("svi/{name}/no-mac");

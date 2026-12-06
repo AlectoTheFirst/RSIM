@@ -229,6 +229,7 @@ pub fn lower(
         &active,
         &gws,
         ext.vpc_peer.as_ref(),
+        &ext.tunnel_ends,
         added,
         &mut l,
     );

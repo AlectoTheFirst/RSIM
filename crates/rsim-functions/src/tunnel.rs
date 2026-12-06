@@ -102,6 +102,11 @@ pub struct RouterMacs {
     pub local: BTreeMap<VrfId, Mac>,
     /// The router MAC of each peer tunnel end.
     pub peers: BTreeMap<IpAddr, Mac>,
+    /// The router MAC of a peer tunnel end in each VRF from the twin, or why
+    /// it is not known. A packet to a peer of `twin` takes its MAC from
+    /// there, and its branch has the assumption that the peer advertises
+    /// that MAC. A VRF with no entry gives `Unknown`.
+    pub twin: BTreeMap<IpAddr, BTreeMap<VrfId, Result<Mac, String>>>,
 }
 
 /// Puts the packets of a segment into a VXLAN tunnel to a peer tunnel end.
@@ -246,16 +251,44 @@ impl NetFunction for VxlanEncap {
                 state,
             )];
         }
+        let mut assumption = None;
         let inner = match (&segment, &self.router_macs) {
             (Segment::Vrf(vrf), Some(rm)) => {
-                let Some(&peer_mac) = rm.peers.get(&peer) else {
-                    return vec![self.meta.unknown(
-                        input.clone(),
-                        ReasonCode::NotCollected,
-                        format!("router MAC of peer {peer} not collected"),
-                        ctx,
-                        state,
-                    )];
+                let peer_mac = match (rm.twin.get(&peer), rm.peers.get(&peer)) {
+                    (Some(by_vrf), _) => match by_vrf.get(vrf) {
+                        Some(Ok(m)) => {
+                            assumption = Some(format!("peer {peer} advertises router MAC {m:?}"));
+                            *m
+                        }
+                        Some(Err(why)) => {
+                            return vec![self.meta.unknown(
+                                input.clone(),
+                                ReasonCode::NotCollected,
+                                format!("peer {peer}: {why}"),
+                                ctx,
+                                state,
+                            )];
+                        }
+                        None => {
+                            return vec![self.meta.unknown(
+                                input.clone(),
+                                ReasonCode::NotCollected,
+                                format!("router MAC of peer {peer} in VRF {vrf} not known"),
+                                ctx,
+                                state,
+                            )];
+                        }
+                    },
+                    (None, Some(m)) => *m,
+                    (None, None) => {
+                        return vec![self.meta.unknown(
+                            input.clone(),
+                            ReasonCode::NotCollected,
+                            format!("router MAC of peer {peer} not collected"),
+                            ctx,
+                            state,
+                        )];
+                    }
                 };
                 input.rewrite(&Rewrite {
                     dst_mac: Some(FieldValue::Known(peer_mac)),
@@ -280,16 +313,20 @@ impl NetFunction for VxlanEncap {
         c.bridge_domain = Attr::Unset;
         c.ingress_port = Attr::Unset;
         let mut out = Vec::new();
+        let done = self.meta.forward(
+            e.done,
+            &self.next,
+            ReasonCode::Encapsulated,
+            format!("VXLAN VNI {vni} from {} to {peer}, {segment}", self.source),
+            c,
+            state,
+        );
         push_nonempty(
             &mut out,
-            self.meta.forward(
-                e.done,
-                &self.next,
-                ReasonCode::Encapsulated,
-                format!("VXLAN VNI {vni} from {} to {peer}, {segment}", self.source),
-                c,
-                state,
-            ),
+            match assumption {
+                Some(a) => done.with_assumption(a),
+                None => done,
+            },
         );
         push_nonempty(
             &mut out,
@@ -1024,8 +1061,22 @@ mod tests {
             router_macs: Some(RouterMacs {
                 local: BTreeMap::from([(VrfId::new(TENANT), mac(LOCAL))]),
                 peers: peers.iter().map(|(a, m)| (ip(a), mac(m))).collect(),
+                twin: BTreeMap::new(),
             }),
         }
+    }
+
+    /// The encapsulation with the collected router MAC `PEER` of the peer
+    /// and the router MAC `twin` of the peer from the twin.
+    fn encap_twin(twin: Result<&str, &str>) -> VxlanEncap {
+        let mut e = encap(&[("192.0.2.2", PEER)]);
+        if let Some(rm) = e.router_macs.as_mut() {
+            rm.twin = BTreeMap::from([(
+                ip("192.0.2.2"),
+                BTreeMap::from([(VrfId::new(TENANT), twin.map(mac).map_err(str::to_string))]),
+            )]);
+        }
+        e
     }
 
     fn decap(rmac: Result<&str, &str>) -> VxlanDecap {
@@ -1115,6 +1166,32 @@ mod tests {
             out[0].reason.detail,
             "router MAC of peer 192.0.2.2 not collected"
         );
+    }
+
+    #[test]
+    fn a_router_mac_of_the_twin_goes_before_the_collected_one_with_an_assumption() {
+        let twin = "00:00:5e:00:53:a2";
+        let out = encap_twin(Ok(twin)).apply(&routed(), &tenant(), &FlowState::default());
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(matches!(out[0].outcome, Outcome::Forward(_)));
+        assert_eq!(
+            out[0].assumption.as_deref(),
+            Some("peer 192.0.2.2 advertises router MAC 00:00:5e:00:53:a2")
+        );
+        let out = decap(Ok(twin)).apply(&out[0].packets, &underlay(), &FlowState::default());
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(matches!(out[0].outcome, Outcome::Forward(_)), "{out:?}");
+        assert_eq!(out[0].packets.single_dst_mac(), Some(mac(twin)));
+    }
+
+    #[test]
+    fn a_router_mac_of_the_twin_that_is_not_known_is_unknown() {
+        let why = "router MAC of a vPC tunnel end with no peer-gateway not known";
+        let out = encap_twin(Err(why)).apply(&routed(), &tenant(), &FlowState::default());
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].reason.detail, format!("peer 192.0.2.2: {why}"));
+        assert_eq!(out[0].assumption, None);
     }
 
     #[test]
