@@ -60,6 +60,7 @@ fn ports() -> Value {
         port("p5", "ACTIVE", "DOT1Q", Some("0x9100")),
         port("p6", "ACTIVE", "UNTAGGED", None),
         port("p7", "ACTIVE", "UNTAGGED", None),
+        port("p8", "ACTIVE", "QINQ", None),
         {"name": "no-uuid", "state": "ACTIVE"},
     ])
 }
@@ -100,6 +101,12 @@ fn connections() -> Value {
         token,
         active("c-pb", colo("p6", json!({"type": "UNTAGGED"})), colo("p7", json!({"type": "NULL"}))),
         active("c-notag", colo("p1", json!({"type": "DOT1Q"})), colo("p2", dot1q(1500))),
+        active("c-pair", colo("p2", dot1q(1600)), colo("p6", dot1q(1600))),
+        active(
+            "c-notpid",
+            colo("p1", dot1q(1700)),
+            colo("p8", json!({"type": "QINQ", "vlanSTag": 700, "vlanCTag": 1700}))
+        ),
         {"type": "EVPL_VC", "state": "ACTIVE"},
     ])
 }
@@ -259,6 +266,16 @@ fn an_end_that_the_twin_does_not_follow_sends_its_frames_to_a_sink() {
             "p2",
             "the DOT1Q end on the Fabric port lab-p1 has no tag",
         ),
+        (
+            "c-pair",
+            "p2",
+            "the link protocol DOT1Q on the UNTAGGED Fabric port lab-p6 is not handled",
+        ),
+        (
+            "c-notpid",
+            "p1",
+            "the QINQ Fabric port lab-p8 has no tagProtocolId",
+        ),
     ] {
         assert_eq!(unknown(&l, c), reason, "{c}");
         assert_eq!(far_sink(leg(&l, port, c)), sink(c), "{c}");
@@ -310,11 +327,11 @@ fn an_ended_circuit_has_no_leg_and_a_port_that_is_not_lowered_has_no_circuit() {
     assert!(ids.contains(&format!("{ACCT}/port/p4/in")));
     assert!(!ids.contains(&format!("{ACCT}/port/p4/circuit")));
     assert!(ids.contains(&format!("{ACCT}/port/p1/circuit")));
-    assert!(l.notes.iter().any(|n| n == "ports: item 8 has no uuid"));
+    assert!(l.notes.iter().any(|n| n == "ports: item 9 has no uuid"));
     assert!(
         l.notes
             .iter()
-            .any(|n| n == "connections: item 22 has no uuid")
+            .any(|n| n == "connections: item 24 has no uuid")
     );
 }
 

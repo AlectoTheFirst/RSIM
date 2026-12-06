@@ -107,6 +107,131 @@ fn any_tag() -> RulePredicate {
     })
 }
 
+/// What a port does with a frame of a tag that it does not carry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagAction {
+    /// The port removes the tag, and the frame is in the native VLAN.
+    Native,
+    Drop,
+    /// The device behaviour is not known, with the reason.
+    Unknown(String),
+}
+
+/// The reading of the outer tag of a frame at a port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagRules {
+    /// The TPIDs of a VLAN tag. A frame with another TPID is `Unknown`.
+    pub tpids: BTreeSet<u16>,
+    /// The VLAN of the untagged frames, when the port has one.
+    pub native_vlan: Option<u16>,
+    /// A frame with the tag of the native VLAN.
+    pub native_tagged: TagAction,
+    /// A frame with the VLAN 0, a priority tag.
+    pub priority_tagged: TagAction,
+}
+
+impl TagRules {
+    /// The TPID 0x8100, and `Unknown` for a frame with the tag of the
+    /// native VLAN and for a frame of VLAN 0.
+    pub fn not_known(native_vlan: Option<u16>) -> Self {
+        TagRules {
+            tpids: BTreeSet::from([rsim_core::bits::TPID_8021Q]),
+            native_vlan,
+            native_tagged: TagAction::Unknown(
+                "tagged frame of the native VLAN, device behaviour not known".into(),
+            ),
+            priority_tagged: TagAction::Unknown(
+                "frame of VLAN 0, device behaviour not known".into(),
+            ),
+        }
+    }
+}
+
+/// The values from 0 to 65535 that are not in `set`, as ranges.
+fn outside(set: &BTreeSet<u16>) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut lo: u32 = 0;
+    for &v in set {
+        if u32::from(v) > lo {
+            out.push((lo as u16, v - 1));
+        }
+        lo = u32::from(v) + 1;
+    }
+    if lo <= 65535 {
+        out.push((lo as u16, 65535));
+    }
+    out
+}
+
+/// Sorts the tagged frames of `rest` that no VLAN of the port takes by the
+/// tag rules. It puts the branches of the frames that end at the port in
+/// `out`, and gives the frames of the native VLAN with no tag and the frames
+/// with no tag. `no_vlan` is the reason of a drop of a tag of no VLAN of the
+/// port.
+fn other_tags(
+    meta: &Meta,
+    rules: &TagRules,
+    rest: PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    no_vlan: &str,
+    out: &mut Vec<Branch>,
+) -> PacketSet {
+    let not_known = |set: PacketSet, why: &str, out: &mut Vec<Branch>| {
+        push_nonempty(
+            out,
+            meta.unknown(
+                set,
+                ReasonCode::UnknownAttribute,
+                why.to_string(),
+                ctx,
+                state,
+            ),
+        );
+    };
+    let s = rest.split(&exact(Match {
+        vlan: PortCond::In(vec![(0, 4095)]),
+        vlan_tpid: PortCond::In(outside(&rules.tpids)),
+        ..Match::any()
+    }));
+    not_known(s.matched, "TPID of the frame not read by the port", out);
+    not_known(s.uncertain, "frame tag not known", out);
+    let mut rest = s.unmatched;
+    let mut native = rest.empty();
+    let special = rules
+        .native_vlan
+        .filter(|v| *v != 0)
+        .map(|v| (v, &rules.native_tagged, "tagged frame of the native VLAN"))
+        .into_iter()
+        .chain([(0, &rules.priority_tagged, "frame of VLAN 0")]);
+    for (v, action, what) in special {
+        let s = rest.split(&vlan_is(v));
+        not_known(s.uncertain, "frame tag not known", out);
+        rest = s.unmatched;
+        match action {
+            TagAction::Native => native = native.union(&s.matched.set_vlan(None)),
+            TagAction::Drop => push_nonempty(
+                out,
+                meta.drop(s.matched, ReasonCode::Denied, what.to_string(), ctx, state),
+            ),
+            TagAction::Unknown(why) => not_known(s.matched, why, out),
+        }
+    }
+    let s = rest.split(&any_tag());
+    push_nonempty(
+        out,
+        meta.drop(
+            s.matched,
+            ReasonCode::Denied,
+            no_vlan.to_string(),
+            ctx,
+            state,
+        ),
+    );
+    not_known(s.uncertain, "frame tag not known", out);
+    s.unmatched.union(&native)
+}
+
 /// The branches of a layer 2 function: the function runs on the frames
 /// with no inner VLAN tag, and a frame with an inner tag is unknown.
 pub(crate) fn with_inner_tag(
@@ -388,6 +513,7 @@ pub struct PortIngress {
     pub native: Option<BridgeDomainId>,
     /// The bridge domain of each tag.
     pub tagged: BTreeMap<u16, BridgeDomainId>,
+    pub tags: TagRules,
     pub next: FunctionId,
 }
 
@@ -445,33 +571,31 @@ impl NetFunction for PortIngress {
                 unclear = unclear.union(&s.uncertain);
                 rest = s.unmatched;
             }
-            let s = rest.split(&any_tag());
-            push_nonempty(
-                &mut out,
-                self.meta.drop(
-                    s.matched,
-                    ReasonCode::Denied,
-                    format!("VLAN not on port {}", self.port),
-                    &c,
-                    state,
-                ),
-            );
             push_nonempty(
                 &mut out,
                 self.meta.unknown(
-                    unclear.union(&s.uncertain),
+                    unclear,
                     ReasonCode::UnknownAttribute,
                     "frame tag not known",
                     &c,
                     state,
                 ),
             );
+            let untagged = other_tags(
+                &self.meta,
+                &self.tags,
+                rest,
+                &c,
+                state,
+                &format!("VLAN not on port {}", self.port),
+                &mut out,
+            );
             match &self.native {
-                Some(bd) => to(s.unmatched, bd, "untagged".into(), &mut out),
+                Some(bd) => to(untagged, bd, "untagged".into(), &mut out),
                 None => push_nonempty(
                     &mut out,
                     self.meta.drop(
-                        s.unmatched,
+                        untagged,
                         ReasonCode::Denied,
                         format!("no native VLAN on port {}", self.port),
                         &c,
@@ -1013,6 +1137,7 @@ pub struct Layer3HandOff {
     pub untagged: Option<FunctionId>,
     /// The ingress function of the interface of each tag.
     pub tagged: BTreeMap<u16, FunctionId>,
+    pub tags: TagRules,
     /// The reason and the spans when the router can have a MAC on the link
     /// that `macs` does not hold, for example the virtual MAC of a VRRP
     /// group. A frame to another MAC is then `Unknown`.
@@ -1121,32 +1246,30 @@ impl NetFunction for Layer3HandOff {
                     ),
                 );
             }
-            let t = rest.split(&any_tag());
-            push_nonempty(
-                &mut out,
-                self.meta.drop(
-                    t.matched,
-                    ReasonCode::Denied,
-                    "no router interface for the VLAN",
-                    &fresh,
-                    state,
-                ),
-            );
             push_nonempty(
                 &mut out,
                 self.meta.unknown(
-                    unclear.union(&t.uncertain),
+                    unclear,
                     ReasonCode::UnknownAttribute,
                     "frame tag not known",
                     &fresh,
                     state,
                 ),
             );
+            let untagged = other_tags(
+                &self.meta,
+                &self.tags,
+                rest,
+                &fresh,
+                state,
+                "no router interface for the VLAN",
+                &mut out,
+            );
             match &self.untagged {
                 Some(next) => push_nonempty(
                     &mut out,
                     self.meta.forward(
-                        t.unmatched,
+                        untagged,
                         next,
                         ReasonCode::LinkHandOff,
                         format!("untagged to {next}"),
@@ -1157,7 +1280,7 @@ impl NetFunction for Layer3HandOff {
                 None => push_nonempty(
                     &mut out,
                     self.meta.drop(
-                        t.unmatched,
+                        untagged,
                         ReasonCode::Denied,
                         "no router interface for untagged frames",
                         &fresh,
@@ -1179,6 +1302,7 @@ mod tests {
     fn the_hand_off_keeps_the_qos_class_and_clears_the_rest() {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let f = Layer3HandOff {
+            tags: TagRules::not_known(None),
             meta: Meta {
                 id: FunctionId::new("r1/handoff"),
                 device: "r1".into(),
@@ -1218,6 +1342,7 @@ mod tests {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let vrrp = Mac([0x00, 0x00, 0x5e, 0x00, 0x01, 0x01]);
         let mut f = Layer3HandOff {
+            tags: TagRules::not_known(None),
             meta: Meta {
                 id: FunctionId::new("r1/handoff"),
                 device: "r1".into(),
@@ -1246,5 +1371,130 @@ mod tests {
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(out[0].reason.detail, "eth0: virtual MAC not known");
         assert_eq!(out[0].spans, vec![span]);
+    }
+
+    fn test_meta(id: &str) -> Meta {
+        Meta {
+            id: FunctionId::new(id),
+            device: "sw1".into(),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".into(),
+        }
+    }
+
+    fn frames(vlan: u16, tpid: u16) -> PacketSet {
+        let spec = SetSpec {
+            vlan: Some(vec![(vlan, vlan)]),
+            vlan_tpid: Some(vec![(tpid, tpid)]),
+            ..SetSpec::default()
+        };
+        PacketSet::from_spec(&SetArena::standalone(), &spec)
+    }
+
+    /// The outcome and the reason of each branch.
+    fn outcomes(out: &[Branch]) -> Vec<(Outcome, String)> {
+        out.iter()
+            .map(|b| (b.outcome.clone(), b.reason.detail.clone()))
+            .collect()
+    }
+
+    fn port(tags: TagRules) -> PortIngress {
+        PortIngress {
+            meta: test_meta("sw1/port/1/in"),
+            port: PortId::new("port/1"),
+            native: Some(BridgeDomainId::new("sw1/vlan/1")),
+            tagged: BTreeMap::from([(20, BridgeDomainId::new("sw1/vlan/20"))]),
+            tags,
+            next: FunctionId::new("sw1/mac"),
+        }
+    }
+
+    #[test]
+    fn a_frame_with_a_tpid_that_the_port_does_not_read_is_unknown() {
+        let f = port(TagRules::not_known(Some(1)));
+        let out = f.apply(
+            &frames(20, 0x88a8),
+            &Context::default(),
+            &FlowState::default(),
+        );
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Unknown,
+                "TPID of the frame not read by the port".into()
+            )]
+        );
+        let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
+        let h = Layer3HandOff {
+            meta: test_meta("r1/handoff/eth0"),
+            macs: BTreeSet::from([mac]),
+            untagged: None,
+            unknown_mac_reason: None,
+            tagged: BTreeMap::from([(20, FunctionId::new("r1/in/eth0.20"))]),
+            tags: TagRules::not_known(None),
+        };
+        let spec = SetSpec {
+            dst_mac: Some(vec![mac]),
+            vlan: Some(vec![(20, 20)]),
+            vlan_tpid: Some(vec![(0x88a8, 0x88a8)]),
+            ..SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&SetArena::standalone(), &spec);
+        let out = h.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Unknown,
+                "TPID of the frame not read by the port".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_frame_of_vlan_0_and_a_tagged_frame_of_the_native_vlan_follow_the_tag_rules() {
+        let native = Outcome::Forward(FunctionId::new("sw1/mac"));
+        let rules = TagRules {
+            native_tagged: TagAction::Native,
+            priority_tagged: TagAction::Native,
+            ..TagRules::not_known(Some(1))
+        };
+        for v in [0, 1] {
+            let out = port(rules.clone()).apply(
+                &frames(v, 0x8100),
+                &Context::default(),
+                &FlowState::default(),
+            );
+            assert_eq!(
+                outcomes(&out),
+                [(
+                    native.clone(),
+                    "port port/1 untagged, bridge domain sw1/vlan/1".into()
+                )]
+            );
+            assert_eq!(out[0].packets, out[0].packets.set_vlan(None));
+        }
+        let rules = TagRules {
+            priority_tagged: TagAction::Drop,
+            ..TagRules::not_known(Some(1))
+        };
+        let out = port(rules).apply(
+            &frames(0, 0x8100),
+            &Context::default(),
+            &FlowState::default(),
+        );
+        assert_eq!(outcomes(&out), [(Outcome::Drop, "frame of VLAN 0".into())]);
+        let out = port(TagRules::not_known(Some(1))).apply(
+            &frames(1, 0x8100),
+            &Context::default(),
+            &FlowState::default(),
+        );
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Unknown,
+                "tagged frame of the native VLAN, device behaviour not known".into()
+            )]
+        );
     }
 }

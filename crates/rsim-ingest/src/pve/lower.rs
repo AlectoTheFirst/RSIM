@@ -790,6 +790,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let pid = PortId::new(name);
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
         l.push(PortIngress {
+            tags: rsim_functions::TagRules::not_known(None),
             meta,
             port: pid.clone(),
             native: m.native.clone(),
@@ -960,6 +961,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         if up && let Some(m) = &p.membership {
             let meta = l.meta(&format!("{}/in", p.port), vec![p.nic.span.clone()]);
             l.push(PortIngress {
+                tags: rsim_functions::TagRules::not_known(None),
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),

@@ -375,3 +375,19 @@ pub const FILTERS: FilterRules = FilterRules {
     own_packets_with: &[],
     open_mode: "connection-mode",
 };
+
+/// The tag rules of a switch port of IOS-XE. A frame of VLAN 0 goes to the
+/// native VLAN on a trunk and is dropped on an access port: "Troubleshoot
+/// Unknown Protocol Drops in Catalyst 9000 Switches", Cisco document
+/// 224586. The access port rule does not hold with `switchport voice vlan
+/// dot1p`, a line that the lowering does not read. The handling of a frame
+/// with the tag of the native VLAN has no source and is `Unknown`.
+pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
+    let mut t = rsim_functions::TagRules::not_known(native);
+    t.priority_tagged = if trunk {
+        rsim_functions::TagAction::Native
+    } else {
+        rsim_functions::TagAction::Drop
+    };
+    t
+}

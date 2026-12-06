@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use rsim_core::bits::TPID_8021Q;
 use rsim_core::{FunctionId, Match, NetFunction, ObjectId, PortId, RulePredicate, SourceSpan};
 use rsim_functions::{
     AclMatch, Circuit, CircuitLeg, FarEnd, Meta, Rule, RuleAction, TagOp, TagStack, Tags,
@@ -22,8 +21,6 @@ use super::reader::{Account, Connection, EdgeDevice, EdgeInterface, End, EndKind
 
 /// The circuit states that end a circuit, from HST `ENDED_CIRCUIT_STATES`.
 pub const ENDED_STATES: &[&str] = &["DEPROVISIONED", "DELETED", "CANCELLED"];
-/// The TPID of an IEEE 802.1ad service tag, the default of a QinQ port.
-pub const TPID_8021AD: u16 = 0x88a8;
 
 /// The scenario inputs for the lowering of an account.
 #[derive(Clone, Copy)]
@@ -108,12 +105,16 @@ enum At<'a> {
     Away(String),
 }
 
-/// The TPID of a port: `tagProtocolId` in hex, else `0x88a8` for a QinQ
-/// port and `0x8100` for each other port.
+/// The TPID of a port: `tagProtocolId` in hex, else
+/// [`super::profile::DOT1Q_TPID`] for a port other than a QinQ port.
 fn port_tpid(p: &Port) -> Result<u16, String> {
     let qinq = p.encapsulation.as_deref() == Some("QINQ");
     match &p.tpid {
-        None => Ok(if qinq { TPID_8021AD } else { TPID_8021Q }),
+        None if qinq => Err(format!(
+            "the QINQ Fabric port {} has no tagProtocolId",
+            p.name
+        )),
+        None => Ok(super::profile::DOT1Q_TPID),
         Some(t) => {
             let hex = t.trim();
             let hex = hex
@@ -161,8 +162,19 @@ fn vlan(v: Option<i64>) -> Option<u16> {
 
 /// The tags of an end on a port with the TPID `tpid`. The inner tag of a
 /// QinQ end has the TPID `0x8100`.
-fn spec(e: &End, tpid: u16, port: &str) -> Spec {
+fn spec(e: &End, tpid: u16, port: &Port) -> Spec {
     let outer = |v: u16| VlanTag { vlan: v, tpid };
+    let encap = port.encapsulation.as_deref().unwrap_or_default();
+    let protocol = e.protocol.as_deref().unwrap_or_default();
+    let read = super::profile::LINK_PROTOCOLS
+        .iter()
+        .any(|(p, ends)| *p == encap && ends.contains(&protocol));
+    let port = port.name.as_str();
+    if e.protocol.is_some() && !read {
+        return Spec::Bad(format!(
+            "the link protocol {protocol} on the {encap} Fabric port {port} is not handled"
+        ));
+    }
     match e.protocol.as_deref() {
         Some("DOT1Q") => match vlan(e.tag) {
             Some(v) => Spec::Tags(Tags::one(outer(v))),
@@ -237,7 +249,7 @@ fn at<'a>(
 ) -> At<'a> {
     match &e.kind {
         EndKind::Port(u) => match (by_uuid.get(u.as_str()), states.get(u.as_str())) {
-            (Some(p), Some(Ok(tpid))) => At::Port(p, spec(e, *tpid, &p.name)),
+            (Some(p), Some(Ok(tpid))) => At::Port(p, spec(e, *tpid, p)),
             (Some(p), Some(Err(r))) => At::Port(p, Spec::Bad(r.clone())),
             _ => At::Away("the far end is outside the account".to_string()),
         },

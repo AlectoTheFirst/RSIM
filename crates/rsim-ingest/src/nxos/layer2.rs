@@ -69,6 +69,7 @@ enum Plan {
         qos_in: Option<(String, super::config::Lines)>,
         qos_out: Option<(String, super::config::Lines)>,
         tagged: BTreeSet<u16>,
+        trunk: bool,
         /// True for an access port with no LLDP or CDP neighbour.
         edge: bool,
         lines: super::config::Lines,
@@ -186,6 +187,15 @@ impl L<'_> {
             rules: vec![FRule::unhandled(why, span)],
             default: RuleAction::Deny,
             next: self.id(f),
+        }
+    }
+
+    /// The tag rules of a switch port of the vendor of the profile.
+    fn port_tags(&self, trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
+        if self.profile.name == "iosxe" {
+            crate::iosxe::profile::port_tags(trunk, native)
+        } else {
+            super::profile::port_tags(trunk, native)
         }
     }
 
@@ -388,6 +398,7 @@ impl L<'_> {
                             qos_in: i.qos_in.clone(),
                             qos_out: i.qos_out.clone(),
                             tagged,
+                            trunk: mode == PortMode::Trunk,
                             edge: mode == PortMode::Access && !neighbour.contains(&i.name),
                             lines: i.lines,
                         },
@@ -576,6 +587,7 @@ impl L<'_> {
                     qos_in,
                     qos_out,
                     tagged,
+                    trunk,
                     edge,
                     lines,
                 } => {
@@ -583,6 +595,7 @@ impl L<'_> {
                     let meta = self.meta(&in_f, vec![span.clone()]);
                     let qin_f = format!("port/{name}/qos-in");
                     self.add(PortIngress {
+                        tags: self.port_tags(*trunk, *native),
                         meta,
                         port: pid.clone(),
                         native: native.map(|v| self.bd(v)),
@@ -786,6 +799,7 @@ impl L<'_> {
             let out_f = format!("svi/{name}/out");
             let meta = self.meta(&in_f, vec![span.clone()]);
             self.add(PortIngress {
+                tags: rsim_functions::TagRules::not_known(None),
                 meta,
                 port: pid.clone(),
                 native: Some(self.bd(*v)),
@@ -843,6 +857,7 @@ impl L<'_> {
                         )
                     });
                     self.add(Layer3HandOff {
+                        tags: rsim_functions::TagRules::not_known(None),
                         meta,
                         unknown_mac_reason,
                         macs: std::iter::once(*m)

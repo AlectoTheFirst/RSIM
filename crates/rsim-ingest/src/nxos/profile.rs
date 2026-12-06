@@ -307,3 +307,17 @@ pub const FILTERS: FilterRules = FilterRules {
     own_packets_with: &[],
     open_mode: "connection-mode",
 };
+
+/// The tag rules of a switch port of NX-OS. On a trunk, a frame with the
+/// tag of the native VLAN goes to the native VLAN with no tag: "Cisco Nexus
+/// 9000 Series NX-OS Interfaces Configuration Guide, Release 9.3(x)",
+/// chapter "Configuring Layer 2 Interfaces". The handling of a frame of
+/// VLAN 0, and of a tagged frame of the VLAN of an access port, has no
+/// source and is `Unknown`.
+pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
+    let mut t = rsim_functions::TagRules::not_known(native);
+    if trunk {
+        t.native_tagged = rsim_functions::TagAction::Native;
+    }
+    t
+}

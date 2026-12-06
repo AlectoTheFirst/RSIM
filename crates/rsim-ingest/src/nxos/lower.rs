@@ -55,7 +55,7 @@ pub(super) struct Vx<'a> {
 pub(crate) struct L<'a> {
     pub(crate) dev: &'a str,
     file: SourceFile<'a>,
-    profile: &'a VendorProfile,
+    pub(super) profile: &'a VendorProfile,
     pub(super) cfg: &'a Config,
     pub(crate) out: Lowered,
 }
@@ -623,6 +623,7 @@ pub fn lower(
                     spans.extend(g.active.iter().flat_map(|a| a.2.clone()));
                     let meta = l.meta(&f, spans);
                     l.add(rsim_functions::Layer3HandOff {
+                        tags: rsim_functions::TagRules::not_known(None),
                         meta,
                         macs: std::iter::once(*m)
                             .chain(g.active.iter().map(|a| a.0))

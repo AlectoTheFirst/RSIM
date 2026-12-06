@@ -796,6 +796,7 @@ pub fn lower(
             let in_id = format!("port/{}/in", p.idx);
             let meta = l.meta(d, &in_id, vec![span.clone()]);
             l.out.functions.push(Arc::new(PortIngress {
+                tags: rsim_functions::TagRules::not_known(None),
                 meta,
                 port: pid.clone(),
                 native: native.map(|n| l.bd(n)),

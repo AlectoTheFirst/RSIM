@@ -154,6 +154,7 @@ fn switch(dev: &Dev, trunks: &[Trunk], macs: &[(u16, Mac, &str)]) -> Vec<Arc<dyn
         let port = PortId::new(p);
         let native = native.map(|v| bd(name, v));
         fns.push(Arc::new(PortIngress {
+            tags: rsim_functions::TagRules::not_known(None),
             meta: dev.meta(&format!("{p}/in"), line, line),
             port: port.clone(),
             native: native.clone(),
