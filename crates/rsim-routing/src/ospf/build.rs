@@ -2052,6 +2052,7 @@ impl<'a> Builder<'a> {
         let p = &self.procs[pi];
         let version = p.version();
         let mut db = Database::new(version, &p.cfg.vrf, &p.cfg.process);
+        db.max_paths = p.cfg.max_paths;
         db.router_id = p.rid;
         db.area_types = p.cfg.areas.iter().map(|(a, x)| (*a, x.kind)).collect();
         let link_local = |r: Ref| -> Option<Ipv6Addr> {
@@ -2760,6 +2761,7 @@ mod tests {
             process: "1".to_string(),
             router_id: Some(v4(rid)),
             reference_bandwidth_mbps: None,
+            max_paths: None,
             areas,
             interfaces,
             redistribute: Vec::new(),

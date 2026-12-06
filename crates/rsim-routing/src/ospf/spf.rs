@@ -1770,6 +1770,16 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             calc.external_advertisers
                 .insert(prefix, e.advertisers.into_iter().collect());
         }
+        let next_hops: Vec<NextHop> = e.hops.into_iter().collect();
+        let limit = db
+            .max_paths
+            .unwrap_or_else(|| profile.max_paths(db.version));
+        let selection = (next_hops.len() > limit as usize).then(|| {
+            format!(
+                "the router installs {limit} of the {} equal-cost paths",
+                next_hops.len()
+            )
+        });
         calc.routes.push(Route {
             prefix,
             path_type: e.path_type,
@@ -1779,7 +1789,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             advertising_router: e.advertising_router,
             lsa_type: e.lsa_type,
             tag: e.tag,
-            next_hops: e.hops.into_iter().collect(),
+            next_hops,
             spans: e.spans.into_iter().collect(),
             unknown: gap
                 .map(|g| format!("database gap: {}", g.detail))
@@ -1790,6 +1800,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                         "the platform does not route through the forwarding address {fa} of the external LSA"
                     ))
                 }),
+            selection,
         });
     }
     for (rid, m) in &routers {

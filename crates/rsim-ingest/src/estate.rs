@@ -5430,6 +5430,7 @@ mod layer_tests {
             process: "1".into(),
             router_id: None,
             reference_bandwidth_mbps: None,
+            max_paths: None,
             areas: BTreeMap::new(),
             interfaces: Vec::new(),
             redistribute: Vec::new(),

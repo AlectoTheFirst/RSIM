@@ -64,6 +64,7 @@ const SCHEMA_V2: &[(&str, State, Reach)] = &[
     ("parameters/router-id", Handled, Subtree),
     ("auto-cost", Handled, Node),
     ("auto-cost/reference-bandwidth", Handled, Subtree),
+    ("maximum-paths", Handled, Subtree),
     ("area", Handled, Node),
     ("area/*", Handled, Node),
     ("area/*/network", Handled, Subtree),
@@ -98,6 +99,7 @@ const SCHEMA_V3: &[(&str, State, Reach)] = &[
     ("parameters/router-id", Handled, Subtree),
     ("auto-cost", Handled, Node),
     ("auto-cost/reference-bandwidth", Handled, Subtree),
+    ("maximum-paths", Handled, Subtree),
     ("area", Handled, Node),
     ("area/*", Handled, Node),
     ("area/*/interface", Handled, Subtree),
@@ -734,6 +736,16 @@ fn process(
         .get("auto-cost")
         .and_then(|a| r.value::<u32>(a, "reference-bandwidth", "auto-cost"))
         .or(Some(super::profile::OSPF_REFERENCE_BANDWIDTH_MBPS));
+    let max_paths = match s.get("maximum-paths") {
+        Some(x) => match x.text().and_then(|t| t.parse::<u32>().ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                r.bad(format!("maximum-paths {}", x.text().unwrap_or_default()), x);
+                None
+            }
+        },
+        None => Some(super::profile::OSPF_MAXIMUM_PATHS),
+    };
     let passive_default = match (version, s.get("passive-interface")) {
         (Version::V2, Some(p)) => match p.text() {
             Some("default") => true,
@@ -938,6 +950,7 @@ fn process(
         process: PROCESS.to_string(),
         router_id,
         reference_bandwidth_mbps,
+        max_paths,
         areas,
         interfaces,
         redistribute,
@@ -1107,6 +1120,16 @@ mod tests {
         }
       }
     }"#;
+
+    #[test]
+    fn a_process_with_no_maximum_paths_has_the_vyos_default_and_the_reference_bandwidth_100() {
+        let p = one(r#"{"protocols": {"ospf": {"parameters": {"router-id": "192.0.2.1"}}}}"#);
+        assert_eq!(p.max_paths, Some(64));
+        assert_eq!(p.reference_bandwidth_mbps, Some(100));
+        let p = one(r#"{"protocols": {"ospf": {"maximum-paths": "4"}}}"#);
+        assert_eq!(p.max_paths, Some(4));
+        assert_eq!(unhandled(&p), Vec::<&str>::new());
+    }
 
     #[test]
     fn the_process_settings_come_from_the_config() {

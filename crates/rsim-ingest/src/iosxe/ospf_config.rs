@@ -46,6 +46,7 @@ const AF: &str = "address-family ipv6 unicast ..";
 const PROCESS_LINES: &[&str] = &[
     "router-id *",
     "auto-cost reference-bandwidth *",
+    "maximum-paths *",
     "area * stub",
     "area * stub no-summary",
     "area * nssa",
@@ -224,6 +225,7 @@ impl Building {
                 process: process.to_string(),
                 router_id: None,
                 reference_bandwidth_mbps: None,
+                max_paths: None,
                 areas: BTreeMap::new(),
                 interfaces: Vec::new(),
                 redistribute: Vec::new(),
@@ -307,6 +309,10 @@ fn process_line(b: &mut Building, w: &[&str], sp: &SourceSpan) -> bool {
         ["auto-cost", "reference-bandwidth", n] => match n.parse() {
             Ok(n) => p.reference_bandwidth_mbps = Some(n),
             Err(_) => return false,
+        },
+        ["maximum-paths", n] => match n.parse::<u32>() {
+            Ok(n) if n > 0 => p.max_paths = Some(n),
+            _ => return false,
         },
         ["area", a, kind @ ("stub" | "nssa"), rest @ ..] => {
             let Some(a) = area_id(a) else {
@@ -902,6 +908,7 @@ interface GigabitEthernet4
 router ospf 1
  router-id 192.0.2.1
  auto-cost reference-bandwidth 100000
+ maximum-paths 6
  area 1 stub no-summary
  area 0.0.0.2 nssa
  area 2 default-cost 5
@@ -929,6 +936,7 @@ end
         );
         assert_eq!(p.router_id, Some(a("192.0.2.1")));
         assert_eq!(p.reference_bandwidth_mbps, Some(100_000));
+        assert_eq!(p.max_paths, Some(6));
         assert!(p.passive_default);
         assert_eq!(unhandled(p), Vec::<&str>::new());
         use NetworkType::{Broadcast, Loopback, PointToPoint};

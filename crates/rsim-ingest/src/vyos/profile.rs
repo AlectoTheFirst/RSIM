@@ -182,3 +182,8 @@ pub const OPER_UP: &[&str] = &["UP", "UNKNOWN"];
 /// `interface-definitions/include/ospf/auto-cost.xml.i` of `vyos-1x`, and
 /// the assert of `smoketest/scripts/cli/test_protocols_ospf.py`.
 pub const OSPF_REFERENCE_BANDWIDTH_MBPS: u32 = 100;
+
+/// The number of equal-cost OSPF paths of a VyOS router with no
+/// `maximum-paths` node: `MULTIPATH_NUM` of the FRR build of VyOS, 64 in the
+/// VyOS documentation of `protocols ospf maximum-paths`.
+pub const OSPF_MAXIMUM_PATHS: u32 = 64;

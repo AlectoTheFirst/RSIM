@@ -326,7 +326,13 @@ fn route(
         })
         .collect();
     match hops {
-        Some(h) if !h.is_empty() => Route::new(KIND, h, spans),
+        Some(h) if !h.is_empty() => {
+            let route = Route::new(KIND, h, spans);
+            match &r.selection {
+                Some(why) => route.with_selection(why.clone()),
+                None => route,
+            }
+        }
         _ => Route::unknown(KIND, "OSPF next hop interface not known", spans),
     }
 }

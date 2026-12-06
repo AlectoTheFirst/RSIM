@@ -73,6 +73,7 @@ fn process(version: Version, rid: Option<&str>, interfaces: Vec<OspfInterface>) 
         process: "1".to_string(),
         router_id: rid.map(ip),
         reference_bandwidth_mbps: None,
+        max_paths: None,
         areas,
         interfaces,
         redistribute: Vec::new(),

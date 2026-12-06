@@ -70,6 +70,7 @@ fn the_process_level_lines() {
         "{INTERFACES}router ospf CORE
  router-id 192.0.2.1
  auto-cost reference-bandwidth 100000
+ maximum paths 16
  log adjacency changes
  area 0
   interface Loopback0
@@ -85,6 +86,7 @@ fn the_process_level_lines() {
     assert_eq!(p.process, "CORE");
     assert_eq!(p.router_id, Some(Ipv4Addr::new(192, 0, 2, 1)));
     assert_eq!(p.reference_bandwidth_mbps, Some(100_000));
+    assert_eq!(p.max_paths, Some(16));
     assert_eq!(p.span.first_line, 22);
     assert!(p.unhandled.is_empty(), "{:?}", p.unhandled);
 }

@@ -782,6 +782,55 @@ fn route_lookup_local_none_marks_encapsulated_packets_unknown() {
 }
 
 #[test]
+fn route_lookup_gives_candidates_for_a_route_with_a_selection_of_its_next_hops() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let hop = |iface: &str| rsim_functions::RouteNextHop {
+        interface: rsim_core::InterfaceId::new(iface),
+        gateway: None,
+        next: fid(&format!("r1/out/{iface}")),
+    };
+    let route = |selection: Option<&str>| {
+        let r = rsim_functions::Route::new(
+            rsim_functions::RouteKind::Static,
+            vec![hop("eth1"), hop("eth2")],
+            Vec::new(),
+        );
+        match selection {
+            Some(why) => r.with_selection(why),
+            None => r,
+        }
+    };
+    let kinds = |selection: Option<&str>| {
+        let mut fib = rsim_functions::Fib::new();
+        fib.insert("198.51.100.0/24".parse().unwrap(), route(selection));
+        let lookup = rsim_functions::RouteLookup {
+            meta: Meta::new("r1/route", "r1", &profile),
+            tables: [(rsim_core::VrfId::new("default"), fib)]
+                .into_iter()
+                .collect(),
+            fallback: None,
+            local: None,
+        };
+        let p = single(&arena, udp("10.0.0.1", 40000, "198.51.100.2", 53));
+        let ctx = Context {
+            vrf: Attr::Known(rsim_core::VrfId::new("default")),
+            ..Context::default()
+        };
+        lookup
+            .apply(&p, &ctx, &FlowState::new())
+            .into_iter()
+            .map(|b| (b.alternative.map(|a| a.kind), b.assumption))
+            .collect::<Vec<_>>()
+    };
+    let choice = (Some(AlternativeKind::Choice), None);
+    assert_eq!(kinds(None), [choice.clone(), choice]);
+    let why = "the router installs 1 of the 2 equal-cost paths";
+    let candidate = (Some(AlternativeKind::Candidate), Some(why.to_string()));
+    assert_eq!(kinds(Some(why)), [candidate.clone(), candidate]);
+}
+
+#[test]
 fn validate_composition_ignores_unreachable_cycles() {
     let profile = generic_router();
     let mut b = TwinBuilder::new();
