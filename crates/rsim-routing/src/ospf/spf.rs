@@ -23,7 +23,7 @@
 //!   is a gap of the backbone from the cost of the link.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -71,10 +71,9 @@ struct RouterV {
     span: SourceSpan,
 }
 
-/// The index of the router, network and link LSAs of one area of an LSA
-/// store.
-#[derive(Debug, Default)]
-pub struct AreaIndex {
+/// The router, network and link LSAs of one area while a store is read.
+#[derive(Default)]
+struct AreaLsas {
     routers: BTreeMap<RouterId, RouterV>,
     /// The newest instance of each network LSA.
     networks: BTreeMap<NetKey, Lsa>,
@@ -84,7 +83,7 @@ pub struct AreaIndex {
     links: BTreeMap<(RouterId, u32), Lsa>,
 }
 
-impl AreaIndex {
+impl AreaLsas {
     fn add(&mut self, version: Version, lsa: &Lsa) {
         match (&lsa.body, lsa.lsa_type) {
             (Body::Router { links }, LsaType::Router) => {
@@ -122,9 +121,66 @@ impl AreaIndex {
         }
     }
 
+    fn index(self) -> AreaIndex {
+        AreaIndex {
+            networks: self.networks.into_iter().collect(),
+            routers: self.routers.into_iter().collect(),
+            links: self.links,
+        }
+    }
+}
+
+/// The index of the router, network and link LSAs of one area of an LSA
+/// store. A vertex of the shortest path tree has a number: the networks in
+/// the order of their keys, then the routers in the order of their router
+/// IDs. The order of the numbers is the order of `Vid`.
+#[derive(Debug, Default)]
+pub struct AreaIndex {
+    /// The newest instance of each network LSA, by key.
+    networks: Vec<(NetKey, Lsa)>,
+    /// The router LSAs of each router, by router ID.
+    routers: Vec<(RouterId, RouterV)>,
+    /// The link LSAs that are not expired, by advertising router and
+    /// interface ID. Of 2 LSAs with one key, the later one in the store
+    /// stays.
+    links: BTreeMap<(RouterId, u32), Lsa>,
+}
+
+impl AreaIndex {
     /// True when the area has a router or a network vertex.
     fn has_vertices(&self) -> bool {
         !self.routers.is_empty() || !self.networks.is_empty()
+    }
+
+    fn vertices(&self) -> usize {
+        self.networks.len() + self.routers.len()
+    }
+
+    fn router_vertex(&self, rid: RouterId) -> Option<usize> {
+        self.routers
+            .binary_search_by_key(&rid, |(r, _)| *r)
+            .ok()
+            .map(|i| self.networks.len() + i)
+    }
+
+    fn network_vertex(&self, key: NetKey) -> Option<usize> {
+        self.networks.binary_search_by_key(&key, |(k, _)| *k).ok()
+    }
+
+    fn router(&self, rid: RouterId) -> Option<&RouterV> {
+        self.router_vertex(rid)
+            .map(|v| &self.routers[v - self.networks.len()].1)
+    }
+
+    fn network(&self, key: NetKey) -> Option<&Lsa> {
+        self.network_vertex(key).map(|v| &self.networks[v].1)
+    }
+
+    fn vid(&self, v: usize) -> Vid {
+        match v.checked_sub(self.networks.len()) {
+            None => Vid::Network(self.networks[v].0),
+            Some(r) => Vid::Router(self.routers[r].0),
+        }
     }
 }
 
@@ -141,7 +197,7 @@ pub struct StoreIndex {
 impl StoreIndex {
     /// The index of `lsas`, in their order, for the databases of `version`.
     pub fn new<'a>(version: Version, lsas: impl Iterator<Item = &'a Lsa>) -> StoreIndex {
-        let mut areas: BTreeMap<AreaId, AreaIndex> = BTreeMap::new();
+        let mut areas: BTreeMap<AreaId, AreaLsas> = BTreeMap::new();
         let mut nssa = BTreeSet::new();
         let mut asbr_summaries = BTreeSet::new();
         for lsa in lsas {
@@ -156,7 +212,10 @@ impl StoreIndex {
         }
         StoreIndex {
             version,
-            areas: areas.into_iter().map(|(a, x)| (a, Arc::new(x))).collect(),
+            areas: areas
+                .into_iter()
+                .map(|(a, x)| (a, Arc::new(x.index())))
+                .collect(),
             nssa,
             asbr_summaries,
         }
@@ -207,11 +266,11 @@ impl Index {
                     [] => Arc::default(),
                     [one] => Arc::clone(one),
                     _ => {
-                        let mut merged = AreaIndex::default();
+                        let mut merged = AreaLsas::default();
                         for lsa in db.iter_lsas().filter(|l| l.area == Some(a)) {
                             merged.add(db.version, lsa);
                         }
-                        Arc::new(merged)
+                        Arc::new(merged.index())
                     }
                 };
                 (a, index)
@@ -232,11 +291,7 @@ impl Index {
     }
 
     fn router(&self, area: AreaId, rid: RouterId) -> Option<&RouterV> {
-        self.areas.get(&area)?.routers.get(&rid)
-    }
-
-    fn network(&self, area: AreaId, key: NetKey) -> Option<&Lsa> {
-        self.areas.get(&area)?.networks.get(&key)
+        self.areas.get(&area)?.router(rid)
     }
 
     /// The link LSA of a router and an interface ID. Of 2 stores with the
@@ -250,7 +305,7 @@ impl Index {
 
     /// True when a router LSA of `rid` is in an area of the database.
     fn has_router(&self, rid: RouterId) -> bool {
-        self.areas.values().any(|a| a.routers.contains_key(&rid))
+        self.areas.values().any(|a| a.router(rid).is_some())
     }
 
     fn asbr_summary(&self, rid: RouterId) -> bool {
@@ -431,10 +486,65 @@ impl Out {
     }
 }
 
-#[derive(Clone, Debug)]
+/// The number of a next-hop set in its `HopPool`.
+type HopId = u32;
+
+/// The next-hop sets of one calculation. A set has the number of its first
+/// entry, and the empty set is 0.
+struct HopPool {
+    sets: Vec<Hops>,
+    ids: HashMap<Hops, HopId>,
+    unions: HashMap<(HopId, HopId), HopId>,
+}
+
+impl HopPool {
+    const EMPTY: HopId = 0;
+
+    fn new() -> HopPool {
+        HopPool {
+            sets: vec![Hops::new()],
+            ids: HashMap::from([(Hops::new(), HopPool::EMPTY)]),
+            unions: HashMap::new(),
+        }
+    }
+
+    fn get(&self, id: HopId) -> &Hops {
+        &self.sets[id as usize]
+    }
+
+    fn intern(&mut self, hops: Hops) -> HopId {
+        if let Some(id) = self.ids.get(&hops) {
+            return *id;
+        }
+        let id = HopId::try_from(self.sets.len()).expect("fewer than 2^32 next-hop sets");
+        self.sets.push(hops.clone());
+        self.ids.insert(hops, id);
+        id
+    }
+
+    fn union(&mut self, a: HopId, b: HopId) -> HopId {
+        if a == b || b == HopPool::EMPTY {
+            return a;
+        }
+        if a == HopPool::EMPTY {
+            return b;
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(id) = self.unions.get(&key) {
+            return *id;
+        }
+        let mut set = self.get(a).clone();
+        set.extend(self.get(b).iter().cloned());
+        let id = self.intern(set);
+        self.unions.insert(key, id);
+        id
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Vertex {
     cost: u32,
-    hops: Hops,
+    hops: HopId,
     /// True for a network with a shortest path that is the direct link of
     /// the calculating router.
     direct: bool,
@@ -451,42 +561,86 @@ struct Entry {
     spans: BTreeSet<SourceSpan>,
 }
 
-#[derive(Default)]
+/// The shortest path tree of one area, by the vertex numbers of its
+/// `AreaIndex`.
 struct Tree {
-    routers: BTreeMap<RouterId, Vertex>,
-    networks: BTreeMap<NetKey, Vertex>,
+    area: Arc<AreaIndex>,
+    placed: Vec<Option<Vertex>>,
     prefixes: BTreeMap<Prefix, Entry>,
 }
 
 impl Tree {
-    fn placed(&self, vid: Vid) -> bool {
-        match vid {
-            Vid::Router(r) => self.routers.contains_key(&r),
-            Vid::Network(n) => self.networks.contains_key(&n),
+    fn new(area: Arc<AreaIndex>) -> Tree {
+        Tree {
+            placed: vec![None; area.vertices()],
+            area,
+            prefixes: BTreeMap::new(),
         }
+    }
+
+    /// The placed routers by router ID.
+    fn routers(&self) -> impl Iterator<Item = (RouterId, &Vertex)> {
+        let n = self.area.networks.len();
+        self.placed[n..]
+            .iter()
+            .zip(&self.area.routers)
+            .filter_map(|(v, (rid, _))| v.as_ref().map(|v| (*rid, v)))
+    }
+
+    /// The placed networks by key.
+    fn networks(&self) -> impl Iterator<Item = (NetKey, &Vertex)> {
+        let n = self.area.networks.len();
+        self.placed[..n]
+            .iter()
+            .zip(&self.area.networks)
+            .filter_map(|(v, (key, _))| v.as_ref().map(|v| (*key, v)))
+    }
+
+    fn router(&self, rid: RouterId) -> Option<&Vertex> {
+        self.placed[self.area.router_vertex(rid)?].as_ref()
+    }
+
+    fn network(&self, key: NetKey) -> Option<&Vertex> {
+        self.placed[self.area.network_vertex(key)?].as_ref()
     }
 }
 
-#[derive(Default)]
+/// The candidate list of the shortest path tree. The heap orders the
+/// candidates by cost and vertex number.
 struct Frontier {
-    candidates: BTreeMap<Vid, Vertex>,
-    heap: BinaryHeap<Reverse<(u32, Vid)>>,
+    candidates: Vec<Option<Vertex>>,
+    heap: BinaryHeap<Reverse<(u32, usize)>>,
 }
 
 impl Frontier {
-    fn offer(&mut self, tree: &Tree, vid: Vid, cost: u32, hops: Hops, direct: bool) {
-        if tree.placed(vid) {
+    fn new(vertices: usize) -> Frontier {
+        Frontier {
+            candidates: vec![None; vertices],
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn offer(
+        &mut self,
+        tree: &Tree,
+        pool: &mut HopPool,
+        v: usize,
+        cost: u32,
+        hops: HopId,
+        direct: bool,
+    ) {
+        if tree.placed[v].is_some() {
             return;
         }
-        match self.candidates.get_mut(&vid) {
+        match &mut self.candidates[v] {
             Some(held) if cost == held.cost => {
-                held.hops.extend(hops);
+                held.hops = pool.union(held.hops, hops);
                 held.direct |= direct;
             }
             Some(held) if cost > held.cost => {}
-            _ => {
-                self.candidates.insert(vid, Vertex { cost, hops, direct });
-                self.heap.push(Reverse((cost, vid)));
+            slot => {
+                *slot = Some(Vertex { cost, hops, direct });
+                self.heap.push(Reverse((cost, v)));
             }
         }
     }
@@ -771,26 +925,25 @@ fn direct_hops(
 }
 
 /// RFC 2328 16.1 over one area.
-fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
+fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
     let root = cx.root;
     let version = cx.version();
-    let mut tree = Tree::default();
-    let mut front = Frontier::default();
-    front.offer(&tree, Vid::Router(root), 0, Hops::new(), false);
-    while let Some(Reverse((cost, vid))) = front.heap.pop() {
-        if tree.placed(vid) || front.candidates.get(&vid).is_none_or(|v| v.cost != cost) {
+    let ax = Arc::clone(&cx.index.areas[&area]);
+    let mut tree = Tree::new(Arc::clone(&ax));
+    let mut front = Frontier::new(ax.vertices());
+    let start = ax
+        .router_vertex(root)
+        .expect("an attached area has the router LSA of the root");
+    front.offer(&tree, pool, start, 0, HopPool::EMPTY, false);
+    while let Some(Reverse((cost, v))) = front.heap.pop() {
+        if tree.placed[v].is_some() || front.candidates[v].is_none_or(|c| c.cost != cost) {
             continue;
         }
-        let vertex = front
-            .candidates
-            .remove(&vid)
-            .expect("the candidate is held");
-        match vid {
+        let vertex = front.candidates[v].take().expect("the candidate is held");
+        tree.placed[v] = Some(vertex);
+        match ax.vid(v) {
             Vid::Router(rid) => {
-                tree.routers.insert(rid, vertex.clone());
-                let Some(rv) = cx.index.router(area, rid) else {
-                    continue;
-                };
+                let rv = &ax.routers[v - ax.networks.len()].1;
                 for link in &rv.links {
                     let next = cost.saturating_add(link.metric);
                     match link.kind {
@@ -825,7 +978,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                                 );
                                 continue;
                             };
-                            let Some(net) = cx.index.network(area, key) else {
+                            let Some(nv) = ax.network_vertex(key) else {
                                 out.gap(
                                     version,
                                     LsaType::Network,
@@ -836,18 +989,19 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                                 );
                                 continue;
                             };
+                            let net = &ax.networks[nv].1;
                             if net.expired() || !attached(net).contains(&rid) {
                                 continue;
                             }
                             let hops = if rid == root {
-                                Hops::new()
+                                HopPool::EMPTY
                             } else {
-                                vertex.hops.clone()
+                                vertex.hops
                             };
-                            front.offer(&tree, Vid::Network(key), next, hops, rid == root);
+                            front.offer(&tree, pool, nv, next, hops, rid == root);
                         }
                         LinkKind::PointToPoint | LinkKind::Virtual => {
-                            let Some(far) = cx.index.router(area, link.id) else {
+                            let Some(fv) = ax.router_vertex(link.id) else {
                                 out.gap(
                                     version,
                                     LsaType::Router,
@@ -861,6 +1015,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                                 );
                                 continue;
                             };
+                            let far = &ax.routers[fv - ax.networks.len()].1;
                             if far.expired {
                                 continue;
                             }
@@ -876,30 +1031,27 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                                 continue;
                             }
                             let hops = if rid == root {
-                                p2p_hops(cx, out, area, link, &backs, next)
+                                pool.intern(p2p_hops(cx, out, area, link, &backs, next))
                             } else {
-                                vertex.hops.clone()
+                                vertex.hops
                             };
-                            if hops.is_empty() {
+                            if hops == HopPool::EMPTY {
                                 continue;
                             }
-                            front.offer(&tree, Vid::Router(link.id), next, hops, false);
+                            front.offer(&tree, pool, fv, next, hops, false);
                         }
                     }
                 }
             }
             Vid::Network(key) => {
-                tree.networks.insert(key, vertex.clone());
-                let Some(net) = cx.index.network(area, key) else {
-                    continue;
-                };
+                let net = &ax.networks[v].1;
                 let direct = vertex.direct;
                 let members: BTreeSet<RouterId> = attached(net).iter().copied().collect();
                 for rid in members {
                     if rid == root {
                         continue;
                     }
-                    let Some(far) = cx.index.router(area, rid) else {
+                    let Some(fv) = ax.router_vertex(rid) else {
                         out.gap(
                             version,
                             LsaType::Router,
@@ -910,6 +1062,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                         );
                         continue;
                     };
+                    let far = &ax.routers[fv - ax.networks.len()].1;
                     if far.expired {
                         continue;
                     }
@@ -921,30 +1074,32 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                     if backs.is_empty() {
                         continue;
                     }
-                    let mut hops = vertex.hops.clone();
+                    let mut hops = vertex.hops;
                     if direct {
-                        hops.extend(direct_hops(cx, out, area, key, rid, &backs, cost));
+                        let own = pool.intern(direct_hops(cx, out, area, key, rid, &backs, cost));
+                        hops = pool.union(hops, own);
                     }
-                    if hops.is_empty() {
+                    if hops == HopPool::EMPTY {
                         continue;
                     }
-                    front.offer(&tree, Vid::Router(rid), cost, hops, false);
+                    front.offer(&tree, pool, fv, cost, hops, false);
                 }
             }
         }
     }
-    prefixes(cx, out, area, &mut tree);
+    prefixes(cx, out, pool, area, &mut tree);
     tree
 }
 
 /// The second stage of 16.1: the stub links and the network prefixes of
 /// OSPFv2, and the prefixes of the intra-area-prefix LSAs of OSPFv3.
-fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
+fn prefixes(cx: &Cx<'_>, out: &mut Out, pool: &HopPool, area: AreaId, tree: &mut Tree) {
     let root = cx.root;
+    let mut found = BTreeMap::new();
     match cx.version() {
         Version::V2 => {
-            for (rid, v) in &tree.routers {
-                let Some(rv) = cx.index.router(area, *rid) else {
+            for (rid, v) in tree.routers() {
+                let Some(rv) = tree.area.router(rid) else {
                     continue;
                 };
                 for link in rv.links.iter().filter(|l| l.kind == LinkKind::Stub) {
@@ -952,17 +1107,17 @@ fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
                         continue;
                     };
                     offer_prefix(
-                        &mut tree.prefixes,
+                        &mut found,
                         p,
                         v.cost.saturating_add(link.metric),
-                        &v.hops,
-                        *rid == root,
+                        pool.get(v.hops),
+                        rid == root,
                         &rv.span,
                     );
                 }
             }
-            for (key, v) in &tree.networks {
-                let Some(net) = cx.index.network(area, *key) else {
+            for (key, v) in tree.networks() {
+                let Some(net) = tree.area.network(key) else {
                     continue;
                 };
                 let mask = match &net.body {
@@ -980,7 +1135,7 @@ fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
                     );
                     continue;
                 };
-                offer_prefix(&mut tree.prefixes, p, v.cost, &v.hops, v.direct, &net.span);
+                offer_prefix(&mut found, p, v.cost, pool.get(v.hops), v.direct, &net.span);
             }
         }
         Version::V3 => {
@@ -999,20 +1154,19 @@ fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
                 else {
                     continue;
                 };
-                let found = match reference {
-                    Reference::Router => tree.routers.get(router).map(|v| (v, *router == root)),
+                let vertex = match reference {
+                    Reference::Router => tree.router(*router).map(|v| (v, *router == root)),
                     Reference::Network(id) => tree
-                        .networks
-                        .get(&NetKey::V3(*router, *id))
+                        .network(NetKey::V3(*router, *id))
                         .map(|v| (v, v.direct)),
                 };
-                let Some((v, direct)) = found else { continue };
+                let Some((v, direct)) = vertex else { continue };
                 for (p, metric) in prefixes {
                     offer_prefix(
-                        &mut tree.prefixes,
+                        &mut found,
                         *p,
                         v.cost.saturating_add(*metric),
-                        &v.hops,
+                        pool.get(v.hops),
                         direct,
                         &lsa.span,
                     );
@@ -1020,6 +1174,7 @@ fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
             }
         }
     }
+    tree.prefixes = found;
 }
 
 fn offer_prefix(
@@ -1693,11 +1848,7 @@ fn own_addresses(db: &Database, index: &Index, router_id: RouterId) -> BTreeSet<
     }
     match db.version {
         Version::V2 => {
-            for rv in index
-                .areas
-                .values()
-                .filter_map(|a| a.routers.get(&router_id))
-            {
+            for rv in index.areas.values().filter_map(|a| a.router(router_id)) {
                 if rv.expired {
                     continue;
                 }
@@ -1806,19 +1957,20 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         calc.notes = out.notes;
         return calc;
     }
+    let mut pool = HopPool::new();
     let trees: BTreeMap<AreaId, Tree> = attached
         .iter()
-        .map(|a| (*a, spf(&cx, &mut out, *a)))
+        .map(|a| (*a, spf(&cx, &mut out, &mut pool, *a)))
         .collect();
     let mut table: BTreeMap<Prefix, NetEntry> = BTreeMap::new();
     let mut routers: RouterTable = BTreeMap::new();
     for (area, tree) in &trees {
-        for (rid, v) in &tree.routers {
-            routers.entry(*rid).or_default().insert(
+        for (rid, v) in tree.routers() {
+            routers.entry(rid).or_default().insert(
                 *area,
                 RouterPath {
                     cost: v.cost,
-                    hops: v.hops.clone(),
+                    hops: pool.get(v.hops).clone(),
                     area: *area,
                     path_type: PathType::IntraArea,
                 },
@@ -1828,7 +1980,9 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             install_intra(&mut table, *prefix, entry, *area);
         }
     }
-    let active_backbone = trees.get(&BACKBONE).is_some_and(|t| t.routers.len() > 1);
+    let active_backbone = trees
+        .get(&BACKBONE)
+        .is_some_and(|t| t.routers().nth(1).is_some());
     let abr = attached.len() > 1 && active_backbone;
     let summary_areas = if abr {
         vec![BACKBONE]
