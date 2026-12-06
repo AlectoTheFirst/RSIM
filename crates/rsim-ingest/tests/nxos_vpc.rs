@@ -717,3 +717,30 @@ fn a_host_with_the_arp_rows_of_2_svi_macs_has_no_gateway() {
         assert!(steps.iter().any(|s| s.contains("no gateway")), "{steps:#?}");
     }
 }
+
+#[test]
+fn a_mac_with_rows_on_2_ports_of_one_vlan_is_unknown() {
+    let o = Opts {
+        b_macs: vec![(ORPHAN, "Eth1/5")],
+        ..Opts::default()
+    };
+    let e = estate_with(&o);
+    assert!(
+        e.notes["vpcb"].iter().any(|n| n.starts_with(&format!(
+            "VLAN 10 MAC {ORPHAN}: rows of the MAC table on the ports"
+        ))),
+        "{:?}",
+        e.notes["vpcb"]
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let branches = show(&run(&t, "192.0.2.41"));
+    let via_b: Vec<_> = branches
+        .iter()
+        .filter(|b| has(&b.1, "vpcb/port/port-channel20/in"))
+        .collect();
+    assert!(!via_b.is_empty(), "{branches:#?}");
+    for b in via_b {
+        assert_eq!(b.0, VerdictKind::Unknown, "{b:#?}");
+        assert!(b.1.iter().any(|s| s.contains("mac-dup")), "{b:#?}");
+    }
+}
