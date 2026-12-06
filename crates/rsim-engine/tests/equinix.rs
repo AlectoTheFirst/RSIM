@@ -331,7 +331,6 @@ fn a_path_and_its_reply_cross_the_circuit_that_swaps_the_s_tag_and_keeps_the_c_t
 
 #[test]
 fn an_end_of_the_outer_tag_only_takes_each_inner_tag_and_partitions_the_frames() {
-    use rsim_core::NetFunction;
     let t = twin();
     let arena = t.arena(None);
     let frames = |vlan, inner: Option<u16>| {
