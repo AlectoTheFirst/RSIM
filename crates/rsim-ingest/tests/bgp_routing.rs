@@ -1288,7 +1288,7 @@ fn an_acl_that_blocks_ospf_takes_the_adjacency_down_on_a_router_with_a_default_r
 }
 
 #[test]
-fn a_session_that_the_base_does_not_have_is_a_gap_with_a_filter_layer() {
+fn a_new_session_whose_packets_have_no_known_result_is_a_gap_with_a_filter_layer() {
     let neighbor = |a: &str| {
         format!(
             "router bgp 64502\n neighbor {a}\n  remote-as 64502\n  update-source Loopback0\n  address-family ipv4 unicast\n"
@@ -1301,11 +1301,13 @@ fn a_session_that_the_base_does_not_have_is_a_gap_with_a_filter_layer() {
             .expect("the scenario builds")
     };
     assert_eq!(gaps(&build(&neighbor("192.0.2.3"))), Vec::<String>::new());
+    // The ARP table of x1 has no row of x2 or x3, so the packets between the
+    // loopbacks of x2 and x3 have no known result.
     assert_eq!(
         gaps(&build(&format!("{acl}{}", neighbor("192.0.2.3")))),
         [
-            "x2: bgp gap: neighbor 192.0.2.3: session filters not decided: the base does not have the session on x2",
-            "x3: bgp gap: neighbor 192.0.2.2: session filters not decided: the base does not have the session on x3"
+            "x2: bgp gap: neighbor 192.0.2.3: session filters not decided: the result of the filters is not known on x2",
+            "x3: bgp gap: neighbor 192.0.2.2: session filters not decided: the result of the filters is not known on x3"
         ]
     );
 }
@@ -1335,6 +1337,7 @@ fn a_class_with_no_step_at_a_device_with_a_changed_filter_is_not_decided() {
             now: &twin,
             changed: &changed,
             igp: &bgp.igp,
+            now_igp: &bgp.igp,
             rules: &|_: &str| None,
             word: &|_: &str, _: &str| false,
         }
