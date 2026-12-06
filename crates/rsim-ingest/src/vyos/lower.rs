@@ -400,7 +400,12 @@ pub fn lower_in(
     let main_addrs = main_addresses(cfg, &addrs);
     let local_zone = cfg.zones.iter().find(|z| z.local).map(|z| z.name.clone());
     let has_pbr = cfg.policy_routes.iter().any(|p| !p.rules.is_empty());
-    let after_nat = if has_pbr { "pbr" } else { "route" };
+    let pbr_first = has_pbr && super::profile::PBR_BEFORE_DNAT;
+    let after_nat = if has_pbr && !pbr_first {
+        "pbr"
+    } else {
+        "route"
+    };
 
     // Ingress, VRF and source zone.
     for i in &active {
@@ -481,7 +486,7 @@ pub fn lower_in(
     let meta = l.meta("session-lookup", vec![sp.clone()]);
     l.add(SessionLookup {
         meta,
-        next: l.id("dnat"),
+        next: l.id(if pbr_first { "pbr" } else { "dnat" }),
         states,
     });
 
@@ -524,13 +529,20 @@ pub fn lower_in(
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:destination")),
-        rules: dnat,
+        rules: dnat.clone(),
         ingress: Vec::new(),
         next: l.id(after_nat),
     });
 
-    // Policy routes and route tables.
-    let main = l.id("route");
+    // Policy routes and route tables. With the policy route before the
+    // destination NAT, each target of the policy route is a destination NAT
+    // `dnat/<target>` with the rules of `dnat` and the route table as its
+    // next function.
+    let main = if pbr_first {
+        l.id("dnat")
+    } else {
+        l.id("route")
+    };
     let mut tables: BTreeSet<String> = BTreeSet::new();
     if has_pbr {
         let mut rules = Vec::new();
@@ -545,7 +557,11 @@ pub fn lower_in(
                     Some("main") => Some(main.clone()),
                     Some(t) if t.parse::<u32>().is_ok() => {
                         tables.insert(t.to_string());
-                        Some(l.id(&format!("route-table-{t}")))
+                        Some(l.id(&if pbr_first {
+                            format!("dnat/route-table-{t}")
+                        } else {
+                            format!("route-table-{t}")
+                        }))
                     }
                     _ => None,
                 };
@@ -588,7 +604,20 @@ pub fn lower_in(
             rules,
             main.clone(),
         ));
+        if pbr_first {
+            for t in &tables {
+                let meta = l.meta(&format!("dnat/route-table-{t}"), Vec::new());
+                l.add(DestinationNat {
+                    meta,
+                    table: ObjectId::new(format!("{device}:nat:destination")),
+                    rules: dnat.clone(),
+                    ingress: Vec::new(),
+                    next: l.id(&format!("route-table-{t}")),
+                });
+            }
+        }
     }
+    let main = l.id("route");
     let local_routes = local_routes(&main_addrs);
     let main_fib = l.main_fib(col, &main_addrs, &local_routes);
     let exits = exit_marks(&active, &main_fib, twin, &addrs);
