@@ -197,9 +197,11 @@ impl<'a> L<'a> {
     fn id(&self, d: &Device, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev_name(d)))
     }
+    /// The meta of the function `f` of `d` with the spans `spans`, else
+    /// with the row of the device when `spans` is empty.
     fn meta(&self, d: &Device, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(d, f), self.dev_name(d).as_str(), self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.dev_span(d));
         m
     }
     fn dev_span(&self, d: &Device) -> SourceSpan {

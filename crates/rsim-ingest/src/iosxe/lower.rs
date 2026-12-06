@@ -117,6 +117,7 @@ pub fn lower(
         nat_pools: cfg.nat_pools.clone(),
         interfaces: super::layer2::interfaces(cfg, &st),
         vlans,
+        vlan_lines: cfg.vlans.iter().map(|v| v.lines).collect(),
         unknown_vlans,
         unreadable_vlans: cfg.unreadable_vlans.clone(),
         hostname: cfg.hostname.clone(),
@@ -296,13 +297,15 @@ pub fn lower(
     let inside = nat_ifs(NatRole::Inside);
     let outside = nat_ifs(NatRole::Outside);
 
+    let vrfs = cfg.vrfs.values().map(|v| l.span(v.lines)).collect();
     inputs(
         &mut l,
         &active,
         profile.default_vrf.clone(),
+        vrfs,
         "session-lookup",
     );
-    let meta = l.meta("session-lookup", Vec::new());
+    let meta = l.meta("session-lookup", vec![l.first_line()]);
     l.add(SessionLookup {
         meta,
         next: l.id("dnat"),
@@ -310,7 +313,7 @@ pub fn lower(
     });
     // The NAT of the outside to inside direction, before the route lookup.
     let (dnat, scopes) = l.destination_nat(&outside);
-    let meta = l.meta("dnat", Vec::new());
+    let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:outside")),
@@ -395,20 +398,20 @@ pub fn lower(
         tables.insert(VrfId::new(v), t);
     }
     l.note("IPv6 not lowered".into());
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables,
         fallback: None,
         local: Some(l.id("local")),
     });
-    let meta = l.meta("local", Vec::new());
+    let meta = l.meta("local", vec![l.first_line()]);
     l.add(LocalInput {
         meta,
         zone: None,
         next: l.id("deliver"),
     });
-    let meta = l.meta("deliver", Vec::new());
+    let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
 
     if forwards {
@@ -417,14 +420,14 @@ pub fn lower(
         let shared_active: Vec<nxos::config::Interface> =
             active.iter().map(|p| p.i.clone()).collect();
         let snat = l.source_nat(&shared_active, &inside, &outside);
-        let meta = l.meta("snat", Vec::new());
+        let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
         l.add(SourceNat::with_scopes(
             meta,
             ObjectId::new(format!("{device}:nat:inside")),
             snat,
             l.id("session-commit"),
         ));
-        let meta = l.meta("session-commit", Vec::new());
+        let meta = l.meta("session-commit", vec![l.first_line()]);
         l.add(SessionCommit {
             meta,
             next: l.id("nexthop"),

@@ -2879,3 +2879,11 @@ fn a_selective_qinq_mapping_of_ios_xe_stays_an_unhandled_line() {
     );
     assert_eq!(out[0].outcome, Outcome::Unknown);
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_iosxe_campus_has_a_source_span() {
+    spans::assert_spans(&with_host(campus()));
+}

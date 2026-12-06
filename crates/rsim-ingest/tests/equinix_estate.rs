@@ -514,3 +514,11 @@ fn a_link_down_and_device_down_on_equinix_fabric_drop_circuit_traffic() {
         );
     }
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_equinix_account_and_switches_has_a_source_span() {
+    spans::assert_spans(&estate().builder.build().expect("the twin builds"));
+}

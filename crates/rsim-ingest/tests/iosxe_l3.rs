@@ -660,7 +660,10 @@ fn an_unread_route_line_makes_its_prefix_unknown() {
         "route 198.51.100.192/27 in VRF default, no next hop"
     ));
     let l = rib_line("B        198.51.100.192/27");
-    assert_eq!(spans_of(&a, "edge1/route"), [format!("edge1/rib:{l}-{l}")]);
+    assert_eq!(
+        spans_of(&a, "edge1/route"),
+        ["edge1/config:1-1".to_string(), format!("edge1/rib:{l}-{l}")]
+    );
     let notes = &estate().notes["edge1"];
     assert!(notes.contains(&format!(
         "route 198.51.100.192/27 in VRF default, edge1/rib line {l} not read: B        198.51.100.192/27 [20/0] via 2001:db8::9, 1d00h"
@@ -684,7 +687,10 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
         "{steps:#?}"
     );
     let l = rib_line("% Route table");
-    assert_eq!(spans_of(&a, "edge1/route"), [format!("edge1/rib:{l}-{l}")]);
+    assert_eq!(
+        spans_of(&a, "edge1/route"),
+        ["edge1/config:1-1".to_string(), format!("edge1/rib:{l}-{l}")]
+    );
     // An address of the router is still local.
     let (verdict, steps) = only(&run(
         &t,
@@ -1645,4 +1651,12 @@ fn the_report_of_an_ike_key_is_masked() {
         "{steps:#?}"
     );
     assert!(steps.iter().all(|s| !s.contains("FAKEISAKMPKEY")));
+}
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_iosxe_router_has_a_source_span() {
+    spans::assert_spans(&twin());
 }
