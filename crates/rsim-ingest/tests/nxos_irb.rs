@@ -35,6 +35,11 @@ struct Opts {
     /// True if the BGP config of leaf1 sends the LAN of VRF RED as an EVPN
     /// IP prefix route to leaf2.
     evpn: bool,
+    /// The `router-mac` of the peer in the NVE peer section, in place of
+    /// the MAC of the SVI `Vlan3001` of the peer.
+    peer_rmac: Option<&'static str>,
+    /// An extra line of the NVE interface.
+    nve_line: &'static str,
 }
 
 impl Default for Opts {
@@ -45,6 +50,8 @@ impl Default for Opts {
             l3_svi: true,
             suffix: "",
             evpn: false,
+            peer_rmac: None,
+            nve_line: "",
         }
     }
 }
@@ -77,7 +84,7 @@ interface nve1
   no shutdown
   host-reachability protocol bgp
   source-interface loopback1
-  member vni 10010
+{nve_line}  member vni 10010
     ingress-replication protocol bgp
   member vni 10020
     ingress-replication protocol bgp
@@ -107,6 +114,7 @@ evpn
     rd auto
 {bgp}",
         anycast = o.anycast_line,
+        nve_line = o.nve_line,
         bgp = if o.evpn {
             evpn_bgp(n, "198.51.100.0/24")
         } else {
@@ -354,7 +362,14 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
         (
             "nve_peers".to_string(),
             format!(
-                r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{{"if-name":"nve1","peer-ip":"192.0.2.{peer}","peer-state":"Up"}}]}}}}"#
+                r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{{"if-name":"nve1","peer-ip":"192.0.2.{peer}","peer-state":"Up","router-mac":"{}"}}]}}}}"#,
+                o.peer_rmac.unwrap_or(&format!("0000.5e00.537{peer}")),
+            ),
+        ),
+        (
+            "nve_ir".to_string(),
+            format!(
+                r#"{{"TABLE_nve_vni_ingress_replication":{{"ROW_nve_vni_ingress_replication":[{{"vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}"}}]}}}},{{"vni":"10020","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}"}}]}}}}]}}}}"#
             ),
         ),
         ("rib".to_string(), rib),
@@ -487,7 +502,76 @@ fn a_layer_3_vni_with_no_svi_is_unknown_at_the_far_end() {
     let t = e.builder.build().expect("the twin builds");
     let branches = show(&run(&t));
     assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
-    assert!(has(&branches[0].1, "leaf2/vxlan/l3/50001"), "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/vxlan-decap-l3 VNI 50001: no active SVI in VRF RED"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_peer_router_mac_that_is_not_the_far_router_mac_drops_at_the_far_end() {
+    let o = Opts {
+        peer_rmac: Some("0000.5e00.5399"),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Drop, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/vxlan-decap-l3 inner destination MAC not the router MAC 00:00:5e:00:53:72"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_peer_with_no_router_mac_is_unknown_at_the_encapsulation() {
+    let o = Opts {
+        peer_rmac: Some("n/a"),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/encap-l3 router MAC of peer 192.0.2.2 not collected"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn advertise_virtual_rmac_makes_the_local_router_mac_unknown() {
+    let o = Opts {
+        nve_line: "  advertise virtual-rmac\n",
+        ..Opts::default()
+    };
+    let e = estate(&o);
+    for leaf in ["leaf1", "leaf2"] {
+        let unhandled: Vec<&String> = e.coverage[leaf].unhandled.keys().collect();
+        assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
+        assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
+    }
+    let t = e.builder.build().expect("the twin builds");
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/vxlan-decap-l3 advertise virtual-rmac not lowered"
+        ),
+        "{branches:#?}"
+    );
 }
 
 #[test]

@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use rsim_core::{
     AddrField, Attr, Branch, BridgeDomainId, Context, ContextAttr, Dependency, Destination, Encap,
     FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header, HeaderField, InterfaceId,
-    NetFunction, NextHop, Outcome, PROTO_UDP, PacketSet, PortId, Prefix, PrefixTable, Reason,
-    ReasonCode, SessionMatch, SourceSpan, TriePrefixTable, VrfId, ZoneId,
+    Mac, NetFunction, NextHop, Outcome, PROTO_UDP, PacketSet, PortId, Prefix, PrefixTable, Reason,
+    ReasonCode, Rewrite, SessionMatch, SourceSpan, TriePrefixTable, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -94,6 +94,16 @@ impl OuterFields {
     }
 }
 
+/// The router MACs of the inner header of a routed packet to a layer 3 VNI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouterMacs {
+    /// The router MAC of the local tunnel end in each VRF. The inner source
+    /// MAC of a packet of a VRF with none is unknown.
+    pub local: BTreeMap<VrfId, Mac>,
+    /// The router MAC of each peer tunnel end.
+    pub peers: BTreeMap<IpAddr, Mac>,
+}
+
 /// Puts the packets of a segment into a VXLAN tunnel to a peer tunnel end.
 /// The encapsulated packets continue in the VRF of the underlay.
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +119,11 @@ pub struct VxlanEncap {
     pub underlay: VrfId,
     /// The route lookup of the underlay.
     pub next: FunctionId,
+    /// The router MACs of the packets of a VRF segment: the inner
+    /// destination MAC becomes the router MAC of the peer, and the inner
+    /// source MAC the local router MAC. A peer with no router MAC gives
+    /// `Unknown`. `None` keeps the inner MACs.
+    pub router_macs: Option<RouterMacs>,
 }
 
 impl VxlanEncap {
@@ -231,7 +246,30 @@ impl NetFunction for VxlanEncap {
                 state,
             )];
         }
-        let e = input.encapsulate(&self.outer.header(self.source, peer, vni));
+        let inner = match (&segment, &self.router_macs) {
+            (Segment::Vrf(vrf), Some(rm)) => {
+                let Some(&peer_mac) = rm.peers.get(&peer) else {
+                    return vec![self.meta.unknown(
+                        input.clone(),
+                        ReasonCode::NotCollected,
+                        format!("router MAC of peer {peer} not collected"),
+                        ctx,
+                        state,
+                    )];
+                };
+                input.rewrite(&Rewrite {
+                    dst_mac: Some(FieldValue::Known(peer_mac)),
+                    src_mac: Some(
+                        rm.local
+                            .get(vrf)
+                            .map_or(FieldValue::Unknown, |m| FieldValue::Known(*m)),
+                    ),
+                    ..Rewrite::default()
+                })
+            }
+            _ => input.clone(),
+        };
+        let e = inner.encapsulate(&self.outer.header(self.source, peer, vni));
         let mut c = ctx.clone();
         c.device = Attr::Known(self.meta.device.clone());
         c.vrf = Attr::Known(self.underlay.clone());
@@ -288,6 +326,12 @@ pub struct VxlanDecap {
     pub port: Option<PortId>,
     /// What happens to the packets of a VNI that is not in `vnis`.
     pub unmatched: Unmatched,
+    /// The local router MAC of each VRF segment, or why it is not known. A
+    /// decapsulated packet of a VRF segment goes on only when its inner
+    /// destination MAC is that MAC, and another MAC drops it. A VRF with no
+    /// entry and a MAC that is not known give `Unknown`. `None` checks no
+    /// inner MAC.
+    pub router_macs: Option<BTreeMap<VrfId, Result<Mac, String>>>,
 }
 
 /// What a decapsulation does with the packets of a VNI that it does not
@@ -300,6 +344,69 @@ pub enum Unmatched {
     /// The packets go on, still encapsulated, to this function, for
     /// example a decapsulation of the VNIs of another kind.
     Next(FunctionId),
+}
+
+impl VxlanDecap {
+    /// The packets of `inner` whose destination MAC is the router MAC of
+    /// `vrf`. The other packets go to `out` as a drop or as `Unknown`.
+    /// `None` when no packet goes on.
+    fn check_router_mac(
+        &self,
+        out: &mut Vec<Branch>,
+        inner: PacketSet,
+        vrf: &VrfId,
+        macs: &BTreeMap<VrfId, Result<Mac, String>>,
+        ctx: &Context,
+        state: &FlowState,
+    ) -> Option<PacketSet> {
+        let mac = match macs.get(vrf) {
+            Some(Ok(m)) => *m,
+            Some(Err(why)) => {
+                push_nonempty(
+                    out,
+                    self.meta
+                        .unknown(inner, ReasonCode::NotCollected, why.clone(), ctx, state),
+                );
+                return None;
+            }
+            None => {
+                push_nonempty(
+                    out,
+                    self.meta.unknown(
+                        inner,
+                        ReasonCode::NotCollected,
+                        format!("router MAC of VRF {vrf} not known"),
+                        ctx,
+                        state,
+                    ),
+                );
+                return None;
+            }
+        };
+        let table = BTreeMap::from([(mac, ())]);
+        let p = inner.partition_by_dst_mac(&table);
+        push_nonempty(
+            out,
+            self.meta.drop(
+                p.unmatched,
+                ReasonCode::Denied,
+                format!("inner destination MAC not the router MAC {mac:?}"),
+                ctx,
+                state,
+            ),
+        );
+        push_nonempty(
+            out,
+            self.meta.unknown(
+                p.uncertain,
+                ReasonCode::UnknownAttribute,
+                "inner destination MAC not known",
+                ctx,
+                state,
+            ),
+        );
+        p.matched.into_iter().map(|m| m.2).next()
+    }
 }
 
 impl NetFunction for VxlanDecap {
@@ -412,14 +519,27 @@ impl NetFunction for VxlanDecap {
             c.egress_interface = Attr::Unset;
             c.next_hop = Attr::Unset;
             c.neighbour = Attr::Unset;
-            out.push(self.meta.forward(
-                part.decapsulate().done,
-                next,
-                ReasonCode::Decapsulated,
-                format!("VXLAN VNI {vni}, {segment}"),
-                c,
-                state,
-            ));
+            let inner = part.decapsulate().done;
+            let inner = match (segment, &self.router_macs) {
+                (Segment::Vrf(vrf), Some(macs)) => {
+                    match self.check_router_mac(&mut out, inner, vrf, macs, &c, state) {
+                        Some(ok) => ok,
+                        None => continue,
+                    }
+                }
+                _ => inner,
+            };
+            push_nonempty(
+                &mut out,
+                self.meta.forward(
+                    inner,
+                    next,
+                    ReasonCode::Decapsulated,
+                    format!("VXLAN VNI {vni}, {segment}"),
+                    c,
+                    state,
+                ),
+            );
         }
         let other = match &self.unmatched {
             Unmatched::Drop => self.meta.drop(
@@ -817,5 +937,158 @@ impl NetFunction for WireguardEncap {
             ),
         );
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsim_core::{DeviceId, SetArena};
+
+    use super::*;
+
+    const TENANT: &str = "RED";
+    const LOCAL: &str = "00:00:5e:00:53:71";
+    const PEER: &str = "00:00:5e:00:53:72";
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn mac(s: &str) -> Mac {
+        s.parse().unwrap()
+    }
+
+    fn meta(id: &str) -> Meta {
+        Meta {
+            id: FunctionId::new(id),
+            device: "leaf1".into(),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".into(),
+        }
+    }
+
+    fn encap(peers: &[(&str, &str)]) -> VxlanEncap {
+        VxlanEncap {
+            meta: meta("leaf1/vxlan/encap-l3"),
+            source: ip("192.0.2.1"),
+            peer: TunnelPeer::Fixed(ip("192.0.2.2")),
+            vnis: BTreeMap::from([(Segment::Vrf(VrfId::new(TENANT)), 50001)]),
+            outer: OuterFields {
+                udp_port: 4789,
+                src_port: FieldValue::Unknown,
+                dscp: FieldValue::Unknown,
+                ecn: FieldValue::Unknown,
+            },
+            underlay: VrfId::new("default"),
+            next: FunctionId::new("leaf1/vxlan/route"),
+            router_macs: Some(RouterMacs {
+                local: BTreeMap::from([(VrfId::new(TENANT), mac(LOCAL))]),
+                peers: peers.iter().map(|(a, m)| (ip(a), mac(m))).collect(),
+            }),
+        }
+    }
+
+    fn decap(rmac: Result<&str, &str>) -> VxlanDecap {
+        VxlanDecap {
+            meta: meta("leaf2/vxlan-decap"),
+            underlay: VrfId::new("default"),
+            local_ends: Some(vec![ip("192.0.2.2")]),
+            vnis: BTreeMap::from([(
+                50001,
+                (
+                    Segment::Vrf(VrfId::new(TENANT)),
+                    FunctionId::new("leaf2/in/Vlan3001"),
+                ),
+            )]),
+            plain: None,
+            port: None,
+            unmatched: Unmatched::Drop,
+            router_macs: Some(BTreeMap::from([(
+                VrfId::new(TENANT),
+                rmac.map(mac).map_err(str::to_string),
+            )])),
+        }
+    }
+
+    fn routed() -> PacketSet {
+        let mut h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_UDP);
+        h.src_mac = FieldValue::Known(mac("00:00:5e:00:53:11"));
+        h.dst_mac = FieldValue::Known(mac("00:00:5e:00:53:00"));
+        PacketSet::single(&SetArena::standalone(), &h)
+    }
+
+    fn tenant() -> Context {
+        Context {
+            device: Attr::Known(DeviceId::new("leaf1")),
+            vrf: Attr::Known(VrfId::new(TENANT)),
+            ..Context::default()
+        }
+    }
+
+    fn underlay() -> Context {
+        Context {
+            vrf: Attr::Known(VrfId::new("default")),
+            ..Context::default()
+        }
+    }
+
+    #[test]
+    fn a_routed_packet_gets_the_router_macs_and_the_peer_takes_it() {
+        let s = FlowState::default();
+        let out = encap(&[("192.0.2.2", PEER)]).apply(&routed(), &tenant(), &s);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].outcome, Outcome::Forward(_)));
+        let out = decap(Ok(PEER)).apply(&out[0].packets, &underlay(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("leaf2/in/Vlan3001"))
+        );
+        let w = out[0].packets.witness().unwrap();
+        assert_eq!(w.current.dst_mac, FieldValue::Known(mac(PEER)));
+        assert_eq!(w.current.src_mac, FieldValue::Known(mac(LOCAL)));
+    }
+
+    #[test]
+    fn a_packet_set_with_unstated_macs_gets_the_router_macs() {
+        let s = FlowState::default();
+        let spec = rsim_core::SetSpec {
+            src_ip: Some(vec!["198.51.100.0/24".parse().unwrap()]),
+            dst_ip: Some(vec!["203.0.113.12/32".parse().unwrap()]),
+            ..rsim_core::SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&SetArena::standalone(), &spec);
+        let out = encap(&[("192.0.2.2", PEER)]).apply(&input, &tenant(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let out = decap(Ok(PEER)).apply(&out[0].packets, &underlay(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(matches!(out[0].outcome, Outcome::Forward(_)), "{out:?}");
+        assert_eq!(out[0].packets.single_dst_mac(), Some(mac(PEER)));
+    }
+
+    #[test]
+    fn a_peer_with_no_router_mac_is_unknown() {
+        let out = encap(&[]).apply(&routed(), &tenant(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(
+            out[0].reason.detail,
+            "router MAC of peer 192.0.2.2 not collected"
+        );
+    }
+
+    #[test]
+    fn the_decapsulation_drops_another_mac_and_needs_the_local_router_mac() {
+        let s = FlowState::default();
+        let sent = encap(&[("192.0.2.2", PEER)]).apply(&routed(), &tenant(), &s);
+        let out = decap(Ok("00:00:5e:00:53:99")).apply(&sent[0].packets, &underlay(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Drop);
+        let why = "router MAC of the layer 3 VNI not known";
+        let out = decap(Err(why)).apply(&sent[0].packets, &underlay(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].reason.detail, why);
     }
 }

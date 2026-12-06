@@ -25,10 +25,11 @@ pub use profile::profile;
 pub use state::interface_bandwidths;
 pub use table::{dynamic_vrfs, table};
 
-/// The sections of a switch that the lowering reads. `bundle_members` is
-/// text, and each other section is JSON.
+/// The sections of a switch that the lowering reads. `bundle_members` and
+/// `spanning_tree` are text, and each other section is JSON.
 pub const SECTIONS: &[&str] = &[
     "bundle_members",
+    "spanning_tree",
     "vlans",
     "trunks",
     "interfaces",
@@ -40,6 +41,7 @@ pub const SECTIONS: &[&str] = &[
     "vpc",
     "nve_peers",
     "nve_vnis",
+    "nve_ir",
     "rib",
     "mroutes",
     "mac_table",

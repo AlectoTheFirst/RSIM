@@ -49,6 +49,9 @@ struct Opts {
     leaf1_no_vnis: bool,
     /// True if the LLDP section of leaf2 has the router r3 on Ethernet1/5.
     r3: bool,
+    /// The bytes of the ingress replication section of leaf1 in place of
+    /// the fixture, or `Some("")` for no section.
+    leaf1_ir: Option<&'static str>,
 }
 
 impl Default for Opts {
@@ -66,6 +69,7 @@ impl Default for Opts {
             leaf2_mac_section: None,
             leaf1_no_vnis: false,
             r3: false,
+            leaf1_ir: None,
         }
     }
 }
@@ -269,6 +273,20 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
                 r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{{"if-name":"nve1","peer-ip":"192.0.2.{peer}","peer-state":"{p}"}}]}}}}"#
             ),
         );
+    }
+    match (n, o.leaf1_ir) {
+        (1, Some("")) => {}
+        (1, Some(raw)) => {
+            m.insert("nve_ir".into(), raw.into());
+        }
+        _ => {
+            m.insert(
+                "nve_ir".into(),
+                format!(
+                    r#"{{"TABLE_nve_vni_ingress_replication":{{"ROW_nve_vni_ingress_replication":[{{"if-name":"nve1","vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}","source":"BGP-IMET","up-time":"P1D"}}]}}}}]}}}}"#
+                ),
+            );
+        }
     }
     if let (2, Some(raw)) = (n, o.leaf2_vnis) {
         m.insert("nve_vnis".into(), raw.into());
@@ -506,25 +524,39 @@ fn a_tunnel_end_with_an_option_that_is_not_lowered_is_unknown() {
     );
 }
 
-#[test]
-fn with_no_peer_section_the_flood_into_the_tunnel_is_unknown() {
+/// The flood copies of leaf1 into the tunnel for a frame to a MAC that it
+/// does not know, with their verdicts.
+fn tunnel_copies(o: Opts) -> Vec<(VerdictKind, Vec<String>)> {
     let o = Opts {
-        peers: None,
         leaf1_knows_host2: false,
-        ..Opts::default()
+        ..o
     };
     let t = estate(&o).builder.build().expect("the twin builds");
     let a = run(&t, "198.51.100.11", "198.51.100.12");
-    let branches = show(&a);
+    show(&a)
+        .into_iter()
+        .filter(|(_, s)| has(s, "flood copy to port nve1"))
+        .collect()
+}
+
+#[test]
+fn with_no_ingress_replication_section_the_flood_into_the_tunnel_is_unknown() {
+    let copies = tunnel_copies(Opts {
+        leaf1_ir: Some(""),
+        ..Opts::default()
+    });
+    assert_eq!(copies.len(), 1, "{copies:#?}");
+    assert_eq!(copies[0].0, VerdictKind::Unknown, "{copies:#?}");
     assert!(
-        branches
-            .iter()
-            .any(|(v, s)| *v == VerdictKind::Unknown && has(s, "no NVE peer section")),
-        "{branches:#?}"
+        has(
+            &copies[0].1,
+            "ingress replication peer list for VNI 10010 not collected"
+        ),
+        "{copies:#?}"
     );
     // A known MAC still crosses the tunnel.
     let o = Opts {
-        peers: None,
+        leaf1_ir: Some(""),
         ..Opts::default()
     };
     let t = estate(&o).builder.build().expect("the twin builds");
@@ -570,22 +602,83 @@ fn a_vni_that_is_down_has_no_tunnel() {
 }
 
 #[test]
-fn a_peer_with_a_state_that_is_not_read_makes_the_flood_unknown() {
-    let o = Opts {
-        peers: Some("Init"),
-        leaf1_knows_host2: false,
+fn a_peer_section_that_is_not_read_makes_the_flood_unknown() {
+    for (peers, raw, why) in [
+        (None, None, "no NVE peer section"),
+        (Some("Init"), None, "state of NVE peer 192.0.2.2 not known"),
+        (
+            Some("Up"),
+            Some(r#"{"TABLE_peers":{"ROW_peers":[]}}"#),
+            "no TABLE_nve_peers",
+        ),
+        (
+            Some("Up"),
+            Some(
+                r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#,
+            ),
+            "ingress replication peer 192.0.2.2 of VNI 10010 not in the NVE peers",
+        ),
+    ] {
+        let copies = tunnel_copies(Opts {
+            peers,
+            leaf1_peers: raw,
+            ..Opts::default()
+        });
+        assert_eq!(copies.len(), 1, "{why}: {copies:#?}");
+        assert_eq!(copies[0].0, VerdictKind::Unknown, "{why}: {copies:#?}");
+        assert!(has(&copies[0].1, why), "{why}: {copies:#?}");
+    }
+}
+
+#[test]
+fn an_ingress_replication_peer_that_is_down_gets_no_copy() {
+    let copies = tunnel_copies(Opts {
+        peers: Some("Down"),
         ..Opts::default()
-    };
-    let t = estate(&o).builder.build().expect("the twin builds");
-    let a = run(&t, "198.51.100.11", "198.51.100.12");
-    let branches = show(&a);
+    });
+    assert!(copies.is_empty(), "{copies:#?}");
+}
+
+#[test]
+fn the_flood_goes_only_to_the_ingress_replication_peers_of_its_vni() {
+    let copies = tunnel_copies(Opts {
+        leaf1_peers: Some(
+            r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.2","peer-state":"Up"},{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#,
+        ),
+        ..Opts::default()
+    });
+    assert_eq!(copies.len(), 1, "{copies:#?}");
+    assert_eq!(copies[0].0, VerdictKind::Deliver, "{copies:#?}");
     assert!(
-        branches
-            .iter()
-            .any(|(v, s)| *v == VerdictKind::Unknown
-                && has(s, "state of NVE peer 192.0.2.2 not known")),
-        "{branches:#?}"
+        has(&copies[0].1, "flood copy to port nve1(192.0.2.2)"),
+        "{copies:#?}"
     );
+}
+
+#[test]
+fn a_vni_with_no_ingress_replication_row_or_no_peer_table_makes_the_flood_unknown() {
+    for (raw, why) in [
+        (
+            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10020","TABLE_peer":{"ROW_peer":[{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            "ingress replication peer list for VNI 10010 not collected",
+        ),
+        (
+            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10010"}]}}"#,
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_peer is missing in the section nve_ir",
+        ),
+        (
+            r#"{"TABLE_vni":{"ROW_vni":[]}}"#,
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingress_replication is missing in the section nve_ir",
+        ),
+    ] {
+        let copies = tunnel_copies(Opts {
+            leaf1_ir: Some(raw),
+            ..Opts::default()
+        });
+        assert_eq!(copies.len(), 1, "{copies:#?}");
+        assert_eq!(copies[0].0, VerdictKind::Unknown, "{copies:#?}");
+        assert!(has(&copies[0].1, why), "{why}: {copies:#?}");
+    }
 }
 
 #[test]
@@ -632,24 +725,6 @@ fn an_empty_vni_section_is_an_empty_table() {
             .any(|n| n.contains("VNI 10010: not in the collected VNIs")),
         "{:?}",
         e.notes["leaf2"]
-    );
-}
-
-#[test]
-fn a_peer_section_with_no_peer_table_makes_the_flood_unknown() {
-    let o = Opts {
-        leaf1_knows_host2: false,
-        leaf1_peers: Some(r#"{"TABLE_peers":{"ROW_peers":[]}}"#),
-        ..Opts::default()
-    };
-    let t = estate(&o).builder.build().expect("the twin builds");
-    let a = run(&t, "198.51.100.11", "198.51.100.12");
-    let branches = show(&a);
-    assert!(
-        branches
-            .iter()
-            .any(|(v, s)| *v == VerdictKind::Unknown && has(s, "no TABLE_nve_peers")),
-        "{branches:#?}"
     );
 }
 

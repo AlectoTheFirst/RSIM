@@ -1,6 +1,7 @@
-//! The collected JSON sections of an NX-OS switch that the lowering reads:
-//! the state of the interfaces, the HSRP and VRRP groups, and the ports with
-//! an LLDP or a CDP neighbour. Each ROW_x of a section is a list.
+//! The collected sections of an NX-OS switch that the lowering reads: the
+//! state of the interfaces, the HSRP and VRRP groups, the ports with an LLDP
+//! or a CDP neighbour, the VLANs, the tunnel end and the spanning tree. Each
+//! ROW_x of a JSON section is a list. The section `spanning_tree` is text.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,6 +53,9 @@ pub struct NvePeer {
     pub address: std::net::IpAddr,
     /// `None` if the state word is not `Up` or `Down`.
     pub up: Option<bool>,
+    /// The router MAC of the peer, from the key `router-mac`. `None` for a
+    /// row with no MAC, such as `n/a`.
+    pub router_mac: Option<Mac>,
     pub span: SourceSpan,
 }
 
@@ -62,6 +66,41 @@ pub struct NveVni {
     /// `None` if the state word is not `Up` or `Down`.
     pub up: Option<bool>,
     pub span: SourceSpan,
+}
+
+/// The ingress replication peers of each VNI of
+/// `show nve vni ingress-replication`, each with the span of the row of its
+/// VNI, or why the peers of the VNI are not read.
+pub type IrPeers = BTreeMap<u32, Result<Vec<(std::net::IpAddr, SourceSpan)>, String>>;
+
+/// Reads the section `nve_ir`. The keys `TABLE_nve_vni_ingress_replication`,
+/// `vni`, `TABLE_peer` and `repl-ip` are not confirmed on a device. A
+/// missing key is an error, never an empty list.
+fn nve_ir(bytes: &[u8], file: &str) -> Result<IrPeers, String> {
+    let v: Value =
+        serde_json::from_slice(bytes).map_err(|_| "the section nve_ir is not JSON".to_string())?;
+    let mut out = IrPeers::new();
+    for (i, r) in table_rows(&v, "nve_vni_ingress_replication", "nve_ir")?
+        .iter()
+        .enumerate()
+    {
+        let vni = text(r, "vni")
+            .and_then(|x| x.parse::<u32>().ok())
+            .ok_or_else(|| format!("row {} of the section nve_ir has no VNI", i + 1))?;
+        let span = SourceSpan::row(file, u32::try_from(i + 1).unwrap_or(u32::MAX));
+        let peers = table_rows(r, "peer", "nve_ir").and_then(|ps| {
+            ps.iter()
+                .map(|p| {
+                    text(p, "repl-ip")
+                        .and_then(|a| a.parse().ok())
+                        .map(|a| (a, span.clone()))
+                        .ok_or_else(|| format!("a peer of VNI {vni} has no address"))
+                })
+                .collect()
+        });
+        out.insert(vni, peers);
+    }
+    Ok(out)
 }
 
 /// A multicast route of `show ip mroute`.
@@ -99,14 +138,20 @@ pub struct State {
     /// snapshot.
     pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
     /// The VLAN state of the section `vlans`, with the allowed lists of the
-    /// section `trunks`, if the section `vlans` is in the snapshot.
-    pub vlan_ports: Option<VlanPorts>,
+    /// section `trunks`, if the section `vlans` is in the snapshot. An error
+    /// is the reason why the section `vlans` is not read.
+    pub vlan_ports: Option<Result<VlanPorts, String>>,
     /// The peer tunnel ends, if the section was collected. An error names a
     /// row that is not read.
     pub nve_peers: Option<Result<Vec<NvePeer>, String>>,
     /// The VNIs of the NVE interface, if the section was collected. An error
     /// names a row that is not read.
     pub nve_vnis: Option<Result<Vec<NveVni>, String>>,
+    /// The ingress replication peers of each VNI of the section `nve_ir`,
+    /// if the section was collected. An error of the section is the reason
+    /// why no VNI is read, and an error of a VNI the reason why its peers
+    /// are not read.
+    pub nve_ir: Option<Result<IrPeers, String>>,
     /// The multicast routes, if the section was collected. An error names a
     /// row that is not read.
     pub mroutes: Option<Result<Vec<MrouteRow>, String>>,
@@ -124,6 +169,9 @@ pub struct State {
     /// VLAN; a port with no row in a VLAN gives `Unknown`, except an edge
     /// port.
     pub stp: Option<StpPorts>,
+    /// Why the section `spanning_tree` is not read, if it is in the
+    /// snapshot and not read.
+    pub stp_unread: Option<String>,
 }
 
 /// The spanning tree state of each port, by the port and the VLAN: whether
@@ -204,20 +252,49 @@ pub struct VlanPorts {
     /// `show interface trunk | json` with only the VLANs of the section
     /// `vlans`.
     pub ports: BTreeMap<String, BTreeSet<u16>>,
-    /// True when the section `trunks` is in the snapshot.
-    pub trunks: bool,
+    /// `None` when the section `trunks` is not in the snapshot, and an
+    /// error when it is not read. `ports` holds the allowed lists only when
+    /// the section is read.
+    pub trunks: Option<Result<(), String>>,
 }
 
-/// Reads the sections `vlans` and `trunks`. The port list of a VLAN is in
-/// `vlanshowplist-ifidx`, else `vlanshowplist`, with ranges on the last
-/// number, and the allowed list of a trunk is in `ROW_allowed_vlans`.
-fn vlan_ports(vlans: &Value, trunks: Option<&Value>, names: &Names) -> VlanPorts {
+/// The rows of `TABLE_<t>/ROW_<t>` at the top of a section whose JSON keys
+/// are not confirmed on a device. A missing key is an error, also in `{}`.
+fn table_rows<'a>(v: &'a Value, t: &str, section: &str) -> Result<&'a [Value], String> {
+    let table = format!("TABLE_{t}");
+    let row = format!("ROW_{t}");
+    let missing = |key: &str| {
+        format!("the expected JSON table key {key} is missing in the section {section}")
+    };
+    let rows = v.get(&table).ok_or_else(|| missing(&table))?;
+    rows.get(&row)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| missing(&row))
+}
+
+/// Reads the sections `vlans` and `trunks` from their bytes. The port list
+/// of a VLAN is in `vlanshowplist-ifidx`, else `vlanshowplist`, with ranges
+/// on the last number, and the allowed list of a trunk is in
+/// `ROW_allowed_vlans`.
+fn vlan_ports(vlans: &[u8], trunks: Option<&[u8]>, names: &Names) -> Result<VlanPorts, String> {
+    let parse = |b: &[u8], section: &str| {
+        serde_json::from_slice::<Value>(b).map_err(|_| format!("the section {section} is not JSON"))
+    };
+    let vlans = parse(vlans, "vlans")?;
+    let vlan_rows = table_rows(&vlans, "vlanbrief", "vlans")?;
+    let trunks: Option<Result<Vec<Value>, String>> = trunks.map(|b| {
+        let t = parse(b, "trunks")?;
+        table_rows(&t, "allowed_vlans", "trunks").map(<[Value]>::to_vec)
+    });
     let mut out = VlanPorts {
-        trunks: trunks.is_some(),
+        trunks: trunks
+            .as_ref()
+            .map(|t| t.as_ref().map(|_| ()).map_err(Clone::clone)),
         ..VlanPorts::default()
     };
     let mut existing = BTreeSet::new();
-    for r in rows(vlans, "vlanbrief") {
+    for r in vlan_rows {
         let Some(vid) = text(r, "vlanshowbr-vlanid").and_then(|t| t.parse::<u16>().ok()) else {
             continue;
         };
@@ -230,7 +307,7 @@ fn vlan_ports(vlans: &Value, trunks: Option<&Value>, names: &Names) -> VlanPorts
             out.ports.entry(names.resolve(&p)).or_default().insert(vid);
         }
     }
-    for r in trunks.map_or(&[][..], |t| rows(t, "allowed_vlans")) {
+    for r in trunks.iter().flat_map(|t| t.iter().flatten()) {
         let Some(port) = text(r, "interface") else {
             continue;
         };
@@ -241,7 +318,7 @@ fn vlan_ports(vlans: &Value, trunks: Option<&Value>, names: &Names) -> VlanPorts
             .or_default()
             .extend(allowed);
     }
-    out
+    Ok(out)
 }
 
 /// `Ethernet1/1,Ethernet1/3-4` as one name for each port. A range whose low
@@ -311,6 +388,40 @@ fn up(s: Option<&str>) -> Option<bool> {
     }
 }
 
+/// The state of each port in the tree of each VLAN of the text section
+/// `spanning_tree`. A tree of another form, such as an MST instance, and a
+/// row with no VLAN make the section not read.
+fn stp(bytes: &[u8], file: &str, names: &Names) -> Result<StpPorts, String> {
+    use super::profile::{PLATFORM, STP_FORWARDING, STP_MST_HEADER, STP_NOT_FORWARDING};
+    let text = String::from_utf8_lossy(bytes);
+    if let Some(line) = text
+        .lines()
+        .find(|l| l.trim_start().starts_with(STP_MST_HEADER))
+    {
+        return Err(format!("tree {:?} not a VLAN tree", line.trim()));
+    }
+    let p = crate::iosxr::state::parse_on(PLATFORM, "show spanning-tree", bytes, file, |_| false)?;
+    let mut out = StpPorts::new();
+    for (r, span) in p.records() {
+        let Ok(vlan) = p.text(r, "VLAN_ID").parse::<u16>() else {
+            return Err(format!("row at line {} with no VLAN", span.first_line));
+        };
+        let word = p.text(r, "STATUS").to_ascii_lowercase();
+        let forwards = if STP_FORWARDING.contains(&word.as_str()) {
+            Some(true)
+        } else if STP_NOT_FORWARDING.contains(&word.as_str()) {
+            Some(false)
+        } else {
+            None
+        };
+        out.insert(
+            (names.resolve(p.text(r, "INTERFACE")), vlan),
+            (forwards, span),
+        );
+    }
+    Ok(out)
+}
+
 /// The bandwidth in kbit/s of each interface of the section `interfaces`,
 /// from the key `eth_bw` or `svi_bw` of `show interface`.
 pub fn interface_bandwidths(
@@ -336,7 +447,8 @@ pub fn interface_bandwidths(
 }
 
 /// Reads the sections. `sections` maps a section name to its bytes and its
-/// file name. A section that is not JSON reads as absent.
+/// file name. A section that is not JSON reads as absent, except the
+/// sections `vlans` and `trunks`, which then give an error.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
     let mut st = State {
         bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
@@ -346,9 +458,15 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         let (b, f) = sections.get(n)?;
         Some((serde_json::from_slice(b).ok()?, f.as_str()))
     };
-    if let Some((v, _)) = json("vlans") {
-        let trunks = json("trunks").map(|(t, _)| t);
-        st.vlan_ports = Some(vlan_ports(&v, trunks.as_ref(), names));
+    if let Some((bytes, file)) = sections.get("spanning_tree") {
+        match stp(bytes, file, names) {
+            Ok(m) => st.stp = Some(m),
+            Err(why) => st.stp_unread = Some(why),
+        }
+    }
+    if let Some((v, _)) = sections.get("vlans") {
+        let trunks = sections.get("trunks").map(|(t, _)| t.as_slice());
+        st.vlan_ports = Some(vlan_ports(v, trunks, names));
     }
     let line =
         |file: &str, i: usize| SourceSpan::row(file, u32::try_from(i + 1).unwrap_or(u32::MAX));
@@ -487,6 +605,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                             || format!("row {} of the NVE peers has no peer address", i + 1),
                         )?,
                         up: up(text(r, "peer-state")),
+                        router_mac: text(r, "router-mac").and_then(mac),
                         span: line(file, i),
                     })
                 })
@@ -510,6 +629,9 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
                 .collect()
         });
         st.nve_vnis = Some(vnis);
+    }
+    if let Some((bytes, file)) = sections.get("nve_ir") {
+        st.nve_ir = Some(nve_ir(bytes, file));
     }
     // The keys of the multicast route section are not confirmed on a
     // device. The source and the group come from `source-addr` and
@@ -622,9 +744,14 @@ mod tests {
             {"interface": "port-channel10", "allowedvlans": "1-25,40"},
             {"interface": "Ethernet1/2", "allowedvlans": "all"},
         ]}});
-        let vp = vlan_ports(&vlans, Some(&trunks), &Names::default());
+        let vp = vlan_ports(
+            &serde_json::to_vec(&vlans).unwrap(),
+            Some(&serde_json::to_vec(&trunks).unwrap()),
+            &Names::default(),
+        )
+        .unwrap();
         assert_eq!(vp.active, BTreeSet::from([10, 30]));
-        assert!(vp.trunks);
+        assert_eq!(vp.trunks, Some(Ok(())));
         let of = |p: &str| vp.ports[p].iter().copied().collect::<Vec<_>>();
         assert_eq!(of("Ethernet1/1"), [10]);
         assert_eq!(of("Ethernet1/3"), [10]);
@@ -634,6 +761,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_vlans_section_with_no_table_key_or_no_json_is_an_error() {
+        let names = Names::default();
+        let missing = "the expected JSON table key TABLE_vlanbrief is missing in the section vlans";
+        assert_eq!(
+            vlan_ports(br#"{"TABLE_vlan": {}}"#, None, &names),
+            Err(missing.to_string())
+        );
+        assert_eq!(vlan_ports(b"{}", None, &names), Err(missing.to_string()));
+        assert_eq!(
+            vlan_ports(b"% Invalid command", None, &names),
+            Err("the section vlans is not JSON".to_string())
+        );
+        let vlans = br#"{"TABLE_vlanbrief": {"ROW_vlanbrief": []}}"#;
+        let vp = vlan_ports(vlans, Some(b"{}"), &names).unwrap();
+        assert_eq!(
+            vp.trunks,
+            Some(Err(
+                "the expected JSON table key TABLE_allowed_vlans is missing in the section trunks"
+                    .to_string()
+            ))
+        );
+    }
 
     #[test]
     fn the_collector_fixture_gives_the_admin_state() {

@@ -401,14 +401,15 @@ impl L<'_> {
                             Plan::Unknown(format!("{line} not lowered"), i.lines)
                         }
                         (None, None, None)
-                            if let Some(why) = st.vlan_ports.as_ref().and_then(|vp| {
-                                vlan_state_differs(
+                            if let Some(why) = st.vlan_ports.as_ref().and_then(|vp| match vp {
+                                Ok(vp) => vlan_state_differs(
                                     vp,
                                     &i.name,
                                     mode == PortMode::Trunk,
                                     &used,
                                     &vlans,
-                                )
+                                ),
+                                Err(why) => Some(why.clone()),
                             }) =>
                         {
                             Plan::Unknown(why, i.lines)
@@ -724,13 +725,15 @@ impl L<'_> {
                         .collect();
                     let stp_id = self.id(&format!("port/{name}/stp"));
                     if !unsure.is_empty() {
-                        let why = if st.stp.is_some() {
-                            format!(
+                        let why = match (&st.stp, &st.stp_unread) {
+                            (Some(_), _) => format!(
                                 "{name}: spanning tree state not known in VLAN {}",
                                 unsure.join(", ")
-                            )
-                        } else {
-                            format!("{name}: spanning tree state not collected")
+                            ),
+                            (None, Some(e)) => {
+                                format!("{name}: spanning tree state not read: {e}")
+                            }
+                            (None, None) => format!("{name}: spanning tree state not collected"),
                         };
                         let s = self.sink(&format!("port/{name}/stp"), why, span);
                         self.add(s);
@@ -1338,7 +1341,8 @@ impl L<'_> {
 /// The reason when the collected VLAN state of the port `port` differs from
 /// the VLANs `used` of its config: a VLAN of the config `vlans` that is not
 /// active, or other active VLANs on the port. A trunk is compared only when
-/// the section `trunks` is in the snapshot.
+/// the section `trunks` is in the snapshot, and a section `trunks` that is
+/// not read gives its reason for a trunk.
 fn vlan_state_differs(
     vp: &super::state::VlanPorts,
     port: &str,
@@ -1352,8 +1356,12 @@ fn vlan_state_differs(
     {
         return Some(format!("VLAN {v} not active in the section vlans"));
     }
-    if trunk && !vp.trunks {
-        return None;
+    if trunk {
+        match &vp.trunks {
+            None => return None,
+            Some(Err(why)) => return Some(why.clone()),
+            Some(Ok(())) => {}
+        }
     }
     let config: BTreeSet<u16> = used
         .iter()
