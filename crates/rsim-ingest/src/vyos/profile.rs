@@ -31,6 +31,14 @@ pub const DEVICE_GATE: &[&str] = &[
     "high-availability/virtual-server",
 ];
 
+/// True: the policy route runs before the destination NAT on the
+/// prerouting hook. The `vyos-1x` templates of VyOS 1.4 and 1.5 put the
+/// chain `VYOS_PBR_PREROUTING` of the table `vyos_mangle` at the priority
+/// -150 (`data/templates/firewall/nftables-policy.j2`), and the chain
+/// `PREROUTING` of the table `vyos_nat` at the priority -100
+/// (`data/templates/firewall/nftables-nat.j2`).
+pub const PBR_BEFORE_DNAT: bool = true;
+
 /// The UDP ports of the packets that a gate path of a relay changes, by
 /// path. The DHCP relay takes the DHCP ports of RFC 2131 section 4.1, and
 /// the DHCPv6 relay the ports of RFC 8415 section 7.2. The broadcast relay

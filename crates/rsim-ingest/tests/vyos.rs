@@ -472,6 +472,42 @@ mod twin {
     }
 
     #[test]
+    fn the_policy_route_reads_the_destination_before_the_destination_nat() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["nat", "destination", "rule", "10"],
+                serde_json::json!({
+                    "protocol": "tcp",
+                    "destination": {"address": "203.0.113.99", "port": "443"},
+                    "translation": {"address": "192.0.2.50"}
+                }),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (path, _) = first(&a);
+        let at = |f: &str| {
+            path.iter()
+                .position(|p| p == f)
+                .unwrap_or_else(|| panic!("{f} not in {path:?}"))
+        };
+        assert!(at("r1/session-lookup") < at("r1/pbr"));
+        assert!(at("r1/pbr") < at("r1/dnat/route-table-100"));
+        assert!(at("r1/dnat/route-table-100") < at("r1/route-table-100"));
+        let b = &a.branches()[0];
+        let dnat = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "r1/dnat/route-table-100")
+            .unwrap();
+        assert_eq!(
+            dnat.output.witness().unwrap().current.dst_ip,
+            FieldValue::Known(ip("192.0.2.50"))
+        );
+    }
+
+    #[test]
     fn a_peer_with_no_endpoint_is_unknown() {
         let (t, _) = build();
         let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "198.51.100.70", 443)));
