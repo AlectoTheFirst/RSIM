@@ -110,6 +110,8 @@ pub struct EdgeInterface {
     pub kind: Option<String>,
     pub mac: Option<Mac>,
     pub status: Option<String>,
+    /// `operationStatus`, for example `UP` or `DOWN`.
+    pub operation_status: Option<String>,
 }
 
 /// A Network Edge device.
@@ -427,6 +429,7 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
                     kind: i.text("type"),
                     mac: i.str("macAddress").and_then(|m| m.trim().parse().ok()),
                     status: i.text("status"),
+                    operation_status: i.text("operationStatus"),
                 })
             })
             .collect();

@@ -11,13 +11,16 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 /// - The link protocols `UNTAGGED` and `NULL` are port-based.
 /// - A `VD` end with no link protocol carries untagged frames on its
 ///   Network Edge interface.
+/// - A Network Edge interface forwards with the status `ASSIGNED` and the
+///   operational status `UP`.
 /// - The handled state of a device link group is `PROVISIONED`.
 /// - A device link group of more than 2 members sends a frame to the member
 ///   with its destination MAC and floods a broadcast frame.
 ///
 /// The values come from HST `reasoner/_constants.py`, the HST fixtures in
-/// `tests/test_equinix_network_edge.py` and the decisions of the owner. No
-/// capture of an account confirms them.
+/// `tests/test_equinix_network_edge.py`, the Equinix Network Edge REST API,
+/// the Equinix Terraform provider and the decisions of the owner. No capture
+/// of an account confirms them.
 pub fn profile() -> VendorProfile {
     VendorProfile {
         name: "equinix".to_string(),
@@ -53,15 +56,26 @@ pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 /// account confirms it.
 pub const DEVICE_STATUS: &str = "PROVISIONED";
 
-/// The status of a Network Edge interface that forwards. HST
-/// `tests/test_equinix_network_edge.py` gives `ASSIGNED` to the interface of
-/// a circuit and `AVAILABLE` to an interface with no circuit. An interface
-/// with another status or with no status is `Unknown`.
+/// The allocation status of a Network Edge interface that forwards:
+/// `interfaces[].status` of `GET /ne/v1/devices/{uuid}/interfaces` in the
+/// Equinix Network Edge REST API and in the Equinix Terraform provider.
+/// `AVAILABLE` is a free interface, `RESERVED` is an interface that the
+/// platform reserves, and `ASSIGNED` is an interface of a Fabric connection
+/// or of a device link group. An interface with another status or with no
+/// status is `Unknown`.
 pub const INTERFACE_STATUS: &str = "ASSIGNED";
 
-/// The status of a member of a device link group that forwards. HST
-/// `tests/test_equinix_network_edge.py` gives the value. A member with
-/// another status or with no status is `Unknown`.
+/// The operational status of a Network Edge interface that forwards:
+/// `interfaces[].operationStatus` of `GET /ne/v1/devices/{uuid}/interfaces`
+/// in the Equinix Network Edge REST API and in the Equinix Terraform
+/// provider, `UP` or `DOWN`. An interface with another operational status or
+/// with no operational status is `Unknown`.
+pub const INTERFACE_OPERATION_STATUS: &str = "UP";
+
+/// The provisioning status of a member of a device link group that forwards:
+/// `linkDevices[].status` of `GET /ne/v1/links` in the Equinix Network Edge
+/// REST API and in the Equinix Terraform provider. A member with another
+/// status or with no status is `Unknown`.
 pub const MEMBER_STATUS: &str = "PROVISIONED";
 
 /// The operational status of a Fabric port and of a connection that
