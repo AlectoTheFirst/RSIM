@@ -458,7 +458,8 @@ pub struct OspfProfile {
     pub rfc1583_compatible: bool,
     /// The default `auto-cost reference-bandwidth`. FRR: 100000, from
     /// `OSPF_DEFAULT_REF_BANDWIDTH` in `lib/libospf.h`, which
-    /// `ospf_vty.c` stores in Mbit/s.
+    /// `ospf_vty.c` stores in Mbit/s. The FRR user manual gives 100, and
+    /// the code of `lib/libospf.h` gives 100000.
     pub reference_bandwidth_mbps: u32,
     /// True if the interface cost rounds the quotient, false if it
     /// truncates it.
@@ -466,15 +467,21 @@ pub struct OspfProfile {
     /// The rule of the forwarding address of an AS-external LSA of a
     /// redistributed route with a gateway.
     pub forwarding_address: ForwardingRule,
-    /// True if a receiver routes an external route through the forwarding
-    /// address of its LSA (RFC 2328 16.4). IOS-XR: false, from "Compare
-    /// OSPF Forwarding Address Behaviour on IOS and IOS-XR" (document
-    /// 213533).
-    pub resolves_forwarding_address: bool,
+    /// True if a receiver ignores an external LSA whose forwarding address
+    /// is in no intra-area and no inter-area route (RFC 2328 16.4 step 3).
+    /// IOS-XR: false. It installs the route of such an LSA through the AS
+    /// boundary router when another route of its RIB reaches the address,
+    /// from "Compare OSPF Forwarding Address Behaviour on IOS and IOS-XR"
+    /// (document 213533). Both IOS-XR and the other platforms route
+    /// through a forwarding address in an intra-area or inter-area route.
+    pub ignores_unresolved_forwarding_address: bool,
     /// The bandwidth of an interface whose kernel speed is not known. FRR:
     /// 10000 Mbit/s, from `OSPF_DEFAULT_BANDWIDTH` in `lib/libospf.h` and
-    /// `ospf_if_get_output_cost` in `ospfd/ospf_interface.c`. `None`: the
-    /// cost of the interface is not known.
+    /// `ospf_if_get_output_cost` in `ospfd/ospf_interface.c`. `zebra` reads
+    /// the kernel speed of a physical Ethernet interface, and each interface
+    /// with the speed 0 or no speed, such as an SVI, a bridge, a dummy, a
+    /// tunnel or a virtual NIC, takes this value. `None`: the cost of the
+    /// interface is not known.
     pub unknown_speed_kbps: Option<u64>,
 }
 
@@ -491,9 +498,11 @@ pub enum ForwardingRule {
     /// The gateway is in the subnet of an up OSPF interface. FRR
     /// `ospfd/ospf_lsa.c`, `ospf_external_lsa_nexthop_get`.
     AnyInterface,
-    /// No source. A gateway in the subnet of an up OSPF interface gives a
-    /// forwarding address that is not known.
-    NotKnown,
+    /// The forwarding address is 0.0.0.0. NX-OS sets a forwarding address
+    /// only with `set forwarding-address` in the route map of the
+    /// redistribution or of the default route (Cisco Nexus 9000 Series NX-OS
+    /// Unicast Routing Configuration Guide and Command Reference).
+    Zero,
 }
 
 impl OspfProfile {
@@ -503,7 +512,7 @@ impl OspfProfile {
             match platform {
                 Platform::Iosxe => (true, 100, false, ForwardingRule::BroadcastNotPassive),
                 Platform::Iosxr => (false, 100, false, ForwardingRule::BroadcastNotPassive),
-                Platform::Nxos => (false, 40_000, false, ForwardingRule::NotKnown),
+                Platform::Nxos => (false, 40_000, false, ForwardingRule::Zero),
                 Platform::FrrTraditional | Platform::FrrDatacenter => {
                     (false, 100_000, true, ForwardingRule::AnyInterface)
                 }
@@ -514,7 +523,7 @@ impl OspfProfile {
             reference_bandwidth_mbps,
             cost_rounds,
             forwarding_address,
-            resolves_forwarding_address: platform != Platform::Iosxr,
+            ignores_unresolved_forwarding_address: platform != Platform::Iosxr,
             unknown_speed_kbps: match platform {
                 Platform::FrrTraditional | Platform::FrrDatacenter => Some(10_000_000),
                 _ => None,
@@ -528,7 +537,10 @@ impl OspfProfile {
     /// Configuration Guide, Catalyst 9500, 17.10) and 16 for OSPFv3
     /// (Catalyst 9400, 17.13). NX-OS: 8 (Nexus 9000 Unicast Routing
     /// Configuration Guide 10.5). IOS-XR: 8, the lowest default of the
-    /// platforms (ASR 9000 7.10: 8, NCS 5500: 32, NCS 6000 7.2: 64). FRR:
+    /// platforms (ASR 9000 7.10: 8, NCS 5500 and CRS: 32, NCS 6000 7.2 and
+    /// the newer ASR 9000 releases: 64). A route with more than 8 equal-cost
+    /// paths on IOS-XR with no `maximum-paths` line has the assumption of a
+    /// selection. FRR:
     /// 16, the build default of `--enable-multipath` (FRR documentation
     /// "Installation").
     pub fn max_paths(&self, version: Version) -> u32 {
@@ -543,9 +555,12 @@ impl OspfProfile {
     /// The cost of a loopback with the configured cost `configured` and
     /// the cost `collected` of the collected database.
     ///
-    /// - FRR: the configured cost, else 0 (`ospfd/ospf_interface.c`
-    ///   `ospf_if_get_output_cost` and `ospf6d/ospf6_interface.c`
-    ///   `ospf6_interface_get_cost`).
+    /// - FRR OSPFv2: the collected cost, else 0. `ospfd` advertises the
+    ///   stub link of a loopback with the cost 0 and ignores `ip ospf cost`
+    ///   (FRR issue 2922).
+    /// - FRR OSPFv3: the collected cost, else the configured cost, else 0.
+    ///   `ospf6d` takes `ipv6 ospf6 cost` from FRR 9.1 (FRR pull request
+    ///   14787), and the releases before it take 0.
     /// - IOS-XE, IOS-XR and NX-OS: the configured cost, else the collected
     ///   cost, else 1 for OSPFv2 (the loopback cost of the Cisco platforms,
     ///   an owner decision) and 0 for OSPFv3 (RFC 5340 section 4.4.3.9).
@@ -556,7 +571,12 @@ impl OspfProfile {
         collected: Option<u32>,
     ) -> u32 {
         match (self.platform, version) {
-            (Platform::FrrTraditional | Platform::FrrDatacenter, _) => configured.unwrap_or(0),
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => {
+                collected.unwrap_or(0)
+            }
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V3) => {
+                collected.or(configured).unwrap_or(0)
+            }
             (_, Version::V2) => configured.or(collected).unwrap_or(1),
             (_, Version::V3) => configured.or(collected).unwrap_or(0),
         }
@@ -573,12 +593,13 @@ impl OspfProfile {
     /// - FRR: 1 with `always`, else 10 (`ospfd/ospf_lsa.h`
     ///   `DEFAULT_DEFAULT_ALWAYS_METRIC` and
     ///   `DEFAULT_DEFAULT_ORIGINATE_METRIC`).
-    /// - NX-OS: no document states it.
+    /// - NX-OS: 1 with the type 2 (Cisco Nexus 9000 Series NX-OS Unicast
+    ///   Routing Configuration Guide and Command Reference). A route map of
+    ///   the statement can set another metric.
     pub fn default_originate_metric(&self, always: bool) -> Option<u32> {
         match self.platform {
-            Platform::Iosxe | Platform::Iosxr => Some(1),
+            Platform::Iosxe | Platform::Iosxr | Platform::Nxos => Some(1),
             Platform::FrrTraditional | Platform::FrrDatacenter => Some(if always { 1 } else { 10 }),
-            Platform::Nxos => None,
         }
     }
 

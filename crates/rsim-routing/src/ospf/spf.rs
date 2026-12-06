@@ -1233,7 +1233,10 @@ impl Resolver {
 /// step 3 with RFC 3101 2.5), or `None` when the LSA is not usable. An ASBR
 /// whose router LSA the database holds and that the calculation does not
 /// reach makes the LSA not usable. A gap of `prefix_gaps` with a prefix that
-/// can give the route of the forwarding address also reaches `prefix`.
+/// can give the route of the forwarding address also reaches `prefix`. On
+/// a platform with `ignores_unresolved_forwarding_address` false, a
+/// forwarding address in no intra-area and no inter-area route is a gap of
+/// `prefix`.
 #[allow(clippy::too_many_arguments)]
 fn external_path(
     cx: &Cx<'_>,
@@ -1313,7 +1316,21 @@ fn external_path(
             }
         }
     }
-    let (net, entry) = found?;
+    let Some((net, entry)) = found else {
+        if !cx.profile.ignores_unresolved_forwarding_address {
+            out.gap(
+                db.version,
+                lsa.lsa_type,
+                lsa.lsid,
+                lsa.area,
+                &format!(
+                    "the forwarding address {fa} is in no intra-area and no inter-area route, and the platform routes through the AS boundary router when another route reaches the address"
+                ),
+                Reach::Prefixes(vec![prefix]),
+            );
+        }
+        return None;
+    };
     if entry.path_type == PathType::IntraArea {
         let paths: Vec<RouterPath> = entry
             .by_area
@@ -1791,15 +1808,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             tag: e.tag,
             next_hops,
             spans: e.spans.into_iter().collect(),
-            unknown: gap
-                .map(|g| format!("database gap: {}", g.detail))
-                .or_else(|| {
-                    let external = matches!(e.path_type, PathType::External1 | PathType::External2);
-                    let fa = e.forwarding.filter(|_| external && !profile.resolves_forwarding_address)?;
-                    Some(format!(
-                        "the platform does not route through the forwarding address {fa} of the external LSA"
-                    ))
-                }),
+            unknown: gap.map(|g| format!("database gap: {}", g.detail)),
             selection,
         });
     }
@@ -1940,6 +1949,72 @@ mod tests {
         assert_eq!(route2.lsa_type, Some(LsaType::NssaExternal));
         assert_eq!(route2.next_hops.len(), 1);
         assert_eq!(route2.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
+    }
+
+    #[test]
+    fn ios_xr_routes_through_a_forwarding_address_in_ospf_and_an_unresolved_one_is_unknown() {
+        let r1 = "198.51.100.1";
+        let r2 = "198.51.100.2";
+        let area0 = "0.0.0.0";
+        let ext_pfx: Prefix = "192.0.2.128/25".parse().unwrap();
+        let make = |fa: &str| {
+            let mut db = Database::new(Version::V2, "default", "1");
+            db.insert(router_lsa(
+                r1,
+                area0,
+                vec![
+                    p2p_link(r2, "192.0.2.1", 10),
+                    stub_link("192.0.2.0", "255.255.255.252", 10),
+                ],
+            ));
+            db.insert(router_lsa(
+                r2,
+                area0,
+                vec![
+                    p2p_link(r1, "192.0.2.2", 10),
+                    stub_link("192.0.2.0", "255.255.255.252", 10),
+                    stub_link("192.0.2.64", "255.255.255.192", 10),
+                ],
+            ));
+            db.insert(Lsa {
+                lsa_type: LsaType::External,
+                area: None,
+                lsid: v4("192.0.2.128"),
+                adv_router: v4(r2),
+                seq: None,
+                age: None,
+                body: Body::External {
+                    prefix: ext_pfx,
+                    metric: 20,
+                    metric_type: Some(2),
+                    forwarding: Some(IpAddr::V4(v4(fa))),
+                    tag: None,
+                    p_bit: false,
+                },
+                span: SourceSpan::line("lsdb", 1),
+            });
+            db
+        };
+        let in_ospf = make("192.0.2.70");
+        for platform in [Platform::Iosxr, Platform::Iosxe] {
+            let c = compute(&in_ospf, v4(r1), &OspfProfile::of(platform));
+            let route = c
+                .route(ext_pfx)
+                .expect("a route through the forwarding address");
+            assert_eq!(route.unknown, None, "{platform:?}");
+            assert_eq!(
+                route.next_hops[0].gateway,
+                IpAddr::V4(v4("192.0.2.2")),
+                "{platform:?}"
+            );
+        }
+        let outside = make("203.0.113.9");
+        let xr = compute(&outside, v4(r1), &OspfProfile::of(Platform::Iosxr));
+        assert!(xr.route(ext_pfx).is_none());
+        assert!(xr.absent_gap(ext_pfx).is_some(), "{:?}", xr.gaps);
+        let xe = compute(&outside, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        assert!(xe.route(ext_pfx).is_none());
+        assert!(xe.absent_gap(ext_pfx).is_none(), "{:?}", xe.gaps);
     }
 
     #[test]

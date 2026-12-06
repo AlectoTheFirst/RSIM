@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::ospf::build::{
-    Address, Built, RouterInput, build, default_router_id, redistribute_metric,
+    Address, Built, ExternalType, RouterInput, build, default_router_id, redistribute_metric,
 };
 use rsim_routing::ospf::config::{
     Area, DefaultOriginate, NetworkType, OspfInterface, Process, Redistribute, RouterConfig, Source,
@@ -335,7 +335,7 @@ fn a_passive_interface_and_a_segment_with_no_neighbour_give_stub_links_and_a_dow
         vec![
             v2_link(LinkKind::Stub, "198.51.100.0", "255.255.255.248", 10),
             v2_link(LinkKind::Stub, "198.51.100.8", "255.255.255.248", 10),
-            v2_link(LinkKind::Stub, "203.0.113.1", "255.255.255.255", 0),
+            v2_link(LinkKind::Stub, "203.0.113.1", "255.255.255.255", 1),
         ]
     );
     assert!(d.interfaces.iter().all(|i| i.name != "eth2"));
@@ -407,7 +407,7 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
         (Platform::Iosxe, Some(1), Some(20)),
         (Platform::Iosxr, Some(1), Some(20)),
         (Platform::FrrTraditional, Some(20), Some(20)),
-        (Platform::Nxos, None, None),
+        (Platform::Nxos, Some(20), Some(20)),
     ] {
         assert_eq!(
             redistribute_metric(platform, &Source::Bgp),
@@ -424,7 +424,7 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
         (Platform::Iosxe, Some(1), Some(1)),
         (Platform::Iosxr, Some(1), Some(1)),
         (Platform::FrrTraditional, Some(10), Some(1)),
-        (Platform::Nxos, None, None),
+        (Platform::Nxos, Some(1), Some(1)),
     ] {
         assert_eq!(
             OspfProfile::of(platform).default_originate_metric(false),
@@ -451,11 +451,22 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
         .insert("default".to_string(), vec![pfx("198.51.100.0/24")]);
     let built = twin(vec![("r1", r)]);
     let d = db(&built, "r1", Version::V2);
-    assert!(find(d, LsaType::External, "203.0.113.1").is_empty());
+    let bodies: Vec<Body> = find(d, LsaType::External, "203.0.113.1")
+        .into_iter()
+        .map(|l| l.body.clone())
+        .collect();
     assert_eq!(
-        kinds(&built, "r1"),
-        vec!["ospf-redistribute-unknown".to_string()]
+        bodies,
+        vec![Body::External {
+            prefix: pfx("198.51.100.0/24"),
+            metric: 20,
+            metric_type: Some(2),
+            forwarding: None,
+            tag: Some(0),
+            p_bit: false,
+        }]
     );
+    assert!(kinds(&built, "r1").is_empty());
 }
 
 #[test]
@@ -580,6 +591,17 @@ fn a_loopback_with_the_network_type_point_to_point_has_the_cost_of_a_loopback() 
     let built = twin(vec![(
         "r1",
         router(Platform::FrrTraditional, vec![p.clone()]),
+    )]);
+    assert_eq!(stub(&built), Some(1));
+
+    let built = twin(vec![(
+        "r1",
+        RouterInput::new(
+            RouterConfig {
+                processes: vec![p.clone()],
+            },
+            Platform::FrrTraditional,
+        ),
     )]);
     assert_eq!(stub(&built), Some(0));
 
@@ -977,7 +999,6 @@ fn default_information_originate_needs_always_or_a_default_route() {
     assert_eq!(make(false, true), expected);
     assert_eq!(make(true, false), expected);
 
-    // NX-OS has no source of the metric.
     let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
     r.platform = Platform::Nxos;
     r.config.processes[0].default_originate = Some(DefaultOriginate {
@@ -989,18 +1010,61 @@ fn default_information_originate_needs_always_or_a_default_route() {
     });
     let built = twin(vec![("r1", r)]);
     let d = db(&built, "r1", Version::V2);
-    assert!(find(d, LsaType::External, "203.0.113.1").is_empty());
-    assert_eq!(
-        kinds(&built, "r1"),
-        vec!["ospf-default-unknown".to_string()]
-    );
-    assert!(
-        d.own_gaps
+    let bodies: Vec<(Body, SourceSpan)> = find(d, LsaType::External, "203.0.113.1")
+        .into_iter()
+        .map(|l| (l.body.clone(), l.span.clone()))
+        .collect();
+    assert_eq!(bodies, expected);
+    assert!(kinds(&built, "r1").is_empty());
+}
+
+#[test]
+fn a_default_route_with_a_route_map_on_nx_os_takes_the_metric_of_the_collected_default_lsa() {
+    let make = |platform: Platform, collected: Option<(u32, ExternalType)>| {
+        let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+        r.platform = platform;
+        r.config.processes[0].default_originate = Some(DefaultOriginate {
+            always: true,
+            metric: None,
+            metric_type: None,
+            route_map: Some("DEFAULT".to_string()),
+            span: SourceSpan::line("default", 1),
+        });
+        r.collected
+            .entry(("default".to_string(), Version::V2, "1".to_string()))
+            .or_default()
+            .default_originate = collected;
+        let built = twin(vec![("r1", r)]);
+        let d = db(&built, "r1", Version::V2).clone();
+        let gap = d
+            .own_gaps
             .iter()
             .chain(&d.gaps)
-            .any(|g| g.reach == GapReach::Prefixes(vec![pfx("0.0.0.0/0")])),
-        "{:?}",
-        d.gaps
+            .any(|g| g.reach == GapReach::Prefixes(vec![pfx("0.0.0.0/0")]));
+        let bodies: Vec<Body> = find(&d, LsaType::External, "203.0.113.1")
+            .into_iter()
+            .map(|l| l.body.clone())
+            .collect();
+        (bodies, gap)
+    };
+    assert_eq!(
+        make(Platform::Nxos, Some((50, ExternalType::E1))),
+        (
+            vec![Body::External {
+                prefix: pfx("0.0.0.0/0"),
+                metric: 50,
+                metric_type: Some(1),
+                forwarding: None,
+                tag: Some(0),
+                p_bit: false,
+            }],
+            false
+        )
+    );
+    assert_eq!(make(Platform::Nxos, None), (Vec::new(), true));
+    assert_eq!(
+        make(Platform::Iosxe, Some((50, ExternalType::E1))),
+        (Vec::new(), true)
     );
 }
 
@@ -1717,7 +1781,7 @@ fn the_nssa_forwarding_address_is_the_one_loopback_else_the_one_interface_of_the
     };
     let one = |a: &str| (BTreeSet::from([IpAddr::V4(ip(a))]), false);
     let none = (BTreeSet::new(), true);
-    for platform in [Platform::Iosxe, Platform::Nxos] {
+    for platform in [Platform::Iosxe, Platform::Iosxr, Platform::Nxos] {
         assert_eq!(
             make(platform, false, false),
             one("203.0.113.66"),
@@ -1735,7 +1799,6 @@ fn the_nssa_forwarding_address_is_the_one_loopback_else_the_one_interface_of_the
         one("203.0.113.66")
     );
     assert_eq!(make(Platform::FrrTraditional, true, false), none);
-    assert_eq!(make(Platform::Iosxr, false, false), none);
 }
 
 #[test]
@@ -1915,16 +1978,10 @@ fn a_static_route_with_a_gateway_on_a_point_to_point_ospf_link_of_ios_xe_has_no_
 }
 
 #[test]
-fn a_static_route_with_a_gateway_on_an_ospf_network_of_nx_os_is_a_gap_of_its_prefix() {
+fn a_static_route_with_a_gateway_on_an_ospf_network_of_nx_os_has_no_forwarding_address() {
     let d = with_static_gateway(Platform::Nxos, lan("eth0", BACKBONE, "192.0.2.1/24"));
-    assert!(forwarding(&d).is_empty());
-    assert!(
-        d.own_gaps
-            .iter()
-            .any(|g| g.reach == GapReach::Prefixes(vec![pfx("198.51.100.0/24")])),
-        "{:#?}",
-        d.own_gaps
-    );
+    assert_eq!(forwarding(&d), [(pfx("198.51.100.0/24"), None)]);
+    assert!(d.own_gaps.is_empty(), "{:#?}", d.own_gaps);
 }
 
 #[test]

@@ -612,7 +612,7 @@ fn a_gap_that_can_give_the_route_of_a_forwarding_address_makes_the_external_rout
 }
 
 #[test]
-fn an_external_route_with_a_forwarding_address_is_unknown_at_an_ios_xr_router() {
+fn an_external_route_through_a_forwarding_address_in_ospf_is_known_at_an_ios_xr_router() {
     let mut lsas = single_area();
     lsas.push(external(
         "203.0.113.0/26",
@@ -622,20 +622,10 @@ fn an_external_route_with_a_forwarding_address_is_unknown_at_an_ios_xr_router() 
         Some("198.51.100.130"),
     ));
     let d = db(lsas);
-    assert!(
-        route(&run(&d, R1, Platform::Nxos), "203.0.113.0/26")
-            .unknown
-            .is_none()
-    );
-    let c = run(&d, R1, Platform::Iosxr);
-    assert!(
-        route(&c, "203.0.113.0/26")
-            .unknown
-            .as_deref()
-            .is_some_and(|r| r.contains("forwarding address 198.51.100.130")),
-        "{:#?}",
-        c.routes
-    );
+    let nxos = route(&run(&d, R1, Platform::Nxos), "203.0.113.0/26").clone();
+    let xr = route(&run(&d, R1, Platform::Iosxr), "203.0.113.0/26").clone();
+    assert!(xr.unknown.is_none(), "{xr:#?}");
+    assert_eq!(xr.next_hops, nxos.next_hops);
 }
 
 /// The database of `single_area` with the external LSAs `externals` and a
@@ -1382,6 +1372,17 @@ fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
     assert!(!fresh.fresher(&max_age));
     assert!(fresh.fresher(&older));
     assert!(!older.fresher(&fresh));
+}
+
+#[test]
+fn the_frr_loopback_cost_is_the_collected_cost_else_0_and_ospfv3_takes_the_configured_cost() {
+    let frr = OspfProfile::of(Platform::FrrTraditional);
+    assert_eq!(frr.loopback_cost(Version::V2, Some(5), None), 0);
+    assert_eq!(frr.loopback_cost(Version::V2, Some(5), Some(7)), 7);
+    assert_eq!(frr.loopback_cost(Version::V2, None, None), 0);
+    assert_eq!(frr.loopback_cost(Version::V3, Some(5), None), 5);
+    assert_eq!(frr.loopback_cost(Version::V3, Some(5), Some(7)), 7);
+    assert_eq!(frr.loopback_cost(Version::V3, None, None), 0);
 }
 
 #[test]

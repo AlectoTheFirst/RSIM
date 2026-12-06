@@ -111,12 +111,42 @@ pub struct RouterInput {
     pub collected: BTreeMap<(String, Version, String), CollectedProcess>,
 }
 
-/// The router ID and the interface costs of a collected OSPF process.
+/// The router ID, the interface costs and the default route of a collected
+/// OSPF process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectedProcess {
     pub router_id: Option<RouterId>,
     /// By interface name.
     pub costs: BTreeMap<String, u32>,
+    /// The metric and the metric type of the AS-external LSA of the default
+    /// route that the process originates in the collected database.
+    pub default_originate: Option<(u32, ExternalType)>,
+}
+
+/// The metric type of an AS-external LSA, the E bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalType {
+    E1,
+    E2,
+}
+
+impl ExternalType {
+    /// The type for the metric type 1 or 2 of an LSA body.
+    pub fn of(metric_type: u8) -> Option<ExternalType> {
+        match metric_type {
+            1 => Some(ExternalType::E1),
+            2 => Some(ExternalType::E2),
+            _ => None,
+        }
+    }
+
+    /// The metric type 1 or 2.
+    pub fn number(self) -> u8 {
+        match self {
+            ExternalType::E1 => 1,
+            ExternalType::E2 => 2,
+        }
+    }
 }
 
 impl RouterInput {
@@ -173,7 +203,8 @@ pub struct Built {
 ///   configuration guide 10.5(x)). The order of the interfaces is not known,
 ///   so only `loopback0`, 1 loopback or 1 address decide it.
 /// - IOS-XR: the router ID of the checkpoint database or of ITAL, which the
-///   twin does not hold.
+///   twin does not hold (Cisco IOS-XR OSPF command reference,
+///   `router-id (OSPF)`).
 /// - FRR: the highest address of a loopback, else the highest address of the
 ///   other interfaces (`zebra/router-id.c` `router_id_get`).
 pub fn default_router_id(platform: Platform, addresses: &[Address]) -> Option<RouterId> {
@@ -220,13 +251,14 @@ pub fn default_router_id(platform: Platform, addresses: &[Address]) -> Option<Ro
 /// - IOS-XR: 1 for BGP, else 20 (ASR 9000 routing configuration guide,
 ///   "Redistribute Routes into OSPF").
 /// - FRR: 20 for each source (`ospfd/ospf_lsa.h` `DEFAULT_DEFAULT_METRIC`).
-/// - NX-OS: no document states it.
+/// - NX-OS: 20 with the type 2 for each source, BGP included (Cisco Nexus
+///   9000 Series NX-OS Unicast Routing Configuration Guide and Command
+///   Reference).
 pub fn redistribute_metric(platform: Platform, source: &Source) -> Option<u32> {
     match (platform, source) {
         (Platform::Iosxe | Platform::Iosxr, Source::Bgp) => Some(1),
         (Platform::Iosxe | Platform::Iosxr, _) => Some(20),
-        (Platform::FrrTraditional | Platform::FrrDatacenter, _) => Some(20),
-        (Platform::Nxos, _) => None,
+        (Platform::FrrTraditional | Platform::FrrDatacenter | Platform::Nxos, _) => Some(20),
     }
 }
 
@@ -1435,7 +1467,7 @@ impl<'a> Builder<'a> {
                         !f.passive && f.network == NetworkType::Broadcast
                     }
                     ForwardingRule::AnyInterface => true,
-                    ForwardingRule::NotKnown => false,
+                    ForwardingRule::Zero => false,
                 };
                 f.address
                     .into_iter()
@@ -1596,11 +1628,10 @@ impl<'a> Builder<'a> {
                         (!nets.is_empty()).then(|| (*a, nets.iter().all(|x| *x)))
                     })
                     .collect();
-                match (on.as_slice(), rule) {
-                    ([], _) => Ok(None),
-                    (_, ForwardingRule::NotKnown) => Err(()),
+                match on.as_slice() {
+                    [] => Ok(None),
                     _ if on.iter().all(|(_, sets)| !sets) => Ok(None),
-                    ([(a, true)], _) if g.len() == 1 => Ok(Some(*a)),
+                    [(a, true)] if g.len() == 1 => Ok(Some(*a)),
                     _ => Err(()),
                 }
             };
@@ -1634,8 +1665,27 @@ impl<'a> Builder<'a> {
                 });
             }
         }
+        let collected_default = p
+            .input
+            .collected
+            .get(&(vrf.clone(), version, p.cfg.process.clone()))
+            .and_then(|c| c.default_originate);
         if let Some(d) = &p.cfg.default_originate {
-            if let Some(map) = &d.route_map {
+            let active = d.always || p.input.default_route.contains(&(vrf.clone(), version));
+            if let (Some(_), Platform::Nxos, true, Some((metric, kind))) =
+                (&d.route_map, platform, active, collected_default)
+            {
+                out.insert(
+                    default_prefix(version),
+                    Ext {
+                        metric,
+                        metric_type: kind.number(),
+                        connected: false,
+                        forwarding: None,
+                        span: d.span.clone(),
+                    },
+                );
+            } else if let Some(map) = &d.route_map {
                 notes.push((
                     "ospf-default-unknown",
                     format!(
@@ -1648,7 +1698,7 @@ impl<'a> Builder<'a> {
                         "the external LSA of the default route with the route-map {map} by {rid} is left out"
                     ),
                 ));
-            } else if d.always || p.input.default_route.contains(&(vrf.clone(), version)) {
+            } else if active {
                 match d
                     .metric
                     .or_else(|| OspfProfile::of(platform).default_originate_metric(d.always))
@@ -1689,13 +1739,13 @@ impl<'a> Builder<'a> {
     /// The forwarding address of the NSSA LSAs with the P bit of a process
     /// in an NSSA (RFC 3101 2.3), or `None` when it is not known.
     ///
-    /// - IOS-XE and NX-OS: the address of a loopback in the area, else of an
-    ///   interface (Cisco documents 200066 and 200979). Only 1 loopback, or
-    ///   with no loopback 1 interface, decides it.
+    /// - IOS-XE and NX-OS (Cisco documents 200066 and 200979) and IOS-XR
+    ///   (RFC 3101 2.3): the address of a loopback in the area, else of an
+    ///   interface. Only 1 loopback, or with no loopback 1 interface, decides
+    ///   it.
     /// - FRR: the address of the first interface in the area
     ///   (`ospfd/ospf_lsa.c` `ospf_get_nssa_ip`). Only 1 interface decides
     ///   it.
-    /// - IOS-XR: no document states it.
     fn nssa_forwarding_address(&self, pi: usize, area: AreaId) -> Option<IpAddr> {
         let p = &self.procs[pi];
         let addrs = |loopback: Option<bool>| -> BTreeSet<IpAddr> {
@@ -1712,7 +1762,7 @@ impl<'a> Builder<'a> {
         };
         let one = |set: BTreeSet<IpAddr>| (set.len() == 1).then(|| set.first().copied()).flatten();
         match p.input.platform {
-            Platform::Iosxe | Platform::Nxos => {
+            Platform::Iosxe | Platform::Iosxr | Platform::Nxos => {
                 let loopbacks = addrs(Some(true));
                 if loopbacks.is_empty() {
                     one(addrs(Some(false)))
@@ -1721,7 +1771,6 @@ impl<'a> Builder<'a> {
                 }
             }
             Platform::FrrTraditional | Platform::FrrDatacenter => one(addrs(None)),
-            Platform::Iosxr => None,
         }
     }
 
