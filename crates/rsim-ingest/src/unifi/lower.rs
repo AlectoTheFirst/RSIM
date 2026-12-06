@@ -860,7 +860,7 @@ pub fn lower(
                 native: native.map(|n| l.bd(n)),
                 tagged: tagged
                     .iter()
-                    .filter_map(|n| n.vlan.map(|v| (l.bd(n), v)))
+                    .filter_map(|n| n.vlan.map(|v| (l.bd(n), rsim_core::VlanTag::dot1q(v))))
                     .collect(),
                 peers: peer
                     .map(|target| PortPeer { target, link })

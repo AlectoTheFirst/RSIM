@@ -855,7 +855,7 @@ pub fn lower_in(
                     src_mac: Some(FieldValue::Known(m)),
                     ..Rewrite::default()
                 },
-                vlan.map_or(Tag::Untagged, Tag::Vlan),
+                vlan.map_or(Tag::Untagged, |v| Tag::Vlan(rsim_core::VlanTag::dot1q(v))),
             ),
             None => (None, Rewrite::default(), Tag::Keep),
         };

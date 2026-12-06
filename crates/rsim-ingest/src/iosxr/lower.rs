@@ -1256,7 +1256,7 @@ fn egress_link(
     let tag = if name == port {
         Some(Tag::Untagged)
     } else {
-        p.dot1q.map(Tag::Vlan)
+        p.dot1q.map(|v| Tag::Vlan(rsim_core::VlanTag::dot1q(v)))
     };
     let src = p.mac.or_else(|| {
         st.interfaces

@@ -821,7 +821,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             meta,
             port: pid.clone(),
             native: m.native.clone(),
-            tagged: m.tagged.iter().map(|(v, d)| (d.clone(), *v)).collect(),
+            tagged: m
+                .tagged
+                .iter()
+                .map(|(v, d)| (d.clone(), rsim_core::VlanTag::dot1q(*v)))
+                .collect(),
             peers,
             hosts: BTreeMap::new(),
         });
@@ -973,7 +977,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),
-                tagged: m.tagged.iter().map(|(v, d)| (d.clone(), *v)).collect(),
+                tagged: m
+                    .tagged
+                    .iter()
+                    .map(|(v, d)| (d.clone(), rsim_core::VlanTag::dot1q(*v)))
+                    .collect(),
                 peers: Vec::new(),
                 hosts: BTreeMap::from([(mac, EndpointId::new(&p.endpoint))]),
             });

@@ -653,7 +653,10 @@ impl L<'_> {
                         meta,
                         port: pid.clone(),
                         native: native.map(|v| self.bd(v)),
-                        tagged: tagged.iter().map(|v| (self.bd(*v), *v)).collect(),
+                        tagged: tagged
+                            .iter()
+                            .map(|v| (self.bd(*v), rsim_core::VlanTag::dot1q(*v)))
+                            .collect(),
                         peers: peer
                             .into_iter()
                             .flatten()

@@ -1492,7 +1492,7 @@ mod tests {
                 meta: meta(out_id.as_str(), "sw1"),
                 port: pid.clone(),
                 native: None,
-                tagged: BTreeMap::from([(bd.clone(), 20)]),
+                tagged: BTreeMap::from([(bd.clone(), rsim_core::VlanTag::dot1q(20))]),
                 peers: peer
                     .map(|t| PortPeer {
                         target: FunctionId::new(t),
@@ -1566,7 +1566,7 @@ mod tests {
                 meta: meta(&format!("{ap}/port/1/out"), ap),
                 port: up.clone(),
                 native: None,
-                tagged: BTreeMap::from([(bd.clone(), 20)]),
+                tagged: BTreeMap::from([(bd.clone(), rsim_core::VlanTag::dot1q(20))]),
                 peers: vec![PortPeer {
                     target: FunctionId::new(sw_in),
                     link: None,
