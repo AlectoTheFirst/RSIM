@@ -23,6 +23,9 @@ pub enum MtuCondition {
     TagPush,
     /// A pop of one VLAN tag removes [`VLAN_TAG_BYTES`].
     TagPop,
+    /// A pop of one VLAN tag, then a link of an interface with this layer 3
+    /// MTU in bytes. `None` if the MTU of the interface is not collected.
+    TagPopLink(Option<u64>),
 }
 
 /// A value of a path that has no data.
@@ -90,9 +93,12 @@ impl PathMtu {
         let mut tags: u64 = 0;
         let mut links = false;
         for (f, c) in steps {
+            if let Some(MtuCondition::TagPopLink(_)) = c {
+                tags = tags.saturating_sub(1);
+            }
             match c {
                 None => {}
-                Some(MtuCondition::Link(mtu)) => {
+                Some(MtuCondition::Link(mtu) | MtuCondition::TagPopLink(mtu)) => {
                     links = true;
                     let tag_bytes = tags * VLAN_TAG_BYTES;
                     let (overhead, known) = match tunnel {
@@ -258,6 +264,18 @@ mod tests {
             ("a/egress", MtuCondition::Link(Some(1500))),
             ("b/pop", MtuCondition::TagPop),
             ("b/egress", MtuCondition::Link(Some(1500))),
+        ])
+        .unwrap();
+        assert_eq!(p.inside_tunnel, exact(1496));
+        assert_eq!(p.outside_tunnel, exact(1500));
+    }
+
+    #[test]
+    fn a_link_after_the_pop_of_a_tag_has_no_bytes_of_that_tag() {
+        let p = path(&[
+            ("a/push", MtuCondition::TagPush),
+            ("a/egress", MtuCondition::Link(Some(1500))),
+            ("b/egress", MtuCondition::TagPopLink(Some(1500))),
         ])
         .unwrap();
         assert_eq!(p.inside_tunnel, exact(1496));

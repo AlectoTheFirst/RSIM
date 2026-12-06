@@ -264,6 +264,7 @@ impl FromEngine<MtuCondition> for MtuConditionJson {
             MtuCondition::Decapsulation => ("decapsulation", None),
             MtuCondition::TagPush => ("tag_push", Some(rsim_core::VLAN_TAG_BYTES)),
             MtuCondition::TagPop => ("tag_pop", Some(rsim_core::VLAN_TAG_BYTES)),
+            MtuCondition::TagPopLink(b) => ("tag_pop_link", *b),
         };
         MtuConditionJson {
             kind: kind.into(),

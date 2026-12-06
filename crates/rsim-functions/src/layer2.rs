@@ -1161,6 +1161,11 @@ impl NetFunction for PortEgress {
                 )];
             };
             let pop = tag.is_none() && self.stacked.contains(bd);
+            let link = if pop {
+                MtuCondition::TagPopLink(self.mtu)
+            } else {
+                MtuCondition::Link(self.mtu)
+            };
             let set = if pop {
                 input.pop_vlan()
             } else {
@@ -1190,7 +1195,7 @@ impl NetFunction for PortEgress {
                         state,
                     );
                     let spans = p.link.as_ref().map(LinkFacts::spans).unwrap_or_default();
-                    b = b.with_spans(spans).with_mtu(MtuCondition::Link(self.mtu));
+                    b = b.with_spans(spans).with_mtu(link);
                     if count > 1 {
                         b = b.with_alternative(Alternative {
                             kind: AlternativeKind::Choice,
@@ -1229,7 +1234,7 @@ impl NetFunction for PortEgress {
                                 delivered.clone(),
                                 state,
                             )
-                            .with_mtu(MtuCondition::Link(self.mtu)),
+                            .with_mtu(link),
                     );
                 }
                 push_nonempty(
@@ -1992,6 +1997,7 @@ mod tests {
                 }],
                 hosts: BTreeMap::new(),
                 stacked,
+                mtu: None,
             };
         let out = egress(None, BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
         assert_eq!(out[0].outcome, Outcome::Unknown);
@@ -2008,6 +2014,7 @@ mod tests {
                 "leave port port/2 VLAN 300 to sw2/port/1/in".into()
             )]
         );
+        assert_eq!(out[0].mtu, Some(MtuCondition::Link(None)));
         let w = out[0].packets.witness().unwrap().current;
         assert_eq!(
             (w.vlan, w.inner_vlan),
@@ -2027,6 +2034,7 @@ mod tests {
             )]
         );
         assert_eq!(out[0].packets, input.pop_vlan());
+        assert_eq!(out[0].mtu, Some(MtuCondition::TagPopLink(None)));
         let w = out[0].packets.witness().unwrap().current;
         assert_eq!(
             (w.vlan, w.inner_vlan),
