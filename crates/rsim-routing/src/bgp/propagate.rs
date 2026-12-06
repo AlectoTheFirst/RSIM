@@ -541,8 +541,8 @@ pub(crate) struct Net<'a> {
     pub seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>>,
     /// Prefixes that have at least one `aggregate` statement.
     pub aggregate_prefixes: BTreeSet<rsim_core::Prefix>,
-    /// Prefixes that have at least one `observed` entry.
-    pub observed_prefixes: BTreeSet<rsim_core::Prefix>,
+    /// The process and the key of each collected selection of each prefix.
+    pub observed_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, RouteKey)>>,
     /// Process indices in each EVPN component, in ascending order.
     pub evpn_components: BTreeMap<usize, Vec<usize>>,
     /// All process indices with `evpn[i].is_some()`, in ascending order.
@@ -849,12 +849,15 @@ impl<'a> Net<'a> {
             })
             .collect();
         let mut observed = BTreeMap::new();
-        let mut observed_prefixes = BTreeSet::new();
         for o in &input.observed {
             if let Some(i) = index_of(&o.device, &o.vrf) {
                 observed.insert((i, o.key), o);
-                observed_prefixes.insert(o.key.prefix);
             }
+        }
+        let mut observed_by_prefix: BTreeMap<rsim_core::Prefix, Vec<(usize, RouteKey)>> =
+            BTreeMap::new();
+        for &(i, k) in observed.keys() {
+            observed_by_prefix.entry(k.prefix).or_default().push((i, k));
         }
         let mut net = Net {
             procs,
@@ -873,7 +876,7 @@ impl<'a> Net<'a> {
             networks_by_prefix,
             seeds_by_prefix,
             aggregate_prefixes,
-            observed_prefixes,
+            observed_by_prefix,
             evpn_components,
             evpn_procs,
             rd_component,

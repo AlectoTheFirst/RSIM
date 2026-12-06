@@ -303,6 +303,9 @@ struct Table {
     /// The key index of the rows and the key index of this group of each
     /// key that differs, in the order of the key. The map keeps the order.
     keys: Vec<(u32, u32)>,
+    /// The span of the rows and the span of this group of each span that
+    /// differs, in the order of the span of the rows.
+    spans: Option<Arc<Vec<(SourceSpan, SourceSpan)>>>,
 }
 
 impl Table {
@@ -310,6 +313,16 @@ impl Table {
         Table {
             rows: Arc::new(rows),
             keys: Vec::new(),
+            spans: None,
+        }
+    }
+
+    /// The state of row `i` with the spans of this group.
+    fn state(&self, i: usize) -> Cow<'_, RouteState> {
+        let s = &self.rows[i].1;
+        match &self.spans {
+            Some(map) => Cow::Owned(mapped_state(s, map)),
+            None => Cow::Borrowed(s),
         }
     }
 
@@ -386,7 +399,7 @@ impl Routes {
             key: t.to_rows(at.key),
         };
         let i = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)).ok()?;
-        Some(Cow::Borrowed(&t.rows[i].1))
+        Some(t.state(i))
     }
 
     /// The state of the route of `key` at the process of `device` and `vrf`.
@@ -411,6 +424,10 @@ impl Routes {
             key: t.to_rows(at.key),
         };
         if let Ok(i) = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)) {
+            if let Some(map) = t.spans.take() {
+                let rows = t.rows.iter().map(|(a, s)| (*a, mapped_state(s, &map)));
+                t.rows = Arc::new(rows.collect());
+            }
             Arc::make_mut(&mut t.rows)[i].1 = state;
         }
     }
@@ -437,10 +454,9 @@ impl Routes {
             }
         }
         order.sort_unstable();
-        order.into_iter().map(move |(at, ti, ri)| {
-            let t = &self.tables[ti as usize];
-            (at, Cow::Borrowed(&t.rows[ri as usize].1))
-        })
+        order
+            .into_iter()
+            .map(move |(at, ti, ri)| (at, self.tables[ti as usize].state(ri as usize)))
     }
 }
 
@@ -2756,14 +2772,18 @@ fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
     out
 }
 
+/// A `network` statement of the prefix of a class, with the count of its
+/// spans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecNetwork {
     proc_idx: usize,
     policy: Option<String>,
     has_route: super::propagate::NetworkRoute,
-    spans: Vec<SourceSpan>,
+    spans: usize,
 }
 
+/// An installed route of the prefix of a class at a process with a
+/// redistribution, with the count of its spans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecIgp {
     proc_idx: usize,
@@ -2772,9 +2792,11 @@ struct PecIgp {
     tag: Option<u32>,
     next_hop: Option<IpAddr>,
     unknown: Option<String>,
-    spans: Vec<SourceSpan>,
+    spans: usize,
 }
 
+/// A seed of the prefix of a class: its path with no span, and the count of
+/// the spans of its path.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecSeed {
     proc_idx: usize,
@@ -2783,10 +2805,22 @@ struct PecSeed {
     rd: Option<super::RouteDistinguisher>,
     received: bool,
     path: BgpPath,
+    spans: usize,
 }
 
-/// Equivalence signature of a single-prefix group without aggregates or
-/// observed selections.
+/// The collected selection of a key of the prefix of a class at a process.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PecObserved {
+    proc_idx: usize,
+    family: Family,
+    rd: Option<super::RouteDistinguisher>,
+    peers: BTreeSet<IpAddr>,
+    next_hops: BTreeSet<IpAddr>,
+}
+
+/// The signature of a prefix equivalence class: a group of keys of 1
+/// prefix with no aggregate. The groups with 1 signature have the same
+/// result up to the prefix and the spans of the prefix.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct PecSig {
     is_ipv4: bool,
@@ -2795,43 +2829,49 @@ struct PecSig {
     networks: Vec<PecNetwork>,
     igp_routes: Vec<PecIgp>,
     seeds: Vec<PecSeed>,
+    observed: Vec<PecObserved>,
 }
 
-fn pec_signature(
-    net: &Net<'_>,
+/// The spans of the prefix of a class, in the order of the `network`
+/// statements, the installed routes and the seeds of its signature.
+type PecSpans<'a> = Vec<&'a [SourceSpan]>;
+
+fn pec_signature<'a>(
+    net: &Net<'a>,
     keys: &BTreeSet<RouteKey>,
     matchers: &[&super::lists::PrefixList],
-) -> Option<(Prefix, PecSig)> {
+) -> Option<(Prefix, PecSig, PecSpans<'a>)> {
     let first = *keys.iter().next()?;
     let prefix = first.prefix;
     if prefix.len() == 0
         || !keys.iter().all(|k| k.prefix == prefix)
         || net.aggregate_prefixes.contains(&prefix)
-        || net.observed_prefixes.contains(&prefix)
     {
         return None;
     }
     let key_shape: Vec<(Family, Option<super::RouteDistinguisher>)> =
         keys.iter().map(|k| (k.family, k.rd)).collect();
     let policy_bits: Vec<bool> = matchers.iter().map(|m| m.permits(prefix)).collect();
+    let mut spans: PecSpans<'a> = Vec::new();
     let mut networks = Vec::new();
     if let Some(ns) = net.networks_by_prefix.get(&prefix) {
         for &(pi, ni) in ns {
-            let p = net.procs[pi];
+            let p: &'a BgpProcess = net.procs[pi];
             let n = &p.networks[ni];
             let has_route = net.igp.network_route(&p.device, &p.vrf, prefix);
             networks.push(PecNetwork {
                 proc_idx: pi,
                 policy: n.policy.clone(),
                 has_route,
-                spans: n.spans.clone(),
+                spans: n.spans.len(),
             });
+            spans.push(&n.spans);
         }
     }
     let mut igp_routes = Vec::new();
     if let Some(ps) = net.igp_by_prefix.get(&prefix) {
         for &pi in ps {
-            if let Some(r) = net.igp_routes.get(&(pi, prefix)) {
+            if let Some(&r) = net.igp_routes.get(&(pi, prefix)) {
                 igp_routes.push(PecIgp {
                     proc_idx: pi,
                     source: r.source.clone(),
@@ -2839,15 +2879,16 @@ fn pec_signature(
                     tag: r.tag,
                     next_hop: r.next_hop,
                     unknown: r.unknown.clone(),
-                    spans: r.spans.clone(),
+                    spans: r.spans.len(),
                 });
+                spans.push(&r.spans);
             }
         }
     }
     let mut seeds = Vec::new();
     if let Some(sis) = net.seeds_by_prefix.get(&prefix) {
         for &si in sis {
-            let s = net.seeds[si];
+            let s: &'a super::propagate::Seed = net.seeds[si];
             let pi = net
                 .procs
                 .binary_search_by(|p| {
@@ -2860,9 +2901,22 @@ fn pec_signature(
                 family: s.key.family,
                 rd: s.key.rd,
                 received: s.received,
-                path: s.path.clone(),
+                path: plain(&s.path),
+                spans: s.path.spans.len(),
             });
+            spans.push(&s.path.spans);
         }
+    }
+    let mut observed = Vec::new();
+    for &(pi, k) in net.observed_by_prefix.get(&prefix).into_iter().flatten() {
+        let o = net.observed[&(pi, k)];
+        observed.push(PecObserved {
+            proc_idx: pi,
+            family: k.family,
+            rd: k.rd,
+            peers: o.peers.clone(),
+            next_hops: o.next_hops.clone(),
+        });
     }
     Some((
         prefix,
@@ -2873,8 +2927,93 @@ fn pec_signature(
             networks,
             igp_routes,
             seeds,
+            observed,
         },
+        spans,
     ))
+}
+
+/// The spans of the routes and of the paths of `net` that do not come from
+/// the prefix of a route: the spans of the `redistribute` and `aggregate`
+/// statements and of the route targets of each process.
+fn prefix_free_spans<'a>(net: &Net<'a>) -> BTreeSet<&'a SourceSpan> {
+    let mut out = BTreeSet::new();
+    for &p in &net.procs {
+        for r in &p.redistributions {
+            out.extend(r.spans.iter());
+        }
+        for a in &p.aggregates {
+            out.extend(a.spans.iter());
+        }
+        out.extend(p.targets.spans.iter());
+    }
+    out
+}
+
+/// The map of the spans of the first group of a class, `from`, to the spans
+/// of another group of the class, `to`, with each span that changes, in
+/// the order of the span. `None` when a span of `from` takes 2 spans, or
+/// takes another span and is a span of `fixed`.
+fn span_map(
+    from: &PecSpans<'_>,
+    to: &PecSpans<'_>,
+    fixed: &BTreeSet<&SourceSpan>,
+) -> Option<Vec<(SourceSpan, SourceSpan)>> {
+    let mut map: BTreeMap<&SourceSpan, &SourceSpan> = BTreeMap::new();
+    for (f, t) in from.iter().zip(to) {
+        for (a, b) in f.iter().zip(t.iter()) {
+            if *map.entry(a).or_insert(b) != b {
+                return None;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (a, b) in map {
+        if a != b {
+            if fixed.contains(a) {
+                return None;
+            }
+            out.push((a.clone(), b.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// `spans` with each span that `map` holds changed.
+fn mapped_spans(spans: &[SourceSpan], map: &[(SourceSpan, SourceSpan)]) -> Vec<SourceSpan> {
+    spans
+        .iter()
+        .map(|s| match map.binary_search_by(|(a, _)| a.cmp(s)) {
+            Ok(i) => map[i].1.clone(),
+            Err(_) => s.clone(),
+        })
+        .collect()
+}
+
+/// `p` with the spans that `map` changes.
+fn mapped_path(p: &BgpPath, map: &[(SourceSpan, SourceSpan)]) -> BgpPath {
+    let mut q = p.clone();
+    q.spans = mapped_spans(&p.spans, map);
+    q
+}
+
+/// `s` with the spans that `map` changes.
+fn mapped_state(s: &RouteState, map: &[(SourceSpan, SourceSpan)]) -> RouteState {
+    match s {
+        RouteState::Selected(sel) => RouteState::Selected(Box::new(Selection {
+            best: mapped_path(&sel.best, map),
+            others: sel.others.iter().map(|p| mapped_path(p, map)).collect(),
+        })),
+        RouteState::Unknown(u) => RouteState::Unknown(u.clone()),
+    }
+}
+
+/// `b` with the spans that `map` changes.
+fn mapped_best(b: &BestPath, map: &[(SourceSpan, SourceSpan)]) -> BestPath {
+    match b {
+        BestPath::Path(p) => BestPath::Path(mapped_path(p, map)),
+        other => other.clone(),
+    }
 }
 
 fn remap_key(k: RouteKey, to: Prefix) -> RouteKey {
@@ -2889,6 +3028,8 @@ struct AtMap {
     /// `None` when each process index stays.
     processes: Option<Vec<u32>>,
     keys: Vec<(u32, u32)>,
+    /// The spans that change, in the order of the span.
+    spans: Vec<(SourceSpan, SourceSpan)>,
 }
 
 impl AtMap {
@@ -2917,7 +3058,7 @@ impl AtMap {
                         .map(|w| WheelSpoke {
                             at: self.at(w.at),
                             through: self.at(w.through),
-                            prefers: w.prefers.clone(),
+                            prefers: mapped_path(&w.prefers, &self.spans),
                         })
                         .collect(),
                 }),
@@ -2930,7 +3071,7 @@ impl AtMap {
                             routes: o
                                 .routes
                                 .iter()
-                                .map(|(a, s)| (self.at(*a), s.clone()))
+                                .map(|(a, s)| (self.at(*a), mapped_state(s, &self.spans)))
                                 .collect(),
                         })
                         .collect(),
@@ -2943,7 +3084,10 @@ impl AtMap {
                     changing: cycle
                         .changing
                         .iter()
-                        .map(|(a, bs)| (self.at(*a), bs.clone()))
+                        .map(|(a, bs)| {
+                            let bs = bs.iter().map(|b| mapped_best(b, &self.spans));
+                            (self.at(*a), bs.collect())
+                        })
                         .collect(),
                 },
             },
@@ -2996,7 +3140,9 @@ impl AtMap {
 
     /// The rows `rows` with the indices of this map.
     fn rows(&self, rows: &[(RouteAt, RouteState)]) -> Vec<(RouteAt, RouteState)> {
-        rows.iter().map(|(a, s)| (self.at(*a), s.clone())).collect()
+        rows.iter()
+            .map(|(a, s)| (self.at(*a), mapped_state(s, &self.spans)))
+            .collect()
     }
 }
 
@@ -3176,26 +3322,30 @@ pub fn compute_with_limit(
 }
 
 /// The routes of one group: its own table, or the rows of the group `rep`
-/// with the key map `keys`.
+/// with the key map `keys` and the span map `spans`.
 enum Rows {
     Own(Table),
-    Of { rep: usize, keys: Vec<(u32, u32)> },
+    Of {
+        rep: usize,
+        keys: Vec<(u32, u32)>,
+        spans: Vec<(SourceSpan, SourceSpan)>,
+    },
 }
 
 /// The result of one group: the group result, its routes and its events.
 type Slot = (GroupResult, Rows, Vec<Event>);
 
-/// The rows of `t` with the key indices of its group.
+/// The rows of `t` with the key indices and the spans of its group.
 fn own_rows(t: &Table) -> Vec<(RouteAt, RouteState)> {
-    t.rows
-        .iter()
-        .map(|(a, s)| {
+    (0..t.rows.len())
+        .map(|i| {
+            let a = t.rows[i].0;
             (
                 RouteAt {
                     process: a.process,
                     key: t.to_own(a.key),
                 },
-                s.clone(),
+                t.state(i).into_owned(),
             )
         })
         .collect()
@@ -3248,6 +3398,7 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
         }
         let map = AtMap {
             processes: processes.clone(),
+            spans: Vec::new(),
             keys: keys
                 .iter()
                 .map(|k| {
@@ -3285,7 +3436,6 @@ fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
     };
     let text = prefix.to_string();
     !matches!(res.convergence, Convergence::Unknown { .. })
-        && res.parts.iter().all(|p| p.observed.is_empty())
         && !format!("{:?}", res.convergence).contains(&text)
         && t.rows.iter().all(|(_, s)| match s {
             RouteState::Selected(_) => true,
@@ -3314,45 +3464,58 @@ fn compute_classes(
         None => (0..total).map(|_| None).collect(),
     };
 
-    let mut pec_map: BTreeMap<PecSig, Vec<(usize, Prefix)>> = BTreeMap::new();
-    let mut work_units: Vec<Vec<(usize, Option<Prefix>)>> = Vec::new();
+    type Member<'a> = (usize, Option<(Prefix, PecSpans<'a>)>);
+    let mut pec_map: BTreeMap<PecSig, Vec<Member<'_>>> = BTreeMap::new();
+    let mut work_units: Vec<Vec<Member<'_>>> = Vec::new();
     for (gi, keys) in groups_keys.iter().enumerate() {
         if slots[gi].is_some() {
             continue;
         }
         match pec_signature(&net, keys, &matchers).filter(|_| classes) {
-            Some((prefix, sig)) => {
-                pec_map.entry(sig).or_default().push((gi, prefix));
+            Some((prefix, sig, spans)) => {
+                pec_map
+                    .entry(sig)
+                    .or_default()
+                    .push((gi, Some((prefix, spans))));
             }
             None => {
                 work_units.push(vec![(gi, None)]);
             }
         }
     }
-    for members in pec_map.into_values() {
-        work_units.push(members.into_iter().map(|(gi, p)| (gi, Some(p))).collect());
-    }
+    work_units.extend(pec_map.into_values());
+    let fixed = prefix_free_spans(&net);
 
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
         let (r, rs) = run_group(&net, gi, &groups_keys[gi], options, &mut ev);
         (r, Rows::Own(Table::own(rs.into_iter().collect())), ev)
     };
-    let solve_unit = |unit: &[(usize, Option<Prefix>)]| -> Vec<(usize, Slot)> {
-        let (rep_gi, rep_prefix) = unit[0];
+    let solve_unit = |unit: &[Member<'_>]| -> Vec<(usize, Slot)> {
+        let (rep_gi, rep_class) = &unit[0];
+        let rep_gi = *rep_gi;
         let (rep_res, rep_rows, rep_events) = run(rep_gi);
-        let reusable =
-            unit.len() > 1 && rep_prefix.is_some_and(|p| shareable(&rep_res, &rep_rows, p));
+        let reusable = unit.len() > 1
+            && rep_class
+                .as_ref()
+                .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, *p));
         let mut out = Vec::with_capacity(unit.len());
-        for &(gi, p) in &unit[1..] {
-            if !reusable {
+        for (gi, class) in &unit[1..] {
+            let gi = *gi;
+            let shared = reusable
+                .then_some(())
+                .and(rep_class.as_ref().zip(class.as_ref()))
+                .and_then(|((_, from), (to, spans))| {
+                    span_map(from, spans, &fixed).map(|m| (*to, m))
+                });
+            let Some((to, spans)) = shared else {
                 out.push((gi, run(gi)));
                 continue;
-            }
-            let to = p.expect("a member of a class has 1 prefix");
+            };
             let map = AtMap {
                 processes: None,
                 keys: key_map(&net, &groups_keys[rep_gi], to),
+                spans,
             };
             let res = map.group(&rep_res, |k| remap_key(k, to));
             let events = map.events(&rep_events, gi);
@@ -3363,6 +3526,7 @@ fn compute_classes(
                     Rows::Of {
                         rep: rep_gi,
                         keys: map.keys,
+                        spans: map.spans,
                     },
                     events,
                 ),
@@ -3439,13 +3603,14 @@ fn compute_classes(
     for r in &rows {
         tables.push(match r {
             Rows::Own(t) => t.clone(),
-            Rows::Of { rep, keys } => {
+            Rows::Of { rep, keys, spans } => {
                 let Rows::Own(t) = &rows[*rep] else {
                     unreachable!("a class shares the rows of its first group");
                 };
                 Table {
                     rows: t.rows.clone(),
                     keys: keys.clone(),
+                    spans: (!spans.is_empty()).then(|| Arc::new(spans.clone())),
                 }
             }
         });
@@ -3802,6 +3967,134 @@ mod tests {
             panic!("{:?}", on.routes);
         };
         assert_eq!(s.best.as_path, AsPath::sequence(&[65002, 65001]));
+    }
+
+    /// The table of the group of `prefix` in `r`.
+    fn table<'r>(r: &'r BgpResult, prefix: &str) -> &'r Table {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let gi = r.groups.iter().position(|g| g.keys.contains(&key)).unwrap();
+        &r.routes.tables[gi]
+    }
+
+    /// The next hop of the best path of `prefix` at `device`.
+    fn next_hop(r: &BgpResult, device: &str, prefix: &str) -> Option<IpAddr> {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        match r.routes.route(device, DEFAULT_VRF, &key).as_deref() {
+            Some(RouteState::Selected(s)) => s.best.next_hop,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_class_shares_the_rows_and_each_group_takes_the_spans_of_its_prefix() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let input = chain(&[
+            ("198.51.100.0/24", vec![span(10)]),
+            ("203.0.113.0/24", vec![span(11)]),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert_eq!(on.groups, off.groups);
+        assert_eq!(on.events, off.events);
+        assert_eq!(
+            install_candidates(&on, &input.processes),
+            install_candidates(&off, &input.processes)
+        );
+        let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
+        assert!(Arc::ptr_eq(&p.rows, &q.rows));
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let r3 = on.routes.route("r3", DEFAULT_VRF, &key);
+        let Some(RouteState::Selected(s)) = r3.as_deref() else {
+            panic!("{:?}", on.routes);
+        };
+        assert_eq!(s.best.spans, vec![span(11)]);
+    }
+
+    #[test]
+    fn a_span_that_takes_2_spans_runs_its_group_alone() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let input = chain(&[
+            ("198.51.100.0/24", vec![span(10), span(10)]),
+            ("203.0.113.0/24", vec![span(11), span(12)]),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
+        assert!(!Arc::ptr_eq(&p.rows, &q.rows));
+    }
+
+    /// r1 with 2 eBGP seeds of each prefix of `marked` that tie, from
+    /// 192.0.2.1 and 192.0.2.5, and the collected selection of each prefix
+    /// that marks the neighbour of `marked`.
+    fn tie(marked: &[(&str, IpAddr)]) -> BgpInput {
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(65000),
+            v4(10, 255, 0, 1),
+        );
+        let peers = [ip4(192, 0, 2, 1), ip4(192, 0, 2, 5)];
+        for n in peers {
+            r1.neighbors.insert(n, Neighbor::new(n, Asn(64500)));
+        }
+        let mut seeds = Vec::new();
+        let mut observed = Vec::new();
+        for (prefix, peer) in marked {
+            let key = RouteKey::unicast(prefix.parse().unwrap());
+            for (i, n) in peers.into_iter().enumerate() {
+                seeds.push(Seed {
+                    device: "r1".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                    neighbor: n,
+                    key,
+                    path: BgpPath::new(
+                        Peer {
+                            address: Some(n),
+                            router_id: Some(v4(10, 255, 1, i as u8 + 1)),
+                            asn: Asn(64500),
+                            kind: SessionKind::Ebgp,
+                        },
+                        Some(n),
+                        AsPath::sequence(&[64500]),
+                    ),
+                    received: false,
+                });
+            }
+            observed.push(Observed {
+                device: "r1".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                key,
+                peers: BTreeSet::from([*peer]),
+                next_hops: BTreeSet::new(),
+            });
+        }
+        BgpInput {
+            processes: vec![r1],
+            seeds,
+            observed,
+            ..BgpInput::default()
+        }
+    }
+
+    #[test]
+    fn prefixes_with_another_collected_selection_share_no_class() {
+        let (a, b) = (ip4(192, 0, 2, 1), ip4(192, 0, 2, 5));
+        let input = tie(&[
+            ("198.51.100.0/24", a),
+            ("203.0.113.0/24", b),
+            ("192.0.2.128/25", a),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert_eq!(on.groups, off.groups);
+        assert_eq!(next_hop(&on, "r1", "198.51.100.0/24"), Some(a));
+        assert_eq!(next_hop(&on, "r1", "203.0.113.0/24"), Some(b));
+        assert_eq!(next_hop(&on, "r1", "192.0.2.128/25"), Some(a));
+        let p = table(&on, "198.51.100.0/24");
+        assert!(Arc::ptr_eq(&p.rows, &table(&on, "192.0.2.128/25").rows));
+        assert!(!Arc::ptr_eq(&p.rows, &table(&on, "203.0.113.0/24").rows));
+        assert!(on.groups.iter().all(|g| g.used_observed));
     }
 
     #[test]
