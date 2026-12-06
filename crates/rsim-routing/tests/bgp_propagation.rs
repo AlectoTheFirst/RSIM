@@ -15,6 +15,7 @@ use rsim_routing::bgp::{
     RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind, SessionStage, SetAction,
     compute, export, install_candidates, receive,
 };
+use rsim_routing::bgp::{BaseBgp, compute_on};
 use rsim_routing::bgp::{ConvergenceKind, Method, Note, Observed, RouteAt, RoutingStage};
 
 const P: &str = "203.0.113.0/24";
@@ -599,6 +600,84 @@ fn a_fixed_point_that_the_collected_selection_does_not_mark_gives_no_collected_s
     lab.input.observed[0].peers.insert(ip("192.0.2.1"));
     let r = lab.run();
     assert_ne!(r.groups[0].parts[0].method, Method::CollectedState);
+}
+
+#[test]
+fn a_scenario_reuses_a_base_group_that_the_collected_selection_does_not_decide() {
+    const Q: &str = "198.51.100.0/24";
+    let mut lab = dual_homed(Some(1));
+    observe(&mut lab, "r1", &["192.0.2.5"]);
+    lab.seed("r1", "192.0.2.9", 64501, Q, &[64501], None);
+    lab.input.observed.push(Observed {
+        device: "r1".to_string(),
+        vrf: "default".to_string(),
+        key: key(Q),
+        next_hops: BTreeSet::from([ip("192.0.2.9")]),
+        peers: BTreeSet::new(),
+    });
+    let mut base = lab.run();
+    let group = |r: &rsim_routing::bgp::BgpResult, p: &str| {
+        r.groups
+            .iter()
+            .position(|g| g.keys.contains(&key(p)))
+            .unwrap()
+    };
+    let (gp, gq) = (group(&base, P), group(&base, Q));
+    assert!(base.groups[gp].used_observed);
+    assert!(!base.groups[gq].used_observed);
+    assert_eq!(
+        base.groups[gq].convergence.kind(),
+        ConvergenceKind::Converged
+    );
+    // A marker in the base result shows which groups the scenario reuses.
+    base.groups[gp].rounds = 999;
+    base.groups[gq].rounds = 999;
+
+    let mut scenario = lab.input.clone();
+    scenario.observed.clear();
+    let r = compute_on(
+        &scenario,
+        &lab.igp,
+        &BaseBgp {
+            input: &lab.input,
+            igp: &lab.igp,
+            result: &base,
+        },
+    )
+    .unwrap();
+    assert_eq!(r.groups[group(&r, Q)].rounds, 999);
+    assert_eq!(
+        best(&r, "r1", Q).unwrap().best.next_hop,
+        Some(ip("192.0.2.9"))
+    );
+    let p = &r.groups[group(&r, P)];
+    assert_ne!(p.rounds, 999);
+    assert_eq!(
+        p.convergence.kind(),
+        ConvergenceKind::MultipleStableOutcomes
+    );
+}
+
+#[test]
+fn a_collected_selection_that_decides_nothing_leaves_the_group_reusable() {
+    // The MED pair of 2 neighbour ASes stops the uniqueness check, and the
+    // collected selection marks a path that is not the best path.
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1")
+        .options
+        .compare_routerid = true;
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], Some(20));
+    lab.seed("r1", "192.0.2.5", 64501, P, &[64501], Some(10));
+    observe(&mut lab, "r1", &[]);
+    lab.input.observed[0].peers.insert(ip("192.0.2.5"));
+    let r = lab.run();
+    assert_ne!(r.groups[0].parts[0].method, Method::CollectedState);
+    assert_eq!(r.groups[0].convergence.kind(), ConvergenceKind::Converged);
+    assert!(!r.groups[0].used_observed);
+    assert_eq!(
+        best(&r, "r1", P).unwrap().best.next_hop,
+        Some(ip("192.0.2.1"))
+    );
 }
 
 #[test]

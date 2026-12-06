@@ -5871,6 +5871,7 @@ mod layer_tests {
                         rounds: 1,
                         fixed_point: true,
                         parts: Vec::new(),
+                        used_observed: false,
                     },
                     rsim_routing::bgp::GroupResult {
                         keys: BTreeSet::from([RouteKey::unicast(p_stable)]),
@@ -5878,6 +5879,7 @@ mod layer_tests {
                         rounds: 1,
                         fixed_point: true,
                         parts: Vec::new(),
+                        used_observed: false,
                     },
                 ],
                 worst: rsim_routing::bgp::ConvergenceKind::Converged,
