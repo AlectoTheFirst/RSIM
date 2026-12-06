@@ -1514,3 +1514,24 @@ fn the_global_table_stays_when_the_section_of_all_vrfs_is_not_collected() {
     assert_eq!(rib.notes.len(), 1, "{:?}", rib.notes);
     assert!(rib.notes[0].starts_with("section rib not collected"));
 }
+
+#[test]
+fn an_ip_nat_line_that_is_not_lowered_with_no_outside_interface_makes_the_nat_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec())
+        .unwrap()
+        .replace(" ip nat outside\n", "")
+        .replace(
+            "ip nat translation timeout 3600\n",
+            "ip nat outside source static 198.51.100.77 192.0.2.5\nip nat translation timeout 3600\n",
+        );
+    let t = twin_of_config(&config);
+    let (verdict, steps) = only(&run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "192.0.2.200",
+        "198.51.100.77",
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "edge1/dnat config not supported"), "{steps:#?}");
+}

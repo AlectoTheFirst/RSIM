@@ -1175,8 +1175,11 @@ impl L<'_> {
                     FRule::unhandled(text.clone(), span)
                 }
             };
+            // A rule that is not lowered applies on each interface when the
+            // config has no outside interface.
+            let other = matches!(r.kind, NatKind::Other(_));
+            scopes.push((!other || !outside.is_empty()).then(|| outside.clone()));
             rules.push(rule);
-            scopes.push(Some(outside.clone()));
         }
         (rules, scopes)
     }
@@ -1350,7 +1353,14 @@ impl L<'_> {
                     }
                 }
                 NatKind::Other(text) => {
-                    out.push((scope.clone(), FRule::unhandled(text.clone(), span)));
+                    // A rule that is not lowered applies on each interface
+                    // when the config has no inside or no outside interface.
+                    let any = |s: &BTreeSet<InterfaceId>| (!s.is_empty()).then(|| s.clone());
+                    let wide = NatScope {
+                        ingress: any(inside),
+                        egress: any(outside),
+                    };
+                    out.push((wide, FRule::unhandled(text.clone(), span)));
                 }
             }
         }
