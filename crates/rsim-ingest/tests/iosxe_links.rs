@@ -8,9 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use rsim_core::{
+    Attr, Branch, BridgeDomainId, Context, FieldValue, FlowState, Outcome, PacketSet, PortId,
+    SetSpec,
+};
 use rsim_core::{FunctionId, Header, InterfaceId, Mac, PROTO_TCP, Prefix, PrefixTable, SourceSpan};
 use rsim_core::{TriePrefixTable, VerdictKind, VlanTag};
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_functions::{HostMac, HostResolution, Meta};
 use rsim_ingest::collected::Collected;
 use rsim_ingest::estate::{Estate, Input, assemble};
@@ -2684,4 +2688,176 @@ fn a_vyos_s_tag_with_no_protocol_has_the_tpid_0x88a8() {
         ),
         "{steps:#?}"
     );
+}
+
+/// The campus with the `dot1q-tunnel` port GigabitEthernet1/0/30 of VLAN
+/// 100, the trunk GigabitEthernet1/0/31 of VLAN 100 and the trunk
+/// GigabitEthernet1/0/32 with the line `mapping` and the VLAN 200 on acc1.
+fn qinq_campus(mapping: &str) -> Estate {
+    let text = String::from_utf8(acc1_clean()).unwrap().replacen(
+        "interface GigabitEthernet0/0\n",
+        &format!(
+            "interface GigabitEthernet1/0/30\n switchport access vlan 100\n switchport mode dot1q-tunnel\n l2protocol-tunnel cdp\n!\n\
+             interface GigabitEthernet1/0/31\n switchport trunk allowed vlan 100\n switchport mode trunk\n!\n\
+             interface GigabitEthernet1/0/32\n switchport trunk allowed vlan 200\n switchport mode trunk\n{mapping}!\n\
+             interface GigabitEthernet0/0\n"
+        ),
+        1,
+    );
+    campus_with(text.as_bytes())
+}
+
+/// The branches of the function `f` for `input` in the bridge domain of
+/// `vlan`, or with no bridge domain. The branches partition the input.
+fn apply(t: &Twin, f: &str, input: &PacketSet, vlan: Option<u16>) -> Vec<Branch> {
+    let ctx = Context {
+        bridge_domain: match vlan {
+            Some(v) => Attr::Known(BridgeDomainId::new(format!("acc1/vlan{v}"))),
+            None => Attr::Unset,
+        },
+        ingress_port: Attr::Known(PortId::new("test")),
+        ..Context::default()
+    };
+    let out = t
+        .function(&FunctionId::new(f))
+        .unwrap_or_else(|| panic!("no function {f}"))
+        .apply(input, &ctx, &FlowState::default());
+    check_partition(input, &out).unwrap();
+    out
+}
+
+/// The frames with the outer VLAN `outer` and the inner VLAN `inner`, or
+/// untagged with no `outer`.
+fn tagged_frames(t: &Twin, outer: Option<u16>, inner: Option<u16>) -> PacketSet {
+    let set = PacketSet::from_spec(
+        &t.arena(None),
+        &SetSpec {
+            vlan: outer.map(|v| vec![(v, v)]),
+            inner_vlan: inner.map(|v| vec![(v, v)]),
+            ..SetSpec::default()
+        },
+    );
+    if outer.is_some() {
+        set
+    } else {
+        set.set_vlan(None)
+    }
+}
+
+/// The outer VLAN and the inner VLAN of a frame of the only branch.
+fn only_tags(out: &[Branch]) -> (FieldValue<u16>, FieldValue<u16>) {
+    assert_eq!(out.len(), 1, "{out:#?}");
+    let w = out[0].packets.witness().unwrap().current;
+    (w.vlan, w.inner_vlan)
+}
+
+#[test]
+fn a_tunnel_port_of_ios_xe_pushes_and_removes_the_tag_of_its_vlan() {
+    let e = qinq_campus("");
+    let unread = e.unread["acc1"].clone();
+    assert!(
+        !unread
+            .iter()
+            .any(|l| l.contains("dot1q-tunnel") || l.contains("l2protocol-tunnel")),
+        "{unread:#?}"
+    );
+    let t = twin_of(e);
+    for (input, inner) in [
+        (tagged_frames(&t, None, None), FieldValue::Absent),
+        (tagged_frames(&t, Some(20), None), FieldValue::Known(20)),
+    ] {
+        let pushed = apply(&t, "acc1/port/GigabitEthernet1/0/30/in", &input, None);
+        assert_eq!(
+            pushed[0].outcome,
+            Outcome::Forward(FunctionId::new("acc1/port/GigabitEthernet1/0/30/tunnel"))
+        );
+        let out = apply(
+            &t,
+            "acc1/port/GigabitEthernet1/0/30/tunnel",
+            &pushed[0].packets,
+            None,
+        );
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("acc1/mac"))
+        );
+        assert_eq!(
+            out[0].ctx.bridge_domain,
+            Attr::Known(BridgeDomainId::new("acc1/vlan100"))
+        );
+        let trunk = apply(
+            &t,
+            "acc1/port/GigabitEthernet1/0/31/out",
+            &out[0].packets,
+            Some(100),
+        );
+        assert_eq!(only_tags(&trunk), (FieldValue::Known(100), inner));
+    }
+    // The trunk takes the frames of the tunnel VLAN with 2 tags, and the
+    // tunnel port sends them with the inner tag only.
+    let two = tagged_frames(&t, Some(100), Some(20));
+    let out = apply(&t, "acc1/port/GigabitEthernet1/0/31/in", &two, None);
+    assert_eq!(
+        out[0].outcome,
+        Outcome::Forward(FunctionId::new("acc1/mac"))
+    );
+    let out = apply(&t, "acc1/port/GigabitEthernet1/0/30/out", &two, Some(100));
+    assert_eq!(only_tags(&out), (FieldValue::Known(20), FieldValue::Absent));
+}
+
+#[test]
+fn a_vlan_mapping_of_ios_xe_translates_the_tag_in_both_directions() {
+    let t = twin_of(qinq_campus(" switchport vlan mapping 110 200\n"));
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/in",
+        &tagged_frames(&t, Some(110), None),
+        None,
+    );
+    assert_eq!(out.len(), 1, "{out:#?}");
+    assert_eq!(
+        out[0].ctx.bridge_domain,
+        Attr::Known(BridgeDomainId::new("acc1/vlan200"))
+    );
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/out",
+        &tagged_frames(&t, None, None),
+        Some(200),
+    );
+    assert_eq!(
+        only_tags(&out),
+        (FieldValue::Known(110), FieldValue::Absent)
+    );
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/in",
+        &tagged_frames(&t, Some(200), None),
+        None,
+    );
+    assert_eq!(out[0].outcome, Outcome::Unknown);
+    assert_eq!(
+        out[0].reason.detail,
+        "frame with the translated VLAN 200 of a VLAN mapping"
+    );
+}
+
+#[test]
+fn a_selective_qinq_mapping_of_ios_xe_stays_an_unhandled_line() {
+    let e = qinq_campus(" switchport vlan mapping 20 dot1q-tunnel 200\n");
+    let paths: Vec<&str> = e.coverage["acc1"].ranked().iter().map(|r| r.0).collect();
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.contains("switchport vlan mapping 20 dot1q-tunnel 200")),
+        "{paths:#?}"
+    );
+    let t = twin_of(e);
+    let out = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/in",
+        &tagged_frames(&t, Some(20), None),
+        None,
+    );
+    assert_eq!(out[0].outcome, Outcome::Unknown);
 }

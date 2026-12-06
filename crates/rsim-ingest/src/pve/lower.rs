@@ -818,6 +818,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let out_id = l.id(&format!("{name}/out"));
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
+            stacked: Default::default(),
             meta,
             port: pid.clone(),
             native: m.native.clone(),
@@ -974,6 +975,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             });
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
+                stacked: Default::default(),
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),
@@ -1118,6 +1120,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
     if !lay.bridges.is_empty() {
         let meta = l.meta("mac", vec![]);
         l.push(MacLookup {
+            stacked: Default::default(),
             meta,
             tables,
             egress,
@@ -1126,6 +1129,10 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             blocked: BTreeMap::new(),
         });
         let meta = l.meta("flood", vec![]);
-        l.push(Flood { meta, ports: flood });
+        l.push(Flood {
+            meta,
+            ports: flood,
+            stacked: Default::default(),
+        });
     }
 }

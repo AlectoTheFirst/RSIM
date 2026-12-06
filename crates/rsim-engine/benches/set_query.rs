@@ -66,6 +66,7 @@ fn wide_flood(ports: u8) -> Twin {
         }));
         let out_id = sw.id(&format!("{pname}/out"));
         fns.push(Arc::new(PortEgress {
+            stacked: Default::default(),
             meta: sw.meta(&format!("{pname}/out"), 200 + k as u32, 200 + k as u32),
             port: p.clone(),
             native: Some(lan.clone()),
@@ -98,6 +99,7 @@ fn wide_flood(ports: u8) -> Twin {
         });
     }
     fns.push(Arc::new(MacLookup {
+        stacked: Default::default(),
         meta: sw.meta("mac", 300, 300),
         tables: BTreeMap::from([(lan.clone(), mac_table)]),
         egress,
@@ -106,6 +108,7 @@ fn wide_flood(ports: u8) -> Twin {
         blocked: BTreeMap::new(),
     }));
     fns.push(Arc::new(Flood {
+        stacked: Default::default(),
         meta: sw.meta("flood", 301, 301),
         ports: BTreeMap::from([(lan, flood_ports)]),
     }));

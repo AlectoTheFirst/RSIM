@@ -855,6 +855,7 @@ pub fn lower(
             let out_name = format!("port/{}/out", p.idx);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
+                stacked: Default::default(),
                 meta,
                 port: pid.clone(),
                 native: native.map(|n| l.bd(n)),
@@ -1004,6 +1005,7 @@ pub fn lower(
                 }
                 let meta = l.meta(d, &name, vec![l.dev_span(d)]);
                 l.out.functions.push(Arc::new(PortEgress {
+                    stacked: Default::default(),
                     meta,
                     port: pid.clone(),
                     native: Some(l.bd(n)),
@@ -1044,6 +1046,7 @@ pub fn lower(
             let out_name = format!("{}/out", sp.port);
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
+                stacked: Default::default(),
                 meta,
                 port: pid.clone(),
                 native: Some(l.bd(n)),
@@ -1171,6 +1174,7 @@ pub fn lower(
             }
             let meta = l.meta(d, "mac/isolated", vec![l.dev_span(d)]);
             l.out.functions.push(Arc::new(MacLookup {
+                stacked: Default::default(),
                 meta,
                 tables: mac_tables.clone(),
                 egress: egress.clone(),
@@ -1186,10 +1190,15 @@ pub fn lower(
                 })
                 .collect();
             let meta = l.meta(d, "flood/isolated", vec![l.dev_span(d)]);
-            l.out.functions.push(Arc::new(Flood { meta, ports }));
+            l.out.functions.push(Arc::new(Flood {
+                meta,
+                ports,
+                stacked: Default::default(),
+            }));
         }
         let meta = l.meta(d, "mac", vec![l.dev_span(d)]);
         l.out.functions.push(Arc::new(MacLookup {
+            stacked: Default::default(),
             meta,
             tables: mac_tables,
             egress,
@@ -1198,7 +1207,11 @@ pub fn lower(
             blocked,
         }));
         let meta = l.meta(d, "flood", vec![l.dev_span(d)]);
-        l.out.functions.push(Arc::new(Flood { meta, ports: flood }));
+        l.out.functions.push(Arc::new(Flood {
+            meta,
+            ports: flood,
+            stacked: Default::default(),
+        }));
     }
 
     // Host attachment points, endpoints and attachment records.

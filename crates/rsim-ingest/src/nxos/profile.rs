@@ -349,6 +349,46 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     t
 }
 
+/// The TPID of the tag that a `dot1q-tunnel` port pushes. The source of the
+/// Q-in-Q tunnels and the VLAN mapping of NX-OS is "Cisco Nexus 9000 Series
+/// NX-OS Interfaces Configuration Guide, Release 10.6(x)", chapter
+/// "Configuring Q-in-Q VLAN Tunnels".
+///
+/// - A `dot1q-tunnel` port puts each customer frame in its access VLAN and
+///   pushes the tag of that VLAN: "You assign the tunnel port interface to
+///   an access VLAN ID that is unique to each customer", section "Q-in-Q
+///   Tunneling". A frame with 2 tags on the port is `Unknown`:
+///   "Hierarchical tagging, or multi-level dot1q tagging Q-in-Q, is not
+///   supported".
+/// - The switch forwards a frame with 2 tags by its outer tag in the VLAN
+///   of a tunnel port: "MAC address learning for Q-in-Q tagged packets is
+///   based on the outer VLAN (Service Provider VLAN) tag", section
+///   "Guidelines and Limitations for Q-in-Q Tunneling and Layer 2 Protocol
+///   Tunneling". A trunk keeps the inner tag of such a frame. A trunk whose
+///   native VLAN is a tunnel VLAN gives `Unknown` for a frame with 2 tags,
+///   section "Native VLAN Hazards". In each other VLAN a frame with 2 tags
+///   is `Unknown`.
+/// - `switchport vlan mapping <vlan> <translated vlan>` on a trunk puts the
+///   frames of the tag `<vlan>` in the translated VLAN, and the trunk sends
+///   the frames of the translated VLAN with the tag `<vlan>`: "On the
+///   outgoing interface, traffic is converted back to the original VLAN",
+///   section "Port VLAN Mappings". The mapping needs
+///   `switchport vlan mapping enable`: "VLAN translation is disabled by
+///   default", section "Configure Port VLAN Mapping on VLANs". No section
+///   states the handling of a frame with the tag of the translated VLAN,
+///   and it is `Unknown`. The selective forms with `dot1q-tunnel` and the
+///   form with `inner` are not lowered.
+/// - The TPID of the pushed tag: "The switch default EtherType is 0x8100
+///   for 802.1Q and Q-in-Q encapsulations", section "Change the EtherType
+///   for Q-in-Q". The line `switchport dot1q ethertype` is unhandled.
+///
+/// Not confirmed against a device.
+pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The VLANs that a VLAN mapping cannot use. The chapter of
+/// [`TUNNEL_TPID`] states none. The native VLAN of the port gives `Unknown`.
+pub const VLAN_MAPPING_RESERVED: &[(u16, u16)] = &[];
+
 /// The member states of `show port-channel summary`, after HST
 /// `cisco_common.parse_mtu`: `P` is a member that forwards.
 pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {

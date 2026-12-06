@@ -4,8 +4,11 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{FunctionId, Header, PROTO_TCP, PROTO_UDP, VerdictKind, VrfId};
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_core::{
+    Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP, PROTO_UDP,
+    PacketSet, SetSpec, VerdictKind, VrfId,
+};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_functions::RouteLookup;
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
@@ -2456,5 +2459,264 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
             "leaf1/handoff/Ethernet1/2 VLAN 100 to leaf1/in/Ethernet1/2.100"
         ),
         "{steps:#?}"
+    );
+}
+
+/// The leaf with the VLANs 300 and 310, the `dot1q-tunnel` port
+/// Ethernet1/20 of VLAN 300, the trunk Ethernet1/21 of VLAN 300, the trunk
+/// Ethernet1/22 with the lines `mapping` and the access port Ethernet1/23
+/// of VLAN 310, and a MAC on each of these ports, with the unread lines.
+fn qinq_twin(mapping: &str) -> (Twin, Vec<String>) {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "interface mgmt0\n",
+        &format!(
+            "vlan 300\n\nvlan 310\n\n\
+             interface Ethernet1/20\n  switchport\n  switchport mode dot1q-tunnel\n  switchport access vlan 300\n  l2protocol tunnel stp\n  no shutdown\n\n\
+             interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 300\n  no shutdown\n\n\
+             interface Ethernet1/22\n  switchport\n  switchport mode trunk\n{mapping}  switchport trunk allowed vlan 310\n  no shutdown\n\n\
+             interface Ethernet1/23\n  switchport\n  switchport access vlan 310\n  no shutdown\n\n\
+             interface mgmt0\n"
+        ),
+        1,
+    );
+    let mut c = collected();
+    c.macs.extend([
+        mac_row(300, "00:00:5e:00:53:31", "Eth1/20", 20),
+        mac_row(300, "00:00:5e:00:53:32", "Eth1/21", 21),
+        mac_row(310, "00:00:5e:00:53:34", "Eth1/22", 22),
+        mac_row(310, "00:00:5e:00:53:33", "Eth1/23", 23),
+    ]);
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: c,
+        sections: sections(),
+    }]);
+    let unread = e.unread["leaf1"].clone();
+    (e.builder.build().expect("the twin builds"), unread)
+}
+
+/// The frames to `mac` with the outer VLAN `outer` and the inner VLAN
+/// `inner`, or untagged with no `outer`.
+fn frames(t: &Twin, mac: &str, outer: Option<u16>, inner: Option<u16>) -> PacketSet {
+    let spec = SetSpec {
+        dst_mac: Some(vec![mac.parse().unwrap()]),
+        vlan: outer.map(|v| vec![(v, v)]),
+        inner_vlan: inner.map(|v| vec![(v, v)]),
+        ..SetSpec::default()
+    };
+    let set = PacketSet::from_spec(&t.arena(None), &spec);
+    if outer.is_some() {
+        set
+    } else {
+        set.set_vlan(None)
+    }
+}
+
+/// The branches at the ends of the forwarded branches from the function
+/// `start`, each with the functions of its way. Each step partitions its
+/// input.
+fn walk(t: &Twin, start: &str, input: PacketSet) -> Vec<(Vec<String>, Branch)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(
+        vec![start.to_string()],
+        input,
+        Context::default(),
+        FlowState::default(),
+    )];
+    while let Some((way, set, ctx, state)) = todo.pop() {
+        let f = t
+            .function(&FunctionId::new(way.last().unwrap()))
+            .unwrap_or_else(|| panic!("no function {way:?}"));
+        let branches = f.apply(&set, &ctx, &state);
+        check_partition(&set, &branches).unwrap();
+        for b in branches {
+            match &b.outcome {
+                Outcome::Forward(next) if way.len() < 12 => {
+                    let mut w = way.clone();
+                    w.push(next.to_string());
+                    todo.push((w, b.packets.clone(), b.ctx.clone(), b.state.clone()));
+                }
+                _ => out.push((way.clone(), b)),
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The outer VLAN, its TPID and the inner VLAN of a frame of a set.
+type TagFields = (FieldValue<u16>, FieldValue<u16>, FieldValue<u16>);
+
+fn tags(set: &PacketSet) -> TagFields {
+    let w = set.witness().unwrap().current;
+    (w.vlan, w.vlan_tpid, w.inner_vlan)
+}
+
+/// The one end of the frames from `start`: its last function, its reason
+/// and its tags.
+fn one_end(t: &Twin, start: &str, input: PacketSet) -> (String, String, TagFields) {
+    let ends = walk(t, start, input);
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    let (way, b) = &ends[0];
+    (
+        way.last().unwrap().clone(),
+        b.reason.detail.clone(),
+        tags(&b.packets),
+    )
+}
+
+const UNTAGGED: TagFields = (FieldValue::Absent, FieldValue::Absent, FieldValue::Absent);
+
+#[test]
+fn a_tunnel_port_pushes_the_tag_of_its_vlan_and_a_trunk_keeps_the_customer_tag() {
+    let (t, unread) = qinq_twin("");
+    assert_eq!(unread, Vec::<String>::new());
+    let to_trunk = "00:00:5e:00:53:32";
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, to_trunk, None, None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/21/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/21");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(300),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    let (end, _, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, to_trunk, Some(20), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/21/out");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(300),
+            FieldValue::Known(0x8100),
+            FieldValue::Known(20)
+        )
+    );
+    // A frame with 2 tags gets no third tag.
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, to_trunk, Some(20), Some(5)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/20/in");
+    assert_eq!(why, "2 VLAN tags before the push on port Ethernet1/20");
+}
+
+#[test]
+fn a_tunnel_port_removes_the_tag_of_its_vlan_from_a_frame_of_the_trunk() {
+    let (t, _) = qinq_twin("");
+    let to_tunnel = "00:00:5e:00:53:31";
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/21/in",
+        frames(&t, to_tunnel, Some(300), Some(20)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/20/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/20");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(20),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    let (_, _, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/21/in",
+        frames(&t, to_tunnel, Some(300), None),
+    );
+    assert_eq!(got, UNTAGGED);
+}
+
+#[test]
+fn a_frame_with_2_tags_of_a_vlan_with_no_tunnel_port_is_unknown() {
+    let (t, _) = qinq_twin("");
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/23/in",
+        frames(&t, "00:00:5e:00:53:34", Some(310), Some(20)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/23/in");
+    assert_eq!(why, "2 VLAN tags, device behaviour not known");
+}
+
+#[test]
+fn a_vlan_mapping_translates_the_tag_in_both_directions() {
+    let (t, unread) =
+        qinq_twin("  switchport vlan mapping enable\n  switchport vlan mapping 110 310\n");
+    assert_eq!(unread, Vec::<String>::new());
+    let (end, _, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(110), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/23/out");
+    assert_eq!(got, UNTAGGED);
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/23/in",
+        frames(&t, "00:00:5e:00:53:34", None, None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/22");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(110),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    // A frame with the tag of the translated VLAN.
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(310), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/in");
+    assert_eq!(why, "frame with the translated VLAN 310 of a VLAN mapping");
+}
+
+#[test]
+fn a_vlan_mapping_with_no_enable_line_gives_unknown() {
+    let (t, _) = qinq_twin("  switchport vlan mapping 110 310\n");
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(110), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/in");
+    assert!(
+        why.contains("Ethernet1/22: VLAN mapping not enabled"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_selective_qinq_mapping_stays_an_unhandled_line_of_its_port() {
+    let (t, _) = qinq_twin(
+        "  switchport vlan mapping enable\n  switchport vlan mapping 20-30 dot1q-tunnel 310\n",
+    );
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(20), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/in");
+    assert!(
+        why.contains("options not lowered: switchport vlan mapping 20-30 dot1q-tunnel 310"),
+        "{why}"
     );
 }

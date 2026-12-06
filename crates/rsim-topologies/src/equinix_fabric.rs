@@ -206,6 +206,7 @@ fn switch(
         }));
         let out = dev.id(&format!("{p}/out"));
         fns.push(Arc::new(PortEgress {
+            stacked: Default::default(),
             meta: dev.meta(&format!("{p}/out"), line + 1, line + 1),
             port: port.clone(),
             native: native.clone(),
@@ -244,6 +245,7 @@ fn switch(
         );
     }
     fns.push(Arc::new(MacLookup {
+        stacked: Default::default(),
         meta: dev.meta("mac", 50, 50),
         tables,
         egress,
@@ -252,6 +254,7 @@ fn switch(
         blocked: BTreeMap::new(),
     }));
     fns.push(Arc::new(Flood {
+        stacked: Default::default(),
         meta: dev.meta("flood", 51, 51),
         ports: flood,
     }));
