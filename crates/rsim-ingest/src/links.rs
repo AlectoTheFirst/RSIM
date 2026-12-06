@@ -556,7 +556,9 @@ pub struct Placed {
     /// one table.
     pub hosts: Arc<TriePrefixTable<HostMac>>,
     pub local: Vec<Prefix>,
-    pub gateway: Option<HostMac>,
+    /// The gateway MACs of the SVIs, with no 2 of the same MAC, in the
+    /// order of the MACs.
+    pub gateway: Vec<HostMac>,
 }
 
 /// A synthetic neighbour entry inferred from the far port of a `link-add` layer.
@@ -2417,8 +2419,8 @@ fn place(
     for (id, dev, port, m, a) in keep {
         // The host table of the first switch with an SVI, with the
         // endpoints of all of them. The networks are those of the SVIs with
-        // VLAN facts when all have the same, else none. The gateway is the
-        // gateway of those SVIs when all have the same MAC, else none.
+        // VLAN facts when all have the same, else none. The gateways are the
+        // gateway MACs of those SVIs when each has one, else none.
         let Some((s, v)) = a.svis.iter().next().cloned() else {
             continue;
         };
@@ -2428,9 +2430,8 @@ fn place(
             .filter_map(|x| Some((x, switches[&x.0].vlans.get(&x.1)?)))
             .collect();
         let nets = |x: &VlanInfo| x.local.iter().copied().collect::<BTreeSet<Prefix>>();
-        let gw = |x: &VlanInfo| x.gateway.as_ref().map(|h| h.mac);
         let (local, gateway) = match facts.first() {
-            None => (Vec::new(), None),
+            None => (Vec::new(), Vec::new()),
             Some((_, first)) => {
                 let list = || {
                     facts
@@ -2444,15 +2445,22 @@ fn place(
                         "{id}: the SVIs {} differ in their networks, no networks and no gateway",
                         list()
                     ));
-                    (Vec::new(), None)
-                } else if !facts.iter().all(|(_, x)| gw(x) == gw(first)) {
+                    (Vec::new(), Vec::new())
+                } else if let Some(((s, v), _)) = facts
+                    .iter()
+                    .find(|(_, x)| x.gateway.is_none())
+                    .filter(|_| facts.iter().any(|(_, x)| x.gateway.is_some()))
+                {
                     out.notes.entry(dev.clone()).or_default().push(format!(
-                        "{id}: the SVIs {} differ in their gateway MAC, no gateway",
-                        list()
+                        "{id}: the SVI {s} VLAN {v} has no gateway MAC, no gateway"
                     ));
-                    (first.local.clone(), None)
+                    (first.local.clone(), Vec::new())
                 } else {
-                    (first.local.clone(), first.gateway.clone())
+                    let mut by_mac: BTreeMap<Mac, HostMac> = BTreeMap::new();
+                    for g in facts.iter().filter_map(|(_, x)| x.gateway.as_ref()) {
+                        by_mac.entry(g.mac).or_insert_with(|| g.clone());
+                    }
+                    (first.local.clone(), by_mac.into_values().collect())
                 }
             }
         };

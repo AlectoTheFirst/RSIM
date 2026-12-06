@@ -3633,7 +3633,7 @@ fn assemble_pass(
                     if let Some(table) = hosts {
                         existing.hosts = std::sync::Arc::new(table);
                     }
-                    if existing.gateway.is_none() {
+                    if existing.gateway.is_empty() {
                         existing.gateway = ep.gateway.clone();
                     }
                     for prefix in &ep.local {

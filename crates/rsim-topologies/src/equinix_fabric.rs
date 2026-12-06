@@ -537,7 +537,7 @@ pub fn equinix_fabric() -> TwinBuilder {
             interface: InterfaceId::new(h.port),
             hosts: known.clone(),
             local: vec![pfx(h.net)],
-            gateway: None,
+            gateway: Vec::new(),
             next: dev.id(&format!("{}/in", h.port)),
         }));
         builder.endpoint(Endpoint {

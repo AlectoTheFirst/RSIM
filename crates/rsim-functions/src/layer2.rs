@@ -286,6 +286,16 @@ pub(crate) fn with_two_tags(
 /// A MAC with its provenance and the packets that it applies to.
 type Resolved = (Mac, Vec<SourceSpan>, PacketSet);
 
+/// A destination MAC of a host resolution with its provenance, its packets,
+/// the word of the trace and the candidate of a gateway.
+type Target = (
+    Mac,
+    Vec<SourceSpan>,
+    PacketSet,
+    &'static str,
+    Option<Alternative>,
+);
+
 /// A host with its MAC address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostMac {
@@ -296,7 +306,9 @@ pub struct HostMac {
 /// The attachment point of hosts on a port or an SSID. It sets the source
 /// MAC from the source address and the destination MAC from the destination
 /// address: the MAC of a host on a local network, or else the MAC of the
-/// gateway. The frame leaves the host without a tag.
+/// gateway. With 2 or more gateways, the packets to a remote address go to
+/// each gateway as a candidate with the assumption of its MAC. The frame
+/// leaves the host without a tag.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostResolution {
     pub meta: Meta,
@@ -306,8 +318,9 @@ pub struct HostResolution {
     pub hosts: TriePrefixTable<HostMac>,
     /// The networks of the attachment point.
     pub local: Vec<Prefix>,
-    /// The MAC of the gateway of the attachment point.
-    pub gateway: Option<HostMac>,
+    /// The MACs of the gateways of the attachment point, with no 2 of the
+    /// same MAC, in the order of the MACs.
+    pub gateway: Vec<HostMac>,
     pub next: FunctionId,
 }
 
@@ -431,23 +444,38 @@ impl NetFunction for HostResolution {
                     }
                 };
                 unknown(unc, "destination address not known".into(), &mut out);
-                let mut targets: Vec<(Mac, Vec<SourceSpan>, PacketSet, String)> = Vec::new();
+                let mut targets: Vec<Target> = Vec::new();
                 for on_link in on_links {
                     let (dst, none, unc) = self.by_address(AddrField::Dst, &on_link);
                     unknown(none, "no MAC of the local destination".into(), &mut out);
                     unknown(unc, "destination address not known".into(), &mut out);
-                    targets.extend(
-                        dst.into_iter()
-                            .map(|(m, s, p)| (m, s, p, "the host".to_string())),
-                    );
+                    targets.extend(dst.into_iter().map(|(m, s, p)| (m, s, p, "the host", None)));
                 }
-                match &self.gateway {
-                    Some(g) => {
-                        targets.push((g.mac, g.spans.clone(), unmatched, "the gateway".to_string()))
+                let count = u32::try_from(self.gateway.len()).expect("too many gateways");
+                match self.gateway.as_slice() {
+                    [] => unknown(unmatched, "no gateway".into(), &mut out),
+                    [g] => targets.push((g.mac, g.spans.clone(), unmatched, "the gateway", None)),
+                    many => {
+                        for (i, g) in many.iter().enumerate() {
+                            let alt = Alternative {
+                                kind: AlternativeKind::Candidate,
+                                choice: self.meta.id.clone(),
+                                key: format!("gateway from {src_mac:?}"),
+                                index: u32::try_from(i).expect("too many gateways"),
+                                count,
+                                label: format!("gateway {:?}", g.mac),
+                            };
+                            targets.push((
+                                g.mac,
+                                g.spans.clone(),
+                                unmatched.clone(),
+                                "the gateway",
+                                Some(alt),
+                            ));
+                        }
                     }
-                    None => unknown(unmatched, "no gateway".into(), &mut out),
                 }
-                for (dst_mac, dst_spans, set, what) in targets {
+                for (dst_mac, dst_spans, set, what, alt) in targets {
                     let rw = Rewrite {
                         src_mac: Some(FieldValue::Known(src_mac)),
                         dst_mac: Some(FieldValue::Known(dst_mac)),
@@ -462,6 +490,11 @@ impl NetFunction for HostResolution {
                         state,
                     );
                     b.spans = src_spans.iter().chain(&dst_spans).cloned().collect();
+                    if let Some(a) = alt {
+                        b = b.with_alternative(a).with_assumption(format!(
+                            "the host sends to the gateway MAC {dst_mac:?}"
+                        ));
+                    }
                     push_nonempty(&mut out, b);
                 }
             }

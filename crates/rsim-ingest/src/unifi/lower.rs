@@ -1288,7 +1288,7 @@ pub fn lower(
             interface: InterfaceId::new(&loc.1),
             hosts: hosts.clone(),
             local,
-            gateway,
+            gateway: gateway.into_iter().collect(),
             next: l.id(d, &next),
         }));
     }
