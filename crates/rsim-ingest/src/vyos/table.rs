@@ -239,7 +239,15 @@ pub fn table(tables: &RouteTables) -> Table {
         let base = format!("interfaces/{kind}");
         t.push(&base, Handled, Node);
         t.push(&format!("{base}/*/vif"), Handled, Node);
-        for prefix in [format!("{base}/*"), format!("{base}/*/vif/*")] {
+        t.push(&format!("{base}/*/vif-s"), Handled, Node);
+        t.push(&format!("{base}/*/vif-s/*/protocol"), Handled, Subtree);
+        t.push(&format!("{base}/*/vif-s/*/vif-c"), Handled, Node);
+        for prefix in [
+            format!("{base}/*"),
+            format!("{base}/*/vif/*"),
+            format!("{base}/*/vif-s/*"),
+            format!("{base}/*/vif-s/*/vif-c/*"),
+        ] {
             t.push(&prefix, Handled, Node);
             for (opt, state, reach) in INTERFACE_OPTIONS {
                 t.push(&format!("{prefix}/{opt}"), *state, *reach);

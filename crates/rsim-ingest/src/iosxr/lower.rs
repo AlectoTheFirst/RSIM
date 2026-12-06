@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{
     FieldValue, FunctionId, InterfaceId, Mac, MacCond, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, PrefixTable, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, VrfId,
+    Prefix, PrefixTable, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, VlanTag, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -44,8 +44,11 @@ pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
     /// The span of its record in `show interfaces`.
     pub(crate) state: Option<SourceSpan>,
-    /// The VLAN of `encapsulation dot1q` of a sub-interface.
+    /// The VLAN of `encapsulation dot1q` of a sub-interface with one tag.
     pub(crate) dot1q: Option<u16>,
+    /// The outer tag and the inner tag of a sub-interface with
+    /// `second-dot1q`.
+    pub(crate) qinq: Option<(VlanTag, VlanTag)>,
     /// The IPv6 addresses of the config.
     pub(crate) ipv6: Vec<String>,
     /// The MAC of `show interfaces`.
@@ -373,10 +376,22 @@ pub fn lower(
         if admin.is_none() {
             p.unhandled.push("admin state not known".into());
         }
+        let tag = |vlan| VlanTag {
+            vlan,
+            tpid: super::profile::SECOND_DOT1Q_TPID,
+        };
+        let qinq = i.dot1q.zip(i.second_dot1q).map(|(d, c)| (tag(d.0), tag(c)));
+        if qinq.is_some()
+            && let Some(up) = cfg.interfaces.iter().find(|x| x.name == parent(&i.name))
+        {
+            p.unhandled
+                .extend(up.unhandled.iter().map(|u| format!("{}: {u}", up.name)));
+        }
         active.push(Port {
             i: p,
             state: s.map(|s| s.span.clone()),
-            dot1q: i.dot1q.map(|d| d.0),
+            dot1q: i.dot1q.filter(|_| qinq.is_none()).map(|d| d.0),
+            qinq,
             ipv6: i.ipv6.iter().map(|a| a.0.clone()).collect(),
             mac: s.and_then(|s| s.mac),
         });
@@ -503,7 +518,7 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
     out.extend(
         active
             .iter()
-            .filter(|p| p.i.name.contains('.') && p.dot1q.is_none())
+            .filter(|p| p.i.name.contains('.') && p.dot1q.is_none() && p.qinq.is_none())
             .map(|p| Unlowered {
                 name: p.i.name.clone(),
                 vlan: None,
@@ -1119,7 +1134,11 @@ pub(crate) fn handoffs(
                 .map(|p| l.id(&format!("in/{}", p.i.name))),
             tagged: mine
                 .iter()
-                .filter_map(|p| Some((p.dot1q?, l.id(&format!("in/{}", p.i.name)))))
+                .filter_map(|p| Some((VlanTag::dot1q(p.dot1q?), l.id(&format!("in/{}", p.i.name)))))
+                .collect(),
+            stacked: mine
+                .iter()
+                .filter_map(|p| Some((p.qinq?, l.id(&format!("in/{}", p.i.name)))))
                 .collect(),
         });
     }
@@ -1256,8 +1275,10 @@ fn egress_link(
     };
     let tag = if name == port {
         Some(Tag::Untagged)
+    } else if let Some((outer, inner)) = p.qinq {
+        Some(Tag::Two(outer, inner))
     } else {
-        p.dot1q.map(|v| Tag::Vlan(rsim_core::VlanTag::dot1q(v)))
+        p.dot1q.map(|v| Tag::Vlan(VlanTag::dot1q(v)))
     };
     let src = p.mac.or_else(|| {
         st.interfaces
