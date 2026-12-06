@@ -37,6 +37,45 @@ pub fn outside(
     out
 }
 
+/// The distance and the metric of the computed routes of the install of
+/// `candidates` into `computed`, and of the collected routes from the
+/// selected rows `rows` of a prefix, its distance and its metric. A value
+/// of a collected prefix whose rows differ in it is not known.
+pub fn sides(
+    candidates: &[Candidate],
+    computed: &Fib,
+    rows: impl IntoIterator<Item = (Prefix, Option<u64>, Option<u64>)>,
+) -> rsim_guard::Sides {
+    let attrs = |d: Option<u8>, m: Option<u32>| rsim_guard::Attrs {
+        distance: d,
+        metric: m,
+    };
+    let computed = rsim_routing::installed_attributes(candidates, computed)
+        .into_iter()
+        .map(|(p, (d, m))| (p, attrs(d, m)))
+        .collect();
+    let mut seen: BTreeMap<Prefix, Vec<(Option<u64>, Option<u64>)>> = BTreeMap::new();
+    for (p, d, m) in rows {
+        seen.entry(p).or_default().push((d, m));
+    }
+    let one = |v: Vec<Option<u64>>| -> Option<u64> {
+        let first = *v.first()?;
+        v.iter().all(|x| *x == first).then_some(first)?
+    };
+    let collected = seen
+        .into_iter()
+        .map(|(p, list)| {
+            let d = one(list.iter().map(|x| x.0).collect()).and_then(|d| u8::try_from(d).ok());
+            let m = one(list.iter().map(|x| x.1).collect()).and_then(|m| u32::try_from(m).ok());
+            (p, attrs(d, m))
+        })
+        .collect();
+    rsim_guard::Sides {
+        computed,
+        collected,
+    }
+}
+
 /// The candidates of the computed route table of a VRF for the IGP view of
 /// the BGP calculation, and the flag `COMPUTED_THROUGH_DEFAULT` of the
 /// vendor profile for their install.

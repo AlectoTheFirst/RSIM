@@ -85,6 +85,9 @@ pub struct RoutePath {
     pub other_vrf: Option<String>,
     /// True for a backup path, marked `(!)`.
     pub backup: bool,
+    /// The administrative distance and the metric of `[<distance>/<metric>]`.
+    pub distance: Option<u8>,
+    pub metric: Option<u32>,
     pub span: SourceSpan,
 }
 
@@ -530,6 +533,8 @@ fn rib(p: &Parsed, names: &Names) -> Rib {
             interface,
             other_vrf,
             backup: p.text(r, "BACKUP") == BACKUP_MARK,
+            distance: p.text(r, "DISTANCE").parse().ok(),
+            metric: p.text(r, "METRIC").parse().ok(),
             span,
         });
     }

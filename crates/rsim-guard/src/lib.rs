@@ -19,6 +19,22 @@ pub enum Class {
     Seeded,
 }
 
+/// The administrative distance and the metric of the route of one prefix.
+/// `None` for a value that the side does not know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attrs {
+    pub distance: Option<u8>,
+    pub metric: Option<u32>,
+}
+
+/// The attributes of the routes of the computed and the collected table,
+/// by prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sides {
+    pub computed: BTreeMap<Prefix, Attrs>,
+    pub collected: BTreeMap<Prefix, Attrs>,
+}
+
 /// A collected route of one prefix with the protocol word of the device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectedRoute {
@@ -97,7 +113,7 @@ pub struct Row {
     pub protocol: String,
     pub computed: Option<View>,
     pub collected: Option<View>,
-    /// The fields that differ, `kind` or `next_hops`.
+    /// The fields that differ: `kind`, `next_hops`, `distance` or `metric`.
     pub fields: Vec<&'static str>,
     pub reason: String,
     pub spans: Vec<SourceSpan>,
@@ -128,6 +144,18 @@ pub fn compare(
     computed: &Fib,
     collected: &Fib,
     routes: &BTreeMap<Prefix, CollectedRoute>,
+) -> Vec<Row> {
+    compare_with(vrf, computed, collected, routes, &Sides::default())
+}
+
+/// The rows of [`compare`], where a compared route also differs in the
+/// distance or the metric of `sides` when both sides know the value.
+pub fn compare_with(
+    vrf: &str,
+    computed: &Fib,
+    collected: &Fib,
+    routes: &BTreeMap<Prefix, CollectedRoute>,
+    sides: &Sides,
 ) -> Vec<Row> {
     let computed_routes: BTreeMap<Prefix, Route> = computed.entries().into_iter().collect();
     // The address families whose collected table lists local routes.
@@ -227,6 +255,18 @@ pub fn compare(
                         }
                         if mine_view.next_hops != theirs_view.next_hops {
                             fields.push("next_hops");
+                        }
+                        let a = sides.computed.get(&prefix).copied().unwrap_or_default();
+                        let b = sides.collected.get(&prefix).copied().unwrap_or_default();
+                        if let (Some(x), Some(y)) = (a.distance, b.distance)
+                            && x != y
+                        {
+                            fields.push("distance");
+                        }
+                        if let (Some(x), Some(y)) = (a.metric, b.metric)
+                            && x != y
+                        {
+                            fields.push("metric");
                         }
                         let category = if fields.is_empty() {
                             Category::Match

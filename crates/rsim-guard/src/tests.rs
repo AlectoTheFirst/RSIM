@@ -289,3 +289,37 @@ fn the_computed_local_routes_are_left_out_when_the_collected_table_lists_no_loca
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].category, Category::Match);
 }
+
+#[test]
+fn a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_both_sides_know() {
+    let r = route(
+        RouteKind::Learned(rsim_functions::RouteProtocol::Ospf),
+        vec![hop("eth0", Some("192.0.2.9"))],
+        1,
+    );
+    let fib: Fib = [(p("198.51.100.0/24"), r.clone()), (p("203.0.113.0/24"), r)]
+        .into_iter()
+        .collect();
+    let routes = BTreeMap::from([
+        (p("198.51.100.0/24"), compared("O")),
+        (p("203.0.113.0/24"), compared("O")),
+    ]);
+    let attrs = |d, m| Attrs {
+        distance: Some(d),
+        metric: m,
+    };
+    let sides = Sides {
+        computed: BTreeMap::from([
+            (p("198.51.100.0/24"), attrs(110, Some(20))),
+            (p("203.0.113.0/24"), attrs(110, Some(20))),
+        ]),
+        collected: BTreeMap::from([
+            (p("198.51.100.0/24"), attrs(120, Some(30))),
+            (p("203.0.113.0/24"), attrs(110, None)),
+        ]),
+    };
+    let rows = compare_with("default", &fib, &fib, &routes, &sides);
+    assert_eq!(rows[0].category, Category::Differ);
+    assert_eq!(rows[0].fields, ["distance", "metric"]);
+    assert_eq!(rows[1].category, Category::Match);
+}

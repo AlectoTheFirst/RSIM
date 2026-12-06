@@ -45,6 +45,8 @@ fn route(vrf: &str, prefix: &str, protocol: &str, iface: &str, hop: Option<&str>
         next_hop: hop.map(str::to_string),
         interface: Some(iface.into()),
         span: row_span("leaf1", "routes", "b1", 0),
+        distance: None,
+        metric: None,
     }
 }
 

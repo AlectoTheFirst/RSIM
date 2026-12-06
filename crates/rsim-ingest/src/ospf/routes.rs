@@ -138,16 +138,26 @@ impl OspfRoutes {
                 }
             }
             for (prefix, list) in by_prefix {
-                let computed = if list.len() > 1 {
-                    Route::unknown(
-                        KIND,
-                        "more than one OSPF process gives the route",
-                        list.iter().flat_map(|r| r.spans.iter().cloned()).collect(),
-                    )
-                } else {
-                    route(list[0], hop, interface_of)
+                let c = match list.as_slice() {
+                    [r] => {
+                        let c = Candidate::new(prefix, distance, route(r, hop, interface_of));
+                        if r.unknown.is_none() {
+                            c.with_metric(r.metric)
+                        } else {
+                            c
+                        }
+                    }
+                    _ => Candidate::new(
+                        prefix,
+                        distance,
+                        Route::unknown(
+                            KIND,
+                            "more than one OSPF process gives the route",
+                            list.iter().flat_map(|r| r.spans.iter().cloned()).collect(),
+                        ),
+                    ),
                 };
-                out.push(Candidate::new(prefix, distance, computed));
+                out.push(c);
             }
         }
         out

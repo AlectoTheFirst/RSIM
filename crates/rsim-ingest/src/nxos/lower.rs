@@ -1815,7 +1815,15 @@ impl L<'_> {
             ));
         }
         cands.extend(crate::guard::outside(&routes, t, PLATFORM));
-        let computed = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
+        let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
+        let sides = crate::guard::sides(
+            &cands,
+            &computed,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && r.vrf == vrf)
+                .filter_map(|r| Some((r.prefix.parse().ok()?, r.distance, r.metric))),
+        );
         if record {
             crate::scenario::finish(
                 pass,
@@ -1823,13 +1831,23 @@ impl L<'_> {
                 t,
                 &routes,
                 computed,
+                &sides,
                 &mut self.out.guard,
                 &mut self.out.base,
             );
         } else {
             let mut rows = Vec::new();
             let mut tables = Vec::new();
-            crate::scenario::finish(pass, vrf, t, &routes, computed, &mut rows, &mut tables);
+            crate::scenario::finish(
+                pass,
+                vrf,
+                t,
+                &routes,
+                computed,
+                &sides,
+                &mut rows,
+                &mut tables,
+            );
         }
     }
 }

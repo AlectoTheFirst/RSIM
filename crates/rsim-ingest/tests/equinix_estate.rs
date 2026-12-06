@@ -62,6 +62,8 @@ fn collected(dev: &str, vlan: u16, host: (&str, &str), far: (&str, &str)) -> Col
             next_hop: None,
             interface: Some(svi.clone()),
             span: row_span(dev, "routes", "b1", 0),
+            distance: None,
+            metric: None,
         }],
         links: vec![LinkRow {
             interface: svi.clone(),
@@ -333,6 +335,8 @@ fn a_path_through_a_network_edge_device_with_no_binding_crosses_the_circuit_and_
         next_hop: Some("192.0.2.30".into()),
         interface: Some("Vlan100".into()),
         span: row_span("sw-a", "routes", "b1", 1),
+        distance: None,
+        metric: None,
     });
     let e = assemble(vec![
         Input::Nxos {
@@ -393,6 +397,8 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
         next_hop: Some("192.0.2.30".into()),
         interface: Some("Vlan100".into()),
         span: row_span("sw-a", "routes", "b1", 1),
+        distance: None,
+        metric: None,
     });
     let mut account = edge_account();
     account.insert(

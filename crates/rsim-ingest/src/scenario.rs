@@ -184,8 +184,9 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
     found
 }
 
-/// The end of the RIB guard of a VRF, with the computed table `computed`
-/// and the collected route of each prefix in `routes`. A snapshot pass
+/// The end of the RIB guard of a VRF, with the computed table `computed`,
+/// the collected route of each prefix in `routes` and the distances and
+/// metrics of both tables in `sides`. A snapshot pass
 /// marks the collected table `t` with the guard rows and adds the rows to
 /// `rows`. A base pass also adds the tables and the collected routes of the
 /// VRF to `tables`. A scenario pass marks `t` with the rows of the base.
@@ -198,12 +199,13 @@ pub(crate) fn finish(
     t: &mut Fib,
     routes: &BTreeMap<Prefix, CollectedRoute>,
     computed: Fib,
+    sides: &rsim_guard::Sides,
     rows: &mut Vec<Row>,
     tables: &mut Vec<(String, BaseVrf)>,
 ) {
     match pass {
         Pass::Snapshot | Pass::Base => {
-            let r = rsim_guard::compare(vrf, &computed, t, routes);
+            let r = rsim_guard::compare_with(vrf, &computed, t, routes, sides);
             rsim_guard::mark(t, &r);
             if matches!(pass, Pass::Base) {
                 tables.push((
