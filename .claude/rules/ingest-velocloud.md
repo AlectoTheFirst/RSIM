@@ -23,6 +23,8 @@ A WAN interface goes through `wan/route` to `vcmp/decap`, which gives the packet
 
 `estate.rs` reads a `velocloud` store device as `Input::Velocloud`, finds its enterprise with `velocloud::enterprise_of`, gives the coverage of the stanzas of no single edge to the store device and the coverage of each edge (`velocloud::coverage::classify_part`) to the twin device of the edge, adds the summary of each edge before the join, and lowers the enterprise with `HubChoice::None` and the links of the join. The tests use the synthetic sections in `crates/rsim-ingest/tests/fixtures/velocloud/`; they have fake secrets.
 
+Each function of a VeloCloud edge has a source span. A function whose records give no span has the span of the edge.
+
 ## Commands
 
 | Task | Command |

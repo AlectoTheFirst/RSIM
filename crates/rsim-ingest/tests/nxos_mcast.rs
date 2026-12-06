@@ -546,3 +546,16 @@ fn a_copy_to_the_tunnel_end_in_a_tenant_vrf_gives_unknown() {
         "{branches:#?}"
     );
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_multicast_leaves_has_a_source_span() {
+    spans::assert_spans(
+        &estate(&Opts::default())
+            .builder
+            .build()
+            .expect("the twin builds"),
+    );
+}

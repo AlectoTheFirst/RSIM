@@ -391,6 +391,8 @@ pub struct Config {
     pub nat_pools: BTreeMap<String, NatPool>,
     /// The VLANs of the `vlan` lines, as ranges.
     pub vlans: Vec<(u16, u16)>,
+    /// The lines of each `vlan` stanza.
+    pub vlan_lines: Vec<Lines>,
     /// The VLANs with a line that the lowering does not read.
     pub unknown_vlans: Vec<(u16, u16)>,
     /// The masked `vlan filter` lines with their VLANs, 1-4094 if the list
@@ -608,6 +610,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["vlan", list] => {
                 r.mark(s);
+                cfg.vlan_lines.push(Lines::of(s));
                 let Some(ranges) = vlan_list(list) else {
                     cfg.unreadable_vlans.push(table.report_key(&s.key));
                     continue;

@@ -437,9 +437,11 @@ impl<'a> L<'a> {
         FunctionId::new(format!("{}/{f}", self.e.device))
     }
 
+    /// The meta of the function `f` with the spans `spans`, else with the
+    /// span of the edge when `spans` is empty.
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.e.device.as_str(), self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.e.span.clone());
         m
     }
 

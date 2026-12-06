@@ -432,7 +432,8 @@ pub fn lower(
         return (l.out, sum);
     }
 
-    inputs(&mut l, &active, profile.default_vrf.clone(), "route");
+    let vrfs = cfg.vrfs.values().map(|v| l.span(*v)).collect();
+    inputs(&mut l, &active, profile.default_vrf.clone(), vrfs, "route");
 
     // The route lookup in the table of each VRF.
     let rib = st.rib.as_ref().and_then(|x| x.as_ref().ok());
@@ -478,20 +479,20 @@ pub fn lower(
     let forwards = tables
         .values()
         .any(|t: &Fib| t.groups().iter().any(|g| !g.next_hops.is_empty()));
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables,
         fallback: None,
         local: Some(l.id("local")),
     });
-    let meta = l.meta("local", Vec::new());
+    let meta = l.meta("local", vec![l.first_line()]);
     l.add(LocalInput {
         meta,
         zone: None,
         next: l.id("deliver"),
     });
-    let meta = l.meta("deliver", Vec::new());
+    let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
 
     if forwards {
@@ -603,8 +604,15 @@ fn other_vlans(taken: &BTreeSet<u16>) -> Vec<(u16, u16)> {
 }
 
 /// The ingress of each lowered interface, its input QoS and its input ACL,
-/// and the VRF selection, which goes to `next`.
-pub(crate) fn inputs(l: &mut L, active: &[Port], default_vrf: Option<VrfId>, next: &str) {
+/// and the VRF selection with the spans `vrfs` of the VRF stanzas, which
+/// goes to `next`.
+pub(crate) fn inputs(
+    l: &mut L,
+    active: &[Port],
+    default_vrf: Option<VrfId>,
+    vrfs: Vec<SourceSpan>,
+    next: &str,
+) {
     for p in active {
         let i = &p.i;
         let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
@@ -633,7 +641,7 @@ pub(crate) fn inputs(l: &mut L, active: &[Port], default_vrf: Option<VrfId>, nex
             l.add(f);
         }
     }
-    let meta = l.meta("vrf", Vec::new());
+    let meta = l.meta("vrf", vrfs);
     l.add(VrfSelection {
         meta,
         by_interface: active
@@ -1221,7 +1229,7 @@ pub(crate) fn next_hops(
         }
     }
     let filtered_out = |i: &nxos::config::Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
-    let meta = l.meta("nexthop", Vec::new());
+    let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
         meta,
         neighbours,
@@ -1263,7 +1271,7 @@ pub(crate) fn next_hops(
                 vec![Link {
                     peer: Some(port.clone()),
                     delay_ns: None,
-                    provenance: Vec::new(),
+                    provenance: vec![l.span(i.lines)],
                     facts: None,
                 }],
                 Rewrite {

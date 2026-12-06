@@ -928,3 +928,11 @@ fn a_link_down_and_device_down_on_a_velocloud_edge_update_wan_and_lan_forwarding
             .is_none()
     );
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_velocloud_edges_has_a_source_span() {
+    spans::assert_spans(&twin(&base()));
+}

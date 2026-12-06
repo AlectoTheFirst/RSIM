@@ -564,3 +564,11 @@ fn a_link_down_and_device_down_on_a_pve_node_affect_guest_reachability() {
     assert_eq!(last(&a).1, VerdictKind::Drop);
     assert!(delivered(&run(&t, "192.0.2.50", "192.0.2.31", false)).is_empty());
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_proxmox_cluster_has_a_source_span() {
+    spans::assert_spans(&estate().builder.build().expect("the twin builds"));
+}

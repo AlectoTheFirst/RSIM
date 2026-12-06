@@ -78,6 +78,31 @@ impl<'a> SourceFile<'a> {
     }
 }
 
+/// The spans of the rules `rules`, sorted, with no repeat.
+pub(crate) fn rule_spans<'r, A: 'r>(
+    rules: impl IntoIterator<Item = &'r rsim_functions::Rule<A>>,
+) -> Vec<SourceSpan> {
+    let mut out: Vec<SourceSpan> = rules
+        .into_iter()
+        .flat_map(|r| r.spans.iter().cloned())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `spans`, else `fallback` when `spans` is empty.
+pub(crate) fn or_span(
+    spans: Vec<SourceSpan>,
+    fallback: impl FnOnce() -> SourceSpan,
+) -> Vec<SourceSpan> {
+    if spans.is_empty() {
+        vec![fallback()]
+    } else {
+        spans
+    }
+}
+
 impl<'a> From<&'a str> for SourceFile<'a> {
     fn from(file: &'a str) -> Self {
         Self::new(file)

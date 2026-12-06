@@ -2738,3 +2738,11 @@ fn a_frame_with_2_tags_of_a_tunnel_vlan_with_a_vni_is_unknown_at_the_mac_lookup(
     assert_eq!(end, "leaf1/mac");
     assert_eq!(why, "2 VLAN tags, device behaviour not known");
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_nxos_switch_has_a_source_span() {
+    spans::assert_spans(&twin());
+}

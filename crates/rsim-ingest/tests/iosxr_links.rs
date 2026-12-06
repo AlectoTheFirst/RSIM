@@ -1119,3 +1119,11 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_an_ipv6_vrrp_group() 
         "{steps:#?}"
     );
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_iosxr_routers_has_a_source_span() {
+    spans::assert_spans(&twin());
+}
