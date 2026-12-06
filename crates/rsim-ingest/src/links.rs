@@ -1301,6 +1301,23 @@ pub fn join(
         .collect();
     let mut linked_by_address = linked_by_address;
     let mut declared: BTreeSet<Mac> = BTreeSet::new();
+    // The addresses of each MAC in the sightings and the ARP rows of all
+    // devices, in the order of the devices, with the span of the first row of
+    // each address.
+    let mut addresses_of: BTreeMap<Mac, Vec<(IpAddr, &SourceSpan)>> = BTreeMap::new();
+    for x in switches.values() {
+        let rows = x
+            .sightings
+            .iter()
+            .filter_map(|sg| Some((sg.mac, sg.address?, &sg.span)))
+            .chain(x.arp.iter().map(|(_, a, m, sp)| (*m, *a, sp)));
+        for (m, a, span) in rows {
+            let list = addresses_of.entry(m).or_default();
+            if !list.iter().any(|(y, _)| *y == a) {
+                list.push((a, span));
+            }
+        }
+    }
     for (d, s) in switches {
         let macs: BTreeSet<Mac> = s
             .behind
@@ -1310,20 +1327,13 @@ pub fn join(
         for b in s.behind.values() {
             linked_by_address.extend(b.addresses.iter().map(|(a, _)| *a));
         }
-        let mut seen: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>> = BTreeMap::new();
-        for x in switches.values() {
-            let rows = x
-                .sightings
-                .iter()
-                .filter_map(|sg| Some((sg.mac, sg.address?, &sg.span)))
-                .chain(x.arp.iter().map(|(_, a, m, sp)| (*m, *a, sp)));
-            for (m, a, span) in rows.filter(|(m, _, _)| macs.contains(m)) {
-                let list = seen.entry(m).or_default();
-                if !list.iter().any(|(y, _)| *y == a) {
-                    list.push((a, span.clone()));
-                }
-            }
-        }
+        let seen: BTreeMap<Mac, Vec<(IpAddr, SourceSpan)>> = macs
+            .iter()
+            .filter_map(|m| {
+                let list = addresses_of.get(m)?;
+                Some((*m, list.iter().map(|(a, sp)| (*a, (*sp).clone())).collect()))
+            })
+            .collect();
         let elsewhere = out.devices.get(d).map(|e| &e.seen_elsewhere);
         declared.extend(
             macs.iter()
@@ -1576,6 +1586,25 @@ fn described(
     if fabric.is_empty() {
         return (Vec::new(), BTreeSet::new());
     }
+    // The Fabric ports by their name in lower case, for a name of word
+    // characters, which `names_fabric_port` matches by a word of the
+    // description. Each other name is matched in turn.
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let mut by_word: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_scan: Vec<usize> = Vec::new();
+    for (i, (_, f)) in fabric.iter().enumerate() {
+        if f.name.is_empty() {
+            continue;
+        }
+        if f.name.chars().all(word) {
+            by_word
+                .entry(f.name.to_ascii_lowercase())
+                .or_default()
+                .push(i);
+        } else {
+            by_scan.push(i);
+        }
+    }
     let mut named: BTreeMap<End, Vec<(End, SourceSpan)>> = BTreeMap::new();
     for (d, s) in switches {
         for (member, (text, span)) in &s.descriptions {
@@ -1588,10 +1617,21 @@ fn described(
             if !s.entries.contains_key(p) {
                 continue;
             }
-            let hits: Vec<&(End, &FabricPortName)> = fabric
-                .iter()
-                .filter(|(_, f)| names_fabric_port(text, &f.name))
+            let mut found: Vec<usize> = text
+                .split(|c: char| !word(c))
+                .filter_map(|run| by_word.get(&run.to_ascii_lowercase()))
+                .flatten()
+                .copied()
+                .chain(
+                    by_scan
+                        .iter()
+                        .copied()
+                        .filter(|i| names_fabric_port(text, &fabric[*i].1.name)),
+                )
                 .collect();
+            found.sort_unstable();
+            found.dedup();
+            let hits: Vec<&(End, &FabricPortName)> = found.iter().map(|i| &fabric[*i]).collect();
             let [(fp, f)] = hits.as_slice() else {
                 if hits.len() > 1 {
                     let names: Vec<&str> = hits.iter().map(|(_, f)| f.name.as_str()).collect();
@@ -2286,18 +2326,31 @@ fn place(
             Some((s, m))
         })
         .collect();
+    // The switches of each tunnel end address, and the switches that list
+    // each address as a peer.
+    let mut by_address: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    let mut by_peer: BTreeMap<IpAddr, Vec<&String>> = BTreeMap::new();
+    for (s, sum) in switches {
+        let Some(t) = &sum.tunnel else { continue };
+        if let Some(x) = t.address {
+            by_address.entry(x).or_default().push(s);
+        }
+        for x in &t.peers {
+            by_peer.entry(*x).or_default().push(s);
+        }
+    }
     for (s, a) in switches {
         let Some(ta) = &a.tunnel else { continue };
-        for (s2, b) in switches {
-            let Some(tb) = &b.tunnel else { continue };
-            if s == s2 {
-                continue;
-            }
-            let know = tb.address.is_some_and(|x| ta.peers.contains(&x))
-                || ta.address.is_some_and(|x| tb.peers.contains(&x));
-            if !know {
-                continue;
-            }
+        let known: BTreeSet<&String> = ta
+            .peers
+            .iter()
+            .filter_map(|x| by_address.get(x))
+            .chain(ta.address.and_then(|x| by_peer.get(&x)))
+            .flatten()
+            .copied()
+            .filter(|s2| *s2 != s)
+            .collect();
+        for s2 in known {
             let Some(vlans_b) = by_segment.get(s2) else {
                 continue;
             };
