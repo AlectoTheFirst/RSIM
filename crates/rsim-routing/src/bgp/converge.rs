@@ -3647,7 +3647,7 @@ fn compute_classes(
 /// The shared attributes of the paths of a result, one value of each.
 #[derive(Default)]
 struct Interner {
-    held: std::collections::HashSet<Arc<BgpAttr>>,
+    held: std::collections::BTreeSet<Arc<BgpAttr>>,
 }
 
 impl Interner {
