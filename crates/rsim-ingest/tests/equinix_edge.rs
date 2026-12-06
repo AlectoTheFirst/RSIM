@@ -42,7 +42,7 @@ fn edge_devices() -> Value {
             "vendorConfig": {"adminPassword": "[redacted]"},
             "interfaces": [
                 {"id": 1, "name": "eth0", "type": "DATA", "status": "ASSIGNED",
-                 "operationStatus": "UP", "uuid": FW_ETH0,
+                 "operationStatus": "UP", "operationalStatus": "UP", "uuid": FW_ETH0,
                  "macAddress": FW_MAC},
                 interface(2, "eth1", None),
                 interface(3, "eth2", Some("00:00:5e:00:53:35")),
@@ -759,7 +759,7 @@ fn a_network_edge_device_interface_or_member_that_is_not_up_is_unknown() {
 }
 
 #[test]
-fn a_network_edge_interface_that_is_not_operationally_up_is_unknown() {
+fn a_network_edge_interface_forwards_only_with_the_operational_status_up() {
     let mut devices = edge_devices();
     devices[0]["interfaces"][1]["operationStatus"] = json!("DOWN");
     devices[1]["interfaces"][0]
@@ -767,6 +767,11 @@ fn a_network_edge_interface_that_is_not_operationally_up_is_unknown() {
         .unwrap()
         .remove("operationStatus");
     devices[2]["interfaces"][1]["operationStatus"] = json!("DOWN");
+    let eth2 = devices[0]["interfaces"][2].as_object_mut().unwrap();
+    eth2.remove("operationStatus");
+    eth2.insert("operationalStatus".into(), json!("up"));
+    devices[1]["interfaces"][1]["operationalStatus"] = json!("DOWN");
+    devices[1]["interfaces"][2]["operationalStatus"] = json!("up");
     let links = json!([
         {"uuid": "g-two", "groupName": "lab-two", "status": "PROVISIONED",
          "linkDevices": [member(HUB, 2), member(HUB, 3)]},
@@ -775,13 +780,18 @@ fn a_network_edge_interface_that_is_not_operationally_up_is_unknown() {
         circuit("c-up", vd(FW, json!({"id": 1})), colo(830)),
         circuit("c-down", vd(FW, json!({"id": 2})), colo(831)),
         circuit("c-none", vd(RTR, json!({"id": 6})), colo(832)),
+        circuit("c-lower", vd(FW, json!({"id": 3})), colo(833)),
+        circuit("c-conflict", vd(RTR, json!({"id": 7})), colo(834)),
+        circuit("c-same", vd(RTR, json!({"id": 8})), colo(835)),
     ]);
     let l = equinix::lower(
         &account_of(devices, links, circuits),
         &equinix::profile(),
         &BTreeMap::new(),
     );
-    assert_eq!(verdict(&l, "c-up"), Verdict::Lowered);
+    for c in ["c-up", "c-lower", "c-same"] {
+        assert_eq!(verdict(&l, c), Verdict::Lowered, "{c}");
+    }
     let out = apply_lowered(
         &l,
         &format!("{ACCT}/ne-{HUB}/3/in"),
@@ -799,6 +809,10 @@ fn a_network_edge_interface_that_is_not_operationally_up_is_unknown() {
         (
             "c-none",
             "the Network Edge interface lab-rtr GigabitEthernet6 has no operational status",
+        ),
+        (
+            "c-conflict",
+            "the operationalStatus DOWN and the operationStatus UP of the Network Edge interface lab-rtr GigabitEthernet7 differ",
         ),
     ] {
         assert_eq!(verdict(&l, c), Verdict::Unknown(r.to_string()), "{c}");

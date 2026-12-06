@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rsim_collect::equinix::{
     Account, DEVICE_PROPERTIES, EDGE_DEVICES, EDGE_LINKS, EdgeBinding, EquinixSource,
-    PORT_PROPERTIES, PORTS, PortBinding, SEARCH, search_body,
+    PORT_PROPERTIES, PORTS, PortBinding, SEARCH, edge_interfaces, search_body,
 };
 use rsim_collect::fake::FakeTransport;
 use rsim_collect::redact::REDACTED;
@@ -351,6 +351,120 @@ async fn network_edge_reads_the_devices_the_links_and_their_connections() {
             get(EDGE_DEVICES, 0, 100),
             get(EDGE_LINKS, 0, 100),
             search(DEVICE_PROPERTIES, &["d1"], 0, 100),
+        ]
+    );
+}
+
+fn provisioned(uuid: &str, interfaces: Value) -> Value {
+    json!({"uuid": uuid, "name": uuid, "status": "PROVISIONED", "interfaces": interfaces})
+}
+
+#[tokio::test]
+async fn an_edge_device_list_with_the_operational_status_reads_no_interfaces() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let devices = json!([provisioned(
+        "d1",
+        json!([
+            {"id": 3, "name": "GigabitEthernet3", "status": "ASSIGNED", "operationalStatus": "UP"},
+            {"id": 4, "name": "GigabitEthernet4", "status": "AVAILABLE"},
+        ])
+    )]);
+    ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));
+    ok(&t, &get(EDGE_DEVICES, 0, 100), page(devices.clone(), 1));
+    ok(&t, &get(EDGE_LINKS, 0, 100), page(json!([]), 0));
+    ok(
+        &t,
+        &search(DEVICE_PROPERTIES, &["d1"], 0, 100),
+        page(json!([]), 0),
+    );
+    let src = source(
+        &t,
+        Account {
+            network_edge: true,
+            page_size: 100,
+            ..Account::default()
+        },
+    );
+    let out = fetch(&src).await;
+    assert!(out.iter().all(|s| s.result.is_ok()), "{out:?}");
+    assert_eq!(json_of(by_name(&out, "edge_devices")), devices);
+    assert_eq!(
+        commands(&t),
+        [
+            get(PORTS, 0, 100),
+            get(EDGE_DEVICES, 0, 100),
+            get(EDGE_LINKS, 0, 100),
+            search(DEVICE_PROPERTIES, &["d1"], 0, 100),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_assigned_interface_with_no_operational_status_is_read_from_its_device() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let devices = json!([
+        provisioned(
+            "d1",
+            json!([
+                {"id": 3, "name": "GigabitEthernet3", "status": "ASSIGNED"},
+                {"id": 4, "name": "GigabitEthernet4", "status": "ASSIGNED", "operationalStatus": null},
+                {"id": 5, "name": "GigabitEthernet5", "status": "ASSIGNED", "operationalStatus": "UP"},
+            ])
+        ),
+        provisioned(
+            "d2",
+            json!([{"id": 1, "name": "eth1", "status": "ASSIGNED"}])
+        ),
+        json!({"uuid": "d3", "status": "PROVISIONING",
+               "interfaces": [{"id": 1, "name": "eth1", "status": "ASSIGNED"}]}),
+    ]);
+    ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));
+    ok(&t, &get(EDGE_DEVICES, 0, 100), page(devices, 3));
+    ok(&t, &get(EDGE_LINKS, 0, 100), page(json!([]), 0));
+    ok(
+        &t,
+        &search(DEVICE_PROPERTIES, &["d1", "d2", "d3"], 0, 100),
+        page(json!([]), 0),
+    );
+    ok(
+        &t,
+        &edge_interfaces("d1"),
+        json!([
+            {"id": 4, "operationStatus": "DOWN"},
+            {"id": 3, "operationStatus": "UP"},
+            {"id": 5, "operationStatus": "DOWN"},
+        ])
+        .to_string()
+        .into_bytes(),
+    );
+    t.reply_status(ID, &edge_interfaces("d2"), 404, "{}");
+    let src = source(
+        &t,
+        Account {
+            network_edge: true,
+            page_size: 100,
+            ..Account::default()
+        },
+    );
+    let out = fetch(&src).await;
+    assert!(out.iter().all(|s| s.result.is_ok()), "{out:?}");
+    let got = json_of(by_name(&out, "edge_devices"));
+    let d1 = &got[0]["interfaces"];
+    assert_eq!(d1[0]["operationStatus"], "UP");
+    assert_eq!(d1[1]["operationStatus"], "DOWN");
+    assert_eq!(d1[2].get("operationStatus"), None);
+    assert_eq!(d1[2]["operationalStatus"], "UP");
+    assert_eq!(got[1]["interfaces"][0].get("operationStatus"), None);
+    assert_eq!(got[2]["interfaces"][0].get("operationStatus"), None);
+    assert_eq!(
+        commands(&t),
+        [
+            get(PORTS, 0, 100),
+            get(EDGE_DEVICES, 0, 100),
+            edge_interfaces("d1"),
+            edge_interfaces("d2"),
+            get(EDGE_LINKS, 0, 100),
+            search(DEVICE_PROPERTIES, &["d1", "d2", "d3"], 0, 100),
         ]
     );
 }
