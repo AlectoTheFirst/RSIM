@@ -1227,3 +1227,63 @@ fn a_declared_mac_on_another_edge_port_stays_out_of_the_declared_macs_of_the_far
             .contains_key(&mac("00:00:5e:00:53:4b"))
     );
 }
+
+/// A router with the routed port `eth0`, its MAC and the address `addr`
+/// with the length `len`.
+fn subnet_router(name: &str, port_mac: &str, addr: &str, len: u8) -> Summary {
+    let mut r = router(name, port_mac, &[]);
+    r.neighbour_section = false;
+    r.l3.insert(
+        "eth0".to_string(),
+        BTreeMap::from([(None, vec![(addr.parse().unwrap(), len)])]),
+    );
+    r
+}
+
+fn arp_row(r: &mut Summary, addr: &str, m: &str) {
+    r.arp.push((
+        None,
+        addr.parse().unwrap(),
+        mac(m),
+        SourceSpan::line("arp", 1),
+    ));
+}
+
+#[test]
+fn two_ports_of_one_subnet_with_an_arp_row_give_a_link() {
+    let mut a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 30);
+    let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 30);
+    arp_row(&mut a, "192.0.2.2", "00:00:5e:00:53:02");
+    let devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    let (peers, notes) = peers(&devices);
+    assert_eq!(peers["a:eth0"], ["b/in/eth0"]);
+    assert_eq!(peers["b:eth0"], ["a/in/eth0"]);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn a_shared_subnet_with_no_arp_row_or_a_third_port_gives_a_note() {
+    let a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 24);
+    let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 24);
+    let mut devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    let (peers, notes) = peers(&devices);
+    assert!(peers.is_empty());
+    assert!(
+        notes.contains(
+            &"eth0: subnet 192.0.2.0/24 shared with b eth0, no ARP row of the other port, no link"
+                .to_string()
+        )
+    );
+    let mut c = subnet_router("c", "00:00:5e:00:53:03", "192.0.2.3", 24);
+    arp_row(&mut c, "192.0.2.1", "00:00:5e:00:53:01");
+    devices.insert("c".to_string(), c);
+    let (peers, notes) = self::peers(&devices);
+    assert!(peers.is_empty());
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| *n == "eth0: subnet 192.0.2.0/24 shared with 2 other ports, no link")
+            .count(),
+        3
+    );
+}
