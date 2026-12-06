@@ -108,6 +108,9 @@ pub struct Route {
     /// The code and the text of the reason of a route with no next hop.
     /// `None` gives the reason that the route has no next hop.
     unknown: Option<(ReasonCode, String)>,
+    /// The assumption of a route whose device installs a selection of the
+    /// next hops that is not collected. The next hops are then candidates.
+    selection: Option<String>,
 }
 
 impl Route {
@@ -119,7 +122,23 @@ impl Route {
             next_hops,
             spans,
             unknown: None,
+            selection: None,
         }
+    }
+
+    /// The route with the next hops as candidates of a selection that is not
+    /// collected, with the assumption `why`. A route with no next hop does
+    /// not change.
+    pub fn with_selection(mut self, why: impl Into<String>) -> Self {
+        if !self.next_hops.is_empty() {
+            self.selection = Some(why.into());
+        }
+        self
+    }
+
+    /// The assumption of a selection of the next hops, if the route has one.
+    pub fn selection(&self) -> Option<&str> {
+        self.selection.as_deref()
     }
 
     /// A route with no next hop whose packets are unknown for the reason
@@ -141,6 +160,7 @@ impl Route {
             next_hops: Vec::new(),
             spans,
             unknown: Some((code, why.into())),
+            selection: None,
         }
     }
 
@@ -468,8 +488,15 @@ impl RouteLookup {
                 )
                 .with_spans(spans.clone());
             if count > 1 {
+                if let Some(why) = &g.group.selection {
+                    b = b.with_assumption(why.clone());
+                }
                 b = b.with_alternative(Alternative {
-                    kind: AlternativeKind::Choice,
+                    kind: if g.group.selection.is_some() {
+                        AlternativeKind::Candidate
+                    } else {
+                        AlternativeKind::Choice
+                    },
                     choice: self.meta.id.clone(),
                     key: key.clone(),
                     index: u32::try_from(i).expect("too many next hops"),

@@ -226,6 +226,7 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
             process: "1".to_string(),
             router_id: Some(rid(r)),
             reference_bandwidth_mbps: None,
+            max_paths: None,
             areas: BTreeMap::from([(
                 BACKBONE,
                 Area {

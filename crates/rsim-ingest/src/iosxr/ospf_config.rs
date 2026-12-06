@@ -52,6 +52,7 @@ const LEVEL: &[&str] = &[
 const PROCESS: &[&str] = &[
     "router-id *",
     "auto-cost reference-bandwidth *",
+    "maximum paths *",
     "redistribute ..",
     "default-information originate ..",
 ];
@@ -156,6 +157,7 @@ pub struct OspfProcess {
     pub vrf: String,
     pub router_id: Option<(RouterIdLine, Lines)>,
     pub reference_bandwidth_mbps: Option<u32>,
+    pub max_paths: Option<u32>,
     pub settings: Settings,
     pub areas: BTreeMap<AreaId, OspfArea>,
     pub redistribute: Vec<Export>,
@@ -250,12 +252,18 @@ fn readable(key: &str) -> bool {
     match words(key).as_slice() {
         ["router-id", id] => router_id(id).is_some(),
         ["auto-cost", "reference-bandwidth", n] => reference_bandwidth(n).is_some(),
+        ["maximum", "paths", n] => max_paths(n).is_some(),
         ["redistribute", rest @ ..] => redistribute(rest, none).is_some(),
         ["default-information", "originate", rest @ ..] => default_originate(rest, none).is_some(),
         ["stub" | "nssa", rest @ ..] => rest.is_empty() || rest == ["no-summary"],
         ["default-cost", n] => n.parse::<u32>().is_ok(),
         other => matches!(level(other, &mut Settings::default()), Parse::Read),
     }
+}
+
+/// The number of a `maximum paths` line, from 1.
+fn max_paths(n: &str) -> Option<u32> {
+    n.parse::<u32>().ok().filter(|n| *n > 0)
 }
 
 /// The router ID of a `router-id` line: an IPv4 address, or a name that
@@ -487,6 +495,7 @@ fn scope(r: &mut Reader, s: &Stanza, name: &str, vrf: &str, top: bool) -> OspfPr
         vrf: vrf.to_string(),
         router_id: None,
         reference_bandwidth_mbps: None,
+        max_paths: None,
         settings: Settings::default(),
         areas: BTreeMap::new(),
         redistribute: Vec::new(),
@@ -511,6 +520,13 @@ fn scope(r: &mut Reader, s: &Stanza, name: &str, vrf: &str, top: bool) -> OspfPr
             ["auto-cost", "reference-bandwidth", n] => match reference_bandwidth(n) {
                 Some(n) => {
                     p.reference_bandwidth_mbps = Some(n);
+                    Parse::Read
+                }
+                None => Parse::Unreadable,
+            },
+            ["maximum", "paths", n] => match max_paths(n) {
+                Some(n) => {
+                    p.max_paths = Some(n);
                     Parse::Read
                 }
                 None => Parse::Unreadable,
@@ -833,6 +849,7 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
             process: p.process.clone(),
             router_id,
             reference_bandwidth_mbps: p.reference_bandwidth_mbps,
+            max_paths: p.max_paths,
             areas: p
                 .areas
                 .values()

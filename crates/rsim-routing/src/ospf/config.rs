@@ -28,6 +28,9 @@ pub struct Process {
     /// The `auto-cost reference-bandwidth` of the config in Mb/s. `None`
     /// takes the default of the platform.
     pub reference_bandwidth_mbps: Option<u32>,
+    /// The `maximum-paths` of the config. `None` takes the default of the
+    /// platform.
+    pub max_paths: Option<u32>,
     pub areas: BTreeMap<AreaId, Area>,
     pub interfaces: Vec<OspfInterface>,
     pub redistribute: Vec<Redistribute>,

@@ -354,6 +354,9 @@ pub struct Database {
     /// The LSAs that the build of the twin leaves out for the router of the
     /// database itself. [`compute`] does not read these gaps.
     pub own_gaps: Vec<Gap>,
+    /// The `maximum-paths` of the process. `None` takes the default of the
+    /// platform.
+    pub max_paths: Option<u32>,
     /// The facts of the read of the database.
     pub notes: Vec<Note>,
 }
@@ -373,6 +376,7 @@ impl Database {
             gaps: Vec::new(),
             own_gaps: Vec::new(),
             notes: Vec::new(),
+            max_paths: None,
         }
     }
 
@@ -514,6 +518,24 @@ impl OspfProfile {
         }
     }
 
+    /// The number of equal-cost paths that the platform installs for one
+    /// prefix with no `maximum-paths` line. IOS-XE: 4 for OSPFv2 ("the
+    /// default is 4 for most IP routing protocols", IP Routing
+    /// Configuration Guide, Catalyst 9500, 17.10) and 16 for OSPFv3
+    /// (Catalyst 9400, 17.13). NX-OS: 8 (Nexus 9000 Unicast Routing
+    /// Configuration Guide 10.5). IOS-XR: 8, the lowest default of the
+    /// platforms (ASR 9000 7.10: 8, NCS 5500: 32, NCS 6000 7.2: 64). FRR:
+    /// 16, the build default of `--enable-multipath` (FRR documentation
+    /// "Installation").
+    pub fn max_paths(&self, version: Version) -> u32 {
+        match (self.platform, version) {
+            (Platform::Iosxe, Version::V2) => 4,
+            (Platform::Iosxe, Version::V3) => 16,
+            (Platform::Nxos | Platform::Iosxr, _) => 8,
+            (Platform::FrrTraditional | Platform::FrrDatacenter, _) => 16,
+        }
+    }
+
     /// The administrative distance of an OSPF route.
     pub fn distance(&self) -> u8 {
         self.platform.distance(Origin::Ospf)
@@ -596,6 +618,10 @@ pub struct Route {
     /// path or a path of a better type can pass through the LSA that the
     /// database lacks.
     pub unknown: Option<String>,
+    /// The assumption of a route with more next hops than the router
+    /// installs. The router installs some of the next hops, and the
+    /// collected data does not show which.
+    pub selection: Option<String>,
 }
 
 /// The routes that a gap makes unknown.

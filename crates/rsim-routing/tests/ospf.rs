@@ -321,33 +321,7 @@ fn a_route_keeps_the_spans_of_its_lsas_and_the_interface_of_its_next_hop() {
 /// R2. R3 has the next hops of both paths, and the LAN is not a route.
 #[test]
 fn a_network_at_equal_cost_on_the_own_link_and_through_a_router_keeps_both_next_hops() {
-    let c = calc(
-        vec![
-            router(
-                R1,
-                vec![
-                    p2p(R2, "192.0.2.1", 5),
-                    transit("192.0.2.67", "192.0.2.65", 10),
-                ],
-                AREA_0,
-            ),
-            router(
-                R2,
-                vec![
-                    p2p(R1, "192.0.2.2", 5),
-                    transit("192.0.2.67", "192.0.2.66", 5),
-                ],
-                AREA_0,
-            ),
-            router(
-                R3,
-                vec![transit("192.0.2.67", "192.0.2.67", 5), stub(R3, MASK_32, 1)],
-                AREA_0,
-            ),
-            network("192.0.2.67", R3, MASK_26, &[R1, R2, R3], AREA_0),
-        ],
-        R1,
-    );
+    let c = calc(equal_cost(), R1);
     assert_eq!(
         rows(&c),
         [row(
@@ -357,6 +331,49 @@ fn a_network_at_equal_cost_on_the_own_link_and_through_a_router_keeps_both_next_
             &["192.0.2.2", "192.0.2.67"]
         )]
     );
+    assert_eq!(route(&c, "198.51.100.3/32").selection, None);
+}
+
+#[test]
+fn a_route_with_more_equal_cost_paths_than_the_maximum_paths_has_a_selection() {
+    let mut d = db(equal_cost());
+    d.max_paths = Some(1);
+    let c = run(&d, R1, Platform::Nxos);
+    let r = route(&c, "198.51.100.3/32");
+    assert_eq!(r.next_hops.len(), 2);
+    assert_eq!(
+        r.selection.as_deref(),
+        Some("the router installs 1 of the 2 equal-cost paths")
+    );
+}
+
+/// R3 behind a network that R1 reaches on its own link and through R2, at
+/// the cost 11 on each path.
+fn equal_cost() -> Vec<Lsa> {
+    vec![
+        router(
+            R1,
+            vec![
+                p2p(R2, "192.0.2.1", 5),
+                transit("192.0.2.67", "192.0.2.65", 10),
+            ],
+            AREA_0,
+        ),
+        router(
+            R2,
+            vec![
+                p2p(R1, "192.0.2.2", 5),
+                transit("192.0.2.67", "192.0.2.66", 5),
+            ],
+            AREA_0,
+        ),
+        router(
+            R3,
+            vec![transit("192.0.2.67", "192.0.2.67", 5), stub(R3, MASK_32, 1)],
+            AREA_0,
+        ),
+        network("192.0.2.67", R3, MASK_26, &[R1, R2, R3], AREA_0),
+    ]
 }
 
 /// R2 is the area border router: it has a second router LSA in area 1,

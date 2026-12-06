@@ -199,6 +199,7 @@ fn ospf_router(site: u16, i: u8) -> RouterInput {
         process: "UNDERLAY".to_string(),
         router_id: Some(lo0(site, i)),
         reference_bandwidth_mbps: None,
+        max_paths: None,
         areas: BTreeMap::from([(
             BACKBONE,
             Area {

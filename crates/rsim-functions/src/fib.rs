@@ -22,6 +22,8 @@ pub struct NextHopGroup {
     pub kind: RouteKind,
     pub next_hops: Vec<RouteNextHop>,
     pub unknown: Option<(ReasonCode, String)>,
+    /// The assumption of a selection of the next hops that is not collected.
+    pub selection: Option<String>,
 }
 
 const NONE: u32 = u32::MAX;
@@ -167,6 +169,7 @@ impl Fib {
             kind: route.kind.forwarding(),
             next_hops: route.next_hops().to_vec(),
             unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
+            selection: route.selection().map(str::to_string),
         });
         let protocol = route.kind.protocol();
         let mut spans = route.spans.into_iter();
@@ -296,7 +299,13 @@ impl Fib {
         };
         match &g.unknown {
             Some((code, why)) => Route::unknown_with(kind, *code, why.clone(), self.spans_of(id)),
-            None => Route::new(kind, g.next_hops.clone(), self.spans_of(id)),
+            None => {
+                let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id));
+                match &g.selection {
+                    Some(why) => r.with_selection(why.clone()),
+                    None => r,
+                }
+            }
         }
     }
 

@@ -249,7 +249,12 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     if hops.is_empty() {
         State::Absent
     } else {
-        State::Route(Route::new(c.route.kind, hops, spans), deps)
+        let r = Route::new(c.route.kind, hops, spans);
+        let r = match c.route.selection() {
+            Some(why) => r.with_selection(why),
+            None => r,
+        };
+        State::Route(r, deps)
     }
 }
 
@@ -329,10 +334,12 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Priority)
             .flat_map(|(r, _)| r.spans.iter().cloned())
             .collect();
         let deps = same.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-        return Some((
-            (Route::new(kind, hops, spans), deps),
-            (distance, rank(kind)),
-        ));
+        let route = Route::new(kind, hops, spans);
+        let route = match same.iter().find_map(|(r, _)| r.selection()) {
+            Some(why) => route.with_selection(why),
+            None => route,
+        };
+        return Some(((route, deps), (distance, rank(kind))));
     }
     None
 }

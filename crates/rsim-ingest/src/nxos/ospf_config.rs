@@ -27,6 +27,7 @@ const PROCESS_LINES: &[&str] = &[
     "auto-cost reference-bandwidth *",
     "auto-cost reference-bandwidth * Mbps",
     "auto-cost reference-bandwidth * Gbps",
+    "maximum-paths *",
     "passive-interface default",
     "area * stub",
     "area * stub no-summary",
@@ -184,6 +185,7 @@ fn process(version: Version, vrf: &str, tag: &str, span: SourceSpan) -> Process 
         process: tag.to_string(),
         router_id: None,
         reference_bandwidth_mbps: None,
+        max_paths: None,
         areas: BTreeMap::new(),
         interfaces: Vec::new(),
         redistribute: Vec::new(),
@@ -371,6 +373,10 @@ fn apply(p: &mut Process, w: &[&str], span: SourceSpan, default_metric: &mut Opt
                 None => return false,
             }
         }
+        ["maximum-paths", n] => match n.parse::<u32>() {
+            Ok(n) if n > 0 => p.max_paths = Some(n),
+            _ => return false,
+        },
         ["passive-interface", "default"] => p.passive_default = true,
         ["area", a, kind @ ("stub" | "nssa"), rest @ ..] => {
             let Some(id) = area_id(a) else {
@@ -1072,7 +1078,7 @@ mod tests {
             "  ip router ospf 1 area 0.0.0.0",
             "router ospf 1",
             "  router-id 192.0.2.1",
-            "  maximum-paths 4",
+            "  maximum-paths high",
             "  area 0.0.0.1 range 192.0.2.0/24",
             "  timers throttle spf 10 100 5000",
             "  log-adjacency-changes",
@@ -1089,7 +1095,7 @@ mod tests {
         assert_eq!(
             p.unhandled[..6],
             [
-                (m("maximum-paths 4"), one("maximum-paths")),
+                (m("maximum-paths high"), one("maximum-paths")),
                 (
                     m("area 0.0.0.1 range 192.0.2.0/24"),
                     one("area 0.0.0.1 range")
@@ -1124,16 +1130,30 @@ mod tests {
     }
 
     #[test]
+    fn the_maximum_paths_line_gives_the_maximum_paths_of_the_process() {
+        let t = text(&[
+            "feature ospf",
+            "router ospf 1",
+            "  router-id 192.0.2.1",
+            "  maximum-paths 4",
+        ]);
+        let p = &ospf(&t).processes[0];
+        assert_eq!(p.max_paths, Some(4));
+        assert!(p.unhandled.is_empty());
+        let p = &ospf(&unread_lines()).processes[0];
+        assert_eq!(p.max_paths, None);
+    }
+
+    #[test]
     fn the_unread_process_lines_keep_the_state_of_the_routing_lines() {
         let t = unread_lines();
         let doc = read_indented(&t);
         let dynamic = super::super::dynamic_vrfs(&doc);
         let bare = super::super::table(&RouteTables::uniform(false, dynamic.clone()));
         let rows = super::super::table(&RouteTables::uniform(true, dynamic));
-        for line in ["maximum-paths 4", "timers throttle spf 10 100 5000"] {
-            assert_eq!(bare.state(&["router ospf 1", line]), State::Unhandled);
-            assert_eq!(rows.state(&["router ospf 1", line]), State::Irrelevant);
-        }
+        let line = "timers throttle spf 10 100 5000";
+        assert_eq!(bare.state(&["router ospf 1", line]), State::Unhandled);
+        assert_eq!(rows.state(&["router ospf 1", line]), State::Irrelevant);
         for table in [&bare, &rows] {
             assert_eq!(
                 table.state(&["router ospf 1", "log-adjacency-changes"]),
