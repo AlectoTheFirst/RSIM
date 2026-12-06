@@ -162,6 +162,24 @@ fn sample(dd: &mut Dd) -> Edge {
 }
 
 #[test]
+fn a_released_arena_gives_the_same_edges_and_makes_no_duplicate_node() {
+    let frozen = Dd::new(N).freeze().unwrap();
+    let mut dd = Dd::scratch(frozen, None);
+    let f = sample(&mut dd);
+    let nodes = dd.local_nodes();
+    dd.release_tables();
+    assert_eq!((dd.cache_entries(), dd.unique_entries()), (0, 0));
+    assert_eq!(sample(&mut dd), f);
+    assert_eq!(dd.local_nodes(), nodes);
+    dd.validate().unwrap();
+    let g = dd.var(N - 1).unwrap();
+    let h = dd.and(f, g).unwrap();
+    dd.release_tables();
+    assert_eq!(dd.and(g, f).unwrap(), h);
+    dd.validate().unwrap();
+}
+
+#[test]
 fn a_scratch_arena_stops_at_its_node_budget() {
     let frozen = Dd::new(N).freeze().unwrap();
     let mut dd = Dd::scratch(frozen, Some(5));
