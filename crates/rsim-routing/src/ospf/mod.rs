@@ -540,6 +540,48 @@ impl OspfProfile {
         }
     }
 
+    /// The cost of a loopback with the configured cost `configured` and
+    /// the cost `collected` of the collected database.
+    ///
+    /// - FRR: the configured cost, else 0 (`ospfd/ospf_interface.c`
+    ///   `ospf_if_get_output_cost` and `ospf6d/ospf6_interface.c`
+    ///   `ospf6_interface_get_cost`).
+    /// - IOS-XE, IOS-XR and NX-OS: the configured cost, else the collected
+    ///   cost, else 1 for OSPFv2 (the loopback cost of the Cisco platforms,
+    ///   an owner decision) and 0 for OSPFv3 (RFC 5340 section 4.4.3.9).
+    pub fn loopback_cost(
+        &self,
+        version: Version,
+        configured: Option<u32>,
+        collected: Option<u32>,
+    ) -> u32 {
+        match (self.platform, version) {
+            (Platform::FrrTraditional | Platform::FrrDatacenter, _) => configured.unwrap_or(0),
+            (_, Version::V2) => configured.or(collected).unwrap_or(1),
+            (_, Version::V3) => configured.or(collected).unwrap_or(0),
+        }
+    }
+
+    /// The metric of the default route of `default-information originate`
+    /// with no metric in the statement, or `None` when it is not known.
+    ///
+    /// - IOS-XE: 1 (Cisco documents 13692, "How Does OSPF Generate Default
+    ///   Routes?", and 47868, "Identify how OSPF Injects a Default Route in
+    ///   a Normal Area").
+    /// - IOS-XR: 1 (ASR 9000 routing command reference,
+    ///   `default-information originate (OSPF)`).
+    /// - FRR: 1 with `always`, else 10 (`ospfd/ospf_lsa.h`
+    ///   `DEFAULT_DEFAULT_ALWAYS_METRIC` and
+    ///   `DEFAULT_DEFAULT_ORIGINATE_METRIC`).
+    /// - NX-OS: no document states it.
+    pub fn default_originate_metric(&self, always: bool) -> Option<u32> {
+        match self.platform {
+            Platform::Iosxe | Platform::Iosxr => Some(1),
+            Platform::FrrTraditional | Platform::FrrDatacenter => Some(if always { 1 } else { 10 }),
+            Platform::Nxos => None,
+        }
+    }
+
     /// The administrative distance of an OSPF route.
     pub fn distance(&self) -> u8 {
         self.platform.distance(Origin::Ospf)

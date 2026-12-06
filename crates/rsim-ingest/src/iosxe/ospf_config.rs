@@ -1125,6 +1125,22 @@ end
     }
 
     #[test]
+    fn a_default_metric_line_is_an_unhandled_line_of_the_process() {
+        let text = "\
+router ospf 1
+ default-metric 30
+ default-information originate
+";
+        let rc = read(text);
+        let p = &rc.processes[0];
+        assert!(
+            p.unhandled.iter().any(|u| u.0 == "default-metric 30"),
+            "{:?}",
+            p.unhandled
+        );
+    }
+
+    #[test]
     fn redistribution_and_the_default_route() {
         let text = "\
 interface GigabitEthernet1
