@@ -1,7 +1,7 @@
 //! The collected text sections of an IOS-XR router that the lowering reads,
 //! each parsed by its TextFSM template: the interface state, the VRF
 //! members, the route table, ARP, the LLDP and CDP neighbours and the HSRP
-//! groups. Each row keeps the line range of its record in the section.
+//! and VRRP groups. Each row keeps the line range of its record in the section.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -28,6 +28,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("lldp", "show lldp neighbors detail"),
     ("cdp", "show cdp neighbors detail"),
     ("hsrp", "show hsrp"),
+    ("vrrp", "show vrrp"),
 ];
 
 /// The state of an interface from `show interfaces`.
@@ -136,6 +137,7 @@ pub struct State {
     pub lldp: Section<Vec<Neighbour>>,
     pub cdp: Section<Vec<Neighbour>>,
     pub hsrp: Section<Vec<HsrpRow>>,
+    pub vrrp: Section<Vec<HsrpRow>>,
     /// The members of the section `bundle_members`, if it is in the
     /// snapshot.
     pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
@@ -283,6 +285,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         lldp: section(sections, "lldp", |p| Ok(lldp(p, names))),
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),
+        vrrp: section(sections, "vrrp", |p| hsrp(p, names)),
         bundles: bundles(sections, &super::profile::BUNDLE, names),
     }
 }
@@ -648,7 +651,8 @@ mod tests {
                 "arp" => "cisco_xr_show_arp.textfsm",
                 "lldp" => "cisco_xr_show_lldp_neighbors_detail.textfsm",
                 "cdp" => "cisco_xr_show_cdp_neighbors_detail.textfsm",
-                _ => "cisco_xr_show_hsrp.textfsm",
+                "hsrp" => "cisco_xr_show_hsrp.textfsm",
+                _ => "cisco_xr_show_vrrp.textfsm",
             };
             assert_eq!(name, want, "{command}");
         }

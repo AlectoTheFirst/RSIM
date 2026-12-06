@@ -123,7 +123,7 @@ async fn the_first_cycle_keeps_each_text_answer() {
     for s in ["config", "version", "interfaces", "lldp", "vrfs", "rib"] {
         assert_eq!(status(&e, s), SectionStatus::Fresh, "{s}");
     }
-    for s in ["cdp", "arp", "inventory", "hsrp"] {
+    for s in ["cdp", "arp", "inventory", "hsrp", "vrrp"] {
         assert!(matches!(status(&e, s), SectionStatus::Absent { .. }), "{s}");
     }
 }

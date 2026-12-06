@@ -77,22 +77,23 @@ pub struct L2Transport {
     pub lines: Lines,
 }
 
-/// An IPv4 HSRP group of `router hsrp`.
+/// An IPv4 group of `router hsrp` or `router vrrp`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HsrpGroup {
-    /// The interface of the `interface` stanza of `router hsrp`.
+pub struct FhrpGroup {
+    /// The interface of the `interface` stanza of the router stanza.
     pub interface: String,
     pub group: u32,
-    /// The version of `hsrp <group> version <n>`.
+    /// The version of `hsrp <group> version <n>` or `vrrp <group> version
+    /// <n>`.
     pub version: Option<(u8, Lines)>,
     /// The virtual addresses, the primary first.
     pub addresses: Vec<(std::net::Ipv4Addr, Lines)>,
     pub priority: Option<(u32, Lines)>,
     pub preempt: Option<Lines>,
-    /// The virtual MAC of `mac-address`.
+    /// The virtual MAC of `mac-address`, an HSRP line.
     pub mac: Option<(rsim_core::Mac, Lines)>,
-    /// The masked lines of the group, its interface and `router hsrp` that
-    /// the handlers do not read.
+    /// The masked lines of the group, its interface and its router stanza
+    /// that the handlers do not read.
     pub unhandled: Vec<String>,
     pub lines: Lines,
 }
@@ -110,9 +111,12 @@ pub struct Config {
     /// The IPv4 access lists.
     pub acls: BTreeMap<String, Acl>,
     /// The IPv4 HSRP groups.
-    pub hsrp: Vec<HsrpGroup>,
-    /// The interfaces of `router vrrp`, with the lines of their stanza.
-    pub vrrp: Vec<(String, Lines)>,
+    pub hsrp: Vec<FhrpGroup>,
+    /// The IPv4 VRRP groups.
+    pub vrrp: Vec<FhrpGroup>,
+    /// The interfaces of `router vrrp` with an IPv6 address family or with
+    /// no IPv4 group that the reader reads, with the lines of their stanza.
+    pub vrrp_other: Vec<(String, Lines)>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -187,14 +191,13 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["router", "hsrp"] => {
                 r.mark(s);
-                cfg.hsrp.extend(router_hsrp(&mut r, s));
+                cfg.hsrp.extend(router_groups(&mut r, s, "hsrp").0);
             }
             ["router", "vrrp"] => {
-                for c in s.children() {
-                    if let ["interface", name] = words(&c.key).as_slice() {
-                        cfg.vrrp.push(((*name).to_string(), lines_of(c)));
-                    }
-                }
+                r.mark(s);
+                let (groups, other) = router_groups(&mut r, s, "vrrp");
+                cfg.vrrp.extend(groups);
+                cfg.vrrp_other.extend(other);
             }
             ["router", "bgp", _] => {
                 let table = r.table;
@@ -466,11 +469,14 @@ fn unhandled_below(r: &R, path: &mut Vec<String>, s: &Stanza, out: &mut Vec<Stri
     }
 }
 
-/// The IPv4 groups of `router hsrp`. An unhandled line of a group, of its
-/// interface or of `router hsrp` goes to the unhandled lines of the groups
-/// that it can change.
-fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
+/// The IPv4 groups of `router hsrp` or `router vrrp`, whose group lines
+/// start with `word`, and the interfaces with an IPv6 address family or
+/// with no IPv4 group that the reader reads. An unhandled line of a group,
+/// of its interface or of the router stanza goes to the unhandled lines of
+/// the groups that it can change.
+fn router_groups(r: &mut R, s: &Stanza, word: &str) -> (Vec<FhrpGroup>, Vec<(String, Lines)>) {
     let mut out = Vec::new();
+    let mut other = Vec::new();
     let mut top = Vec::new();
     for c in s.children() {
         let mut path = vec![s.key.clone(), c.key.clone()];
@@ -487,10 +493,12 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
         r.mark(c);
         let mut iface_lines = Vec::new();
         let mut groups = Vec::new();
+        let mut ipv6 = false;
         for af in c.children() {
             path.push(af.key.clone());
             let keys: Vec<&str> = path.iter().map(String::as_str).collect();
             let state = r.table.state(&keys);
+            ipv6 |= words(&af.key).starts_with(&["address-family", "ipv6"]);
             if words(&af.key).as_slice() != ["address-family", "ipv4"] || state != State::Handled {
                 if state == State::Unhandled {
                     iface_lines.push(r.table.report_key(&af.key));
@@ -507,8 +515,8 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
                 let handled = r.table.state(&keys) == State::Handled;
                 let w = words(&g.key);
                 let parsed = match w.as_slice() {
-                    ["hsrp", n] => n.parse::<u32>().ok().map(|n| (n, None)),
-                    ["hsrp", n, "version", v] => n
+                    [k, n] if *k == word => n.parse::<u32>().ok().map(|n| (n, None)),
+                    [k, n, "version", v] if *k == word => n
                         .parse::<u32>()
                         .ok()
                         .zip(v.parse::<u8>().ok())
@@ -536,6 +544,9 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
             }
             path.pop();
         }
+        if ipv6 || groups.is_empty() {
+            other.push((name.clone(), lines_of(c)));
+        }
         for mut g in groups {
             g.unhandled.extend(iface_lines.iter().cloned());
             out.push(g);
@@ -544,7 +555,7 @@ fn router_hsrp(r: &mut R, s: &Stanza) -> Vec<HsrpGroup> {
     for g in &mut out {
         g.unhandled.extend(top.iter().cloned());
     }
-    out
+    (out, other)
 }
 
 fn group(
@@ -554,13 +565,13 @@ fn group(
     iface: &str,
     n: u32,
     v: Option<u8>,
-) -> HsrpGroup {
-    let mut g = HsrpGroup {
+) -> FhrpGroup {
+    let mut g = FhrpGroup {
         interface: iface.to_string(),
         group: n,
         version: v.map(|v| (v, lines_of(s))),
         lines: lines_of(s),
-        ..HsrpGroup::default()
+        ..FhrpGroup::default()
     };
     for c in s.children() {
         path.push(c.key.clone());

@@ -110,6 +110,7 @@ const SPECS: &[Spec] = {
         ("arp", "show arp vrf all", Observation, true, AGES),
         ("inventory", "show inventory", Configuration, true, TIME),
         ("hsrp", "show hsrp", Observation, true, HSRP),
+        ("vrrp", "show vrrp", Observation, true, TIME),
     ]
 };
 

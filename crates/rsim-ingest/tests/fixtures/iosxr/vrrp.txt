@@ -1,0 +1,7 @@
+Tue Nov 17 10:00:06.000 UTC
+
+                      A indicates IP address owner
+                      | P indicates configured to preempt
+                      | |
+Interface   vrID Prio A P State    Master addr     VRouter addr
+BE20.300       1  100   P Master   local           192.0.2.250
