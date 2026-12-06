@@ -64,6 +64,7 @@ pub fn layer2_site() -> TwinBuilder {
         meta: r.meta("handoff", 1, 1),
         macs: BTreeSet::from([R1_MAC]),
         untagged: Some(r.id("in/eth0")),
+        unknown_mac_reason: None,
         tagged: BTreeMap::from([(20, r.id("in/eth0.20"))]),
     });
     add!(r.ingress("eth0", "vrf", 2));

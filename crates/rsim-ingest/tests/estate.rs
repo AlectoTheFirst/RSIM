@@ -1457,3 +1457,31 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     .expect("missing port refused");
     assert!(err.contains("no interface port/999"), "{err}");
 }
+
+fn handoff_reason(t: &Twin) -> Option<String> {
+    let f = t.function(&FunctionId::new("r1/handoff/eth0")).unwrap();
+    let any: &dyn std::any::Any = f.as_ref();
+    let h = any.downcast_ref::<rsim_functions::Layer3HandOff>().unwrap();
+    h.unknown_mac_reason.as_ref().map(|r| r.0.clone())
+}
+
+#[test]
+fn a_vrrp_group_makes_a_frame_to_another_mac_unknown_at_the_hand_off() {
+    assert_eq!(handoff_reason(&twin()), None);
+    let text = String::from_utf8(VYOS.to_vec()).unwrap();
+    let from = "{\n  \"firewall\"";
+    assert!(text.starts_with(from));
+    let config = text.replacen(
+        from,
+        "{\n  \"high-availability\": {\"vrrp\": {\"group\": {\"LAN\": {\"interface\": \"eth0.10\", \"vrid\": \"10\", \"rfc3768-compatibility\": {}, \"address\": {\"192.0.2.62/26\": {}}}}}},\n  \"firewall\"",
+        1,
+    );
+    let t = estate_from(config.as_bytes(), |_, b| b, Vec::new(), Vec::new())
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(
+        handoff_reason(&t).as_deref(),
+        Some("eth0: virtual MAC not known: VRRP group of eth0.10")
+    );
+}

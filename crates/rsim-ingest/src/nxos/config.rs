@@ -72,6 +72,9 @@ pub struct Interface {
     pub channel_group: Option<u32>,
     /// The HSRP and VRRP groups.
     pub fhrp: Vec<Fhrp>,
+    /// The first-hop redundancy groups that the lowering does not read, by
+    /// protocol name, with their lines.
+    pub fhrp_unread: Vec<(&'static str, Lines)>,
     /// The vPC role of a port channel.
     pub vpc: Option<VpcPort>,
     /// True with `ip forward`: the interface routes with no address of its

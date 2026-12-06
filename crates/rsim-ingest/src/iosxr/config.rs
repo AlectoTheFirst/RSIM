@@ -102,6 +102,8 @@ pub struct Config {
     pub acls: BTreeMap<String, Acl>,
     /// The IPv4 HSRP groups.
     pub hsrp: Vec<HsrpGroup>,
+    /// The interfaces of `router vrrp`, with the lines of their stanza.
+    pub vrrp: Vec<(String, Lines)>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -177,6 +179,13 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["router", "hsrp"] => {
                 r.mark(s);
                 cfg.hsrp.extend(router_hsrp(&mut r, s));
+            }
+            ["router", "vrrp"] => {
+                for c in s.children() {
+                    if let ["interface", name] = words(&c.key).as_slice() {
+                        cfg.vrrp.push(((*name).to_string(), lines_of(c)));
+                    }
+                }
             }
             ["router", "bgp", _] => {
                 let table = r.table;

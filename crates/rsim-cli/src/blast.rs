@@ -1420,6 +1420,7 @@ mod tests {
             meta: meta("r1/handoff/eth0", "r1"),
             macs: BTreeSet::from([r1_mac]),
             untagged: None,
+            unknown_mac_reason: None,
             tagged: r1_tagged,
         });
         b.add(Egress {
@@ -1437,6 +1438,7 @@ mod tests {
             meta: meta("r2/handoff/eth0", "r2"),
             macs: BTreeSet::from([r2_mac]),
             untagged: None,
+            unknown_mac_reason: None,
             tagged: BTreeMap::new(),
         });
 

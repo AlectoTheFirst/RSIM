@@ -1013,6 +1013,10 @@ pub struct Layer3HandOff {
     pub untagged: Option<FunctionId>,
     /// The ingress function of the interface of each tag.
     pub tagged: BTreeMap<u16, FunctionId>,
+    /// The reason and the spans when the router can have a MAC on the link
+    /// that `macs` does not hold, for example the virtual MAC of a VRRP
+    /// group. A frame to another MAC is then `Unknown`.
+    pub unknown_mac_reason: Option<(String, Vec<rsim_core::SourceSpan>)>,
 }
 
 impl NetFunction for Layer3HandOff {
@@ -1069,16 +1073,26 @@ impl NetFunction for Layer3HandOff {
             });
             let s = input.split(&mine);
             let mut out = Vec::new();
-            push_nonempty(
-                &mut out,
-                self.meta.drop(
+            let other = match &self.unknown_mac_reason {
+                Some((why, spans)) => self
+                    .meta
+                    .unknown(
+                        s.unmatched,
+                        ReasonCode::UnhandledStanza,
+                        why.clone(),
+                        &fresh,
+                        state,
+                    )
+                    .with_spans(spans.clone()),
+                None => self.meta.drop(
                     s.unmatched,
                     ReasonCode::Denied,
                     "destination MAC not a MAC of the router",
                     &fresh,
                     state,
                 ),
-            );
+            };
+            push_nonempty(&mut out, other);
             push_nonempty(
                 &mut out,
                 self.meta.unknown(
@@ -1174,6 +1188,7 @@ mod tests {
             },
             macs: BTreeSet::from([mac]),
             untagged: None,
+            unknown_mac_reason: None,
             tagged: BTreeMap::from([(20, FunctionId::new("r1/in/eth0.20"))]),
         };
         let spec = SetSpec {
@@ -1196,5 +1211,40 @@ mod tests {
         assert_eq!(c.drop_precedence, Attr::Unknown);
         assert_eq!(c.queue, Attr::Known(2));
         assert_eq!(c.device, Attr::Unset);
+    }
+
+    #[test]
+    fn a_frame_to_another_mac_is_unknown_with_a_virtual_mac_that_is_not_known() {
+        let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
+        let vrrp = Mac([0x00, 0x00, 0x5e, 0x00, 0x01, 0x01]);
+        let mut f = Layer3HandOff {
+            meta: Meta {
+                id: FunctionId::new("r1/handoff"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            macs: BTreeSet::from([mac]),
+            untagged: Some(FunctionId::new("r1/in/eth0")),
+            tagged: BTreeMap::new(),
+            unknown_mac_reason: None,
+        };
+        let spec = SetSpec {
+            dst_mac: Some(vec![vrrp]),
+            vlan: Some(vec![(20, 20)]),
+            ..SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&SetArena::standalone(), &spec);
+        let out = f.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Drop);
+        let span = rsim_core::SourceSpan::line("r1/config", 7);
+        f.unknown_mac_reason = Some(("eth0: virtual MAC not known".into(), vec![span.clone()]));
+        let out = f.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].reason.detail, "eth0: virtual MAC not known");
+        assert_eq!(out[0].spans, vec![span]);
     }
 }

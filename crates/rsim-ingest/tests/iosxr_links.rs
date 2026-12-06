@@ -894,3 +894,29 @@ fn two_builds_give_the_same_answers() {
     }
     assert_eq!(estate().notes, estate().notes);
 }
+
+#[test]
+fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_vrrp() {
+    let sub = "interface Bundle-Ether20.300\n vrf BLUE\n ipv4 address 192.0.2.193 255.255.255.192\n encapsulation dot1q 300\n!\n";
+    let vrrp = "router vrrp\n interface Bundle-Ether20.300\n  address-family ipv4\n   vrrp 1\n    address 192.0.2.250\n   !\n  !\n !\n!\n";
+    let run_to = |pe1: Input| {
+        let t = twin_of(assemble(vec![core1(), pe1, pe2_with_vlan_300()]));
+        only(&query(
+            &t,
+            "pe2",
+            "GigabitEthernet0/0/0/5",
+            "198.51.100.250",
+            "192.0.2.200",
+            false,
+        ))
+    };
+    let (verdict, steps) = run_to(pe1_with(sub));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    let (verdict, steps) = run_to(pe1_with(&format!("{sub}{vrrp}")));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps.iter().any(|s| s
+            == "pe1/handoff/Bundle-Ether20/mac Bundle-Ether20: virtual MAC not known: VRRP group of Bundle-Ether20.300"),
+        "{steps:#?}"
+    );
+}
