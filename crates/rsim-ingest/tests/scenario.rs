@@ -5,12 +5,15 @@
 mod triangle;
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
-use rsim_core::{AlternativeKind, Header, PROTO_TCP, VerdictKind};
+use rsim_core::{AlternativeKind, Header, PROTO_TCP, Prefix, SourceSpan, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::ospf::DeviceOspf;
+use rsim_ingest::scenario::OSPF_DATABASE_DIFFERS;
+use rsim_routing::ospf::{Body, Database, LinkKind, Lsa, LsaType, Neighbor, RouterLink, Version};
 
 #[path = "support/delta.rs"]
 mod delta;
@@ -18,7 +21,11 @@ use delta::assemble_scenario;
 use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch, StanzaOp, Step};
 
 fn inputs(mismatch: bool) -> Vec<Input> {
-    triangle::devices(mismatch)
+    inputs_of(triangle::devices(mismatch))
+}
+
+fn inputs_of(devices: Vec<triangle::Device>) -> Vec<Input> {
+    devices
         .into_iter()
         .map(|d| {
             let name = d.name.clone();
@@ -1165,4 +1172,265 @@ fn an_ospf_route_over_the_maximum_paths_gives_candidates_with_the_assumption() {
         "{:#?}",
         text(&a)
     );
+}
+
+/// How the collected OSPF databases of the OSPF variant of the triangle
+/// differ from the databases that the twin builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lsdb {
+    Same,
+    /// The router LSA of r3 has the metric 20 on its link to r1.
+    Differ,
+    /// The databases have a router LSA of a router with no device.
+    OnlyCollected,
+    /// The databases have no network LSA.
+    OnlyBuilt,
+}
+
+fn v4(s: &str) -> Ipv4Addr {
+    s.parse().unwrap()
+}
+
+/// The collected OSPF database of switch `n` of the OSPF variant.
+fn collected_ospf(n: usize, lsdb: Lsdb) -> DeviceOspf {
+    let file = format!("r{n}/ospf");
+    let mut db = Database::new(Version::V2, "default", "1");
+    db.router_id = Some(v4(&triangle::router_id(n)));
+    db.neighbors = triangle::ospf_neighbors(n)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (rid, address, interface))| Neighbor {
+            router_id: v4(&rid),
+            address: Some(ip(&address)),
+            interface: Some(interface),
+            state: Some("FULL".into()),
+            span: SourceSpan::line(&file, i as u32 + 1),
+        })
+        .collect();
+    let mut lsas = triangle::lsdb();
+    match lsdb {
+        Lsdb::Same => {}
+        Lsdb::Differ => {
+            for l in &mut lsas {
+                if let triangle::Lsa::Router { adv, links } = l
+                    && *adv == triangle::router_id(3)
+                {
+                    links[0].3 = 20;
+                }
+            }
+        }
+        Lsdb::OnlyCollected => lsas.push(triangle::Lsa::Router {
+            adv: "192.0.2.9".into(),
+            links: vec![("stub", "192.0.2.192".into(), "255.255.255.192".into(), 10)],
+        }),
+        Lsdb::OnlyBuilt => lsas.retain(|l| !matches!(l, triangle::Lsa::Network { .. })),
+    }
+    let area = Some(v4("0.0.0.0"));
+    for (i, l) in lsas.into_iter().enumerate() {
+        let (lsa_type, area, lsid, adv, body) = match l {
+            triangle::Lsa::Router { adv, links } => {
+                let links = links
+                    .into_iter()
+                    .map(|(kind, id, data, metric)| RouterLink {
+                        kind: match kind {
+                            "p2p" => LinkKind::PointToPoint,
+                            "transit" => LinkKind::Transit,
+                            _ => LinkKind::Stub,
+                        },
+                        id: v4(&id),
+                        data: Some(v4(&data)),
+                        metric,
+                        interface_id: None,
+                        neighbor_interface_id: None,
+                    })
+                    .collect();
+                (
+                    LsaType::Router,
+                    area,
+                    adv.clone(),
+                    adv,
+                    Body::Router { links },
+                )
+            }
+            triangle::Lsa::Network {
+                lsid,
+                adv,
+                mask,
+                attached,
+            } => (
+                LsaType::Network,
+                area,
+                lsid,
+                adv,
+                Body::Network {
+                    mask: Some(v4(&mask)),
+                    attached: attached.iter().map(|a| v4(a)).collect(),
+                },
+            ),
+            triangle::Lsa::External {
+                prefix,
+                adv,
+                metric,
+                metric_type,
+            } => {
+                let prefix: Prefix = prefix.parse().unwrap();
+                (
+                    LsaType::External,
+                    None,
+                    prefix.addr().to_string(),
+                    adv,
+                    Body::External {
+                        prefix,
+                        metric,
+                        metric_type: Some(metric_type),
+                        forwarding: None,
+                        tag: None,
+                        p_bit: false,
+                    },
+                )
+            }
+        };
+        db.insert(Lsa {
+            lsa_type,
+            area,
+            lsid: v4(&lsid),
+            adv_router: v4(&adv),
+            seq: Some(0x8000_0001),
+            age: Some(10),
+            body,
+            span: SourceSpan::line(&file, 100 + i as u32),
+        });
+    }
+    DeviceOspf::built(vec![db])
+}
+
+/// The inputs of the OSPF variant with the collected databases of `lsdb`
+/// on the switches of `with_lsdb`.
+fn ospf_inputs(r3_router_id: bool, lsdb: Lsdb, with_lsdb: &[usize]) -> Vec<Input> {
+    let mut out = inputs_of(triangle::ospf_devices(r3_router_id));
+    for (n, i) in (1..=3).zip(&mut out) {
+        if let Input::Nxos { collected, .. } = i
+            && with_lsdb.contains(&n)
+        {
+            collected.ospf = Some(collected_ospf(n, lsdb));
+        }
+    }
+    out
+}
+
+fn ospf_scenario(inputs: Vec<Input>, layers: &[Layer]) -> Twin {
+    twin(
+        assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
+            .expect("the scenario builds"),
+    )
+}
+
+/// The database guard rows of each switch: the device, the key and the
+/// category.
+fn guard_rows(e: &Estate) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in ["r1", "r2", "r3"] {
+        for r in e.ospf_guard.get(d).into_iter().flatten() {
+            out.push(format!("{d} {} {:?}", r.key, r.category));
+        }
+    }
+    out
+}
+
+fn all_match(e: &Estate) -> bool {
+    e.ospf_guard
+        .values()
+        .flatten()
+        .all(|r| r.category == rsim_guard::ospf::Category::Match)
+}
+
+#[test]
+fn a_collected_ospf_database_that_matches_keeps_the_computed_paths_of_a_link_down_and_a_cost_layer()
+{
+    let all = [1, 2, 3];
+    let e = assemble(ospf_inputs(true, Lsdb::Same, &all));
+    let rows = guard_rows(&e);
+    assert_eq!(rows.len(), 15, "{rows:#?}");
+    assert!(all_match(&e), "{rows:#?}");
+    let base = twin(e);
+    let a = run(&base, "203.0.113.74");
+    let (devices, verdict) = path(&a);
+    assert_eq!(devices, ["r1", "r2"], "{:#?}", text(&a));
+    for layer in ["link-down r1:Ethernet1/1", "ospf-cost r1:Ethernet1/1 100"] {
+        let t = ospf_scenario(
+            ospf_inputs(true, Lsdb::Same, &all),
+            &[Layer::parse(layer).unwrap()],
+        );
+        let a = run(&t, "203.0.113.74");
+        let (devices, after) = path(&a);
+        assert_eq!(devices, ["r1", "r3", "r2"], "{layer}: {:#?}", text(&a));
+        assert_eq!(after, verdict);
+        assert_eq!(last_reason(&a), LAN_EGRESS, "{layer}: {:#?}", text(&a));
+        assert!(names_layer(&a, &format!("layer 1: {layer}")));
+    }
+}
+
+#[test]
+fn a_collected_ospf_database_that_differs_from_the_base_makes_a_changed_ospf_route_of_its_area_unknown()
+ {
+    let all = [1, 2, 3];
+    let down = [Layer::parse("link-down r1:Ethernet1/1").unwrap()];
+    let cases = [
+        (Lsdb::Differ, "r3 192.0.2.3 Differ"),
+        (Lsdb::OnlyCollected, "r3 192.0.2.9 OnlyCollected"),
+        (Lsdb::OnlyBuilt, "r3 198.51.100.8/30 OnlyBuilt"),
+    ];
+    for (lsdb, row) in cases {
+        let e = assemble(ospf_inputs(true, lsdb, &all));
+        let rows = guard_rows(&e);
+        assert!(rows.iter().any(|r| r == row), "{lsdb:?}: {rows:#?}");
+        let t = ospf_scenario(ospf_inputs(true, lsdb, &all), &down);
+        let a = run(&t, "203.0.113.74");
+        assert_eq!(
+            path(&a),
+            (vec!["r1".to_string()], VerdictKind::Unknown),
+            "{lsdb:?}: {:#?}",
+            text(&a)
+        );
+        assert!(
+            last_reason(&a).contains(OSPF_DATABASE_DIFFERS),
+            "{lsdb:?}: {:#?}",
+            text(&a)
+        );
+        // A route that the layer does not change keeps the collected route.
+        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+}
+
+#[test]
+fn the_collected_router_id_of_a_process_with_none_in_its_config_holds_in_a_scenario_with_no_source_layer_on_the_device()
+ {
+    let all = [1, 2, 3];
+    let down = Layer::parse("link-down r1:Ethernet1/1").unwrap();
+    let e = assemble(ospf_inputs(false, Lsdb::Same, &all));
+    assert!(all_match(&e), "{:#?}", guard_rows(&e));
+    let t = ospf_scenario(
+        ospf_inputs(false, Lsdb::Same, &all),
+        std::slice::from_ref(&down),
+    );
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+
+    // With no collected database of r3, its process has no router ID.
+    let t = ospf_scenario(
+        ospf_inputs(false, Lsdb::Same, &[1, 2]),
+        std::slice::from_ref(&down),
+    );
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).1, VerdictKind::Unknown, "{:#?}", text(&a));
+
+    // A source layer on r3 leaves its collected database out.
+    let layers = [
+        merge("r3", "interface Ethernet1/3\n    ip ospf cost 10\n"),
+        down,
+    ];
+    let t = ospf_scenario(ospf_inputs(false, Lsdb::Same, &all), &layers);
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(path(&a).1, VerdictKind::Unknown, "{:#?}", text(&a));
 }
