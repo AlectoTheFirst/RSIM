@@ -1667,11 +1667,30 @@ impl L<'_> {
                     ),
                 )
             } else if let Some(i) = iface {
-                Candidate::new(
-                    p,
-                    r.preference,
-                    Route::new(RouteKind::Static, vec![hop(self, &i, gw)], span),
-                )
+                if active.iter().any(|a| a.name == i) {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::new(RouteKind::Static, vec![hop(self, &i, gw)], span),
+                    )
+                } else if self
+                    .cfg
+                    .interfaces
+                    .iter()
+                    .any(|x| x.name == i && !x.addresses.is_empty())
+                {
+                    continue;
+                } else {
+                    Candidate::new(
+                        p,
+                        r.preference,
+                        Route::unknown(
+                            RouteKind::Static,
+                            format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                            span,
+                        ),
+                    )
+                }
             } else {
                 Candidate::via(
                     p,

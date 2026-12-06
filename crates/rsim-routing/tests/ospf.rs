@@ -1660,10 +1660,9 @@ fn change_matches_exact_stub_prefix_guards_v3_handles_missing_mask_dr_and_stale_
     assert_eq!(slash24.metric, 50);
 
     let d3 = v3_db(v3_single_area());
-    assert!(
-        !d3.with_interface_in_area(ip(R1), ip("192.0.2.1"), ip(AREA_1))
-            .1
-    );
+    let (moved, touched) = d3.with_interface_in_area(ip(R1), ip("192.0.2.1"), ip(AREA_1));
+    assert!(touched);
+    assert!(moved.gaps.iter().any(|g| g.reach == GapReach::All));
 
     let mut expired = db(single_area());
     for l in expired.lsas.values_mut() {

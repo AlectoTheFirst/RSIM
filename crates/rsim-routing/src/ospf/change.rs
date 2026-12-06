@@ -1,7 +1,8 @@
 //! The changes of an OSPFv2 database: an interface cost, an adjacency
 //! down, an interface in another area. Each change gives a new database and
 //! a flag that is false when the change alters nothing. The database that
-//! a change reads stays the same.
+//! a change reads stays the same. A change of an OSPFv3 database gives a
+//! gap of each route.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -154,6 +155,20 @@ impl Database {
             .max_by_key(|p| p.len())
     }
 
+    /// The database with a gap of each route, for a change of an OSPFv3
+    /// database.
+    fn not_modelled(&self) -> Database {
+        let mut new = self.clone();
+        new.gaps.push(Gap {
+            lsa_type: LsaType::Router,
+            lsid: Ipv4Addr::UNSPECIFIED,
+            area: None,
+            detail: "a change of an OSPFv3 database is not modelled".to_string(),
+            reach: GapReach::All,
+        });
+        new
+    }
+
     fn missing_mask_gap(&mut self, net: &Lsa, area: AreaId) {
         self.gaps.push(Gap {
             lsa_type: LsaType::Network,
@@ -212,7 +227,7 @@ impl Database {
         cost: u32,
     ) -> (Database, bool) {
         if self.version != Version::V2 {
-            return (self.clone(), false);
+            return (self.not_modelled(), true);
         }
         let mut new = self.clone();
         new.materialize_lsas();
@@ -262,7 +277,7 @@ impl Database {
     /// stays the same.
     pub fn without_adjacency(&self, a: RouterId, b: RouterId) -> (Database, bool) {
         if self.version != Version::V2 {
-            return (self.clone(), false);
+            return (self.not_modelled(), true);
         }
         let mut new = self.clone();
         new.materialize_lsas();
@@ -387,7 +402,7 @@ impl Database {
         area: AreaId,
     ) -> (Database, bool) {
         if self.version != Version::V2 {
-            return (self.clone(), false);
+            return (self.not_modelled(), true);
         }
         let mut new = self.clone();
         new.materialize_lsas();
@@ -616,6 +631,18 @@ impl Database {
             .iter()
             .filter_map(|l| l.area)
             .collect();
+        if new.router_id == Some(router) {
+            new.area_types.retain(|a, _| router_areas.contains(a));
+            if !new.area_types.contains_key(&area) {
+                new.gaps.push(Gap {
+                    lsa_type: LsaType::Router,
+                    lsid: router,
+                    area: Some(area),
+                    detail: format!("the type of area {area} is not known"),
+                    reach: GapReach::All,
+                });
+            }
+        }
         new.invalidate_derived(router_areas.len() > 1);
         (new, true)
     }
@@ -717,6 +744,34 @@ mod tests {
         );
         assert_eq!(moved.interfaces[0].area, Some(v4("0.0.0.1")));
         assert!(moved.gaps.iter().any(|g| g.reach == GapReach::InterArea));
+    }
+
+    #[test]
+    fn a_move_keeps_the_area_types_of_the_areas_of_the_router_and_an_area_of_no_known_type_is_a_gap()
+     {
+        let mut db = Database::new(Version::V2, "default", "1");
+        db.router_id = Some(v4("10.0.0.1"));
+        db.area_types = [
+            (v4("0.0.0.0"), crate::ospf::AreaType::Normal),
+            (v4("0.0.0.1"), crate::ospf::AreaType::Stub),
+        ]
+        .into_iter()
+        .collect();
+        db.insert(router_lsa(
+            "10.0.0.1",
+            "0.0.0.0",
+            vec![stub("192.0.2.0", "255.255.255.252", 10)],
+        ));
+        let (moved, _) = db.with_interface_in_area(v4("10.0.0.1"), v4("192.0.2.1"), v4("0.0.0.1"));
+        assert_eq!(
+            moved.area_types.keys().collect::<Vec<_>>(),
+            [&v4("0.0.0.1")]
+        );
+        assert!(moved.gaps.iter().all(|g| g.reach != GapReach::All));
+        let (moved, _) = db.with_interface_in_area(v4("10.0.0.1"), v4("192.0.2.1"), v4("0.0.0.2"));
+        assert!(moved.gaps.iter().any(
+            |g| g.reach == GapReach::All && g.detail == "the type of area 0.0.0.2 is not known"
+        ));
     }
 
     #[test]

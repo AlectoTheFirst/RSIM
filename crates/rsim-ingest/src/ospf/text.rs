@@ -115,6 +115,21 @@ fn processes(text: &str) -> BTreeMap<String, Process> {
     out
 }
 
+/// The process and the VRF of the text inside `(Process ID ...)` of a
+/// `Router with ID` line, such as `1` or `1, VRF BLUE`.
+fn header(inner: &str) -> (String, Option<String>) {
+    match inner.split_once(',') {
+        Some((p, rest)) => (
+            p.trim().to_string(),
+            rest.trim()
+                .strip_prefix("VRF ")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        ),
+        None => (inner.trim().to_string(), None),
+    }
+}
+
 /// The VRF of each process of the `router ospf <process> vrf <name>` lines
 /// of a running config.
 fn config_vrfs(config: &str) -> BTreeMap<String, String> {
@@ -249,16 +264,23 @@ fn neighbors(text: &str, file: &str) -> Vec<Neighbor> {
 
 /// The LSAs of a database section, with the process and the router ID of
 /// each `Router with ID` line.
-fn lsas(text: &str, file: &str, routers: &mut BTreeMap<String, RouterId>) -> Vec<(RawLsa, u32)> {
-    let mut out: Vec<(RawLsa, u32)> = Vec::new();
+fn lsas(
+    text: &str,
+    file: &str,
+    routers: &mut BTreeMap<(String, Option<String>), RouterId>,
+) -> Vec<(RawLsa, Option<String>)> {
+    let mut out: Vec<(RawLsa, Option<String>)> = Vec::new();
     let mut process = String::new();
+    let mut vrf: Option<String> = None;
     let mut area: Option<String> = None;
-    let mut cur: Option<(RawLsa, u32)> = None;
+    let mut cur: Option<(RawLsa, u32, Option<String>)> = None;
     let mut last = 0u32;
-    let finish = |cur: &mut Option<(RawLsa, u32)>, last: u32, out: &mut Vec<(RawLsa, u32)>| {
-        if let Some((mut r, first)) = cur.take() {
+    let finish = |cur: &mut Option<(RawLsa, u32, Option<String>)>,
+                  last: u32,
+                  out: &mut Vec<(RawLsa, Option<String>)>| {
+        if let Some((mut r, first, vrf)) = cur.take() {
             r.span = SourceSpan::new(file, first, last.max(first));
-            out.push((r, first));
+            out.push((r, vrf));
         }
     };
     for (n, line) in text.lines().enumerate() {
@@ -268,10 +290,10 @@ fn lsas(text: &str, file: &str, routers: &mut BTreeMap<String, RouterId>) -> Vec
             finish(&mut cur, last, &mut out);
             let rid = inside(t, "Router with ID (");
             if let Some(p) = inside(t, "(Process ID ") {
-                process = p.split(',').next().unwrap_or_default().trim().to_string();
+                (process, vrf) = header(p);
             }
             if let Some(r) = rid.and_then(|r| r.parse().ok()) {
-                routers.insert(process.clone(), r);
+                routers.insert((process.clone(), vrf.clone()), r);
             }
             continue;
         }
@@ -285,11 +307,13 @@ fn lsas(text: &str, file: &str, routers: &mut BTreeMap<String, RouterId>) -> Vec
             let mut r = RawLsa::new("", &process, SourceSpan::line(file, n));
             r.area = area.clone();
             r.age = digits(age);
-            cur = Some((r, n));
+            cur = Some((r, n, vrf.clone()));
             last = n;
             continue;
         }
-        let Some((r, _)) = cur.as_mut() else { continue };
+        let Some((r, _, _)) = cur.as_mut() else {
+            continue;
+        };
         if t.is_empty() {
             continue;
         }
@@ -476,13 +500,14 @@ pub(crate) fn cisco<'a>(
         let Some((t, f)) = text(a(name)) else {
             continue;
         };
-        for (mut raw, _) in lsas(&t, f, &mut routers) {
-            raw.vrf = vrf_of(&raw.process);
+        for (mut raw, vrf) in lsas(&t, f, &mut routers) {
+            raw.vrf = vrf.unwrap_or_else(|| vrf_of(&raw.process));
             b.add(version, *lsa_type, &raw);
         }
     }
-    for (p, rid) in routers {
-        let db = b.db(version, &vrf_of(&p), &p);
+    for ((p, vrf), rid) in routers {
+        let vrf = vrf.unwrap_or_else(|| vrf_of(&p));
+        let db = b.db(version, &vrf, &p);
         db.router_id.get_or_insert(rid);
     }
     if cfg_missing {
@@ -515,6 +540,73 @@ mod tests {
                 "(Process ID "
             ),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn the_vrf_of_a_database_header() {
+        assert_eq!(header("1"), ("1".to_string(), None));
+        assert_eq!(
+            header("10, VRF BLUE"),
+            ("10".to_string(), Some("BLUE".to_string()))
+        );
+    }
+
+    #[test]
+    fn two_headers_of_one_process_id_in_2_vrfs_give_2_databases() {
+        const ROUTER: &str = concat!(
+            "            OSPF Router with ID (192.0.2.1) (Process ID 10)\n",
+            "\n",
+            "                Router Link States (Area 0)\n",
+            "\n",
+            "  LS age: 100\n",
+            "  Options: (No TOS-capability, DC)\n",
+            "  LS Type: Router Links\n",
+            "  Link State ID: 192.0.2.1\n",
+            "  Advertising Router: 192.0.2.1\n",
+            "  LS Seq Number: 80000001\n",
+            "  Checksum: 0x1A2B\n",
+            "  Length: 24\n",
+            "  Number of Links: 0\n",
+            "\n",
+            "            OSPF Router with ID (192.0.2.2) (Process ID 10, VRF BLUE)\n",
+            "\n",
+            "                Router Link States (Area 0)\n",
+            "\n",
+            "  LS age: 100\n",
+            "  Options: (No TOS-capability, DC)\n",
+            "  LS Type: Router Links\n",
+            "  Link State ID: 192.0.2.2\n",
+            "  Advertising Router: 192.0.2.2\n",
+            "  LS Seq Number: 80000001\n",
+            "  Checksum: 0x1A2B\n",
+            "  Length: 24\n",
+            "  Number of Links: 0\n",
+            "\n",
+        );
+        let answer = |name: &str| match name {
+            "ospf_lsdb_router" => Answer::Fresh(ROUTER.as_bytes(), "ospf_lsdb_router.txt"),
+            _ => Answer::NotCollected,
+        };
+        let b = cisco(&crate::ospf::V2, &answer, None);
+        let ids: Vec<(String, String, Option<String>)> = b
+            .dbs
+            .iter()
+            .map(|((vrf, process), d)| {
+                (
+                    vrf.clone(),
+                    process.clone(),
+                    d.router_id.map(|r| r.to_string()),
+                )
+            })
+            .collect();
+        assert!(
+            ids.contains(&("default".into(), "10".into(), Some("192.0.2.1".into()))),
+            "{ids:?}"
+        );
+        assert!(
+            ids.contains(&("BLUE".into(), "10".into(), Some("192.0.2.2".into()))),
+            "{ids:?}"
         );
     }
 

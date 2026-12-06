@@ -346,6 +346,12 @@ pub fn lower(
     let mut tables = BTreeMap::new();
     let mut forwards = false;
     let mut vrf_forwards = false;
+    let addressed: BTreeSet<String> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| !i.addresses.is_empty())
+        .map(|i| i.name.clone())
+        .collect();
     for v in &vrfs {
         let arp_of_vrf = vrf_arp_state(&st, v);
         let next = if v == DEFAULT_VRF {
@@ -365,6 +371,7 @@ pub fn lower(
             computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
             config_statics: &cfg.static_routes,
             names: &names,
+            addressed: &addressed,
             ospf: ext.ospf.as_ref(),
             platform: Platform::Iosxe,
             pass: &ext.pass,

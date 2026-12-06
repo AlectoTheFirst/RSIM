@@ -134,11 +134,46 @@ pub(crate) struct Hops<'a> {
     /// The interface names of the device, for the interface of a static
     /// route.
     pub(crate) names: &'a crate::names::Names,
+    /// The interfaces of the config with an address. Such an interface that
+    /// is not an active port is down.
+    pub(crate) addressed: &'a BTreeSet<String>,
     pub(crate) platform: Platform,
     pub(crate) ospf: Option<&'a crate::ospf::DeviceOspf>,
     pub(crate) pass: &'a crate::scenario::Pass,
     /// The BGP routes of each VRF from the BGP calculation.
     pub(crate) bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
+}
+
+/// The state of the interface of a static route.
+pub(crate) enum StaticInterface {
+    Up,
+    Down,
+    NotKnown,
+}
+
+/// The names of the interfaces of a config with an address.
+pub(crate) fn addressed<'i, I>(interfaces: I) -> BTreeSet<String>
+where
+    I: IntoIterator<Item = &'i Interface>,
+{
+    interfaces
+        .into_iter()
+        .filter(|i| !i.addresses.is_empty())
+        .map(|i| i.name.clone())
+        .collect()
+}
+
+/// The state of the interface `name` of a static route: up for an active
+/// port, down for an interface of the config with an address, else not
+/// known.
+fn static_interface(name: &str, active: &[Port], hops: &Hops) -> StaticInterface {
+    if active.iter().any(|p| p.i.name == name) {
+        StaticInterface::Up
+    } else if hops.addressed.contains(name) {
+        StaticInterface::Down
+    } else {
+        StaticInterface::NotKnown
+    }
 }
 
 fn port(i: &Interface) -> nxos::config::Interface {
@@ -392,6 +427,7 @@ pub fn lower(
         computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
         config_statics: &cfg.static_routes,
         names: &names,
+        addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
         platform: Platform::Iosxr,
         pass: &ext.pass,
@@ -1438,11 +1474,23 @@ pub(crate) fn fib(
                     )
                 } else if let Some(i) = &r.interface {
                     let i = hops.names.resolve(i);
-                    Candidate::new(
-                        p,
-                        r.preference,
-                        Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
-                    )
+                    match static_interface(&i, active, hops) {
+                        StaticInterface::Up => Candidate::new(
+                            p,
+                            r.preference,
+                            Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
+                        ),
+                        StaticInterface::Down => continue,
+                        StaticInterface::NotKnown => Candidate::new(
+                            p,
+                            r.preference,
+                            Route::unknown(
+                                RouteKind::Static,
+                                format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                                span,
+                            ),
+                        ),
+                    }
                 } else {
                     Candidate::via(
                         p,
@@ -1607,11 +1655,23 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             )
         } else if let Some(i) = &r.interface {
             let i = hops.names.resolve(i);
-            Candidate::new(
-                p,
-                r.preference,
-                Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
-            )
+            match static_interface(&i, active, hops) {
+                StaticInterface::Up => Candidate::new(
+                    p,
+                    r.preference,
+                    Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
+                ),
+                StaticInterface::Down => continue,
+                StaticInterface::NotKnown => Candidate::new(
+                    p,
+                    r.preference,
+                    Route::unknown(
+                        RouteKind::Static,
+                        format!("static route {p} in VRF {vrf}, interface {i} not lowered"),
+                        span,
+                    ),
+                ),
+            }
         } else {
             Candidate::via(
                 p,
