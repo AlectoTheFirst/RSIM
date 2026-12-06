@@ -885,7 +885,7 @@ pub fn lower_in(
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,
-            link,
+            links: link.into_iter().collect(),
             rewrite,
             tag,
             exit: exits.get(i.name.as_str()).cloned(),

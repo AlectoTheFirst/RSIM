@@ -1260,12 +1260,12 @@ pub(crate) fn next_hops(
         let meta = l.meta(&out, vec![l.span(i.lines)]);
         let (link, rewrite, tag) = match svis.get(&i.name) {
             Some((port, m)) => (
-                Some(Link {
+                vec![Link {
                     peer: Some(port.clone()),
                     delay_ns: None,
                     provenance: Vec::new(),
                     facts: None,
-                }),
+                }],
                 Rewrite {
                     src_mac: Some(FieldValue::Known(*m)),
                     ..Rewrite::default()
@@ -1278,7 +1278,7 @@ pub(crate) fn next_hops(
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,
-            link,
+            links: link,
             rewrite,
             tag,
             exit: None,
@@ -1286,26 +1286,22 @@ pub(crate) fn next_hops(
     }
 }
 
-/// The link, the rewrite and the tag of the egress of an interface. An
-/// interface whose port has no peer keeps the tag and has no link.
+/// The links, the rewrite and the tag of the egress of an interface: one
+/// link for each peer of its port, for example 2 for a port to the 2
+/// switches of a vPC pair. An interface whose port has no peer keeps the tag
+/// and has no link.
 fn egress_link(
     l: &mut L,
     p: &Port,
     st: &state::State,
     ext: &External,
-) -> (Option<Link>, Rewrite, Tag) {
+) -> (Vec<Link>, Rewrite, Tag) {
     let name = &p.i.name;
     let port = parent(name);
-    let none = (None, Rewrite::default(), Tag::Keep);
-    let peer = match ext.peers.get(port).map(Vec::as_slice) {
-        Some([one]) => one,
-        Some([]) | None => return none,
-        Some(_) => {
-            l.note(format!(
-                "{name}: port {port} has more than one peer, no link"
-            ));
-            return none;
-        }
+    let none = (Vec::new(), Rewrite::default(), Tag::Keep);
+    let peers = match ext.peers.get(port) {
+        Some(list) if !list.is_empty() => list,
+        _ => return none,
     };
     let tag = if name == port {
         Some(Tag::Untagged)
@@ -1329,16 +1325,20 @@ fn egress_link(
         l.note(format!("{name}: {why}, no link"));
         return none;
     };
+    let local = link_end(st, port).unwrap_or_default();
     (
-        Some(Link {
-            peer: Some(peer.target.clone()),
-            delay_ns: None,
-            provenance: peer.provenance.clone(),
-            facts: Some(LinkFacts {
-                local: link_end(st, port).unwrap_or_default(),
-                remote: peer.remote.clone(),
-            }),
-        }),
+        peers
+            .iter()
+            .map(|peer| Link {
+                peer: Some(peer.target.clone()),
+                delay_ns: None,
+                provenance: peer.provenance.clone(),
+                facts: Some(LinkFacts {
+                    local: local.clone(),
+                    remote: peer.remote.clone(),
+                }),
+            })
+            .collect(),
         Rewrite {
             src_mac: Some(FieldValue::Known(m)),
             ..Rewrite::default()

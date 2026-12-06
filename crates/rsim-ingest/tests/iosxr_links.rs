@@ -328,6 +328,98 @@ fn mac(s: &str) -> Mac {
 }
 
 #[test]
+fn a_bundle_to_the_2_switches_of_a_vpc_pair_is_a_forwarding_choice() {
+    use rsim_core::NetFunction as _;
+    let doc = iosxr::read_text(CONFIG);
+    let cfg = iosxr::read(
+        &doc,
+        &iosxr::table(&RouteTables::uniform(true, iosxr::dynamic_vrfs(&doc))),
+    );
+    let peer = |dev: &str| rsim_ingest::links::Peer {
+        target: rsim_core::FunctionId::new(format!("{dev}/port/port-channel20/in")),
+        far: (dev.to_string(), "port-channel20".to_string()),
+        provenance: Vec::new(),
+        remote: None,
+    };
+    let ext = rsim_ingest::links::External {
+        peers: BTreeMap::from([(
+            "Bundle-Ether20".to_string(),
+            vec![peer("vpcb"), peer("vpca")],
+        )]),
+        ..Default::default()
+    };
+    let (low, _) = iosxr::lower(
+        "pe1",
+        "pe1/config".into(),
+        &iosxr::profile(),
+        &cfg,
+        &sections(),
+        &ext,
+    );
+    assert!(
+        !low.notes.iter().any(|n| n.contains("more than one peer")),
+        "{:#?}",
+        low.notes
+    );
+    let ctx = rsim_core::Context {
+        neighbour: rsim_core::Attr::Known(rsim_core::NeighbourTarget::Link),
+        ..Default::default()
+    };
+    let arena = rsim_core::SetArena::standalone();
+    let input = rsim_core::PacketSet::single(
+        &arena,
+        &Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_TCP),
+    );
+    let mut seen = Vec::new();
+    for f in &low.functions {
+        let any: &dyn std::any::Any = f.as_ref();
+        let Some(e) = any.downcast_ref::<rsim_functions::Egress>() else {
+            continue;
+        };
+        if !e.interface.as_str().starts_with("Bundle-Ether20") {
+            continue;
+        }
+        let out = e.apply(&input, &ctx, &rsim_core::FlowState::new());
+        let alternatives: Vec<(rsim_core::AlternativeKind, String, u32, u32)> = out
+            .iter()
+            .filter_map(|b| {
+                let a = b.alternative.as_ref()?;
+                Some((a.kind, a.label.clone(), a.index, a.count))
+            })
+            .collect();
+        assert_eq!(
+            alternatives,
+            [
+                (
+                    rsim_core::AlternativeKind::Choice,
+                    "vpca/port/port-channel20/in".to_string(),
+                    0,
+                    2
+                ),
+                (
+                    rsim_core::AlternativeKind::Choice,
+                    "vpcb/port/port-channel20/in".to_string(),
+                    1,
+                    2
+                ),
+            ],
+            "{}: {out:#?}",
+            e.interface
+        );
+        seen.push(e.interface.to_string());
+    }
+    assert!(!seen.is_empty(), "{:#?}", low.notes);
+    // The frames from the 2 switches enter at the hand-off of the bundle.
+    assert!(
+        low.functions
+            .iter()
+            .any(|f| f.id().as_str() == "pe1/handoff/Bundle-Ether20"),
+        "{:#?}",
+        low.notes
+    );
+}
+
+#[test]
 fn the_summary_of_the_router() {
     let doc = iosxr::read_text(CONFIG);
     let cfg = iosxr::read(

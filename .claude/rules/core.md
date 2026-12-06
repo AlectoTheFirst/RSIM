@@ -24,6 +24,8 @@ The provenance of a trace step is the spans of the function, then each span of t
 
 `rsim-functions` gives a host resolution (`HostResolution`) with 2 or more gateway MACs an alternative of the kind `Candidate` for each gateway: the packets to a remote address go to each gateway with the key `gateway from <source MAC>` and the assumption `the host sends to the gateway MAC <MAC>`. A host resolution with 1 gateway has no alternative.
 
+`rsim-functions` gives an egress (`Egress`) with 2 or more links with a peer an alternative of the kind `Choice` for each link, in the order of the peers, with the interface as the key. An egress with 1 such link has no alternative, and an egress with none leaves the twin at an edge or gives `Unknown`. The delay of the link of a delivery to an endpoint is known only for an egress with 1 link.
+
 ## Commands
 
 | Task | Command |

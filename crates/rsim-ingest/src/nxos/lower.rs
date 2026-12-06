@@ -609,48 +609,54 @@ pub fn lower(
         let meta = l.meta(&format!("out/{}", i.name), vec![span]);
         // The routed egress of an SVI goes into its VLAN through the SVI
         // port, with the MAC of the SVI as the source MAC. A routed port with
-        // a link goes to the far end.
+        // a link goes to the far end, and a routed port with a link to the 2
+        // switches of a vPC pair goes to each of them.
         let port = routed_port(i);
         let sub_tag = i.dot1q.map(|v| Tag::Vlan(rsim_core::VlanTag::dot1q(v)));
         let routed_peers = ext
             .peers
             .get(port)
             .filter(|_| sum.routed.contains(port))
-            .filter(|_| port == i.name || sub_tag.is_some());
-        let routed_peer = routed_peers
-            .and_then(|list| match list.as_slice() {
-                [p] => Some(p),
-                _ => None,
-            })
-            .and_then(|p| {
-                let m = gws.get(&i.name)?.svi_mac.as_ref()?.0;
-                Some((p, m))
-            });
-        let target = svi_links
+            .filter(|_| port == i.name || sub_tag.is_some())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let own_mac = gws
             .get(&i.name)
-            .map(|(peer, m)| (peer.clone(), *m, Vec::new(), None))
-            .or_else(|| {
-                routed_peer.map(|(p, m)| {
-                    (
-                        p.target.clone(),
-                        m,
-                        p.provenance.clone(),
-                        Some(rsim_functions::LinkFacts {
+            .and_then(|g| g.svi_mac.as_ref())
+            .map(|x| x.0);
+        let svi = svi_links.contains_key(&i.name);
+        if !svi && !routed_peers.is_empty() && own_mac.is_none() {
+            l.note(format!("{}: no collected MAC, no link", i.name));
+        }
+        let target = match svi_links.get(&i.name) {
+            Some((peer, m)) => Some((
+                vec![Link {
+                    peer: Some(peer.clone()),
+                    delay_ns: None,
+                    provenance: Vec::new(),
+                    facts: None,
+                }],
+                *m,
+            )),
+            None => own_mac.filter(|_| !routed_peers.is_empty()).map(|m| {
+                let links = routed_peers
+                    .iter()
+                    .map(|p| Link {
+                        peer: Some(p.target.clone()),
+                        delay_ns: None,
+                        provenance: p.provenance.clone(),
+                        facts: Some(rsim_functions::LinkFacts {
                             local: sum.facts.get(port).cloned().unwrap_or_default(),
                             remote: p.remote.clone(),
                         }),
-                    )
-                })
-            });
-        let svi = svi_links.contains_key(&i.name);
+                    })
+                    .collect();
+                (links, m)
+            }),
+        };
         let (link, rewrite, tag) = match target {
-            Some((peer, m, provenance, facts)) => (
-                Some(Link {
-                    peer: Some(peer),
-                    delay_ns: None,
-                    provenance,
-                    facts,
-                }),
+            Some((links, m)) => (
+                links,
                 Rewrite {
                     src_mac: Some(FieldValue::Known(m)),
                     ..Rewrite::default()
@@ -660,7 +666,7 @@ pub fn lower(
                     _ => Tag::Untagged,
                 },
             ),
-            None => (None, Rewrite::default(), Tag::Keep),
+            None => (Vec::new(), Rewrite::default(), Tag::Keep),
         };
         if mcast.as_ref().is_some_and(|m| m.oifs.contains(&i.name)) {
             let meta = l.meta(&format!("mcast/out/{}", i.name), vec![l.span(i.lines)]);
@@ -668,7 +674,7 @@ pub fn lower(
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Transparent,
-                link: link.clone(),
+                links: link.clone(),
                 rewrite: rewrite.clone(),
                 tag,
                 exit: None,
@@ -678,7 +684,7 @@ pub fn lower(
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,
-            link: link.clone(),
+            links: link.clone(),
             rewrite: rewrite.clone(),
             tag,
             exit: None,

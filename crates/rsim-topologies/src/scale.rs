@@ -358,12 +358,16 @@ impl Node {
                 meta,
                 interface: self.ifaces[i].clone(),
                 mode: EgressMode::Routed,
-                link: self.peers[i].clone().map(|peer| Link {
-                    peer: Some(peer),
-                    delay_ns: None,
-                    provenance: vec![span],
-                    facts: None,
-                }),
+                links: self.peers[i]
+                    .clone()
+                    .map(|peer| Link {
+                        peer: Some(peer),
+                        delay_ns: None,
+                        provenance: vec![span],
+                        facts: None,
+                    })
+                    .into_iter()
+                    .collect(),
                 rewrite: Default::default(),
                 tag: Default::default(),
                 exit: None,

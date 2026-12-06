@@ -283,7 +283,7 @@ fn add_isp(b: &mut TwinBuilder) {
         meta: meta("out/eth1"),
         interface: eth("eth1"),
         mode: EgressMode::Routed,
-        link: None,
+        links: Vec::new(),
         rewrite: Rewrite::default(),
         tag: Tag::Keep,
         exit: None,
@@ -292,12 +292,12 @@ fn add_isp(b: &mut TwinBuilder) {
         meta: meta("out/eth0"),
         interface: eth("eth0"),
         mode: EgressMode::Routed,
-        link: Some(Link {
+        links: vec![Link {
             peer: Some(FunctionId::new("edge1/in/GigabitEthernet0/0/4")),
             delay_ns: None,
             provenance: Vec::new(),
             facts: None,
-        }),
+        }],
         rewrite: Rewrite::default(),
         tag: Tag::Keep,
         exit: None,
