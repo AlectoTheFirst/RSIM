@@ -92,6 +92,18 @@ const ENTRIES: &[Entry] = &[
     e("interface */switchport", Handled, Subtree),
     e("interface */switchport mode access", Handled, Subtree),
     e("interface */switchport mode trunk", Handled, Subtree),
+    e("interface */switchport mode dot1q-tunnel", Handled, Subtree),
+    e(
+        "interface */switchport vlan mapping enable",
+        Handled,
+        Subtree,
+    ),
+    e("interface */switchport vlan mapping * *", Handled, Subtree),
+    // `l2protocol tunnel` changes only the frames of CDP, STP, VTP, LACP and
+    // LLDP: Cisco Nexus 9000 Series NX-OS Interfaces Configuration Guide,
+    // Release 10.6(x), "Configuring Q-in-Q VLAN Tunnels", section "Layer 2
+    // Protocol Tunneling".
+    e("interface */l2protocol tunnel ..", Irrelevant, Subtree),
     e("interface */switchport access vlan *", Handled, Subtree),
     e(
         "interface */switchport trunk native vlan *",

@@ -2,17 +2,19 @@
 //! forwarding choice, the result is deterministic, and a function with no
 //! QoS write leaves the marking and the class unchanged.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use proptest::prelude::*;
 use rsim_core::{
-    AddrCond, AlternativeKind, Attr, Context, FieldValue, FlowState, Header, InterfaceId, Mac,
-    Match, MatchClass, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP, PROTO_TCP, PROTO_UDP,
-    PacketSet, PortCond, Prefix, PrefixTable, Rewrite, RulePredicate, SetArena, SetBase,
-    SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
+    AddrCond, AlternativeKind, Attr, BridgeDomainId, Context, FieldValue, FlowState, Header,
+    InterfaceId, Mac, Match, MatchClass, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP,
+    PROTO_TCP, PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Rewrite, RulePredicate,
+    SetArena, SetBase, SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
 };
 use rsim_engine::{Executor, Query, Twin, check_partition};
 use rsim_functions::{
-    AclMatch, Egress, EgressMode, HostMac, HostPort, HostResolution, Link, Meta, PortState, Rule,
-    RuleAction, RuleBody, Tag,
+    AclMatch, Egress, EgressMode, HostMac, HostPort, HostResolution, Link, MacLookup, Meta,
+    PortEgress, PortIngress, PortState, Rule, RuleAction, RuleBody, Tag, TagOp, TagRules, TagStack,
 };
 use rsim_topologies::*;
 
@@ -432,6 +434,113 @@ proptest! {
                 prop_assert_eq!(a.count as usize, gateways.len());
                 prop_assert!(b.assumption.is_some());
             }
+        }
+    }
+}
+
+proptest! {
+    /// The port functions of a bridge domain whose frames can have an inner
+    /// tag, and the push of the tag of a tunnel port, partition their input
+    /// and are deterministic.
+    #[test]
+    fn the_functions_of_a_stacked_bridge_domain_partition_their_input(
+        frames in prop::collection::vec(
+            (
+                prop::option::of(prop_oneof![Just(1u16), Just(20), Just(21), Just(300)]),
+                prop::option::of(prop_oneof![Just(5u16), Just(7)]),
+                prop_oneof![Just(0x8100u16), Just(0x88a8)],
+                header(),
+            ),
+            1..5,
+        ),
+        native in prop::bool::ANY,
+        stacked in prop::bool::ANY,
+    ) {
+        let arena = SetArena::standalone();
+        let input = frames
+            .iter()
+            .map(|(outer, inner, tpid, h)| {
+                let mut h = h.clone().untagged();
+                if let Some(v) = outer {
+                    h.vlan = FieldValue::Known(*v);
+                    h.vlan_tpid = FieldValue::Known(*tpid);
+                    h.l2_priority = FieldValue::Known(0);
+                    if let Some(c) = inner {
+                        h.inner_vlan = FieldValue::Known(*c);
+                        h.inner_vlan_tpid = FieldValue::Known(0x8100);
+                        h.inner_l2_priority = FieldValue::Known(0);
+                    }
+                }
+                PacketSet::single(&arena, &h)
+            })
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let bd = |v: u16| BridgeDomainId::new(format!("sw1/vlan{v}"));
+        let stacked_bds: BTreeSet<BridgeDomainId> = if stacked {
+            BTreeSet::from([bd(300)])
+        } else {
+            BTreeSet::new()
+        };
+        let mut tags = TagRules::not_known(Some(1));
+        tags.tpids = BTreeSet::from([0x8100]);
+        if stacked {
+            tags.stacked = BTreeSet::from([300]);
+        }
+        tags.unknown = BTreeMap::from([(21, "frame with the translated VLAN 21".to_string())]);
+        let p = generic_router();
+        let ingress = PortIngress {
+            meta: Meta::new("sw1/port/1/in", "sw1", &p),
+            port: PortId::new("port/1"),
+            native: Some(bd(1)),
+            tagged: BTreeMap::from([(20, bd(20)), (300, bd(300))]),
+            tags,
+            next: fid("sw1/mac"),
+        };
+        let push = TagStack {
+            meta: Meta::new("sw1/port/2/in", "sw1", &p),
+            port: PortId::new("port/2"),
+            op: TagOp::Push(VlanTag::dot1q(300)),
+            next: fid("sw1/port/2/tunnel"),
+        };
+        let lookup = MacLookup {
+            meta: Meta::new("sw1/mac", "sw1", &p),
+            tables: BTreeMap::new(),
+            egress: BTreeMap::new(),
+            flood: fid("sw1/flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            stacked: stacked_bds.clone(),
+        };
+        let egress = PortEgress {
+            meta: Meta::new("sw1/port/3/out", "sw1", &p),
+            port: PortId::new("port/3"),
+            native: native.then(|| bd(300)),
+            tagged: if native {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(bd(300), VlanTag::dot1q(300))])
+            },
+            peers: vec![rsim_functions::PortPeer {
+                target: fid("sw2/port/1/in"),
+                link: None,
+            }],
+            hosts: BTreeMap::new(),
+            stacked: stacked_bds,
+        };
+        let in_300 = Context {
+            bridge_domain: Attr::Known(bd(300)),
+            ingress_port: Attr::Known(PortId::new("port/1")),
+            ..Context::default()
+        };
+        for (f, ctx) in [
+            (&ingress as &dyn NetFunction, Context::default()),
+            (&push, Context::default()),
+            (&lookup, in_300.clone()),
+            (&egress, in_300),
+        ] {
+            let out = f.apply(&input, &ctx, &FlowState::new());
+            prop_assert!(check_partition(&input, &out).is_ok(), "{}: {:?}", f.id(), check_partition(&input, &out));
+            prop_assert_eq!(&out, &f.apply(&input, &ctx, &FlowState::new()));
         }
     }
 }

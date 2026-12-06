@@ -14,7 +14,7 @@ use rsim_core::{
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
     AclMatch, Flood, HostMac, HostResolution, Layer3HandOff, LinkEnd, LinkFacts, MacEntry,
-    MacLookup, PortEgress, PortIngress, PortPeer, Rule as FRule, RuleAction,
+    MacLookup, PortEgress, PortIngress, PortPeer, Rule as FRule, RuleAction, TagOp, TagStack,
 };
 
 use super::config::{FhrpKind, Interface, Lines, PortMode, VpcPort};
@@ -75,7 +75,12 @@ enum Plan {
         qos_out: Option<(String, super::config::Lines)>,
         tagged: BTreeSet<u16>,
         trunk: bool,
-        /// True for an access port with no LLDP or CDP neighbour.
+        /// True for a `dot1q-tunnel` port, whose VLAN is `native`.
+        tunnel: bool,
+        /// The tag on the wire of each translated VLAN of a VLAN mapping.
+        mapped: BTreeMap<u16, u16>,
+        /// True for an access port or a tunnel port with no LLDP or CDP
+        /// neighbour.
         edge: bool,
         lines: super::config::Lines,
     },
@@ -209,6 +214,69 @@ impl L<'_> {
         bd_of(self.dev, vlan)
     }
 
+    /// The TPID of the tag that a `dot1q-tunnel` port of the vendor of the
+    /// profile pushes.
+    fn tunnel_tpid(&self) -> u16 {
+        if self.profile.name == "iosxe" {
+            crate::iosxe::profile::TUNNEL_TPID
+        } else {
+            super::profile::TUNNEL_TPID
+        }
+    }
+
+    /// Why the VLAN mapping of a port is not lowered, or `None` for a port
+    /// with no mapping or with a mapping that the lowering reads: on a
+    /// trunk with the mapping on, each translated VLAN carried tagged by
+    /// the port and no tunnel VLAN, each VLAN in one mapping only, no
+    /// mapped VLAN carried as itself, and no native or reserved VLAN.
+    fn mapping_problem(
+        &self,
+        i: &Interface,
+        mode: PortMode,
+        native: Option<u16>,
+        tagged: &BTreeSet<u16>,
+        tunnel_vlans: &BTreeSet<u16>,
+    ) -> Option<String> {
+        if i.vlan_mapping.is_empty() {
+            return None;
+        }
+        if mode != PortMode::Trunk {
+            return Some("VLAN mapping on a port that is not a trunk".into());
+        }
+        if !i.vlan_mapping_enabled {
+            return Some("VLAN mapping not enabled".into());
+        }
+        let reserved = if self.profile.name == "iosxe" {
+            crate::iosxe::profile::VLAN_MAPPING_RESERVED
+        } else {
+            super::profile::VLAN_MAPPING_RESERVED
+        };
+        let mut seen = BTreeSet::new();
+        for (a, b) in &i.vlan_mapping {
+            for v in [a, b] {
+                if !seen.insert(*v) {
+                    return Some(format!("VLAN {v} in 2 VLAN mappings"));
+                }
+                if Some(*v) == native {
+                    return Some(format!("VLAN mapping of the native VLAN {v}"));
+                }
+                if reserved.iter().any(|(lo, hi)| (*lo..=*hi).contains(v)) {
+                    return Some(format!("VLAN mapping of the reserved VLAN {v}"));
+                }
+            }
+            if !tagged.contains(b) {
+                return Some(format!("translated VLAN {b} not carried on the port"));
+            }
+            if tagged.contains(a) {
+                return Some(format!("VLAN {a} both carried and mapped on the port"));
+            }
+            if tunnel_vlans.contains(b) {
+                return Some(format!("VLAN mapping to the tunnel VLAN {b}"));
+            }
+        }
+        None
+    }
+
     /// Lowers the layer 2 part. Gives the ingress function of the SVI port
     /// and the MAC of each SVI that has one, for the routed egress of the
     /// SVI.
@@ -295,6 +363,15 @@ impl L<'_> {
             self.note(format!("{line}: VLAN list not read"));
         }
 
+        // The VLANs of the `dot1q-tunnel` ports. Their frames can have an
+        // inner tag on each port that carries them tagged.
+        let tunnel_vlans: BTreeSet<u16> = cfg
+            .interfaces
+            .iter()
+            .filter(|i| i.mode == Some(PortMode::Tunnel) && is_switch_port(&i.name))
+            .map(|i| i.access_vlan.unwrap_or(ACCESS_VLAN))
+            .collect();
+
         // The plan of each switch port.
         let mut plans: BTreeMap<String, Plan> = BTreeMap::new();
         for i in &cfg.interfaces {
@@ -371,7 +448,7 @@ impl L<'_> {
                         PortMode::Trunk
                     });
                     let (native, tagged) = match mode {
-                        PortMode::Access => {
+                        PortMode::Access | PortMode::Tunnel => {
                             (Some(i.access_vlan.unwrap_or(ACCESS_VLAN)), BTreeSet::new())
                         }
                         PortMode::Trunk => {
@@ -404,6 +481,7 @@ impl L<'_> {
                                 .iter()
                                 .any(|v| g.vlans.iter().any(|(a, b)| (*a..=*b).contains(v)))
                     });
+                    let mapping = self.mapping_problem(i, mode, native, &tagged, &tunnel_vlans);
                     match (
                         native.filter(|v| !vlans.contains(v)),
                         used.iter().find(|v| unknown_vlans.contains(v)),
@@ -420,6 +498,9 @@ impl L<'_> {
                         }
                         (None, None, Some(line)) => {
                             Plan::Unknown(format!("{line} not lowered"), i.lines)
+                        }
+                        (None, None, None) if let Some(why) = mapping => {
+                            Plan::Unknown(why, i.lines)
                         }
                         (None, None, None)
                             if let Some(why) = st.vlan_ports.as_ref().and_then(|vp| match vp {
@@ -441,7 +522,9 @@ impl L<'_> {
                             qos_out: i.qos_out.clone(),
                             tagged,
                             trunk: mode == PortMode::Trunk,
-                            edge: mode == PortMode::Access && !neighbour.contains(&i.name),
+                            tunnel: mode == PortMode::Tunnel,
+                            mapped: i.vlan_mapping.iter().map(|(a, b)| (*b, *a)).collect(),
+                            edge: mode != PortMode::Trunk && !neighbour.contains(&i.name),
                             lines: i.lines,
                         },
                     }
@@ -607,6 +690,8 @@ impl L<'_> {
             );
         }
 
+        let stacked_bds: BTreeSet<BridgeDomainId> =
+            tunnel_vlans.iter().map(|v| self.bd(*v)).collect();
         let mut tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
@@ -639,18 +724,62 @@ impl L<'_> {
                     qos_out,
                     tagged,
                     trunk,
+                    tunnel,
+                    mapped,
                     edge,
                     lines,
                 } => {
                     let span = self.span(*lines);
-                    let meta = self.meta(&in_f, vec![span.clone()]);
                     let qin_f = format!("port/{name}/qos-in");
+                    // The tag of each VLAN on the wire, and the VLANs whose
+                    // frames can have an inner tag.
+                    let wire = |v: u16| mapped.get(&v).copied().unwrap_or(v);
+                    let stacked: BTreeSet<u16> = if *tunnel {
+                        native.iter().copied().collect()
+                    } else {
+                        tagged.intersection(&tunnel_vlans).copied().collect()
+                    };
+                    let mut tags = self.port_tags(*trunk, *native);
+                    let (ingress_f, ingress_native, ingress_tagged) = match native {
+                        Some(v) if *tunnel => {
+                            let tag = rsim_core::VlanTag {
+                                vlan: *v,
+                                tpid: self.tunnel_tpid(),
+                            };
+                            let tun_f = format!("port/{name}/tunnel");
+                            self.add(TagStack {
+                                meta: self.meta(&in_f, vec![span.clone()]),
+                                port: pid.clone(),
+                                op: TagOp::Push(tag),
+                                next: self.id(&tun_f),
+                            });
+                            tags = self.port_tags(false, None);
+                            tags.tpids = BTreeSet::from([tag.tpid]);
+                            (tun_f, None, BTreeMap::from([(*v, self.bd(*v))]))
+                        }
+                        _ => (
+                            in_f.clone(),
+                            native.map(|v| self.bd(v)),
+                            tagged.iter().map(|v| (wire(*v), self.bd(*v))).collect(),
+                        ),
+                    };
+                    tags.stacked = stacked.clone();
+                    tags.unknown = mapped
+                        .keys()
+                        .map(|b| {
+                            (
+                                *b,
+                                format!("frame with the translated VLAN {b} of a VLAN mapping"),
+                            )
+                        })
+                        .collect();
+                    let meta = self.meta(&ingress_f, vec![span.clone()]);
                     self.add(PortIngress {
-                        tags: self.port_tags(*trunk, *native),
+                        tags,
                         meta,
                         port: pid.clone(),
-                        native: native.map(|v| self.bd(v)),
-                        tagged: tagged.iter().map(|v| (*v, self.bd(*v))).collect(),
+                        native: ingress_native,
+                        tagged: ingress_tagged,
                         next: if qos_in.is_some() {
                             self.id(&qin_f)
                         } else if peer_links.contains(name) {
@@ -677,12 +806,13 @@ impl L<'_> {
                     let peer = ext.peers.get(name);
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
+                        stacked: stacked.iter().map(|v| self.bd(*v)).collect(),
                         meta,
                         port: pid.clone(),
                         native: native.map(|v| self.bd(v)),
                         tagged: tagged
                             .iter()
-                            .map(|v| (self.bd(*v), rsim_core::VlanTag::dot1q(*v)))
+                            .map(|v| (self.bd(*v), rsim_core::VlanTag::dot1q(wire(*v))))
                             .collect(),
                         peers: peer
                             .into_iter()
@@ -887,6 +1017,7 @@ impl L<'_> {
                     let handoff = format!("handoff/{name}");
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
+                        stacked: Default::default(),
                         meta,
                         port: pid.clone(),
                         native: Some(self.bd(*v)),
@@ -1134,6 +1265,7 @@ impl L<'_> {
             };
             let meta = self.meta("mac-peer", vec![SourceSpan::line(VPC_GUIDE, 7)]);
             self.out.functions.push(Arc::new(MacLookup {
+                stacked: stacked_bds.clone(),
                 meta,
                 tables: tables.clone(),
                 egress: egress_peer,
@@ -1143,6 +1275,7 @@ impl L<'_> {
             }));
             let meta = self.meta("flood-peer", Vec::new());
             self.out.functions.push(Arc::new(Flood {
+                stacked: stacked_bds.clone(),
                 meta,
                 ports: flood_peer,
             }));
@@ -1167,6 +1300,7 @@ impl L<'_> {
             }
             let meta = self.meta("mac-svi", Vec::new());
             self.out.functions.push(Arc::new(MacLookup {
+                stacked: Default::default(),
                 meta,
                 tables: tables_svi,
                 egress: egress.clone(),
@@ -1213,6 +1347,7 @@ impl L<'_> {
         if has_mac {
             let meta = self.meta("mac", Vec::new());
             self.out.functions.push(Arc::new(MacLookup {
+                stacked: stacked_bds.clone(),
                 meta,
                 tables,
                 egress,
@@ -1221,9 +1356,11 @@ impl L<'_> {
                 blocked: BTreeMap::new(),
             }));
             let meta = self.meta("flood", Vec::new());
-            self.out
-                .functions
-                .push(Arc::new(Flood { meta, ports: flood }));
+            self.out.functions.push(Arc::new(Flood {
+                meta,
+                ports: flood,
+                stacked: stacked_bds.clone(),
+            }));
         }
 
         // The endpoints that the estate placed on the ports of this switch,

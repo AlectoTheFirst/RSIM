@@ -161,6 +161,7 @@ pub fn layer2_site() -> TwinBuilder {
             next: sw.id("mac"),
         });
         add!(PortEgress {
+            stacked: Default::default(),
             meta: sw.meta(&format!("port/{n}/out"), 41, 41),
             port: p.clone(),
             native: native.clone(),
@@ -196,6 +197,7 @@ pub fn layer2_site() -> TwinBuilder {
         spans: vec![span("sw1.macs", 1)],
     };
     add!(MacLookup {
+        stacked: Default::default(),
         meta: sw.meta("mac", 50, 50),
         tables: BTreeMap::from([
             (
@@ -217,6 +219,7 @@ pub fn layer2_site() -> TwinBuilder {
         blocked: BTreeMap::new(),
     });
     add!(Flood {
+        stacked: Default::default(),
         meta: sw.meta("flood", 51, 51),
         ports: flood,
     });
@@ -231,6 +234,7 @@ pub fn layer2_site() -> TwinBuilder {
         next: ap.id("mac"),
     });
     add!(PortEgress {
+        stacked: Default::default(),
         meta: ap.meta("port/1/out", 61, 61),
         port: port("port/1"),
         native: Some(lan.clone()),
@@ -248,6 +252,7 @@ pub fn layer2_site() -> TwinBuilder {
         next: ap.id("mac"),
     });
     add!(PortEgress {
+        stacked: Default::default(),
         meta: ap.meta("wlan/office/out", 63, 63),
         port: port("wlan/office"),
         native: Some(v20.clone()),
@@ -260,6 +265,7 @@ pub fn layer2_site() -> TwinBuilder {
         spans: vec![span("ap1.macs", 1)],
     };
     add!(MacLookup {
+        stacked: Default::default(),
         meta: ap.meta("mac", 64, 64),
         tables: BTreeMap::from([
             (
@@ -284,6 +290,7 @@ pub fn layer2_site() -> TwinBuilder {
         blocked: BTreeMap::new(),
     });
     add!(Flood {
+        stacked: Default::default(),
         meta: ap.meta("flood", 65, 65),
         ports: BTreeMap::from([
             (lan.clone(), vec![(port("port/1"), ap.id("port/1/out"))]),

@@ -756,6 +756,7 @@ impl L<'_> {
         };
         let meta = self.meta("mac-tunnel", t.spans.clone());
         self.add(rsim_functions::MacLookup {
+            stacked: Default::default(),
             meta,
             tables: tables.clone(),
             egress: egress_t,
@@ -765,6 +766,7 @@ impl L<'_> {
         });
         let meta = self.meta("flood-tunnel", t.spans.clone());
         self.add(rsim_functions::Flood {
+            stacked: Default::default(),
             meta,
             ports: flood_t,
         });

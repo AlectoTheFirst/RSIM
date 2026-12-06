@@ -130,6 +130,12 @@ pub struct TagRules {
     pub native_tagged: TagAction,
     /// A frame with the VLAN 0, a priority tag.
     pub priority_tagged: TagAction,
+    /// The VLANs of the port whose frames can have an inner tag. A frame
+    /// with 2 tags whose outer tag is one of these VLANs goes to the bridge
+    /// domain of that VLAN with both tags.
+    pub stacked: BTreeSet<u16>,
+    /// The tags whose frames are unknown at the port, each with the reason.
+    pub unknown: BTreeMap<u16, String>,
 }
 
 impl TagRules {
@@ -145,6 +151,8 @@ impl TagRules {
             priority_tagged: TagAction::Unknown(
                 "frame of VLAN 0, device behaviour not known".into(),
             ),
+            stacked: BTreeSet::new(),
+            unknown: BTreeMap::new(),
         }
     }
 }
@@ -199,6 +207,12 @@ fn other_tags(
     not_known(s.matched, "TPID of the frame not read by the port", out);
     not_known(s.uncertain, "frame tag not known", out);
     let mut rest = s.unmatched;
+    for (v, why) in &rules.unknown {
+        let s = rest.split(&vlan_is(*v, &rules.tpids));
+        not_known(s.matched, why, out);
+        not_known(s.uncertain, "frame tag not known", out);
+        rest = s.unmatched;
+    }
     let mut native = rest.empty();
     let special = rules
         .native_vlan
@@ -281,6 +295,31 @@ pub(crate) fn with_two_tags(
         ),
     );
     out
+}
+
+/// The branches of a layer 2 function of a bridge domain. `f` runs on each
+/// frame of a bridge domain in `stacked`, and on the frames with no inner
+/// VLAN tag of each other bridge domain.
+fn in_bridge_domain(
+    meta: &Meta,
+    stacked: &BTreeSet<BridgeDomainId>,
+    input: &PacketSet,
+    ctx: &Context,
+    state: &FlowState,
+    f: impl FnOnce(&PacketSet) -> Vec<Branch>,
+) -> Vec<Branch> {
+    if ctx
+        .bridge_domain
+        .known()
+        .is_some_and(|bd| stacked.contains(bd))
+    {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        f(input)
+    } else {
+        with_inner_tag(meta, input, ctx, state, f)
+    }
 }
 
 /// A MAC with its provenance and the packets that it applies to.
@@ -599,23 +638,45 @@ impl NetFunction for PortIngress {
         let mut c = ctx.cross_device();
         c.device = Attr::Known(self.meta.device.clone());
         c.ingress_port = Attr::Known(self.port.clone());
-        with_inner_tag(&self.meta, input, &c, state, |input| {
-            let mut out = Vec::new();
-            let to = |set: PacketSet, bd: &BridgeDomainId, tag: String, out: &mut Vec<Branch>| {
-                let mut c = c.clone();
-                c.bridge_domain = Attr::Known(bd.clone());
+        let to = |set: PacketSet, bd: &BridgeDomainId, tag: String, out: &mut Vec<Branch>| {
+            let mut c = c.clone();
+            c.bridge_domain = Attr::Known(bd.clone());
+            push_nonempty(
+                out,
+                self.meta.forward(
+                    set,
+                    &self.next,
+                    ReasonCode::Classified,
+                    format!("port {} {tag}, bridge domain {bd}", self.port),
+                    c,
+                    state,
+                ),
+            );
+        };
+        let stacked = |two: &PacketSet, out: &mut Vec<Branch>| {
+            let mut rest = two.clone();
+            for v in &self.tags.stacked {
+                let Some(bd) = self.tagged.get(v) else {
+                    continue;
+                };
+                let s = rest.split(&vlan_is(*v, &self.tags.tpids));
+                to(s.matched, bd, format!("VLAN {v} over an inner tag"), out);
                 push_nonempty(
                     out,
-                    self.meta.forward(
-                        set,
-                        &self.next,
-                        ReasonCode::Classified,
-                        format!("port {} {tag}, bridge domain {bd}", self.port),
-                        c,
+                    self.meta.unknown(
+                        s.uncertain,
+                        ReasonCode::UnknownAttribute,
+                        "frame tag not known",
+                        &c,
                         state,
                     ),
                 );
-            };
+                rest = s.unmatched;
+            }
+            rest
+        };
+        with_two_tags(&self.meta, input, &c, state, stacked, |input| {
+            let mut out = Vec::new();
             let mut rest = input.clone();
             let mut unclear = input.empty();
             for (v, bd) in &self.tagged {
@@ -737,6 +798,8 @@ pub struct MacLookup {
     /// The MACs that the frames of an ingress port cannot reach, for
     /// example the clients of an SSID with client isolation.
     pub blocked: BTreeMap<PortId, BTreeSet<Mac>>,
+    /// The bridge domains whose frames can have an inner tag.
+    pub stacked: BTreeSet<BridgeDomainId>,
 }
 
 impl NetFunction for MacLookup {
@@ -776,7 +839,7 @@ impl NetFunction for MacLookup {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
+        in_bridge_domain(&self.meta, &self.stacked, input, ctx, state, |input| {
             let Some(bd) = ctx.bridge_domain.known() else {
                 return vec![self.meta.unknown(
                     input.clone(),
@@ -885,6 +948,8 @@ pub struct Flood {
     /// The forwarding ports of each bridge domain with their egress
     /// function, in port order.
     pub ports: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>>,
+    /// The bridge domains whose frames can have an inner tag.
+    pub stacked: BTreeSet<BridgeDomainId>,
 }
 
 impl NetFunction for Flood {
@@ -913,7 +978,7 @@ impl NetFunction for Flood {
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
+        in_bridge_domain(&self.meta, &self.stacked, input, ctx, state, |input| {
             let Some(bd) = ctx.bridge_domain.known() else {
                 return vec![self.meta.unknown(
                     input.clone(),
@@ -1004,6 +1069,10 @@ pub struct PortEgress {
     pub peers: Vec<PortPeer>,
     /// The hosts on the port.
     pub hosts: BTreeMap<Mac, EndpointId>,
+    /// The bridge domains whose frames can have an inner tag. A frame of
+    /// such a bridge domain keeps its inner tag. In the native bridge domain
+    /// the port removes the outer tag only.
+    pub stacked: BTreeSet<BridgeDomainId>,
 }
 
 impl NetFunction for PortEgress {
@@ -1065,7 +1134,7 @@ impl NetFunction for PortEgress {
         self.peers.iter().map(|p| p.target.clone()).collect()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        with_inner_tag(&self.meta, input, ctx, state, |input| {
+        in_bridge_domain(&self.meta, &self.stacked, input, ctx, state, |input| {
             let Some(bd) = ctx.bridge_domain.known() else {
                 return vec![self.meta.unknown(
                     input.clone(),
@@ -1088,9 +1157,15 @@ impl NetFunction for PortEgress {
                     state,
                 )];
             };
-            let set = input.set_vlan(tag);
+            let pop = tag.is_none() && self.stacked.contains(bd);
+            let set = if pop {
+                input.pop_vlan()
+            } else {
+                input.set_vlan(tag)
+            };
             let shown = match tag {
                 Some(t) => t.text(),
+                None if pop => "with the outer tag removed".to_string(),
                 None => "untagged".to_string(),
             };
             if !self.peers.is_empty() {
@@ -1737,6 +1812,7 @@ mod tests {
             tpid: 0x88a8,
         };
         let f = PortEgress {
+            stacked: Default::default(),
             meta: test_meta("sw1/port/1/out"),
             port: PortId::new("port/1"),
             native: None,
@@ -1763,5 +1839,192 @@ mod tests {
         assert_eq!(out[0].packets, input.set_vlan(Some(tag)));
         let w = out[0].packets.witness().unwrap().current;
         assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
+    }
+
+    /// Frames with the outer VLAN `vlan` and the inner VLAN `inner`.
+    fn two_frames(arena: &std::sync::Arc<SetArena>, vlan: u16, inner: u16) -> PacketSet {
+        let spec = SetSpec {
+            vlan: Some(vec![(vlan, vlan)]),
+            inner_vlan: Some(vec![(inner, inner)]),
+            ..SetSpec::default()
+        };
+        PacketSet::from_spec(arena, &spec)
+    }
+
+    fn in_bd(vlan: u16) -> Context {
+        Context {
+            bridge_domain: Attr::Known(BridgeDomainId::new(format!("sw1/vlan/{vlan}"))),
+            ingress_port: Attr::Known(PortId::new("port/1")),
+            ..Context::default()
+        }
+    }
+
+    #[test]
+    fn a_port_takes_a_frame_with_2_tags_only_in_a_stacked_vlan() {
+        let a = SetArena::standalone();
+        let input = two_frames(&a, 20, 7);
+        let plain = TagRules::not_known(Some(1));
+        let out = port(plain.clone()).apply(&input, &Context::default(), &FlowState::default());
+        assert!(
+            outcomes(&out).contains(&(
+                Outcome::Unknown,
+                "2 VLAN tags, device behaviour not known".into()
+            )),
+            "{out:?}"
+        );
+        let stacked = TagRules {
+            stacked: BTreeSet::from([20]),
+            ..plain
+        };
+        let input = two_frames(&a, 20, 7).union(&two_frames(&a, 21, 7));
+        let out = port(stacked).apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(
+            outcomes(&out),
+            [
+                (
+                    Outcome::Forward(FunctionId::new("sw1/mac")),
+                    "port port/1 VLAN 20 over an inner tag, bridge domain sw1/vlan/20".into()
+                ),
+                (
+                    Outcome::Unknown,
+                    "2 VLAN tags, device behaviour not known".into()
+                ),
+            ]
+        );
+        assert_eq!(out[0].packets, two_frames(&a, 20, 7));
+    }
+
+    #[test]
+    fn a_frame_with_a_tag_of_the_unknown_tags_is_unknown() {
+        let rules = TagRules {
+            unknown: BTreeMap::from([(30, "frame with the translated VLAN 30".to_string())]),
+            ..TagRules::not_known(Some(1))
+        };
+        let out = port(rules).apply(
+            &frames(30, 0x8100),
+            &Context::default(),
+            &FlowState::default(),
+        );
+        assert_eq!(
+            outcomes(&out),
+            [(Outcome::Unknown, "frame with the translated VLAN 30".into())]
+        );
+    }
+
+    #[test]
+    fn a_stacked_bridge_domain_keeps_the_inner_tag_through_the_lookup_and_the_egress() {
+        let bd = BridgeDomainId::new("sw1/vlan/20");
+        let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x41]);
+        let input = PacketSet::from_spec(
+            &SetArena::standalone(),
+            &SetSpec {
+                dst_mac: Some(vec![mac]),
+                vlan: Some(vec![(20, 20)]),
+                inner_vlan: Some(vec![(7, 7)]),
+                ..SetSpec::default()
+            },
+        );
+        let lookup = |stacked: BTreeSet<BridgeDomainId>| MacLookup {
+            meta: test_meta("sw1/mac"),
+            tables: BTreeMap::from([(
+                bd.clone(),
+                BTreeMap::from([(
+                    mac,
+                    MacEntry {
+                        port: PortId::new("port/2"),
+                        spans: Vec::new(),
+                    },
+                )]),
+            )]),
+            egress: BTreeMap::from([(PortId::new("port/2"), FunctionId::new("sw1/port/2/out"))]),
+            flood: FunctionId::new("sw1/flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::new(),
+            stacked,
+        };
+        let out = lookup(BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        let out =
+            lookup(BTreeSet::from([bd.clone()])).apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Forward(FunctionId::new("sw1/port/2/out")),
+                format!("{mac:?} on port port/2, bridge domain sw1/vlan/20")
+            )]
+        );
+        let flood = |stacked: BTreeSet<BridgeDomainId>| Flood {
+            meta: test_meta("sw1/flood"),
+            ports: BTreeMap::from([(
+                bd.clone(),
+                vec![(PortId::new("port/2"), FunctionId::new("sw1/port/2/out"))],
+            )]),
+            stacked,
+        };
+        let out = flood(BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        let out =
+            flood(BTreeSet::from([bd.clone()])).apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("sw1/port/2/out"))
+        );
+
+        let egress =
+            |native: Option<BridgeDomainId>, stacked: BTreeSet<BridgeDomainId>| PortEgress {
+                meta: test_meta("sw1/port/2/out"),
+                port: PortId::new("port/2"),
+                tagged: if native.is_some() {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([(bd.clone(), VlanTag::dot1q(300))])
+                },
+                native,
+                peers: vec![PortPeer {
+                    target: FunctionId::new("sw2/port/1/in"),
+                    link: None,
+                }],
+                hosts: BTreeMap::new(),
+                stacked,
+            };
+        let out = egress(None, BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        // A trunk sets the outer tag and keeps the inner tag.
+        let out = egress(None, BTreeSet::from([bd.clone()])).apply(
+            &input,
+            &in_bd(20),
+            &FlowState::default(),
+        );
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Forward(FunctionId::new("sw2/port/1/in")),
+                "leave port port/2 VLAN 300 to sw2/port/1/in".into()
+            )]
+        );
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(
+            (w.vlan, w.inner_vlan),
+            (FieldValue::Known(300), FieldValue::Known(7))
+        );
+        // The native bridge domain removes the outer tag only.
+        let out = egress(Some(bd.clone()), BTreeSet::from([bd.clone()])).apply(
+            &input,
+            &in_bd(20),
+            &FlowState::default(),
+        );
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Forward(FunctionId::new("sw2/port/1/in")),
+                "leave port port/2 with the outer tag removed to sw2/port/1/in".into()
+            )]
+        );
+        assert_eq!(out[0].packets, input.pop_vlan());
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(
+            (w.vlan, w.inner_vlan),
+            (FieldValue::Known(7), FieldValue::Absent)
+        );
     }
 }

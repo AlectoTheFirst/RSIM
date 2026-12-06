@@ -162,6 +162,8 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 access_vlan: i.access_vlan,
                 native_vlan: i.native_vlan,
                 allowed: i.allowed.clone(),
+                vlan_mapping: i.vlan_mapping.clone(),
+                vlan_mapping_enabled: super::profile::VLAN_MAPPING_ENABLED,
                 channel_group: i.channel_group.map(|c| c.0),
                 fhrp_unread: i.glbp.iter().map(|x| ("GLBP", *x)).collect(),
                 unhandled,

@@ -84,6 +84,9 @@ pub struct Interface {
     pub native_vlan: Option<u16>,
     /// The allowed VLANs of a trunk as ranges. `None` allows each VLAN.
     pub allowed: Option<Vec<(u16, u16)>>,
+    /// The pairs of `switchport vlan mapping <vlan> <translated vlan>`, in
+    /// config order.
+    pub vlan_mapping: Vec<(u16, u16)>,
     /// The HSRP version of `standby version`.
     pub hsrp_version: Option<(u8, Lines)>,
     /// The HSRP and VRRP groups, in the order of their first lines.
@@ -511,14 +514,22 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         },
         ["switchport"] => i.switchport = Some(true),
         ["no", "switchport"] => i.switchport = Some(false),
-        ["switchport", "mode", m @ ("access" | "trunk")] => {
+        [
+            "switchport",
+            "mode",
+            m @ ("access" | "trunk" | "dot1q-tunnel"),
+        ] => {
             i.switchport = Some(true);
-            i.mode = Some(if *m == "access" {
-                PortMode::Access
-            } else {
-                PortMode::Trunk
+            i.mode = Some(match *m {
+                "access" => PortMode::Access,
+                "trunk" => PortMode::Trunk,
+                _ => PortMode::Tunnel,
             });
         }
+        ["switchport", "vlan", "mapping", a, b] => match (vlan(a), vlan(b)) {
+            (Some(a), Some(b)) => i.vlan_mapping.push((a, b)),
+            _ => return false,
+        },
         ["switchport", "access", "vlan", v] => {
             i.switchport = Some(true);
             match vlan(v) {

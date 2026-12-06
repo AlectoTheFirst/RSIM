@@ -548,6 +548,7 @@ pub fn groups(
                         &mut out.functions,
                     );
                     out.functions.push(Arc::new(PortEgress {
+                        stacked: Default::default(),
                         meta: Meta::new(fid(device, &out_name), device, profile)
                             .with_span(g.span.clone()),
                         port: port.clone(),
@@ -593,6 +594,7 @@ pub fn groups(
             ));
         }
         out.functions.push(Arc::new(MacLookup {
+            stacked: Default::default(),
             meta: Meta::new(mac_f.clone(), device, profile).with_span(g.span.clone()),
             tables: BTreeMap::from([(bd.clone(), table)]),
             egress,
@@ -634,6 +636,7 @@ pub fn groups(
             next: flood_f.clone(),
         }));
         out.functions.push(Arc::new(Flood {
+            stacked: Default::default(),
             meta: Meta::new(flood_f, device, profile).with_span(g.span.clone()),
             ports: BTreeMap::from([(bd, flood_ports)]),
         }));

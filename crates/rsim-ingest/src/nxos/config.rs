@@ -68,6 +68,12 @@ pub struct Interface {
     /// The allowed VLANs of a trunk as ranges, or `None` if the config does
     /// not state them.
     pub allowed: Option<Vec<(u16, u16)>>,
+    /// The pairs of `switchport vlan mapping <vlan> <translated vlan>`, in
+    /// config order.
+    pub vlan_mapping: Vec<(u16, u16)>,
+    /// True if the VLAN mapping of the port is on: with
+    /// `switchport vlan mapping enable` on NX-OS.
+    pub vlan_mapping_enabled: bool,
     /// The port channel of a member port.
     pub channel_group: Option<u32>,
     /// The HSRP and VRRP groups.
@@ -116,6 +122,9 @@ pub struct VpcDomain {
 pub enum PortMode {
     Access,
     Trunk,
+    /// `switchport mode dot1q-tunnel`: the port pushes the tag of its
+    /// access VLAN on each frame.
+    Tunnel,
 }
 
 /// The protocol of a gateway group.
@@ -713,13 +722,28 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 i.switchport = Some(true);
                 true
             }
-            ["switchport", "mode", m @ ("access" | "trunk")] => {
+            [
+                "switchport",
+                "mode",
+                m @ ("access" | "trunk" | "dot1q-tunnel"),
+            ] => {
                 i.switchport = Some(true);
-                i.mode = Some(if *m == "access" {
-                    PortMode::Access
-                } else {
-                    PortMode::Trunk
+                i.mode = Some(match *m {
+                    "access" => PortMode::Access,
+                    "trunk" => PortMode::Trunk,
+                    _ => PortMode::Tunnel,
                 });
+                true
+            }
+            ["switchport", "vlan", "mapping", "enable"] => {
+                i.vlan_mapping_enabled = true;
+                true
+            }
+            ["switchport", "vlan", "mapping", a, b] => {
+                match (vlan_id(a), vlan_id(b)) {
+                    (Some(a), Some(b)) => i.vlan_mapping.push((a, b)),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
+                }
                 true
             }
             ["switchport", "access", "vlan", v] => {
@@ -972,6 +996,11 @@ fn nve(r: &mut R, s: &Stanza, name: &str) -> Nve {
 
 /// The VLAN ranges of a list such as `1,10,20-25`, or `None` if a part is
 /// not a VLAN or a range.
+/// A VLAN ID from 1 to 4094.
+fn vlan_id(text: &str) -> Option<u16> {
+    text.parse().ok().filter(|v| (1..=4094).contains(v))
+}
+
 pub fn vlan_list(text: &str) -> Option<Vec<(u16, u16)>> {
     let mut out = Vec::new();
     for part in text.split(',') {

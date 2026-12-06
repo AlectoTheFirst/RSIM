@@ -1459,6 +1459,7 @@ mod tests {
             next: FunctionId::new("hv1/mac"),
         });
         b.add(MacLookup {
+            stacked: Default::default(),
             meta: meta("hv1/mac", "hv1"),
             tables: BTreeMap::new(),
             egress: BTreeMap::new(),
@@ -1467,6 +1468,7 @@ mod tests {
             blocked: BTreeMap::new(),
         });
         b.add(Flood {
+            stacked: Default::default(),
             meta: meta("hv1/flood", "hv1"),
             ports: BTreeMap::new(),
         });
@@ -1494,6 +1496,7 @@ mod tests {
                 next: FunctionId::new("sw1/mac"),
             });
             b.add(PortEgress {
+                stacked: Default::default(),
                 meta: meta(out_id.as_str(), "sw1"),
                 port: pid.clone(),
                 native: None,
@@ -1521,6 +1524,7 @@ mod tests {
             );
         }
         b.add(MacLookup {
+            stacked: Default::default(),
             meta: meta("sw1/mac", "sw1"),
             tables: BTreeMap::from([(bd.clone(), sw_table)]),
             egress: sw_egress,
@@ -1529,6 +1533,7 @@ mod tests {
             blocked: BTreeMap::new(),
         });
         b.add(Flood {
+            stacked: Default::default(),
             meta: meta("sw1/flood", "sw1"),
             ports: BTreeMap::from([(bd.clone(), sw_flood)]),
         });
@@ -1568,6 +1573,7 @@ mod tests {
                 next: FunctionId::new(format!("{ap}/mac")),
             });
             b.add(PortEgress {
+                stacked: Default::default(),
                 meta: meta(&format!("{ap}/port/1/out"), ap),
                 port: up.clone(),
                 native: None,
@@ -1585,6 +1591,7 @@ mod tests {
                 next: FunctionId::new(format!("{ap}/mac")),
             });
             b.add(PortEgress {
+                stacked: Default::default(),
                 meta: meta(&format!("{ap}/wlan/corp/out"), ap),
                 port: wlan.clone(),
                 native: Some(bd.clone()),
@@ -1603,6 +1610,7 @@ mod tests {
                 );
             }
             b.add(MacLookup {
+                stacked: Default::default(),
                 meta: meta(&format!("{ap}/mac"), ap),
                 tables: BTreeMap::from([(bd.clone(), ap_table)]),
                 egress: BTreeMap::from([
@@ -1615,6 +1623,7 @@ mod tests {
             });
             // Flood on the AP has only 1 other forwarding port when entering on wlan/corp.
             b.add(Flood {
+                stacked: Default::default(),
                 meta: meta(&format!("{ap}/flood"), ap),
                 ports: BTreeMap::from([(
                     bd.clone(),

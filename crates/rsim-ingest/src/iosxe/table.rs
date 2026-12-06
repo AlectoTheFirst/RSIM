@@ -113,6 +113,13 @@ const FORWARDING: &[Entry] = &[
     e("interface */no switchport", Handled, Subtree),
     e("interface */switchport mode access", Handled, Subtree),
     e("interface */switchport mode trunk", Handled, Subtree),
+    e("interface */switchport mode dot1q-tunnel", Handled, Subtree),
+    e("interface */switchport vlan mapping * *", Handled, Subtree),
+    // `l2protocol-tunnel` changes only the frames of the layer 2 protocols
+    // that it names, such as CDP: Cisco document 217726, "Configure, Verify
+    // and Troubleshoot 802.1Q Tunnels (QinQ) and L2PT on Catalyst 9000
+    // Switches".
+    e("interface */l2protocol-tunnel ..", Irrelevant, Subtree),
     e("interface */switchport access vlan *", Handled, Subtree),
     e(
         "interface */switchport trunk native vlan *",

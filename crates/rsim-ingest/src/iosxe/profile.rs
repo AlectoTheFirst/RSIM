@@ -411,6 +411,37 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     t
 }
 
+/// The TPID of the tag that a `dot1q-tunnel` port pushes: 0x8100, the
+/// TPID of an IEEE 802.1Q tag. Cisco document 217726, "Configure, Verify
+/// and Troubleshoot 802.1Q Tunnels (QinQ) and L2PT on Catalyst 9000
+/// Switches": a tunnel port accepts untagged and tagged frames, "The SVLAN
+/// tag is added to the received VLAN stack", the added tag is "the second
+/// IEEE 802.1Q tag of the SVLAN", and the tunnel port at the far end
+/// "strips off the SVLAN tag" and keeps the customer tag. A frame with 2
+/// tags on a tunnel port is `Unknown`. The switch forwards a frame with 2
+/// tags by its outer tag in the VLAN of a tunnel port, a trunk keeps the
+/// inner tag of such a frame, and in each other VLAN a frame with 2 tags is
+/// `Unknown`. Not confirmed against a device.
+pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// A VLAN mapping of IOS-XE needs no line other than its own. "Layer 2
+/// Configuration Guide, Cisco IOS XE 17.9.x (Catalyst 9300 Switches)",
+/// chapter "Configuring VLAN Mapping": `switchport vlan mapping <vlan-id>
+/// <translated-id>` on a trunk maps the customer VLAN to the translated
+/// VLAN at the ingress, and "Symmetrical mapping to the customer C-VLAN
+/// occurs when packets exit the port". No section states the handling of a
+/// frame with the tag of the translated VLAN, and it is `Unknown`. The
+/// selective forms with `dot1q-tunnel` are not lowered. Not confirmed
+/// against a device.
+pub const VLAN_MAPPING_ENABLED: bool = true;
+
+/// The VLANs that a VLAN mapping cannot use: "Default native VLANs,
+/// user-configured native VLANs, and reserved VLANs cannot be used for VLAN
+/// mapping", the reserved VLANs 1002 to 1005, chapter "Configuring VLAN
+/// Mapping", section "Configuration Guidelines for VLAN Mapping". The native
+/// VLAN of the port gives `Unknown` too.
+pub const VLAN_MAPPING_RESERVED: &[(u16, u16)] = &[(1002, 1005)];
+
 /// The member states of `show etherchannel summary`, after HST
 /// `cisco_common.parse_mtu`: `P` is a member that forwards.
 pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
