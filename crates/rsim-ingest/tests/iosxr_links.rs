@@ -700,7 +700,8 @@ fn an_active_group_with_no_virtual_mac_makes_the_port_unknown() {
 }
 
 /// pe2 with the sub-interface `Bundle-Ether20.300` on VLAN 300 and ARP rows
-/// for 192.0.2.193, a MAC of pe1, and 192.0.2.200, a MAC of no router.
+/// for 192.0.2.193, a MAC of pe1, 192.0.2.200, a MAC of no router, and
+/// 192.0.2.250, the virtual MAC of VRRP group 1.
 fn pe2_with_vlan_300() -> Input {
     pe2_with_encapsulation("encapsulation dot1q 300")
 }
@@ -728,7 +729,8 @@ GigabitEthernet0/0/0/2 is up",
     );
     let arp = format!(
         "{PE2_ARP}192.0.2.193     00:00:41   0000.5e00.5320  Dynamic    ARPA  BE20.300\n\
-         192.0.2.200     00:00:41   0000.5e00.5390  Dynamic    ARPA  BE20.300\n"
+         192.0.2.200     00:00:41   0000.5e00.5390  Dynamic    ARPA  BE20.300\n\
+         192.0.2.250     00:00:41   0000.5e00.0101  Dynamic    ARPA  BE20.300\n"
     );
     let sections = [
         ("interfaces", interfaces.as_str()),
@@ -953,24 +955,71 @@ fn two_builds_give_the_same_answers() {
     assert_eq!(estate().notes, estate().notes);
 }
 
+const SUB_300: &str = "interface Bundle-Ether20.300\n vrf BLUE\n ipv4 address 192.0.2.193 255.255.255.192\n encapsulation dot1q 300\n!\n";
+const VRRP_300: &str = "router vrrp\n interface Bundle-Ether20.300\n  address-family ipv4\n   vrrp 1\n    address 192.0.2.250\n   !\n  !\n !\n!\n";
+
+/// The path from pe2 to `dst` with pe1 of `pe1`.
+fn vrrp_run(pe1: Input, dst: &str) -> (VerdictKind, Vec<String>) {
+    let t = twin_of(assemble(vec![core1(), pe1, pe2_with_vlan_300()]));
+    only(&query(
+        &t,
+        "pe2",
+        "GigabitEthernet0/0/0/5",
+        "198.51.100.250",
+        dst,
+        false,
+    ))
+}
+
 #[test]
-fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_vrrp() {
-    let sub = "interface Bundle-Ether20.300\n vrf BLUE\n ipv4 address 192.0.2.193 255.255.255.192\n encapsulation dot1q 300\n!\n";
-    let vrrp = "router vrrp\n interface Bundle-Ether20.300\n  address-family ipv4\n   vrrp 1\n    address 192.0.2.250\n   !\n  !\n !\n!\n";
-    let run_to = |pe1: Input| {
-        let t = twin_of(assemble(vec![core1(), pe1, pe2_with_vlan_300()]));
-        only(&query(
-            &t,
-            "pe2",
-            "GigabitEthernet0/0/0/5",
-            "198.51.100.250",
-            "192.0.2.200",
-            false,
-        ))
-    };
-    let (verdict, steps) = run_to(pe1_with(sub));
+fn a_frame_to_the_virtual_mac_of_a_master_vrrp_group_gives_a_route_lookup() {
+    let (verdict, steps) = vrrp_run(pe1_with(&format!("{SUB_300}{VRRP_300}")), "192.0.2.250");
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    for f in [
+        "pe1/handoff/Bundle-Ether20",
+        "pe1/in/Bundle-Ether20.300",
+        "pe1/deliver",
+    ] {
+        assert!(has(&steps, f), "{f} not in {steps:#?}");
+    }
+    assert!(
+        steps.iter().any(|s| s.starts_with("pe1/route")),
+        "{steps:#?}"
+    );
+    // A frame to a MAC of no router is not for pe1.
+    let (verdict, steps) = vrrp_run(pe1_with(&format!("{SUB_300}{VRRP_300}")), "192.0.2.200");
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
-    let (verdict, steps) = run_to(pe1_with(&format!("{sub}{vrrp}")));
+}
+
+#[test]
+fn a_vrrp_group_whose_state_is_not_collected_is_unknown() {
+    let mut sections = sections();
+    sections.remove("vrrp");
+    let config = String::from_utf8_lossy(CONFIG).replace(
+        "interface Loopback0\n",
+        &format!("{SUB_300}{VRRP_300}interface Loopback0\n"),
+    );
+    let pe1 = Input::Iosxr {
+        name: "pe1".into(),
+        config: config.into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections,
+    };
+    let (verdict, steps) = vrrp_run(pe1, "192.0.2.250");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(!has(&steps, "pe1/deliver"), "{steps:#?}");
+}
+
+#[test]
+fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_an_ipv6_vrrp_group() {
+    let ipv6 = VRRP_300.replace(
+        "address-family ipv4\n   vrrp 1\n    address 192.0.2.250\n",
+        "address-family ipv6\n   vrrp 1\n",
+    );
+    let (verdict, steps) = vrrp_run(pe1_with(SUB_300), "192.0.2.200");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    let (verdict, steps) = vrrp_run(pe1_with(&format!("{SUB_300}{ipv6}")), "192.0.2.200");
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
         steps.iter().any(|s| s

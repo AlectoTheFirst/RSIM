@@ -1,0 +1,55 @@
+{
+ "template": "cisco_xr_show_vrrp.textfsm",
+ "header": [
+  "INTERFACE",
+  "GROUP",
+  "PRIO",
+  "OWNER",
+  "PREEMPT",
+  "STATE",
+  "MASTER_ADDR",
+  "VIRTUAL_IP_ADDRESS"
+ ],
+ "records": [
+  [
+   "BE20.300",
+   "1",
+   "110",
+   "",
+   "P",
+   "Master",
+   "local",
+   "198.51.100.1"
+  ],
+  [
+   "BE20.301",
+   "2",
+   "100",
+   "",
+   "",
+   "Backup",
+   "198.51.100.11",
+   "198.51.100.9"
+  ],
+  [
+   "Gi0/0/0/4",
+   "10",
+   "255",
+   "A",
+   "P",
+   "Master",
+   "local",
+   "192.0.2.65"
+  ],
+  [
+   "Te0/3/0/0",
+   "11",
+   "100",
+   "",
+   "P",
+   "Init",
+   "unknown",
+   "192.0.2.97"
+  ]
+ ]
+}

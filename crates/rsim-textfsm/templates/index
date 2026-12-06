@@ -4,8 +4,9 @@
 #
 # The first rows are the route tables and the access lists, whose
 # templates differ from ntc-templates (see the comment at the top of each),
-# and `show vrrp`, which ntc-templates does not index and whose answer has
-# the form of `show vrrp all`. Their patterns end in `$` or come before the
+# `show vrrp` of IOS, which ntc-templates does not index and whose answer has
+# the form of `show vrrp all`, and `show vrrp` of IOS-XR, whose template is
+# not from ntc-templates. Their patterns end in `$` or come before the
 # ntc-templates rows, so that they win over a row of the same command
 # prefix. The other rows are the ntc-templates rows, in the order of the
 # ntc-templates index.
@@ -19,6 +20,7 @@ cisco_ios_show_ip_route.textfsm, .*, cisco_ios, sh[[ow]] ip ro[[ute]] vrf \*$
 cisco_ios_show_ip_route.textfsm, .*, cisco_ios, sh[[ow]] ip ro[[ute]]$
 cisco_xr_show_ip_route.textfsm, .*, cisco_xr, sh[[ow]] ro[[ute]] vrf all ipv4$
 cisco_ios_show_vrrp_all.textfsm, .*, cisco_ios, sh[[ow]] vrr[[p]]$
+cisco_xr_show_vrrp.textfsm, .*, cisco_xr, sh[[ow]] vrr[[p]]$
 
 cisco_ios_show_ip_ospf_database_network.textfsm, .*, cisco_ios, sh[[ow]] ip ospf data[[base]] ne[[twork]]
 cisco_ios_show_ip_ospf_database_router.textfsm, .*, cisco_ios, sh[[ow]] ip ospf data[[base]] r[[outer]]

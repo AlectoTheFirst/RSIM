@@ -1,0 +1,14 @@
+{
+ "template": "cisco_xr_show_vrrp.textfsm",
+ "header": [
+  "INTERFACE",
+  "GROUP",
+  "PRIO",
+  "OWNER",
+  "PREEMPT",
+  "STATE",
+  "MASTER_ADDR",
+  "VIRTUAL_IP_ADDRESS"
+ ],
+ "error": "State Error raised. Rule Line: 21. Input Line: BE20.300       1  110   P Master   local           198.51.100.1 secondary"
+}
