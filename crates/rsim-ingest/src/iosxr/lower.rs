@@ -708,6 +708,8 @@ pub(crate) fn routed_summary(
     for a in st.arp.iter().flatten().flatten() {
         if let Some(v) = vlan_of.get(a.interface.as_str()) {
             sum.arp.push((Some(*v), a.ip, a.mac, a.span.clone()));
+        } else if sum.entries.contains_key(a.interface.as_str()) {
+            sum.arp.push((None, a.ip, a.mac, a.span.clone()));
         }
     }
 }

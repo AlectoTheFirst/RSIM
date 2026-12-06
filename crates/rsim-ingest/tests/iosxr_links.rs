@@ -418,15 +418,16 @@ fn the_summary_of_the_router() {
     for hop in ["203.0.113.254", "198.51.100.2", "203.0.113.9", "192.0.2.10"] {
         assert!(sum.next_hops.contains(&ip(hop)), "{hop}");
     }
-    // The ARP rows of the sub-interfaces with their VLAN.
-    let arp: BTreeSet<(u16, String)> = sum
+    // The ARP rows of the sub-interfaces with their VLAN, and of an
+    // untagged port with no VLAN.
+    let arp: BTreeSet<(Option<u16>, String)> = sum
         .arp
         .iter()
-        .map(|(v, a, _, _)| (v.expect("VLAN"), a.to_string()))
+        .map(|(v, a, _, _)| (*v, a.to_string()))
         .collect();
-    assert!(arp.contains(&(100, "192.0.2.10".into())));
-    assert!(arp.contains(&(200, "192.0.2.130".into())));
-    assert!(!arp.iter().any(|(_, a)| a == "198.51.100.2"));
+    assert!(arp.contains(&(Some(100), "192.0.2.10".into())));
+    assert!(arp.contains(&(Some(200), "192.0.2.130".into())));
+    assert!(arp.contains(&(None, "198.51.100.2".into())));
     assert!(sum.ports.is_empty() && sum.macs.is_empty());
 }
 

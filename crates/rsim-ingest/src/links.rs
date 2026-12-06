@@ -1721,7 +1721,9 @@ fn address_links(
 /// end a link and that no other rule links or names, by subnet. When a
 /// subnet holds exactly 2 such ports of 2 devices and no other port, an ARP
 /// row of one device for the address of the other port with the MAC of
-/// that port gives a link. Each other port of a subnet that a port of
+/// that port gives a link, unless an ARP row with no VLAN of one of the 2
+/// devices holds a third address of the subnet. Each other port of a
+/// subnet that a port of
 /// another device shares gets a note. A link-local address and a host
 /// prefix give no subnet.
 fn subnet_links(
@@ -1786,7 +1788,27 @@ fn subnet_links(
                 .into_iter()
                 .flatten()
                 .collect();
-            if spans.is_empty() {
+            let other = [x, y].into_iter().find_map(|e| {
+                devices[&e.0]
+                    .arp
+                    .iter()
+                    .find(|(vlan, ip, ..)| {
+                        vlan.is_none() && net.contains(*ip) && ip != *ax && ip != *ay
+                    })
+                    .map(|(_, ip, ..)| (e, *ip))
+            });
+            if let Some((e, ip)) = other {
+                for f in [x, y] {
+                    add_note(
+                        notes,
+                        &f.0,
+                        format!(
+                            "{}: subnet {net} has the address {ip} in an ARP row of {}, no link",
+                            f.1, e.0
+                        ),
+                    );
+                }
+            } else if spans.is_empty() {
                 for (e, f) in [(x, y), (y, x)] {
                     add_note(
                         notes,

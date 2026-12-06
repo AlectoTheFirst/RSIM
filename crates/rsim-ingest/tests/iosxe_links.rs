@@ -2293,3 +2293,18 @@ fn a_member_that_the_etherchannel_summary_does_not_bundle_keeps_its_port_name() 
         ["GigabitEthernet1/0/48: member state s of Port-channel1, not in the port channel"]
     );
 }
+
+#[test]
+fn the_arp_rows_of_an_untagged_routed_port_have_no_vlan() {
+    let sum = summary_of("edge1", EDGE1, &fixtures("edge1", ""));
+    let rows: Vec<String> = sum
+        .arp
+        .iter()
+        .filter(|(vlan, ..)| vlan.is_none())
+        .map(|(_, ip, m, _)| format!("{ip} {m:?}"))
+        .collect();
+    assert!(
+        rows.contains(&"198.51.100.1 00:00:5e:00:53:01".to_string()),
+        "{rows:?}"
+    );
+}

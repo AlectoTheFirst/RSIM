@@ -1287,3 +1287,20 @@ fn a_shared_subnet_with_no_arp_row_or_a_third_port_gives_a_note() {
         3
     );
 }
+
+#[test]
+fn an_arp_row_of_a_third_address_in_the_subnet_gives_no_link() {
+    let mut a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 24);
+    let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 24);
+    arp_row(&mut a, "192.0.2.2", "00:00:5e:00:53:02");
+    arp_row(&mut a, "192.0.2.50", "00:00:5e:00:53:50");
+    let devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    let (peers, notes) = peers(&devices);
+    assert!(peers.is_empty());
+    assert!(
+        notes.contains(
+            &"eth0: subnet 192.0.2.0/24 has the address 192.0.2.50 in an ARP row of a, no link"
+                .to_string()
+        )
+    );
+}
