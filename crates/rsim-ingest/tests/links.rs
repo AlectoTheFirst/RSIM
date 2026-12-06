@@ -7,7 +7,7 @@ use rsim_core::{FunctionId, Mac, Prefix, PrefixTable, SourceSpan};
 use rsim_functions::HostMac;
 use rsim_ingest::links::{
     AddressPeer, Behind, Binding, Declared, FabricPortName, Neighbour, PortAddress, PortVlans,
-    Sighting, Summary, Transit, TunnelSummary, cable_ids, join, names_fabric_port,
+    Sighting, Summary, Transit, TunnelSummary, VlanInfo, cable_ids, join, names_fabric_port,
 };
 
 fn mac(s: &str) -> Mac {
@@ -1561,4 +1561,83 @@ fn the_descriptions_of_the_members_of_a_port_channel_bind_the_port_channel() {
     ]);
     let (peers, notes) = peers(&devices);
     assert_eq!(peers["sw-a:po1"], ["acct/port/fp-a/in"], "{notes:?}");
+}
+
+#[test]
+fn an_endpoint_whose_svis_differ_in_their_gateway_has_no_gateway() {
+    let m = mac("00:00:5e:00:53:41");
+    let tagged = || {
+        Some(PortVlans {
+            tagged: BTreeSet::from([10]),
+            ..PortVlans::default()
+        })
+    };
+    let mut sw = device(
+        "sw",
+        &[("p1", "00:00:5e:00:53:01"), ("up", "00:00:5e:00:53:02")],
+        &[("up", Some("r"), "down", None)],
+        true,
+    );
+    host_on(&mut sw, "p1", 10, "192.0.2.41", "00:00:5e:00:53:41");
+    sw.ports.insert("up".into(), tagged());
+    let mut r = device(
+        "r",
+        &[("down", "00:00:5e:00:53:03")],
+        &[("down", Some("sw"), "up", None)],
+        true,
+    );
+    r.ports.insert("down".into(), tagged());
+    r.arp.push((
+        Some(10),
+        "192.0.2.41".parse().unwrap(),
+        m,
+        SourceSpan::line("r/arp", 1),
+    ));
+    r.macs
+        .insert((10, m), ("down".into(), SourceSpan::line("r/macs", 1)));
+    for (s, g) in [
+        (&mut sw, "00:00:5e:00:53:a1"),
+        (&mut r, "00:00:5e:00:53:a2"),
+    ] {
+        s.vlans.insert(
+            10,
+            VlanInfo {
+                gateway: Some(HostMac {
+                    mac: mac(g),
+                    spans: Vec::new(),
+                }),
+                local: vec![Prefix::new("192.0.2.0".parse().unwrap(), 24)],
+                ..VlanInfo::default()
+            },
+        );
+    }
+    let devices = BTreeMap::from([("sw".to_string(), sw), ("r".to_string(), r)]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let e = &j.devices["sw"].endpoints;
+    assert_eq!(e.len(), 1, "{:?}", j.notes);
+    assert!(e[0].gateway.is_none());
+    assert_eq!(e[0].local, [Prefix::new("192.0.2.0".parse().unwrap(), 24)]);
+    assert!(j.notes["sw"].iter().any(|n| {
+        n.ends_with("the SVIs r VLAN 10, sw VLAN 10 differ in their gateway MAC, no gateway")
+    }));
+}
+
+#[test]
+fn a_circuit_on_a_port_that_2_links_claim_leads_to_no_endpoint() {
+    let mut devices = across_a_port_based_circuit(&[10]);
+    let acct = devices.get_mut("acct").unwrap();
+    acct.entries
+        .insert("port/fp-c".into(), FunctionId::new("acct/port/fp-c/in"));
+    acct.bindings.push(Binding {
+        port: "port/fp-c".into(),
+        device: "sw-a".into(),
+        far_port: "e1".into(),
+        span: SourceSpan::line("acct/bindings", 3),
+    });
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert!(
+        j.devices.get("sw-b").is_none_or(|x| x.endpoints.is_empty()),
+        "{:?}",
+        j.notes
+    );
 }

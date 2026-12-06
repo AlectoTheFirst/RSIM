@@ -1027,9 +1027,51 @@ pub fn join(
         !hit
     });
     vpc_links.retain(|(a, ends, _)| !cut(a) && !ends.iter().any(&cut));
+    let bound_list = bound.clone();
+    links.extend(bound);
+    let linked: BTreeSet<End> = links
+        .iter()
+        .flat_map(|(a, b, _)| [a.clone(), b.clone()])
+        .chain(
+            vpc_links
+                .iter()
+                .flat_map(|(a, ends, _)| std::iter::once(a.clone()).chain(ends.iter().cloned())),
+        )
+        .collect();
+    links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
+
+    // An end that 2 links claim gets no link.
+    let mut claims: BTreeMap<&End, u32> = BTreeMap::new();
+    for (a, b, _) in &links {
+        *claims.entry(a).or_default() += 1;
+        *claims.entry(b).or_default() += 1;
+    }
+    for (a, ends, _) in &vpc_links {
+        *claims.entry(a).or_default() += 1;
+        for b in ends {
+            *claims.entry(b).or_default() += 1;
+        }
+    }
+    let doubled: BTreeSet<End> = claims
+        .iter()
+        .filter(|(_, n)| **n > 1)
+        .map(|(e, _)| (*e).clone())
+        .collect();
+    for e in &doubled {
+        let End(dev, what) = e.clone();
+        out.notes
+            .entry(dev)
+            .or_default()
+            .push(format!("{what}: 2 links claim the port, no link"));
+    }
+
     // The transit map of the circuits between 2 bound ports, and the notes
     // of a circuit whose VLAN the bound port does not carry.
-    let bound_port: BTreeMap<&End, &End> = bound.iter().map(|(a, b, _)| (a, b)).collect();
+    let bound_port: BTreeMap<&End, &End> = bound_list
+        .iter()
+        .filter(|(a, b, _)| !doubled.contains(a) && !doubled.contains(b))
+        .map(|(a, b, _)| (a, b))
+        .collect();
     let mut transit: TransitMap = BTreeMap::new();
     for (d, s) in switches {
         for t in &s.transits {
@@ -1085,42 +1127,6 @@ pub fn join(
                 ),
             }
         }
-    }
-    links.extend(bound);
-    let linked: BTreeSet<End> = links
-        .iter()
-        .flat_map(|(a, b, _)| [a.clone(), b.clone()])
-        .chain(
-            vpc_links
-                .iter()
-                .flat_map(|(a, ends, _)| std::iter::once(a.clone()).chain(ends.iter().cloned())),
-        )
-        .collect();
-    links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
-
-    // An end that 2 links claim gets no link.
-    let mut claims: BTreeMap<&End, u32> = BTreeMap::new();
-    for (a, b, _) in &links {
-        *claims.entry(a).or_default() += 1;
-        *claims.entry(b).or_default() += 1;
-    }
-    for (a, ends, _) in &vpc_links {
-        *claims.entry(a).or_default() += 1;
-        for b in ends {
-            *claims.entry(b).or_default() += 1;
-        }
-    }
-    let doubled: BTreeSet<End> = claims
-        .iter()
-        .filter(|(_, n)| **n > 1)
-        .map(|(e, _)| (*e).clone())
-        .collect();
-    for e in &doubled {
-        let End(dev, what) = e.clone();
-        out.notes
-            .entry(dev)
-            .or_default()
-            .push(format!("{what}: 2 links claim the port, no link"));
     }
 
     let mut l2_far: L2Far = BTreeMap::new();
@@ -2320,16 +2326,47 @@ fn place(
     let mut merged: BTreeMap<BTreeSet<(String, u16)>, Arc<TriePrefixTable<HostMac>>> =
         BTreeMap::new();
     for (id, dev, port, m, a) in keep {
-        // The host table, the networks and the gateway of the first switch
-        // with an SVI, with the endpoints of all of them.
+        // The host table of the first switch with an SVI, with the
+        // endpoints of all of them. The networks are those of the SVIs with
+        // VLAN facts when all have the same, else none. The gateway is the
+        // gateway of those SVIs when all have the same MAC, else none.
         let Some((s, v)) = a.svis.iter().next().cloned() else {
             continue;
         };
-        let (local, gateway) = switches[&s]
-            .vlans
-            .get(&v)
-            .map(|x| (x.local.clone(), x.gateway.clone()))
-            .unwrap_or_default();
+        let facts: Vec<(&(String, u16), &VlanInfo)> = a
+            .svis
+            .iter()
+            .filter_map(|x| Some((x, switches[&x.0].vlans.get(&x.1)?)))
+            .collect();
+        let nets = |x: &VlanInfo| x.local.iter().copied().collect::<BTreeSet<Prefix>>();
+        let gw = |x: &VlanInfo| x.gateway.as_ref().map(|h| h.mac);
+        let (local, gateway) = match facts.first() {
+            None => (Vec::new(), None),
+            Some((_, first)) => {
+                let list = || {
+                    facts
+                        .iter()
+                        .map(|((s, v), _)| format!("{s} VLAN {v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                if !facts.iter().all(|(_, x)| nets(x) == nets(first)) {
+                    out.notes.entry(dev.clone()).or_default().push(format!(
+                        "{id}: the SVIs {} differ in their networks, no networks and no gateway",
+                        list()
+                    ));
+                    (Vec::new(), None)
+                } else if !facts.iter().all(|(_, x)| gw(x) == gw(first)) {
+                    out.notes.entry(dev.clone()).or_default().push(format!(
+                        "{id}: the SVIs {} differ in their gateway MAC, no gateway",
+                        list()
+                    ));
+                    (first.local.clone(), None)
+                } else {
+                    (first.local.clone(), first.gateway.clone())
+                }
+            }
+        };
         let table = match merged.get(&a.svis) {
             Some(t) => Arc::clone(t),
             None => {

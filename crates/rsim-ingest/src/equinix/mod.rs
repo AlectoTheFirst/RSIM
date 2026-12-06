@@ -69,6 +69,20 @@ pub fn summary(account: &Account) -> Summaries {
         });
     }
     for b in &account.bindings {
+        let by_name: std::collections::BTreeSet<&str> = account
+            .ports
+            .iter()
+            .filter(|p| p.name == b.fabric_port)
+            .map(|p| p.uuid.as_str())
+            .collect();
+        if by_name.len() > 1 && !account.ports.iter().any(|p| p.uuid == b.fabric_port) {
+            notes.push(format!(
+                "the binding of {} names {} Fabric ports of the account, no binding",
+                b.fabric_port,
+                by_name.len()
+            ));
+            continue;
+        }
         let found = account
             .ports
             .iter()

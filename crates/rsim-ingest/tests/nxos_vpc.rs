@@ -237,6 +237,8 @@ struct Opts {
     b_down: Vec<&'static str>,
     /// True if acc1 has a routed port channel to the pair.
     acc_routed: bool,
+    /// True if vpcb has the ARP row of the host 192.0.2.40.
+    b_host_arp: bool,
 }
 
 impl Default for Opts {
@@ -249,6 +251,7 @@ impl Default for Opts {
             peer_link: true,
             b_down: Vec::new(),
             acc_routed: false,
+            b_host_arp: true,
         }
     }
 }
@@ -276,11 +279,14 @@ fn estate_with(o: &Opts) -> Estate {
     let b = Collected {
         routes: vec![route("vpcb")],
         links: vec![link("vpcb", "Vlan10", "00:00:5e:00:53:1b")],
-        neighbours: vec![
+        neighbours: [
             arp("vpcb", "Vlan10", "192.0.2.40", HOST, 0),
             arp("vpcb", "Vlan10", "192.0.2.43", LOOPED, 1),
             arp("vpcb", "Vlan10", "192.0.2.2", "00:00:5e:00:53:1a", 2),
-        ],
+        ]
+        .into_iter()
+        .filter(|r| o.b_host_arp || r.ip != "192.0.2.40")
+        .collect(),
         macs: vec![
             mac_row("vpcb", HOST, "Po20", 0),
             mac_row("vpcb", ORPHAN, "Po1", 1),
@@ -589,11 +595,13 @@ fn the_pair_reports_no_false_notes_and_the_reply_comes_back() {
 #[test]
 fn a_frame_from_the_peer_link_to_layer_3_gives_unknown() {
     // No peer-gateway and no HSRP: vpcb has the SVI MAC of vpca on the peer
-    // link, and the gateway of the host is the SVI MAC of vpca.
+    // link, and only vpca has the ARP row of the host, so the gateway of the
+    // host is the SVI MAC of vpca.
     let o = Opts {
         peer_gateway: false,
         hsrp: false,
         b_macs: vec![("00:00:5e:00:53:1a", "Po1")],
+        b_host_arp: false,
         ..Opts::default()
     };
     let t = estate_with(&o).builder.build().expect("the twin builds");
@@ -693,4 +701,19 @@ fn a_routed_port_channel_to_the_pair_has_its_hand_off() {
         t.function(&FunctionId::new("acc1/handoff/port-channel30"))
             .is_some()
     );
+}
+
+#[test]
+fn a_host_with_the_arp_rows_of_2_svi_macs_has_no_gateway() {
+    let o = Opts {
+        peer_gateway: false,
+        hsrp: false,
+        ..Opts::default()
+    };
+    let e = estate_with(&o);
+    let t = e.builder.build().expect("the twin builds");
+    for (verdict, steps) in show(&run(&t, "10.9.9.9")) {
+        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert!(steps.iter().any(|s| s.contains("no gateway")), "{steps:#?}");
+    }
 }
