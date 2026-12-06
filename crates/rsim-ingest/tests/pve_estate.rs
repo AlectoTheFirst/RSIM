@@ -104,6 +104,7 @@ fn route(prefix: &str, protocol: &str, iface: Option<&str>, hop: Option<&str>, i
         selected: true,
         next_hop: hop.map(str::to_string),
         interface: iface.map(str::to_string),
+        kind: None,
         span: row_span("r1", "routes", "b1", i),
         distance: None,
         metric: None,
@@ -166,7 +167,9 @@ fn collected() -> Collected {
             span: row_span("r1", "link_speeds", "b5", 0),
         }],
         macs: Vec::new(),
+        lldp: None,
         ospf: None,
+        routes_v1: false,
     }
 }
 

@@ -1,0 +1,140 @@
+//! The LLDP neighbours of a VyOS router: the section `lldp`, the answer of
+//! `lldpcli -f json0 show neighbors details`.
+//!
+//! In the form `json0`, each element is a list of objects and each text
+//! value is the member `value` of an object of such a list:
+//! `{"lldp": [{"interface": [{"name": "eth1", "chassis": [{"id": [{"type":
+//! "mac", "value": ...}], "name": [{"value": ...}]}], "port": [{"id":
+//! [{"type": "ifname", "value": ...}]}]}]}]}`. The form is not confirmed on
+//! a device.
+
+use rsim_core::SourceSpan;
+use serde_json::Value;
+
+use crate::links::Neighbour;
+use crate::nxos::state::{mac, neighbour_name};
+
+/// The name of the section.
+pub const SECTION: &str = "lldp";
+
+/// The first object of the list `key` of `v`. An absent key gives `None`.
+fn first<'a>(v: &'a Value, key: &str) -> Result<Option<&'a Value>, String> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(Value::Array(list)) => match list.first() {
+            None => Ok(None),
+            Some(x @ Value::Object(_)) => Ok(Some(x)),
+            Some(_) => Err(format!("{key} is not a list of objects")),
+        },
+        Some(_) => Err(format!("{key} is not a list")),
+    }
+}
+
+/// The text of the member `value` of the first object of the list `key`.
+fn value<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    Ok(first(v, key)?.and_then(|x| x.get("value")?.as_str()))
+}
+
+/// The type and the value of the identifier `id` of `v`.
+fn id(v: &Value) -> Result<(Option<&str>, Option<&str>), String> {
+    let Some(x) = first(v, "id")? else {
+        return Ok((None, None));
+    };
+    Ok((
+        x.get("type").and_then(Value::as_str),
+        x.get("value").and_then(Value::as_str),
+    ))
+}
+
+/// The neighbour records of the section, each with the row span of its
+/// index in the section, from 1. The local port is the member `name` of the
+/// interface, the name is the chassis name, the remote port is the value of
+/// the port identifier, and an identifier of the type `mac` gives the port
+/// MAC or the chassis MAC. A section with no member `lldp`, or with a member
+/// of another shape, is not read.
+pub fn read(bytes: &[u8], file: &str) -> Result<Vec<Neighbour>, String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+    let Some(Value::Array(tops)) = v.get("lldp") else {
+        return Err("no list lldp".into());
+    };
+    let mut out = Vec::new();
+    for top in tops {
+        let interfaces = match top.get("interface") {
+            None => continue,
+            Some(Value::Array(list)) => list,
+            Some(_) => return Err("interface is not a list".into()),
+        };
+        for i in interfaces {
+            let port = i
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("an interface has no name")?;
+            let chassis = first(i, "chassis")?;
+            let (chassis_type, chassis_id) = match chassis {
+                Some(c) => id(c)?,
+                None => (None, None),
+            };
+            let name = match chassis {
+                Some(c) => value(c, "name")?,
+                None => None,
+            };
+            let (port_type, port_id) = match first(i, "port")? {
+                Some(p) => id(p)?,
+                None => (None, None),
+            };
+            let index = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+            out.push(Neighbour {
+                port: port.to_string(),
+                name: name.and_then(neighbour_name),
+                remote_port: port_id.map(str::to_string),
+                chassis: chassis_id
+                    .filter(|_| chassis_type == Some("mac"))
+                    .and_then(mac),
+                port_mac: port_id.filter(|_| port_type == Some("mac")).and_then(mac),
+                span: SourceSpan::row(file, index),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_neighbour_gives_its_port_name_and_macs() {
+        let answer = r#"{"lldp":[{"interface":[
+            {"name":"eth1","via":"LLDP","rid":"1","age":"0 day, 01:02:03",
+             "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}],"name":[{"value":"Core1.example.net"}]}],
+             "port":[{"id":[{"type":"ifname","value":"Gi0/0/0/1"}],"ttl":[{"value":"120"}]}]},
+            {"name":"eth2","chassis":[{"id":[{"type":"local","value":"x"}]}],
+             "port":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a1"}]}]}
+        ]}]}"#;
+        let n = read(answer.as_bytes(), "r1/lldp@b1").unwrap();
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0].port, "eth1");
+        assert_eq!(n[0].name.as_deref(), Some("core1.example.net"));
+        assert_eq!(n[0].remote_port.as_deref(), Some("Gi0/0/0/1"));
+        assert_eq!(n[0].chassis, mac("00:00:5e:00:53:a0"));
+        assert_eq!(n[0].port_mac, None);
+        assert_eq!(n[0].span, SourceSpan::row("r1/lldp@b1", 1));
+        assert_eq!(n[1].name, None);
+        assert_eq!(n[1].chassis, None);
+        assert_eq!(n[1].port_mac, mac("00:00:5e:00:53:a1"));
+    }
+
+    #[test]
+    fn an_answer_with_no_neighbour_has_no_record() {
+        assert_eq!(read(br#"{"lldp":[{}]}"#, "f").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn an_answer_of_another_shape_is_not_read() {
+        // The form `json` gives an object of interfaces by name.
+        assert!(read(br#"{"lldp":{"interface":{"eth1":{}}}}"#, "f").is_err());
+        assert!(read(br#"{"lldp":[{"interface":{"eth1":{}}}]}"#, "f").is_err());
+        assert!(read(br#"{"lldp":[{"interface":[{"via":"LLDP"}]}]}"#, "f").is_err());
+        assert!(read(b"lldpcli: unable to connect", "f").is_err());
+    }
+}

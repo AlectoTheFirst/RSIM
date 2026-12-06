@@ -45,6 +45,31 @@ pub const SPEED_COMMAND: &str = concat!(
     "done'"
 );
 
+/// The section of the LLDP neighbours.
+pub const LLDP: &str = "lldp";
+
+/// The command of [`LLDP`]: the neighbours of `lldpd` in the form `json0`,
+/// whose structure does not change with the number of interfaces and
+/// neighbours. The op mode command `show lldp neighbors detail` of VyOS runs
+/// `lldpcli` with no `sudo`.
+pub const LLDP_COMMAND: &str =
+    "PATH=/usr/sbin:/sbin:/usr/bin:/bin lldpcli -f json0 show neighbors details";
+
+/// The volatile members of [`LLDP`]: the age and the index of each
+/// neighbour and the TTL of its port.
+const LLDP_VOLATILE: &[&str] = &[
+    "/lldp/*/interface/*/age",
+    "/lldp/*/interface/*/rid",
+    "/lldp/*/interface/*/port/*/ttl",
+];
+
+/// True if the config has `service lldp`, which runs `lldpd`.
+fn lldp_service(config: &[u8]) -> Result<bool, String> {
+    let v: Value =
+        serde_json::from_slice(config).map_err(|e| format!("the config is not JSON: {e}"))?;
+    Ok(v.pointer("/service/lldp").is_some())
+}
+
 /// Reads a VyOS router.
 pub struct VyosSource {
     ssh: Arc<dyn Ssh>,
@@ -164,8 +189,10 @@ impl Source for VyosSource {
         sections_with(device.capture_bgp)
     }
 
-    /// Reads the sections, then the 3 tables of each IPv4 unicast neighbour
-    /// of the BGP sessions, then the OSPF sections. A failed, absent or
+    /// Reads the sections, then the LLDP section, then the 3 tables of each
+    /// IPv4 unicast neighbour of the BGP sessions, then the OSPF sections.
+    /// The LLDP section is read when the config of the same cycle has
+    /// `service lldp`, and else it is absent. A failed, absent or
     /// unreadable answer of the sessions makes the section of the tables
     /// absent, except a connect error or a timeout, which the section takes
     /// as its error, as it does when each of its commands ends in one. Each
@@ -187,7 +214,7 @@ impl Source for VyosSource {
             let (fixed, derived): (Vec<SectionSpec>, Vec<SectionSpec>) = self
                 .sections(device)
                 .into_iter()
-                .partition(|s| s.name != bgp::ROUTES && !ospf::is_ospf(s.name));
+                .partition(|s| s.name != bgp::ROUTES && s.name != LLDP && !ospf::is_ospf(s.name));
             let mut out = fetch_sections(fixed, timeouts, serial, read).await;
             out.iter_mut().for_each(bgp_answer);
             let plan = out.iter().find(|s| s.spec.name == "config").map(|s| {
@@ -196,6 +223,32 @@ impl Source for VyosSource {
                     .and_then(|b| ospf::vyos_plan(&b).map_err(TransportError::NotFound))
             });
             for spec in derived {
+                if spec.name == LLDP {
+                    let config = out.iter().find(|s| s.spec.name == "config");
+                    let result = match config.map(|s| &s.result) {
+                        None => Err(TransportError::NotFound("the config is not read".into())),
+                        Some(Err(e @ (TransportError::Connect(_) | TransportError::Timeout))) => {
+                            Err(e.clone())
+                        }
+                        Some(Err(e)) => {
+                            Err(TransportError::NotFound(format!("the config failed: {e}")))
+                        }
+                        Some(Ok(b)) => match lldp_service(b) {
+                            Err(e) => Err(TransportError::NotFound(e)),
+                            Ok(false) => Err(TransportError::NotFound(
+                                "no service lldp in the config".into(),
+                            )),
+                            Ok(true) => {
+                                fetch_sections(vec![spec.clone()], timeouts, serial, read)
+                                    .await
+                                    .remove(0)
+                                    .result
+                            }
+                        },
+                    };
+                    out.push(RawSection { spec, result });
+                    continue;
+                }
                 if spec.name != bgp::ROUTES {
                     let result = match &plan {
                         None => Err(TransportError::NotFound("the config is not read".into())),
@@ -336,6 +389,10 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
     use Class::Observation;
     use Format::Json;
     let mut out = base_sections();
+    out.push(SectionSpec {
+        optional: true,
+        ..spec(LLDP, LLDP_COMMAND, Observation, Json, LLDP_VOLATILE, &[])
+    });
     let bgp_spec = |name, command: &str, volatile, keep| SectionSpec {
         keep,
         optional: true,
@@ -605,25 +662,25 @@ impl Extract for SpeedExtract {
 /// `show ip route vrf all json` and `show ipv6 route vrf all json` of FRR.
 /// The reply is an object of VRFs, each an object of prefixes, or one
 /// object of prefixes. Each next hop of a route with `fib` true gives one
-/// row, and each next hop when no next hop has `fib` true. A next hop with
-/// `blackhole`, `reject` or `unreachable` true has that word in the column
-/// `interface` (`NULL_HOPS`).
+/// row, and each next hop when no next hop has `fib` true. The column
+/// `interface` holds `interfaceName`. The column `kind` holds the word of
+/// `NULL_HOPS` that the next hop has true, else `forward`. A route with no
+/// next hop gives one row with a null kind.
 pub struct RouteExtract;
 
 /// The FRR keys of a next hop that discards the packets, in the order of
 /// their check.
 pub const NULL_HOPS: [&str; 3] = ["blackhole", "reject", "unreachable"];
 
-/// The interface of a next hop: `interfaceName`, else the word of
-/// `NULL_HOPS` that the next hop has true.
-fn hop_interface(h: &Value) -> Cell {
-    match h.get("interfaceName").and_then(Value::as_str) {
-        Some(i) => Cell::Str(i.to_string()),
-        None => NULL_HOPS
-            .iter()
-            .find(|k| h.get(**k).and_then(Value::as_bool) == Some(true))
-            .map_or(Cell::Null, |k| Cell::Str((*k).to_string())),
-    }
+/// The kind of a next hop: the first word of `NULL_HOPS` that the next hop
+/// has true, else `forward`.
+fn hop_kind(h: &Value) -> Cell {
+    let word = NULL_HOPS
+        .iter()
+        .find(|k| h.get(**k).and_then(Value::as_bool) == Some(true))
+        .copied()
+        .unwrap_or("forward");
+    Cell::Str(word.to_string())
 }
 
 impl Extract for RouteExtract {
@@ -665,7 +722,8 @@ impl Extract for RouteExtract {
                             n(r, "distance"),
                             n(r, "metric"),
                             hop.map_or(Cell::Null, |h| s(h, "ip")),
-                            hop.map_or(Cell::Null, hop_interface),
+                            hop.map_or(Cell::Null, |h| s(h, "interfaceName")),
+                            hop.map_or(Cell::Null, hop_kind),
                         ]
                     };
                     let hops: Vec<&Value> = r
@@ -695,23 +753,25 @@ impl Extract for RouteExtract {
 mod tests {
     use super::*;
 
-    /// The prefix, the gateway and the interface of each row.
-    fn hops(bytes: &str) -> Vec<(String, Cell, Cell)> {
+    fn text(c: &Cell) -> &str {
+        match c {
+            Cell::Str(s) => s,
+            _ => "-",
+        }
+    }
+
+    /// The prefix, the gateway, the interface and the kind of each row.
+    fn hops(bytes: &str) -> Vec<[String; 4]> {
         RouteExtract
             .rows(bytes.as_bytes())
             .unwrap()
             .into_iter()
-            .map(|r| {
-                let Cell::Str(p) = &r[1] else {
-                    panic!("no prefix")
-                };
-                (p.clone(), r[6].clone(), r[7].clone())
-            })
+            .map(|r| [&r[1], &r[6], &r[7], &r[8]].map(|c| text(c).to_string()))
             .collect()
     }
 
     #[test]
-    fn a_route_gives_its_fib_next_hops_and_the_word_of_a_null_next_hop() {
+    fn a_route_gives_its_fib_next_hops_and_the_kind_of_each_next_hop() {
         let answer = r#"{
             "198.51.100.0/24": [{"protocol": "static", "selected": true, "nexthops": [
                 {"ip": "203.0.113.9", "active": true, "recursive": true},
@@ -720,28 +780,27 @@ mod tests {
             "203.0.113.0/24": [{"protocol": "static", "selected": true, "nexthops": [
                 {"fib": true, "active": true, "unreachable": true, "blackhole": true}
             ]}],
+            "203.0.113.64/26": [{"protocol": "static", "selected": true, "nexthops": [
+                {"fib": true, "active": true, "reject": true}
+            ]}],
             "203.0.113.128/25": [{"protocol": "static", "selected": false, "nexthops": [
                 {"ip": "192.0.2.2", "interfaceName": "eth1", "active": false}
-            ]}]
+            ]}],
+            "203.0.113.192/26": [{"protocol": "connected", "selected": true, "nexthops": [
+                {"interfaceName": "blackhole", "fib": true, "active": true}
+            ]}],
+            "203.0.113.240/28": [{"protocol": "kernel", "selected": true}]
         }"#;
+        let row = |a: [&str; 4]| a.map(str::to_string);
         assert_eq!(
             hops(answer),
             [
-                (
-                    "198.51.100.0/24".to_string(),
-                    Cell::Str("192.0.2.1".into()),
-                    Cell::Str("eth0".into())
-                ),
-                (
-                    "203.0.113.0/24".to_string(),
-                    Cell::Null,
-                    Cell::Str("blackhole".into())
-                ),
-                (
-                    "203.0.113.128/25".to_string(),
-                    Cell::Str("192.0.2.2".into()),
-                    Cell::Str("eth1".into())
-                ),
+                row(["198.51.100.0/24", "192.0.2.1", "eth0", "forward"]),
+                row(["203.0.113.0/24", "-", "-", "blackhole"]),
+                row(["203.0.113.128/25", "192.0.2.2", "eth1", "forward"]),
+                row(["203.0.113.192/26", "-", "blackhole", "forward"]),
+                row(["203.0.113.240/28", "-", "-", "-"]),
+                row(["203.0.113.64/26", "-", "-", "reject"]),
             ]
         );
     }
