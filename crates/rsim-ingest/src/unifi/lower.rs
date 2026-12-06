@@ -856,6 +856,7 @@ pub fn lower(
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
                 stacked: Default::default(),
+                mtu: None,
                 meta,
                 port: pid.clone(),
                 native: native.map(|n| l.bd(n)),
@@ -1006,6 +1007,7 @@ pub fn lower(
                 let meta = l.meta(d, &name, vec![l.dev_span(d)]);
                 l.out.functions.push(Arc::new(PortEgress {
                     stacked: Default::default(),
+                    mtu: None,
                     meta,
                     port: pid.clone(),
                     native: Some(l.bd(n)),
@@ -1047,6 +1049,7 @@ pub fn lower(
             let meta = l.meta(d, &out_name, vec![span]);
             l.out.functions.push(Arc::new(PortEgress {
                 stacked: Default::default(),
+                mtu: None,
                 meta,
                 port: pid.clone(),
                 native: Some(l.bd(n)),

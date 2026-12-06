@@ -816,6 +816,7 @@ impl L<'_> {
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
                         stacked: stacked.iter().map(|v| self.bd(*v)).collect(),
+                        mtu: None,
                         meta,
                         port: pid.clone(),
                         native: native.map(|v| self.bd(v)),
@@ -1027,6 +1028,7 @@ impl L<'_> {
                     let meta = self.meta(&out_f, vec![span.clone()]);
                     self.add(PortEgress {
                         stacked: Default::default(),
+                        mtu: None,
                         meta,
                         port: pid.clone(),
                         native: Some(self.bd(*v)),

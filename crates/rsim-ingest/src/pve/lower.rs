@@ -819,6 +819,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
             stacked: Default::default(),
+            mtu: None,
             meta,
             port: pid.clone(),
             native: m.native.clone(),
@@ -976,6 +977,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
                 stacked: Default::default(),
+                mtu: None,
                 meta,
                 port: pid.clone(),
                 native: m.native.clone(),

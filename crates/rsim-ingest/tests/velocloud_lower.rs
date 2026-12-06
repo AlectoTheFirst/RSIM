@@ -236,6 +236,14 @@ fn a_path_to_a_host_behind_the_hub_has_one_candidate_for_each_tunnel_that_is_up(
                 .any(|s| s.mtu == Some(rsim_core::MtuCondition::Encapsulation(None))),
             "the VCMP overhead is not known"
         );
+        let m = b[i].mtu.as_ref().expect("the path has a gap");
+        assert!(m.all().upper_bound, "{m:?}");
+        assert!(
+            m.missing
+                .iter()
+                .any(|g| matches!(g, rsim_core::MtuGap::Overhead(_))),
+            "{m:?}"
+        );
         assert!(
             matches!(b[i].verdict, Verdict::Unknown(_)),
             "{:?}",

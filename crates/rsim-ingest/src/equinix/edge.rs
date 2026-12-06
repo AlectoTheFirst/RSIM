@@ -549,6 +549,7 @@ pub fn groups(
                     );
                     out.functions.push(Arc::new(PortEgress {
                         stacked: Default::default(),
+                        mtu: None,
                         meta: Meta::new(fid(device, &out_name), device, profile)
                             .with_span(g.span.clone()),
                         port: port.clone(),

@@ -184,7 +184,8 @@ pub struct BranchView<'a> {
     /// The packets at the end of the branch.
     pub packets: &'a PacketSet,
     pub delay: Delay,
-    /// The MTU of the path. `None` if no step is a link.
+    /// The MTU of the path. `None` if no step is a link and no step has a
+    /// gap.
     pub mtu: Option<PathMtu>,
 }
 
