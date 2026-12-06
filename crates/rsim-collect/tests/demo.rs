@@ -141,6 +141,27 @@ fn expect(t: &Twin, (src, dst, proto, port): (&str, &str, u8, u16), kind: Verdic
 }
 
 #[tokio::test]
+async fn each_function_of_the_demo_twin_has_a_source_span() {
+    let tmp = tempfile::tempdir().unwrap();
+    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+        .await
+        .unwrap();
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().expect("a snapshot");
+    let t = estate::build(&store, &snap)
+        .unwrap()
+        .builder
+        .build()
+        .expect("the twin builds");
+    let empty: Vec<String> = t
+        .functions()
+        .filter(|f| f.provenance().is_empty())
+        .map(|f| f.id().to_string())
+        .collect();
+    assert!(empty.is_empty(), "functions with no source span: {empty:?}");
+}
+
+#[tokio::test]
 async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
     let tmp = tempfile::tempdir().unwrap();
     rsim_collect::demo::seed(new_store(tmp.path()), &committed())

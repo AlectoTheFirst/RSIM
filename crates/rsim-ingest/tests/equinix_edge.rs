@@ -927,3 +927,11 @@ fn a_network_edge_device_whose_bindings_are_refused_has_the_reason_at_its_ports(
     let r = "the Network Edge device lab-fw has 2 bindings, to fw-a and to fw-b";
     assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_network_edge_devices_has_a_source_span() {
+    spans::assert_spans(&twin());
+}

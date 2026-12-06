@@ -79,15 +79,17 @@ impl<'a> L<'a> {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
     /// The span of line 1 of the config.
-    pub(super) fn first_line(&self) -> SourceSpan {
+    pub(crate) fn first_line(&self) -> SourceSpan {
         self.file.span(1, 1)
     }
     pub(crate) fn span(&self, l: Lines) -> SourceSpan {
         self.file.span(l.first.max(1), l.last.max(l.first).max(1))
     }
+    /// The meta of the function `f` with the spans `spans`, else with
+    /// line 1 of the config when `spans` is empty.
     pub(crate) fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.first_line());
         m
     }
     pub(crate) fn add(&mut self, f: impl NetFunction + 'static) {
@@ -95,6 +97,14 @@ impl<'a> L<'a> {
     }
     pub(crate) fn note(&mut self, s: String) {
         self.out.notes.push(s);
+    }
+}
+
+/// The spans of the tunnel end of an exact plan.
+fn tunnel_spans(tunnel: &super::vxlan::Plan) -> Vec<SourceSpan> {
+    match tunnel {
+        super::vxlan::Plan::Exact(t) => t.spans.clone(),
+        _ => Vec::new(),
     }
 }
 
@@ -340,7 +350,8 @@ pub fn lower(
             l.add(f);
         }
     }
-    let vrf_meta = l.meta("vrf", Vec::new());
+    let vrf_spans = cfg.vrfs.values().map(|v| l.span(*v)).collect();
+    let vrf_meta = l.meta("vrf", vrf_spans);
     l.add(VrfSelection {
         meta: vrf_meta,
         by_interface: active
@@ -350,7 +361,7 @@ pub fn lower(
         default_vrf: profile.default_vrf.clone(),
         next: l.id("session-lookup"),
     });
-    let meta = l.meta("session-lookup", Vec::new());
+    let meta = l.meta("session-lookup", vec![l.first_line()]);
     l.add(SessionLookup {
         meta,
         next: l.id("dnat"),
@@ -361,7 +372,15 @@ pub fn lower(
     let vpc = super::layer2::vpc_ok(cfg, &st);
     let mcast = l.mcast(&st, &tunnel, &active, vpc);
     if let Some(m) = &mcast {
-        let meta = l.meta("mroute", Vec::new());
+        let mut spans: Vec<SourceSpan> = m
+            .received
+            .values()
+            .flatten()
+            .flat_map(|r| r.spans.iter().cloned())
+            .collect();
+        spans.sort();
+        spans.dedup();
+        let meta = l.meta("mroute", spans);
         l.add(rsim_functions::MulticastLookup {
             meta,
             routes: m.received.clone(),
@@ -373,7 +392,7 @@ pub fn lower(
 
     // NAT in the outside to inside direction, before the route lookup.
     let (dnat, dnat_scopes) = l.destination_nat(&outside);
-    let meta = l.meta("dnat", Vec::new());
+    let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:outside")),
@@ -414,7 +433,7 @@ pub fn lower(
     let local = l
         .vxlan_decap(&tunnel, "local", &bd)
         .unwrap_or_else(|| l.id("local"));
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables,
@@ -439,7 +458,7 @@ pub fn lower(
             &vx,
             false,
         );
-        let meta = l.meta(super::profile::VXLAN_ENTRY, Vec::new());
+        let meta = l.meta(super::profile::VXLAN_ENTRY, tunnel_spans(&tunnel));
         l.add(RouteLookup {
             meta,
             tables: [(VrfId::new(DEFAULT_VRF), fib)].into_iter().collect(),
@@ -472,25 +491,25 @@ pub fn lower(
             unknown,
         });
     }
-    let meta = l.meta("local", Vec::new());
+    let meta = l.meta("local", vec![l.first_line()]);
     l.add(LocalInput {
         meta,
         zone: None,
         next: l.id("deliver"),
     });
-    let meta = l.meta("deliver", Vec::new());
+    let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
 
     // NAT in the inside to outside direction, after the route lookup.
     let snat = l.source_nat(&active, &inside, &outside);
-    let meta = l.meta("snat", Vec::new());
+    let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
     l.add(SourceNat::with_scopes(
         meta,
         ObjectId::new(format!("{device}:nat:inside")),
         snat,
         l.id("session-commit"),
     ));
-    let meta = l.meta("session-commit", Vec::new());
+    let meta = l.meta("session-commit", vec![l.first_line()]);
     l.add(SessionCommit {
         meta,
         next: l.id("nexthop"),
@@ -560,7 +579,7 @@ pub fn lower(
             };
             egress.insert(InterfaceId::new(&i.name), l.id(&f));
         }
-        let meta = l.meta("vxlan/nexthop", Vec::new());
+        let meta = l.meta("vxlan/nexthop", tunnel_spans(&tunnel));
         l.add(NextHopResolution {
             meta,
             neighbours: neighbours.clone(),
@@ -569,7 +588,7 @@ pub fn lower(
             point_to_point: BTreeMap::new(),
         });
     }
-    let meta = l.meta("nexthop", Vec::new());
+    let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
         meta,
         neighbours,
@@ -642,7 +661,7 @@ pub fn lower(
                 vec![Link {
                     peer: Some(peer.clone()),
                     delay_ns: None,
-                    provenance: Vec::new(),
+                    provenance: vec![l.span(i.lines)],
                     facts: None,
                 }],
                 *m,

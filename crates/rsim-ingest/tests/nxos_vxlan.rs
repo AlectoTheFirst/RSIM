@@ -847,3 +847,16 @@ fn an_empty_mac_table_section_is_an_empty_table() {
     );
     assert_eq!(miss_of(&t, "leaf2/mac-tunnel"), ["leaf2/flood-tunnel"]);
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_vxlan_leaves_has_a_source_span() {
+    spans::assert_spans(
+        &estate(&Opts::default())
+            .builder
+            .build()
+            .expect("the twin builds"),
+    );
+}

@@ -298,7 +298,10 @@ fn an_unread_route_line_makes_its_prefix_unknown() {
         "route 198.51.100.192/27 in VRF default, no next hop"
     ));
     let l = rib_line("B    198.51.100.192/27");
-    assert_eq!(spans_of(&a, "pe1/route"), [format!("pe1/rib:{l}-{l}")]);
+    assert_eq!(
+        spans_of(&a, "pe1/route"),
+        ["pe1/config:1-1".to_string(), format!("pe1/rib:{l}-{l}")]
+    );
     // A path line that the template cannot read, below a route line that it
     // reads: the route is unknown, not a route with fewer paths.
     let a = run(&t, "Bundle-Ether10", "198.51.100.2", "198.51.100.170", 443);
@@ -309,7 +312,10 @@ fn an_unread_route_line_makes_its_prefix_unknown() {
         "route 198.51.100.160/27 in VRF default, no next hop"
     ));
     let l = rib_line("O    198.51.100.160/27") + 1;
-    assert_eq!(spans_of(&a, "pe1/route"), [format!("pe1/rib:{l}-{l}")]);
+    assert_eq!(
+        spans_of(&a, "pe1/route"),
+        ["pe1/config:1-1".to_string(), format!("pe1/rib:{l}-{l}")]
+    );
     // A longer prefix inside a shorter one that is read is not affected.
     let (_, steps) = only(&run(
         &t,
@@ -334,7 +340,10 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
     assert_eq!(verdict, VerdictKind::Unknown);
     assert!(has(&steps, "route 0.0.0.0/0 in VRF MGMT, no next hop"));
     let l = rib_line("Route table of this VRF");
-    assert_eq!(spans_of(&a, "pe1/route"), [format!("pe1/rib:{l}-{l}")]);
+    assert_eq!(
+        spans_of(&a, "pe1/route"),
+        ["pe1/config:1-1".to_string(), format!("pe1/rib:{l}-{l}")]
+    );
     // An address of the router is still local.
     let (verdict, steps) = only(&run(
         &t,
@@ -582,6 +591,7 @@ fn an_ibgp_route_through_a_loopback_forwards_on_the_igp_interface() {
     assert_eq!(
         spans_of(&a, "pe1/route"),
         [
+            "pe1/config:1-1".to_string(),
             format!("pe1/rib:{bgp}-{bgp}"),
             format!("pe1/rib:{igp}-{igp}")
         ]
@@ -866,4 +876,12 @@ fn an_unhandled_line_of_a_vrf_makes_only_the_packets_of_its_vrf_unknown() {
     // The default VRF keeps its answers.
     let default = |t: &Twin| show(&run(t, "Bundle-Ether10", "198.51.100.2", "203.0.113.1", 80));
     assert_eq!(default(&t), default(&twin()));
+}
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_iosxr_router_has_a_source_span() {
+    spans::assert_spans(&twin());
 }

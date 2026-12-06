@@ -17,6 +17,8 @@ use rsim_routing::ospf::{Body, Database, LinkKind, Lsa, LsaType, Neighbor, Route
 
 #[path = "support/delta.rs"]
 mod delta;
+#[path = "support/spans.rs"]
+mod spans;
 use delta::assemble_scenario;
 use rsim_ingest::scenario::{BGP_NOT_COMPUTED, GUARD_MISMATCH, Layer, SourcePatch, StanzaOp, Step};
 
@@ -592,9 +594,15 @@ fn a_replaced_config_moves_the_path_and_changes_the_spans_of_its_changed_stanzas
     // spans have the lines of the base config.
     let was = run(&base, "203.0.113.138");
     let now = run(&t, "203.0.113.138");
-    for f in ["r1/in/Ethernet1/3", "r1/out/Ethernet1/2", "r1/route"] {
+    for f in ["r1/in/Ethernet1/3", "r1/out/Ethernet1/2"] {
         assert_eq!(step(&now, f), step(&was, f));
     }
+    // The route lookup has the span of line 1 of the config, which is the
+    // added banner line of the layer.
+    assert_eq!(
+        step(&now, "r1/route"),
+        step(&was, "r1/route").replace("[r1/config:1-1", &format!("[{layer}:1-1"))
+    );
     assert!(step(&now, "r1/in/Ethernet1/3").ends_with("[r1/config:17-22]"));
     // The stanza of Ethernet1/1 has the lines of the candidate config.
     let link = run(&t, "198.51.100.2");
@@ -974,6 +982,26 @@ fn an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer() 
         lan.contains("[layer 1: add-device r4/config:10-15"),
         "{lan}"
     );
+}
+
+#[test]
+fn each_function_of_an_added_device_has_a_span_of_its_layer() {
+    let t = twin(build_layers(&[r4()]).expect("the scenario builds"));
+    spans::assert_spans(&t);
+    let added: Vec<_> = t
+        .functions()
+        .filter(|f| f.id().to_string().starts_with("r4/"))
+        .collect();
+    assert!(!added.is_empty());
+    for f in added {
+        for s in f.provenance() {
+            assert!(
+                s.file.starts_with("layer 1: add-device r4/config"),
+                "{}: {s:?}",
+                f.id()
+            );
+        }
+    }
 }
 
 #[test]

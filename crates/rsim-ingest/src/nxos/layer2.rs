@@ -210,6 +210,11 @@ impl L<'_> {
         }
     }
 
+    /// The spans of the `vlan` stanzas of the config.
+    fn vlan_spans(&self) -> Vec<SourceSpan> {
+        self.cfg.vlan_lines.iter().map(|x| self.span(*x)).collect()
+    }
+
     fn bd(&self, vlan: u16) -> BridgeDomainId {
         bd_of(self.dev, vlan)
     }
@@ -1284,7 +1289,7 @@ impl L<'_> {
                 hairpin: BTreeSet::new(),
                 blocked: BTreeMap::new(),
             }));
-            let meta = self.meta("flood-peer", Vec::new());
+            let meta = self.meta("flood-peer", self.vlan_spans());
             self.out.functions.push(Arc::new(Flood {
                 stacked: stacked_bds.clone(),
                 meta,
@@ -1309,7 +1314,7 @@ impl L<'_> {
                     );
                 }
             }
-            let meta = self.meta("mac-svi", Vec::new());
+            let meta = self.meta("mac-svi", self.vlan_spans());
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
@@ -1356,7 +1361,7 @@ impl L<'_> {
         }
         self.vxlan_split_horizon(tunnel, &tables, &egress, &flood, &bdf, st.no_mac_table);
         if has_mac {
-            let meta = self.meta("mac", Vec::new());
+            let meta = self.meta("mac", self.vlan_spans());
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
@@ -1366,7 +1371,7 @@ impl L<'_> {
                 hairpin: BTreeSet::new(),
                 blocked: BTreeMap::new(),
             }));
-            let meta = self.meta("flood", Vec::new());
+            let meta = self.meta("flood", self.vlan_spans());
             self.out.functions.push(Arc::new(Flood {
                 meta,
                 ports: flood,

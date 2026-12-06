@@ -930,3 +930,11 @@ fn a_routed_port_channel_to_the_2_switches_of_the_pair_is_a_forwarding_choice() 
         ]
     );
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_vpc_pair_has_a_source_span() {
+    spans::assert_spans(&estate().builder.build().expect("the twin builds"));
+}

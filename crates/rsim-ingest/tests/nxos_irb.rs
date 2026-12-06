@@ -988,3 +988,16 @@ fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
         "{branches:#?}"
     );
 }
+
+#[path = "support/spans.rs"]
+mod spans;
+
+#[test]
+fn each_function_of_the_irb_leaves_has_a_source_span() {
+    spans::assert_spans(
+        &estate(&Opts::default())
+            .builder
+            .build()
+            .expect("the twin builds"),
+    );
+}

@@ -188,9 +188,15 @@ impl L<'_> {
         })
     }
 
+    /// The span of line 1 of the config.
+    fn first_line(&self) -> SourceSpan {
+        self.file.span(1, 1)
+    }
+    /// The meta of the function `f` with the spans `spans`, else with
+    /// line 1 of the config when `spans` is empty.
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
-        m.provenance = spans;
+        m.provenance = crate::source::or_span(spans, || self.first_line());
         m
     }
     fn add(&mut self, f: impl NetFunction + 'static) {
@@ -443,7 +449,7 @@ pub fn lower_in(
             l.add(s);
         }
     }
-    let vrf_meta = l.meta("vrf", Vec::new());
+    let vrf_meta = l.meta("vrf", vec![l.first_line()]);
     l.add(VrfSelection {
         meta: vrf_meta,
         by_interface: active
@@ -543,7 +549,7 @@ pub fn lower_in(
             }
         }
     }
-    let meta = l.meta("dnat", Vec::new());
+    let meta = l.meta("dnat", crate::source::rule_spans(&dnat));
     l.add(DestinationNat {
         meta,
         table: ObjectId::new(format!("{device}:nat:destination")),
@@ -624,7 +630,8 @@ pub fn lower_in(
         ));
         if pbr_first {
             for t in &tables {
-                let meta = l.meta(&format!("dnat/route-table-{t}"), Vec::new());
+                let spans = crate::source::rule_spans(&dnat);
+                let meta = l.meta(&format!("dnat/route-table-{t}"), spans);
                 l.add(DestinationNat {
                     meta,
                     table: ObjectId::new(format!("{device}:nat:destination")),
@@ -645,7 +652,7 @@ pub fn lower_in(
         .map(|i| l.wireguard(i, &main_fib, &main_addrs, local_zone.as_deref()))
         .collect();
     let local_id = l.id("local");
-    let meta = l.meta("route", Vec::new());
+    let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
         tables: BTreeMap::from([(VrfId::new(VRF), main_fib)]),
@@ -654,7 +661,13 @@ pub fn lower_in(
     });
     for t in &tables {
         let fib = l.table_fib(t, &main_addrs, &local_routes);
-        let meta = l.meta(&format!("route-table-{t}"), Vec::new());
+        let spans = cfg
+            .static_routes
+            .iter()
+            .filter(|r| r.table.as_deref() == Some(t.as_str()))
+            .map(|r| l.span(r.lines))
+            .collect();
+        let meta = l.meta(&format!("route-table-{t}"), spans);
         l.add(RouteLookup {
             meta,
             tables: BTreeMap::from([(VrfId::new(VRF), fib)]),
@@ -706,7 +719,7 @@ pub fn lower_in(
             l.id("deliver"),
         )));
     }
-    let meta = l.meta("deliver", Vec::new());
+    let meta = l.meta("deliver", vec![l.first_line()]);
     l.add(DeviceDelivery { meta });
 
     // Source NAT.
@@ -751,7 +764,7 @@ pub fn lower_in(
         };
         snat.push((scope, rule));
     }
-    let meta = l.meta("snat", Vec::new());
+    let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
     l.add(SourceNat::new(
         meta,
         ObjectId::new(format!("{device}:nat:source")),
@@ -812,7 +825,7 @@ pub fn lower_in(
         .filter(|q| q.direction == "egress")
         .map(|q| (q.interface.as_str(), q))
         .collect();
-    let meta = l.meta("nexthop", Vec::new());
+    let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
         meta,
         neighbours,
