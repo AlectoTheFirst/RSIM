@@ -817,7 +817,8 @@ fn decision_unknown(
     if ok_cands.is_empty() {
         return None;
     }
-    let p = g.at(v).0;
+    let (p, key) = g.at(v);
+    let options = p.options.of_family(key.family);
     let Some(profile) = p.profile() else {
         return Some(Unknown::new(Reason::NoBgpProfile, "the platform"));
     };
@@ -828,7 +829,7 @@ fn decision_unknown(
     if let Some(&(src, path)) = ok_cands.iter().find(|(_, path)| !path.attributes_collected)
         && let Some(&(_, other)) = ok_cands.iter().find(|&&(s, _)| s != src)
         && let Decision::Unknown(u) =
-            decide(&[path.clone(), other.clone()], &p.options, Some(&profile))
+            decide(&[path.clone(), other.clone()], &options, Some(&profile))
     {
         return Some(u);
     }
@@ -846,7 +847,7 @@ fn decision_unknown(
             }
             if let Decision::Unknown(u) = decide(
                 &[ok_cands[i].1.clone(), ok_cands[j].1.clone()],
-                &p.options,
+                &options,
                 Some(&profile),
             ) {
                 return Some(u);
@@ -856,9 +857,9 @@ fn decision_unknown(
     let paths: Vec<BgpPath> = ok_cands.iter().map(|(_, path)| (*path).clone()).collect();
     for (i, path) in paths.iter().enumerate() {
         if profile
-            .maximum_paths(path.peer.kind, &p.options)
+            .maximum_paths(path.peer.kind, &options)
             .is_some_and(|n| n > 1 && sources.len() > n as usize)
-            && let Err(u) = multipath_for(&paths, i, &p.options, &profile)
+            && let Err(u) = multipath_for(&paths, i, &options, &profile)
         {
             return Some(u);
         }
@@ -947,7 +948,7 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
                 }
                 let (a, b) = (held[i].1, held[j].1);
                 let pair = [a.clone(), b.clone()];
-                let what = match decide(&pair, &p.options, Some(&profile)) {
+                let what = match decide(&pair, &p.options.of_family(k.family), Some(&profile)) {
                     Decision::Tie { .. } if g.observed_between(v, a, b) => continue,
                     Decision::Best { step, .. } => match step {
                         Some(DecisionStep::Med) if !p.options.always_compare_med && !one_as => {
@@ -1766,8 +1767,9 @@ fn unknowable(
                 .iter()
                 .filter_map(|c| c.offer.as_ref().ok().cloned())
                 .collect();
-            let options = &g.net.procs[g.vars[v].0].options;
-            if (0..paths.len()).any(|i| multipath_for(&paths, i, options, &profile).is_err()) {
+            let (p, key) = g.at(v);
+            let options = p.options.of_family(key.family);
+            if (0..paths.len()).any(|i| multipath_for(&paths, i, &options, &profile).is_err()) {
                 hit = true;
             }
         }

@@ -81,6 +81,16 @@ pub fn unicast_of(name: &str) -> Option<Family> {
     }
 }
 
+/// True if the words after `address-family` name a family whose routes
+/// reach a unicast route table and that the readers do not lower: VPNv4,
+/// VPNv6 and labeled unicast.
+pub fn unread_route_family(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["vpnv4" | "vpnv6", ..] | ["ipv4" | "ipv6", "labeled-unicast", ..]
+    )
+}
+
 /// The unicast family of the words after `address-family`, for example
 /// `ipv4 unicast`.
 pub fn unicast_words(words: &[&str]) -> Option<Family> {

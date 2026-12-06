@@ -40,6 +40,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
+use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
     AdminValue, Aggregate, AsPathLine, AsPathList, AsPathTerm, Asn, BgpOptions, BgpProcess, Cmp,
     Community, CommunityLine, CommunityList, CommunityTerm, Family, Guard, Half, MatchTerm,
@@ -49,7 +50,9 @@ use rsim_routing::bgp::{
 };
 
 use crate::bgp_build::CollectedBgp;
-use crate::bgp_config::{AfSettings, DeviceBgp, UNICAST, lowered, no_effect, span, unicast_words};
+use crate::bgp_config::{
+    AfSettings, DeviceBgp, UNICAST, lowered, no_effect, span, unicast_words, unread_route_family,
+};
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
 use crate::nxos::bgp_config::{med, origin};
@@ -1317,8 +1320,7 @@ impl Scope<'_, '_> {
         let mut redistributions = Vec::new();
         let mut default_originate = BTreeSet::new();
         let mut rd = None;
-        let mut ebgp_paths: Option<u32> = None;
-        let mut ibgp_paths: Option<u32> = None;
+        let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
         let top = vrf == DEFAULT_VRF;
         for c in sc.children() {
             if c.key.starts_with("neighbor ") {
@@ -1349,7 +1351,8 @@ impl Scope<'_, '_> {
                     read.insert(c.first_line);
                     default_originate.extend(UNICAST);
                 }
-                ["rd", v] if !top && *v != "auto" => match v.parse::<AdminValue>() {
+                ["rd", "auto"] if !top => gap(out),
+                ["rd", v] if !top => match v.parse::<AdminValue>() {
                     Ok(x) => rd = Some(RouteDistinguisher(x)),
                     Err(_) => gap(out),
                 },
@@ -1376,6 +1379,26 @@ impl Scope<'_, '_> {
                 }
                 ["address-family", fam @ ..] => {
                     let Some(f) = unicast_words(fam) else {
+                        if matches!(fam, ["l2vpn", "evpn"]) {
+                            // The calculation keeps each EVPN route at each
+                            // process of the default VRF.
+                            for a in c.children() {
+                                match words(a).as_slice() {
+                                    ["retain", "route-target", "all"] => {
+                                        read.insert(a.first_line);
+                                    }
+                                    w if no_effect(w) => {}
+                                    _ => out.gap(
+                                        vrf,
+                                        &UNICAST,
+                                        mask(&a.key),
+                                        vec![span(file, lines(a))],
+                                    ),
+                                }
+                            }
+                        } else if unread_route_family(fam) {
+                            gap(out);
+                        }
                         continue;
                     };
                     for a in c.children() {
@@ -1416,10 +1439,12 @@ impl Scope<'_, '_> {
                                 })
                             }
                             ["maximum-paths", "ebgp", n] => n.parse::<u32>().ok().and_then(|n| {
-                                (ebgp_paths.is_none_or(|x| x == n)).then(|| ebgp_paths = Some(n))
+                                let m = &mut family_paths.entry(f).or_default().ebgp;
+                                (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
                             ["maximum-paths", "ibgp", n] => n.parse::<u32>().ok().and_then(|n| {
-                                (ibgp_paths.is_none_or(|x| x == n)).then(|| ibgp_paths = Some(n))
+                                let m = &mut family_paths.entry(f).or_default().ibgp;
+                                (m.is_none_or(|x| x == n)).then(|| *m = Some(n))
                             }),
                             ["redistribute", rest @ ..] => {
                                 redistribution(rest, f, spans).map(|r| redistributions.push(r))
@@ -1447,8 +1472,7 @@ impl Scope<'_, '_> {
                 _ => gap(out),
             }
         }
-        options.maximum_paths_ebgp = ebgp_paths;
-        options.maximum_paths_ibgp = ibgp_paths;
+        options.family_paths = family_paths;
         let process = self.bgp.processes.get(vrf);
         let asn = match process.map(|p| &p.asn.value) {
             Some(Ok(a)) => *a,
@@ -1706,6 +1730,58 @@ router bgp 64502
     }
 
     #[test]
+    fn each_family_keeps_its_own_maximum_paths() {
+        let config = "\
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+  maximum-paths ebgp 4
+ !
+ address-family ipv6 unicast
+  maximum-paths ebgp 2
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        assert_eq!(
+            p.options.of_family(Family::Ipv4Unicast).maximum_paths_ebgp,
+            Some(4)
+        );
+        assert_eq!(
+            p.options.of_family(Family::Ipv6Unicast).maximum_paths_ebgp,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn rd_auto_of_a_vrf_is_a_gap_of_the_vrf() {
+        let config = "\
+vrf BLUE
+!
+router bgp 64500
+ bgp router-id 192.0.2.1
+ address-family ipv4 unicast
+ !
+ vrf BLUE
+  rd auto
+  address-family ipv4 unicast
+  !
+ !
+!
+";
+        let (d, _) = lowered_from(config);
+        assert!(
+            d.gaps
+                .iter()
+                .any(|g| g.vrf == "BLUE" && g.text == "rd auto"),
+            "{:?}",
+            d.gaps
+        );
+    }
+
+    #[test]
     fn a_neighbour_takes_the_settings_of_nested_groups_and_a_group_cycle_is_a_gap() {
         let config = CONFIG
             .replace(
@@ -1741,7 +1817,7 @@ router bgp 64502
         let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
         assert_eq!(p.cluster_id, Some("192.0.2.100".parse().unwrap()));
         assert!(p.options.always_compare_med);
-        assert_eq!(p.options.maximum_paths_ibgp, Some(2));
+        assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ibgp, Some(2));
         let client = &p.neighbors[&"192.0.2.2".parse::<IpAddr>().unwrap()];
         assert!(client.route_reflector_client);
         assert_eq!(client.next_hop_self, NextHopSelf::On);

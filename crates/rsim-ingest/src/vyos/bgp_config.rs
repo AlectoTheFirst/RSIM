@@ -31,6 +31,7 @@ use std::net::Ipv4Addr;
 
 use rsim_core::Prefix;
 use rsim_routing::Platform;
+use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
     Aggregate, AsPathLine, AsPathList, Asn, BgpOptions, BgpProcess, Clause, Cmp, Community,
     CommunityLine, CommunityList, Continue, Family, MatchTerm, Network, NextHopMatch, NextHopSelf,
@@ -596,24 +597,26 @@ pub fn policies(root: &Stanza, file: SourceFile<'_>, read: &mut BTreeSet<u32>) -
     set
 }
 
-/// The selected BGP routes of the collected route rows of the main VRF by
-/// prefix, with the next hops of their rows.
+/// The selected BGP routes of the collected route rows by VRF and prefix,
+/// with the next hops of their rows.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
-    let mut by: BTreeMap<String, CollectedBgp> = BTreeMap::new();
+    let mut by: BTreeMap<(String, String), CollectedBgp> = BTreeMap::new();
     for r in col
         .routes
         .iter()
-        .filter(|r| r.selected && r.protocol == "bgp" && r.vrf == DEFAULT_VRF)
+        .filter(|r| r.selected && r.protocol == "bgp")
     {
         let Ok(prefix) = r.prefix.parse::<Prefix>() else {
             continue;
         };
-        let e = by.entry(r.prefix.clone()).or_insert_with(|| CollectedBgp {
-            vrf: r.vrf.clone(),
-            prefix,
-            next_hops: Vec::new(),
-            spans: Vec::new(),
-        });
+        let e = by
+            .entry((r.vrf.clone(), r.prefix.clone()))
+            .or_insert_with(|| CollectedBgp {
+                vrf: r.vrf.clone(),
+                prefix,
+                next_hops: Vec::new(),
+                spans: Vec::new(),
+            });
         if let Some(nh) = r.next_hop.as_deref().and_then(|g| g.parse().ok())
             && !e.next_hops.contains(&nh)
         {
@@ -861,7 +864,7 @@ fn process(
     let mut networks = Vec::new();
     let mut aggregates = Vec::new();
     let mut redistributions = Vec::new();
-    let (mut ebgp, mut ibgp): (Option<u32>, Option<u32>) = (None, None);
+    let mut family_paths: BTreeMap<Family, MaximumPaths> = BTreeMap::new();
     for c in b.children() {
         match c.key.as_str() {
             "system-as" | "parameters" | "neighbor" | "peer-group" | "listen" => {}
@@ -982,9 +985,10 @@ fn process(
                             "maximum-paths" => {
                                 for x in n.children() {
                                     let v: Option<u32> = x.text().and_then(|t| t.parse().ok());
+                                    let m = family_paths.entry(fam).or_default();
                                     let slot = match x.key.as_str() {
-                                        "ebgp" => &mut ebgp,
-                                        "ibgp" => &mut ibgp,
+                                        "ebgp" => &mut m.ebgp,
+                                        "ibgp" => &mut m.ibgp,
                                         _ => {
                                             ok = false;
                                             continue;
@@ -1053,8 +1057,7 @@ fn process(
     );
     p.cluster_id = params.cluster_id;
     p.options = params.options;
-    p.options.maximum_paths_ebgp = ebgp;
-    p.options.maximum_paths_ibgp = ibgp;
+    p.options.family_paths = family_paths;
     p.networks = networks;
     p.aggregates = aggregates;
     p.redistributions = redistributions;
@@ -1117,6 +1120,28 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_collected_bgp_routes_of_each_vrf_are_kept_apart() {
+        use crate::collected::{Collected, RouteRow, row_span};
+        let row = |vrf: &str, i: u64| RouteRow {
+            vrf: vrf.into(),
+            prefix: "198.51.100.0/24".into(),
+            protocol: "bgp".into(),
+            selected: true,
+            next_hop: Some("192.0.2.1".into()),
+            interface: None,
+            span: row_span("r1", "routes", "b1", i),
+            distance: None,
+            metric: None,
+        };
+        let col = Collected {
+            routes: vec![row(DEFAULT_VRF, 0), row("BLUE", 1)],
+            ..Collected::default()
+        };
+        let vrfs: Vec<String> = collected(&col).into_iter().map(|c| c.vrf).collect();
+        assert_eq!(vrfs, ["BLUE", DEFAULT_VRF]);
+    }
     use rsim_routing::bgp::{
         AsPath, BgpPath, Direction, Peer, PolicyContext, PolicyResult, SessionKind, evaluate,
     };
@@ -1231,7 +1256,7 @@ mod tests {
         assert_eq!(p.options.ebgp_requires_policy, Some(true));
         assert_eq!(p.options.deterministic_med, Some(true));
         assert!(p.options.always_compare_med && p.options.multipath_relax);
-        assert_eq!(p.options.maximum_paths_ebgp, Some(4));
+        assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ebgp, Some(4));
         assert_eq!(p.options.default_ipv4_unicast, Some(false));
         assert_eq!(p.networks.len(), 1);
         assert_eq!(p.options.network_import_check, Some(false));

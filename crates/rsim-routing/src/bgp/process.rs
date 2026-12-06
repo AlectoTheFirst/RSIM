@@ -11,6 +11,13 @@ use super::profile::BgpProfile;
 use super::{AdminValue, Asn, Family, RouteDistinguisher, RouteKey, SessionKind};
 use crate::platform::Platform;
 
+/// The `maximum-paths` lines of one address family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaximumPaths {
+    pub ebgp: Option<u32>,
+    pub ibgp: Option<u32>,
+}
+
 /// The options of a process that change the decision and the policy
 /// defaults. `None` takes the default of the profile.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,10 +37,14 @@ pub struct BgpOptions {
     /// `bgp bestpath as-path multipath-relax`: a multipath needs an AS path
     /// of the same length, and not the same AS path.
     pub multipath_relax: bool,
-    /// `maximum-paths` for the eBGP paths.
+    /// `maximum-paths` for the eBGP paths of the decision.
+    /// [`BgpOptions::of_family`] sets it from `family_paths`.
     pub maximum_paths_ebgp: Option<u32>,
-    /// `maximum-paths ibgp`.
+    /// `maximum-paths ibgp` of the decision. [`BgpOptions::of_family`] sets
+    /// it from `family_paths`.
     pub maximum_paths_ibgp: Option<u32>,
+    /// The `maximum-paths` lines of each address family of the config.
+    pub family_paths: BTreeMap<Family, MaximumPaths>,
     /// `bgp ebgp-requires-policy` of FRR.
     pub ebgp_requires_policy: Option<bool>,
     /// `bgp default local-preference`.
@@ -45,6 +56,22 @@ pub struct BgpOptions {
     /// `network` statement with no route of its prefix. `None` and
     /// `Some(true)` originate it only with that route.
     pub network_import_check: Option<bool>,
+}
+
+impl BgpOptions {
+    /// The options of a decision of a key of `family`: the maximum paths
+    /// of the family when `family_paths` has the family.
+    pub fn of_family(&self, family: Family) -> std::borrow::Cow<'_, BgpOptions> {
+        match self.family_paths.get(&family) {
+            Some(m) => {
+                let mut o = self.clone();
+                o.maximum_paths_ebgp = m.ebgp;
+                o.maximum_paths_ibgp = m.ibgp;
+                std::borrow::Cow::Owned(o)
+            }
+            None => std::borrow::Cow::Borrowed(self),
+        }
+    }
 }
 
 /// The `local-as` of a neighbour.
