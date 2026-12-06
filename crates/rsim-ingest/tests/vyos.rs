@@ -443,6 +443,10 @@ mod twin {
         );
         let wg = step("r1/wireguard/wg0", 0);
         assert_eq!(wg.reason.code, ReasonCode::Encapsulated);
+        assert_eq!(
+            wg.output.witness().unwrap().current.dscp,
+            FieldValue::Known(0)
+        );
         let w = wg.output.witness().unwrap().current;
         assert_eq!(w.src_ip, FieldValue::Known(ip("203.0.113.10")));
         assert_eq!(w.dst_ip, FieldValue::Known(ip("198.51.100.1")));
