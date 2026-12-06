@@ -6,7 +6,7 @@
         "learn-type": "CP",
         "peer-ip": "10.10.2.1",
         "peer-state": "Up",
-        "router-mac": "n/a",
+        "router-mac": "025e.0005.0007",
         "uptime": "5w6d"
       },
       {
@@ -14,7 +14,7 @@
         "learn-type": "CP",
         "peer-ip": "10.10.2.2",
         "peer-state": "Up",
-        "router-mac": "n/a",
+        "router-mac": "025e.0007.0007",
         "uptime": "5w6d"
       },
       {
@@ -22,7 +22,7 @@
         "learn-type": "CP",
         "peer-ip": "10.10.2.9",
         "peer-state": "Up",
-        "router-mac": "n/a",
+        "router-mac": "025e.000b.0006",
         "uptime": "5w6d"
       }
     ]

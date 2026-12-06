@@ -165,6 +165,7 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
         outer: outer(),
         underlay: VrfId::new(UNDERLAY),
         next: d.id("route"),
+        router_macs: None,
     });
     let vnis: BTreeMap<u32, (Segment, rsim_core::FunctionId)> =
         [(VNI, (Segment::Vrf(VrfId::new(TENANT)), d.id("route")))]
@@ -178,6 +179,7 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
         plain: None,
         port: None,
         unmatched: rsim_functions::Unmatched::Drop,
+        router_macs: None,
     });
     let attach = fid(&format!("{name}/in/eth9"));
     add_host(b, endpoint(&host, &ten, attach));

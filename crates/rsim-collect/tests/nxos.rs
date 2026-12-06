@@ -54,6 +54,8 @@ fn file(section: &str) -> Option<&'static str> {
         "stp" => "stp.json",
         "nve_peers" => "nve_peers.json",
         "nve_vnis" => "nve_vni.json",
+        "nve_ir" => "nve_ir.json",
+        "spanning_tree" => "spanning_tree.txt",
         "evpn_macs" => "evpn_mac.json",
         "evpn_mac_ips" => "evpn_mac_ip.json",
         "mroutes" => "mroute.json",
@@ -311,6 +313,8 @@ async fn the_first_cycle_fills_the_tables() {
     for s in [
         "nve_peers",
         "nve_vnis",
+        "nve_ir",
+        "spanning_tree",
         "evpn_macs",
         "evpn_mac_ips",
         "mroutes",
@@ -330,6 +334,7 @@ async fn the_tunnel_and_multicast_state_changes_make_a_snapshot_and_their_times_
     let first = e.c.run_cycle().await.unwrap().snapshot.unwrap();
     let swap = |f: &str, a: &str, b: &str| fixture(f).replace("HOST", "n1").replace(a, b);
     set(&e.t, "nve_peers", &swap("nve_peers.json", "P2D", "P3D"));
+    set(&e.t, "nve_ir", &swap("nve_ir.json", "P2D", "P3D"));
     set(
         &e.t,
         "mroutes",
@@ -352,6 +357,13 @@ async fn the_tunnel_and_multicast_state_changes_make_a_snapshot_and_their_times_
             "\"peer-state\": \"Up\", \"learn-type\": \"CP\", \"uptime\": \"P2D\"",
             "\"peer-state\": \"Down\", \"learn-type\": \"CP\", \"uptime\": \"P2D\"",
         ),
+        (
+            "nve_ir",
+            "nve_ir.json",
+            "\"repl-ip\": \"192.0.2.3\"",
+            "\"repl-ip\": \"192.0.2.4\"",
+        ),
+        ("spanning_tree", "spanning_tree.txt", "Altn BLK", "Desg FWD"),
         (
             "mroutes",
             "mroute.json",

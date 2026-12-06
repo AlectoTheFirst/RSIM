@@ -190,20 +190,21 @@ async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
     assert!(bgp.keys().all(|(c, _)| c == "match"), "{summary}");
     let t = e.builder.build().expect("the twin builds");
     let tcp = PROTO_TCP;
-    // A Paris user reaches the web shop in Frankfurt over the WAN and the
-    // fabric of Frankfurt.
+    // The leaves are vPC pairs, whose router MAC on the layer 3 VNI is not
+    // known, so a packet that crosses the layer 3 VNI is unknown at the
+    // decapsulation: a Paris user to the web shop in Frankfurt, and a
+    // Frankfurt user to the name server of the data centre.
     expect(
         &t,
         ("10.22.110.21", "10.11.10.11", tcp, 443),
-        VerdictKind::Deliver,
-        "fra-dc-leaf1/vlan10/",
+        VerdictKind::Unknown,
+        "VNI 50001: router MAC of a vPC tunnel end not known",
     );
-    // A Frankfurt user reaches the name server of the data centre.
     expect(
         &t,
         ("10.12.110.20", "10.11.40.53", PROTO_UDP, 53),
-        VerdictKind::Deliver,
-        "fra-dc-leaf3/vlan40/",
+        VerdictKind::Unknown,
+        "VNI 50001: router MAC of a vPC tunnel end not known",
     );
     // The access list of the border leaves blocks the database port and,
     // from cycle 2, SSH to the web servers.
@@ -219,20 +220,20 @@ async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
         VerdictKind::Drop,
         "DC-IN/30",
     );
-    // Inside the fabric the database port is open.
+    // A packet to the database port inside the fabric and a packet from a
+    // web server in Frankfurt to the database in Paris cross the layer 3
+    // VNI too.
     expect(
         &t,
         ("10.11.50.11", "10.11.30.11", tcp, 1433),
-        VerdictKind::Deliver,
-        "fra-dc-leaf3/vlan30/",
+        VerdictKind::Unknown,
+        "VNI 50001: router MAC of a vPC tunnel end not known",
     );
-    // A web server in Frankfurt reaches the database in Paris over the
-    // interconnect of the fabrics.
     expect(
         &t,
         ("10.11.10.11", "10.21.30.11", tcp, 5432),
-        VerdictKind::Deliver,
-        "par-dc-leaf3/vlan30/",
+        VerdictKind::Unknown,
+        "VNI 50001: router MAC of a vPC tunnel end not known",
     );
     // A Paris user reaches a printer of the Frankfurt campus.
     expect(

@@ -49,6 +49,6 @@ pub use sdwan::{
 };
 pub use session::{SessionBypass, SessionCommit, SessionLookup, StateAction, StateActions};
 pub use tunnel::{
-    OuterFields, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap, WireguardEncap,
-    WireguardPeer, WireguardSettings,
+    OuterFields, RouterMacs, Segment, TunnelPeer, Unmatched, VxlanDecap, VxlanEncap,
+    WireguardEncap, WireguardPeer, WireguardSettings,
 };

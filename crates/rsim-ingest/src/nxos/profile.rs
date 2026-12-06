@@ -63,6 +63,28 @@ pub const NATIVE_VLAN: u16 = 1;
 /// a device.
 pub const DEFAULT_MODE_IS_ACCESS: bool = true;
 
+/// The platform of the NX-OS text sections in the index of `rsim-textfsm`.
+pub const PLATFORM: &str = "cisco_nxos";
+
+/// The port state words of `show spanning-tree` of a port that forwards, in
+/// lower case. The form of the text is the example output of
+/// `show spanning-tree vlan 10` in the Cisco Nexus 9000 Series NX-API CLI
+/// Reference (example of Cisco NX-OS Release 9.2(1)). The words are not
+/// confirmed on a device.
+pub const STP_FORWARDING: &[&str] = &["fwd"];
+
+/// The port state words of `show spanning-tree` of a port that does not
+/// forward: blocking, listening, learning and disabled, in lower case, after
+/// the port states of the section "Configuring Rapid PVST+" of the Cisco
+/// Nexus 9000 Series NX-OS Layer 2 Switching Configuration Guide. Each
+/// other word, such as `bkn*` of an inconsistent port, is a state that is
+/// not known. The words are not confirmed on a device.
+pub const STP_NOT_FORWARDING: &[&str] = &["blk", "lis", "lrn", "dis"];
+
+/// The start of the header of an MST instance in `show spanning-tree`, for
+/// example `MST0000`. The section does not give the VLANs of an instance.
+pub const STP_MST_HEADER: &str = "MST";
+
 /// The Cisco guide "Design and Configuration Guide: Best Practices for
 /// Virtual Port Channels (vPC) on Cisco Nexus Series Switches", the source of
 /// the vPC rules: the loop avoidance rule (page 7), HSRP and VRRP in the

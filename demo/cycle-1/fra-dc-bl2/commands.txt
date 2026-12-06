@@ -18,6 +18,8 @@ vpc.json	show vpc | json
 stp.json	show spanning-tree | json
 nve_peers.json	show nve peers | json
 nve_vnis.json	show nve vni | json
+nve_ir.json	show nve vni ingress-replication | json
+spanning_tree.txt	show spanning-tree
 evpn_macs.json	show l2route evpn mac all | json
 evpn_mac_ips.json	show l2route evpn mac-ip all | json
 mroutes.json	show ip mroute vrf all | json
