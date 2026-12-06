@@ -680,6 +680,18 @@ fn protocol(span: &SourceSpan) -> Option<&'static str> {
     }
 }
 
+/// True if a span of the provenance of the link of `peer` is in an LLDP or
+/// CDP section: a file `<device>/<section>` that can go on with `@<blob>`
+/// or the row mark.
+pub(crate) fn from_neighbour_record(peer: &Peer) -> bool {
+    peer.provenance.iter().any(|s| {
+        s.file
+            .split_once('/')
+            .and_then(|(_, rest)| rest.split(['@', '#']).next())
+            .is_some_and(|section| matches!(section, "lldp" | "cdp"))
+    })
+}
+
 fn target(devices: &BTreeMap<String, Summary>, end: &End) -> Option<FunctionId> {
     devices.get(&end.0)?.entries.get(&end.1).cloned()
 }

@@ -2900,23 +2900,9 @@ fn assemble_pass(
             }
         }
     }
-    let built = rsim_routing::ospf::build::build(&ospf_in);
-    e.ospf_contradicted = built.contradicted;
-    let mut ospf_notes = built.notes;
-    place_ospf(
-        built.databases,
-        &mut routers,
-        &mut switches,
-        &mut ios_ospf,
-        &ios_names,
-    );
-
     // The devices with BGP with the tables of the neighbours of the section
-    // `bgp_routes` and the router IDs of the neighbour detail. The IGP view
-    // of each VyOS router comes from its main route table here, and the one
-    // of the other devices from their first lowering.
+    // `bgp_routes` and the router IDs of the neighbour detail.
     let mut bgp_devices: BTreeMap<String, crate::bgp_build::DeviceInput> = BTreeMap::new();
-    let mut igp_fibs: BTreeMap<String, Vec<(String, crate::guard::IgpRoutes)>> = BTreeMap::new();
     for (device, (platform, bgp, collected)) in bgp_in {
         let vendor = e.vendors.get(&device).map_or("", String::as_str);
         let none = SessionSections::new();
@@ -2926,18 +2912,6 @@ fn assemble_pass(
             .map_or(bgp::Answer::NotCollected, bgp::Collected::answer);
         let tables = crate::bgp_routes::read(vendor, answer);
         let router_ids = crate::bgp_neighbors::router_ids(vendor, device_sections);
-        if let Some(r) = routers.get(&device) {
-            igp_fibs.insert(
-                device.clone(),
-                vyos::lower::igp_tables(
-                    &device,
-                    source(patches, &device, &r.file),
-                    &vyos::profile(),
-                    &r.cfg,
-                    &r.col,
-                ),
-            );
-        }
         bgp_devices.insert(
             device,
             crate::bgp_build::DeviceInput {
@@ -2971,9 +2945,10 @@ fn assemble_pass(
         );
     }
 
-    // The first lowering of each NX-OS switch gives its summary and its IGP
-    // view. Its next hops join the set, and the summaries give the links and
-    // the places of the endpoints.
+    // The first lowering of each NX-OS, IOS-XR and IOS-XE device runs on the
+    // collected OSPF databases and gives its summary. The next hops of an
+    // NX-OS switch join the set, and the summaries give the links and the
+    // places of the endpoints.
     let nx_profile = nxos::profile();
     let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
     for (d, (cfg, col, file, sections)) in &switches {
@@ -2990,14 +2965,12 @@ fn assemble_pass(
             sections,
             &ext,
         );
-        igp_fibs.insert(d.clone(), low.igp);
         if let Some(x) = bgp_devices.get_mut(d) {
             x.evpn_next_hop = low.evpn_next_hop;
         }
         summaries.insert(d.clone(), sum);
     }
-    // The first lowering of each IOS-XR router gives its summary and its IGP
-    // view.
+    // The first lowering of each IOS-XR router gives its summary.
     let xr_profile = iosxr::profile();
     for (d, (cfg, file, sections)) in &xr {
         let ext = crate::links::External {
@@ -3005,7 +2978,7 @@ fn assemble_pass(
             pass: plan.summary_pass(d),
             ..Default::default()
         };
-        let (low, sum) = iosxr::lower(
+        let (_, sum) = iosxr::lower(
             d,
             source(patches, d, file),
             &xr_profile,
@@ -3013,11 +2986,9 @@ fn assemble_pass(
             sections,
             &ext,
         );
-        igp_fibs.insert(d.clone(), low.igp);
         summaries.insert(d.clone(), sum);
     }
-    // The first lowering of each IOS-XE device gives its summary and its IGP
-    // view.
+    // The first lowering of each IOS-XE device gives its summary.
     let xe_profile = iosxe::profile();
     for (d, (cfg, file, sections)) in &xe {
         let ext = crate::links::External {
@@ -3025,7 +2996,7 @@ fn assemble_pass(
             pass: plan.summary_pass(d),
             ..Default::default()
         };
-        let (low, sum) = iosxe::lower(
+        let (_, sum) = iosxe::lower(
             d,
             source(patches, d, file),
             &xe_profile,
@@ -3033,24 +3004,7 @@ fn assemble_pass(
             sections,
             &ext,
         );
-        igp_fibs.insert(d.clone(), low.igp);
         summaries.insert(d.clone(), sum);
-    }
-    // The IGP view of each device with BGP.
-    for (device, x) in bgp_devices.iter_mut() {
-        let ospf = match x.platform {
-            rsim_routing::Platform::Nxos => switches.get(device).and_then(|s| s.1.ospf.as_ref()),
-            rsim_routing::Platform::FrrTraditional | rsim_routing::Platform::FrrDatacenter => {
-                routers.get(device).and_then(|r| r.col.ospf.as_ref())
-            }
-            _ => ios_ospf.get(device),
-        };
-        x.igp = igp_tables(
-            igp_fibs.remove(device).unwrap_or_default(),
-            ospf_in.get(device),
-            ospf,
-            x.platform,
-        );
     }
     // The VeloCloud enterprises: the coverage of the shared stanzas and of
     // each edge, and the summary of each edge, whose ports the join links by
@@ -3689,6 +3643,41 @@ fn assemble_pass(
     // router, not an endpoint.
     e.bgp = std::mem::take(&mut joined.bgp);
     e.seen = std::mem::take(&mut joined.seen);
+    // The OSPF databases of the twin over the link join, and the IGP view of
+    // each device with BGP over them.
+    let ospf_routers: BTreeSet<String> = ospf_in.keys().cloned().collect();
+    let added_ends: BTreeSet<(String, String)> = match &plan {
+        Plan::Scenario(sc) => sc
+            .added
+            .iter()
+            .flat_map(|a| [a.near.clone(), a.far.clone()])
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    for (d, input) in ospf_in.iter_mut() {
+        input.direct = direct_links(d, &summaries, &joined, &ospf_routers, &added_ends);
+    }
+    let built = rsim_routing::ospf::build::build(&ospf_in);
+    e.ospf_contradicted = built.contradicted;
+    let mut ospf_notes = built.notes;
+    place_ospf(
+        built.databases,
+        &mut routers,
+        &mut switches,
+        &mut ios_ospf,
+        &ios_names,
+    );
+    bgp_igp(
+        &mut bgp_devices,
+        &routers,
+        &switches,
+        &xr,
+        &xe,
+        &ios_ospf,
+        &ospf_in,
+        patches,
+        &plan,
+    );
     // The BGP calculation over the sessions of the join. The base pass of
     // a scenario keeps what each calculation reads.
     let mut calls = BgpCalls {
@@ -4861,6 +4850,49 @@ fn place_ospf(
     }
 }
 
+/// The far device of each port of `device` that the link join links to
+/// exactly 1 port of another device of `routers` by an LLDP or CDP record,
+/// or by a link-add layer of a port of `added`. Neither port is a switch
+/// port or a member of a port channel, and the far port has an untagged
+/// layer 3 address.
+fn direct_links(
+    device: &str,
+    summaries: &BTreeMap<String, crate::links::Summary>,
+    joined: &crate::links::Joined,
+    routers: &BTreeSet<String>,
+    added: &BTreeSet<(String, String)>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let (Some(near), Some(ext)) = (summaries.get(device), joined.devices.get(device)) else {
+        return out;
+    };
+    let routed =
+        |s: &crate::links::Summary, p: &str| !s.ports.contains_key(p) && !s.channel.contains_key(p);
+    for (port, peers) in &ext.peers {
+        let [peer] = peers.as_slice() else {
+            continue;
+        };
+        let (far_device, far_port) = &peer.far;
+        let stated = crate::links::from_neighbour_record(peer)
+            || added.contains(&(device.to_string(), port.clone()));
+        if !stated || far_device == device || !routers.contains(far_device) {
+            continue;
+        }
+        let Some(far) = summaries.get(far_device) else {
+            continue;
+        };
+        let untagged = far
+            .l3
+            .get(far_port)
+            .and_then(|v| v.get(&None))
+            .is_some_and(|a| !a.is_empty());
+        if untagged && routed(near, port) && routed(far, far_port) {
+            out.insert(port.clone(), far_device.clone());
+        }
+    }
+    out
+}
+
 /// The IGP view of each device with BGP from a lowering of the device over
 /// its OSPF state.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -5974,5 +6006,66 @@ mod layer_tests {
         assert!(c_osc.route.next_hops().is_empty());
         assert_eq!(c_stable.route.unknown_reason(), None);
         assert_eq!(c_stable.route.next_hops().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod direct_link_tests {
+    use super::*;
+    use crate::links::{External, Joined, Peer};
+
+    fn routed(port: &str, addr: &str) -> Summary {
+        let mut s = Summary::default();
+        let vlans = BTreeMap::from([(None, vec![(addr.parse().unwrap(), 30)])]);
+        s.l3.insert(port.to_string(), vlans);
+        s
+    }
+
+    /// r1 eth0 and r2 eth0 with one link whose provenance is `span`.
+    fn pair(span: &str) -> (BTreeMap<String, Summary>, Joined) {
+        let summaries = BTreeMap::from([
+            ("r1".to_string(), routed("eth0", "192.0.2.1")),
+            ("r2".to_string(), routed("eth0", "192.0.2.2")),
+        ]);
+        let mut joined = Joined::default();
+        for (near, far) in [("r1", "r2"), ("r2", "r1")] {
+            let mut ext = External::default();
+            ext.peers.insert(
+                "eth0".to_string(),
+                vec![Peer {
+                    target: rsim_core::FunctionId::new(format!("{far}/handoff/eth0")),
+                    far: (far.to_string(), "eth0".to_string()),
+                    provenance: vec![SourceSpan::line(format!("{near}/{span}"), 1)],
+                    remote: None,
+                }],
+            );
+            joined.devices.insert(near.to_string(), ext);
+        }
+        (summaries, joined)
+    }
+
+    fn routers() -> BTreeSet<String> {
+        ["r1", "r2"].iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn a_link_of_an_lldp_record_or_a_link_add_layer_is_direct_and_an_inferred_link_is_not() {
+        let none = BTreeSet::new();
+        let (s, j) = pair("lldp@b1");
+        assert_eq!(
+            direct_links("r1", &s, &j, &routers(), &none),
+            BTreeMap::from([("eth0".to_string(), "r2".to_string())])
+        );
+        let (s, j) = pair("neighbours@b3");
+        assert!(direct_links("r1", &s, &j, &routers(), &none).is_empty());
+        let added = BTreeSet::from([("r1".to_string(), "eth0".to_string())]);
+        assert_eq!(
+            direct_links("r1", &s, &j, &routers(), &added),
+            BTreeMap::from([("eth0".to_string(), "r2".to_string())])
+        );
+        // A far device that is not an OSPF router gives no entry.
+        let (s, j) = pair("lldp@b1");
+        let only_r1 = BTreeSet::from(["r1".to_string()]);
+        assert!(direct_links("r1", &s, &j, &only_r1, &none).is_empty());
     }
 }

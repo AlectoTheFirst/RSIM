@@ -34,6 +34,10 @@
 //!   interface prefixes and its redistributed prefixes. The AS has a gap of
 //!   AS-external LSAs when the process redistributes from a source that is
 //!   not evaluated or has `default-information originate`.
+//! - An adjacency on an interface of `RouterInput::direct` with a neighbour
+//!   on another device than the far end of the link of its port is a gap
+//!   of the router LSAs of both ends that reaches each route of the area
+//!   instance.
 //! - A gap of a process in an area where the process has no neighbour is a
 //!   gap of each area instance with that area ID in the VRF and the version.
 //! - An area border router carries the gaps of the prefixes of a left-out
@@ -104,6 +108,11 @@ pub struct RouterInput {
     /// neighbours in the state FULL or 2WAY. A process with no entry has no
     /// collected neighbour table.
     pub neighbors: BTreeMap<(String, Version, String), BTreeSet<RouterId>>,
+    /// By interface name: the device at the far end of the link of the
+    /// port of the interface, when the link join links the port to exactly
+    /// 1 routed port of another router. That device is then the only other
+    /// router on the segment of the interface.
+    pub direct: BTreeMap<String, String>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
     /// By VRF, version and process: the router ID and the interface costs
@@ -164,6 +173,7 @@ impl RouterInput {
             link_local: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
+            direct: BTreeMap::new(),
             collected: BTreeMap::new(),
         }
     }
@@ -866,6 +876,50 @@ impl<'a> Builder<'a> {
             }
         }
         out
+    }
+
+    /// The gap of the router LSAs of both ends of each adjacency that the
+    /// link join contradicts, in the area instance of the adjacency. An
+    /// interface of `RouterInput::direct` has the device of the link as the
+    /// only other router on its segment, so a built neighbour on another
+    /// device is a contradiction. The gap reaches each route of the area
+    /// instance. An interface with no entry gives no gap.
+    fn link_gaps(&mut self) {
+        let mut hits: BTreeSet<(usize, AreaId, String)> = BTreeSet::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            let Some(rid) = p.rid else { continue };
+            for f in &p.ifs {
+                let Some(far) = p.input.direct.get(&f.cfg.name) else {
+                    continue;
+                };
+                let refs: Vec<Ref> = match &f.link {
+                    Link::Stub => continue,
+                    Link::PointToPoint(r) => vec![*r],
+                    Link::Transit { members, .. } => members.clone(),
+                };
+                for r in refs.into_iter().filter(|r| r.0 != pi) {
+                    let q = &self.procs[r.0];
+                    if &q.key.0 == far {
+                        continue;
+                    }
+                    let peer = q.rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                    let detail = format!(
+                        "the twin makes {peer} of {} a neighbour of {rid} on {}, and the link join links {} of {} only to {far}",
+                        q.key.0, f.cfg.name, f.cfg.name, p.key.0
+                    );
+                    hits.insert((pi, f.cfg.area, detail.clone()));
+                    hits.insert((r.0, f.cfg.area, detail));
+                }
+            }
+        }
+        for (pi, area, detail) in hits {
+            self.note(
+                pi,
+                "ospf-adjacency-contradicted-by-link",
+                format!("{detail}, and each route of the area is not known"),
+            );
+            self.area_gap(pi, area, LsaType::Router, GapReach::All, detail);
+        }
     }
 
     /// Adds a gap of AS-external LSAs to the AS of a process.
@@ -2953,6 +3007,7 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     b.adjacencies();
     let contradicted = b.check_neighbors();
     b.scopes();
+    b.link_gaps();
     b.originate_intra();
     b.originate_externals();
     b.left_out_gaps();
@@ -3403,6 +3458,86 @@ mod tests {
             l.lsa_type == LsaType::External
                 && matches!(l.body, Body::External { prefix, .. } if prefix == pfx)
         }));
+    }
+
+    /// 2 routers r1 and r2 with a point-to-point adjacency on `eth0`, with
+    /// the far device of the link of `eth0` of r1 in `direct`.
+    fn linked_pair(direct: Option<&str>) -> Built {
+        let input = |rid: &str, addr: &str| {
+            let p = make_proc(
+                rid,
+                BTreeMap::new(),
+                vec![iface(
+                    "eth0",
+                    BACKBONE,
+                    addr,
+                    30,
+                    NetworkType::PointToPoint,
+                    false,
+                    true,
+                )],
+            );
+            RouterInput::new(RouterConfig { processes: vec![p] }, Platform::Iosxe)
+        };
+        let mut r1 = input("203.0.113.1", "192.0.2.1");
+        if let Some(far) = direct {
+            r1.direct.insert("eth0".to_string(), far.to_string());
+        }
+        let r2 = input("203.0.113.2", "192.0.2.2");
+        build(&BTreeMap::from([
+            ("r1".to_string(), r1),
+            ("r2".to_string(), r2),
+        ]))
+    }
+
+    #[test]
+    fn an_adjacency_to_another_device_than_the_far_end_of_the_link_is_a_router_gap_of_both_ends() {
+        let built = linked_pair(Some("r3"));
+        let all = |gaps: &[Gap]| -> Vec<Ipv4Addr> {
+            gaps.iter()
+                .filter(|g| g.lsa_type == LsaType::Router && g.reach == GapReach::All)
+                .map(|g| g.lsid)
+                .collect()
+        };
+        for (dev, own, other) in [
+            ("r1", "203.0.113.1", "203.0.113.2"),
+            ("r2", "203.0.113.2", "203.0.113.1"),
+        ] {
+            let db = &built.databases[&key(dev)];
+            assert_eq!(all(&db.gaps), [v4(other)], "{dev}");
+            assert_eq!(all(&db.own_gaps), [v4(own)], "{dev}");
+            assert!(
+                db.iter_lsas().any(|l| l.lsa_type == LsaType::Router),
+                "{dev}: the router LSAs stay"
+            );
+        }
+        let detail = "the twin makes 203.0.113.2 of r2 a neighbour of 203.0.113.1 on eth0, and the link join links eth0 of r1 only to r3, and each route of the area is not known";
+        for dev in ["r1", "r2"] {
+            assert!(
+                built.notes.iter().any(|(d, n)| d == dev
+                    && n.kind == "ospf-adjacency-contradicted-by-link"
+                    && n.detail == detail),
+                "{dev}: {:#?}",
+                built.notes
+            );
+        }
+    }
+
+    #[test]
+    fn an_adjacency_to_the_far_end_of_the_link_or_on_a_port_with_no_link_is_no_gap() {
+        for built in [linked_pair(Some("r2")), linked_pair(None)] {
+            for dev in ["r1", "r2"] {
+                let db = &built.databases[&key(dev)];
+                assert!(db.gaps.is_empty(), "{dev}: {:#?}", db.gaps);
+                assert!(db.own_gaps.is_empty(), "{dev}: {:#?}", db.own_gaps);
+            }
+            assert!(
+                !built
+                    .notes
+                    .iter()
+                    .any(|(_, n)| n.kind == "ospf-adjacency-contradicted-by-link")
+            );
+        }
     }
 
     #[test]
