@@ -50,9 +50,13 @@
 //!   the local AS. Both act on an eBGP session with a public local AS,
 //!   before the outbound route map. The IOS-XR BGP command reference removes each
 //!   private AS, and the outbound order of IOS-XR runs the removal of the
-//!   neighbour before the `route-policy out`, an owner decision. The IOS-XE
-//!   BGP command reference does not settle a path with a public AS. The
-//!   order of the removal and the export policy is not known on IOS-XE.
+//!   neighbour before the `route-policy out`, an owner decision. The Cisco
+//!   IOS and IOS-XE BGP command reference of `neighbor remove-private-as`
+//!   removes the private AS numbers when each AS of the path is private and
+//!   the AS of the peer is not in the path. The removal on IOS-XE runs
+//!   before the `set as-path prepend` of the outbound route map, a lab
+//!   result of the owner. The order against a `match as-path` term of the
+//!   outbound route map is not known.
 //! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` gives the
 //!   local preference 0 to an eBGP path with the community after the
 //!   import policy, and sends the community with `send-community`. The
@@ -158,6 +162,9 @@ pub struct RemovePrivate {
     /// True if the removal runs before the export policy, false if after
     /// it. `None` when the order is not known.
     pub before_policy: Option<bool>,
+    /// False if the order is not known for an export policy that matches
+    /// the AS path. The removal then runs in both orders for such a policy.
+    pub as_path_match_order_known: bool,
 }
 
 /// The action of a receiver on a path with the GRACEFUL_SHUTDOWN community.
@@ -297,8 +304,9 @@ impl BgpProfile {
             send_community_ibgp: (false, false),
             send_community_ebgp: (false, false),
             remove_private: RemovePrivate {
-                rule: PrivateRule::AllPrivateElseNotKnown,
-                before_policy: None,
+                rule: PrivateRule::AllPrivatePeerAbsent,
+                before_policy: Some(true),
+                as_path_match_order_known: false,
             },
             gshut_receive: GshutReceive::Ignore,
             gshut_send: GshutSend::WithSendCommunity,
@@ -322,6 +330,7 @@ impl BgpProfile {
                 remove_private: RemovePrivate {
                     rule: PrivateRule::AllPrivatePeerAbsent,
                     before_policy: Some(true),
+                    as_path_match_order_known: true,
                 },
                 gshut_receive: GshutReceive::LowestPreference,
                 redistribute: RedistributeDefaults {
@@ -340,6 +349,7 @@ impl BgpProfile {
                 remove_private: RemovePrivate {
                     rule: PrivateRule::EachPrivate,
                     before_policy: Some(true),
+                    as_path_match_order_known: true,
                 },
                 gshut_send: GshutSend::NotEbgp,
                 redistribute: RedistributeDefaults {
@@ -371,6 +381,7 @@ impl BgpProfile {
                     remove_private: RemovePrivate {
                         rule: PrivateRule::AllPrivateKeepPeer,
                         before_policy: Some(false),
+                        as_path_match_order_known: true,
                     },
                     gshut_receive: GshutReceive::EbgpLowest,
                     gshut_send: GshutSend::WithSendCommunity,
