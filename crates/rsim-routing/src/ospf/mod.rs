@@ -16,13 +16,13 @@ mod spf;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rsim_core::{Prefix, SourceSpan};
 
 use crate::platform::{Origin, Platform};
 
-pub use spf::{compute, mask_len};
+pub use spf::{AreaIndex, StoreIndex, compute, mask_len};
 
 /// A router ID.
 pub type RouterId = Ipv4Addr;
@@ -329,6 +329,68 @@ impl Note {
     }
 }
 
+/// An LSA store that the databases of one area instance or of one AS share,
+/// with the index of its router, network and link LSAs. The databases of
+/// the store share one index, which the first calculation builds. Equality
+/// and the debug form take only the LSAs.
+#[derive(Clone, Default)]
+pub struct SharedLsas {
+    lsas: Arc<BTreeMap<LsaKey, Lsa>>,
+    index: Arc<OnceLock<Arc<StoreIndex>>>,
+}
+
+impl PartialEq for SharedLsas {
+    fn eq(&self, other: &SharedLsas) -> bool {
+        self.lsas == other.lsas
+    }
+}
+
+impl Eq for SharedLsas {}
+
+impl fmt::Debug for SharedLsas {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SharedLsas").field(&self.lsas).finish()
+    }
+}
+
+impl SharedLsas {
+    pub fn new(lsas: BTreeMap<LsaKey, Lsa>) -> SharedLsas {
+        SharedLsas {
+            lsas: Arc::new(lsas),
+            index: Arc::default(),
+        }
+    }
+
+    pub fn lsas(&self) -> &BTreeMap<LsaKey, Lsa> {
+        &self.lsas
+    }
+
+    /// The LSAs for a change. The store gets an index of its own, so the
+    /// databases that hold the store before the change keep theirs.
+    pub fn lsas_mut(&mut self) -> &mut BTreeMap<LsaKey, Lsa> {
+        match Arc::get_mut(&mut self.index) {
+            Some(cell) => {
+                cell.take();
+            }
+            None => self.index = Arc::default(),
+        }
+        Arc::make_mut(&mut self.lsas)
+    }
+
+    /// The index of the store for the databases of `version`. A store whose
+    /// index has another version gives a new index.
+    pub fn index(&self, version: Version) -> Arc<StoreIndex> {
+        let held = self
+            .index
+            .get_or_init(|| Arc::new(StoreIndex::new(version, self.lsas.values())));
+        if held.version() == version {
+            Arc::clone(held)
+        } else {
+            Arc::new(StoreIndex::new(version, self.lsas.values()))
+        }
+    }
+}
+
 /// The link-state database of one OSPF process of a device, in one VRF and
 /// one version. The database is immutable for a calculation, and each
 /// change gives a new database.
@@ -346,7 +408,7 @@ pub struct Database {
     pub neighbors: Vec<Neighbor>,
     pub lsas: BTreeMap<LsaKey, Lsa>,
     /// Immutable shared area and AS link-state stores from [`build::build`].
-    pub shared: Vec<Arc<BTreeMap<LsaKey, Lsa>>>,
+    pub shared: Vec<SharedLsas>,
     /// The LSAs that the build of the twin leaves out in the flooding scope
     /// of the database. [`compute`] adds these gaps to the gaps of the
     /// calculation.
@@ -388,12 +450,12 @@ impl Database {
     pub fn iter_lsas(&self) -> impl Iterator<Item = &Lsa> {
         self.lsas
             .values()
-            .chain(self.shared.iter().flat_map(|s| s.values()))
+            .chain(self.shared.iter().flat_map(|s| s.lsas().values()))
     }
 
     /// True when the database holds no LSAs.
     pub fn is_empty_lsas(&self) -> bool {
-        self.lsas.is_empty() && self.shared.iter().all(|s| s.is_empty())
+        self.lsas.is_empty() && self.shared.iter().all(|s| s.lsas().is_empty())
     }
 
     /// Moves all LSAs from `shared` into `lsas` for mutation.
@@ -403,7 +465,7 @@ impl Database {
         }
         let stores = std::mem::take(&mut self.shared);
         for store in stores {
-            for lsa in store.values() {
+            for lsa in store.lsas().values() {
                 self.insert(lsa.clone());
             }
         }
