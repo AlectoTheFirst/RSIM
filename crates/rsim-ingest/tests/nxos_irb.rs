@@ -4,11 +4,18 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+use rsim_core::SourceSpan;
 use rsim_core::{Header, PROTO_TCP, VerdictKind};
+use rsim_engine::TwinBuilder;
 use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_ingest::bgp_build::VrfBgp;
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
-use rsim_ingest::scenario::{Layer, SourcePatch};
+use rsim_ingest::links::External;
+use rsim_ingest::nxos;
+use rsim_ingest::route_tables::RouteTables;
+use rsim_ingest::scenario::{DeviceScenario, Layer, Pass, SourcePatch};
+use rsim_routing::bgp::OverlayCandidate;
 
 const HOST1: &str = "00:00:5e:00:53:11";
 const HOST2: &str = "00:00:5e:00:53:12";
@@ -513,7 +520,16 @@ fn a_vxlan_next_hop_in_the_vrf_of_the_underlay_is_lowered() {
 /// leaf2 as a device of an add-device layer, with no collected state, a
 /// routed LAN port in VRF RED and the EVPN session to leaf1.
 fn added_leaf2() -> Layer {
-    let text = format!(
+    Layer::Source(SourcePatch::AddDevice {
+        device: "leaf2".into(),
+        vendor: "nxos".into(),
+        text: added_leaf2_config(),
+    })
+}
+
+/// The config of leaf2 of [`added_leaf2`].
+fn added_leaf2_config() -> String {
+    format!(
         "hostname leaf2
 feature nv overlay
 nv overlay evpn
@@ -548,16 +564,11 @@ interface Vlan3001
 ip route 192.0.2.1/32 172.16.0.0
 {}",
         evpn_bgp(2, "203.0.113.0/24")
-    );
-    Layer::Source(SourcePatch::AddDevice {
-        device: "leaf2".into(),
-        vendor: "nxos".into(),
-        text,
-    })
+    )
 }
 
 #[test]
-fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
+fn a_session_of_an_added_tunnel_end_is_a_gap_of_its_evpn_routes() {
     let o = Opts {
         evpn: true,
         ..Opts::default()
@@ -589,6 +600,67 @@ fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
         has(
             &branches[0].1,
             "leaf2/route route 198.51.100.0/24 (bgp) in VRF RED, bgp gap: neighbor 192.0.2.2"
+        ),
+        "{branches:#?}"
+    );
+}
+
+/// The lowering of leaf2 of [`added_leaf2`] in a scenario, with the BGP
+/// routes `bgp` of VRF RED.
+fn lowered_added_leaf2(bgp: VrfBgp) -> Twin {
+    let text = added_leaf2_config();
+    let doc = nxos::read_text(text.as_bytes());
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    let ext = External {
+        pass: Pass::Scenario(DeviceScenario {
+            added_device: true,
+            ..DeviceScenario::default()
+        }),
+        bgp: BTreeMap::from([("RED".to_string(), bgp)]),
+        ..External::default()
+    };
+    let (low, _) = nxos::lower(
+        "leaf2",
+        "leaf2/config".into(),
+        &nxos::profile(),
+        &cfg,
+        &Collected::default(),
+        &BTreeMap::new(),
+        &ext,
+    );
+    let mut b = TwinBuilder::new();
+    for f in low.functions {
+        b.add_arc(f);
+    }
+    b.build().expect("the twin builds")
+}
+
+#[test]
+fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
+    let t = lowered_added_leaf2(VrfBgp {
+        overlay: vec![OverlayCandidate {
+            prefix: "198.51.100.0/24".parse().unwrap(),
+            distance: 200,
+            tunnel_ends: vec![ip("192.0.2.1")],
+            spans: vec![SourceSpan::line("leaf1/config", 1)],
+        }],
+        ..VrfBgp::default()
+    });
+    let h = Header::request(ip("203.0.113.12"), ip("198.51.100.11"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let q = Query::path(&t, &h)
+        .with_ingress("leaf2", "Ethernet1/3")
+        .without_reply();
+    let a = Executor::new(&t).run(&q).expect("the query runs");
+    let branches = show(&a);
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/route 198.51.100.0/24 (bgp) in VRF RED via 192.0.2.1 on nve1"
         ),
         "{branches:#?}"
     );

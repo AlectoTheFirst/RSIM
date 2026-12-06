@@ -429,6 +429,10 @@ fn a_vxlan_packet_in_a_tenant_vrf_goes_to_the_local_delivery() {
     let branches = decap.apply(&input, &ctx, &FlowState::new());
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/local")));
+    assert_eq!(
+        branches[0].reason.detail,
+        "VXLAN packets outside the VRF default or to no tunnel end of r1"
+    );
     let ctx = Context {
         vrf: Attr::Known(rsim_core::VrfId::new("default")),
         ..Context::default()
