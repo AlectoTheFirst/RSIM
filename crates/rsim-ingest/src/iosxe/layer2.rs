@@ -246,6 +246,7 @@ pub(super) fn gateways(active: &[Port], groups: &[Group], st: &State) -> BTreeMa
                 svi_mac: states
                     .and_then(|m| m.get(name))
                     .and_then(|s| Some((s.mac?, s.span.clone()))),
+                virtual_gateway: groups.iter().any(|x| &x.interface == name),
                 ..Gateway::default()
             };
             for x in groups.iter().filter(|x| &x.interface == name) {

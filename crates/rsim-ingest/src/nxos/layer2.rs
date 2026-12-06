@@ -38,6 +38,9 @@ pub(crate) struct Gateway {
     pub passive: Vec<(Mac, Vec<SourceSpan>)>,
     /// A virtual MAC of a group of the interface, active or not.
     pub vmac: Option<(Mac, Vec<SourceSpan>)>,
+    /// True if the interface has an FHRP group or an anycast gateway. The
+    /// gateway of its hosts is then only the virtual MAC.
+    pub virtual_gateway: bool,
     /// Why the hand-off of the interface is not known.
     pub unknown: Option<String>,
 }
@@ -114,6 +117,7 @@ impl L<'_> {
                     .iter()
                     .find(|r| names.resolve(&r.interface) == i.name)
                     .and_then(|r| Some((state::mac(r.mac.as_deref()?)?, r.span.clone()))),
+                virtual_gateway: !i.fhrp.is_empty() || i.anycast_gateway,
                 ..Gateway::default()
             };
             for f in &i.fhrp {
@@ -579,7 +583,12 @@ impl L<'_> {
                 info.gateway = g
                     .vmac
                     .clone()
-                    .or_else(|| g.svi_mac.clone().map(|(m, s)| (m, vec![s])))
+                    .or_else(|| {
+                        g.svi_mac
+                            .clone()
+                            .filter(|_| !g.virtual_gateway)
+                            .map(|(m, s)| (m, vec![s]))
+                    })
                     .map(|(mac, spans)| HostMac { mac, spans });
             }
             sum.vlans.insert(*v, info);
@@ -1236,7 +1245,7 @@ impl L<'_> {
             if !points.insert(e.port.clone()) {
                 continue;
             }
-            if e.gateway.is_none() {
+            if e.gateway.is_empty() {
                 self.note(format!(
                     "{}: no gateway MAC for the hosts of the port",
                     e.port
