@@ -227,7 +227,8 @@ impl L<'_> {
             .or_default()
             .push(text);
     }
-    fn push(&mut self, f: impl NetFunction + 'static) {
+    fn push(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.out.functions.push(Arc::new(f));
     }
 

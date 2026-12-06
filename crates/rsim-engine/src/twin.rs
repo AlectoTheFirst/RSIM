@@ -205,7 +205,9 @@ impl TwinBuilder {
         self
     }
 
-    pub fn add(&mut self, f: impl NetFunction + 'static) -> &mut Self {
+    /// Adds a function. Its tables give up their room beyond their length.
+    pub fn add(&mut self, mut f: impl NetFunction + 'static) -> &mut Self {
+        f.shrink_to_fit();
         self.add_arc(Arc::new(f))
     }
 
