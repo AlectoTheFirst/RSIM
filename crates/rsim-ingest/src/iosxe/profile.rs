@@ -411,13 +411,16 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     t
 }
 
-/// The TPID of the tag that a `dot1q-tunnel` port pushes: 0x8100, the
-/// TPID of an IEEE 802.1Q tag. Cisco document 217726, "Configure, Verify
-/// and Troubleshoot 802.1Q Tunnels (QinQ) and L2PT on Catalyst 9000
-/// Switches": a tunnel port accepts untagged and tagged frames, "The SVLAN
-/// tag is added to the received VLAN stack", the added tag is "the second
-/// IEEE 802.1Q tag of the SVLAN", and the tunnel port at the far end
-/// "strips off the SVLAN tag" and keeps the customer tag. A frame with 2
+/// The TPID of the tag that a `dot1q-tunnel` port pushes: 0x8100. Cisco
+/// document 217726, "Configure and Troubleshoot QinQ and L2PT on Catalyst
+/// 9000 Switches", calls the added tag "the second IEEE 802.1Q tag of the
+/// SVLAN" and states no TPID; 0x8100 is the TPID of an IEEE 802.1Q tag.
+/// The same document: "a switchport configured in 802.1Q tunnel mode
+/// accepts traffic with 802.1Q tags too", "The SVLAN tag is added to the
+/// received VLAN stack", and the tunnel port at the far end "strips off the
+/// SVLAN tag" and keeps the customer tag. No section states the handling of
+/// an untagged frame; it takes the tag of the access VLAN as a tagged frame
+/// does. A frame with 2
 /// tags on a tunnel port is `Unknown`. The switch forwards a frame with 2
 /// tags by its outer tag in the VLAN of a tunnel port, a trunk keeps the
 /// inner tag of such a frame, and in each other VLAN a frame with 2 tags is
@@ -437,9 +440,9 @@ pub const VLAN_MAPPING_ENABLED: bool = true;
 
 /// The VLANs that a VLAN mapping cannot use: "Default native VLANs,
 /// user-configured native VLANs, and reserved VLANs cannot be used for VLAN
-/// mapping", the reserved VLANs 1002 to 1005, chapter "Configuring VLAN
-/// Mapping", section "Configuration Guidelines for VLAN Mapping". The native
-/// VLAN of the port gives `Unknown` too.
+/// mapping", chapter "Configuring VLAN Mapping", section "Restrictions for
+/// VLAN Mapping". The reserved VLANs are 1002 to 1005. The native VLAN of
+/// the port gives `Unknown` too.
 pub const VLAN_MAPPING_RESERVED: &[(u16, u16)] = &[(1002, 1005)];
 
 /// The member states of `show etherchannel summary`, after HST

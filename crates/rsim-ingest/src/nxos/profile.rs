@@ -357,7 +357,9 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 /// - A `dot1q-tunnel` port puts each customer frame in its access VLAN and
 ///   pushes the tag of that VLAN: "You assign the tunnel port interface to
 ///   an access VLAN ID that is unique to each customer", section "Q-in-Q
-///   Tunneling". A frame with 2 tags on the port is `Unknown`:
+///   Tunneling". No section states the handling of an untagged frame on a
+///   tunnel port; it takes the tag of the access VLAN as a tagged frame
+///   does. A frame with 2 tags on the port is `Unknown`:
 ///   "Hierarchical tagging, or multi-level dot1q tagging Q-in-Q, is not
 ///   supported".
 /// - The switch forwards a frame with 2 tags by its outer tag in the VLAN
@@ -367,7 +369,7 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 ///   Tunneling". A trunk keeps the inner tag of such a frame. A trunk whose
 ///   native VLAN is a tunnel VLAN gives `Unknown` for a frame with 2 tags,
 ///   section "Native VLAN Hazards". In each other VLAN a frame with 2 tags
-///   is `Unknown`.
+///   is `Unknown`, and so is such a frame in a VLAN with a VNI.
 /// - `switchport vlan mapping <vlan> <translated vlan>` on a trunk puts the
 ///   frames of the tag `<vlan>` in the translated VLAN, and the trunk sends
 ///   the frames of the translated VLAN with the tag `<vlan>`: "On the
