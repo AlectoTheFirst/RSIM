@@ -39,6 +39,64 @@ fn functions(a: &Answer, branch: usize) -> Vec<String> {
 }
 
 #[test]
+fn the_arenas_of_a_final_answer_hold_no_operation_table_and_the_replies_share_one() {
+    let twin = twin();
+    let a = run(&twin, &tcp("10.1.0.10", 40000, "10.2.0.10", 22));
+    assert_eq!(a.replies.len(), 2);
+    let input = &a.runs[0].input;
+    assert!(input.arena().local_nodes() > 0);
+    assert_eq!(input.arena().table_entries(), 0);
+    assert_eq!(a.input.arena().table_entries(), 0);
+    assert_eq!(a.summary[0].packets.arena().table_entries(), 0);
+    let summaries: Vec<&std::sync::Arc<rsim_core::SetArena>> = a
+        .replies
+        .iter()
+        .map(|r| match &r.result {
+            rsim_engine::ReplyResult::Ran(ans) => ans.summary[0].packets.arena(),
+            rsim_engine::ReplyResult::NotRun(why) => panic!("{why}"),
+        })
+        .collect();
+    assert!(std::sync::Arc::ptr_eq(summaries[0], summaries[1]));
+    assert_eq!(summaries[0].table_entries(), 0);
+    for r in &a.replies {
+        let rsim_engine::ReplyResult::Ran(ans) = &r.result else {
+            unreachable!()
+        };
+        assert_eq!(ans.runs[0].input.arena().table_entries(), 0);
+    }
+}
+
+#[test]
+fn a_set_of_a_final_answer_keeps_its_canonical_edge_in_a_later_operation() {
+    let twin = twin();
+    let h = tcp("10.1.0.10", 40000, "10.2.0.10", 22);
+    let a = run(&twin, &h);
+    let s = a.branches()[0].packets.clone();
+    assert_eq!(s.arena().table_entries(), 0);
+    let part = s.rewrite(&rsim_core::Rewrite {
+        dst_port: Some(FieldValue::Known(23)),
+        ..rsim_core::Rewrite::default()
+    });
+    let back = part.rewrite(&rsim_core::Rewrite {
+        dst_port: Some(FieldValue::Known(22)),
+        ..rsim_core::Rewrite::default()
+    });
+    assert_eq!(back, s);
+    let nodes = s.arena().local_nodes();
+    let again = s
+        .rewrite(&rsim_core::Rewrite {
+            dst_port: Some(FieldValue::Known(23)),
+            ..rsim_core::Rewrite::default()
+        })
+        .rewrite(&rsim_core::Rewrite {
+            dst_port: Some(FieldValue::Known(22)),
+            ..rsim_core::Rewrite::default()
+        });
+    assert_eq!(again, s);
+    assert_eq!(s.arena().local_nodes(), nodes);
+}
+
+#[test]
 fn the_tunnel_crosses_each_spine_and_the_reply_comes_back() {
     let twin = twin();
     let a = run(&twin, &tcp("10.1.0.10", 40000, "10.2.0.10", 22));
