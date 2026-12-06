@@ -1,7 +1,7 @@
 //! Lowering of an IOS-XR running config and its collected sections into the
 //! layer 3 function instances of a router: the interfaces with their VRFs,
 //! the input and output ACLs, the QoS policies, the route table of each VRF,
-//! the next-hop resolution through ARP, the HSRP groups, and the hand-off
+//! the next-hop resolution through ARP, the HSRP and VRRP groups, and the hand-off
 //! and the egress of each port with a link. Gives the summary of the router
 //! for the link join too.
 
@@ -23,7 +23,7 @@ use rsim_functions::{
 use super::config::{Config, Interface};
 use super::profile::{
     ALL_IPV4, CONNECTED_CODE, DEFAULT_VRF, HSRP_ACTIVE, HSRP_NOT_ACTIVE, LOCAL_CODE,
-    UP_WITHOUT_SHUTDOWN,
+    UP_WITHOUT_SHUTDOWN, VRRP_MASTER, VRRP_NOT_MASTER,
 };
 use super::state::{self, HsrpRow, Rib, RoutePath, Section, UnreadRoute};
 use crate::links::{External, Summary, VlanAddrs};
@@ -343,6 +343,7 @@ pub fn lower(
         ("lldp", error(&st.lldp)),
         ("cdp", error(&st.cdp)),
         ("hsrp", error(&st.hsrp)),
+        ("vrrp", error(&st.vrrp)),
     ] {
         if let Some(e) = e {
             l.note(format!("section {name} not read: {e}"));
@@ -397,7 +398,24 @@ pub fn lower(
         });
     }
     cross_check(&mut l, cfg, &st);
-    let groups = hsrp(&mut l, cfg, &st, &active, &names);
+    let mut groups = fhrp(
+        &mut l,
+        cfg,
+        &cfg.hsrp,
+        &st.hsrp,
+        &HSRP_RULES,
+        &active,
+        &names,
+    );
+    groups.extend(fhrp(
+        &mut l,
+        cfg,
+        &cfg.vrrp,
+        &st.vrrp,
+        &VRRP_RULES,
+        &active,
+        &names,
+    ));
     let mut sum = summary(&l, cfg, &st, &active, &names);
     for n in keep_bundled(&mut sum, &st) {
         l.note(n);
@@ -486,7 +504,7 @@ pub fn lower(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
-        &cfg.vrrp
+        &cfg.vrrp_other
             .iter()
             .map(|(i, x)| (i.clone(), "VRRP", *x))
             .collect::<Vec<_>>(),
@@ -872,47 +890,63 @@ const HSRP_RULES: GroupRules = GroupRules {
     no_vmac: "no mac-address line",
 };
 
-/// The IPv4 HSRP groups of the lowered interfaces with their state and
-/// their virtual MAC. A group whose state cannot be read, or with a line
-/// that is not read, has a state that is not known. The virtual MAC is the
-/// MAC of the `mac-address` line; a group with no such line has a virtual
-/// MAC that is not known.
-fn hsrp(
+/// The words of `show vrrp`.
+const VRRP_RULES: GroupRules = GroupRules {
+    what: "VRRP",
+    command: "show vrrp",
+    active: VRRP_MASTER,
+    not_active: VRRP_NOT_MASTER,
+    no_vmac: "group number outside 1 to 255",
+};
+
+/// The IPv4 HSRP or VRRP groups of the lowered interfaces with their state
+/// and their virtual MAC. A group whose state cannot be read, or with a
+/// line that is not read, has a state that is not known. The virtual MAC of
+/// an HSRP group is the MAC of the `mac-address` line, and a group with no
+/// such line has a virtual MAC that is not known. The virtual MAC of a VRRP
+/// group is `profile::vrrp_vmac`.
+fn fhrp(
     l: &mut L,
     cfg: &Config,
-    st: &state::State,
+    list: &[super::config::FhrpGroup],
+    rows: &Section<Vec<HsrpRow>>,
+    rules: &GroupRules,
     active: &[Port],
     names: &nxos::names::Names,
 ) -> Vec<Group> {
     let mut out = Vec::new();
-    for g in &cfg.hsrp {
+    for g in list {
         let iface = names.resolve(&g.interface);
         if !active.iter().any(|p| p.i.name == iface) {
             if !cfg.interfaces.iter().any(|i| i.name == iface) {
                 l.note(format!(
-                    "HSRP group {} of {}: no such interface in the config",
-                    g.group, g.interface
+                    "{} group {} of {}: no such interface in the config",
+                    rules.what, g.group, g.interface
                 ));
             }
             continue;
         }
         let mut spans = vec![l.span(g.lines)];
         spans.extend(g.addresses.iter().map(|(_, x)| l.span(*x)));
-        let vmac = g.mac.map(|(m, x)| {
-            spans.push(l.span(x));
-            m
-        });
+        let vmac = if rules.what == VRRP_RULES.what {
+            super::profile::vrrp_vmac(g.group)
+        } else {
+            g.mac.map(|(m, x)| {
+                spans.push(l.span(x));
+                m
+            })
+        };
         let state = group_state(
             g.group,
             g.addresses.first().map(|a| a.0),
             &g.unhandled,
             &iface,
-            &st.hsrp,
-            &HSRP_RULES,
+            rows,
+            rules,
             &mut spans,
         );
         let group = Group {
-            what: HSRP_RULES.what,
+            what: rules.what,
             group: g.group,
             addresses: g.addresses.iter().map(|a| a.0).collect(),
             interface: iface,
@@ -920,7 +954,7 @@ fn hsrp(
             vmac,
             spans,
         };
-        group_note(l, &group, &HSRP_RULES);
+        group_note(l, &group, rules);
         out.push(group);
     }
     out
@@ -1403,7 +1437,7 @@ fn line_of(s: &SourceSpan) -> String {
 /// prefix makes each lookup of the VRF unknown, as does a VRF that the
 /// section does not have, with the reason that its route table is not
 /// collected if its config has a dynamic routing protocol. The addresses of the interfaces of the VRF are
-/// local routes, as are the virtual addresses of the active HSRP groups; the
+/// local routes, as are the virtual addresses of the active HSRP and VRRP groups; the
 /// virtual address of a group whose state is not known has no next hop.
 /// Each IPv6 packet is unknown. The next hops go to the function of `hops`.
 pub(crate) fn fib(

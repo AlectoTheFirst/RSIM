@@ -133,6 +133,21 @@ pub const HSRP_ACTIVE: &str = "active";
 /// lower case. Each other word is a state that is not known.
 pub const HSRP_NOT_ACTIVE: &[&str] = &["standby", "speak", "listen", "init"];
 
+/// The VRRP state word of the master in `show vrrp`, in lower case.
+pub const VRRP_MASTER: &str = "master";
+
+/// The VRRP state words of a router that is not the master, in lower case.
+/// Each other word is a state that is not known.
+pub const VRRP_NOT_MASTER: &[&str] = &["backup", "init"];
+
+/// The virtual MAC of the IPv4 VRRP group `vrid`: 00-00-5E-00-01-{VRID}
+/// (RFC 5798, section 7.3). IOS-XR has no command that sets the MAC. A group
+/// number outside 1 to 255 has no virtual MAC.
+pub fn vrrp_vmac(vrid: u32) -> Option<rsim_core::Mac> {
+    let id = u8::try_from(vrid).ok().filter(|v| *v != 0)?;
+    Some(rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x01, id]))
+}
+
 /// The route codes of `show route` of a route that a routing protocol gave.
 /// The codes are case-sensitive. Each code that is not here and not in
 /// [`STATIC_CODES`] is a learned route of another protocol.

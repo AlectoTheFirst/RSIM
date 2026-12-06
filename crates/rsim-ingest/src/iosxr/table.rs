@@ -106,13 +106,45 @@ const HSRP_GROUP: &[(&str, State)] = &[
     ("bfd ..", Irrelevant),
 ];
 
-/// The entries of `router hsrp`. IPv6 groups are known-irrelevant, because
-/// each IPv6 packet is unknown at the route lookup.
-fn push_hsrp(t: &mut Table) {
-    let base = ["router hsrp", "interface *"];
+/// The lines of an IPv4 VRRP group: the addresses, the priority and the
+/// preemption are read. The timers, the authentication, the name, the
+/// tracking and BFD change no forwarding state that `show vrrp` does not
+/// give. `accept-mode` has no entry, so it is unhandled.
+const VRRP_GROUP: &[(&str, State)] = &[
+    ("address *", Handled),
+    ("address * secondary", Handled),
+    ("priority *", Handled),
+    ("preempt ..", Handled),
+    ("timer ..", Irrelevant),
+    ("text-authentication ..", Irrelevant),
+    ("name ..", Irrelevant),
+    ("track ..", Irrelevant),
+    ("bfd ..", Irrelevant),
+];
+
+/// The entries of `router hsrp` and `router vrrp`. IPv6 groups are
+/// known-irrelevant, because each IPv6 packet is unknown at the route
+/// lookup.
+fn push_groups(t: &mut Table) {
+    for (router, word, delay, lines) in [
+        ("router hsrp", "hsrp", "hsrp delay ..", HSRP_GROUP),
+        ("router vrrp", "vrrp", "delay ..", VRRP_GROUP),
+    ] {
+        push_router_groups(t, router, word, delay, lines);
+    }
+}
+
+fn push_router_groups(
+    t: &mut Table,
+    router: &str,
+    word: &str,
+    delay: &str,
+    lines: &[(&str, State)],
+) {
+    let base = [router, "interface *"];
     t.push_levels(&base[..1], Handled, Node);
     t.push_levels(&base, Handled, Node);
-    t.push_levels(&[base[0], base[1], "hsrp delay .."], Irrelevant, Subtree);
+    t.push_levels(&[base[0], base[1], delay], Irrelevant, Subtree);
     t.push_levels(
         &[base[0], base[1], "address-family ipv6 .."],
         Irrelevant,
@@ -120,10 +152,10 @@ fn push_hsrp(t: &mut Table) {
     );
     let af = [base[0], base[1], "address-family ipv4"];
     t.push_levels(&af, Handled, Node);
-    for group in ["hsrp *", "hsrp * version *"] {
-        let g = [af[0], af[1], af[2], group];
+    for group in [format!("{word} *"), format!("{word} * version *")] {
+        let g = [af[0], af[1], af[2], group.as_str()];
         t.push_levels(&g, Handled, Node);
-        for (line, state) in HSRP_GROUP {
+        for (line, state) in lines {
             t.push_levels(&[g[0], g[1], g[2], g[3], line], *state, Subtree);
         }
     }
@@ -150,7 +182,7 @@ const PROCESSES: &[&str] = &[
 /// packet is unknown at the route lookup.
 pub fn table(tables: &RouteTables) -> Table {
     let mut t = Table::new(ENTRIES).with_mask(super::mask);
-    push_hsrp(&mut t);
+    push_groups(&mut t);
     let default = tables.routing(DEFAULT_VRF);
     super::bgp_config::push_entries(&mut t);
     super::bgp::push_entries(&mut t, tables);
