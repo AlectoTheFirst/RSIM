@@ -97,6 +97,10 @@ pub struct RouterInput {
     /// By interface name: the collected bandwidth in kbit/s, or `None` if
     /// the device reports that the speed is not known.
     pub bandwidths: BTreeMap<String, Option<u64>>,
+    /// By VRF and version: the router IDs of the collected neighbours in the
+    /// state FULL or 2WAY. A VRF and version with no entry has no collected
+    /// neighbour table.
+    pub neighbors: BTreeMap<(String, Version), BTreeSet<RouterId>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
 }
@@ -114,6 +118,7 @@ impl RouterInput {
             addresses: BTreeMap::new(),
             link_local: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
+            neighbors: BTreeMap::new(),
         }
     }
 }
@@ -137,6 +142,8 @@ pub struct Built {
     pub databases: BTreeMap<ProcessKey, Database>,
     /// The notes by device.
     pub notes: Vec<(String, Note)>,
+    /// The processes that the check of the collected neighbours leaves out.
+    pub contradicted: BTreeSet<ProcessKey>,
 }
 
 /// The router ID of a process with no configured router ID. The Cisco
@@ -646,6 +653,93 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+    }
+
+    /// The router IDs of the neighbours of each adjacency of the process
+    /// `pi`.
+    fn built_neighbors(&self, pi: usize) -> BTreeSet<(RouterId, usize)> {
+        let mut out = BTreeSet::new();
+        for f in &self.procs[pi].ifs {
+            let refs: Vec<Ref> = match &f.link {
+                Link::Stub => Vec::new(),
+                Link::PointToPoint(r) => vec![*r],
+                Link::Transit { members, .. } => members.clone(),
+            };
+            for r in refs.into_iter().filter(|r| r.0 != pi) {
+                if let Some(rid) = self.procs[r.0].rid {
+                    out.insert((rid, r.0));
+                }
+            }
+        }
+        out
+    }
+
+    /// Leaves out each process with an adjacency that the collected
+    /// neighbours of its router contradict, and the process at the other
+    /// end. A built adjacency with no collected neighbour, and a collected
+    /// neighbour of a process of the twin with no built adjacency, are
+    /// contradictions.
+    fn check_neighbors(&mut self) -> BTreeSet<ProcessKey> {
+        let mut by_rid: BTreeMap<(String, Version, RouterId), Vec<usize>> = BTreeMap::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            if let Some(rid) = p.rid {
+                by_rid
+                    .entry((p.cfg.vrf.clone(), p.version(), rid))
+                    .or_default()
+                    .push(pi);
+            }
+        }
+        let mut hits: Vec<(usize, usize, String)> = Vec::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            let Some(rid) = p.rid else { continue };
+            let vrf = &p.cfg.vrf;
+            let Some(seen) = p.input.neighbors.get(&(vrf.clone(), p.version())) else {
+                continue;
+            };
+            let built = self.built_neighbors(pi);
+            for (peer, q) in &built {
+                if !seen.contains(peer) {
+                    hits.push((
+                        pi,
+                        *q,
+                        format!(
+                            "the twin makes {peer} a neighbour of {rid}, and the collected OSPF neighbours of {rid} do not hold it"
+                        ),
+                    ));
+                }
+            }
+            for peer in seen {
+                if built.iter().any(|(r, _)| r == peer) {
+                    continue;
+                }
+                for q in by_rid
+                    .get(&(vrf.clone(), p.version(), *peer))
+                    .into_iter()
+                    .flatten()
+                {
+                    hits.push((
+                        pi,
+                        *q,
+                        format!(
+                            "the collected OSPF neighbours of {rid} hold {peer}, and the twin makes no adjacency between them"
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        for (pi, q, detail) in hits {
+            for x in [pi, q] {
+                self.procs[x].left_out = true;
+                out.insert(self.procs[x].key.clone());
+                self.note(
+                    x,
+                    "ospf-adjacency-contradicted",
+                    format!("{detail}, and each LSA of the process is left out"),
+                );
+            }
+        }
+        out
     }
 
     /// Adds a gap of AS-external LSAs to the AS of a process.
@@ -2461,6 +2555,7 @@ impl<'a> Builder<'a> {
         let mut built = Built {
             databases: BTreeMap::new(),
             notes: self.global.clone(),
+            contradicted: BTreeSet::new(),
         };
         for (pi, p) in self.procs.iter().enumerate() {
             let mut db = self.assemble(pi, &p.areas(), true);
@@ -2603,6 +2698,7 @@ fn nssa_reachability(
 pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     let mut b = Builder::new(routers);
     b.adjacencies();
+    let contradicted = b.check_neighbors();
     b.scopes();
     b.originate_intra();
     b.originate_externals();
@@ -2610,7 +2706,9 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     b.unknown_stub_gaps();
     b.translate_nssa();
     b.originate_summaries();
-    b.finish()
+    let mut built = b.finish();
+    built.contradicted = contradicted;
+    built
 }
 
 #[cfg(test)]

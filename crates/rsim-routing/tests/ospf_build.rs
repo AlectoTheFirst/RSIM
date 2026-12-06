@@ -1749,3 +1749,54 @@ fn translate_nssa_inspects_all_tied_type7_lsas() {
             && matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&pfx("198.51.100.128/25")))
     }));
 }
+
+/// 2 routers with a point-to-point adjacency in 192.0.2.0/30 when `linked`,
+/// and in 2 subnets otherwise, where r1 has the collected neighbours `seen`.
+fn neighbour_pair(linked: bool, seen: &[&str]) -> Built {
+    let far = if linked {
+        "192.0.2.2/30"
+    } else {
+        "192.0.2.6/30"
+    };
+    let mut r1 = router(
+        Platform::Iosxe,
+        vec![process(
+            Version::V2,
+            Some("203.0.113.1"),
+            vec![p2p("eth0", BACKBONE, "192.0.2.1/30")],
+        )],
+    );
+    r1.neighbors.insert(
+        ("default".to_string(), Version::V2),
+        seen.iter().map(|s| s.parse().unwrap()).collect(),
+    );
+    let r2 = router(
+        Platform::Iosxe,
+        vec![process(
+            Version::V2,
+            Some("203.0.113.2"),
+            vec![p2p("eth0", BACKBONE, far)],
+        )],
+    );
+    twin(vec![("r1", r1), ("r2", r2)])
+}
+
+#[test]
+fn an_adjacency_that_the_collected_neighbours_do_not_hold_leaves_out_both_processes() {
+    let ok = neighbour_pair(true, &["203.0.113.2"]);
+    assert!(ok.contradicted.is_empty());
+    assert!(!db(&ok, "r1", Version::V2).is_empty_lsas());
+    let built = neighbour_pair(true, &[]);
+    assert_eq!(built.contradicted.len(), 2);
+    assert!(db(&built, "r1", Version::V2).is_empty_lsas());
+    assert!(db(&built, "r2", Version::V2).is_empty_lsas());
+    assert!(kinds(&built, "r1").contains(&"ospf-adjacency-contradicted".to_string()));
+}
+
+#[test]
+fn a_collected_neighbour_with_no_adjacency_in_the_twin_leaves_out_both_processes() {
+    assert!(neighbour_pair(false, &[]).contradicted.is_empty());
+    let built = neighbour_pair(false, &["203.0.113.2"]);
+    assert_eq!(built.contradicted.len(), 2);
+    assert!(db(&built, "r2", Version::V2).is_empty_lsas());
+}

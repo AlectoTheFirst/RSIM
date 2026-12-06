@@ -68,6 +68,9 @@ pub struct Estate {
     /// The OSPF interfaces of each version that are up and not passive, by
     /// device and interface.
     pub ospf_active: BTreeSet<(String, String)>,
+    /// The OSPF processes that the check of the collected neighbours leaves
+    /// out, by device, VRF, version and process.
+    pub ospf_contradicted: BTreeSet<rsim_routing::ospf::build::ProcessKey>,
     /// The VLANs of each switch port that is not an edge port, by device and
     /// port. `None` for a port whose VLANs are not known.
     pub bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
@@ -360,6 +363,9 @@ struct ScenarioPlan {
     added: Vec<AddedLink>,
     /// The devices added by `add-device` layers.
     added_devices: BTreeSet<String>,
+    /// The OSPF processes that the check of the collected neighbours leaves
+    /// out in the base.
+    base_contradicted: BTreeSet<rsim_routing::ospf::build::ProcessKey>,
 }
 
 /// The link of a link-add layer.
@@ -998,6 +1004,7 @@ struct BaseParts {
     links: BTreeMap<(String, String), Vec<(String, String)>>,
     ospf_ports: Vec<crate::session_check::OspfPort>,
     ospf_active: BTreeSet<(String, String)>,
+    ospf_contradicted: BTreeSet<rsim_routing::ospf::build::ProcessKey>,
     bridge_ports: BTreeMap<(String, String), Option<BTreeSet<u16>>>,
     channels: BTreeMap<(String, String), String>,
     endpoints: BTreeMap<String, Vec<crate::links::Placed>>,
@@ -1021,6 +1028,7 @@ impl BaseParts {
             links: e.links,
             ospf_ports: e.ospf_ports,
             ospf_active: e.ospf_active,
+            ospf_contradicted: e.ospf_contradicted,
             bridge_ports: e.bridge_ports,
             channels: e.channels,
             endpoints: e.endpoints,
@@ -1452,6 +1460,7 @@ fn assemble_layers(
         base_unifi_behind: parts.unifi_behind.clone(),
         base_pve_segments: parts.pve_segments.clone(),
         base_pve_seen: parts.pve_seen.clone(),
+        base_contradicted: parts.ospf_contradicted.clone(),
         added,
         added_devices,
         ..ScenarioPlan::default()
@@ -2199,6 +2208,7 @@ fn assemble_pass(
         links: BTreeMap::new(),
         ospf_ports: Vec::new(),
         ospf_active: BTreeSet::new(),
+        ospf_contradicted: BTreeSet::new(),
         bridge_ports: BTreeMap::new(),
         channels: BTreeMap::new(),
         endpoints: BTreeMap::new(),
@@ -2785,7 +2795,49 @@ fn assemble_pass(
     }
     collected_ospf.extend(ios_ospf.iter().map(|(d, o)| (d.clone(), o.clone())));
     let ios_names: Vec<String> = xr.keys().chain(xe.keys()).cloned().collect();
+    match &plan {
+        Plan::Snapshot | Plan::Base => {
+            for (device, o) in &collected_ospf {
+                let Some(input) = ospf_in.get_mut(device) else {
+                    continue;
+                };
+                for d in &o.databases {
+                    if o.outcomes.get(&d.version).map(|x| x.outcome)
+                        != Some(crate::bgp::Outcome::Complete)
+                    {
+                        continue;
+                    }
+                    input
+                        .neighbors
+                        .entry((d.vrf.clone(), d.version))
+                        .or_default()
+                        .extend(
+                            d.neighbors
+                                .iter()
+                                .filter(|n| neighbour_up(n.state.as_deref()))
+                                .map(|n| n.router_id),
+                        );
+                }
+            }
+        }
+        Plan::Scenario(sc) => {
+            for (device, vrf, version, process) in &sc.base_contradicted {
+                let Some(input) = ospf_in.get_mut(device) else {
+                    continue;
+                };
+                for p in &mut input.config.processes {
+                    if &p.vrf == vrf && p.version == *version && &p.process == process {
+                        p.unhandled.push((
+                            "the collected OSPF neighbours of the base contradict an adjacency of the process".to_string(),
+                            SourceSpan::line(format!("{device}/ospf"), 1),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let built = rsim_routing::ospf::build::build(&ospf_in);
+    e.ospf_contradicted = built.contradicted;
     let mut ospf_notes = built.notes;
     place_ospf(
         built.databases,
@@ -5011,6 +5063,22 @@ fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix, O
 
 /// The `(vrf, version)` pairs whose collected route table has a selected
 /// default route that is not from OSPF.
+/// True for a collected OSPF neighbour state FULL or 2WAY, in each form of
+/// the vendors, such as `FULL/DR`, `2-Way/DROther` and `2WAY/DROTHER`, and
+/// for a neighbour with no state.
+fn neighbour_up(state: Option<&str>) -> bool {
+    let Some(s) = state else { return true };
+    let word: String = s
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(word.as_str(), "full" | "2way")
+}
+
 /// The bandwidth in kbit/s of each VyOS interface of the collected link
 /// speeds, `None` for a speed that is not known.
 fn vyos_bandwidths(col: &Collected) -> BTreeMap<String, Option<u64>> {
