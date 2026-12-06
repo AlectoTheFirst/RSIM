@@ -6,8 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::Platform;
 use rsim_routing::ospf::build::{
-    Address, Built, RouterInput, build, default_originate_metric, default_router_id,
-    redistribute_metric,
+    Address, Built, RouterInput, build, default_router_id, redistribute_metric,
 };
 use rsim_routing::ospf::config::{
     Area, DefaultOriginate, NetworkType, OspfInterface, Process, Redistribute, RouterConfig, Source,
@@ -422,18 +421,18 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
         );
     }
     for (platform, plain, always) in [
-        (Platform::Iosxe, None, None),
+        (Platform::Iosxe, Some(1), Some(1)),
         (Platform::Iosxr, Some(1), Some(1)),
         (Platform::FrrTraditional, Some(10), Some(1)),
         (Platform::Nxos, None, None),
     ] {
         assert_eq!(
-            default_originate_metric(platform, false),
+            OspfProfile::of(platform).default_originate_metric(false),
             plain,
             "{platform:?}"
         );
         assert_eq!(
-            default_originate_metric(platform, true),
+            OspfProfile::of(platform).default_originate_metric(true),
             always,
             "{platform:?}"
         );
@@ -978,7 +977,9 @@ fn default_information_originate_needs_always_or_a_default_route() {
     assert_eq!(make(false, true), expected);
     assert_eq!(make(true, false), expected);
 
+    // NX-OS has no source of the metric.
     let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+    r.platform = Platform::Nxos;
     r.config.processes[0].default_originate = Some(DefaultOriginate {
         always: true,
         metric: None,

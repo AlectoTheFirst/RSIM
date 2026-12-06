@@ -212,25 +212,6 @@ pub fn default_router_id(platform: Platform, addresses: &[Address]) -> Option<Ro
     }
 }
 
-/// The cost of a loopback. FRR: the configured cost, else 0
-/// (`ospfd/ospf_interface.c` `ospf_if_get_output_cost` and
-/// `ospf6d/ospf6_interface.c` `ospf6_interface_get_cost`). The Cisco
-/// platforms: the configured cost, else the collected cost, else 1 for
-/// OSPFv2 and 0 for OSPFv3. No Cisco document gives the cost of a loopback,
-/// and the values 1 and 0 are not confirmed.
-pub fn loopback_cost(
-    platform: Platform,
-    version: Version,
-    configured: Option<u32>,
-    collected: Option<u32>,
-) -> u32 {
-    match (platform, version) {
-        (Platform::FrrTraditional | Platform::FrrDatacenter, _) => configured.unwrap_or(0),
-        (_, Version::V2) => configured.or(collected).unwrap_or(1),
-        (_, Version::V3) => configured.or(collected).unwrap_or(0),
-    }
-}
-
 /// The metric of a redistributed route with no metric in the statement, or
 /// `None` when it is not known.
 ///
@@ -246,23 +227,6 @@ pub fn redistribute_metric(platform: Platform, source: &Source) -> Option<u32> {
         (Platform::Iosxe | Platform::Iosxr, _) => Some(20),
         (Platform::FrrTraditional | Platform::FrrDatacenter, _) => Some(20),
         (Platform::Nxos, _) => None,
-    }
-}
-
-/// The metric of the default route of `default-information originate` with
-/// no metric in the statement, or `None` when it is not known.
-///
-/// - IOS-XR: 1 (ASR 9000 routing command reference, `default-information
-///   originate (OSPF)`).
-/// - FRR: 1 with `always`, else 10 (`ospfd/ospf_lsa.h`
-///   `DEFAULT_DEFAULT_ALWAYS_METRIC` and `DEFAULT_DEFAULT_ORIGINATE_METRIC`).
-/// - IOS-XE: the command reference gives 10. No router confirms it.
-/// - NX-OS: no document states it.
-pub fn default_originate_metric(platform: Platform, always: bool) -> Option<u32> {
-    match platform {
-        Platform::Iosxr => Some(1),
-        Platform::FrrTraditional | Platform::FrrDatacenter => Some(if always { 1 } else { 10 }),
-        Platform::Iosxe | Platform::Nxos => None,
     }
 }
 
@@ -942,7 +906,7 @@ impl<'a> Builder<'a> {
                 });
             let cost = if loopback || f.loopback {
                 let collected = collected.and_then(|c| c.costs.get(&f.name)).copied();
-                loopback_cost(input.platform, version, f.cost, collected)
+                OspfProfile::of(input.platform).loopback_cost(version, f.cost, collected)
             } else if let Some(c) = f.cost {
                 c
             } else if let Some(bw) = bandwidth {
@@ -1687,7 +1651,7 @@ impl<'a> Builder<'a> {
             } else if d.always || p.input.default_route.contains(&(vrf.clone(), version)) {
                 match d
                     .metric
-                    .or_else(|| default_originate_metric(platform, d.always))
+                    .or_else(|| OspfProfile::of(platform).default_originate_metric(d.always))
                 {
                     Some(metric) => {
                         out.insert(
