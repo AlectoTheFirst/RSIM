@@ -34,8 +34,9 @@
 //!   address of the session for a local path, a path with no next hop, and
 //!   with `next-hop-self` or `next-hop-self all`.
 //! - To an iBGP peer, the next hop becomes the local address of the session
-//!   for a local path, a path with no next hop, with `next-hop-self all`, and
-//!   with `next-hop-self` for a path that is not reflected.
+//!   for a local path, a path with no next hop, a path that is leaked from
+//!   another VRF, with `next-hop-self all`, and with `next-hop-self` for a
+//!   path that is not reflected.
 //! - A next hop that a set action of the export policy sets is kept.
 //! - Without `send_community` the standard and the large communities are
 //!   removed. Without `send_community_extended` the extended communities
