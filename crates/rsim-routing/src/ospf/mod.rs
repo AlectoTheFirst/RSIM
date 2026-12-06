@@ -536,11 +536,13 @@ impl OspfProfile {
     /// default is 4 for most IP routing protocols", IP Routing
     /// Configuration Guide, Catalyst 9500, 17.10) and 16 for OSPFv3
     /// (Catalyst 9400, 17.13). NX-OS: 8 (Nexus 9000 Unicast Routing
-    /// Configuration Guide 10.5). IOS-XR: 8, the lowest default of the
-    /// platforms (ASR 9000 7.10: 8, NCS 5500 and CRS: 32, NCS 6000 7.2 and
-    /// the newer ASR 9000 releases: 64). A route with more than 8 equal-cost
-    /// paths on IOS-XR with no `maximum-paths` line has the assumption of a
-    /// selection. FRR:
+    /// Configuration Guide 10.5). IOS-XR: 8, a lower bound. The default
+    /// depends on the platform in the IOS-XR command references: 8 on the
+    /// early ASR 9000 releases, 16 on XR 12000, 32 on CRS-1, NCS 5500, NCS
+    /// 540, NCS 560 and for OSPFv3 on ASR 9000, and a platform-dependent
+    /// value up to 64 for OSPFv2 on the current ASR 9000 releases. A route
+    /// with more than 8 equal-cost paths on IOS-XR with no `maximum-paths`
+    /// line has alternatives of the kind `AlternativeKind::Candidate`. FRR:
     /// 16, the build default of `--enable-multipath` (FRR documentation
     /// "Installation").
     pub fn max_paths(&self, version: Version) -> u32 {
