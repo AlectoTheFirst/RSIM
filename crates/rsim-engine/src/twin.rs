@@ -526,19 +526,28 @@ fn ingress_table(
             (!nets.is_empty()).then_some((p, nets))
         })
         .collect();
+    // The index of each edge network in `net_entries`. The supernets of a
+    // network merge in that order.
+    let index: BTreeMap<Prefix, usize> = net_entries
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| (*p, i))
+        .collect();
     for (p, _) in &net_entries {
         let mut merged = t.get(p).cloned().unwrap_or_default();
         let mut changed = false;
-        for (anc, anc_nets) in &net_entries {
-            if anc.len() < p.len() && anc.contains(p.addr()) {
-                for c in anc_nets {
-                    if !merged
-                        .iter()
-                        .any(|m| !m.record && m.device == c.device && m.interface == c.interface)
-                    {
-                        merged.push(c.clone());
-                        changed = true;
-                    }
+        let mut supernets: Vec<usize> = (0..p.len())
+            .filter_map(|len| index.get(&Prefix::new(p.addr(), len)).copied())
+            .collect();
+        supernets.sort_unstable();
+        for i in supernets {
+            for c in &net_entries[i].1 {
+                if !merged
+                    .iter()
+                    .any(|m| !m.record && m.device == c.device && m.interface == c.interface)
+                {
+                    merged.push(c.clone());
+                    changed = true;
                 }
             }
         }

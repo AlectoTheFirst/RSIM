@@ -603,11 +603,20 @@ pub fn lower_with(
     }
     for (port, list) in &claims {
         let name = &by_uuid[port].name;
+        // The plans of each tag of the port, with `None` for each frame.
+        let mut plans_of: BTreeMap<Option<Tags>, BTreeSet<usize>> = BTreeMap::new();
         for (k, i) in list {
-            let others = list
-                .iter()
-                .filter(|(k2, j)| j != i && (k.is_none() || k2.is_none() || k2 == k));
-            if others.count() == 0 {
+            plans_of.entry(*k).or_default().insert(*i);
+        }
+        let other_than = |set: Option<&BTreeSet<usize>>, i: usize| {
+            set.is_some_and(|s| s.iter().any(|j| *j != i))
+        };
+        for (k, i) in list {
+            let others = match k {
+                None => plans_of.values().any(|s| other_than(Some(s), *i)),
+                Some(_) => other_than(plans_of.get(k), *i) || other_than(plans_of.get(&None), *i),
+            };
+            if !others {
                 continue;
             }
             let what = match k {
