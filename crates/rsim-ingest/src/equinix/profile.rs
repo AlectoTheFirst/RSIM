@@ -31,3 +31,18 @@ pub fn profile() -> VendorProfile {
         source: vec![SourceSpan::line("hst/reasoner/_constants.py", 1)],
     }
 }
+
+/// The link protocols of an end that the lowering reads on a Fabric port of
+/// each encapsulation. No source names the permitted pairs, so an end with
+/// another pair is `Unknown`.
+pub const LINK_PROTOCOLS: &[(&str, &[&str])] = &[
+    ("DOT1Q", &["DOT1Q"]),
+    ("QINQ", &["QINQ"]),
+    ("UNTAGGED", &["UNTAGGED", "NULL"]),
+];
+
+/// The TPID of a `DOT1Q` port with no `tagProtocolId`: 0x8100, the TPID of
+/// 802.1Q in the Equinix Community answer on the TPIDs of Fabric ports. A
+/// `QINQ` port with no `tagProtocolId` has no source for its TPID and is not
+/// lowered.
+pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;

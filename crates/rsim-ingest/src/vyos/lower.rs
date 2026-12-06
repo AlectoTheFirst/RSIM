@@ -847,6 +847,7 @@ pub fn lower_in(
             )
         });
         l.add(Layer3HandOff {
+            tags: rsim_functions::TagRules::not_known(None),
             meta,
             macs: BTreeSet::from([m]),
             unknown_mac_reason,

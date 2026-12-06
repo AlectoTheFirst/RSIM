@@ -1417,6 +1417,7 @@ mod tests {
             r1_tagged.insert(20, FunctionId::new("r1/out/wan0"));
         }
         b.add(Layer3HandOff {
+            tags: rsim_functions::TagRules::not_known(None),
             meta: meta("r1/handoff/eth0", "r1"),
             macs: BTreeSet::from([r1_mac]),
             untagged: None,
@@ -1435,6 +1436,7 @@ mod tests {
 
         // Bystander router r2 with a different MAC: drops with wrong-MAC.
         b.add(Layer3HandOff {
+            tags: rsim_functions::TagRules::not_known(None),
             meta: meta("r2/handoff/eth0", "r2"),
             macs: BTreeSet::from([r2_mac]),
             untagged: None,
@@ -1444,6 +1446,7 @@ mod tests {
 
         // Bystander hypervisor hv1 without VLAN 20 on its trunk port.
         b.add(PortIngress {
+            tags: rsim_functions::TagRules::not_known(None),
             meta: meta("hv1/nic0/in", "hv1"),
             port: PortId::new("nic0"),
             native: Some(other_bd),
@@ -1478,6 +1481,7 @@ mod tests {
             let pid = PortId::new(p_name);
             let out_id = FunctionId::new(format!("sw1/{p_name}/out"));
             b.add(PortIngress {
+                tags: rsim_functions::TagRules::not_known(None),
                 meta: meta(&format!("sw1/{p_name}/in"), "sw1"),
                 port: pid.clone(),
                 native: None,
@@ -1551,6 +1555,7 @@ mod tests {
             let up = PortId::new("port/1");
             let wlan = PortId::new("wlan/corp");
             b.add(PortIngress {
+                tags: rsim_functions::TagRules::not_known(None),
                 meta: meta(&format!("{ap}/port/1/in"), ap),
                 port: up.clone(),
                 native: None,

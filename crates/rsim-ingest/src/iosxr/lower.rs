@@ -1054,6 +1054,7 @@ pub(crate) fn handoffs(
             )
         });
         l.add(Layer3HandOff {
+            tags: rsim_functions::TagRules::not_known(None),
             meta,
             macs,
             unknown_mac_reason,
