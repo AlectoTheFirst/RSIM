@@ -50,6 +50,32 @@ pub struct Decapsulated {
     pub plain: PacketSet,
 }
 
+/// One VLAN tag: the VLAN and the TPID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VlanTag {
+    pub vlan: u16,
+    pub tpid: u16,
+}
+
+impl VlanTag {
+    /// A tag with the TPID of IEEE 802.1Q.
+    pub fn dot1q(vlan: u16) -> Self {
+        VlanTag {
+            vlan,
+            tpid: bits::TPID_8021Q,
+        }
+    }
+
+    /// The tag as text: the VLAN, and the TPID when it is not `0x8100`.
+    pub fn text(&self) -> String {
+        if self.tpid == bits::TPID_8021Q {
+            format!("VLAN {}", self.vlan)
+        } else {
+            format!("VLAN {} TPID {:#06x}", self.vlan, self.tpid)
+        }
+    }
+}
+
 /// The result of a push of a VLAN tag: the frames with the new tag, and the
 /// frames that had 2 tags already.
 #[derive(Clone, Debug)]
@@ -1218,10 +1244,10 @@ impl PacketSet {
 
     /// Sets the outer VLAN tag of the current header. `None` removes both
     /// tags: the VLAN, the layer 2 priority, the TPID and the inner tag
-    /// become absent. `Some(v)` sets the VLAN to `v` and the TPID to
-    /// `0x8100` on each frame and keeps the inner tag; a frame that had no
-    /// tag gets an unknown layer 2 priority.
-    pub fn set_vlan(&self, tag: Option<u16>) -> PacketSet {
+    /// become absent. `Some(t)` sets the VLAN and the TPID of `t` on each
+    /// frame and keeps the inner tag. A frame that had no tag gets an unknown
+    /// layer 2 priority.
+    pub fn set_vlan(&self, tag: Option<VlanTag>) -> PacketSet {
         self.op(&[], |ops| match tag {
             None => {
                 if ops
@@ -1236,7 +1262,7 @@ impl PacketSet {
                 }
                 Ok(s)
             }
-            Some(v) => {
+            Some(t) => {
                 // The VLAN and the priority share one presence bit, so the
                 // set is split by the presence before the VLAN changes.
                 let p = bits::VLAN.presence.expect("the VLAN has a presence bit");
@@ -1244,8 +1270,8 @@ impl PacketSet {
                 let pv = b.var(p, Bank::Current)?;
                 let had = ops.dd.and(self.edge, pv)?;
                 let none = ops.dd.diff(self.edge, pv)?;
-                let tag = FieldValue::Known(u128::from(v));
-                let tpid = FieldValue::Known(u128::from(bits::TPID_8021Q));
+                let tag = FieldValue::Known(u128::from(t.vlan));
+                let tpid = FieldValue::Known(u128::from(t.tpid));
                 let had = force_field(ops, had, bits::VLAN, tag)?;
                 let had = force_field(ops, had, bits::VLAN_TPID, tpid)?;
                 let none = force_field(ops, none, bits::VLAN, tag)?;

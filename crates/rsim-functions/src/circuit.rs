@@ -2,7 +2,7 @@
 //! VLAN tag. A circuit end has one tag, 2 tags, or an outer tag over the
 //! inner tag of the frame.
 
-use rsim_core::bits::TPID_8021Q;
+pub use rsim_core::VlanTag;
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, FlowState, FunctionId,
     FunctionKind, Match, NetFunction, PacketSet, PortCond, PortId, ReasonCode, RulePredicate,
@@ -10,32 +10,6 @@ use rsim_core::{
 };
 
 use crate::common::{Meta, push_nonempty};
-
-/// One VLAN tag: the VLAN and the TPID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct VlanTag {
-    pub vlan: u16,
-    pub tpid: u16,
-}
-
-impl VlanTag {
-    /// A tag with the TPID of IEEE 802.1Q.
-    pub fn dot1q(vlan: u16) -> Self {
-        VlanTag {
-            vlan,
-            tpid: TPID_8021Q,
-        }
-    }
-
-    /// The tag as text: the VLAN, and the TPID when it is not `0x8100`.
-    pub fn text(&self) -> String {
-        if self.tpid == TPID_8021Q {
-            format!("VLAN {}", self.vlan)
-        } else {
-            format!("VLAN {} TPID {:#06x}", self.vlan, self.tpid)
-        }
-    }
-}
 
 /// The tags of a frame at one end of a circuit: one tag, an outer tag and
 /// an inner tag, or an outer tag over the inner tag of the frame.
