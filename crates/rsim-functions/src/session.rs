@@ -62,7 +62,7 @@ impl NetFunction for SessionLookup {
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::Device]
+        vec![ContextAttr::Device, ContextAttr::Vrf]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Session]
@@ -219,7 +219,7 @@ impl NetFunction for SessionCommit {
     meta_methods!(FunctionKind::FirewallSession);
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::Session]
+        vec![ContextAttr::Session, ContextAttr::Vrf]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::Session]
