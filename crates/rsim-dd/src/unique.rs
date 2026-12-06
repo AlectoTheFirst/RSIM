@@ -4,7 +4,7 @@
 //! at most 1 entry for each 2 slots, so a new node takes 1 probe in the
 //! common case.
 
-use crate::dd::Node;
+use crate::dd::{FREE_LEVEL, Node};
 
 /// The hash of a node. The slot of a node comes from the high bits.
 #[inline]
@@ -117,11 +117,14 @@ impl Unique {
     }
 
     /// Builds the table of `nodes`, whose first index is `first`, with room
-    /// for `extra` more entries.
+    /// for `extra` more entries. A free slot of a sweep is not an entry.
     pub(crate) fn build(nodes: &[Node], first: u32, extra: usize) -> Unique {
-        let mut u = Unique::with_room(nodes.len() + extra);
+        let live = nodes.iter().filter(|n| n.level != FREE_LEVEL).count();
+        let mut u = Unique::with_room(live + extra);
         for (i, n) in nodes.iter().enumerate() {
-            u.insert_new(n, first + i as u32);
+            if n.level != FREE_LEVEL {
+                u.insert_new(n, first + i as u32);
+            }
         }
         u
     }

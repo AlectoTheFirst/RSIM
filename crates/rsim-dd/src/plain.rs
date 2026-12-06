@@ -147,6 +147,29 @@ impl Shadow {
         r
     }
 
+    /// Forgets the plain node of each arena edge.
+    pub(crate) fn forget_translations(&mut self) {
+        self.translated = Map::default();
+    }
+
+    /// The plain node of each edge.
+    pub(crate) fn translate_all(dd: &mut Dd, es: &[Edge]) -> Vec<u32> {
+        es.iter().map(|&e| Shadow::translate(dd, e)).collect()
+    }
+
+    /// Forgets the plain node of each arena edge, then checks that each root
+    /// of a sweep gives the plain node that it gave before the sweep.
+    pub(crate) fn check_sweep(dd: &mut Dd, roots: &[Edge], before: &[u32]) -> Result<(), DdError> {
+        dd.shadow_mut().forget_translations();
+        if Shadow::translate_all(dd, roots) == before {
+            Ok(())
+        } else {
+            Err(DdError::InvariantBroken(
+                "a root gives a different set after the sweep".to_string(),
+            ))
+        }
+    }
+
     /// The levels of a cube.
     fn cube_levels(dd: &Dd, mut c: Edge) -> Vec<u32> {
         let mut out = Vec::new();

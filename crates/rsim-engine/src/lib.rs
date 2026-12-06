@@ -10,7 +10,7 @@ pub use answer::{
     ReplyResult, Run, RunBody, Summary,
 };
 pub use exec::{
-    ExecError, ExecOptions, Executor, Query, check_contract, check_partition, check_shape,
+    ExecError, ExecOptions, Executor, Query, Sweep, check_contract, check_partition, check_shape,
     check_structure,
 };
 pub use twin::{

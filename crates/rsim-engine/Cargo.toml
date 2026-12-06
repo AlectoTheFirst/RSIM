@@ -11,6 +11,12 @@ repository.workspace = true
 # Check the partition rule and the QoS rule of the function contract at each
 # step also in release builds.
 contract-check = []
+# Sweep the arena of each walk at each step with no reuse of a swept slot,
+# so a set that the roots of the sweep miss is a fault of the query.
+sweep-check = []
+# Sweep the arena of each walk at each step with the reuse of the swept
+# slots.
+sweep-each-step = []
 
 [dependencies]
 rsim-core.workspace = true
