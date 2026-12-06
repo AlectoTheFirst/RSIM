@@ -369,6 +369,7 @@ pub fn lower(
             continue;
         }
         let mut p = port(i);
+        p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
         if admin.is_none() {
             p.unhandled.push("admin state not known".into());
         }
@@ -573,7 +574,7 @@ fn other_vlans(taken: &BTreeSet<u16>) -> Vec<(u16, u16)> {
 pub(crate) fn inputs(l: &mut L, active: &[Port], default_vrf: Option<VrfId>, next: &str) {
     for p in active {
         let i = &p.i;
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty();
+        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {

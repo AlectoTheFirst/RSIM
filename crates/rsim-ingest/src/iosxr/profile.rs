@@ -1,5 +1,6 @@
 //! The vendor behaviour profile of IOS-XR.
 
+use crate::gate::{Entry, Scope};
 use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
@@ -261,3 +262,49 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
     bundled: "Active",
     known: &["Active", "Standby", "Configured", "Detached", "Negotiating"],
 };
+
+/// The scope of each unhandled top-level stanza and VRF stanza
+/// ([`crate::gate`]). A top-level stanza with no entry gives `Unknown` for
+/// each packet of the router, and a stanza below `vrf` with no entry for
+/// each packet of its VRF. The entries with the scope `None`:
+///
+/// - The routing processes, the route maps and the lists of the routing
+///   policies, and the routing lines of a VRF stanza: the classification
+///   table marks them unhandled only in a VRF with no collected route rows,
+///   and the route lookup of such a VRF gives `Unknown` with the reason
+///   `vrf route table not collected`.
+/// - `interface * l2transport` and `router vrrp`: their readers give
+///   `Unknown` for the frames of the sub-interface and for the VRRP
+///   interfaces.
+/// - `bfd`: it changes the detection of a failed neighbour. The collected
+///   route table gives its result, and the filter check of a scenario
+///   reads the use of BFD.
+/// - `mpls ldp`: LDP binds labels to the prefixes of the IGP routes (Cisco
+///   IOS XR MPLS Configuration Guide, "Implementing MPLS Label
+///   Distribution Protocol"). An IPv4 packet takes the next hop of the
+///   collected route table, and a path through a label switched path in
+///   another VRF gives `Unknown` in the route lookup.
+/// - `ftp client`: the FTP client of the router sends no transit packet.
+pub const GATE: &[Entry] = &[
+    ("bfd ..", Scope::None),
+    ("mpls ldp ..", Scope::None),
+    ("ftp client ..", Scope::None),
+    ("router bgp ..", Scope::None),
+    ("router ospf ..", Scope::None),
+    ("router isis ..", Scope::None),
+    ("router eigrp ..", Scope::None),
+    ("router rip ..", Scope::None),
+    ("router static ..", Scope::None),
+    ("router vrrp ..", Scope::None),
+    ("route-policy ..", Scope::None),
+    ("end-policy", Scope::None),
+    ("prefix-set ..", Scope::None),
+    ("community-set ..", Scope::None),
+    ("as-path-set ..", Scope::None),
+    ("extcommunity-set ..", Scope::None),
+    ("rpl ..", Scope::None),
+    ("end-set", Scope::None),
+    ("vrf */address-family ..", Scope::None),
+    ("vrf */rd ..", Scope::None),
+    ("interface * l2transport", Scope::None),
+];

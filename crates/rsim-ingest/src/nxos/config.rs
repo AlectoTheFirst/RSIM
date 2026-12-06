@@ -86,6 +86,9 @@ pub struct Interface {
     pub description: Option<(String, Lines)>,
     /// The masked lines of the unhandled options of the interface.
     pub unhandled: Vec<String>,
+    /// The unhandled top-level and VRF stanzas whose scope holds the
+    /// interface.
+    pub gates: Vec<crate::gate::Gate>,
     pub lines: Lines,
 }
 
@@ -408,6 +411,9 @@ pub struct Config {
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
+    /// The unhandled top-level and VRF stanzas with a scope
+    /// ([`crate::gate::find`]).
+    pub gates: Vec<crate::gate::Gate>,
     /// The first line of each stanza that a handler read.
     pub read: BTreeSet<u32>,
 }
@@ -659,6 +665,12 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     );
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
+    cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
+        k.strip_prefix("vrf context ")
+    });
+    for i in &mut cfg.interfaces {
+        i.gates = crate::gate::of(&cfg.gates, i, super::lower::DEFAULT_VRF);
+    }
     cfg
 }
 

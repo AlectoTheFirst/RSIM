@@ -275,7 +275,7 @@ pub fn lower(
 
     // Ingress and the input ACLs.
     for i in &active {
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty();
+        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -1064,10 +1064,13 @@ impl L<'_> {
         }
     }
 
-    /// The ACL function of an interface in one direction. The unhandled
-    /// options of the interface come first, so the function gives `Unknown`
-    /// for each packet. With no bound ACL, the function permits the other
-    /// packets. An IPv4 ACL does not filter IPv6 packets.
+    /// The ACL function of an interface in one direction. In the `in`
+    /// direction, the gates of the interface come first, each with the span
+    /// of its stanza: an IPv6 gate gives `Unknown` for each IPv6 packet, and
+    /// each other gate for each packet. The unhandled options of the
+    /// interface come next, so the function gives `Unknown` for each packet.
+    /// With no bound ACL, the function permits the other packets. An IPv4
+    /// ACL does not filter IPv6 packets.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
@@ -1076,6 +1079,17 @@ impl L<'_> {
         next: &str,
     ) -> AclMatch {
         let mut rules = Vec::new();
+        if dir == "in" {
+            for g in &i.gates {
+                let span = self.span(g.lines);
+                rules.push(match g.scope {
+                    crate::gate::Scope::Ipv6Only => {
+                        FRule::unhandled_within(g.reason(), RulePredicate::exact(ipv6()), span)
+                    }
+                    _ => FRule::unhandled(g.reason(), span),
+                });
+            }
+        }
         if !i.unhandled.is_empty() {
             let msg = format!(
                 "{}: options not lowered: {}",

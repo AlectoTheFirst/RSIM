@@ -20,7 +20,7 @@ The words after the match of an IP ACL entry follow `ACE_WORDS` of the vendor pr
 
 An interface `service-policy` line is handled only as `service-policy input`, `output` and `type qos`, and `type queuing` is known-irrelevant. Each other form, for example `type pbr` and `type epbr`, is an unhandled line of the interface, which makes the packets in and out of it unknown.
 
-`nxos/profile.rs` holds the vendor profile and the port defaults. A table can have a mask, and the coverage report and `coverage::unread` print each key through it. The tests use the synthetic running config and JSON sections in `crates/rsim-ingest/tests/fixtures/nxos/`; the config has fake secrets.
+`nxos/profile.rs` holds the vendor profile, the port defaults and `GATE`, the scope of each unhandled top-level stanza and each unhandled stanza below `vrf context` (`crate::gate`): `Vlan` for `vlan configuration`, `None` for `ip ospf`, `bfd`, `vlan access-map`, the readers of NAT and the VLANs and the routing lines of the route tables, `Device` for each other top-level stanza and `Vrf` for each other stanza of a VRF. A `banner` line is known-irrelevant. A table can have a mask, and the coverage report and `coverage::unread` print each key through it. The tests use the synthetic running config and JSON sections in `crates/rsim-ingest/tests/fixtures/nxos/`; the config has fake secrets.
 
 ## Commands
 

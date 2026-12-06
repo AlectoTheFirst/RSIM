@@ -1951,3 +1951,107 @@ fn the_bandwidth_of_an_interface_is_the_key_eth_bw_in_kbit() {
         ]
     );
 }
+
+/// The lines of the spans of the step of `function` in the config.
+fn config_lines(a: &Answer, function: &str) -> Vec<(u32, u32)> {
+    a.branches()
+        .iter()
+        .flat_map(|b| b.steps.iter())
+        .filter(|s| s.function.to_string() == function)
+        .flat_map(|s| s.provenance.iter())
+        .filter(|s| s.file.starts_with("leaf1/config"))
+        .map(|s| (s.first_line, s.last_line))
+        .collect()
+}
+
+/// The number of the line `text` of a config, from 1.
+fn line_of(config: &str, text: &str) -> u32 {
+    u32::try_from(config.lines().position(|l| l == text).unwrap() + 1).unwrap()
+}
+
+#[test]
+fn an_unhandled_line_of_a_vrf_context_makes_only_the_packets_of_its_vrf_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "vrf context RED\n",
+        "vrf context RED\n  ip multicast multipath none\n",
+        1,
+    );
+    let line = line_of(&config, "  ip multicast multipath none");
+    let t = estate_of(config.as_bytes(), collected())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let base = twin();
+    let reason = "vrf context RED/ip multicast multipath none not lowered";
+    let red = |t: &Twin| run(t, "Vlan20", "192.0.2.70", "198.51.100.2", PROTO_TCP, 443);
+    let (verdict, steps) = only(&red(&t));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, reason), "{steps:#?}");
+    assert!(config_lines(&red(&t), "leaf1/acl-in/Vlan20").contains(&(line, line)));
+    assert!(show(&red(&base)).iter().all(|(_, s)| !has(s, reason)));
+    // The default VRF keeps its answers.
+    let default = |t: &Twin| {
+        show(&run(
+            t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    assert_eq!(default(&t), default(&base));
+}
+
+#[test]
+fn an_unhandled_global_line_makes_each_packet_of_the_switch_unknown() {
+    let text = "ip load-sharing address source-destination";
+    let config = format!("{}{text}\n", String::from_utf8(CONFIG.to_vec()).unwrap());
+    let line = line_of(&config, text);
+    let e = estate_of(config.as_bytes(), collected());
+    let notes = &e.notes["leaf1"];
+    // A switch port.
+    assert!(
+        has(notes, &format!("Ethernet1/6: {text} not lowered")),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    // A routed interface.
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.10", PROTO_TCP, 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, &format!("{text} not lowered")), "{steps:#?}");
+    assert!(config_lines(&a, "leaf1/acl-in/Vlan30").contains(&(line, line)));
+}
+
+#[test]
+fn a_vlan_configuration_stanza_makes_only_its_vlans_unknown() {
+    let config = format!(
+        "{}vlan configuration 10\n  ip igmp snooping fast-leave\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let line = line_of(&config, "vlan configuration 10");
+    let e = estate_of(config.as_bytes(), collected());
+    let notes = &e.notes["leaf1"];
+    let reason = "vlan configuration 10 not lowered";
+    assert!(has(notes, &format!("Ethernet1/6: {reason}")), "{notes:#?}");
+    let t = e.builder.build().expect("the twin builds");
+    // The SVI of VLAN 10.
+    let a = run(&t, "Vlan10", "192.0.2.10", "192.0.2.130", PROTO_TCP, 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, reason), "{steps:#?}");
+    assert!(config_lines(&a, "leaf1/acl-in/Vlan10").contains(&(line, line + 1)));
+    // The SVI of VLAN 30.
+    let other = |t: &Twin| {
+        show(&run(
+            t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    assert_eq!(other(&t), other(&twin()));
+}

@@ -810,3 +810,60 @@ fn an_unreadable_acl_entry_is_unknown_before_a_wider_permit() {
     assert!(has(&steps, "acl-in/GigabitEthernet0/0/0/3"));
     assert!(!has(&steps, "pe1/route"));
 }
+
+#[test]
+fn an_unhandled_line_of_a_vrf_makes_only_the_packets_of_its_vrf_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "vrf RED\n description tenant red\n",
+        "vrf RED\n description tenant red\n fallback-vrf default\n",
+        1,
+    );
+    let line = u32::try_from(
+        config
+            .lines()
+            .position(|l| l == " fallback-vrf default")
+            .unwrap()
+            + 1,
+    )
+    .unwrap();
+    let t = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: config.into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let red = run(&t, "Bundle-Ether20.100", "192.0.2.20", "192.0.2.200", 80);
+    let (verdict, steps) = only(&red);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "vrf RED/fallback-vrf default not lowered"),
+        "{steps:#?}"
+    );
+    assert!(
+        spans_of(&red, "pe1/acl-in/Bundle-Ether20.100")
+            .contains(&format!("pe1/config:{line}-{line}"))
+    );
+    let blue = |t: &Twin| {
+        show(&run(
+            t,
+            "Bundle-Ether20.200",
+            "192.0.2.140",
+            "192.0.2.20",
+            80,
+        ))
+    };
+    assert!(
+        blue(&t)
+            .iter()
+            .all(|(_, s)| !has(s, "vrf RED/fallback-vrf default")),
+        "{:#?}",
+        blue(&t)
+    );
+    // The default VRF keeps its answers.
+    let default = |t: &Twin| show(&run(t, "Bundle-Ether10", "198.51.100.2", "203.0.113.1", 80));
+    assert_eq!(default(&t), default(&twin()));
+}
