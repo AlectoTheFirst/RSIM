@@ -65,11 +65,14 @@ pub const DEVICE_STATUS: &str = "PROVISIONED";
 /// status is `Unknown`.
 pub const INTERFACE_STATUS: &str = "ASSIGNED";
 
-/// The operational status of a Network Edge interface that forwards:
-/// `interfaces[].operationStatus` of `GET /ne/v1/devices/{uuid}/interfaces`
-/// in the Equinix Network Edge REST API and in the Equinix Terraform
-/// provider, `UP` or `DOWN`. An interface with another operational status or
-/// with no operational status is `Unknown`.
+/// The operational status of a Network Edge interface that forwards, case
+/// ignored. The device list `GET /ne/v1/devices` gives it as
+/// `data[].interfaces[].operationalStatus` in the Equinix Go SDK `ne-go`
+/// (`internal/api/device.go`). The OpenAPI of the Equinix Network Edge REST
+/// API gives it as `operationStatus` of
+/// `GET /ne/v1/devices/{uuid}/interfaces`. The values are `UP` and `DOWN` or
+/// `up` and `down`. An interface with another operational status, with no
+/// operational status or with 2 keys that differ is `Unknown`.
 pub const INTERFACE_OPERATION_STATUS: &str = "UP";
 
 /// The provisioning status of a member of a device link group that forwards:

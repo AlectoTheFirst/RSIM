@@ -44,9 +44,9 @@ pub fn port_name(d: &EdgeDevice, i: &EdgeInterface) -> String {
 
 /// The reason why an interface of a Network Edge device does not forward: 2
 /// items of the device that differ, a status of the device or of the
-/// interface other than [`DEVICE_STATUS`] and [`INTERFACE_STATUS`], or an
-/// operational status of the interface other than
-/// [`INTERFACE_OPERATION_STATUS`].
+/// interface other than [`DEVICE_STATUS`] and [`INTERFACE_STATUS`], 2
+/// operational status keys of the interface that differ, or an operational
+/// status other than [`INTERFACE_OPERATION_STATUS`], case ignored.
 pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
     if let Some(r) = &d.conflict {
         return Some(r.clone());
@@ -76,8 +76,14 @@ pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
             ));
         }
     }
+    if let Some((a, b)) = &i.operation_conflict {
+        return Some(format!(
+            "the operationalStatus {a} and the operationStatus {b} of the Network Edge interface {} {} differ",
+            d.name, i.name
+        ));
+    }
     match i.operation_status.as_deref() {
-        Some(INTERFACE_OPERATION_STATUS) => None,
+        Some(s) if s.eq_ignore_ascii_case(INTERFACE_OPERATION_STATUS) => None,
         Some(s) => Some(format!(
             "the operational status {s} of the Network Edge interface {} {} is not handled",
             d.name, i.name

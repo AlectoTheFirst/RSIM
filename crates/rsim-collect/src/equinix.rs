@@ -5,7 +5,9 @@
 //! is the list of the items of all pages of one collection, with the
 //! secrets redacted, sorted by `uuid` and then by the canonical bytes. The
 //! section `bindings` holds the bindings of the Fabric ports of the
-//! account from the inventory, with no read.
+//! account from the inventory, with no read. The section `edge_devices`
+//! holds the operational status of an interface from the interfaces of its
+//! device when the device list has none.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -28,6 +30,22 @@ pub const SEARCH: &str = "/fabric/v4/connections/search";
 pub const EDGE_DEVICES: &str = "/ne/v1/devices";
 /// The Network Edge device link groups of the account.
 pub const EDGE_LINKS: &str = "/ne/v1/links";
+
+/// The keys of the operational status of a Network Edge interface:
+/// `operationalStatus` in the device list of the Equinix Go SDK `ne-go`, and
+/// `operationStatus` in the OpenAPI of `GET /ne/v1/devices/{uuid}/interfaces`.
+pub const OPERATION_STATUS_KEYS: [&str; 2] = ["operationalStatus", "operationStatus"];
+/// The status of a Network Edge device whose interfaces the collector reads
+/// again when the device list has no operational status of an interface.
+pub const PROVISIONED: &str = "PROVISIONED";
+/// The status of a Network Edge interface whose operational status the
+/// collector reads again when the device list has none.
+pub const ASSIGNED: &str = "ASSIGNED";
+
+/// The interfaces of one Network Edge device.
+pub fn edge_interfaces(device: &str) -> String {
+    format!("{EDGE_DEVICES}/{device}/interfaces")
+}
 
 /// The POST paths that the source sends. The connection search changes
 /// nothing in the account.
@@ -120,6 +138,7 @@ const EDGE_DEVICES_KEEP: &[&str] = &[
     "*/interfaces/*/name",
     "*/interfaces/*/type",
     "*/interfaces/*/status",
+    "*/interfaces/*/operationalStatus",
     "*/interfaces/*/operationStatus",
     "*/interfaces/*/assignedType",
     "*/interfaces/*/uuid",
@@ -324,6 +343,66 @@ fn section_bytes(items: &[Value]) -> Vec<u8> {
     format!("[{}]", body.join(",")).into_bytes()
 }
 
+/// True if the interface has a value of no key of
+/// [`OPERATION_STATUS_KEYS`]. A null value is no value.
+fn no_operation_status(i: &Value) -> bool {
+    OPERATION_STATUS_KEYS
+        .iter()
+        .all(|k| i.get(k).is_none_or(Value::is_null))
+}
+
+/// The uuid of a device in the state [`PROVISIONED`] with an interface in
+/// the state [`ASSIGNED`] that has no operational status. A uuid with a
+/// character other than an ASCII letter, a digit or `-` gives `None`.
+fn needs_interfaces(d: &Value) -> Option<&str> {
+    if d.get("status").and_then(Value::as_str) != Some(PROVISIONED) {
+        return None;
+    }
+    let missing = d
+        .get("interfaces")
+        .and_then(Value::as_array)?
+        .iter()
+        .any(|i| {
+            i.get("status").and_then(Value::as_str) == Some(ASSIGNED) && no_operation_status(i)
+        });
+    let u = uuid(d);
+    let safe = !u.is_empty() && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (missing && safe).then_some(u)
+}
+
+/// The `id` of an interface as a text: a string or a number.
+fn interface_id(i: &Value) -> Option<String> {
+    match i.get("id")? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Copies the keys of [`OPERATION_STATUS_KEYS`] with a value from each
+/// interface of `read` to the interface of the device with the same `id`
+/// that has no operational status.
+fn merge_operation_status(d: &mut Value, read: &[Value]) {
+    let Some(list) = d.get_mut("interfaces").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for i in list.iter_mut().filter(|i| no_operation_status(i)) {
+        let Some(id) = interface_id(i) else {
+            continue;
+        };
+        let Some(r) = read.iter().find(|r| interface_id(r).as_ref() == Some(&id)) else {
+            continue;
+        };
+        for k in OPERATION_STATUS_KEYS {
+            if let Some(v) = r.get(k).filter(|v| !v.is_null())
+                && let Some(m) = i.as_object_mut()
+            {
+                m.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+}
+
 /// The Equinix source.
 pub struct EquinixSource {
     https: Arc<dyn Https>,
@@ -400,6 +479,59 @@ impl EquinixSource {
             }
         }
         Err(failed(format!("{path}: more than {MAX_PAGES} pages")))
+    }
+
+    /// Reads the interfaces of each device that [`needs_interfaces`] gives
+    /// and merges their operational status into the device. A 404 merges
+    /// nothing. Each other status fails the read as a status of a section.
+    async fn fill_operation_status(
+        &self,
+        device: &Device,
+        items: &mut [Value],
+    ) -> Result<(), TransportError> {
+        for d in items.iter_mut() {
+            let Some(u) = needs_interfaces(d) else {
+                continue;
+            };
+            let path = edge_interfaces(u);
+            let body = match self.https.get_status(device, &path).await? {
+                HttpReply::Body(b) => b,
+                HttpReply::Status { status: 404, .. } => continue,
+                HttpReply::Status { status, text } => {
+                    return Err(status_error(&path, status, &text));
+                }
+            };
+            let page: Value = serde_json::from_slice(&body).map_err(|e| {
+                TransportError::Command(format!("{path}: the answer is not JSON: {e}"))
+            })?;
+            let (read, _, _) = page_items(page, &path).map_err(TransportError::Command)?;
+            merge_operation_status(d, &read);
+        }
+        Ok(())
+    }
+
+    /// Reads the section `edge_devices` and the interfaces of
+    /// [`fill_operation_status`](Self::fill_operation_status) within the time
+    /// of a section and the deadline of the device, with the secrets
+    /// redacted.
+    async fn edge_devices(
+        &self,
+        device: &Device,
+        limit: u32,
+        timeouts: Timeouts,
+    ) -> Result<Vec<Value>, TransportError> {
+        let end = Instant::now() + timeouts.section;
+        let end = timeouts.deadline.map_or(end, |d| d.min(end));
+        let read = async {
+            let mut items = self.pages(device, &Read::Get(EDGE_DEVICES), limit).await?;
+            self.fill_operation_status(device, &mut items).await?;
+            Ok(items)
+        };
+        let mut items = tokio::time::timeout_at(end, read)
+            .await
+            .unwrap_or(Err(TransportError::Timeout))?;
+        items.iter_mut().for_each(redact);
+        Ok(items)
     }
 
     /// Reads one section within the time of a section and the deadline of
@@ -486,10 +618,7 @@ impl Source for EquinixSource {
                         }
                         Err(e) => Err(e),
                     },
-                    "edge_devices" => {
-                        self.section(device, Read::Get(EDGE_DEVICES), limit, timeouts)
-                            .await
-                    }
+                    "edge_devices" => self.edge_devices(device, limit, timeouts).await,
                     "edge_links" => {
                         self.section(device, Read::Get(EDGE_LINKS), limit, timeouts)
                             .await
