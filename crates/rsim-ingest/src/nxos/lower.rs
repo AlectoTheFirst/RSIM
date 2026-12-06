@@ -2000,7 +2000,7 @@ impl L<'_> {
 }
 
 /// The routing defaults of NX-OS.
-const PLATFORM: Platform = Platform::Nxos;
+pub(crate) const PLATFORM: Platform = Platform::Nxos;
 
 /// The guard class of a collected route of the `clientname` word `word`.
 /// The connected, local and static routes are compared. Each other route is

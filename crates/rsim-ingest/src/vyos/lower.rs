@@ -46,7 +46,7 @@ fn interface_of(addrs: &Addrs, gw: IpAddr) -> Option<String> {
 }
 
 /// The routing defaults of VyOS: FRR with its traditional profile.
-const PLATFORM: Platform = Platform::FrrTraditional;
+pub(crate) const PLATFORM: Platform = Platform::FrrTraditional;
 
 /// The words of `Interface::dynamic` of an address that the device gets at
 /// run time from the access network.
