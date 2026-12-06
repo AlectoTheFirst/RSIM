@@ -2444,4 +2444,61 @@ mod tests {
         assert_eq!(compute_all(&jobs, 1), sequential);
         assert_eq!(compute_all(&jobs, 4), sequential);
     }
+
+    #[test]
+    fn the_hop_pool_gives_one_number_to_each_set_and_the_union_in_each_order() {
+        let hop = |a: &str| NextHop {
+            gateway: IpAddr::V4(v4(a)),
+            interface: None,
+        };
+        let mut pool = HopPool::new();
+        assert_eq!(pool.intern(Hops::new()), HopPool::EMPTY);
+        let a = pool.intern(Hops::from([hop("192.0.2.1")]));
+        let b = pool.intern(Hops::from([hop("192.0.2.2")]));
+        assert_ne!(a, b);
+        assert_eq!(pool.intern(Hops::from([hop("192.0.2.1")])), a);
+        let ab = pool.union(a, b);
+        assert_eq!(pool.union(b, a), ab);
+        assert_eq!(
+            pool.get(ab),
+            &Hops::from([hop("192.0.2.1"), hop("192.0.2.2")])
+        );
+        assert_eq!(pool.union(a, HopPool::EMPTY), a);
+        assert_eq!(pool.union(HopPool::EMPTY, b), b);
+        assert_eq!(pool.union(ab, a), ab);
+    }
+
+    #[test]
+    fn an_area_index_numbers_the_networks_by_key_then_the_routers_by_router_id() {
+        let network = |dr: &str, attached: &[&str]| Lsa {
+            lsa_type: LsaType::Network,
+            area: Some(v4("0.0.0.0")),
+            lsid: v4(dr),
+            adv_router: v4(attached[0]),
+            seq: None,
+            age: None,
+            body: Body::Network {
+                mask: Some(v4("255.255.255.0")),
+                attached: attached.iter().map(|a| v4(a)).collect(),
+            },
+            span: SourceSpan::line("lsdb", 1),
+        };
+        let lsas = [
+            router_lsa("203.0.113.9", "0.0.0.0", Vec::new()),
+            network("198.51.100.9", &["203.0.113.9", "203.0.113.1"]),
+            router_lsa("203.0.113.1", "0.0.0.0", Vec::new()),
+            network("198.51.100.1", &["203.0.113.1", "203.0.113.9"]),
+        ];
+        let store = StoreIndex::new(Version::V2, lsas.iter());
+        let area = store.area(v4("0.0.0.0")).unwrap();
+        assert_eq!(area.vertices(), 4);
+        assert_eq!(area.network_vertex(NetKey::V2(v4("198.51.100.1"))), Some(0));
+        assert_eq!(area.network_vertex(NetKey::V2(v4("198.51.100.9"))), Some(1));
+        assert_eq!(area.router_vertex(v4("203.0.113.1")), Some(2));
+        assert_eq!(area.router_vertex(v4("203.0.113.9")), Some(3));
+        let order: Vec<Vid> = (0..4).map(|v| area.vid(v)).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+    }
 }
