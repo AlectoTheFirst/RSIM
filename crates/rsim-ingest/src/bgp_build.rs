@@ -462,8 +462,8 @@ impl Read {
 }
 
 impl BgpBuild {
-    /// What the calculation reads other than the collected selection. With
-    /// `result`, also the collected selection and the result.
+    /// What the calculation reads, with the collected selection. With
+    /// `result`, also the result.
     pub fn read(&self, result: bool) -> Read {
         Read {
             result: result.then(|| Computed {
@@ -475,7 +475,7 @@ impl BgpBuild {
                 sessions: self.input.sessions.clone(),
                 seeds: self.input.seeds.clone(),
                 igp_routes: self.input.igp_routes.clone(),
-                observed: Vec::new(),
+                observed: self.input.observed.clone(),
             },
             igp: Arc::new(self.igp.clone()),
         }
@@ -2131,6 +2131,37 @@ mod tests {
     use rsim_functions::RouteNextHop;
 
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
+
+    #[test]
+    fn the_read_of_a_calculation_keeps_the_collected_selection() {
+        let observed = rsim_routing::bgp::Observed {
+            device: "r1".to_string(),
+            vrf: "default".to_string(),
+            key: rsim_routing::bgp::RouteKey::unicast(pfx("198.51.100.0/24")),
+            peers: BTreeSet::from([ip("192.0.2.1")]),
+            next_hops: BTreeSet::new(),
+        };
+        let b = BgpBuild {
+            input: BgpInput {
+                processes: Vec::new(),
+                sessions: Vec::new(),
+                seeds: Vec::new(),
+                igp_routes: Vec::new(),
+                observed: vec![observed.clone()],
+            },
+            igp: BTreeMap::new(),
+            result: None,
+            vrfs: BTreeMap::new(),
+            gaps: BTreeMap::new(),
+            notes: BTreeMap::new(),
+            installed: Rounds::new(),
+            refused: Vec::new(),
+            changed: Vec::new(),
+            reads: Vec::new(),
+        };
+        assert_eq!(b.read(false).input.observed, vec![observed.clone()]);
+        assert_eq!(b.read(true).input.observed, vec![observed]);
+    }
 
     fn pfx(s: &str) -> Prefix {
         s.parse().unwrap()
