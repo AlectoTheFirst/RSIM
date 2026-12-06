@@ -240,6 +240,16 @@ pub fn lower(
     for p in &sum.routed {
         sum.entries.insert(p.clone(), l.id(&format!("handoff/{p}")));
     }
+    // The layer 3 addresses of each routed port, on its untagged interface.
+    for i in active.iter().filter(|i| sum.routed.contains(&i.name)) {
+        let list: Vec<(IpAddr, u8)> = i
+            .addresses
+            .iter()
+            .filter_map(|a| iface_addr(&a.prefix))
+            .chain(i.ipv6.iter().filter_map(|(a, _)| iface_addr(a)))
+            .collect();
+        sum.l3.entry(i.name.clone()).or_default().insert(None, list);
+    }
     for n in &col.neighbours {
         let iface = names.resolve(&n.interface);
         if let (true, Ok(ip), Some(m)) = (
