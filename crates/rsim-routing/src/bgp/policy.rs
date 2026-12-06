@@ -873,6 +873,60 @@ fn guard_reads(g: &Guard, device: &str, vrf: &str, out: &mut BTreeSet<ObjectRef>
     }
 }
 
+/// True if the policy `name`, or a policy that it applies, has a term that
+/// matches the AS path: an AS-path list or the length of the AS path.
+pub(crate) fn matches_as_path(set: &PolicySet, name: &str) -> bool {
+    fn term(t: &MatchTerm) -> bool {
+        matches!(t, MatchTerm::AsPathList(_) | MatchTerm::AsPathLength(..))
+    }
+    fn guard(g: &Guard) -> bool {
+        match g {
+            Guard::Term(t) => term(t),
+            Guard::Not(inner) => guard(inner),
+            Guard::And(gs) | Guard::Or(gs) => gs.iter().any(guard),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut names = vec![name];
+    while let Some(n) = names.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(policy) = set.policies.get(n) else {
+            continue;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                if clauses.iter().any(|c| c.matches.iter().any(term)) {
+                    return true;
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(s) = stack.pop() {
+                    match s {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (g, b) in branches {
+                                if guard(g) {
+                                    return true;
+                                }
+                                stack.extend(b);
+                            }
+                            stack.extend(otherwise);
+                        }
+                        Statement::Apply(callee) => names.push(callee),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Adds the policy `name`, the lists that it references and the policies
 /// that it applies to `out`.
 pub(crate) fn policy_reads(
