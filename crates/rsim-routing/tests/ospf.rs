@@ -594,6 +594,64 @@ fn a_gap_that_can_give_the_route_of_a_forwarding_address_makes_the_external_rout
     );
 }
 
+/// The database of `single_area` with the external LSAs `externals` and a
+/// gap of the builder of the prefix `gap`.
+fn with_builder_gap(externals: Vec<Lsa>, gap: &str) -> Database {
+    let mut lsas = single_area();
+    lsas.extend(externals);
+    let mut d = db(lsas);
+    d.gaps.push(Gap {
+        lsa_type: LsaType::Router,
+        lsid: ip(R4),
+        area: Some(ip(AREA_0)),
+        detail: "router LSA 198.51.100.4 in area 0.0.0.0, left out by the build".into(),
+        reach: GapReach::Prefixes(vec![pfx(gap)]),
+    });
+    d
+}
+
+#[test]
+fn a_builder_gap_of_a_longer_prefix_of_a_forwarding_address_makes_the_external_route_unknown() {
+    let d = with_builder_gap(
+        vec![external(
+            "203.0.113.0/26",
+            20,
+            R2,
+            2,
+            Some("198.51.100.130"),
+        )],
+        "198.51.100.128/27",
+    );
+    let c = run(&d, R1, Platform::Nxos);
+    assert!(
+        route(&c, "203.0.113.0/26").unknown.is_some(),
+        "{:#?}",
+        c.routes
+    );
+}
+
+#[test]
+fn a_gap_of_the_prefix_of_the_intra_area_route_of_a_forwarding_address_makes_the_external_route_unknown()
+ {
+    let d = with_builder_gap(
+        vec![external(
+            "203.0.113.0/26",
+            20,
+            R2,
+            2,
+            Some("198.51.100.130"),
+        )],
+        "198.51.100.128/26",
+    );
+    let c = run(&d, R1, Platform::Nxos);
+    assert!(route(&c, "198.51.100.128/26").unknown.is_some());
+    assert!(
+        route(&c, "203.0.113.0/26").unknown.is_some(),
+        "{:#?}",
+        c.routes
+    );
+}
+
 #[test]
 fn an_unreachable_asbr_with_a_router_lsa_is_ignored_and_is_not_a_gap() {
     let mut lsas = single_area();

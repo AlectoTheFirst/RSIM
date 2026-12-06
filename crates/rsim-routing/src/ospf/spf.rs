@@ -244,12 +244,23 @@ struct GapEntry {
 /// the area.
 type GapKey = (LsaType, Ipv4Addr, bool, AreaId);
 
+/// A gap of known prefixes for the check of a forwarding address: a gap of
+/// the calculation by its key, or the gap of `Database::gaps` at an index.
+#[derive(Clone, Copy)]
+enum GapRef {
+    Out(GapKey),
+    Builder(usize),
+}
+
 /// The gaps by type, link-state ID and area, each listed once, and the
 /// notes of the calculation.
 #[derive(Default)]
 struct Out {
     gaps: BTreeMap<GapKey, GapEntry>,
     notes: Vec<Note>,
+    /// The index in `Database::gaps` and the prefix of each external route
+    /// whose forwarding address a gap of the builder covers.
+    covered: Vec<(usize, Prefix)>,
 }
 
 impl Out {
@@ -1228,7 +1239,7 @@ fn external_path(
     forwarding: Option<IpAddr>,
     resolver: &Resolver,
     routers: &RouterTable,
-    prefix_gaps: &[(GapKey, Vec<Prefix>)],
+    prefix_gaps: &[(GapRef, LsaType, Vec<Prefix>)],
 ) -> Option<(u32, Hops, u8)> {
     let nssa = lsa.lsa_type == LsaType::NssaExternal;
     let db = cx.db;
@@ -1273,15 +1284,29 @@ fn external_path(
         return None;
     }
     let found = resolver.lookup(fa);
-    for (key, gap_prefixes) in prefix_gaps {
+    for (key, gap_type, gap_prefixes) in prefix_gaps {
+        let summary = matches!(
+            gap_type,
+            LsaType::Summary | LsaType::AsbrSummary | LsaType::External | LsaType::NssaExternal
+        );
         let covers = gap_prefixes.iter().any(|m| {
             m.contains(fa)
                 && found.is_none_or(|(net, e)| {
-                    m.len() > net.len() || (*m == net && e.path_type == PathType::InterArea)
+                    m.len() > net.len()
+                        || (*m == net
+                            && (e.path_type == PathType::InterArea
+                                || (e.path_type == PathType::IntraArea && !e.direct && !summary)))
                 })
         });
-        if covers && let Some(e) = out.gaps.get_mut(key) {
-            e.prefixes.insert(prefix);
+        if covers {
+            match key {
+                GapRef::Out(k) => {
+                    if let Some(e) = out.gaps.get_mut(k) {
+                        e.prefixes.insert(prefix);
+                    }
+                }
+                GapRef::Builder(i) => out.covered.push((*i, prefix)),
+            }
         }
     }
     let (net, entry) = found?;
@@ -1380,7 +1405,16 @@ fn externals(
     routers: &RouterTable,
 ) {
     let resolver = Resolver::new(table);
-    let prefix_gaps = out.prefix_gaps();
+    let mut prefix_gaps: Vec<(GapRef, LsaType, Vec<Prefix>)> = out
+        .prefix_gaps()
+        .into_iter()
+        .map(|(k, p)| (GapRef::Out(k), k.0, p))
+        .collect();
+    for (i, g) in cx.db.gaps.iter().enumerate() {
+        if let GapReach::Prefixes(p) = &g.reach {
+            prefix_gaps.push((GapRef::Builder(i), g.lsa_type, p.clone()));
+        }
+    }
     let mut candidates: Vec<&Lsa> = cx
         .db
         .iter_lsas()
@@ -1677,9 +1711,19 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         inter_area(&cx, &mut out, area, &mut table, &mut routers);
     }
     externals(&cx, &mut out, &attached, &mut table, &routers);
+    let covered = std::mem::take(&mut out.covered);
 
     let mut gaps = out.gap_list();
+    let first = gaps.len();
     gaps.extend(db.gaps.iter().cloned());
+    for (i, prefix) in covered {
+        if let GapReach::Prefixes(p) = &mut gaps[first + i].reach
+            && !p.contains(&prefix)
+        {
+            p.push(prefix);
+            p.sort();
+        }
+    }
     let all = gaps.iter().find(|g| g.reach == GapReach::All);
     let bound = gaps
         .iter()
