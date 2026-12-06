@@ -368,11 +368,18 @@ impl NetFunction for FirewallPolicy {
     }
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![
+        let mut v = vec![
             ContextAttr::SrcZone,
             ContextAttr::DstZone,
             ContextAttr::Session,
-        ]
+        ];
+        if self.scopes.iter().any(|s| s.ingress.is_some()) {
+            v.push(ContextAttr::IngressInterface);
+        }
+        if self.scopes.iter().any(|s| s.egress.is_some()) {
+            v.push(ContextAttr::EgressInterface);
+        }
+        v
     }
     fn provides(&self) -> Vec<ContextAttr> {
         Vec::new()

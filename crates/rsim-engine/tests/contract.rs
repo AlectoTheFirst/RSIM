@@ -1261,3 +1261,54 @@ fn the_session_commit_keeps_an_untracked_flow() {
         Attr::Known(rsim_core::SessionMatch::Untracked { .. })
     ));
 }
+
+#[test]
+fn a_session_lookup_with_no_vrf_before_it_does_not_build() {
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    let r1 = Dev::new("r1", profile.clone());
+    b.add(r1.ingress("eth0", "session-lookup", 1));
+    b.add(rsim_functions::SessionLookup {
+        meta: Meta::new("r1/session-lookup", "r1", &profile),
+        next: fid("r1/deliver"),
+        states: rsim_functions::StateActions::default(),
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let errors = b.build().expect_err("missing Vrf must fail");
+    assert!(errors.iter().any(|e| matches!(
+        e,
+        BuildError::MissingContext {
+            function,
+            attribute: ContextAttr::Vrf,
+            ..
+        } if *function == FunctionId::new("r1/session-lookup")
+    )));
+}
+
+#[test]
+fn a_firewall_rule_of_an_ingress_interface_requires_the_interface() {
+    let profile = generic_router();
+    let scope = rsim_functions::ZoneScope {
+        ingress: Some(BTreeSet::from([InterfaceId::new("eth0")])),
+        ..rsim_functions::ZoneScope::between("lan", "wan")
+    };
+    let fw = FirewallPolicy::new(
+        Meta::new("r1/policy", "r1", &profile),
+        rsim_core::ObjectId::new("r1:policy"),
+        vec![(
+            scope,
+            rule(
+                "lan-out",
+                Match::any(),
+                RuleAction::Permit,
+                SourceSpan::line("r1.conf", 1),
+            ),
+        )],
+        RuleAction::Deny,
+        fid("r1/next"),
+    );
+    assert!(fw.requires().contains(&ContextAttr::IngressInterface));
+    assert!(!fw.requires().contains(&ContextAttr::EgressInterface));
+}
