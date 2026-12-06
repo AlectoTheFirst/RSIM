@@ -839,7 +839,9 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
         ["next-hop-self", "inheritance-disable"] => af.next_hop_self = Some(NextHopSelf::Off),
         ["send-community-ebgp"] => af.send_community = Some(true),
         ["send-extended-community-ebgp"] => af.send_community_extended = Some(true),
-        ["remove-private-AS"] => af.remove_private_as = Some(true),
+        ["remove-private-AS"] => {
+            af.remove_private_as = Some(rsim_routing::bgp::RemovePrivateAs::Plain)
+        }
         ["use", "af-group", _] => {}
         w if no_effect(w) => return Line::NoEffect,
         _ => return Line::Gap,

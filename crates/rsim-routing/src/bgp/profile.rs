@@ -35,14 +35,20 @@
 //!   to each iBGP peer and to an eBGP peer only with
 //!   `send-community-ebgp` and `send-extended-community-ebgp`. FRR sends
 //!   each community by default (`bgpd/bgp_vty.c`, the user guide "Default:
-//!   enabled"). The NX-OS 10.2(x) configuration guide states that a
-//!   `send-community` line is needed to send the GRACEFUL_SHUTDOWN
-//!   community, and gives no other default.
+//!   enabled"). The Cisco Nexus 9000 Series NX-OS Unicast Routing
+//!   Configuration Guide and the NX-OS BGP command reference of
+//!   `send-community` state that NX-OS sends no standard and no extended
+//!   community to an iBGP or an eBGP neighbour with no such line.
 //! - The plain `remove-private-as`: FRR `bgpd/bgp_route.c`
 //!   `bgp_peer_remove_private_as` acts when each AS is private and keeps
 //!   the AS of the peer, after the outbound route map. The NX-OS 10.2(x)
 //!   configuration guide states the rule of NX-OS and the removal before
-//!   the outbound route map. The IOS-XR BGP command reference removes each
+//!   the outbound route map. The Cisco Nexus 9000 Series NX-OS Unicast
+//!   Routing Configuration Guide and command reference give `remove-private-as
+//!   all`, which removes each private AS also from a path with a public AS,
+//!   and `remove-private-as replace-as`, which replaces each private AS with
+//!   the local AS. Both act on an eBGP session with a public local AS,
+//!   before the outbound route map. The IOS-XR BGP command reference removes each
 //!   private AS, and the outbound order of IOS-XR runs the removal of the
 //!   neighbour before the `route-policy out`, an owner decision. The IOS-XE
 //!   BGP command reference does not settle a path with a public AS. The
@@ -50,9 +56,11 @@
 //! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` gives the
 //!   local preference 0 to an eBGP path with the community after the
 //!   import policy, and sends the community with `send-community`. The
-//!   NX-OS 10.2(x) configuration guide states that the receiver lowers the
-//!   preference by default and gives no value, and that the sender needs
-//!   `send-community`. The IOS-XR configuration guide states that a
+//!   Cisco Nexus 9000 Series NX-OS Unicast Routing Configuration Guide
+//!   states that `graceful-shutdown aware` is on by default from NX-OS
+//!   9.3(1), and that a path with the community then has the lowest
+//!   preference in the best-path selection with no change of its local
+//!   preference. The sender needs `send-community`. The IOS-XR configuration guide states that a
 //!   receiver acts only through a policy, and that the community goes to
 //!   an eBGP peer only with `send-community-gshut-ebgp`. The IOS-XE
 //!   configuration guide gives only a receiver policy. IOS-XE sends no
@@ -162,6 +170,10 @@ pub enum GshutReceive {
     EbgpLowest,
     /// The receiver lowers the preference by a value that is not known.
     NotKnown,
+    /// The path keeps its local preference, and ranks below each path with
+    /// no GRACEFUL_SHUTDOWN community in the decision. `no
+    /// graceful-shutdown aware` turns the rule off.
+    LowestPreference,
 }
 
 /// The sessions on which a sender with `graceful-shutdown` sends the
@@ -185,8 +197,10 @@ pub enum NetworkMed {
 }
 
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
-/// on IOS-XE, NX-OS, IOS-XR and FRR.
+/// on IOS-XE, NX-OS, IOS-XR and FRR. The step `GracefulShutdown` compares
+/// only under [`GshutReceive::LowestPreference`].
 pub const DECISION_ORDER: &[DecisionStep] = &[
+    DecisionStep::GracefulShutdown,
     DecisionStep::Weight,
     DecisionStep::LocalPreference,
     DecisionStep::LocallyOriginated,
@@ -301,11 +315,15 @@ impl BgpProfile {
             },
             Platform::Nxos => BgpProfile {
                 deterministic_med: true,
+                // NX-OS sends no standard and no extended community with
+                // no `send-community` line.
+                send_community_ibgp: (false, false),
+                send_community_ebgp: (false, false),
                 remove_private: RemovePrivate {
                     rule: PrivateRule::AllPrivatePeerAbsent,
                     before_policy: Some(true),
                 },
-                gshut_receive: GshutReceive::NotKnown,
+                gshut_receive: GshutReceive::LowestPreference,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute

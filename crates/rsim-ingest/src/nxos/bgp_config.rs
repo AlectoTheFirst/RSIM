@@ -1,6 +1,7 @@
 //! The BGP processes of an NX-OS running config for the BGP calculation:
 //! the process of the default VRF and of each `vrf` stanza with its router
-//! ID, cluster ID, `bestpath` options, `maximum-paths`, `network` and
+//! ID, cluster ID, `bestpath` options, `graceful-shutdown aware`,
+//! `maximum-paths`, `network` and
 //! `aggregate-address` lines and neighbours, and the route maps, the prefix
 //! lists, the community lists and the AS-path lists.
 //!
@@ -36,8 +37,8 @@ use rsim_routing::bgp::{
     AdminValue, Aggregate, AsPathLine, AsPathList, AsPathTerm, Asn, BgpOptions, BgpOrigin,
     BgpProcess, Clause, Cmp, Community, CommunityLine, CommunityList, CommunityTerm, Continue,
     Family, MatchTerm, MedSet, Network, NextHopMatch, NextHopSelf, NextHopSet, PolicyBody,
-    PolicySet, PrefixList, PrefixListEntry, RedistSource, Redistribution, RouteDistinguisher,
-    RouteKey, RoutePolicy, RouteTypeMatch, SetAction, VrfTargets,
+    PolicySet, PrefixList, PrefixListEntry, RedistSource, Redistribution, RemovePrivateAs,
+    RouteDistinguisher, RouteKey, RoutePolicy, RouteTypeMatch, SetAction, VrfTargets,
 };
 
 use crate::bgp_build::CollectedBgp;
@@ -71,6 +72,24 @@ const AF_LINES: &[&str] = &[
     "send-community both",
 ];
 
+/// The handled `remove-private-as` lines of a neighbour and of a `template
+/// peer`.
+const REMOVE_PRIVATE_LINES: &[&str] = &[
+    "remove-private-as",
+    "remove-private-as all",
+    "remove-private-as replace-as",
+];
+
+/// The `remove-private-as` line of the words `w`.
+fn remove_private(w: &[&str]) -> Option<RemovePrivateAs> {
+    match w {
+        ["remove-private-as"] => Some(RemovePrivateAs::Plain),
+        ["remove-private-as", "all"] => Some(RemovePrivateAs::All),
+        ["remove-private-as", "replace-as"] => Some(RemovePrivateAs::ReplaceAs),
+        _ => None,
+    }
+}
+
 /// The handled lines of a unicast address family of a process.
 const PROCESS_AF_LINES: &[&str] = &[
     "network *",
@@ -94,6 +113,8 @@ const PROCESS_LINES: &[&str] = &[
     "bestpath med confed",
     "bestpath med non-deterministic",
     "bestpath as-path multipath-relax",
+    "graceful-shutdown aware",
+    "no graceful-shutdown aware",
 ];
 
 const UNICAST_AFS: [&str; 2] = ["address-family ipv4 unicast", "address-family ipv6 unicast"];
@@ -128,7 +149,9 @@ pub fn push_entries(t: &mut Table) {
             stanzas.push("template peer *");
         }
         for stanza in stanzas {
-            push(t, at(&[stanza, "remove-private-as"]));
+            for line in REMOVE_PRIVATE_LINES {
+                push(t, at(&[stanza, line]));
+            }
             for af in UNICAST_AFS {
                 for line in AF_LINES {
                     push(t, at(&[stanza, af, line]));
@@ -548,7 +571,7 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
 /// families.
 fn session_line(w: &[&str]) -> Line {
     match w {
-        ["remove-private-as"] => Line::Read,
+        w if remove_private(w).is_some() => Line::Read,
         ["remote-as", ..]
         | ["inherit", ..]
         | ["update-source", _]
@@ -600,8 +623,11 @@ impl Reader<'_> {
                         }
                     }
                 }
-                ["remove-private-as"] => own.remove_private_as = Some(true),
-                _ => {}
+                w => {
+                    if let Some(r) = remove_private(w) {
+                        own.remove_private_as = Some(r);
+                    }
+                }
             }
         }
         policies.sort();
@@ -692,7 +718,7 @@ impl Reader<'_> {
 }
 
 /// Marks the lines of a stanza that [`af_line`] reads, and the
-/// `remove-private-as` line.
+/// `remove-private-as` lines.
 fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
     for c in s.children() {
         let w = words(c);
@@ -704,7 +730,7 @@ fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
                     }
                 }
             }
-            ["remove-private-as"] => {
+            w if remove_private(w).is_some() => {
                 read.insert(c.first_line);
             }
             _ => {}
@@ -800,6 +826,16 @@ pub fn read(
         if let ["vrf", v] = words(c).as_slice() {
             ctx.scope(c, v, None, read, &mut out);
         }
+    }
+    // A VRF with no `graceful-shutdown aware` line takes the line of the
+    // default VRF.
+    let aware = out
+        .processes
+        .iter()
+        .find(|p| p.vrf == DEFAULT_VRF)
+        .and_then(|p| p.options.graceful_shutdown_aware);
+    for p in &mut out.processes {
+        p.options.graceful_shutdown_aware = p.options.graceful_shutdown_aware.or(aware);
     }
     let mut gaps = Vec::new();
     for p in out.processes.iter_mut().filter(|p| p.vrf != DEFAULT_VRF) {
@@ -1247,6 +1283,14 @@ impl Scope<'_, '_> {
                         }
                     }
                 }
+                ["graceful-shutdown", "aware"] => {
+                    options.graceful_shutdown_aware = Some(true);
+                    read.insert(c.first_line);
+                }
+                ["no", "graceful-shutdown", "aware"] => {
+                    options.graceful_shutdown_aware = Some(false);
+                    read.insert(c.first_line);
+                }
                 ["neighbor", ..] | ["confederation", ..] | ["local-as", _] => {}
                 ["template", ..] | ["vrf", _] if top => {}
                 w if no_effect(w) => {}
@@ -1345,6 +1389,7 @@ router bgp 64500
   router-id 192.0.2.11
   bestpath as-path multipath-relax
   bestpath med non-deterministic
+  no graceful-shutdown aware
   log-neighbor-changes
   template peer-policy RR
     route-reflector-client
@@ -1365,9 +1410,14 @@ router bgp 64500
   neighbor 198.51.100.2
     remote-as 64501
     allowas-in 2
+    remove-private-as replace-as
     address-family ipv4 unicast
       route-map IN out
       send-community both
+  neighbor 198.51.100.6
+    remote-as 64502
+    remove-private-as all
+    address-family ipv4 unicast
   vrf RED
     address-family ipv4 unicast
       advertise l2vpn evpn
@@ -1474,6 +1524,12 @@ vrf context RED
         let ebgp = &p.neighbors[&"198.51.100.2".parse::<IpAddr>().unwrap()];
         assert_eq!(ebgp.export_policy.as_deref(), Some("IN"));
         assert!(ebgp.send_community && ebgp.send_community_extended);
+        assert_eq!(ebgp.remove_private_as, RemovePrivateAs::ReplaceAs);
+        let all = &p.neighbors[&"198.51.100.6".parse::<IpAddr>().unwrap()];
+        assert_eq!(all.remove_private_as, RemovePrivateAs::All);
+        assert_eq!(p.options.graceful_shutdown_aware, Some(false));
+        let red = d.processes.iter().find(|p| p.vrf == "RED").unwrap();
+        assert_eq!(red.options.graceful_shutdown_aware, Some(false));
     }
 
     #[test]

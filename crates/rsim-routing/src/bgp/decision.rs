@@ -20,13 +20,17 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::process::{BgpOptions, BgpProcess};
-use super::profile::{BgpProfile, ConfedMed};
+use super::profile::{BgpProfile, ConfedMed, GshutReceive};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{BgpOrigin, BgpPath, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown};
 
 /// One step of the decision, in the order of [`super::profile::DECISION_ORDER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DecisionStep {
+    /// A path with no GRACEFUL_SHUTDOWN community ranks above a path with
+    /// it, under [`super::profile::GshutReceive::LowestPreference`] with
+    /// `graceful-shutdown aware`.
+    GracefulShutdown,
     Weight,
     LocalPreference,
     LocallyOriginated,
@@ -120,6 +124,7 @@ fn router_id_reason(c: &[BgpPath]) -> Unknown {
 
 struct Comparator<'a> {
     profile: &'a BgpProfile,
+    gshut_lowest: bool,
     always_med: bool,
     med_confed: bool,
     missing_worst: bool,
@@ -160,7 +165,10 @@ impl Comparator<'_> {
             BgpOrigin::Egp => 1,
             BgpOrigin::Incomplete => 0,
         };
+        let gshut = |p: &BgpPath| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN);
         Some(match step {
+            DecisionStep::GracefulShutdown if self.gshut_lowest => gshut(b).cmp(&gshut(a)),
+            DecisionStep::GracefulShutdown => Ordering::Equal,
             DecisionStep::Weight => a.weight.cmp(&b.weight),
             DecisionStep::LocalPreference => a
                 .local_pref
@@ -350,6 +358,8 @@ pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> Neighbo
 fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'a> {
     Comparator {
         profile,
+        gshut_lowest: profile.gshut_receive == GshutReceive::LowestPreference
+            && options.graceful_shutdown_aware != Some(false),
         always_med: options.always_compare_med,
         med_confed: options.med_confed,
         missing_worst: profile.missing_as_worst(options),
