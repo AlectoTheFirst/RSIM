@@ -499,10 +499,11 @@ fn lone_networks(
 /// compares its prefixes with their metrics, and a link LSA compares its
 /// prefixes.
 ///
-/// A collected LSA with no built LSA of its key is not computed if a gap of
-/// `built.gaps` or `built.own_gaps` with its advertising router and its area reaches its type or
-/// its prefix, and the row holds the detail of the gap as its reason. A row
-/// that is not computed is outside the match rate.
+/// A collected LSA with no built LSA of its key, or with a built LSA that
+/// differs, is not computed if a gap of `built.gaps` or `built.own_gaps`
+/// with its advertising router and its area reaches its type or its prefix,
+/// and the row holds the detail of the gap as its reason. A row that is not
+/// computed is outside the match rate.
 pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> {
     let mut b = Index::new(built);
     let mut c = Index::new(collected);
@@ -535,6 +536,7 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
     let mine = b.entries();
     let theirs = c.entries();
     let keys: BTreeSet<&EntryKey> = mine.keys().chain(theirs.keys()).collect();
+    let gaps: Vec<Gap> = built.gaps.iter().chain(&built.own_gaps).cloned().collect();
     keys.into_iter()
         .map(|k| {
             let (no_area, area, lsa_type, key) = k;
@@ -553,13 +555,16 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
                     if fields.is_empty() {
                         (Category::Match, fields)
                     } else {
-                        (Category::Differ, fields)
+                        reason = not_computed(&gaps, k, c);
+                        if reason.is_some() {
+                            (Category::NotComputed, Vec::new())
+                        } else {
+                            (Category::Differ, fields)
+                        }
                     }
                 }
                 (Some(_), None) => (Category::OnlyBuilt, Vec::new()),
                 (None, c) => {
-                    let gaps: Vec<Gap> =
-                        built.gaps.iter().chain(&built.own_gaps).cloned().collect();
                     reason = c.and_then(|c| not_computed(&gaps, k, c));
                     if reason.is_some() {
                         (Category::NotComputed, Vec::new())

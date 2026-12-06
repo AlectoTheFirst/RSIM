@@ -838,18 +838,13 @@ fn an_external_lsa_under_an_external_gap_of_its_router_is_not_computed_and_outsi
 }
 
 #[test]
-fn a_prefix_gap_reaches_only_its_prefixes_and_a_built_lsa_under_a_gap_compares() {
+fn a_prefix_gap_reaches_only_its_prefixes_and_a_differing_built_lsa_under_it_is_not_computed() {
     let mut built = db(
         Version::V2,
-        vec![external(
-            LsaType::External,
-            None,
-            "192.0.2.0/24",
-            R1,
-            20,
-            2,
-            None,
-        )],
+        vec![
+            external(LsaType::External, None, "192.0.2.0/24", R1, 20, 2, None),
+            external(LsaType::External, None, "198.51.100.0/24", R1, 10, 2, None),
+        ],
     );
     built.gaps.push(gap(
         LsaType::External,
@@ -869,12 +864,61 @@ fn a_prefix_gap_reaches_only_its_prefixes_and_a_built_lsa_under_a_gap_compares()
     assert_eq!(
         categories(&rows),
         vec![
-            ("192.0.2.0/24 from 198.51.100.1", Category::Differ),
-            ("198.51.100.0/24 from 198.51.100.1", Category::OnlyCollected),
+            ("192.0.2.0/24 from 198.51.100.1", Category::NotComputed),
+            ("198.51.100.0/24 from 198.51.100.1", Category::Differ),
             ("203.0.113.0/24 from 198.51.100.1", Category::NotComputed),
         ]
     );
-    assert_eq!(rows[0].reason, None);
+    assert_eq!(
+        rows[0].reason.as_deref(),
+        Some("the LSAs of 198.51.100.1 are left out")
+    );
+    assert!(rows[0].fields.is_empty());
+    assert_eq!(rows[1].reason, None);
+    assert_eq!(rows[1].fields, vec!["metric"]);
+}
+
+#[test]
+fn a_router_lsa_with_a_link_that_a_gap_of_its_router_leaves_out_is_not_computed() {
+    let p2p = link(LinkKind::PointToPoint, R2, Some("192.0.2.1"), 10);
+    let stub = link(LinkKind::Stub, "192.0.2.0", Some("255.255.255.252"), 10);
+    let mut built = db(
+        Version::V2,
+        vec![
+            router(A0, R1, vec![p2p.clone()], 1),
+            router(A0, R2, vec![stub.clone()], 2),
+        ],
+    );
+    built.gaps.push(gap(
+        LsaType::Router,
+        Some(A0),
+        R1,
+        GapReach::Prefixes(vec![p("192.0.2.0/30")]),
+    ));
+    let collected = db(
+        Version::V2,
+        vec![
+            router(A0, R1, vec![p2p, stub.clone()], 1),
+            router(
+                A0,
+                R2,
+                vec![
+                    stub,
+                    link(LinkKind::Stub, "203.0.113.0", Some("255.255.255.0"), 10),
+                ],
+                2,
+            ),
+        ],
+    );
+    let rows = compare_databases(&built, &collected);
+    assert_eq!(
+        categories(&rows),
+        vec![(R1, Category::NotComputed), (R2, Category::Differ)]
+    );
+    assert_eq!(
+        rows[0].reason.as_deref(),
+        Some("the LSAs of 198.51.100.1 are left out")
+    );
 }
 
 #[test]
