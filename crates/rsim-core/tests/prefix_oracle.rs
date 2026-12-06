@@ -170,7 +170,7 @@ proptest! {
         for a in &addrs[1..] {
             all = all.union(&one(*a));
         }
-        let key = |v: &usize| *v % groups;
+        let key = |_: usize, v: &usize| *v % groups;
         let uni = |n: u32| if shortcut { uniform.get(&n).copied() } else { None };
         let part = all.partition_by_group(AddrField::Dst, &t, &key, &uni);
         prop_assert!(part.uncertain.is_empty());

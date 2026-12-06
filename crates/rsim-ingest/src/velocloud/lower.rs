@@ -445,7 +445,8 @@ impl<'a> L<'a> {
         m
     }
 
-    fn add(&mut self, f: impl NetFunction + 'static) {
+    fn add(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.functions.push(Arc::new(f));
     }
 
@@ -2331,14 +2332,16 @@ fn transport(
         default_vrf: Some(VrfId::new(TRANSPORT_VRF)),
         next: id("route"),
     }));
-    functions.push(Arc::new(TransportLookup {
+    let mut transport = TransportLookup {
         lookup: RouteLookup {
             meta: meta("route", all.clone()),
             tables: BTreeMap::from([(VrfId::new(TRANSPORT_VRF), fib)]),
             fallback: None,
             local: None,
         },
-    }));
+    };
+    transport.shrink_to_fit();
+    functions.push(Arc::new(transport));
     functions.push(Arc::new(NextHopResolution {
         meta: meta("nexthop", all.clone()),
         neighbours: TriePrefixTable::new(),

@@ -223,6 +223,8 @@ pub(crate) fn finish(
             let r = rsim_guard::compare_with(vrf, &computed, t, routes, sides);
             rsim_guard::mark(t, &r);
             if matches!(pass, Pass::Base) {
+                let mut computed = computed;
+                computed.shrink_to_fit();
                 tables.push((
                     vrf.to_string(),
                     BaseVrf {

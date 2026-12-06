@@ -135,6 +135,9 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch>;
     /// True if `other` has the type and the content of this function.
     fn same(&self, other: &dyn NetFunction) -> bool;
+    /// Frees the room of the tables of the function beyond their length.
+    /// A build calls it before it shares the function.
+    fn shrink_to_fit(&mut self) {}
 }
 
 /// True if `other` has the type of `a` and is equal to it.
