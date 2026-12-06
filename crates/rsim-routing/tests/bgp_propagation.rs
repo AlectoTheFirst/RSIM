@@ -1010,26 +1010,37 @@ fn two_outside_ibgp_seeds_that_tie_to_the_router_id_step_need_their_router_ids()
 }
 
 #[test]
-fn the_path_of_a_network_has_the_med_0_on_frr_and_no_med_on_ios_xe() {
-    use rsim_routing::bgp::{Network, network_offer};
+fn the_path_of_a_network_has_the_med_0_on_frr_and_the_igp_metric_on_the_cisco_platforms() {
+    use rsim_routing::bgp::{Network, NetworkRoute, network_offer};
     let n = Network {
         key: key(P),
         policy: None,
         spans: Vec::new(),
     };
-    for (platform, med) in [(Platform::FrrTraditional, Some(0)), (Platform::Iosxe, None)] {
+    let route = NetworkRoute::Present { metric: Some(20) };
+    for (platform, med) in [
+        (Platform::FrrTraditional, Some(0)),
+        (Platform::Iosxe, Some(20)),
+        (Platform::Iosxr, Some(20)),
+        (Platform::Nxos, Some(20)),
+    ] {
         let mut lab = Lab::default();
         lab.router("r1", platform, 65001, "10.255.0.1");
-        match network_offer(lab.get("r1"), &n, Some(true)) {
+        match network_offer(lab.get("r1"), &n, route) {
             Offer::Path(p) => assert_eq!(p.med, med, "{platform:?}"),
             o => panic!("{o:?}"),
         }
     }
+    // A route whose IGP metric is not known gives an unknown MED on IOS-XE.
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    let out = network_offer(lab.get("r1"), &n, NetworkRoute::Present { metric: None });
+    assert!(matches!(out, Offer::Unknown(_)), "{out:?}");
 }
 
 #[test]
 fn a_network_with_no_import_check_is_originated_with_no_route_of_its_prefix() {
-    use rsim_routing::bgp::{Network, network_offer};
+    use rsim_routing::bgp::{Network, NetworkRoute, network_offer};
     let mut lab = Lab::default();
     lab.router("r1", Platform::FrrTraditional, 65001, "10.255.0.1");
     let n = Network {
@@ -1039,14 +1050,14 @@ fn a_network_with_no_import_check_is_originated_with_no_route_of_its_prefix() {
     };
     for (check, originated) in [(Some(false), true), (Some(true), false), (None, false)] {
         lab.proc("r1").options.network_import_check = check;
-        let out = network_offer(lab.get("r1"), &n, Some(false));
+        let out = network_offer(lab.get("r1"), &n, NetworkRoute::Absent);
         assert_eq!(
             matches!(out, Offer::Path(_)),
             originated,
             "{check:?}: {out:?}"
         );
         assert!(matches!(
-            network_offer(lab.get("r1"), &n, Some(true)),
+            network_offer(lab.get("r1"), &n, NetworkRoute::Present { metric: Some(0) }),
             Offer::Path(_)
         ));
     }
@@ -1221,15 +1232,17 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
         sent_path(&xr, &[65010, 65002]),
         Err(Reason::VendorRuleNotKnown)
     );
-    // An export policy that prepends a private AS: NX-OS removes before the
-    // policy, FRR after it, and the order of IOS-XR is not known.
+    // An export policy that prepends a private AS: NX-OS and IOS-XR remove
+    // before the policy, FRR after it, and the order of IOS-XE is not known.
     let nxos = lab_of(Platform::Nxos, true);
     assert_eq!(sent_path(&nxos, &[65010]), seq(&[65001, 65020]));
     let frr = lab_of(Platform::FrrDatacenter, true);
     assert_eq!(sent_path(&frr, &[65010]), seq(&[65001]));
     let xr = lab_of(Platform::Iosxr, true);
-    assert_eq!(sent_path(&xr, &[65010]), Err(Reason::VendorRuleNotKnown));
-    assert_eq!(sent_path(&xr, &[64500]), Err(Reason::VendorRuleNotKnown));
+    assert_eq!(sent_path(&xr, &[65010]), seq(&[65001, 65020]));
+    assert_eq!(sent_path(&xr, &[64500]), seq(&[65001, 65020, 64500]));
+    let xe = lab_of(Platform::Iosxe, true);
+    assert_eq!(sent_path(&xe, &[65010]), Err(Reason::VendorRuleNotKnown));
 }
 
 #[test]
@@ -1260,6 +1273,8 @@ fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform
     assert!(tagged(Platform::Nxos, 65002, true));
     assert!(!tagged(Platform::Iosxr, 65002, true));
     assert!(tagged(Platform::Iosxr, 65001, true));
+    assert!(!tagged(Platform::Iosxe, 65002, false));
+    assert!(tagged(Platform::Iosxe, 65002, true));
 }
 
 #[test]

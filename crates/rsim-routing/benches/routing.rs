@@ -268,8 +268,13 @@ impl IgpView for View {
         Resolution::Unresolved
     }
 
-    fn has_route(&self, _device: &str, _vrf: &str, _prefix: Prefix) -> Option<bool> {
-        Some(false)
+    fn network_route(
+        &self,
+        _device: &str,
+        _vrf: &str,
+        _prefix: Prefix,
+    ) -> rsim_routing::bgp::NetworkRoute {
+        rsim_routing::bgp::NetworkRoute::Absent
     }
 }
 

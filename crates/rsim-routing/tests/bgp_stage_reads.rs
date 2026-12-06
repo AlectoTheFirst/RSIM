@@ -279,7 +279,11 @@ fn stages() -> Vec<(&'static str, Stage)> {
                     process: find(w, "r1"),
                     key: k,
                 };
-                for present in [Some(true), Some(false), None] {
+                for present in [
+                    rsim_routing::bgp::NetworkRoute::Present { metric: Some(0) },
+                    rsim_routing::bgp::NetworkRoute::Absent,
+                    rsim_routing::bgp::NetworkRoute::Unknown,
+                ] {
                     let contributors = paths().into_iter().map(BestPath::Path).collect();
                     out.push_str(&format!(
                         "{:?}\n",

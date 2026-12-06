@@ -56,9 +56,21 @@ pub enum Resolution {
 pub trait IgpView: Sync {
     fn resolve(&self, device: &str, vrf: &str, next_hop: IpAddr) -> Resolution;
 
-    /// True if the route table holds `prefix` exactly. `None` when it is
-    /// not known.
-    fn has_route(&self, device: &str, vrf: &str, prefix: Prefix) -> Option<bool>;
+    /// The route of `prefix` exactly in the route table, for a `network`
+    /// statement.
+    fn network_route(&self, device: &str, vrf: &str, prefix: Prefix) -> NetworkRoute;
+}
+
+/// The route of the prefix of a `network` statement in the route table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkRoute {
+    /// The route with its IGP metric, `None` when the metric is not known.
+    Present {
+        metric: Option<u32>,
+    },
+    Absent,
+    /// It is not known whether the table holds the route.
+    Unknown,
 }
 
 /// A path that a process receives from a peer outside the twin.
@@ -194,34 +206,41 @@ fn local_path(p: &BgpProcess, origin: LocalOrigin, spans: &[SourceSpan]) -> BgpP
     path
 }
 
-/// The path of the `network` statement `n` of `process`. `route_present`
-/// tells whether the route table holds the prefix. With the option
+/// The path of the `network` statement `n` of `process`. `route` is the
+/// route of the prefix in the route table. With the option
 /// `network_import_check` `Some(false)`, the statement originates the path
-/// with no route. The route-map of the statement runs on the path.
-pub fn network_offer(process: &BgpProcess, n: &Network, route_present: Option<bool>) -> Offer {
+/// with no route, with the IGP metric 0. The MED of the path follows
+/// `BgpProfile::network_med`. The route-map of the statement runs on the
+/// path.
+pub fn network_offer(process: &BgpProcess, n: &Network, route: NetworkRoute) -> Offer {
     let Some(profile) = process.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, process.device.clone()));
     };
-    let route_present = if process.options.network_import_check == Some(false) {
-        Some(true)
-    } else {
-        route_present
+    let not_known = |what: &str| {
+        Offer::Unknown(Unknown::new(
+            Reason::OriginationNotKnown,
+            format!(
+                "{what}network {} at {} {}",
+                n.key.prefix, process.device, process.vrf
+            ),
+        ))
     };
-    match route_present {
-        Some(true) => {}
-        Some(false) => return Offer::None,
-        None => {
-            return Offer::Unknown(Unknown::new(
-                Reason::OriginationNotKnown,
-                format!(
-                    "network {} at {} {}",
-                    n.key.prefix, process.device, process.vrf
-                ),
-            ));
-        }
-    }
+    let unchecked = process.options.network_import_check == Some(false);
+    let metric = match route {
+        NetworkRoute::Present { metric } => metric,
+        NetworkRoute::Absent if unchecked => Some(0),
+        NetworkRoute::Absent => return Offer::None,
+        NetworkRoute::Unknown if unchecked => None,
+        NetworkRoute::Unknown => return not_known(""),
+    };
     let mut path = local_path(process, LocalOrigin::Network, &n.spans);
-    path.med = profile.network_med;
+    path.med = match (profile.network_med, metric) {
+        (super::profile::NetworkMed::Fixed(m), _) => Some(m),
+        (super::profile::NetworkMed::FromIgp, Some(m)) => Some(m),
+        (super::profile::NetworkMed::FromIgp, None) => {
+            return not_known("the IGP metric of the route of ");
+        }
+    };
     let Some(name) = &n.policy else {
         return Offer::Path(path);
     };
@@ -367,8 +386,8 @@ pub(crate) fn inside(inner: &RouteKey, outer: &RouteKey) -> bool {
 /// The input of [`OriginateStage`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OriginateInput {
-    /// True if the route table holds the prefix of the key.
-    pub route_present: Option<bool>,
+    /// The route of the prefix of the key in the route table.
+    pub route_present: NetworkRoute,
     /// The best paths of the routes inside the key at the process.
     pub contributors: Vec<BestPath>,
 }
@@ -1089,7 +1108,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 }
             }
             if let Some(n) = p.networks.iter().find(|n| n.key == k) {
-                let present = net.igp.has_route(&p.device, &p.vrf, k.prefix);
+                let present = net.igp.network_route(&p.device, &p.vrf, k.prefix);
                 g.network[v] = Some(network_offer(p, n, present));
             }
             if p.aggregates.iter().any(|a| a.key == k) {
@@ -1549,8 +1568,8 @@ mod tests {
             Resolution::Resolved { cost: 1 }
         }
 
-        fn has_route(&self, _: &str, _: &str, _: Prefix) -> Option<bool> {
-            Some(true)
+        fn network_route(&self, _: &str, _: &str, _: Prefix) -> NetworkRoute {
+            NetworkRoute::Present { metric: Some(0) }
         }
     }
 

@@ -46,6 +46,7 @@ use std::sync::Arc;
 use rsim_core::{Prefix, SourceSpan};
 use rsim_functions::{Route, RouteKind, RouteProtocol};
 use rsim_guard::Class;
+use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
     AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
@@ -242,6 +243,32 @@ impl IgpTable {
     }
 }
 
+impl IgpTable {
+    /// The route of `prefix` for a `network` statement, by
+    /// [`IgpTable::has_route`], with the IGP metric 0 of a connected, a
+    /// local, a static or a discard route and the metric of an OSPF route.
+    pub fn network_route(&self, prefix: Prefix) -> NetworkRoute {
+        match self.has_route(prefix) {
+            None => NetworkRoute::Unknown,
+            Some(false) => NetworkRoute::Absent,
+            Some(true) => {
+                let metric = self.plain.get(&prefix).and_then(|r| match r.kind {
+                    RouteKind::Connected
+                    | RouteKind::Local
+                    | RouteKind::Static
+                    | RouteKind::Null => Some(0),
+                    RouteKind::Learned(RouteProtocol::Ospf) => self
+                        .ospf
+                        .get(&prefix)
+                        .and_then(|m| m.as_ref().ok().copied()),
+                    _ => None,
+                });
+                NetworkRoute::Present { metric }
+            }
+        }
+    }
+}
+
 /// The IGP view of the BGP calculation over the installed tables of each
 /// device and VRF.
 pub struct Igp<'a> {
@@ -256,10 +283,10 @@ impl IgpView for Igp<'_> {
         }
     }
 
-    fn has_route(&self, device: &str, vrf: &str, prefix: Prefix) -> Option<bool> {
+    fn network_route(&self, device: &str, vrf: &str, prefix: Prefix) -> NetworkRoute {
         self.tables
-            .get(&(device.to_string(), vrf.to_string()))?
-            .has_route(prefix)
+            .get(&(device.to_string(), vrf.to_string()))
+            .map_or(NetworkRoute::Unknown, |t| t.network_route(prefix))
     }
 }
 
@@ -2483,6 +2510,30 @@ mod tests {
         assert_eq!(t.has_route(pfx("10.0.0.0/16")), Some(true));
         assert_eq!(t.has_route(pfx("10.0.5.0/24")), None);
         assert_eq!(t.has_route(pfx("10.0.6.0/24")), Some(false));
+    }
+
+    #[test]
+    fn the_route_of_a_network_statement_has_the_igp_metric_of_its_kind() {
+        let t = view(
+            vec![
+                connected("192.0.2.0/30", "eth1"),
+                ospf("10.1.0.0/16", "192.0.2.2"),
+                ospf("10.2.0.0/16", "192.0.2.2"),
+            ],
+            &[("10.1.0.0/16", 20)],
+            &[],
+        );
+        let route = |p: &str| t.network_route(pfx(p));
+        assert_eq!(
+            route("192.0.2.0/30"),
+            NetworkRoute::Present { metric: Some(0) }
+        );
+        assert_eq!(
+            route("10.1.0.0/16"),
+            NetworkRoute::Present { metric: Some(20) }
+        );
+        assert_eq!(route("10.2.0.0/16"), NetworkRoute::Present { metric: None });
+        assert_eq!(route("10.3.0.0/16"), NetworkRoute::Absent);
     }
 
     #[test]

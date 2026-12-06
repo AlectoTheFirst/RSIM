@@ -43,9 +43,10 @@
 //!   the AS of the peer, after the outbound route map. The NX-OS 10.2(x)
 //!   configuration guide states the rule of NX-OS and the removal before
 //!   the outbound route map. The IOS-XR BGP command reference removes each
-//!   private AS. The IOS-XE BGP command reference does not settle a path
-//!   with a public AS. The order of the removal and the export policy is
-//!   not known on IOS-XR and IOS-XE.
+//!   private AS, and the outbound order of IOS-XR runs the removal of the
+//!   neighbour before the `route-policy out`, an owner decision. The IOS-XE
+//!   BGP command reference does not settle a path with a public AS. The
+//!   order of the removal and the export policy is not known on IOS-XE.
 //! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` gives the
 //!   local preference 0 to an eBGP path with the community after the
 //!   import policy, and sends the community with `send-community`. The
@@ -54,10 +55,14 @@
 //!   `send-community`. The IOS-XR configuration guide states that a
 //!   receiver acts only through a policy, and that the community goes to
 //!   an eBGP peer only with `send-community-gshut-ebgp`. The IOS-XE
-//!   configuration guide gives only a receiver policy. The send rule of
-//!   IOS-XE is not confirmed.
-//! - The MED of a `network` path: FRR `bgpd/bgp_route.c` gives the MED 0.
-//!   The Cisco platforms give no MED, which is not confirmed.
+//!   configuration guide gives only a receiver policy. IOS-XE sends no
+//!   standard community with no `send-community` line, and the community
+//!   is a standard community (RFC 8326), so IOS-XE sends it only with
+//!   `send-community`, an owner decision.
+//! - The MED of a `network` path: FRR `bgpd/bgp_route.c`
+//!   `bgp_static_update` gives the MED 0. IOS-XE, IOS-XR and NX-OS copy the
+//!   IGP metric of the route of the prefix into the MED, an owner decision
+//!   from the BGP origination rules of Cisco.
 //! - The redistribution defaults come from HST `simul/platforms.py`: the
 //!   result of an undefined route-map, the OSPF route types that
 //!   `redistribute ospf` offers, and the default route that a
@@ -163,12 +168,20 @@ pub enum GshutReceive {
 /// GRACEFUL_SHUTDOWN community.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GshutSend {
-    /// Each session.
-    Always,
     /// Each session with `send-community`.
     WithSendCommunity,
     /// Each session other than an eBGP session.
     NotEbgp,
+}
+
+/// The MED of the path of a `network` statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetworkMed {
+    /// The value.
+    Fixed(u32),
+    /// The IGP metric of the route of the prefix: 0 for a connected, a
+    /// local or a static route, and the metric of an OSPF route.
+    FromIgp,
 }
 
 /// The decision order of RFC 4271 9.1.2.2 with the vendor steps, the same
@@ -228,8 +241,7 @@ pub struct BgpProfile {
     pub remove_private: RemovePrivate,
     pub gshut_receive: GshutReceive,
     pub gshut_send: GshutSend,
-    /// The MED of the path of a `network` statement.
-    pub network_med: Option<u32>,
+    pub network_med: NetworkMed,
 }
 
 impl BgpProfile {
@@ -275,8 +287,8 @@ impl BgpProfile {
                 before_policy: None,
             },
             gshut_receive: GshutReceive::Ignore,
-            gshut_send: GshutSend::Always,
-            network_med: None,
+            gshut_send: GshutSend::WithSendCommunity,
+            network_med: NetworkMed::FromIgp,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
@@ -294,7 +306,6 @@ impl BgpProfile {
                     before_policy: Some(true),
                 },
                 gshut_receive: GshutReceive::NotKnown,
-                gshut_send: GshutSend::WithSendCommunity,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
                     ..base.redistribute
@@ -310,7 +321,7 @@ impl BgpProfile {
                 send_community_ibgp: (true, true),
                 remove_private: RemovePrivate {
                     rule: PrivateRule::EachPrivate,
-                    before_policy: None,
+                    before_policy: Some(true),
                 },
                 gshut_send: GshutSend::NotEbgp,
                 redistribute: RedistributeDefaults {
@@ -345,7 +356,7 @@ impl BgpProfile {
                     },
                     gshut_receive: GshutReceive::EbgpLowest,
                     gshut_send: GshutSend::WithSendCommunity,
-                    network_med: Some(0),
+                    network_med: NetworkMed::Fixed(0),
                     ..base
                 }
             }
