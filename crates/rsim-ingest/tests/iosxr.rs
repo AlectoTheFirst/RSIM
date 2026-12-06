@@ -246,7 +246,29 @@ fn the_states_of_key_stanzas() {
             Handled,
             Handled,
         ),
-        (&["router vrrp"], Unhandled, Unhandled),
+        (&["router vrrp"], Handled, Handled),
+        (
+            &[
+                "router vrrp",
+                "interface BE20.300",
+                "address-family ipv4",
+                "vrrp 1",
+                "text-authentication x",
+            ],
+            Irrelevant,
+            Irrelevant,
+        ),
+        (
+            &[
+                "router vrrp",
+                "interface BE20.300",
+                "address-family ipv4",
+                "vrrp 1",
+                "accept-mode disable",
+            ],
+            Unhandled,
+            Unhandled,
+        ),
     ] {
         assert_eq!(with.state(path), rib, "{path:?} with a route table");
         assert_eq!(without.state(path), no_rib, "{path:?} without one");
@@ -447,6 +469,46 @@ fn the_typed_config() {
         Some("00:00:5e:00:53:a2".parse().unwrap())
     );
     assert_eq!(cfg.hsrp[2].version.map(|v| v.0), Some(2));
+}
+
+#[test]
+fn router_vrrp_gives_the_ipv4_groups_and_the_interfaces_with_other_groups() {
+    let text = format!(
+        "{}router vrrp\n interface Bundle-Ether20.300\n  address-family ipv4\n   vrrp 1 version 3\n    address 192.0.2.250\n    address 192.0.2.251 secondary\n    priority 120\n    preempt\n    text-authentication x\n   !\n   vrrp 2\n    address 192.0.2.252\n    accept-mode disable\n   !\n  !\n !\n interface Bundle-Ether20.301\n  address-family ipv6\n   vrrp 3\n  !\n !\n!\n",
+        String::from_utf8_lossy(CONFIG)
+    );
+    let doc = iosxr::read_text(text.as_bytes());
+    let table = iosxr::table(&RouteTables::uniform(true, Default::default()));
+    let cfg = iosxr::read(&doc, &table);
+    let groups: Vec<(&str, u32, Vec<String>)> = cfg
+        .vrrp
+        .iter()
+        .map(|g| {
+            (
+                g.interface.as_str(),
+                g.group,
+                g.addresses.iter().map(|a| a.0.to_string()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (
+                "Bundle-Ether20.300",
+                1,
+                vec!["192.0.2.250".to_string(), "192.0.2.251".to_string()]
+            ),
+            ("Bundle-Ether20.300", 2, vec!["192.0.2.252".to_string()]),
+        ]
+    );
+    assert_eq!(cfg.vrrp[0].version.map(|v| v.0), Some(3));
+    assert_eq!(cfg.vrrp[0].priority.map(|p| p.0), Some(120));
+    assert!(cfg.vrrp[0].unhandled.is_empty());
+    assert_eq!(cfg.vrrp[1].unhandled, ["accept-mode disable"]);
+    let other: Vec<&str> = cfg.vrrp_other.iter().map(|o| o.0.as_str()).collect();
+    assert_eq!(other, ["Bundle-Ether20.301"]);
+    assert_eq!(iosxr::unread(&doc, &table, &cfg.read), Vec::<String>::new());
 }
 
 #[test]

@@ -305,6 +305,7 @@ mod twin {
             selected: true,
             next_hop: None,
             interface: Some(iface.into()),
+            kind: None,
             span: row_span("r1", "routes", "b1", 0),
             distance: None,
             metric: None,
@@ -335,7 +336,9 @@ mod twin {
             links: Vec::new(),
             speeds: Vec::new(),
             macs: Vec::new(),
+            lldp: None,
             ospf: None,
+            routes_v1: false,
         }
     }
 
@@ -827,16 +830,52 @@ mod twin {
         assert_eq!(code(&v), Some(ReasonCode::NoLink), "{v:?}");
     }
 
-    #[test]
-    fn a_collected_blackhole_route_drops_its_packets() {
+    /// The verdict of a packet to 198.51.100.9 with a collected route of
+    /// 198.51.100.0/24 with no gateway, `interface` and `kind`, from a
+    /// routes table of version 1 when `v1`, and the notes of the device.
+    fn null_hop(interface: Option<&str>, kind: Option<&str>, v1: bool) -> (Verdict, Vec<String>) {
         let mut col = collected();
         col.routes.push(RouteRow {
-            interface: Some("blackhole".into()),
+            interface: interface.map(Into::into),
+            kind: kind.map(Into::into),
             ..route("198.51.100.0/24", "static", "eth1")
         });
-        let (t, _) = build_with(CONFIG, &col);
-        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
-        assert!(matches!(v, Verdict::Drop(_)), "{v:?} {path:?}");
+        col.routes_v1 = v1;
+        let (t, notes) = build_with(CONFIG, &col);
+        let (_, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
+        (v, notes)
+    }
+
+    #[test]
+    fn a_collected_route_of_a_discard_kind_drops_its_packets() {
+        for kind in ["blackhole", "reject", "unreachable"] {
+            let (v, _) = null_hop(None, Some(kind), false);
+            assert!(matches!(v, Verdict::Drop(_)), "{kind}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn a_forwarding_route_on_an_interface_named_blackhole_is_no_null_route() {
+        let (v, _) = null_hop(Some("blackhole"), Some("forward"), false);
+        assert!(!matches!(v, Verdict::Drop(_)), "{v:?}");
+    }
+
+    #[test]
+    fn a_version_1_row_with_the_word_in_the_interface_is_a_null_route() {
+        let (v, _) = null_hop(Some("blackhole"), None, true);
+        assert!(matches!(v, Verdict::Drop(_)), "{v:?}");
+    }
+
+    #[test]
+    fn a_version_1_row_with_no_next_hop_and_no_interface_is_unknown_with_a_note() {
+        let (v, notes) = null_hop(None, None, true);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        assert_eq!(code(&v), Some(ReasonCode::NotCollected), "{v:?}");
+        assert!(
+            notes.iter().any(|n| n
+                == "route 198.51.100.0/24: no next hop and no interface in a routes table of version 1, which has no kind of next hop"),
+            "{notes:?}"
+        );
     }
 
     #[test]
@@ -1041,6 +1080,7 @@ mod twin {
             selected: true,
             next_hop: Some("203.0.113.10".into()),
             interface: None,
+            kind: None,
             span: row_span("r1", "routes", "b1", 9),
             distance: None,
             metric: None,
@@ -1600,4 +1640,155 @@ fn a_link_that_is_not_up_disables_its_interface_and_the_interfaces_over_it() {
     assert_eq!(off, ["eth1", "eth2", "pppoe0"]);
     let eth0 = cfg.interfaces.iter().find(|i| i.name == "eth0").unwrap();
     assert!(!eth0.disabled);
+}
+
+mod links {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rsim_core::{FunctionId, SourceSpan};
+    use rsim_ingest::collected::{Collected, LinkRow, row_span};
+    use rsim_ingest::links::{Neighbour, Summary, join};
+    use rsim_ingest::{read_json, vyos};
+
+    const CISCO_PORT: &str = "GigabitEthernet0/0/0/1";
+
+    /// The summary of the VyOS router `r1` with the host name `edge1` and
+    /// the port `eth1`, with the section `lldp` that `lldp` gives.
+    fn router(lldp: Option<Result<Vec<Neighbour>, String>>) -> Summary {
+        let cfg = vyos::read(
+            &read_json(
+                br#"{"interfaces":{"ethernet":{"eth1":{"address":["192.0.2.1/30"]}}},"system":{"host-name":"edge1"}}"#,
+            )
+            .unwrap(),
+        );
+        let col = Collected {
+            links: vec![LinkRow {
+                interface: "eth1".into(),
+                mac: Some("00:00:5e:00:53:11".into()),
+                admin_up: Some(true),
+                oper_state: Some("UP".into()),
+                parent: None,
+                vlan: None,
+                span: row_span("r1", "links", "b1", 0),
+            }],
+            lldp,
+            ..Collected::default()
+        };
+        vyos::link_summary("r1", "r1/config".into(), &cfg, &col)
+    }
+
+    /// A Cisco router `core1` with a neighbour section, whose port names
+    /// the device and the port of `remote`.
+    fn cisco(remote: Option<(&str, &str)>) -> Summary {
+        let mut s = Summary {
+            host_name: Some("core1".into()),
+            neighbour_section: true,
+            ..Summary::default()
+        };
+        s.entries.insert(
+            CISCO_PORT.into(),
+            FunctionId::new(format!("core1/handoff/{CISCO_PORT}")),
+        );
+        s.port_macs
+            .insert(CISCO_PORT.into(), "00:00:5e:00:53:a1".parse().unwrap());
+        if let Some((name, port)) = remote {
+            s.neighbours.push(Neighbour {
+                port: CISCO_PORT.into(),
+                name: Some(name.into()),
+                remote_port: Some(port.into()),
+                chassis: None,
+                port_mac: port.parse().ok(),
+                span: SourceSpan::row("core1/lldp@b1", 1),
+            });
+        }
+        s
+    }
+
+    /// The far entry functions of each port of the join.
+    fn peers(r1: Summary, core1: Summary) -> BTreeMap<String, Vec<String>> {
+        let devices = BTreeMap::from([("core1".to_string(), core1), ("r1".to_string(), r1)]);
+        let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+        let mut out = BTreeMap::new();
+        for (d, ext) in &j.devices {
+            for (p, list) in &ext.peers {
+                out.insert(
+                    format!("{d}:{p}"),
+                    list.iter().map(|x| x.target.to_string()).collect(),
+                );
+            }
+        }
+        out
+    }
+
+    fn linked() -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([
+            (
+                format!("core1:{CISCO_PORT}"),
+                vec!["r1/handoff/eth1".to_string()],
+            ),
+            (
+                "r1:eth1".to_string(),
+                vec![format!("core1/handoff/{CISCO_PORT}")],
+            ),
+        ])
+    }
+
+    fn vyos_row(port: &str) -> Neighbour {
+        Neighbour {
+            port: "eth1".into(),
+            name: Some("core1".into()),
+            remote_port: Some(port.into()),
+            chassis: None,
+            port_mac: None,
+            span: SourceSpan::row("r1/lldp@b2", 1),
+        }
+    }
+
+    #[test]
+    fn the_host_name_of_the_config_is_the_host_name_of_the_summary() {
+        assert_eq!(router(None).host_name.as_deref(), Some("edge1"));
+    }
+
+    #[test]
+    fn a_cisco_lldp_row_to_the_vyos_host_name_and_port_name_links_the_vyos_port() {
+        assert_eq!(
+            peers(router(None), cisco(Some(("edge1", "eth1")))),
+            linked()
+        );
+        assert_eq!(
+            peers(router(None), cisco(Some(("edge1.example.net", "eth1")))),
+            linked()
+        );
+        // The port ID of `lldpd` for a port with no interface alias is the
+        // MAC of the port.
+        assert_eq!(
+            peers(router(None), cisco(Some(("edge1", "00:00:5e:00:53:11")))),
+            linked()
+        );
+    }
+
+    #[test]
+    fn a_vyos_lldp_row_links_the_cisco_port() {
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        assert!(r1.neighbour_section);
+        assert_eq!(peers(r1, cisco(Some(("edge1", "eth1")))), linked());
+        // A Cisco neighbour section with no record of the link does not
+        // confirm it.
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        assert_eq!(peers(r1, cisco(None)), BTreeMap::new());
+        // With no Cisco neighbour section, the VyOS row alone gives the link.
+        let r1 = router(Some(Ok(vec![vyos_row(CISCO_PORT)])));
+        let core1 = Summary {
+            neighbour_section: false,
+            ..cisco(None)
+        };
+        assert_eq!(peers(r1, core1), linked());
+    }
+
+    #[test]
+    fn a_vyos_lldp_section_that_is_not_read_gives_no_neighbour_section() {
+        let r1 = router(Some(Err("no list lldp".into())));
+        assert!(!r1.neighbour_section && r1.neighbours.is_empty());
+        assert_eq!(peers(r1, cisco(Some(("edge1", "eth1")))), linked());
+    }
 }

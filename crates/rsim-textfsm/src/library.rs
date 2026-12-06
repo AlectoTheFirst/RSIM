@@ -47,6 +47,7 @@ builtin!(
     "cisco_xr_show_ospf_neighbor.textfsm",
     "cisco_xr_show_version.textfsm",
     "cisco_xr_show_vrf_all_detail.textfsm",
+    "cisco_xr_show_vrrp.textfsm",
 );
 
 /// The index of the templates that the crate carries.

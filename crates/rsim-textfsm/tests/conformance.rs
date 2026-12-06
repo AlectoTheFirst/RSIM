@@ -186,6 +186,7 @@ fn the_index_selects_the_template_of_each_command_of_hst() {
         ("cisco_xr", "show arp vrf all", "cisco_xr_show_arp.textfsm"),
         ("cisco_xr", "show arp", "cisco_xr_show_arp.textfsm"),
         ("cisco_xr", "show hsrp", "cisco_xr_show_hsrp.textfsm"),
+        ("cisco_xr", "show vrrp", "cisco_xr_show_vrrp.textfsm"),
         (
             "cisco_xr",
             "show ospf neighbor",

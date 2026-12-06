@@ -248,7 +248,8 @@ async fn the_first_cycle_fills_the_tables() {
                 "0",
                 "0",
                 "-",
-                "Vlan10"
+                "Vlan10",
+                "-"
             ]),
             v(&[
                 "default",
@@ -258,7 +259,8 @@ async fn the_first_cycle_fills_the_tables() {
                 "1",
                 "0",
                 "198.51.100.254%RED",
-                "Ethernet1/2"
+                "Ethernet1/2",
+                "-"
             ]),
             v(&[
                 "default",
@@ -268,6 +270,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "20",
                 "0",
                 "203.0.113.9",
+                "-",
                 "-"
             ]),
             v(&[
@@ -278,7 +281,8 @@ async fn the_first_cycle_fills_the_tables() {
                 "0",
                 "0",
                 "-",
-                "Ethernet1/2"
+                "Ethernet1/2",
+                "-"
             ]),
             v(&[
                 "RED",
@@ -288,6 +292,7 @@ async fn the_first_cycle_fills_the_tables() {
                 "200",
                 "0",
                 "192.0.2.2",
+                "-",
                 "-"
             ]),
         ]

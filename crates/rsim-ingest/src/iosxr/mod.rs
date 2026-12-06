@@ -32,6 +32,7 @@ pub const SECTIONS: &[&str] = &[
     "lldp",
     "cdp",
     "hsrp",
+    "vrrp",
     "bundle_members",
 ];
 

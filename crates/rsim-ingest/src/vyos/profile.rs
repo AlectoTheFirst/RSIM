@@ -179,10 +179,11 @@ pub const FILTERS: FilterRules = FilterRules {
     open_mode: "passive",
 };
 
-/// The words of the column `interface` of a collected route row of a next
-/// hop that discards the packets: the FRR next hop keys `blackhole`,
-/// `reject` and `unreachable`, which the VyOS route extract of
-/// `rsim-collect` writes there.
+/// The kinds of a collected route row of a next hop that discards the
+/// packets: the FRR next hop keys `blackhole`, `reject` and `unreachable`,
+/// which the VyOS route extract of `rsim-collect` writes in the column
+/// `kind`. A row of a routes table of version 1 has the word in the column
+/// `interface`.
 pub const NULL_HOPS: &[&str] = &["blackhole", "reject", "unreachable"];
 
 /// The Linux operational states of a link that passes packets: `UP`, and

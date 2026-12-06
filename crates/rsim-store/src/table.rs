@@ -39,6 +39,18 @@ pub struct TableSchema {
     pub version: u32,
     /// The columns after the prefix columns.
     pub columns: &'static [Column],
+    /// The earlier versions that the reader reads.
+    pub older: &'static [OlderSchema],
+}
+
+/// An earlier version of a table. Its columns are a subset of the columns
+/// of the current version, and each column that it does not have is
+/// nullable in the current version.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OlderSchema {
+    pub version: u32,
+    /// The columns after the prefix columns.
+    pub columns: &'static [Column],
 }
 
 /// The value of a cell.
@@ -72,6 +84,7 @@ pub const NEIGHBOURS: TableSchema = TableSchema {
         col("mac", Str, true),
         col("state", Str, true),
     ],
+    older: &[],
 };
 
 /// Interface addresses.
@@ -79,6 +92,7 @@ pub const ADDRESSES: TableSchema = TableSchema {
     name: "addresses",
     version: 1,
     columns: &[col("interface", Str, false), col("prefix", Str, false)],
+    older: &[],
 };
 
 /// Link state of the interfaces.
@@ -94,6 +108,7 @@ pub const LINKS: TableSchema = TableSchema {
         col("parent", Str, true),
         col("vlan", U64, true),
     ],
+    older: &[],
 };
 
 /// Link speeds in Mbit/s and the duplex.
@@ -105,12 +120,29 @@ pub const LINK_SPEEDS: TableSchema = TableSchema {
         col("mbps", U64, true),
         col("duplex", Str, true),
     ],
+    older: &[],
 };
 
-/// The collected RIB.
+/// The columns of version 1 of [`ROUTES`].
+const ROUTE_COLUMNS_V1: &[Column] = &[
+    col("vrf", Str, false),
+    col("prefix", Str, false),
+    col("protocol", Str, false),
+    col("selected", Bool, false),
+    col("distance", U64, true),
+    col("metric", U64, true),
+    col("next_hop", Str, true),
+    col("interface", Str, true),
+];
+
+/// The collected RIB. The column `kind` holds the kind of the next hop of
+/// the row: `forward` for a next hop that forwards, and `blackhole`,
+/// `reject` or `unreachable` for a next hop that discards the packets. It
+/// is null in a row of a vendor whose source does not give the kind, and
+/// in a row of version 1. A row of version 1 has no column `kind`.
 pub const ROUTES: TableSchema = TableSchema {
     name: "routes",
-    version: 1,
+    version: 2,
     columns: &[
         col("vrf", Str, false),
         col("prefix", Str, false),
@@ -120,7 +152,12 @@ pub const ROUTES: TableSchema = TableSchema {
         col("metric", U64, true),
         col("next_hop", Str, true),
         col("interface", Str, true),
+        col("kind", Str, true),
     ],
+    older: &[OlderSchema {
+        version: 1,
+        columns: ROUTE_COLUMNS_V1,
+    }],
 };
 
 /// The MAC address table of a switch: the VLAN, the MAC address, the port
@@ -134,6 +171,7 @@ pub const MAC_TABLE: TableSchema = TableSchema {
         col("port", Str, true),
         col("kind", Str, true),
     ],
+    older: &[],
 };
 
 /// Client attachment: a client with its access point or switch port.
@@ -151,6 +189,7 @@ pub const CLIENTS: TableSchema = TableSchema {
         col("switch_mac", Str, true),
         col("switch_port", U64, true),
     ],
+    older: &[],
 };
 
 /// The state of each VeloCloud edge of an enterprise.
@@ -162,6 +201,7 @@ pub const VELOCLOUD_EDGE_STATE: TableSchema = TableSchema {
         col("edge_state", Str, true),
         col("ha_state", Str, true),
     ],
+    older: &[],
 };
 
 /// The state of each WAN link of a VeloCloud edge.
@@ -177,6 +217,7 @@ pub const VELOCLOUD_LINK_STATE: TableSchema = TableSchema {
         col("vpn_state", Str, true),
         col("backup_state", Str, true),
     ],
+    older: &[],
 };
 
 /// The exits of the overlay route table of a VeloCloud enterprise:
@@ -193,6 +234,7 @@ pub const VELOCLOUD_ROUTE: TableSchema = TableSchema {
         col("state", Str, true),
         col("cost", U64, true),
     ],
+    older: &[],
 };
 
 /// The BGP sessions of the VeloCloud edges of an enterprise.
@@ -205,6 +247,7 @@ pub const VELOCLOUD_BGP_SESSION: TableSchema = TableSchema {
         col("neighbour_as", Str, true),
         col("state", Str, true),
     ],
+    older: &[],
 };
 
 /// All tables, sorted by name.
@@ -234,20 +277,79 @@ impl TableSchema {
     }
 
     pub fn arrow_schema(&self) -> Arc<Schema> {
-        let fields: Vec<Field> = self
-            .all_columns()
-            .map(|c| {
-                let ty = match c.ty {
-                    ColType::Str => DataType::Utf8,
-                    ColType::U64 => DataType::UInt64,
-                    ColType::Bool => DataType::Boolean,
-                };
-                Field::new(c.name, ty, c.nullable)
-            })
-            .collect();
-        Arc::new(Schema::new(fields))
+        arrow_schema_of(self.columns)
     }
 
+    /// The columns of a version of the table after the prefix columns:
+    /// the current version or a version of `older`.
+    pub fn columns_of(&self, version: u32) -> Option<&'static [Column]> {
+        if version == self.version {
+            return Some(self.columns);
+        }
+        self.older
+            .iter()
+            .find(|o| o.version == version)
+            .map(|o| o.columns)
+    }
+
+    /// The Arrow schema of a version of the table.
+    pub fn arrow_schema_of_version(&self, version: u32) -> Option<Arc<Schema>> {
+        self.columns_of(version).map(arrow_schema_of)
+    }
+
+    /// The batch of an older version in the schema of the current version.
+    /// A column that the older version does not have is null in each row.
+    pub fn upgrade(&self, batch: &RecordBatch) -> Result<RecordBatch, StoreError> {
+        let n = batch.num_rows();
+        let cols: Vec<ArrayRef> = self
+            .all_columns()
+            .map(|c| match batch.column_by_name(c.name) {
+                Some(a) => Ok(a.clone()),
+                None if c.nullable => Ok(match c.ty {
+                    ColType::Str => {
+                        let mut b = StringBuilder::new();
+                        (0..n).for_each(|_| b.append_null());
+                        Arc::new(b.finish()) as ArrayRef
+                    }
+                    ColType::U64 => {
+                        let mut b = UInt64Builder::with_capacity(n);
+                        (0..n).for_each(|_| b.append_null());
+                        Arc::new(b.finish())
+                    }
+                    ColType::Bool => {
+                        let mut b = BooleanBuilder::with_capacity(n);
+                        (0..n).for_each(|_| b.append_null());
+                        Arc::new(b.finish())
+                    }
+                }),
+                None => Err(StoreError::Integrity(format!(
+                    "{} has no column {} and the column is not nullable",
+                    self.name, c.name
+                ))),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(RecordBatch::try_new(self.arrow_schema(), cols)?)
+    }
+}
+
+/// The Arrow schema of the prefix columns and `columns`.
+fn arrow_schema_of(columns: &[Column]) -> Arc<Schema> {
+    let fields: Vec<Field> = PREFIX_COLUMNS
+        .iter()
+        .chain(columns.iter())
+        .map(|c| {
+            let ty = match c.ty {
+                ColType::Str => DataType::Utf8,
+                ColType::U64 => DataType::UInt64,
+                ColType::Bool => DataType::Boolean,
+            };
+            Field::new(c.name, ty, c.nullable)
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+impl TableSchema {
     /// Checks that each row has the columns of the table with the right
     /// types.
     pub fn check(&self, rows: &[Row]) -> Result<(), StoreError> {
@@ -352,6 +454,21 @@ mod tests {
         sorted.dedup();
         assert_eq!(names, sorted);
         assert_eq!(table("routes"), Some(&ROUTES));
+    }
+
+    #[test]
+    fn each_column_that_an_older_version_lacks_is_nullable() {
+        for t in TABLES {
+            for o in t.older {
+                assert!(o.version < t.version, "{}", t.name);
+                for c in t.columns {
+                    match o.columns.iter().find(|x| x.name == c.name) {
+                        Some(x) => assert_eq!(x, c, "{} {}", t.name, c.name),
+                        None => assert!(c.nullable, "{} {}", t.name, c.name),
+                    }
+                }
+            }
+        }
     }
 
     #[test]
