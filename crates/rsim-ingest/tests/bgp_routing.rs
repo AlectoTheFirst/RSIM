@@ -136,6 +136,73 @@ fn row(e: &Estate, device: &str, prefix: &str) -> (Category, String, Vec<String>
     )
 }
 
+/// The inputs with the config and the route table of x2 changed by `config`
+/// and `rib`.
+fn inputs_x2(config: impl Fn(String) -> String, rib: impl Fn(String) -> String) -> Vec<Input> {
+    let mut out = inputs();
+    for i in &mut out {
+        if let Input::Iosxr {
+            name,
+            config: c,
+            sections,
+            ..
+        } = i
+            && name == "x2"
+        {
+            *c = config(String::from_utf8(c.clone()).unwrap()).into_bytes();
+            let r = sections.get_mut("rib").unwrap();
+            r.0 = rib(String::from_utf8(r.0.clone()).unwrap()).into_bytes();
+        }
+    }
+    out
+}
+
+/// The computed route of `prefix` of `device`, with its kind.
+fn computed(e: &Estate, device: &str, prefix: &str) -> Option<String> {
+    e.guard[device]
+        .iter()
+        .find(|r| r.vrf == "default" && r.prefix.to_string() == prefix)
+        .and_then(|r| r.computed.as_ref())
+        .map(|v| v.kind.clone())
+}
+
+#[test]
+fn a_collected_default_route_of_an_ios_xr_router_is_originated_into_ospf() {
+    let e = assemble(inputs_x2(
+        |c| {
+            c.replace(
+                " router-id 192.0.2.2\n",
+                " router-id 192.0.2.2\n default-information originate\n",
+            )
+        },
+        |r| {
+            r.replace(
+                "O    192.0.2.1/32",
+                "S*   0.0.0.0/0 [1/0] via 198.51.100.5, 1d00h\nO    192.0.2.1/32",
+            )
+        },
+    ));
+    assert_eq!(computed(&e, "x1", "0.0.0.0/0").as_deref(), Some("ospf"));
+}
+
+#[test]
+fn a_host_prefix_of_a_loopback_is_redistributed_as_a_connected_route() {
+    let e = assemble(inputs_x2(
+        |c| {
+            c.replace(" router-id 192.0.2.2\n", " router-id 192.0.2.2\n redistribute connected\n")
+                .replace(
+                    "router ospf CORE",
+                    "interface Loopback3\n ipv4 address 203.0.113.200 255.255.255.255\n!\nrouter ospf CORE",
+                )
+        },
+        |r| r,
+    ));
+    assert_eq!(
+        computed(&e, "x1", "203.0.113.200/32").as_deref(),
+        Some("ospf")
+    );
+}
+
 /// The BGP routes of the twin with their devices.
 const BGP_ROUTES: &[(&str, &str)] = &[
     ("n1", "192.0.2.64/27"),

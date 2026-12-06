@@ -50,7 +50,7 @@ pub fn router_input(
     for i in ifaces {
         for (a, l) in &i.addresses {
             let max = if a.is_ipv4() { 32 } else { 128 };
-            if i.up && *l < max {
+            if i.up && *l <= max {
                 input
                     .connected
                     .entry(i.vrf.clone())
