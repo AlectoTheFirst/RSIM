@@ -275,8 +275,8 @@ pub struct VxlanDecap {
     pub meta: Meta,
     /// The VRF of the underlay.
     pub underlay: VrfId,
-    /// The addresses of the local tunnel end. `None` takes each
-    /// destination.
+    /// The addresses of the local tunnel end and the multicast groups of
+    /// its VNIs. `None` takes each destination.
     pub local_ends: Option<Vec<IpAddr>>,
     /// The segment and the next function of each VNI.
     pub vnis: BTreeMap<u32, (Segment, FunctionId)>,
@@ -444,17 +444,34 @@ impl NetFunction for VxlanDecap {
         };
         push_nonempty(&mut out, other);
         match &self.plain {
-            Some(next) => push_nonempty(
-                &mut out,
-                self.meta.forward(
-                    non_vxlan,
-                    next,
-                    ReasonCode::Passed,
-                    "no VXLAN encapsulation",
-                    ctx.clone(),
-                    state,
-                ),
-            ),
+            Some(next) => {
+                let refused = non_vxlan.intersect(&all_vxlan);
+                push_nonempty(
+                    &mut out,
+                    self.meta.forward(
+                        non_vxlan.difference(&refused),
+                        next,
+                        ReasonCode::Passed,
+                        "no VXLAN encapsulation",
+                        ctx.clone(),
+                        state,
+                    ),
+                );
+                push_nonempty(
+                    &mut out,
+                    self.meta.forward(
+                        refused,
+                        next,
+                        ReasonCode::Passed,
+                        format!(
+                            "VXLAN packets outside the VRF {} or to no tunnel end of {}",
+                            self.underlay, self.meta.device
+                        ),
+                        ctx.clone(),
+                        state,
+                    ),
+                );
+            }
             None => {
                 let d = non_vxlan.decapsulate();
                 let other_encap = non_vxlan.difference(&d.plain);
