@@ -2363,21 +2363,7 @@ fn assemble_pass(
                             .collect(),
                     })
                     .collect();
-                let statics: Vec<(String, Prefix, Option<IpAddr>)> = cfg
-                    .static_routes
-                    .iter()
-                    .filter(|r| r.table.is_none())
-                    .filter_map(|r| {
-                        let p: Prefix = r.prefix.parse().ok()?;
-                        let gws: Vec<Option<IpAddr>> = if r.gateways.is_empty() {
-                            vec![None]
-                        } else {
-                            r.gateways.iter().map(|g| g.parse().ok()).collect()
-                        };
-                        Some(gws.into_iter().map(move |g| ("default".to_string(), p, g)))
-                    })
-                    .flatten()
-                    .collect();
+                let statics = vyos_statics(&cfg.static_routes);
                 ospf_in.insert(
                     name.clone(),
                     ospf_inputs::router_input(
@@ -5049,14 +5035,68 @@ fn cisco_ifaces<'a>(
     .collect()
 }
 
-/// The prefixes of the static routes of an NX-OS, IOS-XR or IOS-XE config by
-/// VRF.
-fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix, Option<IpAddr>)> {
+/// The next hops of the static routes of the main table of a VyOS config.
+/// A route with no next hop that the reader reads has one next hop that is
+/// not known.
+fn vyos_statics(routes: &[vyos::config::StaticRoute]) -> Vec<ospf_inputs::StaticHop> {
+    let mut out = Vec::new();
+    for r in routes.iter().filter(|r| r.table.is_none()) {
+        let Ok(prefix) = r.prefix.parse::<Prefix>() else {
+            continue;
+        };
+        let hop = |key: String, gateway, interface, discard| ospf_inputs::StaticHop {
+            vrf: "default".to_string(),
+            prefix,
+            gateway,
+            interface,
+            distance: r.distances.get(&key).copied().unwrap_or(1),
+            discard,
+            unread: !r.unhandled.is_empty(),
+        };
+        let before = out.len();
+        for g in &r.gateways {
+            let gateway = g.parse().ok();
+            let mut h = hop(format!("next-hop {g}"), gateway, None, false);
+            h.unread |= gateway.is_none();
+            out.push(h);
+        }
+        for i in &r.interfaces {
+            out.push(hop(format!("interface {i}"), None, Some(i.clone()), false));
+        }
+        if r.blackhole {
+            out.push(hop("blackhole".to_string(), None, None, true));
+        }
+        if out.len() == before {
+            let mut h = hop(String::new(), None, None, false);
+            h.unread = true;
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// The next hops of the static routes of an NX-OS, IOS-XR or IOS-XE config.
+/// A `Null0` interface is a discard route.
+fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<ospf_inputs::StaticHop> {
     routes
         .iter()
         .filter_map(|r| {
             let gateway = r.next_hop.as_deref().and_then(|g| g.parse().ok());
-            Some((r.vrf.clone(), r.prefix.parse().ok()?, gateway))
+            let discard = r
+                .interface
+                .as_deref()
+                .is_some_and(|i| i.to_ascii_lowercase().starts_with("null"));
+            Some(ospf_inputs::StaticHop {
+                vrf: r.vrf.clone(),
+                prefix: r.prefix.parse().ok()?,
+                gateway,
+                interface: r.interface.clone().filter(|_| !discard),
+                distance: r.preference,
+                discard,
+                unread: !r.unhandled.is_empty()
+                    || (r.next_hop.is_some() && gateway.is_none())
+                    || (r.next_hop.is_none() && r.interface.is_none()),
+            })
         })
         .collect()
 }

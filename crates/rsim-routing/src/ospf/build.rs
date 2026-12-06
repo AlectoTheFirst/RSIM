@@ -85,6 +85,9 @@ pub struct RouterInput {
     pub statics: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the gateways of each static route.
     pub static_gateways: BTreeMap<String, BTreeMap<Prefix, BTreeSet<IpAddr>>>,
+    /// By VRF: the prefixes of the static routes whose install is not
+    /// known. Their redistribution is a gap.
+    pub static_gaps: BTreeMap<String, Vec<Prefix>>,
     /// By VRF: the installed BGP routes for redistribution. A VRF with no
     /// entry has BGP routes that are not known.
     pub bgp: BTreeMap<String, BgpRoutes>,
@@ -113,6 +116,7 @@ impl RouterInput {
             connected: BTreeMap::new(),
             statics: BTreeMap::new(),
             static_gateways: BTreeMap::new(),
+            static_gaps: BTreeMap::new(),
             bgp: BTreeMap::new(),
             default_route: BTreeSet::new(),
             addresses: BTreeMap::new(),
@@ -1390,6 +1394,25 @@ impl<'a> Builder<'a> {
             let prefixes: Vec<Prefix> = list
                 .map(|l| l.iter().copied().filter(usable).collect())
                 .unwrap_or_default();
+            if r.source == Source::Static {
+                let unknown: Vec<Prefix> = p
+                    .input
+                    .static_gaps
+                    .get(vrf)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(usable)
+                    .collect();
+                if !unknown.is_empty() {
+                    left.push((
+                        GapReach::Prefixes(unknown),
+                        format!(
+                            "the external LSAs of the static routes of {rid} whose install is not known are left out"
+                        ),
+                    ));
+                }
+            }
             if let Some(b) = bgp {
                 let unknown: Vec<Prefix> = b.unknown.iter().copied().filter(usable).collect();
                 if !unknown.is_empty() {
@@ -1566,7 +1589,16 @@ impl<'a> Builder<'a> {
             for r in &p.cfg.redistribute {
                 let list = match &r.source {
                     Source::Connected => p.input.connected.get(vrf),
-                    Source::Static => p.input.statics.get(vrf),
+                    Source::Static => {
+                        external |= p
+                            .input
+                            .static_gaps
+                            .get(vrf)
+                            .into_iter()
+                            .flatten()
+                            .any(|x| family_ok(version, x.addr()) && x.len() > 0);
+                        p.input.statics.get(vrf)
+                    }
                     Source::Bgp | Source::Other(_) => {
                         external = true;
                         continue;
@@ -3160,5 +3192,47 @@ mod tests {
             l.lsa_type == LsaType::External
                 && matches!(l.body, Body::External { prefix, .. } if prefix == pfx)
         }));
+    }
+
+    #[test]
+    fn a_static_route_whose_install_is_not_known_is_a_gap_with_no_external_lsa() {
+        let pfx: Prefix = "203.0.113.0/24".parse().unwrap();
+        let mut r1 = make_proc(
+            "10.0.0.1",
+            BTreeMap::new(),
+            vec![iface(
+                "eth0",
+                BACKBONE,
+                "192.0.2.1",
+                30,
+                NetworkType::PointToPoint,
+                false,
+                true,
+            )],
+        );
+        r1.redistribute.push(Redistribute {
+            source: Source::Static,
+            metric: Some(20),
+            metric_type: Some(2),
+            route_map: None,
+            span: SourceSpan::line("cfg", 1),
+        });
+        let mut in1 = RouterInput::new(
+            RouterConfig {
+                processes: vec![r1],
+            },
+            Platform::Iosxe,
+        );
+        in1.static_gaps.insert("default".to_string(), vec![pfx]);
+        let built = build(&BTreeMap::from([("r1".to_string(), in1)]));
+        let db = &built.databases[&key("r1")];
+        assert!(!db.iter_lsas().any(|l| l.lsa_type == LsaType::External));
+        assert!(
+            db.own_gaps
+                .iter()
+                .any(|g| g.reach == GapReach::Prefixes(vec![pfx])),
+            "{:#?}",
+            db.own_gaps
+        );
     }
 }
