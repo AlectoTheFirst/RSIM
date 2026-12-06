@@ -438,8 +438,14 @@ impl<'t> Executor<'t> {
             let Verdict::Deliver(d) = b.verdict else {
                 continue;
             };
+            // A routed egress delivers to a host whose network is not in
+            // the twin.
+            let routed = b
+                .steps
+                .last()
+                .is_some_and(|s| s.kind == FunctionKind::Egress);
             let result = match d {
-                Destination::Endpoint(_) => {
+                Destination::Endpoint(e) => {
                     match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
                         (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
                             Some(f) => {
@@ -485,7 +491,10 @@ impl<'t> Executor<'t> {
                                         self.try_run(&rs, &ing, f, &q, reply_state, branches)
                                     });
                                     match r {
-                                        Ok(o) => {
+                                        Ok(mut o) => {
+                                            if routed {
+                                                assume_reply_start(&mut o.run, e, dev, iface);
+                                            }
                                             let sa = self.twin.arena(None);
                                             ReplyResult::Ran(Box::new(assemble(
                                                 mode,
@@ -948,6 +957,25 @@ fn assemble(
         runs,
         summary,
         replies,
+    }
+}
+
+/// Sets the assumption that the host sends its reply to the interface of
+/// the delivery on each first step of a reply run.
+fn assume_reply_start(
+    run: &mut Run,
+    e: &rsim_core::EndpointId,
+    dev: &DeviceId,
+    iface: &InterfaceId,
+) {
+    if let RunBody::Walked(nodes) = &mut run.body
+        && let Some(root) = nodes.first_mut()
+    {
+        for edge in &mut root.edges {
+            edge.step
+                .assumption
+                .get_or_insert_with(|| format!("{e} sends the reply to {dev} on {iface}"));
+        }
     }
 }
 

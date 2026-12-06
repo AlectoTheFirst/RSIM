@@ -16,7 +16,7 @@ A frame has 0, 1 or 2 VLAN tags, each with its VLAN, its priority and its TPID: 
 
 The encapsulation kinds are GRE, VXLAN, MPLS, WireGuard and VCMP. A VCMP encapsulation has its segment in the bits of the VXLAN network identifier, `PacketSet::vcmp_segment` selects the packets of a segment, and the JSON shows the segment as `segment`. A packet has at most one encapsulation: `PacketSet::encapsulate` moves the current header to the inner level and puts the outer header in the current fields, and `PacketSet::decapsulate` brings it back. The inner level is free for a packet with no encapsulation, and `PacketSet::has_free_levels` checks this in the tests. An outer header states each field. The JSON shows the inner header as `inner` of the current header.
 
-A path query runs on the set of its packet; the design note gives the rule for an unstated field. The ingress of a query comes from `--ingress` or from the attachment records and edge interfaces of the twin.
+A path query runs on the set of its packet; the design note gives the rule for an unstated field. The ingress of a query comes from `--ingress` or from the attachment records and edge interfaces of the twin. The reply of a delivered packet starts at the interface of the delivery. When a routed `Egress` delivered the packet, the first step of each reply branch has the assumption `<endpoint> sends the reply to <device> on <interface>`.
 
 ## Commands
 
