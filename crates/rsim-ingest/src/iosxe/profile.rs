@@ -381,15 +381,24 @@ pub const FILTERS: FilterRules = FilterRules {
 /// native VLAN on a trunk and is dropped on an access port: "Troubleshoot
 /// Unknown Protocol Drops in Catalyst 9000 Switches", Cisco document
 /// 224586. The access port rule does not hold with `switchport voice vlan
-/// dot1p`, a line that the lowering does not read. The handling of a frame
-/// with the tag of the native VLAN has no source and is `Unknown`.
+/// dot1p`, a line that the lowering does not read. On a trunk with no
+/// `vlan dot1q tag native` line, a frame with the tag of the native VLAN goes
+/// to the native VLAN: "Cisco Catalyst 9000 Series Switches, IOS XE Layer 2
+/// Configuration Guide", chapter "Configuring VLAN Trunks", where a trunk
+/// takes the untagged frames and the frames tagged with the native VLAN, and
+/// sends the frames of the native VLAN untagged. The Silicon One switches
+/// C9500X and C9600X differ in the defects CSCvv89010 and CSCww08111. A trunk
+/// with the `vlan dot1q tag native` line is not lowered. On an access port,
+/// the handling of a frame with the tag of the native VLAN has no source and
+/// is `Unknown`.
 pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     let mut t = rsim_functions::TagRules::not_known(native);
-    t.priority_tagged = if trunk {
-        rsim_functions::TagAction::Native
+    if trunk {
+        t.priority_tagged = rsim_functions::TagAction::Native;
+        t.native_tagged = rsim_functions::TagAction::Native;
     } else {
-        rsim_functions::TagAction::Drop
-    };
+        t.priority_tagged = rsim_functions::TagAction::Drop;
+    }
     t
 }
 
@@ -472,3 +481,24 @@ pub const GATE: &[Entry] = &[
     ("vlan configuration ..", Scope::Vlan),
     ("vlan dot1q tag native ..", Scope::None),
 ];
+
+#[cfg(test)]
+mod tests {
+    use rsim_functions::TagAction;
+
+    #[test]
+    fn a_trunk_takes_a_frame_with_the_tag_of_the_native_vlan_into_the_native_vlan() {
+        assert_eq!(
+            super::port_tags(true, Some(1)).native_tagged,
+            TagAction::Native
+        );
+    }
+
+    #[test]
+    fn an_access_port_keeps_a_frame_with_the_tag_of_its_vlan_unknown() {
+        assert!(matches!(
+            super::port_tags(false, Some(10)).native_tagged,
+            TagAction::Unknown(_)
+        ));
+    }
+}
