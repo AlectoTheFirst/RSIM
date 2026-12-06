@@ -223,7 +223,15 @@ pub fn lower(
     };
     let gws = l.gateways(&active, &st, col, &names, super::layer2::vpc_ok(cfg, &st));
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-    let tunnel = super::vxlan::plan(cfg, &st, &active, &gws, added, &mut l);
+    let tunnel = super::vxlan::plan(
+        cfg,
+        &st,
+        &active,
+        &gws,
+        ext.vpc_peer.as_ref(),
+        added,
+        &mut l,
+    );
     if let super::vxlan::Plan::Exact(t) = &tunnel {
         l.out.evpn_next_hop = Some(t.routed_source);
     }

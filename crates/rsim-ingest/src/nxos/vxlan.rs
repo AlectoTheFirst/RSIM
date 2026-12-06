@@ -35,9 +35,13 @@ pub(super) struct L3Vni {
     /// The SVI of the VLAN of the VNI, where a decapsulated packet enters
     /// the VRF. `None` if the switch has no such SVI.
     pub svi: Option<String>,
-    /// The local router MAC: the collected MAC of the SVI on a switch with
-    /// no lowered vPC domain, or why it is not known.
+    /// The local router MAC, the collected MAC of the SVI, or why it is not
+    /// known.
     pub rmac: Result<Mac, String>,
+    /// The router MACs that the decapsulation accepts, or why they are not
+    /// known: the local router MAC, and on a vPC switch with `peer-gateway`
+    /// also the MAC of the same SVI of the vPC peer.
+    pub accept: Result<Vec<Mac>, String>,
     pub spans: Vec<SourceSpan>,
 }
 
@@ -110,6 +114,7 @@ pub(super) fn plan(
     st: &State,
     active: &[Interface],
     gws: &BTreeMap<String, Gateway>,
+    vpc_peer: Option<&crate::links::VpcPeer>,
     added: bool,
     l: &mut L<'_>,
 ) -> Plan {
@@ -248,20 +253,54 @@ pub(super) fn plan(
                 m.vni
             ));
         }
-        let rmac = match (&n.virtual_rmac, vpc, &svi) {
-            (Some(_), _, _) => Err("advertise virtual-rmac not lowered".to_string()),
-            (None, true, _) => Err(format!(
-                "VNI {}: router MAC of a vPC tunnel end not known",
-                m.vni
-            )),
-            (None, false, None) => Err(format!("VNI {}: no active SVI in VRF {vrf}", m.vni)),
-            (None, false, Some(s)) => match gws.get(s).and_then(|g| g.svi_mac.clone()) {
-                Some((mac, span)) => {
-                    vspans.push(span);
-                    Ok(mac)
-                }
+        let local = match &svi {
+            None => Err(format!("VNI {}: no active SVI in VRF {vrf}", m.vni)),
+            Some(s) => match gws.get(s).and_then(|g| g.svi_mac.clone()) {
+                Some((mac, span)) => Ok((s, mac, span)),
                 None => Err(format!("VNI {}: no collected MAC of {s}", m.vni)),
             },
+        };
+        // A vPC switch accepts the router MAC of its peer only with
+        // `peer-gateway`. The Cisco Nexus 9000 Series NX-OS VXLAN
+        // Configuration Guide, Releases 9.3(x) to 10.6(x), section "vPC
+        // Considerations for VXLAN Deployment", states "The vPC
+        // peer-gateway feature must be enabled on both peers to facilitate
+        // NVE RMAC/VMAC programming on both peers."
+        let peer_gateway = cfg.vpc_domain.as_ref().filter(|d| d.peer_gateway);
+        let (rmac, accept) = match (&n.virtual_rmac, vpc, local) {
+            (Some(_), _, _) => {
+                let why = "advertise virtual-rmac not lowered".to_string();
+                (Err(why.clone()), Err(why))
+            }
+            (None, _, Err(why)) => (Err(why.clone()), Err(why)),
+            (None, false, Ok((_, mac, span))) => {
+                vspans.push(span);
+                (Ok(mac), Ok(vec![mac]))
+            }
+            (None, true, Ok((s, mac, span))) => {
+                let peer = vpc_peer.and_then(|p| p.svi_macs.get(s.as_str()).copied());
+                match (peer_gateway, peer) {
+                    (Some(d), Some(pm)) => {
+                        vspans.push(span);
+                        vspans.push(l.span(d.lines));
+                        let mut macs = vec![mac, pm];
+                        macs.sort();
+                        macs.dedup();
+                        (Ok(mac), Ok(macs))
+                    }
+                    (None, _) => {
+                        let why = format!(
+                            "VNI {}: router MAC of a vPC tunnel end with no peer-gateway not known",
+                            m.vni
+                        );
+                        (Err(why.clone()), Err(why))
+                    }
+                    (Some(_), None) => {
+                        let why = format!("VNI {}: no collected MAC of {s} on the vPC peer", m.vni);
+                        (Err(why.clone()), Err(why))
+                    }
+                }
+            }
         };
         l3.insert(
             vrf.clone(),
@@ -269,6 +308,7 @@ pub(super) fn plan(
                 vni: m.vni,
                 svi,
                 rmac,
+                accept,
                 spans: vspans,
             },
         );
@@ -751,11 +791,12 @@ impl L<'_> {
         }));
         ends.sort();
         ends.dedup();
-        let rmacs: Option<BTreeMap<VrfId, Result<Mac, String>>> = (!t.l3.is_empty()).then(|| {
-            t.l3.iter()
-                .map(|(v, x)| (VrfId::new(v), x.rmac.clone()))
-                .collect()
-        });
+        let rmacs: Option<BTreeMap<VrfId, Result<Vec<Mac>, String>>> =
+            (!t.l3.is_empty()).then(|| {
+                t.l3.iter()
+                    .map(|(v, x)| (VrfId::new(v), x.accept.clone()))
+                    .collect()
+            });
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
             meta,
