@@ -85,7 +85,8 @@ fn supported(r: &super::state::VlanRow) -> bool {
 }
 
 /// The interfaces in the form of the NX-OS layer 2 lowering. A port with an
-/// address, with a sub-interface or with `no switchport` is a routed port. A
+/// IPv4 or IPv6 address, a sub-interface, a port with a sub-interface and a
+/// port with `no switchport` are routed ports. A
 /// switch port with no `switchport mode` line gets an unhandled line, so it
 /// gives `Unknown`. So does each switch port of a switch whose VLANs are not
 /// in the running config, unless the section `vlans` gives them, and each
@@ -111,7 +112,9 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             });
             let routed = i.switchport == Some(false)
                 || !i.addresses.is_empty()
+                || !i.ipv6.is_empty()
                 || i.dynamic_address.is_some()
+                || i.name.contains('.')
                 || has_sub;
             let switchport = if routed { Some(false) } else { i.switchport };
             let mut unhandled = i.unhandled.clone();

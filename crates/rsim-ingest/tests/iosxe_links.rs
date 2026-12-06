@@ -2312,3 +2312,19 @@ fn the_arp_rows_of_an_untagged_routed_port_have_no_vlan() {
         "{rows:?}"
     );
 }
+
+#[test]
+fn a_port_with_only_an_ipv6_address_is_no_switch_port() {
+    let from = "interface GigabitEthernet1/0/47\n description uplink member\n switchport trunk allowed vlan 10,20,99\n switchport mode trunk\n channel-group 1 mode active\n";
+    let text = String::from_utf8(acc1_clean()).unwrap();
+    assert!(text.contains(from));
+    let text = text.replacen(
+        from,
+        "interface GigabitEthernet1/0/47\n description uplink member\n ipv6 address 2001:db8:10::1/64\n",
+        1,
+    );
+    let t = twin_of(campus_with(text.as_bytes()));
+    let port = |p: &str| t.function(&FunctionId::new(format!("acc1/port/{p}/in")));
+    assert!(port("GigabitEthernet1/0/1").is_some());
+    assert!(port("GigabitEthernet1/0/47").is_none());
+}

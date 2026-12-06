@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind, VrfId};
+use rsim_core::{FunctionId, Header, PROTO_TCP, PROTO_UDP, VerdictKind, VrfId};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_functions::RouteLookup;
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
@@ -1852,4 +1852,19 @@ fn a_secondary_address_with_a_dotted_mask_is_secondary() {
         .map(|a| (a.prefix.as_str(), a.secondary))
         .collect();
     assert_eq!(flags, [("192.0.2.1/24", false), ("198.51.100.1/24", true)]);
+}
+
+#[test]
+fn a_sub_interface_with_no_address_is_no_switch_port() {
+    let text = format!(
+        "system default switchport\n{}interface Ethernet1/5.20\n  no shutdown\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let t = estate_of(text.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let port = |p: &str| t.function(&FunctionId::new(format!("leaf1/port/{p}/in")));
+    assert!(port("Ethernet1/5").is_some());
+    assert!(port("Ethernet1/5.20").is_none());
 }

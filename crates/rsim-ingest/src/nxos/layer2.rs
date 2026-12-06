@@ -55,10 +55,12 @@ pub(super) fn bd_of(dev: &str, vlan: u16) -> BridgeDomainId {
 
 /// True for the name of a physical port or a port channel: `Ethernet1/1`
 /// and `port-channel10` of NX-OS, and `GigabitEthernet1/0/1`,
-/// `TwentyFiveGigE1/0/1` and `Port-channel1` of IOS-XE.
+/// `TwentyFiveGigE1/0/1` and `Port-channel1` of IOS-XE. A sub-interface
+/// name, with a dot, is no switch port.
 fn is_switch_port(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
-    l.starts_with("port-channel") || l.contains("ethernet") || l.contains("gige")
+    !l.contains('.')
+        && (l.starts_with("port-channel") || l.contains("ethernet") || l.contains("gige"))
 }
 
 /// The plan of a switch port.
