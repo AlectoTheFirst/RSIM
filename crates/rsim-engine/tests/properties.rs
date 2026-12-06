@@ -527,6 +527,7 @@ proptest! {
             }],
             hosts: BTreeMap::new(),
             stacked: stacked_bds,
+            mtu: None,
         };
         let in_300 = Context {
             bridge_domain: Attr::Known(bd(300)),
