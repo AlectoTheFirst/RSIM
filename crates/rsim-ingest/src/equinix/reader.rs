@@ -110,8 +110,12 @@ pub struct EdgeInterface {
     pub kind: Option<String>,
     pub mac: Option<Mac>,
     pub status: Option<String>,
-    /// `operationStatus`, for example `UP` or `DOWN`.
+    /// `operationalStatus`, else `operationStatus`, for example `UP` or
+    /// `DOWN`. It is `None` when the 2 keys differ.
     pub operation_status: Option<String>,
+    /// `operationalStatus` and `operationStatus` when they differ, case
+    /// ignored.
+    pub operation_conflict: Option<(String, String)>,
 }
 
 /// A Network Edge device.
@@ -422,6 +426,11 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
             .list("interfaces")
             .into_iter()
             .filter_map(|i| {
+                let (operation_status, operation_conflict) =
+                    match (i.text("operationalStatus"), i.text("operationStatus")) {
+                        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => (None, Some((a, b))),
+                        (a, b) => (a.or(b), None),
+                    };
                 Some(EdgeInterface {
                     name: i.text("name")?,
                     id: i.text("id"),
@@ -429,7 +438,8 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
                     kind: i.text("type"),
                     mac: i.str("macAddress").and_then(|m| m.trim().parse().ok()),
                     status: i.text("status"),
-                    operation_status: i.text("operationStatus"),
+                    operation_status,
+                    operation_conflict,
                 })
             })
             .collect();
