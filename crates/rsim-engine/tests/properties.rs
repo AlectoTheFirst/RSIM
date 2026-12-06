@@ -4,13 +4,15 @@
 
 use proptest::prelude::*;
 use rsim_core::{
-    AddrCond, AlternativeKind, Attr, Context, FieldValue, FlowState, Header, InterfaceId, Match,
-    MatchClass, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP, PROTO_TCP, PROTO_UDP, PacketSet,
-    PortCond, Rewrite, RulePredicate, SetArena, SetBase, SourceSpan, Uniform, ValueCond, VlanTag,
+    AddrCond, AlternativeKind, Attr, Context, FieldValue, FlowState, Header, InterfaceId, Mac,
+    Match, MatchClass, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP, PROTO_TCP, PROTO_UDP,
+    PacketSet, PortCond, Prefix, PrefixTable, Rewrite, RulePredicate, SetArena, SetBase,
+    SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
 };
 use rsim_engine::{Executor, Query, Twin, check_partition};
 use rsim_functions::{
-    AclMatch, Egress, EgressMode, HostPort, Link, Meta, PortState, Rule, RuleAction, RuleBody, Tag,
+    AclMatch, Egress, EgressMode, HostMac, HostPort, HostResolution, Link, Meta, PortState, Rule,
+    RuleAction, RuleBody, Tag,
 };
 use rsim_topologies::*;
 
@@ -384,6 +386,52 @@ proptest! {
             }
         } else {
             prop_assert!(out.iter().all(|b| b.alternative.is_none()));
+        }
+    }
+
+    /// A host resolution with 2 or more gateways partitions its input in
+    /// each candidate gateway and is deterministic.
+    #[test]
+    fn a_host_resolution_with_2_or_more_gateways_partitions_each_candidate(
+        known in prop::collection::btree_set(0..ADDRS.len(), 1..6),
+        local in prop::collection::btree_set(
+            prop_oneof![Just("10.20.0.0/24"), Just("172.31.10.0/24"), Just("192.0.2.0/24")],
+            0..3,
+        ),
+        gateways in prop::collection::btree_set(0xa0u8..0xb0, 2..5),
+        headers in prop::collection::vec(header(), 1..4),
+    ) {
+        let host = |m: u8| HostMac {
+            mac: Mac([0x00, 0x00, 0x5e, 0x00, 0x53, m]),
+            spans: Vec::new(),
+        };
+        let mut hosts = TriePrefixTable::new();
+        for (i, a) in known.iter().enumerate() {
+            hosts.insert(Prefix::host(ip(ADDRS[*a])), host(u8::try_from(i).unwrap()));
+        }
+        let f = HostResolution {
+            meta: Meta::new("sw1/host/port/1", "sw1", &generic_router()),
+            interface: InterfaceId::new("port/1"),
+            hosts,
+            local: local.iter().map(|p| p.parse().unwrap()).collect(),
+            gateway: gateways.iter().map(|m| host(*m)).collect(),
+            next: fid("sw1/port/1/in"),
+        };
+        let arena = SetArena::standalone();
+        let input = headers
+            .iter()
+            .map(|h| PacketSet::single(&arena, &h.clone().untagged()))
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let out = f.apply(&input, &Context::default(), &FlowState::new());
+        prop_assert!(check_partition(&input, &out).is_ok(), "{:?}", check_partition(&input, &out));
+        prop_assert_eq!(&out, &f.apply(&input, &Context::default(), &FlowState::new()));
+        for b in &out {
+            if let Some(a) = &b.alternative {
+                prop_assert_eq!(a.kind, AlternativeKind::Candidate);
+                prop_assert_eq!(a.count as usize, gateways.len());
+                prop_assert!(b.assumption.is_some());
+            }
         }
     }
 }
