@@ -1514,12 +1514,21 @@ fn assemble_layers(
         );
         let now = build(source.0.builder, "with the source layers")?;
         let rules = |d: &str| topo.vendors.get(d).and_then(|v| filter_rules(v));
+        // True if the base config or a config after a layer of the device
+        // has the word, or a config is not read.
         let word = |d: &str, word: &str| {
-            let doc = inputs
-                .iter()
-                .find_map(|i| Stack::of(i, d))
-                .and_then(|s| s.read(&s.texts[0]).ok());
-            doc.is_none_or(|doc| preview::has_word(&doc.root, word))
+            let texts = |s: &Stack| {
+                s.texts
+                    .iter()
+                    .any(|t| !matches!(s.read(t), Ok(doc) if !preview::has_word(&doc.root, word)))
+            };
+            match stacks.get(d) {
+                Some(s) => texts(s),
+                None => inputs
+                    .iter()
+                    .find_map(|i| Stack::of(i, d))
+                    .is_none_or(|s| texts(&s)),
+            }
         };
         let no_tables = BTreeMap::new();
         let check = crate::session_check::Check {
