@@ -548,6 +548,23 @@ impl NetFunction for VcmpDecap {
             ContextAttr::NeighbourTarget,
         ]
     }
+    /// The branch of the packets with no VCMP encapsulation keeps the
+    /// context. The successor of that branch is not the successor of a
+    /// segment.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.plain.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.provides()
+        }
+    }
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.plain.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.clears()
+        }
+    }
     fn reads(&self) -> Vec<Dependency> {
         vec![overlay_object(&self.meta)]
     }
@@ -683,6 +700,15 @@ impl NetFunction for TransportLookup {
     }
     fn provides(&self) -> Vec<ContextAttr> {
         self.lookup.provides()
+    }
+    fn clears(&self) -> Vec<ContextAttr> {
+        self.lookup.clears()
+    }
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        self.lookup.provides_to(next)
+    }
+    fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        self.lookup.clears_to(next)
     }
     fn reads(&self) -> Vec<Dependency> {
         self.lookup.reads()
