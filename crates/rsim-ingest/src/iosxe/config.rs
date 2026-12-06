@@ -314,7 +314,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 cfg.filtered_vlans
                     .extend(list.unwrap_or_else(|| vec![(1, 4094)]));
             }
-            ["vlan", "dot1q", "tag", "native"] if r.state(&[&s.key]) == State::Unhandled => {
+            ["vlan", "dot1q", "tag", "native", ..] if r.state(&[&s.key]) == State::Unhandled => {
                 cfg.native_tagging = Some(table.report_key(&s.key));
             }
             ["vtp", "mode", m] if r.state(&[&s.key]) == State::Handled => {
