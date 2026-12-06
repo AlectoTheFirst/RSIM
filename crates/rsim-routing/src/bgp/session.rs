@@ -328,7 +328,6 @@ pub fn export(
     }
     if neighbor.graceful_shutdown {
         let send = match profile.gshut_send {
-            GshutSend::Always => true,
             GshutSend::WithSendCommunity => neighbor.send_community,
             GshutSend::NotEbgp => out != SessionKind::Ebgp,
         };

@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::Prefix;
@@ -93,6 +94,8 @@ pub struct Igp {
     pub unresolved: std::collections::BTreeSet<(String, IpAddr)>,
     pub unknown: std::collections::BTreeSet<(String, IpAddr)>,
     pub routes: std::collections::BTreeSet<(String, Prefix)>,
+    /// The IGP metric of a route of `routes`, 0 when it has none.
+    pub metrics: BTreeMap<(String, Prefix), u32>,
 }
 
 impl rsim_routing::bgp::IgpView for Igp {
@@ -110,8 +113,20 @@ impl rsim_routing::bgp::IgpView for Igp {
         }
     }
 
-    fn has_route(&self, device: &str, _vrf: &str, prefix: Prefix) -> Option<bool> {
-        Some(self.routes.contains(&(device.to_string(), prefix)))
+    fn network_route(
+        &self,
+        device: &str,
+        _vrf: &str,
+        prefix: Prefix,
+    ) -> rsim_routing::bgp::NetworkRoute {
+        use rsim_routing::bgp::NetworkRoute;
+        let k = (device.to_string(), prefix);
+        if !self.routes.contains(&k) {
+            return NetworkRoute::Absent;
+        }
+        NetworkRoute::Present {
+            metric: self.metrics.get(&k).copied().or(Some(0)),
+        }
     }
 }
 

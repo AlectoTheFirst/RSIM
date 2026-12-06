@@ -2557,7 +2557,7 @@ fn prefix_matchers<'a>(net: &'a Net<'a>) -> Vec<&'a super::lists::PrefixList> {
 struct PecNetwork {
     proc_idx: usize,
     policy: Option<String>,
-    has_route: Option<bool>,
+    has_route: super::propagate::NetworkRoute,
     spans: Vec<SourceSpan>,
 }
 
@@ -2616,7 +2616,7 @@ fn pec_signature(
         for &(pi, ni) in ns {
             let p = net.procs[pi];
             let n = &p.networks[ni];
-            let has_route = net.igp.has_route(&p.device, &p.vrf, prefix);
+            let has_route = net.igp.network_route(&p.device, &p.vrf, prefix);
             networks.push(PecNetwork {
                 proc_idx: pi,
                 policy: n.policy.clone(),
@@ -3329,8 +3329,13 @@ mod tests {
             Resolution::Resolved { cost: 1 }
         }
 
-        fn has_route(&self, _: &str, _: &str, _: Prefix) -> Option<bool> {
-            Some(true)
+        fn network_route(
+            &self,
+            _: &str,
+            _: &str,
+            _: Prefix,
+        ) -> super::super::propagate::NetworkRoute {
+            super::super::propagate::NetworkRoute::Present { metric: Some(0) }
         }
     }
 

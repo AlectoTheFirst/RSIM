@@ -49,12 +49,12 @@ pub use process::{
     OspfRouteType, PolicySet, RedistSource, Redistribution, VrfTargets,
 };
 pub use profile::{
-    BgpProfile, ConfedMed, DECISION_ORDER, GshutReceive, GshutSend, MatchReads, PrivateRule,
-    RedistributeDefaults, RemovePrivate, UndefinedPolicy,
+    BgpProfile, ConfedMed, DECISION_ORDER, GshutReceive, GshutSend, MatchReads, NetworkMed,
+    PrivateRule, RedistributeDefaults, RemovePrivate, UndefinedPolicy,
 };
 pub use propagate::{
-    BestPath, BgpInput, IgpView, InputError, Observed, OriginateInput, OriginateStage, Resolution,
-    Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
+    BestPath, BgpInput, IgpView, InputError, NetworkRoute, Observed, OriginateInput,
+    OriginateStage, Resolution, Seed, Selection, aggregate_as_path, aggregate_offer, network_offer,
 };
 pub use redistribute::{IgpRoute, IgpSource, RedistributeStage, redistribute_offer};
 pub use session::{Offer, Session, SessionEnd, SessionStage, export, receive};
