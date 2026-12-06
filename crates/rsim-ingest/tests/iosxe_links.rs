@@ -2565,6 +2565,7 @@ fn r1_stacked(protocol: Option<&str>) -> Input {
             selected: true,
             next_hop: None,
             interface: Some("eth1.100.20".into()),
+            kind: None,
             span: row_span("r1", "routes", "b2", 0),
             distance: None,
             metric: None,
