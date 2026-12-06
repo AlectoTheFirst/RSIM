@@ -63,6 +63,7 @@ const ENTRIES: &[Entry] = &[
     e("interface */no shutdown", Handled, Subtree),
     e("interface */no switchport", Handled, Subtree),
     e("interface */vrf member *", Handled, Subtree),
+    e("interface */encapsulation dot1q *", Handled, Subtree),
     e("interface */ip address ..", Handled, Subtree),
     e("interface */ipv6 address ..", Handled, Subtree),
     e("interface */ipv6 link-local ..", Handled, Subtree),

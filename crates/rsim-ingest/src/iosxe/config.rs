@@ -69,8 +69,11 @@ pub struct Interface {
     pub qos_out: Option<(String, Lines)>,
     pub mtu: Option<(u32, Lines)>,
     pub ip_mtu: Option<(u32, Lines)>,
-    /// The VLAN of `encapsulation dot1Q`, true for a `native` VLAN.
+    /// The VLAN of `encapsulation dot1Q`, true for a `native` VLAN. The
+    /// outer VLAN with `second-dot1q`.
     pub dot1q: Option<(u16, bool, Lines)>,
+    /// The inner VLAN of `encapsulation dot1Q <outer> second-dot1q <inner>`.
+    pub second_dot1q: Option<u16>,
     /// The port-channel of a member port, from `channel-group`.
     pub channel_group: Option<(u32, Lines)>,
     /// `Some(true)` with a `switchport` line, `Some(false)` with
@@ -486,6 +489,13 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         ["encapsulation", "dot1Q", v, rest @ ..] => match (vlan(v), rest) {
             (Some(v), []) => i.dot1q = Some((v, false, lines)),
             (Some(v), ["native"]) => i.dot1q = Some((v, true, lines)),
+            (Some(v), ["second-dot1q", c]) => match vlan(c) {
+                Some(c) => {
+                    i.dot1q = Some((v, false, lines));
+                    i.second_dot1q = Some(c);
+                }
+                None => return false,
+            },
             _ => return false,
         },
         ["channel-group", n, ..] => match n.parse() {

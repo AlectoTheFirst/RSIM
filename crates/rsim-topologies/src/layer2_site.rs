@@ -66,7 +66,8 @@ pub fn layer2_site() -> TwinBuilder {
         macs: BTreeSet::from([R1_MAC]),
         untagged: Some(r.id("in/eth0")),
         unknown_mac_reason: None,
-        tagged: BTreeMap::from([(20, r.id("in/eth0.20"))]),
+        tagged: BTreeMap::from([(rsim_core::VlanTag::dot1q(20), r.id("in/eth0.20"))]),
+        stacked: BTreeMap::new(),
     });
     add!(r.ingress("eth0", "vrf", 2));
     add!(r.ingress("eth0.20", "vrf", 3));

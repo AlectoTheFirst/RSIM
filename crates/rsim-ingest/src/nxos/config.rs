@@ -84,6 +84,8 @@ pub struct Interface {
     pub anycast_gateway: bool,
     /// The text of the `description` line.
     pub description: Option<(String, Lines)>,
+    /// The VLAN of `encapsulation dot1q` of a routed sub-interface.
+    pub dot1q: Option<u16>,
     /// The masked lines of the unhandled options of the interface.
     pub unhandled: Vec<String>,
     pub lines: Lines,
@@ -854,6 +856,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             }
             ["ip", "nat", "outside"] => {
                 i.nat = Some((NatRole::Outside, lines));
+                true
+            }
+            ["encapsulation", "dot1q", v] => {
+                match v.parse::<u16>() {
+                    Ok(v) if (1..=4094).contains(&v) => i.dot1q = Some(v),
+                    _ => i.unhandled.push(r.table.report_key(&c.key)),
+                }
                 true
             }
             _ => false,

@@ -904,6 +904,7 @@ impl L<'_> {
                             .collect(),
                         untagged: Some(self.id(&format!("in/{name}"))),
                         tagged: BTreeMap::new(),
+                        stacked: BTreeMap::new(),
                     });
                 }
             }

@@ -352,6 +352,8 @@ pub enum Tag {
     Untagged,
     /// The frames leave with this tag and no inner tag.
     Vlan(VlanTag),
+    /// The frames leave with the outer tag and the inner tag.
+    Two(VlanTag, VlanTag),
 }
 
 impl Egress {
@@ -384,6 +386,8 @@ impl Egress {
                             .rewrite(&self.rewrite)
                             .set_vlan(Some(t))
                             .clear_inner_vlan(),
+                        Tag::Two(outer, inner) => crate::circuit::Tags::two(outer, inner)
+                            .put(&input.rewrite(&self.rewrite)),
                     },
                     peer,
                     ReasonCode::LinkHandOff,
@@ -773,5 +777,47 @@ mod tests {
         assert_eq!(w.vlan, FieldValue::Known(100));
         assert_eq!(w.vlan_tpid, FieldValue::Known(0x9100));
         assert_eq!(out[0].packets, input.set_vlan(Some(tag)));
+    }
+
+    #[test]
+    fn an_egress_with_2_tags_sets_the_outer_and_the_inner_tag() {
+        let outer = VlanTag {
+            vlan: 100,
+            tpid: 0x88a8,
+        };
+        let inner = VlanTag::dot1q(20);
+        let f = Egress {
+            meta: Meta {
+                id: FunctionId::new("r1/out/eth0.100.20"),
+                device: rsim_core::DeviceId::new("r1"),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".to_string(),
+            },
+            interface: InterfaceId::new("eth0.100.20"),
+            mode: EgressMode::Transparent,
+            link: Some(Link {
+                peer: Some(FunctionId::new("sw1/port/1/in")),
+                delay_ns: None,
+                provenance: Vec::new(),
+                facts: None,
+            }),
+            rewrite: Rewrite::default(),
+            tag: Tag::Two(outer, inner),
+            exit: None,
+        };
+        let arena = SetArena::standalone();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let input = PacketSet::single(
+            &arena,
+            &Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP).with_dst_port(53),
+        );
+        let out = f.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(w.vlan, FieldValue::Known(100));
+        assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
+        assert_eq!(w.inner_vlan, FieldValue::Known(20));
+        assert_eq!(w.inner_vlan_tpid, FieldValue::Known(0x8100));
     }
 }

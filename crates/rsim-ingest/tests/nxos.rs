@@ -2091,3 +2091,101 @@ interface Ethernet1/1
         .collect();
     assert_eq!(targets, ["r2/handoff/Ethernet1/1"], "{:?}", j.notes);
 }
+
+#[test]
+fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "interface mgmt0\n",
+        "interface Ethernet1/2.100\n  encapsulation dot1q 100\n  ip address 192.0.2.245/30\n  no shutdown\n\ninterface mgmt0\n",
+        1,
+    );
+    let mut c1 = collected();
+    c1.links.push(link("Ethernet1/2", "00:00:5e:00:53:e2"));
+    c1.links.push(link("Ethernet1/2.100", "00:00:5e:00:53:e2"));
+    c1.routes.push(route(
+        "default",
+        "192.0.2.244/30",
+        "direct",
+        "Eth1/2.100",
+        None,
+    ));
+    c1.neighbours.push(arp(
+        "Ethernet1/2.100",
+        "192.0.2.246",
+        "00:00:5e:00:53:77",
+        14,
+    ));
+    let mut s1 = sections();
+    s1.insert(
+        "lldp".into(),
+        (
+            br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+                {"l_port_id":"Eth1/2","sys_name":"r1","chassis_id":"0000.5e00.5377","port_id":"eth1"}]}}"#
+                .to_vec(),
+            "leaf1/lldp".into(),
+        ),
+    );
+    let text = String::from_utf8(include_bytes!("fixtures/vyos/r1-config.json").to_vec()).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    json["interfaces"]["ethernet"]["eth1"]["vif"] =
+        serde_json::json!({"100": {"address": "192.0.2.246/30"}});
+    let router = Collected {
+        links: vec![LinkRow {
+            span: row_span("r1", "links", "b4", 0),
+            ..link("eth1", "00:00:5e:00:53:77")
+        }],
+        neighbours: vec![NeighbourRow {
+            span: row_span("r1", "neighbours", "b5", 0),
+            ..arp("eth1.100", "192.0.2.245", "00:00:5e:00:53:e2", 0)
+        }],
+        ..Collected::default()
+    };
+    let e = assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: config.into_bytes(),
+            file: "leaf1/config@000000000000".into(),
+            collected: c1,
+            sections: s1,
+        },
+        Input::Vyos {
+            name: "r1".into(),
+            config: serde_json::to_vec(&json).unwrap(),
+            file: "r1/config".into(),
+            collected: router,
+        },
+    ]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.246", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(
+        has(
+            &all,
+            "leaf1/out/Ethernet1/2.100 leave on Ethernet1/2.100 to r1/handoff/eth1"
+        ),
+        "{all:#?}"
+    );
+    assert!(
+        has(&all, "r1/handoff/eth1 VLAN 100 to r1/in/eth1.100"),
+        "{all:#?}"
+    );
+    let h = Header::request(ip("192.0.2.246"), ip("192.0.2.245"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("r1", "eth1.100")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/handoff/Ethernet1/2 VLAN 100 to leaf1/in/Ethernet1/2.100"
+        ),
+        "{steps:#?}"
+    );
+}

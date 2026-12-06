@@ -58,6 +58,10 @@ pub struct Interface {
     /// The path and the lines of each unhandled stanza of the interface,
     /// from the coverage report ([`set_unhandled`]).
     pub unhandled: Vec<(String, Lines)>,
+    /// The VLAN tags of a subinterface, the outer tag first: one tag for a
+    /// `vif` or a `vif-s`, 2 tags for a `vif-c`. Empty for an interface with
+    /// no tag.
+    pub tags: Vec<rsim_core::VlanTag>,
     pub lines: Lines,
 }
 
@@ -538,11 +542,67 @@ fn read_interfaces(r: &mut Reader, ifs: &Stanza, c: &mut Config) {
                     let name = format!("{}.{}", i.key, v.key);
                     let mut vif = read_interface(r, v, name, kind);
                     vif.disabled |= parent_disabled;
+                    if let Ok(id) = v.key.parse::<u16>() {
+                        vif.tags = vec![rsim_core::VlanTag::dot1q(id)];
+                    }
                     c.interfaces.push(vif);
+                }
+            }
+            if let Some(stacks) = i.get("vif-s") {
+                r.mark(stacks);
+                for v in members(stacks) {
+                    read_stacked(r, c, i, v, (key, kind), parent_disabled);
                 }
             }
         }
     }
+}
+
+/// Reads a `vif-s` subinterface `v` of the interface `i` and its `vif-c`
+/// subinterfaces. The S-tag has the TPID of `protocol`
+/// ([`super::profile::vif_s_tpid`]). A VLAN or a protocol that does not
+/// read is an unhandled stanza of the subinterface.
+fn read_stacked(
+    r: &mut Reader,
+    c: &mut Config,
+    i: &Stanza,
+    v: &Stanza,
+    (key, kind): (&str, Kind),
+    parent_disabled: bool,
+) {
+    r.mark(v);
+    let path = format!("interfaces {key} {} vif-s {}", i.key, v.key);
+    let mut outer = read_interface(r, v, format!("{}.{}", i.key, v.key), kind);
+    outer.disabled |= parent_disabled;
+    let protocol = r.text(v, "protocol");
+    let tag = match (
+        v.key.parse::<u16>(),
+        super::profile::vif_s_tpid(protocol.as_deref()),
+    ) {
+        (Ok(vlan), Some(tpid)) => Some(rsim_core::VlanTag { vlan, tpid }),
+        _ => None,
+    };
+    match tag {
+        Some(t) => outer.tags = vec![t],
+        None => outer.unhandled.push((path.clone(), Lines::of(v))),
+    }
+    if let Some(inner) = v.get("vif-c") {
+        r.mark(inner);
+        for cv in members(inner) {
+            r.mark(cv);
+            let name = format!("{}.{}.{}", i.key, v.key, cv.key);
+            let mut sub = read_interface(r, cv, name, kind);
+            sub.disabled |= outer.disabled;
+            match (tag, cv.key.parse::<u16>()) {
+                (Some(t), Ok(id)) => sub.tags = vec![t, rsim_core::VlanTag::dot1q(id)],
+                _ => sub
+                    .unhandled
+                    .push((format!("{path} vif-c {}", cv.key), Lines::of(cv))),
+            }
+            c.interfaces.push(sub);
+        }
+    }
+    c.interfaces.push(outer);
 }
 
 fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Interface {
@@ -609,6 +669,7 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
         port: r.text(s, "port"),
         peers,
         unhandled: Vec::new(),
+        tags: Vec::new(),
         lines: Lines::of(s),
     }
 }

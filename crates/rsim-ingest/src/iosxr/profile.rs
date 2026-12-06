@@ -159,6 +159,14 @@ pub const COMPUTED_THROUGH_DEFAULT: bool = false;
 /// confirmed against a device.
 pub const ETHERNET_HEADER_BYTES: u64 = 14;
 
+/// The TPID of both tags of a sub-interface with `encapsulation dot1q
+/// <outer> second-dot1q <inner>`: "Understand IOS XR L2VPN Services and
+/// Features", Cisco document 116453, section "Incoming Interface Matching",
+/// where this form "uses the Ethertype 0x8100 for the outer and inner tags".
+/// A `dot1q tunneling ethertype` line on the parent port is unhandled, and a
+/// sub-interface with 2 tags takes the unhandled lines of its parent port.
+pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
 /// The bytes of one 802.1Q tag that the MTU of `show interfaces` holds on
 /// top of the Ethernet header, for the encapsulation `802.1Q Virtual LAN`
 /// with one VLAN. Not confirmed against a device.

@@ -1549,19 +1549,15 @@ fn a_forwarding_setting_of_the_system_makes_each_packet_of_the_router_unknown() 
 }
 
 #[test]
-fn a_vif_s_makes_the_frames_of_its_port_unknown() {
+fn a_vif_s_leaves_the_frames_of_the_other_vlans_of_its_port() {
+    let (kind, _) = kind_and_steps(&run(&twin(), "192.0.2.50", "198.18.0.1", 443));
     let t = twin_edited(|v| {
         v["interfaces"]["ethernet"]["eth0"]["vif-s"] =
             serde_json::json!({"200": {"address": "198.51.100.1/30"}});
     });
-    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
-    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        steps
-            .iter()
-            .any(|s| s.starts_with("r1/handoff/eth0 ") && s.contains("vif-s")),
-        "{steps:#?}"
-    );
+    let (with_vif_s, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    assert_eq!(with_vif_s, kind, "{steps:#?}");
+    assert!(!steps.iter().any(|s| s.contains("vif-s")), "{steps:#?}");
 }
 
 #[test]
