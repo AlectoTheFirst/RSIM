@@ -355,6 +355,7 @@ impl Node {
             let meta = self.meta(&name);
             let span = self.span();
             b.add(Egress {
+                mtu: None,
                 meta,
                 interface: self.ifaces[i].clone(),
                 mode: EgressMode::Routed,

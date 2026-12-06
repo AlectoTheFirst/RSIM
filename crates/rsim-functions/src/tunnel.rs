@@ -6,11 +6,13 @@ use std::net::IpAddr;
 use rsim_core::{
     AddrField, Attr, Branch, BridgeDomainId, Context, ContextAttr, Dependency, Destination, Encap,
     FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header, HeaderField, InterfaceId,
-    Mac, NetFunction, NextHop, Outcome, PROTO_UDP, PacketSet, PortId, Prefix, PrefixTable, Reason,
-    ReasonCode, Rewrite, SessionMatch, SourceSpan, TriePrefixTable, VrfId, ZoneId,
+    Mac, MtuCondition, NetFunction, NextHop, Outcome, PROTO_UDP, PacketSet, PortId, Prefix,
+    PrefixTable, Reason, ReasonCode, Rewrite, SessionMatch, SourceSpan, TriePrefixTable, VrfId,
+    ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
+use crate::profile::Overhead;
 
 /// The identity methods of a tunnel function. A tunnel end writes the
 /// marking: the outer header has its own DSCP and ECN.
@@ -129,6 +131,8 @@ pub struct VxlanEncap {
     /// source MAC the local router MAC. A peer with no router MAC gives
     /// `Unknown`. `None` keeps the inner MACs.
     pub router_macs: Option<RouterMacs>,
+    /// The bytes that the encapsulation adds, from the vendor profile.
+    pub overhead: Overhead,
 }
 
 impl VxlanEncap {
@@ -321,13 +325,15 @@ impl NetFunction for VxlanEncap {
             c,
             state,
         );
-        push_nonempty(
-            &mut out,
+        push_nonempty(&mut out, {
+            let done = done.with_mtu(MtuCondition::Encapsulation(
+                self.overhead.bytes(peer.is_ipv6()),
+            ));
             match assumption {
                 Some(a) => done.with_assumption(a),
                 None => done,
-            },
-        );
+            }
+        });
         push_nonempty(
             &mut out,
             self.meta.unknown(
@@ -607,14 +613,16 @@ impl NetFunction for VxlanDecap {
             };
             push_nonempty(
                 &mut out,
-                self.meta.forward(
-                    inner,
-                    next,
-                    ReasonCode::Decapsulated,
-                    format!("VXLAN VNI {vni}, {segment}"),
-                    c,
-                    state,
-                ),
+                self.meta
+                    .forward(
+                        inner,
+                        next,
+                        ReasonCode::Decapsulated,
+                        format!("VXLAN VNI {vni}, {segment}"),
+                        c,
+                        state,
+                    )
+                    .with_mtu(MtuCondition::Decapsulation),
             );
         }
         let other = match &self.unmatched {
@@ -747,12 +755,15 @@ pub struct WireguardEncap {
     pub next: FunctionId,
     /// The DSCP of the outer header, from the vendor profile.
     pub dscp: FieldValue<u8>,
+    /// The bytes that the encapsulation adds, from the vendor profile.
+    pub overhead: Overhead,
 }
 
 /// The settings of a WireGuard encapsulation other than its peers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireguardSettings {
     pub dscp: FieldValue<u8>,
+    pub overhead: Overhead,
     pub listen_port: Option<u16>,
     pub unknown: Option<String>,
     pub src_zone: Attr<ZoneId>,
@@ -791,6 +802,7 @@ impl WireguardEncap {
             underlay: s.underlay,
             next: s.next,
             dscp: s.dscp,
+            overhead: s.overhead,
         }
     }
 
@@ -887,6 +899,9 @@ impl WireguardEncap {
                     state,
                 );
                 b.spans = peer.spans.clone();
+                b.mtu = Some(MtuCondition::Encapsulation(
+                    self.overhead.bytes(dst.is_ipv6()),
+                ));
                 push_nonempty(out, b);
             }
         }

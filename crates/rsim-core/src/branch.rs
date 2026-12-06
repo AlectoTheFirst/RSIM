@@ -4,6 +4,7 @@ use crate::context::Context;
 use crate::delay::Delay;
 use crate::flow_state::FlowState;
 use crate::id::{FunctionId, PortId};
+use crate::mtu::MtuCondition;
 use crate::outcome::{Outcome, Reason};
 use crate::packet_set::PacketSet;
 use crate::provenance::SourceSpan;
@@ -71,6 +72,8 @@ pub struct Branch {
     pub alternative: Option<Alternative>,
     pub flood_copy: Option<FloodCopy>,
     pub rate_condition: Option<RateCondition>,
+    /// The MTU effect of the step on the packets of the branch.
+    pub mtu: Option<MtuCondition>,
     /// A statement that the collected data does not prove and on which the
     /// result of the branch depends.
     pub assumption: Option<String>,
@@ -83,8 +86,8 @@ pub struct Branch {
 }
 
 impl Branch {
-    /// A branch with no alternative, flood copy, rate condition, assumption
-    /// or spans.
+    /// A branch with no alternative, flood copy, rate condition, MTU
+    /// condition, assumption or spans.
     pub fn new(
         packets: PacketSet,
         outcome: Outcome,
@@ -103,6 +106,7 @@ impl Branch {
             alternative: None,
             flood_copy: None,
             rate_condition: None,
+            mtu: None,
             assumption: None,
             rib_guard: None,
             spans: Vec::new(),
@@ -121,6 +125,11 @@ impl Branch {
 
     pub fn with_rib_guard(mut self, f: RibGuardFlag) -> Self {
         self.rib_guard = Some(f);
+        self
+    }
+
+    pub fn with_mtu(mut self, c: MtuCondition) -> Self {
+        self.mtu = Some(c);
         self
     }
 

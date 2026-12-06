@@ -44,6 +44,16 @@ pub const PBR_BEFORE_DNAT: bool = true;
 /// `drivers/net/wireguard/send.c`: DSCP 0 and the ECN of the inner packet.
 pub const WIREGUARD_OUTER_DSCP: u8 = 0;
 
+/// The bytes that a WireGuard encapsulation adds to a packet: the header of
+/// a transport data message of 16 bytes, the Poly1305 tag of 16 bytes, the
+/// outer UDP header of 8 bytes and the outer IPv4 header of 20 bytes or
+/// IPv6 header of 40 bytes. "WireGuard: Next Generation Kernel Network
+/// Tunnel", section 5.4.6, "Subsequent Messages: Transport Data Messages".
+pub const WIREGUARD_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
+    ipv4: Some(60),
+    ipv6: Some(80),
+};
+
 /// The UDP ports of the packets that a gate path of a relay changes, by
 /// path. The DHCP relay takes the DHCP ports of RFC 2131 section 4.1, and
 /// the DHCPv6 relay the ports of RFC 8415 section 7.2. The broadcast relay

@@ -1429,6 +1429,7 @@ mod tests {
             stacked: BTreeMap::new(),
         });
         b.add(Egress {
+            mtu: None,
             meta: meta("r1/out/wan0", "r1"),
             interface: InterfaceId::new("wan0"),
             mode: EgressMode::Transparent,

@@ -231,6 +231,12 @@ fn a_path_to_a_host_behind_the_hub_has_one_candidate_for_each_tunnel_that_is_up(
         let text = carried.assumption.as_deref().unwrap_or_default();
         assert!(text.contains("carries UDP 2426"), "{text}");
         assert!(
+            b[i].steps
+                .iter()
+                .any(|s| s.mtu == Some(rsim_core::MtuCondition::Encapsulation(None))),
+            "the VCMP overhead is not known"
+        );
+        assert!(
             matches!(b[i].verdict, Verdict::Unknown(_)),
             "{:?}",
             b[i].verdict

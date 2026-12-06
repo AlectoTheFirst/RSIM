@@ -11,6 +11,7 @@ pub mod flow_state;
 pub mod function;
 pub mod header;
 pub mod id;
+pub mod mtu;
 pub mod outcome;
 pub mod packet_set;
 pub mod predicate;
@@ -36,6 +37,7 @@ pub use id::{
     ApplicationId, BridgeDomainId, DeviceId, EndpointId, FunctionId, InterfaceId, ObjectId, PortId,
     VrfId, ZoneId,
 };
+pub use mtu::{MtuBound, MtuCondition, MtuGap, PathMtu, VLAN_TAG_BYTES};
 pub use outcome::{Destination, ExitPoint, Outcome, Reason, ReasonCode, Verdict, VerdictKind};
 pub use packet_set::{
     AddrField, Decapsulated, Encapsulated, GroupPart, GroupPartition, MacPartition, PacketPair,

@@ -102,6 +102,15 @@ pub const VXLAN_GUIDE: &str = "Cisco Nexus 9000 Series NX-OS VXLAN Configuration
 /// line: the IANA port 4789. Not confirmed against a device.
 pub const VXLAN_UDP_PORT: u16 = 4789;
 
+/// The bytes that a VXLAN encapsulation adds to a layer 3 packet: the inner
+/// Ethernet header of 14 bytes, the VXLAN header of 8 bytes, the outer UDP
+/// header of 8 bytes and the outer IPv4 header of 20 bytes or IPv6 header
+/// of 40 bytes. RFC 7348, section 5, "VXLAN Frame Format".
+pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
+    ipv4: Some(50),
+    ipv6: Some(70),
+};
+
 /// The words after the match of an IPv4 ACL entry, from the command
 /// `permit (IPv4)` of the Cisco Nexus 9000 Series NX-OS Security Command
 /// Reference. The match options narrow the match set. `log` changes neither

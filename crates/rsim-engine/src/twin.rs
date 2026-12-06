@@ -219,6 +219,27 @@ impl TwinBuilder {
         self
     }
 
+    /// Replaces each function for which `f` gives another function. A new
+    /// function with the identifier and the content of a function of the
+    /// shared twin gives place to that function.
+    pub fn replace(
+        &mut self,
+        mut f: impl FnMut(&dyn NetFunction) -> Option<Arc<dyn NetFunction>>,
+    ) -> &mut Self {
+        for slot in &mut self.functions {
+            if let Some(new) = f(slot.as_ref()) {
+                let held = self
+                    .shared
+                    .as_ref()
+                    .and_then(|s| s.get(new.id()))
+                    .filter(|old| old.same(new.as_ref()))
+                    .cloned();
+                *slot = held.unwrap_or(new);
+            }
+        }
+        self
+    }
+
     pub fn endpoint(&mut self, e: Endpoint) -> &mut Self {
         self.endpoints.push(e);
         self

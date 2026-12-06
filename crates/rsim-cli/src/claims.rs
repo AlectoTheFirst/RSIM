@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_contract::claim::{self, ClaimArgs, ClaimOut, ClaimResult, ClaimsOut, Evidence};
 use rsim_contract::twin::TwinJson;
-use rsim_core::{NetFunction, SourceSpan, VerdictKind};
+use rsim_core::{MtuBound, NetFunction, PathMtu, SourceSpan, VerdictKind};
 use rsim_engine::{Answer, ReplyResult};
 use rsim_functions::{Egress, LinkFacts, PortEgress};
 use rsim_ingest::bgp::Outcome;
@@ -199,6 +199,87 @@ pub fn end_mtu(e: &crate::tables::OpenEnd, mtu: &crate::tables::Mtus, min: u64) 
         reason: reason.into(),
         detail,
         provenance,
+    }
+}
+
+/// The row of `path-mtu` for the path MTU of a branch. With `min`: refuted
+/// if the MTU is below `min`, confirmed if it is a known value of at least
+/// `min`, else unknown. With no `min`: refuted if the MTU inside a tunnel
+/// is below the known MTU outside it, confirmed if both are known values,
+/// else unknown.
+pub fn branch_mtu(subject: String, m: &PathMtu, min: Option<u64>) -> Evidence {
+    let all = m.all();
+    let inside = m.inside_tunnel.as_ref();
+    let outside = m.outside_tunnel.as_ref();
+    let not_known = || {
+        (
+            ClaimResult::Unknown,
+            "not_collected",
+            "the MTU of a link or the bytes of an encapsulation are not collected".to_string(),
+        )
+    };
+    let (result, reason, detail) = match min {
+        Some(min) => match all.bytes {
+            Some(v) if v < min => (
+                ClaimResult::Refuted,
+                "below_minimum",
+                format!("path MTU {v} is below {min}"),
+            ),
+            Some(_) if !all.upper_bound => (ClaimResult::Confirmed, "match", String::new()),
+            _ => not_known(),
+        },
+        None => match (
+            inside.and_then(|i| i.bytes),
+            outside.filter(|o| !o.upper_bound).and_then(|o| o.bytes),
+        ) {
+            (Some(i), Some(o)) if i < o => (
+                ClaimResult::Refuted,
+                "tunnel_overhead",
+                format!("path MTU {i} inside the tunnel is below {o} outside it"),
+            ),
+            _ if all.bytes.is_some() && !all.upper_bound => {
+                (ClaimResult::Confirmed, "match", String::new())
+            }
+            _ => not_known(),
+        },
+    };
+    let bound = |b: Option<&MtuBound>| {
+        b.map_or(
+            Value::Null,
+            |b| json!({"mtu": b.bytes, "upper_bound": b.upper_bound}),
+        )
+    };
+    Evidence {
+        subject,
+        result,
+        expected: Some(json!({"min": min, "outside_tunnel": bound(outside)})),
+        observed: Some(json!({
+            "mtu": all.bytes,
+            "upper_bound": all.upper_bound,
+            "inside_tunnel": bound(inside),
+        })),
+        reason: reason.into(),
+        detail,
+        provenance: Vec::new(),
+    }
+}
+
+/// The rows of `path-mtu` for the branches of an answer and of its replies.
+fn branch_mtus(a: &Answer, prefix: &str, min: Option<u64>, out: &mut Vec<Evidence>) {
+    for b in a.branches() {
+        if let Some(m) = &b.mtu {
+            out.push(branch_mtu(format!("{prefix}branch {}", b.index), m, min));
+        }
+    }
+    for r in &a.replies {
+        if let ReplyResult::Ran(x) = &r.result {
+            branch_mtus(
+                x,
+                &format!("{prefix}reply of branch {} ", r.forward_branch),
+                min,
+                out,
+            );
+        }
     }
 }
 
@@ -1191,6 +1272,9 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
                     }
                 }
             }
+            if let Some(a) = &answer {
+                branch_mtus(a, "", args.min, &mut evidence);
+            }
         }
         "bgp-peers-up" => {
             (evidence, detail) = bgp_peers_up(&t.bgp, &in_scope);
@@ -1214,6 +1298,107 @@ pub fn run(topology: &str, t: &Loaded, args: &ClaimArgs) -> Result<ClaimOut, Que
 mod tests {
     use super::*;
     use rsim_ingest::control::{Control, Session, SessionState};
+
+    /// The answer of a TCP query from host1 to host2 of `leaf-spine`, with
+    /// the MTU `access` on each egress to a host and the MTU `underlay` on
+    /// each other egress.
+    #[cfg(feature = "test-fixtures")]
+    fn leaf_spine_mtu(access: u64, underlay: u64) -> Answer {
+        let mut b = rsim_topologies::leaf_spine();
+        b.replace(|f| {
+            let any: &dyn Any = f;
+            let e = any.downcast_ref::<Egress>()?;
+            let mut e = e.clone();
+            e.mtu = Some(if e.links.iter().any(|l| l.peer.is_some()) {
+                underlay
+            } else {
+                access
+            });
+            Some(std::sync::Arc::new(e))
+        });
+        let twin = b.build().expect("the twin builds");
+        let q = json!({
+            "topology": "leaf-spine",
+            "source.ip": "10.1.0.10",
+            "destination.ip": "10.2.0.10",
+            "network.transport": "tcp",
+            "source.port": 40000,
+            "destination.port": 22,
+        });
+        let input = crate::args::query(q.as_object().unwrap(), &[]).unwrap();
+        commands::run(&input, &twin).unwrap()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn a_vxlan_path_over_a_1500_byte_underlay_refutes_path_mtu() {
+        let a = leaf_spine_mtu(1500, 1500);
+        let mut rows = Vec::new();
+        branch_mtus(&a, "", None, &mut rows);
+        assert!(!rows.is_empty());
+        let forward: Vec<&Evidence> = rows
+            .iter()
+            .filter(|r| !r.subject.starts_with("reply"))
+            .collect();
+        assert!(!forward.is_empty());
+        for r in forward {
+            assert_eq!(
+                (r.result, r.reason.as_str(), r.detail.as_str()),
+                (
+                    ClaimResult::Refuted,
+                    "tunnel_overhead",
+                    "path MTU 1450 inside the tunnel is below 1500 outside it"
+                ),
+                "{r:?}"
+            );
+        }
+        let mut rows = Vec::new();
+        branch_mtus(&a, "", Some(1500), &mut rows);
+        assert!(
+            rows.iter()
+                .all(|r| r.result == ClaimResult::Refuted && r.reason == "below_minimum"),
+            "{rows:?}"
+        );
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[test]
+    fn a_vxlan_path_over_a_jumbo_underlay_confirms_path_mtu() {
+        let a = leaf_spine_mtu(1500, 9216);
+        let mut rows = Vec::new();
+        branch_mtus(&a, "", None, &mut rows);
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r.result == ClaimResult::Confirmed),
+            "{rows:?}"
+        );
+        let m = a.branches()[0].mtu.clone().unwrap();
+        assert_eq!(m.all().bytes, Some(1500));
+        assert_eq!(m.inside_tunnel.and_then(|i| i.bytes), Some(9166));
+    }
+
+    #[test]
+    fn a_path_with_a_link_of_no_mtu_is_unknown_above_the_minimum_and_refuted_below_it() {
+        let f = rsim_core::FunctionId::new("r1/out/eth0");
+        let g = rsim_core::FunctionId::new("r2/out/eth0");
+        let (a, b) = (
+            rsim_core::MtuCondition::Link(Some(1400)),
+            rsim_core::MtuCondition::Link(None),
+        );
+        let m = PathMtu::of([(&f, Some(&a)), (&g, Some(&b))]).unwrap();
+        assert_eq!(
+            branch_mtu("branch 0".into(), &m, Some(1300)).result,
+            ClaimResult::Unknown
+        );
+        assert_eq!(
+            branch_mtu("branch 0".into(), &m, Some(1500)).result,
+            ClaimResult::Refuted
+        );
+        assert_eq!(
+            branch_mtu("branch 0".into(), &m, None).result,
+            ClaimResult::Unknown
+        );
+    }
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|n| n.to_string()).collect()

@@ -345,6 +345,7 @@ proptest! {
         ],
     ) {
         let f = Egress {
+            mtu: None,
             meta: Meta::new("r1/out/po1", "r1", &generic_router()),
             interface: InterfaceId::new("po1"),
             mode: if routed { EgressMode::Routed } else { EgressMode::Transparent },

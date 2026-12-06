@@ -680,6 +680,7 @@ pub fn lower(
         if mcast.as_ref().is_some_and(|m| m.oifs.contains(&i.name)) {
             let meta = l.meta(&format!("mcast/out/{}", i.name), vec![l.span(i.lines)]);
             l.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Transparent,
@@ -690,6 +691,7 @@ pub fn lower(
             });
         }
         l.add(Egress {
+            mtu: None,
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,

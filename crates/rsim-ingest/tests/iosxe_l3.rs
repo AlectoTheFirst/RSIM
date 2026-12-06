@@ -280,6 +280,7 @@ fn add_isp(b: &mut TwinBuilder) {
         point_to_point: BTreeMap::new(),
     });
     b.add(Egress {
+        mtu: None,
         meta: meta("out/eth1"),
         interface: eth("eth1"),
         mode: EgressMode::Routed,
@@ -289,6 +290,7 @@ fn add_isp(b: &mut TwinBuilder) {
         exit: None,
     });
     b.add(Egress {
+        mtu: None,
         meta: meta("out/eth0"),
         interface: eth("eth0"),
         mode: EgressMode::Routed,

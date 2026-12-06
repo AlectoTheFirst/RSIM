@@ -18,3 +18,21 @@ pub struct InterfaceMtu {
 
 /// The MTU of each interface, by twin device and interface.
 pub type Mtus = BTreeMap<(String, String), InterfaceMtu>;
+
+/// Sets the MTU of each `Egress` of `builder` for which `mtu` gives a value
+/// by device and interface. An `Egress` with no value keeps its MTU.
+pub(crate) fn attach(
+    builder: &mut rsim_engine::TwinBuilder,
+    mtu: impl Fn(&str, &str) -> Option<u64>,
+) {
+    builder.replace(|f| {
+        let any: &dyn std::any::Any = f;
+        let e = any.downcast_ref::<rsim_functions::Egress>()?;
+        let bytes = mtu(e.meta.device.as_str(), e.interface.as_str())?;
+        (e.mtu != Some(bytes)).then(|| {
+            let mut e = e.clone();
+            e.mtu = Some(bytes);
+            std::sync::Arc::new(e) as std::sync::Arc<dyn rsim_core::NetFunction>
+        })
+    });
+}

@@ -1275,6 +1275,7 @@ pub(crate) fn next_hops(
             None => egress_link(l, p, st, ext),
         };
         l.add(Egress {
+            mtu: None,
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,

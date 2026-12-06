@@ -7,11 +7,12 @@ use std::net::IpAddr;
 use rsim_core::{
     Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Dependency, Destination,
     Encap, FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header, HeaderField,
-    InterfaceId, NetFunction, NextHop, ObjectId, Outcome, PROTO_UDP, PacketSet, Reason, ReasonCode,
-    RulePredicate, SourceSpan, Tri, VrfId,
+    InterfaceId, MtuCondition, NetFunction, NextHop, ObjectId, Outcome, PROTO_UDP, PacketSet,
+    Reason, ReasonCode, RulePredicate, SourceSpan, Tri, VrfId,
 };
 
 use crate::common::{Meta, push_nonempty};
+use crate::profile::Overhead;
 use crate::routing::RouteLookup;
 use crate::rules::{Decision, Rule, RuleBody, RuleRef, UnknownCause, evaluate};
 
@@ -394,6 +395,8 @@ pub struct VcmpEncap {
     pub gateway: NextHop,
     /// The next-hop resolution of the underlay.
     pub next: FunctionId,
+    /// The bytes that the encapsulation adds, from the vendor profile.
+    pub overhead: Overhead,
 }
 
 impl VcmpEncap {
@@ -487,17 +490,21 @@ impl NetFunction for VcmpEncap {
         let mut out = Vec::new();
         push_nonempty(
             &mut out,
-            self.meta.forward(
-                e.done,
-                &self.next,
-                ReasonCode::Encapsulated,
-                format!(
-                    "VCMP segment {segment} from {} to {} on {}",
-                    self.source, self.peer, self.interface
-                ),
-                c,
-                state,
-            ),
+            self.meta
+                .forward(
+                    e.done,
+                    &self.next,
+                    ReasonCode::Encapsulated,
+                    format!(
+                        "VCMP segment {segment} from {} to {} on {}",
+                        self.source, self.peer, self.interface
+                    ),
+                    c,
+                    state,
+                )
+                .with_mtu(MtuCondition::Encapsulation(
+                    self.overhead.bytes(self.peer.is_ipv6()),
+                )),
         );
         push_nonempty(
             &mut out,
@@ -598,14 +605,18 @@ impl NetFunction for VcmpDecap {
             c.egress_interface = Attr::Unset;
             c.next_hop = Attr::Unset;
             c.neighbour = Attr::Unset;
-            out.push(self.meta.forward(
-                part.decapsulate().done,
-                next,
-                ReasonCode::Decapsulated,
-                format!("VCMP segment {segment}, VRF {vrf}"),
-                c,
-                state,
-            ));
+            out.push(
+                self.meta
+                    .forward(
+                        part.decapsulate().done,
+                        next,
+                        ReasonCode::Decapsulated,
+                        format!("VCMP segment {segment}, VRF {vrf}"),
+                        c,
+                        state,
+                    )
+                    .with_mtu(MtuCondition::Decapsulation),
+            );
         }
         push_nonempty(
             &mut out,

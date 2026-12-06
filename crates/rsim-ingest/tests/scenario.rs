@@ -743,6 +743,17 @@ fn a_link_override_layer_sets_the_mtu_of_the_2_ends_of_the_link() {
             "r2:Ethernet1/1 1400 true layer 1: link-override r1:Ethernet1/1 mtu 1400:1"
         ]
     );
+    let t = e.builder.build().expect("the twin builds");
+    let mtu = |device: &str| {
+        t.functions().find_map(|f| {
+            let any: &dyn std::any::Any = f.as_ref();
+            let e = any.downcast_ref::<rsim_functions::Egress>()?;
+            (e.meta.device.as_str() == device && e.interface.as_str() == "Ethernet1/1")
+                .then_some(e.mtu)
+        })
+    };
+    assert_eq!(mtu("r1"), Some(Some(1400)));
+    assert_eq!(mtu("r2"), Some(Some(1400)));
     let none = [Layer::parse("link-override r1:Ethernet1/9 mtu 1400").unwrap()];
     assert_eq!(
         assemble_scenario(inputs(false), &BTreeMap::new(), &BTreeMap::new(), &none).err(),

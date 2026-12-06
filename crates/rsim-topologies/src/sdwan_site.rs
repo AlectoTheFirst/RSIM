@@ -299,6 +299,7 @@ fn edge(b: &mut TwinBuilder, e: &Edge, far: &Edge, private_tunnel: TunnelState, 
             interface: InterfaceId::new(*link),
             gateway: NextHop::Gateway(ip(gateway)),
             next: d.id("nexthop"),
+            overhead: crate::profiles::VCMP_OVERHEAD,
         });
     }
     if e.breakout.is_none() {
