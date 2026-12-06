@@ -58,6 +58,7 @@ debug = true
 
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.test.package."*"]
 opt-level = 2

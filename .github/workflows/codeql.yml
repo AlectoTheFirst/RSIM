@@ -6,7 +6,8 @@ on:
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
   schedule:
-    - cron: '17 4 * * 1'
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -113,6 +114,7 @@ jobs:
           languages: rust
           build-mode: none
           queries: security-extended
+          config-file: ${{ github.event_name == 'pull_request' && './.github/codeql/codeql-config.yml' || '' }}
       - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           category: /language:rust
