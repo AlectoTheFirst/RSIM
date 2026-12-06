@@ -1073,6 +1073,7 @@ mod tests {
             },
             underlay: VrfId::new("default"),
             next: FunctionId::new("leaf1/vxlan/route"),
+            overhead: Overhead::default(),
             router_macs: Some(RouterMacs {
                 local: BTreeMap::from([(VrfId::new(TENANT), mac(LOCAL))]),
                 peers: peers.iter().map(|(a, m)| (ip(a), mac(m))).collect(),
