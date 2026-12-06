@@ -289,7 +289,7 @@ fn edge_account() -> BTreeMap<String, (Vec<u8>, String)> {
             "edge_devices",
             json!([{"uuid": NE, "name": "lab-fw", "status": "PROVISIONED",
                     "interfaces": [{"id": 1, "name": "eth0", "type": "DATA",
-                                    "macAddress": NE_MAC}]}]),
+                                    "status": "ASSIGNED", "macAddress": NE_MAC}]}]),
         ),
         ("edge_links", json!([])),
         (

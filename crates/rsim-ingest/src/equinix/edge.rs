@@ -19,6 +19,7 @@ use rsim_functions::{
 };
 
 use super::lower::Scenario;
+use super::profile::{DEVICE_STATUS, INTERFACE_STATUS, MEMBER_STATUS};
 use super::reader::{Account, EdgeDevice, EdgeInterface, LinkGroup};
 
 /// The status of a device link group that carries traffic, from the HST
@@ -41,6 +42,36 @@ pub fn port_name(d: &EdgeDevice, i: &EdgeInterface) -> String {
     format!("ne-{}/{}", d.uuid, i.id.as_deref().unwrap_or(&i.name))
 }
 
+/// The reason why an interface of a Network Edge device does not forward: 2
+/// items of the device that differ, or a status of the device or of the
+/// interface other than [`DEVICE_STATUS`] and [`INTERFACE_STATUS`].
+pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
+    if let Some(r) = &d.conflict {
+        return Some(r.clone());
+    }
+    match d.status.as_deref() {
+        Some(DEVICE_STATUS) => {}
+        Some(s) => {
+            return Some(format!(
+                "the status {s} of the Network Edge device {} is not handled",
+                d.name
+            ));
+        }
+        None => return Some(format!("the Network Edge device {} has no status", d.name)),
+    }
+    match i.status.as_deref() {
+        Some(INTERFACE_STATUS) => None,
+        Some(s) => Some(format!(
+            "the status {s} of the Network Edge interface {} {} is not handled",
+            d.name, i.name
+        )),
+        None => Some(format!(
+            "the Network Edge interface {} {} has no status",
+            d.name, i.name
+        )),
+    }
+}
+
 /// The twin device of a Network Edge device that no binding names.
 pub fn twin_device(account: &str, d: &EdgeDevice) -> String {
     format!("{account}-ne-{}", d.uuid)
@@ -48,9 +79,12 @@ pub fn twin_device(account: &str, d: &EdgeDevice) -> String {
 
 /// The device of the store that each bound Network Edge device names, by
 /// the uuid of the Network Edge device, and the notes. A binding matches
-/// the uuid first, then the name or the host name, with case ignored.
+/// the uuid first, then the name or the host name, with case ignored. A
+/// Network Edge device with bindings to 2 devices, and 2 Network Edge
+/// devices bound to one device, are not bound.
 pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut refused: BTreeSet<String> = BTreeSet::new();
     let mut notes = Vec::new();
     for b in &account.edge_bindings {
         let key = b.edge_device.as_str();
@@ -80,10 +114,13 @@ pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
                 }
             }
             [d] => match out.get(&d.uuid) {
-                Some(other) if *other != b.device => notes.push(format!(
-                    "the Network Edge device {} has 2 bindings, to {other} and to {}",
-                    d.name, b.device
-                )),
+                Some(other) if *other != b.device => {
+                    notes.push(format!(
+                        "the Network Edge device {} has 2 bindings, to {other} and to {}",
+                        d.name, b.device
+                    ));
+                    refused.insert(d.uuid.clone());
+                }
                 _ => {
                     out.insert(d.uuid.clone(), b.device.clone());
                 }
@@ -109,8 +146,10 @@ pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
                 "the Network Edge devices {} are bound to one device {device}",
                 names.join(", ")
             ));
+            refused.extend(list.iter().map(|u| u.to_string()));
         }
     }
+    out.retain(|uuid, _| !refused.contains(uuid));
     (out, notes)
 }
 
@@ -307,6 +346,9 @@ pub fn groups(
         .iter()
         .map(|d| (d.uuid.as_str(), d))
         .collect();
+    // The one sink of each account port that does not forward, by its
+    // function id.
+    let mut port_sinks: BTreeMap<String, Arc<dyn NetFunction>> = BTreeMap::new();
     // The groups of each account port.
     let mut uses: BTreeMap<String, usize> = BTreeMap::new();
     for g in &account.link_groups {
@@ -323,6 +365,7 @@ pub fn groups(
             .iter()
             .find(|m| m.local.is_some() && (uses[&m.port] > 1 || circuit_ports.contains(&m.port)));
         let reason = match (g.status.as_deref(), shared) {
+            _ if g.conflict.is_some() => g.conflict.clone(),
             (_, Some(m)) => {
                 let r = format!(
                     "the Network Edge interface {} is in more than one circuit or device link group",
@@ -352,23 +395,22 @@ pub fn groups(
         }
         if let Some(r) = reason {
             for m in members.iter().filter(|m| m.local.is_some()) {
+                let f = format!("{}/in", m.port);
                 if is_port_down(&m.port) {
-                    out.functions.push(drop_sink(
-                        device,
-                        profile,
-                        &format!("{}/in", m.port),
-                        &down_reason(&m.port),
-                        &g.span,
-                        sc_spans,
-                    ));
+                    port_sinks.entry(f.clone()).or_insert_with(|| {
+                        drop_sink(
+                            device,
+                            profile,
+                            &f,
+                            &down_reason(&m.port),
+                            &g.span,
+                            sc_spans,
+                        )
+                    });
                 } else {
-                    out.functions.push(sink(
-                        device,
-                        profile,
-                        &format!("{}/in", m.port),
-                        &r,
-                        &g.span,
-                    ));
+                    port_sinks
+                        .entry(f.clone())
+                        .or_insert_with(|| sink(device, profile, &f, &r, &g.span));
                 }
             }
             continue;
@@ -382,18 +424,47 @@ pub fn groups(
         let mut table: BTreeMap<Mac, MacEntry> = BTreeMap::new();
         let mut repeated: BTreeSet<Mac> = BTreeSet::new();
         for m in &members {
-            if m.local.is_some() && is_port_down(&m.port) {
-                out.functions.push(drop_sink(
-                    device,
-                    profile,
-                    &format!("{}/in", m.port),
-                    &down_reason(&m.port),
-                    &g.span,
-                    sc_spans,
-                ));
-                continue;
-            }
             let port = PortId::new(&m.port);
+            if let Some((d, i)) = m.local {
+                let gate = format!("{}/in", m.port);
+                let down = is_port_down(&m.port);
+                let not_up = if down {
+                    None
+                } else {
+                    member_not_up(g, m, d, i)
+                };
+                if down || not_up.is_some() {
+                    let f = format!("link-group/{}/member/{}", g.uuid, m.port);
+                    match &not_up {
+                        Some(r) => {
+                            port_sinks
+                                .entry(gate.clone())
+                                .or_insert_with(|| sink(device, profile, &gate, r, &g.span));
+                            out.functions.push(sink(device, profile, &f, r, &g.span));
+                            flood_ports.push((port.clone(), fid(device, &f)));
+                        }
+                        None => {
+                            let r = down_reason(&m.port);
+                            port_sinks.entry(gate.clone()).or_insert_with(|| {
+                                drop_sink(device, profile, &gate, &r, &g.span, sc_spans)
+                            });
+                            out.functions
+                                .push(drop_sink(device, profile, &f, &r, &g.span, sc_spans));
+                        }
+                    }
+                    egress.insert(port.clone(), fid(device, &f));
+                    if let Some(mac) = i.mac {
+                        let entry = MacEntry {
+                            port: port.clone(),
+                            spans: vec![d.span.clone()],
+                        };
+                        if table.insert(mac, entry).is_some() {
+                            repeated.insert(mac);
+                        }
+                    }
+                    continue;
+                }
+            }
             let out_f = match m.local {
                 Some((d, i)) => {
                     let e = &out.ports[&m.port];
@@ -526,7 +597,37 @@ pub fn groups(
             ports: BTreeMap::from([(bd, flood_ports)]),
         }));
     }
+    out.functions.extend(port_sinks.into_values());
     out
+}
+
+/// The reason why a member of the account of a device link group does not
+/// forward: a member status other than [`MEMBER_STATUS`], or the reason of
+/// [`not_up`].
+fn member_not_up(
+    g: &LinkGroup,
+    m: &Member<'_>,
+    d: &EdgeDevice,
+    i: &EdgeInterface,
+) -> Option<String> {
+    let status = g
+        .members
+        .iter()
+        .find(|x| x.device == d.uuid && i.id.as_deref() == Some(x.interface_id.as_str()))
+        .and_then(|x| x.status.as_deref());
+    match status {
+        Some(MEMBER_STATUS) => not_up(d, i),
+        Some(s) => Some(format!(
+            "the status {s} of the member {} of the device link group {} is not handled",
+            m.text,
+            g.name.as_deref().unwrap_or(&g.uuid)
+        )),
+        None => Some(format!(
+            "the member {} of the device link group {} has no status",
+            m.text,
+            g.name.as_deref().unwrap_or(&g.uuid)
+        )),
+    }
 }
 
 /// The functions of the twin device of each Network Edge device that no

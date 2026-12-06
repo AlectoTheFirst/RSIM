@@ -269,12 +269,16 @@ fn at<'a>(
                     d.name
                 )),
                 Some(i) => {
-                    let bad = e.protocol.as_ref().map(|t| {
-                        format!(
-                            "the link protocol {t} on the Network Edge device {} is not handled",
-                            d.name
-                        )
-                    });
+                    let bad = e
+                        .protocol
+                        .as_ref()
+                        .map(|t| {
+                            format!(
+                                "the link protocol {t} on the Network Edge device {} is not handled",
+                                d.name
+                            )
+                        })
+                        .or_else(|| edge::not_up(d, i));
                     At::Edge(d, i, bad)
                 }
             },
@@ -288,6 +292,9 @@ fn at<'a>(
 struct Plan<'a> {
     row: CircuitRow,
     ends: [At<'a>; 2],
+    /// The Fabric port ends of the other items of a circuit whose items
+    /// differ, with tags that the ends of the first item do not have.
+    others: Vec<(&'a Port, Spec)>,
     reason: Option<String>,
 }
 
@@ -408,6 +415,7 @@ pub fn lower_with(
         let mut plan = Plan {
             row,
             ends,
+            others: Vec::new(),
             reason: None,
         };
         if c.state
@@ -421,6 +429,24 @@ pub fn lower_with(
         let reason = if !items.iter().all(|x| agree(x, c)) {
             let r = format!("the {} items of the circuit {uuid} differ", items.len());
             out.notes.push(r.clone());
+            for e in items[1..].iter().flat_map(|x| [&x.a, &x.z]) {
+                let At::Port(p, s) = at(e, &by_uuid, &states, &account.edge_devices) else {
+                    continue;
+                };
+                // A port-based end shares its port with no other end.
+                let covers = |q: &Port, t: &Spec| {
+                    q.uuid == p.uuid && (*t == s || *t == Spec::PortBased || s == Spec::PortBased)
+                };
+                let known = tag_key(&s).is_none()
+                    || plan
+                        .ends
+                        .iter()
+                        .any(|e| matches!(e, At::Port(q, t) if covers(q, t)))
+                    || plan.others.iter().any(|(q, t)| covers(q, t));
+                if !known {
+                    plan.others.push((p, s));
+                }
+            }
             Some(r)
         } else if c.kind.as_deref() != Some("EVPL_VC") {
             Some(match &c.kind {
@@ -515,6 +541,11 @@ pub fn lower_with(
             if let At::Port(p, s) = e
                 && let Some(k) = tag_key(s)
             {
+                claims.entry(p.uuid.as_str()).or_default().push((k, i));
+            }
+        }
+        for (p, s) in &plan.others {
+            if let Some(k) = tag_key(s) {
                 claims.entry(p.uuid.as_str()).or_default().push((k, i));
             }
         }
@@ -621,6 +652,24 @@ pub fn lower_with(
                 circuit: uuid.clone(),
                 near,
                 far,
+                spans: plan.row.spans.clone(),
+                port_based,
+            });
+        }
+        for &(p, ref s) in &plan.others {
+            let (near, port_based) = match s {
+                Spec::Tags(t) => (*t, false),
+                Spec::PortBased => (Tags::one(VlanTag::dot1q(1)), true),
+                Spec::Bad(_) => continue,
+            };
+            if states[p.uuid.as_str()].is_err() {
+                continue;
+            }
+            used_sink = true;
+            legs.entry(p.uuid.as_str()).or_default().push(CircuitLeg {
+                circuit: uuid.clone(),
+                near,
+                far: FarEnd::Sink(fid(device, &sink_f)),
                 spans: plan.row.spans.clone(),
                 port_based,
             });

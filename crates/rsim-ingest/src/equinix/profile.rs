@@ -46,3 +46,20 @@ pub const LINK_PROTOCOLS: &[(&str, &[&str])] = &[
 /// `QINQ` port with no `tagProtocolId` has no source for its TPID and is not
 /// lowered.
 pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The status of a Network Edge device that forwards. A device with another
+/// status or with no status is `Unknown`. HST
+/// `tests/test_equinix_network_edge.py` gives the value. No capture of an
+/// account confirms it.
+pub const DEVICE_STATUS: &str = "PROVISIONED";
+
+/// The status of a Network Edge interface that forwards. HST
+/// `tests/test_equinix_network_edge.py` gives `ASSIGNED` to the interface of
+/// a circuit and `AVAILABLE` to an interface with no circuit. An interface
+/// with another status or with no status is `Unknown`.
+pub const INTERFACE_STATUS: &str = "ASSIGNED";
+
+/// The status of a member of a device link group that forwards. HST
+/// `tests/test_equinix_network_edge.py` gives the value. A member with
+/// another status or with no status is `Unknown`.
+pub const MEMBER_STATUS: &str = "PROVISIONED";
