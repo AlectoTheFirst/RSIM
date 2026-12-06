@@ -1,0 +1,18 @@
+# The text answer of NX-OS `show spanning-tree`, after the example output of
+# `show spanning-tree vlan 10` in the Cisco Nexus 9000 Series NX-API CLI
+# Reference (example of Cisco NX-OS Release 9.2(1)). Not confirmed against a
+# device. A line with the form of a port row that the row rule does not read
+# is an error, so no port row is lost.
+Value Filldown VLAN_ID (\d+)
+Value Required INTERFACE (\S+)
+Value ROLE (\S+)
+Value STATUS ([A-Za-z]+\*?)
+Value COST (\d+)
+Value PORT_PRIORITY (\d+)
+Value PORT_ID (\d+)
+Value TYPE (.*)
+
+Start
+  ^VLAN0*${VLAN_ID}\b
+  ^${INTERFACE}\s+${ROLE}\s+${STATUS}\s*${COST}\s+${PORT_PRIORITY}\.${PORT_ID}\s*${TYPE} -> Record
+  ^\S+\s+\S+\s+\S+.*\s\d+\.\d+(\s|$$) -> Error "port row not read"
