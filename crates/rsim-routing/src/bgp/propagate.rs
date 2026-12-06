@@ -183,13 +183,47 @@ pub enum BestPath {
     Unknown(Unknown),
 }
 
-/// The selection of a route: the best path and the paths that the
-/// multipath installs with it, the best path first.
+/// The selection of a route: the best path and the other paths that the
+/// multipath installs with it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Selection {
     pub best: BgpPath,
-    pub multipath: Vec<BgpPath>,
+    /// The paths of the multipath other than `best`, in the order of the
+    /// multipath.
+    pub others: Vec<BgpPath>,
 }
+
+impl Selection {
+    /// The paths that the multipath installs, the best path first.
+    pub fn multipath(&self) -> Multipath<'_> {
+        Multipath {
+            best: Some(&self.best),
+            others: self.others.iter(),
+        }
+    }
+}
+
+/// The paths of a [`Selection`], the best path first.
+#[derive(Clone, Debug)]
+pub struct Multipath<'s> {
+    best: Option<&'s BgpPath>,
+    others: std::slice::Iter<'s, BgpPath>,
+}
+
+impl<'s> Iterator for Multipath<'s> {
+    type Item = &'s BgpPath;
+
+    fn next(&mut self) -> Option<&'s BgpPath> {
+        self.best.take().or_else(|| self.others.next())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::from(self.best.is_some()) + self.others.len();
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for Multipath<'_> {}
 
 fn local_peer(p: &BgpProcess, origin: LocalOrigin) -> Peer {
     Peer {
@@ -530,6 +564,8 @@ pub(crate) struct Net<'a> {
     /// [`BgpInput::observed`].
     pub observed: BTreeMap<(usize, RouteKey), &'a Observed>,
     pub igp: &'a dyn IgpView,
+    /// The keys of [`Net::keys`], in their order.
+    pub key_list: Vec<RouteKey>,
 }
 
 impl<'a> Net<'a> {
@@ -818,7 +854,7 @@ impl<'a> Net<'a> {
                 observed_prefixes.insert(o.key.prefix);
             }
         }
-        Ok(Net {
+        let mut net = Net {
             procs,
             links,
             links_in,
@@ -845,7 +881,17 @@ impl<'a> Net<'a> {
             unicast_procs,
             observed,
             igp,
-        })
+            key_list: Vec::new(),
+        };
+        net.key_list = net.keys().into_iter().collect();
+        Ok(net)
+    }
+
+    /// The index of `key` in [`Net::key_list`].
+    pub fn key_id(&self, key: &RouteKey) -> u32 {
+        self.key_list
+            .binary_search(key)
+            .expect("a key of the calculation") as u32
     }
 
     /// The keys of the originations, the installed routes of the processes
@@ -1500,7 +1546,11 @@ impl<'n, 'a> Group<'n, 'a> {
         let profile = p.profile();
         let sel = |base: usize, mp: &[usize]| Selection {
             best: paths[base].clone(),
-            multipath: mp.iter().map(|&j| paths[j].clone()).collect(),
+            others: mp
+                .iter()
+                .filter(|&&j| j != base)
+                .map(|&j| paths[j].clone())
+                .collect(),
         };
         let tie = |tied: &[usize], profile: &BgpProfile| {
             let mut out = Vec::new();
