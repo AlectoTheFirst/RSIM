@@ -248,15 +248,28 @@ pub fn lower(
     for p in &sum.routed {
         sum.entries.insert(p.clone(), l.id(&format!("handoff/{p}")));
     }
-    // The layer 3 addresses of each routed port, on its untagged interface.
-    for i in active.iter().filter(|i| sum.routed.contains(&i.name)) {
-        let list: Vec<(IpAddr, u8)> = i
-            .addresses
-            .iter()
-            .filter_map(|a| iface_addr(&a.prefix))
-            .chain(i.ipv6.iter().filter_map(|(a, _)| iface_addr(a)))
-            .collect();
-        sum.l3.entry(i.name.clone()).or_default().insert(None, list);
+    // The layer 3 addresses of each routed port: `None` for the untagged
+    // interface, and the VLAN of each sub-interface with a dot1q VLAN.
+    for i in active.iter() {
+        let port = routed_port(i);
+        let vlan = if i.name == port {
+            None
+        } else if let Some(v) = i.dot1q {
+            Some(v)
+        } else {
+            continue;
+        };
+        if !sum.routed.contains(port) {
+            continue;
+        }
+        let list = sum
+            .l3
+            .entry(port.to_string())
+            .or_default()
+            .entry(vlan)
+            .or_default();
+        list.extend(i.addresses.iter().filter_map(|a| iface_addr(&a.prefix)));
+        list.extend(i.ipv6.iter().filter_map(|(a, _)| iface_addr(a)));
     }
     for n in &col.neighbours {
         let iface = names.resolve(&n.interface);
