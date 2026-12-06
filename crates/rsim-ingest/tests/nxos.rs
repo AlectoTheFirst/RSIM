@@ -753,6 +753,42 @@ Po10             {row} 1         128.4105 (vPC peer-link) Network P2p
 }
 
 #[test]
+fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlan_of_the_downed_port() {
+    let mut sections = sections();
+    sections.insert(
+        "spanning_tree".into(),
+        (
+            stp_text("Altn BLK").into_bytes(),
+            "leaf1/spanning_tree".into(),
+        ),
+    );
+    let input = Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    };
+    let layers = [rsim_ingest::scenario::Layer::parse("link-down leaf1:Ethernet1/9").unwrap()];
+    let t = rsim_ingest::estate::assemble_scenario(
+        vec![input],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .expect("the scenario builds")
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(
+        has(&all, "leaf1/port/port-channel10/stp-link-down"),
+        "{all:#?}"
+    );
+}
+
+#[test]
 fn the_spanning_tree_state_decides_the_flood_copy_to_the_trunk() {
     let fwd = flood_with_stp(&stp_text("Desg FWD"));
     assert!(!has(&fwd, "port/port-channel10/stp"), "{fwd:#?}");

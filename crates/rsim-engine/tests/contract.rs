@@ -442,6 +442,100 @@ fn a_vxlan_packet_in_a_tenant_vrf_goes_to_the_local_delivery() {
     assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/in/vlan10")));
 }
 
+/// A VXLAN packet to the tunnel end 198.51.100.2 whose inner destination MAC
+/// is `dst_mac`.
+fn vxlan_packet_to_mac(arena: &Arc<SetArena>, dst_mac: FieldValue<rsim_core::Mac>) -> PacketSet {
+    let outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("198.51.100.1"), ip("198.51.100.2"), 10010);
+    let mut inner = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
+    inner.dst_mac = dst_mac;
+    single(arena, inner).encapsulate(&outer).done
+}
+
+#[test]
+fn the_router_mac_check_of_the_decapsulation_partitions_its_input() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let local: rsim_core::Mac = "00:00:5e:00:53:72".parse().unwrap();
+    let other: rsim_core::Mac = "00:00:5e:00:53:99".parse().unwrap();
+    let decap = VxlanDecap {
+        router_macs: Some(BTreeMap::from([(
+            rsim_core::VrfId::new("tenant"),
+            Ok(local),
+        )])),
+        ..tenant_decap(&profile)
+    };
+    let input = vxlan_packet_to_mac(&arena, FieldValue::Known(local))
+        .union(&vxlan_packet_to_mac(&arena, FieldValue::Known(other)))
+        .union(&vxlan_packet_to_mac(&arena, FieldValue::Unknown));
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    rsim_engine::check_partition(&input, &branches).unwrap();
+    let kinds: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+    assert!(
+        kinds.contains(&&Outcome::Forward(fid("r1/in/vlan10"))),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|o| matches!(o, Outcome::Drop)),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|o| matches!(o, Outcome::Unknown)),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn the_router_macs_of_the_encapsulation_partition_its_input() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let tenant = rsim_core::VrfId::new("tenant");
+    let encap = |peer: &str| rsim_functions::VxlanEncap {
+        meta: Meta::new("r1/vxlan-encap", "r1", &profile),
+        source: ip("198.51.100.2"),
+        peer: rsim_functions::TunnelPeer::Fixed(ip(peer)),
+        vnis: BTreeMap::from([(rsim_functions::Segment::Vrf(tenant.clone()), 50001)]),
+        outer: rsim_functions::OuterFields {
+            udp_port: 4789,
+            src_port: FieldValue::Unknown,
+            dscp: FieldValue::Known(0),
+            ecn: FieldValue::Known(0),
+        },
+        underlay: rsim_core::VrfId::new("default"),
+        next: fid("r1/vxlan/route"),
+        router_macs: Some(rsim_functions::RouterMacs {
+            local: BTreeMap::from([(tenant.clone(), "00:00:5e:00:53:71".parse().unwrap())]),
+            peers: BTreeMap::from([(ip("198.51.100.1"), "00:00:5e:00:53:72".parse().unwrap())]),
+        }),
+    };
+    let ctx = Context {
+        vrf: Attr::Known(tenant.clone()),
+        ..Context::default()
+    };
+    let input = single(&arena, udp("10.0.0.2", 53, "10.0.0.1", 40000).untagged());
+    for (peer, unknown) in [("198.51.100.1", false), ("198.51.100.3", true)] {
+        let branches = encap(peer).apply(&input, &ctx, &FlowState::new());
+        rsim_engine::check_partition(&input, &branches).unwrap();
+        assert_eq!(branches.len(), 1, "{peer}");
+        assert_eq!(
+            matches!(branches[0].outcome, Outcome::Unknown),
+            unknown,
+            "{peer}: {:?}",
+            branches[0].outcome
+        );
+    }
+}
+
 #[test]
 fn a_vxlan_packet_to_another_address_of_the_device_is_not_decapsulated() {
     let arena = SetArena::standalone();
