@@ -1304,3 +1304,79 @@ fn an_arp_row_of_a_third_address_in_the_subnet_gives_no_link() {
         )
     );
 }
+
+/// A switch of the vPC domain 1 with the peer link `pl` to `peer` and the
+/// vPC 10 on `po10` to the port `cpo` of the switch `c`.
+fn vpc_switch(name: &str, peer: &str, m: &str, pl_mac: &str) -> Summary {
+    let mut s = device(
+        name,
+        &[("pl", pl_mac), ("po10", m)],
+        &[
+            ("pl", Some(peer), "pl", None),
+            ("po10", Some("c"), "cpo", None),
+        ],
+        true,
+    );
+    s.vpc = Some(rsim_ingest::links::VpcSummary {
+        domain: 1,
+        ok: true,
+        members: BTreeMap::from([("po10".to_string(), 10)]),
+        peer_link: Some("pl".to_string()),
+        ..Default::default()
+    });
+    s
+}
+
+#[test]
+fn an_arp_row_that_leads_to_a_vpc_link_gives_no_link_and_keeps_the_vpc_link() {
+    let mut c = device(
+        "c",
+        &[("cpo", "00:00:5e:00:53:30")],
+        &[
+            ("cpo", Some("a"), "po10", None),
+            ("cpo", Some("b"), "po10", None),
+        ],
+        true,
+    );
+    c.ports.insert(
+        "cpo".to_string(),
+        Some(PortVlans {
+            tagged: BTreeSet::from([10]),
+            ..PortVlans::default()
+        }),
+    );
+    let m = mac("00:00:5e:00:53:40");
+    c.arp.push((
+        Some(10),
+        "192.0.2.40".parse().unwrap(),
+        m,
+        SourceSpan::line("c/arp", 1),
+    ));
+    c.macs
+        .insert((10, m), ("cpo".to_string(), SourceSpan::line("c/macs", 1)));
+    let devices = BTreeMap::from([
+        (
+            "a".to_string(),
+            vpc_switch("a", "b", "00:00:5e:00:53:10", "00:00:5e:00:53:11"),
+        ),
+        (
+            "b".to_string(),
+            vpc_switch("b", "a", "00:00:5e:00:53:20", "00:00:5e:00:53:21"),
+        ),
+        ("c".to_string(), c),
+        (
+            "edge".to_string(),
+            by_address("edge", "lan", "192.0.2.40", None),
+        ),
+    ]);
+    let (peers, notes) = peers(&devices);
+    assert_eq!(peers["a:po10"], ["c/in/cpo"], "{notes:?}");
+    assert_eq!(peers["b:po10"], ["c/in/cpo"]);
+    assert!(!peers.contains_key("edge:lan"));
+    assert!(
+        notes.contains(
+            &"ARP row 192.0.2.40: the MAC table leads to c cpo, which ends a vPC link, no link"
+                .to_string()
+        )
+    );
+}

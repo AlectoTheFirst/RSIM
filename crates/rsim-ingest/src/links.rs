@@ -940,7 +940,20 @@ pub fn join(
     // The member ports of a vPC link do not link on their own.
     let vpc_members: BTreeSet<&End> = vpc_links.iter().flat_map(|(_, e, _)| e.iter()).collect();
     links.retain(|(a, b, _)| !vpc_members.contains(a) && !vpc_members.contains(b));
-    links.extend(address_links(switches, &named, &mut out.notes));
+    let mut far_of: BTreeMap<End, End> = BTreeMap::new();
+    for (a, b, _) in &links {
+        far_of.insert(a.clone(), b.clone());
+        far_of.insert(b.clone(), a.clone());
+    }
+    let mut vpc_ends: BTreeSet<End> = BTreeSet::new();
+    for (here, ends, _) in &vpc_links {
+        for e in ends {
+            far_of.insert(e.clone(), here.clone());
+        }
+        vpc_ends.insert(here.clone());
+        vpc_ends.extend(ends.iter().cloned());
+    }
+    links.extend(address_links(switches, &far_of, &vpc_ends, &mut out.notes));
     let (behind, elsewhere) = behind_links(switches, &mut out.notes);
     links.extend(behind);
     for (d, seen) in elsewhere {
@@ -1600,9 +1613,13 @@ fn ordered(a: End, b: End) -> (End, End) {
 /// address is evidence only when exactly one port of one device has it, in
 /// the same VRF when both sides state one, and a shared address is no
 /// evidence; each other case gives no link and a note.
+/// `far_of` holds the far end of each end of a link of the neighbour
+/// records, and of each member end of a vPC link. `vpc_ends` holds each end
+/// of a vPC link.
 fn address_links(
     devices: &BTreeMap<String, Summary>,
-    named: &BTreeMap<End, (Option<End>, Vec<SourceSpan>)>,
+    far_of: &BTreeMap<End, End>,
+    vpc_ends: &BTreeSet<End>,
     notes: &mut BTreeMap<String, Vec<String>>,
 ) -> Vec<(End, End, Vec<SourceSpan>)> {
     if !devices.values().any(|s| s.by_address) {
@@ -1648,8 +1665,8 @@ fn address_links(
                     break;
                 };
                 spans.push(row.clone());
-                match named.get(&End(dev.clone(), p.clone())) {
-                    Some((Some(far), _)) if devices[&far.0].ports.contains_key(&far.1) => {
+                match far_of.get(&End(dev.clone(), p.clone())) {
+                    Some(far) if devices[&far.0].ports.contains_key(&far.1) => {
                         dev = far.0.clone();
                     }
                     _ => {
@@ -1672,6 +1689,17 @@ fn address_links(
                 );
                 continue;
             };
+            if vpc_ends.contains(&here) {
+                add_note(
+                    notes,
+                    d,
+                    format!(
+                        "ARP row {ip}: the MAC table leads to {} {}, which ends a vPC link, no link",
+                        here.0, here.1
+                    ),
+                );
+                continue;
+            }
             spans.extend(a.spans.iter().cloned());
             found
                 .entry(ordered(here, End(o.to_string(), a.port.clone())))
