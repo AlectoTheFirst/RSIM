@@ -7,7 +7,8 @@ use std::net::IpAddr;
 use rsim_core::{Header, PROTO_TCP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
-use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
+use rsim_ingest::scenario::{Layer, SourcePatch};
 
 const HOST1: &str = "00:00:5e:00:53:11";
 const HOST2: &str = "00:00:5e:00:53:12";
@@ -24,6 +25,9 @@ struct Opts {
     l3_svi: bool,
     /// The suffix of the VXLAN next hop of leaf1, for example `%default`.
     suffix: &'static str,
+    /// True if the BGP config of leaf1 sends the LAN of VRF RED as an EVPN
+    /// IP prefix route to leaf2.
+    evpn: bool,
 }
 
 impl Default for Opts {
@@ -33,6 +37,7 @@ impl Default for Opts {
             segid: 50001,
             l3_svi: true,
             suffix: "",
+            evpn: false,
         }
     }
 }
@@ -93,11 +98,35 @@ interface Vlan20
 evpn
   vni 10010 l2
     rd auto
-router bgp 65000
-  neighbor 172.16.0.{peer}
-",
+{bgp}",
         anycast = o.anycast_line,
-        peer = if n == 1 { 1 } else { 0 },
+        bgp = if o.evpn {
+            evpn_bgp(n, "198.51.100.0/24")
+        } else {
+            format!("router bgp 65000\n  neighbor 172.16.0.{}\n", 2 - n)
+        },
+    )
+}
+
+/// The BGP config of leaf `n` with an EVPN session between the loopbacks and
+/// the network `lan` in VRF RED.
+fn evpn_bgp(n: u8, lan: &str) -> String {
+    format!(
+        "router bgp 65000
+  router-id 192.0.2.{n}
+  address-family l2vpn evpn
+  neighbor 192.0.2.{peer}
+    remote-as 65000
+    update-source loopback1
+    address-family l2vpn evpn
+      send-community extended
+  vrf RED
+    router-id 192.0.2.{n}
+    address-family ipv4 unicast
+      network {lan}
+      advertise l2vpn evpn
+",
+        peer = 3 - n,
     )
 }
 
@@ -479,4 +508,88 @@ fn a_vxlan_next_hop_in_the_vrf_of_the_underlay_is_lowered() {
     let t = estate(&o).builder.build().expect("the twin builds");
     let branches = show(&run(&t));
     assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
+}
+
+/// leaf2 as a device of an add-device layer, with no collected state, a
+/// routed LAN port in VRF RED and the EVPN session to leaf1.
+fn added_leaf2() -> Layer {
+    let text = format!(
+        "hostname leaf2
+feature nv overlay
+nv overlay evpn
+vlan 1,3001
+vlan 3001
+  vn-segment 50001
+vrf context RED
+  vni 50001
+  rd auto
+  address-family ipv4 unicast
+    route-target both auto evpn
+interface nve1
+  no shutdown
+  host-reachability protocol bgp
+  source-interface loopback1
+  member vni 50001 associate-vrf
+interface loopback1
+  ip address 192.0.2.2/32
+interface Ethernet1/49
+  no switchport
+  ip address 172.16.0.1/31
+  no shutdown
+interface Ethernet1/3
+  no switchport
+  vrf member RED
+  ip address 203.0.113.1/24
+  no shutdown
+interface Vlan3001
+  no shutdown
+  vrf member RED
+  ip forward
+ip route 192.0.2.1/32 172.16.0.0
+{}",
+        evpn_bgp(2, "203.0.113.0/24")
+    );
+    Layer::Source(SourcePatch::AddDevice {
+        device: "leaf2".into(),
+        vendor: "nxos".into(),
+        text,
+    })
+}
+
+#[test]
+fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
+    let o = Opts {
+        evpn: true,
+        ..Opts::default()
+    };
+    let inputs = vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config(1, &o).into_bytes(),
+        file: "leaf1/config".into(),
+        collected: collected(1, &o),
+        sections: sections(1, &o),
+    }];
+    let layers = [
+        added_leaf2(),
+        Layer::parse("link-add leaf1:Ethernet1/49 leaf2:Ethernet1/49").unwrap(),
+    ];
+    let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let t = e.builder.build().expect("the twin builds");
+    let h = Header::request(ip("203.0.113.12"), ip("198.51.100.11"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let q = Query::path(&t, &h)
+        .with_ingress("leaf2", "Ethernet1/3")
+        .without_reply();
+    let a = Executor::new(&t).run(&q).expect("the query runs");
+    // The base does not have the session, so the route is unknown.
+    let branches = show(&a);
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/route route 198.51.100.0/24 (bgp) in VRF RED, bgp gap: neighbor 192.0.2.2"
+        ),
+        "{branches:#?}"
+    );
 }

@@ -170,6 +170,9 @@ impl NetFunction for VxlanEncap {
             ContextAttr::EgressInterface,
             ContextAttr::NextHop,
             ContextAttr::NeighbourTarget,
+            ContextAttr::IngressInterface,
+            ContextAttr::BridgeDomain,
+            ContextAttr::IngressPort,
         ]
     }
     fn reads(&self) -> Vec<Dependency> {
@@ -235,6 +238,9 @@ impl NetFunction for VxlanEncap {
         c.egress_interface = Attr::Unset;
         c.next_hop = Attr::Unset;
         c.neighbour = Attr::Unset;
+        c.ingress_interface = Attr::Unset;
+        c.bridge_domain = Attr::Unset;
+        c.ingress_port = Attr::Unset;
         let mut out = Vec::new();
         push_nonempty(
             &mut out,
@@ -261,12 +267,17 @@ impl NetFunction for VxlanEncap {
     }
 }
 
-/// Takes the VXLAN packets to a local tunnel end out of the tunnel. The VNI
-/// selects the segment. Packets with no encapsulation are for the device
-/// itself.
+/// Takes the VXLAN packets in the VRF of the underlay to a local tunnel end
+/// out of the tunnel. The VNI selects the segment. The other packets are for
+/// the device itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VxlanDecap {
     pub meta: Meta,
+    /// The VRF of the underlay.
+    pub underlay: VrfId,
+    /// The addresses of the local tunnel end. `None` takes each
+    /// destination.
+    pub local_ends: Option<Vec<IpAddr>>,
     /// The segment and the next function of each VNI.
     pub vnis: BTreeMap<u32, (Segment, FunctionId)>,
     /// The function that gets the packets with no encapsulation. `None`
@@ -297,7 +308,7 @@ impl NetFunction for VxlanDecap {
     }
     tunnel_methods!(FunctionKind::Decapsulation);
     fn requires(&self) -> Vec<ContextAttr> {
-        Vec::new()
+        vec![ContextAttr::Vrf]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         let mut v: Vec<ContextAttr> = self
@@ -352,9 +363,35 @@ impl NetFunction for VxlanDecap {
         if input.is_empty() {
             return Vec::new();
         }
-        let vxlan = input.vxlan();
-        let non_vxlan = input.difference(&vxlan);
         let mut out = Vec::new();
+        let all_vxlan = input.vxlan();
+        let vxlan = match &ctx.vrf {
+            Attr::Known(v) if *v == self.underlay => match &self.local_ends {
+                None => all_vxlan.clone(),
+                Some(ends) => ends
+                    .iter()
+                    .map(|a| all_vxlan.in_prefix(AddrField::Dst, &Prefix::host(*a)))
+                    .fold(PacketSet::empty(input), |acc, p| acc.union(&p)),
+            },
+            Attr::Known(_) => PacketSet::empty(input),
+            _ => {
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        all_vxlan.clone(),
+                        ReasonCode::UnknownAttribute,
+                        "VRF not known",
+                        ctx,
+                        state,
+                    ),
+                );
+                PacketSet::empty(input)
+            }
+        };
+        let non_vxlan = match &ctx.vrf {
+            Attr::Known(_) => input.difference(&vxlan),
+            _ => input.difference(&all_vxlan),
+        };
         let mut rest = vxlan;
         for (&vni, (segment, next)) in &self.vnis {
             let part = rest.vxlan_vni(vni);
