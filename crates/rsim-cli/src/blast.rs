@@ -1629,7 +1629,7 @@ mod tests {
                 interface: InterfaceId::new("wlan/corp"),
                 hosts: hosts.clone(),
                 local: vec![pfx("198.51.100.0/24")],
-                gateway: Some(gw.clone()),
+                gateway: vec![gw.clone()],
                 next: FunctionId::new(format!("{ap}/wlan/corp/in")),
             });
             b.endpoint(Endpoint {

@@ -1,10 +1,10 @@
 //! A vPC pair of NX-OS switches with an access switch below it, on
 //! synthetic configs and sections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use rsim_core::{FunctionId, Header, PROTO_TCP, VerdictKind};
+use rsim_core::{AlternativeKind, FunctionId, Header, PROTO_TCP, ReasonCode, Verdict, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
@@ -210,9 +210,14 @@ fn vpc_section() -> &'static str {
     r#"{"vpc-domain-id":"10","vpc-peer-status":"peer-ok","TABLE_peerlink":{"ROW_peerlink":[{"peerlink-ifindex":"Po1"}]}}"#
 }
 
-fn hsrp(state: &str) -> String {
+fn hsrp(state: &str, vmac: bool) -> String {
+    let vmac = if vmac {
+        format!(r#","sh_vmac":"{VMAC}""#)
+    } else {
+        String::new()
+    };
     format!(
-        r#"{{"TABLE_grp_detail":{{"ROW_grp_detail":[{{"sh_if_index":"Vlan10","sh_group_num":10,"sh_group_state":"{state}","sh_vip":"192.0.2.1","sh_vmac":"{VMAC}"}}]}}}}"#
+        r#"{{"TABLE_grp_detail":{{"ROW_grp_detail":[{{"sh_if_index":"Vlan10","sh_group_num":10,"sh_group_state":"{state}","sh_vip":"192.0.2.1"{vmac}}}]}}}}"#
     )
 }
 
@@ -243,6 +248,8 @@ struct Opts {
     b_host_arp: bool,
     /// True if vpcb has the interface row of the SVI Vlan10 with its MAC.
     b_svi_mac: bool,
+    /// True if the HSRP row of vpcb has the virtual MAC.
+    b_vmac: bool,
 }
 
 impl Default for Opts {
@@ -257,6 +264,7 @@ impl Default for Opts {
             acc_routed: false,
             b_host_arp: true,
             b_svi_mac: true,
+            b_vmac: true,
         }
     }
 }
@@ -327,13 +335,14 @@ fn estate_with(o: &Opts) -> Estate {
                 mac_row("acc1", ORPHAN, "Po30", 1),
                 mac_row("acc1", "00:00:0c:9f:f0:0a", "Po30", 2),
                 mac_row("acc1", "00:00:5e:00:53:1a", "Po30", 3),
+                mac_row("acc1", "00:00:5e:00:53:1b", "Po30", 4),
             ],
             ..Collected::default()
         }
     };
     let acc1 = if o.acc_routed { ACC1_ROUTED } else { ACC1 };
-    let hsrp_a = hsrp("Active");
-    let hsrp_b = hsrp("Standby");
+    let hsrp_a = hsrp("Active", true);
+    let hsrp_b = hsrp("Standby", o.b_vmac);
     let extra_a: Vec<(&str, &str)> = if o.hsrp {
         vec![("vpc", vpc_section()), ("hsrp", hsrp_a.as_str())]
     } else {
@@ -534,7 +543,7 @@ fn a_vpc_domain_with_no_state_gives_unknown() {
         links: vec![link("vpca", "Vlan10", "00:00:5e:00:53:1a")],
         ..Collected::default()
     };
-    let hsrp_a = hsrp("Active");
+    let hsrp_a = hsrp("Active", true);
     inputs.push(Input::Nxos {
         name: "vpca".into(),
         config: leaf("vpca", "192.0.2.2", &Opts::default()).into_bytes(),
@@ -711,8 +720,54 @@ fn a_routed_port_channel_to_the_pair_has_its_hand_off() {
     );
 }
 
+/// The assumptions of the steps of the branches of an answer.
+fn assumptions(a: &Answer) -> BTreeSet<String> {
+    a.branches()
+        .iter()
+        .flat_map(|b| b.steps.iter().filter_map(|s| s.assumption.clone()))
+        .collect()
+}
+
+fn gateway_assumptions(macs: &[&str]) -> BTreeSet<String> {
+    macs.iter()
+        .map(|m| format!("the host sends to the gateway MAC {m}"))
+        .collect()
+}
+
 #[test]
-fn a_host_with_the_arp_rows_of_2_svi_macs_has_no_gateway() {
+fn a_host_with_the_arp_rows_of_2_svi_macs_has_2_candidate_gateways() {
+    // No HSRP: the host sends to the SVI MAC of vpca or of vpcb. With
+    // peer-gateway each peer routes both MACs, and both drop the packet.
+    let o = Opts {
+        hsrp: false,
+        ..Opts::default()
+    };
+    let t = estate_with(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "10.9.9.9");
+    let branches = show(&a);
+    assert_eq!(
+        assumptions(&a),
+        gateway_assumptions(&["00:00:5e:00:53:1a", "00:00:5e:00:53:1b"]),
+        "{branches:#?}"
+    );
+    let first: BTreeSet<Option<AlternativeKind>> = a
+        .branches()
+        .iter()
+        .map(|b| b.steps[0].alternative.as_ref().map(|x| x.kind))
+        .collect();
+    assert_eq!(first, BTreeSet::from([Some(AlternativeKind::Candidate)]));
+    assert_eq!(
+        a.verdict().map(Verdict::kind),
+        Some(VerdictKind::Drop),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn candidate_gateways_that_end_differently_give_unknown() {
+    // No peer-gateway: a frame to the SVI MAC of one peer that reaches the
+    // other peer crosses the peer link, so the result depends on the
+    // gateway of the host.
     let o = Opts {
         peer_gateway: false,
         hsrp: false,
@@ -720,10 +775,44 @@ fn a_host_with_the_arp_rows_of_2_svi_macs_has_no_gateway() {
     };
     let e = estate_with(&o);
     let t = e.builder.build().expect("the twin builds");
-    for (verdict, steps) in show(&run(&t, "10.9.9.9")) {
-        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-        assert!(steps.iter().any(|s| s.contains("no gateway")), "{steps:#?}");
-    }
+    let a = run(&t, "10.9.9.9");
+    let branches = show(&a);
+    assert_eq!(
+        assumptions(&a),
+        gateway_assumptions(&["00:00:5e:00:53:1a", "00:00:5e:00:53:1b"]),
+        "{branches:#?}"
+    );
+    let Some(Verdict::Unknown(r)) = a.verdict() else {
+        panic!("not unknown: {:#?}", a.summary);
+    };
+    assert_eq!(r.code, ReasonCode::SelectionNotCollected, "{r:?}");
+}
+
+#[test]
+fn a_standby_group_with_no_virtual_mac_gives_no_gateway_candidate() {
+    // vpcb has the HSRP group in the state standby with no virtual MAC. Its
+    // SVI MAC is not a gateway of the hosts.
+    let o = Opts {
+        b_vmac: false,
+        ..Opts::default()
+    };
+    let e = estate_with(&o);
+    let notes: Vec<&String> = e.notes.values().flatten().collect();
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("differ in their gateway MAC")),
+        "{notes:#?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.ends_with("the SVI vpcb VLAN 10 has no gateway MAC, no gateway")),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "10.9.9.9");
+    assert!(assumptions(&a).is_empty(), "{:#?}", show(&a));
 }
 
 #[test]

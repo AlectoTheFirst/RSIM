@@ -360,7 +360,7 @@ pub fn layer2_site() -> TwinBuilder {
             interface: InterfaceId::new(iface),
             hosts: hosts.clone(),
             local: vec![pfx(net)],
-            gateway: Some(gw.clone()),
+            gateway: vec![gw.clone()],
             next: dev.id(next),
         });
         b.endpoint(Endpoint {

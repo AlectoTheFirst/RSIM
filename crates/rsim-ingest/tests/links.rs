@@ -1564,7 +1564,7 @@ fn the_descriptions_of_the_members_of_a_port_channel_bind_the_port_channel() {
 }
 
 #[test]
-fn an_endpoint_whose_svis_differ_in_their_gateway_has_no_gateway() {
+fn an_endpoint_whose_svis_differ_in_their_gateway_has_each_gateway() {
     let m = mac("00:00:5e:00:53:41");
     let tagged = || {
         Some(PortVlans {
@@ -1615,11 +1615,31 @@ fn an_endpoint_whose_svis_differ_in_their_gateway_has_no_gateway() {
     let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
     let e = &j.devices["sw"].endpoints;
     assert_eq!(e.len(), 1, "{:?}", j.notes);
-    assert!(e[0].gateway.is_none());
+    let gateways: Vec<Mac> = e[0].gateway.iter().map(|g| g.mac).collect();
+    assert_eq!(
+        gateways,
+        [mac("00:00:5e:00:53:a1"), mac("00:00:5e:00:53:a2")]
+    );
     assert_eq!(e[0].local, [Prefix::new("192.0.2.0".parse().unwrap(), 24)]);
-    assert!(j.notes["sw"].iter().any(|n| {
-        n.ends_with("the SVIs r VLAN 10, sw VLAN 10 differ in their gateway MAC, no gateway")
-    }));
+    // An SVI with no gateway MAC beside an SVI with one gives no gateway.
+    let mut devices = devices;
+    devices
+        .get_mut("r")
+        .unwrap()
+        .vlans
+        .get_mut(&10)
+        .unwrap()
+        .gateway = None;
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let e = &j.devices["sw"].endpoints;
+    assert!(e[0].gateway.is_empty(), "{:?}", e[0].gateway);
+    assert!(
+        j.notes["sw"]
+            .iter()
+            .any(|n| n.ends_with("the SVI r VLAN 10 has no gateway MAC, no gateway")),
+        "{:?}",
+        j.notes["sw"]
+    );
 }
 
 #[test]

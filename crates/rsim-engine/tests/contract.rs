@@ -1312,3 +1312,62 @@ fn a_firewall_rule_of_an_ingress_interface_requires_the_interface() {
     assert!(fw.requires().contains(&ContextAttr::IngressInterface));
     assert!(!fw.requires().contains(&ContextAttr::EgressInterface));
 }
+
+#[test]
+fn host_resolution_with_2_gateways_partitions_each_candidate() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let host = |m: u8| rsim_functions::HostMac {
+        mac: rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x53, m]),
+        spans: Vec::new(),
+    };
+    let mut hosts = TriePrefixTable::new();
+    hosts.insert("192.0.2.10/32".parse().unwrap(), host(0x10));
+    hosts.insert("192.0.2.11/32".parse().unwrap(), host(0x11));
+    let f = rsim_functions::HostResolution {
+        meta: Meta::new("sw1/host/port/1", "sw1", &profile),
+        interface: InterfaceId::new("port/1"),
+        hosts,
+        local: vec!["192.0.2.0/24".parse().unwrap()],
+        gateway: vec![host(0xa1), host(0xa2)],
+        next: fid("sw1/port/1/in"),
+    };
+    let input = [
+        udp("192.0.2.10", 40000, "192.0.2.11", 53),
+        udp("192.0.2.10", 40000, "198.51.100.1", 53),
+        udp("192.0.2.10", 40000, "203.0.113.1", 53),
+        udp("192.0.2.11", 40000, "198.51.100.1", 53),
+    ]
+    .into_iter()
+    .map(|h| single(&arena, h.untagged()))
+    .reduce(|a, b| a.union(&b))
+    .unwrap();
+    let out = f.apply(&input, &Context::default(), &FlowState::new());
+    assert!(
+        check_partition(&input, &out).is_ok(),
+        "{:?}",
+        check_partition(&input, &out)
+    );
+    let candidates: Vec<(String, u32, Option<String>)> = out
+        .iter()
+        .filter_map(|b| {
+            let a = b.alternative.as_ref()?;
+            assert_eq!(a.kind, AlternativeKind::Candidate);
+            assert_eq!(a.count, 2);
+            Some((a.key.clone(), a.index, b.assumption.clone()))
+        })
+        .collect();
+    let says = |m: &str| Some(format!("the host sends to the gateway MAC {m}"));
+    let from = |m: &str| format!("gateway from {m}");
+    assert_eq!(
+        candidates,
+        [
+            (from("00:00:5e:00:53:10"), 0, says("00:00:5e:00:53:a1")),
+            (from("00:00:5e:00:53:10"), 1, says("00:00:5e:00:53:a2")),
+            (from("00:00:5e:00:53:11"), 0, says("00:00:5e:00:53:a1")),
+            (from("00:00:5e:00:53:11"), 1, says("00:00:5e:00:53:a2")),
+        ]
+    );
+    // The packet to the local host is one plain branch.
+    assert_eq!(out.iter().filter(|b| b.alternative.is_none()).count(), 1);
+}

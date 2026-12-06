@@ -505,10 +505,10 @@ fn with_host_to(mut e: Estate, gateway: &str) -> Twin {
         interface: InterfaceId::new("GigabitEthernet1/0/2"),
         hosts,
         local: vec!["192.0.2.0/25".parse().unwrap()],
-        gateway: Some(HostMac {
+        gateway: vec![HostMac {
             mac: mac(gateway),
             spans: vec![span],
-        }),
+        }],
         next: FunctionId::new("acc1/port/GigabitEthernet1/0/2/in"),
     });
     e.builder.build().expect("the twin builds")
@@ -2148,6 +2148,21 @@ fn a_contradiction_of_show_standby_makes_the_group_unknown() {
         "{:#?}",
         e.notes["acc1"]
     );
+}
+
+#[test]
+fn a_standby_group_with_no_virtual_mac_gives_its_vlan_no_gateway() {
+    let brief = "Interface   Grp  Pri P State   Active          Standby         Virtual IP
+Vl10        1    90  P Standby 192.0.2.2       local           192.0.2.126
+";
+    let sum = summary_of(
+        "acc1",
+        &acc1_group_config(),
+        &acc1_sections(&[("hsrp", brief)]),
+    );
+    let info = &sum.vlans[&10];
+    assert!(!info.hosts.entries().is_empty(), "{info:?}");
+    assert!(info.gateway.is_none(), "{:?}", info.gateway);
 }
 
 #[test]

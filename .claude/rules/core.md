@@ -18,6 +18,8 @@ The encapsulation kinds are GRE, VXLAN, MPLS, WireGuard and VCMP. A VCMP encapsu
 
 The provenance of a trace step is the spans of the function, then each span of the deciding part that the function does not have. A path query runs on the set of its packet; the design note gives the rule for an unstated field. The ingress of a query comes from `--ingress` or from the attachment records and edge interfaces of the twin. The reply of a delivered packet starts at the interface of the delivery. When a routed `Egress` delivered the packet, the first step of each reply branch has the assumption `<endpoint> sends the reply to <device> on <interface>`.
 
+`rsim-functions` gives a host resolution (`HostResolution`) with 2 or more gateway MACs an alternative of the kind `Candidate` for each gateway: the packets to a remote address go to each gateway with the key `gateway from <source MAC>` and the assumption `the host sends to the gateway MAC <MAC>`. A host resolution with 1 gateway has no alternative.
+
 ## Commands
 
 | Task | Command |

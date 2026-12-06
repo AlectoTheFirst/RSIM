@@ -1110,7 +1110,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
             interface: InterfaceId::new(&p.port),
             hosts,
             local,
-            gateway,
+            gateway: gateway.into_iter().collect(),
             next,
         });
     }

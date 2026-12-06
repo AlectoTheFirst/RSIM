@@ -53,7 +53,7 @@ fn wide_flood(ports: u8) -> Twin {
             interface: InterfaceId::new(&pname),
             local: vec![net],
             hosts: hosts.clone(),
-            gateway: None,
+            gateway: Vec::new(),
             next: sw.id(&format!("{pname}/in")),
         }));
         fns.push(Arc::new(PortIngress {
