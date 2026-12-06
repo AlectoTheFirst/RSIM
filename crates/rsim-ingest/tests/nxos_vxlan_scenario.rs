@@ -16,6 +16,8 @@ use rsim_ingest::estate::{Input, assemble};
 
 #[path = "support/delta.rs"]
 mod delta;
+#[path = "support/spans.rs"]
+mod spans;
 use delta::assemble_scenario;
 use rsim_ingest::scenario::Layer;
 
@@ -308,6 +310,7 @@ fn the_underlay_route_with_2_uplinks_matches_its_computed_route_in_the_base() {
         .expect("a guard row of the tunnel end of leaf2");
     assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
     let t = e.builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
     let branches = show(&run(&t));
     assert!(
         branches
@@ -323,6 +326,7 @@ fn a_tunnel_route_takes_the_other_uplink_when_a_layer_takes_one_down() {
     let e = assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
         .expect("the scenario builds");
     let t = e.builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
     let branches = show(&run(&t));
     assert_eq!(branches.len(), 1, "{branches:#?}");
     let (verdict, steps) = &branches[0];

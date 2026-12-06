@@ -2746,3 +2746,28 @@ mod spans;
 fn each_function_of_the_nxos_switch_has_a_source_span() {
     spans::assert_spans(&twin());
 }
+
+#[test]
+fn the_vrf_mac_and_flood_functions_have_the_spans_of_their_stanzas() {
+    let t = twin();
+    let lines = |f: &str| -> Vec<(u32, u32)> {
+        let f = t.function(&FunctionId::new(f)).expect("the function");
+        f.provenance()
+            .iter()
+            .map(|s| (s.first_line, s.last_line))
+            .collect()
+    };
+    // The 2 `vrf context` stanzas, each with its route line.
+    let vrf = lines("leaf1/vrf");
+    assert_eq!(vrf.len(), 2, "{vrf:?}");
+    assert!(vrf.iter().all(|(a, b)| b > a), "{vrf:?}");
+    // The 3 `vlan` stanzas.
+    for f in ["leaf1/mac", "leaf1/flood"] {
+        let v = lines(f);
+        assert_eq!(v.len(), 3, "{f}: {v:?}");
+        assert!(!v.contains(&(1, 1)), "{f}: {v:?}");
+    }
+    // The 2 `ip nat` rules.
+    let nat = [lines("leaf1/dnat"), lines("leaf1/snat")].concat();
+    assert!(!nat.is_empty() && !nat.contains(&(1, 1)), "{nat:?}");
+}

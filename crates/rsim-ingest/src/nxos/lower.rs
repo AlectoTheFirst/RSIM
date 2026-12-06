@@ -78,9 +78,10 @@ impl<'a> L<'a> {
     pub(crate) fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
-    /// The span of line 1 of the config.
+    /// The span of line 1 of the config, in the base config for a candidate
+    /// config.
     pub(crate) fn first_line(&self) -> SourceSpan {
-        self.file.span(1, 1)
+        self.file.first_line()
     }
     pub(crate) fn span(&self, l: Lines) -> SourceSpan {
         self.file.span(l.first.max(1), l.last.max(l.first).max(1))
