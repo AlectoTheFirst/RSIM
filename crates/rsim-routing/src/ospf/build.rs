@@ -106,6 +106,17 @@ pub struct RouterInput {
     pub neighbors: BTreeMap<(String, Version, String), BTreeSet<RouterId>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
+    /// By VRF, version and process: the router ID and the interface costs
+    /// of the collected database.
+    pub collected: BTreeMap<(String, Version, String), CollectedProcess>,
+}
+
+/// The router ID and the interface costs of a collected OSPF process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectedProcess {
+    pub router_id: Option<RouterId>,
+    /// By interface name.
+    pub costs: BTreeMap<String, u32>,
 }
 
 impl RouterInput {
@@ -123,6 +134,7 @@ impl RouterInput {
             link_local: BTreeMap::new(),
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
+            collected: BTreeMap::new(),
         }
     }
 }
@@ -150,55 +162,107 @@ pub struct Built {
     pub contradicted: BTreeSet<ProcessKey>,
 }
 
-/// The router ID of a process with no configured router ID. The Cisco
-/// platforms take the highest address of an up loopback, else the highest
-/// address of an up interface. FRR takes the highest address of an up
-/// interface. Not confirmed by a vendor document.
+/// The router ID of a process with no configured router ID and no
+/// collected router ID, or `None` when the rule of the platform does not
+/// decide it.
+///
+/// - IOS-XE: the highest address of a loopback, else the highest address of
+///   the router (IOS-XE OSPF configuration guide, "Area Parameters").
+/// - NX-OS: the address of `loopback0`, else of the first loopback, else of
+///   the first interface of the config (Nexus 9000 unicast routing
+///   configuration guide 10.5(x)). The order of the interfaces is not known,
+///   so only `loopback0`, 1 loopback or 1 address decide it.
+/// - IOS-XR: the router ID of the checkpoint database or of ITAL, which the
+///   twin does not hold.
+/// - FRR: the highest address of a loopback, else the highest address of the
+///   other interfaces (`zebra/router-id.c` `router_id_get`).
 pub fn default_router_id(platform: Platform, addresses: &[Address]) -> Option<RouterId> {
     let usable: Vec<&Address> = addresses
         .iter()
         .filter(|a| a.up && !a.address.is_unspecified() && !a.address.is_loopback())
         .collect();
     let highest = usable.iter().map(|a| a.address).max();
+    let loopbacks: BTreeSet<Ipv4Addr> = usable
+        .iter()
+        .filter(|a| a.loopback)
+        .map(|a| a.address)
+        .collect();
     match platform {
-        Platform::Iosxe | Platform::Iosxr | Platform::Nxos => usable
-            .iter()
-            .filter(|a| a.loopback)
-            .map(|a| a.address)
-            .max()
-            .or(highest),
-        Platform::FrrTraditional | Platform::FrrDatacenter => highest,
+        Platform::Iosxe | Platform::FrrTraditional | Platform::FrrDatacenter => {
+            loopbacks.last().copied().or(highest)
+        }
+        Platform::Nxos => {
+            let zero: BTreeSet<Ipv4Addr> = usable
+                .iter()
+                .filter(|a| a.interface.eq_ignore_ascii_case("loopback0"))
+                .map(|a| a.address)
+                .collect();
+            let one =
+                |set: &BTreeSet<Ipv4Addr>| (set.len() == 1).then(|| set.first().copied()).flatten();
+            let all: BTreeSet<Ipv4Addr> = usable.iter().map(|a| a.address).collect();
+            if !zero.is_empty() {
+                one(&zero)
+            } else if !loopbacks.is_empty() {
+                one(&loopbacks)
+            } else {
+                one(&all)
+            }
+        }
+        Platform::Iosxr => None,
     }
 }
 
-/// The metric of the host prefix of a loopback. OSPFv2 on Cisco: the
-/// configured cost, else 1. OSPFv2 on FRR and OSPFv3: 0. Not confirmed by a
-/// vendor document.
-pub fn loopback_cost(platform: Platform, version: Version, configured: Option<u32>) -> u32 {
+/// The cost of a loopback. FRR: the configured cost, else 0
+/// (`ospfd/ospf_interface.c` `ospf_if_get_output_cost` and
+/// `ospf6d/ospf6_interface.c` `ospf6_interface_get_cost`). The Cisco
+/// platforms: the configured cost, else the collected cost, else 1 for
+/// OSPFv2 and 0 for OSPFv3. No Cisco document gives the cost of a loopback,
+/// and the values 1 and 0 are not confirmed.
+pub fn loopback_cost(
+    platform: Platform,
+    version: Version,
+    configured: Option<u32>,
+    collected: Option<u32>,
+) -> u32 {
     match (platform, version) {
-        (_, Version::V3) => 0,
-        (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => 0,
-        (_, Version::V2) => configured.unwrap_or(1),
+        (Platform::FrrTraditional | Platform::FrrDatacenter, _) => configured.unwrap_or(0),
+        (_, Version::V2) => configured.or(collected).unwrap_or(1),
+        (_, Version::V3) => configured.or(collected).unwrap_or(0),
     }
 }
 
-/// The metric of a redistributed route with no metric in the statement, from
-/// HST `simul/platforms.py` `ospf_redistribute_metric`. Not confirmed by a
-/// vendor document.
-pub fn redistribute_metric(platform: Platform, source: &Source) -> u32 {
+/// The metric of a redistributed route with no metric in the statement, or
+/// `None` when it is not known.
+///
+/// - IOS-XE: 1 for BGP, else 20 (IOS-XE command reference, `redistribute
+///   (IP)`).
+/// - IOS-XR: 1 for BGP, else 20 (ASR 9000 routing configuration guide,
+///   "Redistribute Routes into OSPF").
+/// - FRR: 20 for each source (`ospfd/ospf_lsa.h` `DEFAULT_DEFAULT_METRIC`).
+/// - NX-OS: no document states it.
+pub fn redistribute_metric(platform: Platform, source: &Source) -> Option<u32> {
     match (platform, source) {
-        (Platform::Iosxe, Source::Bgp) => 1,
-        _ => 20,
+        (Platform::Iosxe | Platform::Iosxr, Source::Bgp) => Some(1),
+        (Platform::Iosxe | Platform::Iosxr, _) => Some(20),
+        (Platform::FrrTraditional | Platform::FrrDatacenter, _) => Some(20),
+        (Platform::Nxos, _) => None,
     }
 }
 
 /// The metric of the default route of `default-information originate` with
-/// no metric in the statement. The Cisco platforms: 1. FRR: 1 with
-/// `always`, else 10. Not confirmed by a vendor document.
-pub fn default_originate_metric(platform: Platform, always: bool) -> u32 {
+/// no metric in the statement, or `None` when it is not known.
+///
+/// - IOS-XR: 1 (ASR 9000 routing command reference, `default-information
+///   originate (OSPF)`).
+/// - FRR: 1 with `always`, else 10 (`ospfd/ospf_lsa.h`
+///   `DEFAULT_DEFAULT_ALWAYS_METRIC` and `DEFAULT_DEFAULT_ORIGINATE_METRIC`).
+/// - IOS-XE: the command reference gives 10. No router confirms it.
+/// - NX-OS: no document states it.
+pub fn default_originate_metric(platform: Platform, always: bool) -> Option<u32> {
     match platform {
-        Platform::FrrTraditional | Platform::FrrDatacenter if !always => 10,
-        _ => 1,
+        Platform::Iosxr => Some(1),
+        Platform::FrrTraditional | Platform::FrrDatacenter => Some(if always { 1 } else { 10 }),
+        Platform::Iosxe | Platform::Nxos => None,
     }
 }
 
@@ -640,6 +704,65 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The gap of a process with no known router ID in the area instances
+    /// of the processes with an interface on a segment of an interface of
+    /// the process that is not passive. The gap reaches each route.
+    fn no_router_id_gaps(&mut self) {
+        let segment = |f: &If| -> Option<Prefix> {
+            if f.cfg.passive || f.cfg.loopback || f.cfg.network == NetworkType::Loopback {
+                return None;
+            }
+            f.prefix
+        };
+        for pi in 0..self.procs.len() {
+            let p = &self.procs[pi];
+            if p.rid.is_some() {
+                continue;
+            }
+            let mine: BTreeSet<(AreaId, Prefix)> = p
+                .ifs
+                .iter()
+                .filter_map(|f| Some((f.cfg.area, segment(f)?)))
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let detail = format!(
+                "the process {} of {} has no known router ID, and its LSAs are not known",
+                p.subject(),
+                p.key.0
+            );
+            let mut insts: BTreeMap<usize, AreaId> = BTreeMap::new();
+            for (qi, q) in self.procs.iter().enumerate() {
+                if qi == pi
+                    || q.rid.is_none()
+                    || q.cfg.vrf != p.cfg.vrf
+                    || q.version() != p.version()
+                {
+                    continue;
+                }
+                for f in &q.ifs {
+                    let Some(s) = segment(f) else { continue };
+                    if mine.contains(&(f.cfg.area, s))
+                        && let Some(inst) = self.inst(qi, f.cfg.area)
+                    {
+                        insts.insert(inst, f.cfg.area);
+                    }
+                }
+            }
+            for (inst, area) in insts {
+                let gap = self.stated(
+                    pi,
+                    LsaType::Router,
+                    Some(area),
+                    GapReach::All,
+                    detail.clone(),
+                );
+                self.area_gaps.entry(inst).or_default().push(gap);
+            }
+        }
+    }
+
     /// The area gap of the prefix of each passive interface whose cost is
     /// not known.
     fn unknown_stub_gaps(&mut self) {
@@ -788,6 +911,9 @@ impl<'a> Builder<'a> {
         let mut no_address = Vec::new();
         let mut no_cost = Vec::new();
         let mut unknown_stubs = Vec::new();
+        let collected = input
+            .collected
+            .get(&(cfg.vrf.clone(), version, cfg.process.clone()));
         for (i, f) in order.iter().copied().enumerate() {
             if !f.up {
                 continue;
@@ -815,7 +941,8 @@ impl<'a> Builder<'a> {
                     None => None,
                 });
             let cost = if loopback || f.loopback {
-                loopback_cost(input.platform, version, f.cost)
+                let collected = collected.and_then(|c| c.costs.get(&f.name)).copied();
+                loopback_cost(input.platform, version, f.cost, collected)
             } else if let Some(c) = f.cost {
                 c
             } else if let Some(bw) = bandwidth {
@@ -845,24 +972,27 @@ impl<'a> Builder<'a> {
                 link: Link::Stub,
             });
         }
-        let rid = cfg.router_id.or_else(|| {
-            let mut addresses = input.addresses.get(&cfg.vrf).cloned().unwrap_or_default();
-            addresses.extend(cfg.interfaces.iter().filter_map(|f| {
-                let (a, _) = f.address?;
-                Some(Address {
-                    interface: f.name.clone(),
-                    address: v4(a)?,
-                    loopback: f.network == NetworkType::Loopback,
-                    up: f.up,
-                })
-            }));
-            default_router_id(input.platform, &addresses)
-        });
+        let rid = cfg
+            .router_id
+            .or(collected.and_then(|c| c.router_id))
+            .or_else(|| {
+                let mut addresses = input.addresses.get(&cfg.vrf).cloned().unwrap_or_default();
+                addresses.extend(cfg.interfaces.iter().filter_map(|f| {
+                    let (a, _) = f.address?;
+                    Some(Address {
+                        interface: f.name.clone(),
+                        address: v4(a)?,
+                        loopback: f.network == NetworkType::Loopback,
+                        up: f.up,
+                    })
+                }));
+                default_router_id(input.platform, &addresses)
+            });
         if rid.is_none() {
             notes.push(Note::new(
                 "ospf-no-router-id",
                 subject.clone(),
-                "the process has no router ID, and it originates no LSA",
+                "the process has no known router ID, and its LSAs are not known",
             ));
         }
         for (line, span) in &cfg.unhandled {
@@ -1448,6 +1578,33 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
+            let Some(metric) = r
+                .metric
+                .or_else(|| redistribute_metric(platform, &r.source))
+            else {
+                let word = match r.source {
+                    Source::Connected => "connected",
+                    Source::Bgp => "bgp",
+                    _ => "static",
+                };
+                let text: Vec<String> = prefixes.iter().map(|x| x.to_string()).collect();
+                notes.push((
+                    "ospf-redistribute-unknown",
+                    format!(
+                        "the redistribution of {word} has no metric and the default metric of the platform is not known, and the external LSAs of the prefixes {} are left out",
+                        text.join(", ")
+                    ),
+                ));
+                if !prefixes.is_empty() {
+                    left.push((
+                        GapReach::Prefixes(prefixes),
+                        format!(
+                            "the external LSAs of the redistribution of {word} with no metric by {rid} are left out"
+                        ),
+                    ));
+                }
+                continue;
+            };
             // A gateway in the subnet of an up OSPF interface that is not a
             // loopback can be the forwarding address of the LSA.
             let gateways = |prefix: &Prefix| -> Option<&BTreeSet<IpAddr>> {
@@ -1505,7 +1662,7 @@ impl<'a> Builder<'a> {
             }
             for (prefix, forwarding) in with_fa {
                 out.entry(prefix).or_insert(Ext {
-                    metric: r.metric.unwrap_or(redistribute_metric(platform, &r.source)),
+                    metric,
                     metric_type: r.metric_type.unwrap_or(2),
                     connected: r.source == Source::Connected,
                     forwarding,
@@ -1528,18 +1685,35 @@ impl<'a> Builder<'a> {
                     ),
                 ));
             } else if d.always || p.input.default_route.contains(&(vrf.clone(), version)) {
-                out.insert(
-                    default_prefix(version),
-                    Ext {
-                        metric: d
-                            .metric
-                            .unwrap_or(default_originate_metric(platform, d.always)),
-                        metric_type: d.metric_type.unwrap_or(2),
-                        connected: false,
-                        forwarding: None,
-                        span: d.span.clone(),
-                    },
-                );
+                match d
+                    .metric
+                    .or_else(|| default_originate_metric(platform, d.always))
+                {
+                    Some(metric) => {
+                        out.insert(
+                            default_prefix(version),
+                            Ext {
+                                metric,
+                                metric_type: d.metric_type.unwrap_or(2),
+                                connected: false,
+                                forwarding: None,
+                                span: d.span.clone(),
+                            },
+                        );
+                    }
+                    None => {
+                        notes.push((
+                            "ospf-default-unknown",
+                            "the default route has no metric and the default metric of the platform is not known, and its external LSA is left out".to_string(),
+                        ));
+                        left.push((
+                            GapReach::Prefixes(vec![default_prefix(version)]),
+                            format!(
+                                "the external LSA of the default route with no metric by {rid} is left out"
+                            ),
+                        ));
+                    }
+                }
             }
         }
         for (kind, detail) in notes {
@@ -1549,18 +1723,42 @@ impl<'a> Builder<'a> {
     }
 
     /// The forwarding address of the NSSA LSAs with the P bit of a process
-    /// in an NSSA (RFC 3101 2.3): the highest address of a loopback of the
-    /// process in the area, else the highest address of an up OSPF
-    /// interface of the process in the area. Not confirmed by a vendor
-    /// document.
+    /// in an NSSA (RFC 3101 2.3), or `None` when it is not known.
+    ///
+    /// - IOS-XE and NX-OS: the address of a loopback in the area, else of an
+    ///   interface (Cisco documents 200066 and 200979). Only 1 loopback, or
+    ///   with no loopback 1 interface, decides it.
+    /// - FRR: the address of the first interface in the area
+    ///   (`ospfd/ospf_lsa.c` `ospf_get_nssa_ip`). Only 1 interface decides
+    ///   it.
+    /// - IOS-XR: no document states it.
     fn nssa_forwarding_address(&self, pi: usize, area: AreaId) -> Option<IpAddr> {
-        self.procs[pi]
-            .ifs
-            .iter()
-            .filter(|f| f.cfg.area == area)
-            .filter_map(|f| f.addr.map(|a| (f.cfg.network == NetworkType::Loopback, a)))
-            .max()
-            .map(|(_, a)| a)
+        let p = &self.procs[pi];
+        let addrs = |loopback: Option<bool>| -> BTreeSet<IpAddr> {
+            p.ifs
+                .iter()
+                .filter(|f| f.cfg.area == area)
+                .filter(|f| {
+                    loopback.is_none_or(|l| {
+                        (f.cfg.network == NetworkType::Loopback || f.cfg.loopback) == l
+                    })
+                })
+                .filter_map(|f| f.addr)
+                .collect()
+        };
+        let one = |set: BTreeSet<IpAddr>| (set.len() == 1).then(|| set.first().copied()).flatten();
+        match p.input.platform {
+            Platform::Iosxe | Platform::Nxos => {
+                let loopbacks = addrs(Some(true));
+                if loopbacks.is_empty() {
+                    one(addrs(Some(false)))
+                } else {
+                    one(loopbacks)
+                }
+            }
+            Platform::FrrTraditional | Platform::FrrDatacenter => one(addrs(None)),
+            Platform::Iosxr => None,
+        }
     }
 
     /// The gaps of each left-out process with a router ID: a gap of its
@@ -1765,7 +1963,7 @@ impl<'a> Builder<'a> {
                     self.note(
                         pi,
                         "ospf-nssa-no-forwarding-address",
-                        format!("the process has no address in the NSSA {a}, and it originates no NSSA LSA into it"),
+                        format!("the process has no known forwarding address in the NSSA {a}, and it originates no NSSA LSA into it"),
                     );
                     if !exts.is_empty() {
                         self.spread_gap(
@@ -1774,7 +1972,7 @@ impl<'a> Builder<'a> {
                             LsaType::NssaExternal,
                             GapReach::Prefixes(exts.keys().copied().collect()),
                             format!(
-                                "the process of {rid} has no address in the NSSA {a}, and its NSSA LSAs are left out"
+                                "the process of {rid} has no known forwarding address in the NSSA {a}, and its NSSA LSAs are left out"
                             ),
                         );
                     }
@@ -2746,6 +2944,7 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     b.originate_intra();
     b.originate_externals();
     b.left_out_gaps();
+    b.no_router_id_gaps();
     b.unknown_stub_gaps();
     b.translate_nssa();
     b.originate_summaries();
