@@ -386,6 +386,33 @@ fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
 }
 
 #[test]
+fn the_subnet_of_a_passive_interface_with_no_cost_and_no_bandwidth_is_no_route_of_its_router() {
+    let side = |own: &str, net: &str, cost: Option<u32>| {
+        let mut l = lan("eth1", BACKBONE, net);
+        l.cost = cost;
+        l.passive = true;
+        vec![p2p("eth0", BACKBONE, own), l]
+    };
+    let built = twin(vec![
+        (
+            "r1",
+            v2("203.0.113.1", side("192.0.2.1/30", "198.51.100.1/24", None)),
+        ),
+        (
+            "r2",
+            v2(
+                "203.0.113.2",
+                side("192.0.2.2/30", "198.51.100.2/24", Some(10)),
+            ),
+        ),
+    ]);
+    let c = calc(&built, "r1", "203.0.113.1");
+    assert!(c.route(pfx("198.51.100.0/24")).is_none(), "{:#?}", c.routes);
+    let c = calc(&built, "r2", "203.0.113.2");
+    assert!(c.route(pfx("198.51.100.0/24")).is_none(), "{:#?}", c.routes);
+}
+
+#[test]
 fn a_loopback_with_the_network_type_point_to_point_has_the_cost_of_a_loopback() {
     let mut l = iface(
         "lo0",

@@ -354,6 +354,9 @@ pub struct Database {
     /// The LSAs that the build of the twin leaves out for the router of the
     /// database itself. [`compute`] does not read these gaps.
     pub own_gaps: Vec<Gap>,
+    /// The subnets of the passive interfaces of the router whose stub links
+    /// the build of the twin leaves out. [`compute`] gives no route of them.
+    pub own_stubs: Vec<Prefix>,
     /// The `maximum-paths` of the process. `None` takes the default of the
     /// platform.
     pub max_paths: Option<u32>,
@@ -375,6 +378,7 @@ impl Database {
             shared: Vec::new(),
             gaps: Vec::new(),
             own_gaps: Vec::new(),
+            own_stubs: Vec::new(),
             notes: Vec::new(),
             max_paths: None,
         }

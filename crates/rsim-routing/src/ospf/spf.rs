@@ -1737,7 +1737,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         })
         .min_by_key(|(b, _)| *b);
     for (prefix, e) in table {
-        if e.direct {
+        if e.direct || db.own_stubs.contains(&prefix) {
             continue;
         }
         let gap = all.or_else(|| match e.path_type {
