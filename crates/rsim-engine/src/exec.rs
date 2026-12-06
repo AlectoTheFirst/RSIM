@@ -921,6 +921,13 @@ fn assemble(
                             }
                             _ => None,
                         })
+                        .or_else(|| {
+                            let k = parts.first()?.summary.kind()?;
+                            parts
+                                .iter()
+                                .all(|p| p.summary.kind() == Some(k))
+                                .then_some(Summary::SameKind(k))
+                        })
                         .unwrap_or_else(|| {
                             Summary::Same(Verdict::Unknown(Reason::new(
                                 ReasonCode::MatchUnknown,
