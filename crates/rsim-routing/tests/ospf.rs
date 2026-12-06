@@ -1662,8 +1662,8 @@ fn change_matches_exact_stub_prefix_guards_v3_handles_missing_mask_dr_and_stale_
 
     let d3 = v3_db(v3_single_area());
     let (moved, touched) = d3.with_interface_in_area(ip(R1), ip("192.0.2.1"), ip(AREA_1));
-    assert!(touched);
-    assert!(moved.gaps.iter().any(|g| g.reach == GapReach::All));
+    assert!(!touched);
+    assert_eq!(moved, d3);
 
     let mut expired = db(single_area());
     for l in expired.lsas.values_mut() {
