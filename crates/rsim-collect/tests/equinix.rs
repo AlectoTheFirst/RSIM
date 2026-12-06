@@ -189,6 +189,28 @@ async fn a_page_with_no_total_ends_the_read_when_it_is_short_or_empty() {
 }
 
 #[tokio::test]
+async fn an_element_that_is_not_an_object_counts_for_the_offset() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    ok(&t, &get(PORTS, 0, 2), page(json!([port("p1"), null]), 3));
+    ok(&t, &get(PORTS, 2, 2), page(json!([port("p2")]), 3));
+    ok(
+        &t,
+        &search(PORT_PROPERTIES, &["p1", "p2"], 0, 2),
+        page(json!([]), 0),
+    );
+    let out = fetch(&source(&t, small_pages())).await;
+    assert_eq!(json_of(by_name(&out, "ports")).as_array().unwrap().len(), 2);
+    assert_eq!(
+        commands(&t),
+        [
+            get(PORTS, 0, 2),
+            get(PORTS, 2, 2),
+            search(PORT_PROPERTIES, &["p1", "p2"], 0, 2)
+        ]
+    );
+}
+
+#[tokio::test]
 async fn an_empty_page_before_the_total_fails_the_section() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     ok(

@@ -2273,12 +2273,19 @@ fn assemble_pass(
                                 "{:?}",
                                 crate::scenario::synthetic_mac(&name, &i.name)
                             )),
+                            admin_up: None,
+                            oper_state: None,
                             parent: None,
                             vlan: None,
                             span: src
                                 .span(i.lines.first.max(1), i.lines.last.max(i.lines.first).max(1)),
                         });
                     }
+                }
+                for i in vyos::lower::disable_down_links(&mut cfg, &col.links) {
+                    e.notes.entry(name.clone()).or_default().push(format!(
+                        "{i}: the link is not up, interface lowered as disabled"
+                    ));
                 }
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);

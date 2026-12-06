@@ -152,6 +152,21 @@ fn port_state(p: &Port) -> Result<u16, String> {
         }
         None => return Err(format!("the Fabric port {} has no encapsulation", p.name)),
     }
+    match p.operational.as_deref() {
+        Some(super::profile::OPERATIONAL_UP) => {}
+        Some(s) => {
+            return Err(format!(
+                "the operational status {s} of the Fabric port {} is not handled",
+                p.name
+            ));
+        }
+        None => {
+            return Err(format!(
+                "the Fabric port {} has no operational status",
+                p.name
+            ));
+        }
+    }
     port_tpid(p)
 }
 
@@ -236,6 +251,7 @@ fn end_text(e: &End, ports: &BTreeMap<&str, &Port>) -> String {
 fn agree(x: &Connection, y: &Connection) -> bool {
     x.kind == y.kind
         && x.state == y.state
+        && x.operational == y.operational
         && ((x.a == y.a && x.z == y.z) || (x.a == y.z && x.z == y.a))
 }
 
@@ -488,6 +504,11 @@ pub fn lower_with(
             Some(match &c.state {
                 Some(s) => format!("the circuit state {s} is not handled"),
                 None => "the circuit has no state".to_string(),
+            })
+        } else if c.operational.as_deref() != Some(super::profile::OPERATIONAL_UP) {
+            Some(match &c.operational {
+                Some(s) => format!("the operational status {s} of the circuit is not handled"),
+                None => "the circuit has no operational status".to_string(),
             })
         } else {
             match &plan.ends {

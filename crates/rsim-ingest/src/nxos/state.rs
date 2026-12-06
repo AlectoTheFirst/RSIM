@@ -96,6 +96,12 @@ pub struct State {
     pub host_name: Option<String>,
     /// The state of the vPC domain, if the section is in the snapshot.
     pub vpc: Option<VpcState>,
+    /// The members of the section `bundle_members`, if it is in the
+    /// snapshot.
+    pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
+    /// The VLAN state of the section `vlans`, with the allowed lists of the
+    /// section `trunks`, if the section `vlans` is in the snapshot.
+    pub vlan_ports: Option<VlanPorts>,
     /// The peer tunnel ends, if the section was collected. An error names a
     /// row that is not read.
     pub nve_peers: Option<Result<Vec<NvePeer>, String>>,
@@ -188,6 +194,102 @@ fn top_rows<'a>(v: &'a Value, t: &str, section: &str) -> Result<&'a [Value], Str
 }
 
 /// The rows of `TABLE_<t>/ROW_<t>` at the top of a section.
+/// The VLANs of `show vlan | json` and the VLANs of each port, after HST
+/// `nxos.parse_vlan_ports`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VlanPorts {
+    /// The VLANs of the section in the state `active`.
+    pub active: BTreeSet<u16>,
+    /// The VLANs of each port, by its config name: from the port list of
+    /// each VLAN, and from the allowed list of each trunk of
+    /// `show interface trunk | json` with only the VLANs of the section
+    /// `vlans`.
+    pub ports: BTreeMap<String, BTreeSet<u16>>,
+    /// True when the section `trunks` is in the snapshot.
+    pub trunks: bool,
+}
+
+/// Reads the sections `vlans` and `trunks`. The port list of a VLAN is in
+/// `vlanshowplist-ifidx`, else `vlanshowplist`, with ranges on the last
+/// number, and the allowed list of a trunk is in `ROW_allowed_vlans`.
+fn vlan_ports(vlans: &Value, trunks: Option<&Value>, names: &Names) -> VlanPorts {
+    let mut out = VlanPorts {
+        trunks: trunks.is_some(),
+        ..VlanPorts::default()
+    };
+    let mut existing = BTreeSet::new();
+    for r in rows(vlans, "vlanbrief") {
+        let Some(vid) = text(r, "vlanshowbr-vlanid").and_then(|t| t.parse::<u16>().ok()) else {
+            continue;
+        };
+        existing.insert(vid);
+        if text(r, "vlanshowbr-vlanstate") == Some("active") {
+            out.active.insert(vid);
+        }
+        let list = text(r, "vlanshowplist-ifidx").or_else(|| text(r, "vlanshowplist"));
+        for p in list.map(expand_port_list).unwrap_or_default() {
+            out.ports.entry(names.resolve(&p)).or_default().insert(vid);
+        }
+    }
+    for r in trunks.map_or(&[][..], |t| rows(t, "allowed_vlans")) {
+        let Some(port) = text(r, "interface") else {
+            continue;
+        };
+        let allowed =
+            text(r, "allowedvlans").map_or_else(BTreeSet::new, |t| expand_vlan_list(t, &existing));
+        out.ports
+            .entry(names.resolve(port))
+            .or_default()
+            .extend(allowed);
+    }
+    out
+}
+
+/// `Ethernet1/1,Ethernet1/3-4` as one name for each port. A range whose low
+/// end is above its high end gives no port.
+fn expand_port_list(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        let range = item.rsplit_once('-').and_then(|(head, hi)| {
+            let hi: u32 = hi.parse().ok()?;
+            let digits = head.len() - head.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if digits == 0 {
+                return None;
+            }
+            let (stem, lo) = head.split_at(head.len() - digits);
+            Some((stem, lo.parse::<u32>().ok()?, hi))
+        });
+        match range {
+            Some((stem, lo, hi)) => out.extend((lo..=hi).map(|n| format!("{stem}{n}"))),
+            None => out.push(item.to_string()),
+        }
+    }
+    out
+}
+
+/// `10,20,30-40` as the VLANs of the list that are in `existing`. `all`,
+/// `1-4094` and `1-4093` give each VLAN of `existing`, and `none` gives no
+/// VLAN.
+fn expand_vlan_list(text: &str, existing: &BTreeSet<u16>) -> BTreeSet<u16> {
+    let t = text.trim().to_ascii_lowercase();
+    if matches!(t.as_str(), "all" | "1-4094" | "1-4093") {
+        return existing.clone();
+    }
+    let mut out = BTreeSet::new();
+    for item in t.split(',').map(str::trim) {
+        let (lo, hi) = match item.split_once('-') {
+            Some((a, b)) => (a.parse::<u16>(), b.parse::<u16>()),
+            None => (item.parse::<u16>(), item.parse::<u16>()),
+        };
+        let (Ok(lo), Ok(hi)) = (lo, hi) else { continue };
+        if lo > hi || hi > 4094 {
+            continue;
+        }
+        out.extend(existing.range(lo..=hi).copied());
+    }
+    out
+}
+
 fn rows<'a>(v: &'a Value, t: &str) -> &'a [Value] {
     v.get(format!("TABLE_{t}"))
         .and_then(|x| x.get(format!("ROW_{t}")))
@@ -213,11 +315,18 @@ fn up(s: Option<&str>) -> Option<bool> {
 /// Reads the sections. `sections` maps a section name to its bytes and its
 /// file name. A section that is not JSON reads as absent.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    let mut st = State::default();
+    let mut st = State {
+        bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
+        ..State::default()
+    };
     let json = |n: &str| -> Option<(Value, &str)> {
         let (b, f) = sections.get(n)?;
         Some((serde_json::from_slice(b).ok()?, f.as_str()))
     };
+    if let Some((v, _)) = json("vlans") {
+        let trunks = json("trunks").map(|(t, _)| t);
+        st.vlan_ports = Some(vlan_ports(&v, trunks.as_ref(), names));
+    }
     let line =
         |file: &str, i: usize| SourceSpan::row(file, u32::try_from(i + 1).unwrap_or(u32::MAX));
     if let Some((v, file)) = json("interfaces") {
@@ -477,6 +586,30 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_vlans_of_a_port_come_from_the_vlan_rows_and_the_allowed_lists() {
+        let vlans = serde_json::json!({"TABLE_vlanbrief": {"ROW_vlanbrief": [
+            {"vlanshowbr-vlanid": "10", "vlanshowbr-vlanstate": "active",
+             "vlanshowplist-ifidx": "Ethernet1/1,Ethernet1/3-4"},
+            {"vlanshowbr-vlanid": "20", "vlanshowbr-vlanstate": "suspend"},
+            {"vlanshowbr-vlanid": "30", "vlanshowbr-vlanstate": "active"},
+        ]}});
+        let trunks = serde_json::json!({"TABLE_allowed_vlans": {"ROW_allowed_vlans": [
+            {"interface": "port-channel10", "allowedvlans": "1-25,40"},
+            {"interface": "Ethernet1/2", "allowedvlans": "all"},
+        ]}});
+        let vp = vlan_ports(&vlans, Some(&trunks), &Names::default());
+        assert_eq!(vp.active, BTreeSet::from([10, 30]));
+        assert!(vp.trunks);
+        let of = |p: &str| vp.ports[p].iter().copied().collect::<Vec<_>>();
+        assert_eq!(of("Ethernet1/1"), [10]);
+        assert_eq!(of("Ethernet1/3"), [10]);
+        assert_eq!(of("Ethernet1/4"), [10]);
+        assert_eq!(of("port-channel10"), [10, 20]);
+        assert_eq!(of("Ethernet1/2"), [10, 20, 30]);
+    }
+
     use super::*;
 
     #[test]

@@ -24,7 +24,16 @@ pub use state::rib_vrfs;
 pub use table::{dynamic_vrfs, table};
 
 /// The text sections of a router that the lowering reads.
-pub const SECTIONS: &[&str] = &["interfaces", "vrfs", "rib", "arp", "lldp", "cdp", "hsrp"];
+pub const SECTIONS: &[&str] = &[
+    "interfaces",
+    "vrfs",
+    "rib",
+    "arp",
+    "lldp",
+    "cdp",
+    "hsrp",
+    "bundle_members",
+];
 
 pub use profile::INTERFACE_TYPES;
 

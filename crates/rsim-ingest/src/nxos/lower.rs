@@ -145,6 +145,8 @@ pub fn lower(
                     "{:?}",
                     crate::scenario::synthetic_mac(device, &i.name)
                 )),
+                admin_up: None,
+                oper_state: None,
                 parent: None,
                 vlan: None,
                 span: l.span(i.lines),
@@ -236,6 +238,16 @@ pub fn lower(
     }
     for p in &sum.routed {
         sum.entries.insert(p.clone(), l.id(&format!("handoff/{p}")));
+    }
+    for n in &col.neighbours {
+        let iface = names.resolve(&n.interface);
+        if let (true, Ok(ip), Some(m)) = (
+            sum.routed.contains(&iface),
+            n.ip.parse::<IpAddr>(),
+            n.mac.as_deref().and_then(super::state::mac),
+        ) {
+            sum.arp.push((None, ip, m, n.span.clone()));
+        }
     }
     for r in &col.links {
         let p = names.resolve(&r.interface);

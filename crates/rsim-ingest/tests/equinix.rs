@@ -40,7 +40,8 @@ fn dot1q(tag: i64) -> Value {
 }
 
 fn circuit(uuid: &str, state: Option<&str>, a: Value, z: Value) -> Value {
-    let mut c = json!({"uuid": uuid, "type": "EVPL_VC", "aSide": a, "zSide": z});
+    let mut c = json!({"uuid": uuid, "type": "EVPL_VC", "aSide": a, "zSide": z,
+                       "operation": {"operationalStatus": "UP"}});
     if let Some(s) = state {
         c["state"] = json!(s);
     }
@@ -61,6 +62,8 @@ fn ports() -> Value {
         port("p6", "ACTIVE", "UNTAGGED", None),
         port("p7", "ACTIVE", "UNTAGGED", None),
         port("p8", "ACTIVE", "QINQ", None),
+        {"uuid": "p9", "name": "lab-p9", "state": "ACTIVE",
+         "encapsulation": {"type": "DOT1Q"}, "operation": {"operationalStatus": "PARTIAL"}},
         {"name": "no-uuid", "state": "ACTIVE"},
     ])
 }
@@ -103,6 +106,12 @@ fn connections() -> Value {
         active("c-pb", colo("p6", json!({"type": "UNTAGGED"})), colo("p7", json!({"type": "NULL"}))),
         active("c-notag", colo("p1", json!({"type": "DOT1Q"})), colo("p2", dot1q(1500))),
         active("c-pair", colo("p2", dot1q(1600)), colo("p6", dot1q(1600))),
+        active("c-partial", colo("p2", dot1q(1800)), colo("p9", dot1q(1800))),
+        {"uuid": "c-down", "type": "EVPL_VC", "state": "ACTIVE",
+         "aSide": colo("p1", dot1q(1900)), "zSide": colo("p2", dot1q(1900)),
+         "operation": {"operationalStatus": "DOWN"}},
+        {"uuid": "c-noop", "type": "EVPL_VC", "state": "ACTIVE",
+         "aSide": colo("p1", dot1q(1910)), "zSide": colo("p2", dot1q(1910))},
         active(
             "c-notpid",
             colo("p1", dot1q(1700)),
@@ -277,6 +286,17 @@ fn an_end_that_the_twin_does_not_follow_sends_its_frames_to_a_sink() {
             "p1",
             "the QINQ Fabric port lab-p8 has no tagProtocolId",
         ),
+        (
+            "c-partial",
+            "p2",
+            "the operational status PARTIAL of the Fabric port lab-p9 is not handled",
+        ),
+        (
+            "c-down",
+            "p1",
+            "the operational status DOWN of the circuit is not handled",
+        ),
+        ("c-noop", "p1", "the circuit has no operational status"),
     ] {
         assert_eq!(unknown(&l, c), reason, "{c}");
         assert_eq!(far_sink(leg(&l, port, c)), sink(c), "{c}");
@@ -344,11 +364,11 @@ fn an_ended_circuit_has_no_leg_and_a_port_that_is_not_lowered_has_no_circuit() {
     assert!(ids.contains(&format!("{ACCT}/port/p4/in")));
     assert!(!ids.contains(&format!("{ACCT}/port/p4/circuit")));
     assert!(ids.contains(&format!("{ACCT}/port/p1/circuit")));
-    assert!(l.notes.iter().any(|n| n == "ports: item 9 has no uuid"));
+    assert!(l.notes.iter().any(|n| n == "ports: item 10 has no uuid"));
     assert!(
         l.notes
             .iter()
-            .any(|n| n == "connections: item 25 has no uuid")
+            .any(|n| n == "connections: item 28 has no uuid")
     );
 }
 
@@ -400,7 +420,7 @@ fn the_twin_of_an_account_builds_the_same_way_twice() {
 fn the_coverage_lists_the_paths_that_no_reader_reads() {
     let cov = equinix::coverage::classify(&parsed());
     let paths: Vec<&str> = cov.unhandled.keys().map(String::as_str).collect();
-    assert!(paths.contains(&"ports/*/operation"), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("operation")), "{paths:?}");
     assert!(
         paths.contains(&"connections/*/zSide/serviceToken"),
         "{paths:?}"

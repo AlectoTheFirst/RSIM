@@ -238,6 +238,13 @@ const SPECS: &[Spec] = {
         .keep(LLDP_KEEP),
         row("cdp", "show cdp neighbors | json", Observation, Json, true).keep(CDP_KEEP),
         row("vlans", "show vlan | json", Observation, Json, false),
+        row(
+            "bundle_members",
+            "show port-channel summary",
+            Observation,
+            Text,
+            true,
+        ),
         row("vrfs", "show vrf | json", Configuration, Json, false),
         row(
             "rib",

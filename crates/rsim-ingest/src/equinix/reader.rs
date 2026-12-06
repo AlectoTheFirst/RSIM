@@ -14,6 +14,8 @@ pub struct Port {
     /// The name, else the uuid.
     pub name: String,
     pub state: Option<String>,
+    /// `operation.operationalStatus`.
+    pub operational: Option<String>,
     /// `encapsulation.type`.
     pub encapsulation: Option<String>,
     /// `encapsulation.tagProtocolId` as written.
@@ -71,6 +73,8 @@ pub struct Connection {
     /// `type`.
     pub kind: Option<String>,
     pub state: Option<String>,
+    /// `operation.operationalStatus`.
+    pub operational: Option<String>,
     pub bandwidth: Option<i64>,
     pub a: End,
     pub z: End,
@@ -308,6 +312,7 @@ pub fn read(device: &str, p: &Parsed) -> Account {
         a.ports.push(Port {
             name: x.text("name").unwrap_or_else(|| uuid.clone()),
             state: x.text("state"),
+            operational: x.obj("operation").and_then(|o| o.text("operationalStatus")),
             encapsulation: enc.and_then(|e| e.text("type")),
             tpid: enc.and_then(|e| e.text("tagProtocolId")),
             ibx: loc.and_then(|l| l.text("ibx")),
@@ -351,6 +356,7 @@ pub fn read(device: &str, p: &Parsed) -> Account {
                 name: x.text("name"),
                 kind: x.text("type"),
                 state: x.text("state"),
+                operational: x.obj("operation").and_then(|o| o.text("operationalStatus")),
                 bandwidth: x.int("bandwidth").filter(|b| *b > 0),
                 a: end(x.obj("aSide")),
                 z: end(x.obj("zSide")),

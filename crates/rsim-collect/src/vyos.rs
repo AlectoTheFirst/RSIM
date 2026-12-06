@@ -604,8 +604,27 @@ impl Extract for SpeedExtract {
 
 /// `show ip route vrf all json` and `show ipv6 route vrf all json` of FRR.
 /// The reply is an object of VRFs, each an object of prefixes, or one
-/// object of prefixes. Each next hop of a route gives one row.
+/// object of prefixes. Each next hop of a route with `fib` true gives one
+/// row, and each next hop when no next hop has `fib` true. A next hop with
+/// `blackhole`, `reject` or `unreachable` true has that word in the column
+/// `interface` (`NULL_HOPS`).
 pub struct RouteExtract;
+
+/// The FRR keys of a next hop that discards the packets, in the order of
+/// their check.
+pub const NULL_HOPS: [&str; 3] = ["blackhole", "reject", "unreachable"];
+
+/// The interface of a next hop: `interfaceName`, else the word of
+/// `NULL_HOPS` that the next hop has true.
+fn hop_interface(h: &Value) -> Cell {
+    match h.get("interfaceName").and_then(Value::as_str) {
+        Some(i) => Cell::Str(i.to_string()),
+        None => NULL_HOPS
+            .iter()
+            .find(|k| h.get(**k).and_then(Value::as_bool) == Some(true))
+            .map_or(Cell::Null, |k| Cell::Str((*k).to_string())),
+    }
+}
 
 impl Extract for RouteExtract {
     fn table(&self) -> &'static TableSchema {
@@ -646,17 +665,84 @@ impl Extract for RouteExtract {
                             n(r, "distance"),
                             n(r, "metric"),
                             hop.map_or(Cell::Null, |h| s(h, "ip")),
-                            hop.map_or(Cell::Null, |h| s(h, "interfaceName")),
+                            hop.map_or(Cell::Null, hop_interface),
                         ]
                     };
-                    let hops = r.get("nexthops").and_then(Value::as_array);
-                    match hops.filter(|h| !h.is_empty()) {
-                        Some(hops) => out.extend(hops.iter().map(|h| base(Some(h)))),
-                        None => out.push(base(None)),
+                    let hops: Vec<&Value> = r
+                        .get("nexthops")
+                        .and_then(Value::as_array)
+                        .map(|h| h.iter().collect())
+                        .unwrap_or_default();
+                    let fib: Vec<&Value> = hops
+                        .iter()
+                        .copied()
+                        .filter(|h| h.get("fib").and_then(Value::as_bool) == Some(true))
+                        .collect();
+                    let hops = if fib.is_empty() { hops } else { fib };
+                    if hops.is_empty() {
+                        out.push(base(None));
+                    } else {
+                        out.extend(hops.into_iter().map(|h| base(Some(h))));
                     }
                 }
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The prefix, the gateway and the interface of each row.
+    fn hops(bytes: &str) -> Vec<(String, Cell, Cell)> {
+        RouteExtract
+            .rows(bytes.as_bytes())
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let Cell::Str(p) = &r[1] else {
+                    panic!("no prefix")
+                };
+                (p.clone(), r[6].clone(), r[7].clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_route_gives_its_fib_next_hops_and_the_word_of_a_null_next_hop() {
+        let answer = r#"{
+            "198.51.100.0/24": [{"protocol": "static", "selected": true, "nexthops": [
+                {"ip": "203.0.113.9", "active": true, "recursive": true},
+                {"ip": "192.0.2.1", "interfaceName": "eth0", "fib": true, "active": true}
+            ]}],
+            "203.0.113.0/24": [{"protocol": "static", "selected": true, "nexthops": [
+                {"fib": true, "active": true, "unreachable": true, "blackhole": true}
+            ]}],
+            "203.0.113.128/25": [{"protocol": "static", "selected": false, "nexthops": [
+                {"ip": "192.0.2.2", "interfaceName": "eth1", "active": false}
+            ]}]
+        }"#;
+        assert_eq!(
+            hops(answer),
+            [
+                (
+                    "198.51.100.0/24".to_string(),
+                    Cell::Str("192.0.2.1".into()),
+                    Cell::Str("eth0".into())
+                ),
+                (
+                    "203.0.113.0/24".to_string(),
+                    Cell::Null,
+                    Cell::Str("blackhole".into())
+                ),
+                (
+                    "203.0.113.128/25".to_string(),
+                    Cell::Str("192.0.2.2".into()),
+                    Cell::Str("eth1".into())
+                ),
+            ]
+        );
     }
 }

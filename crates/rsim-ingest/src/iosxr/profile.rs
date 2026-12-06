@@ -253,3 +253,11 @@ pub const FILTERS: FilterRules = FilterRules {
     own_packets_with: &[],
     open_mode: "session-open-mode",
 };
+
+/// The member states of `show bundle`, after HST `cisco_common.parse_mtu`:
+/// `Active` is a member that forwards.
+pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
+    form: crate::bundles::Form::Bundle,
+    bundled: "Active",
+    known: &["Active", "Standby", "Configured", "Detached", "Negotiating"],
+};

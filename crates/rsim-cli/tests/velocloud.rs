@@ -172,6 +172,8 @@ fn router() -> Input {
             links: vec![LinkRow {
                 interface: "eth1".into(),
                 mac: Some("00:00:5e:00:53:21".into()),
+                admin_up: None,
+                oper_state: None,
                 parent: None,
                 vlan: None,
                 span: row_span("r1", "links", "b4", 0),

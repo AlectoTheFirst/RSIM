@@ -72,6 +72,8 @@ fn link(iface: &str, mac: &str) -> LinkRow {
     LinkRow {
         interface: iface.into(),
         mac: Some(mac.into()),
+        admin_up: None,
+        oper_state: None,
         parent: None,
         vlan: None,
         span: row_span("leaf1", "links", "b4", 0),
@@ -1788,5 +1790,49 @@ fn a_pbr_service_policy_makes_the_packets_of_its_interface_unknown() {
             "Vlan30: options not lowered: service-policy type pbr input PBR30"
         ),
         "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_port_whose_collected_vlans_differ_from_the_config_is_unknown() {
+    let mut sections = sections();
+    let row = |id: &str, state: &str, ports: &str| {
+        serde_json::json!({
+            "vlanshowbr-vlanid": id,
+            "vlanshowbr-vlanstate": state,
+            "vlanshowplist-ifidx": ports,
+        })
+    };
+    let vlans = serde_json::json!({"TABLE_vlanbrief": {"ROW_vlanbrief": [
+        row("1", "active", ""),
+        row("10", "active", "Ethernet1/6,Ethernet1/9"),
+        row("20", "active", "Ethernet1/10"),
+        row("30", "active", "Ethernet1/5"),
+        row("50", "active", "Ethernet1/5,Ethernet1/7"),
+        row("60", "suspend", "Ethernet1/8"),
+    ]}});
+    sections.insert(
+        "vlans".into(),
+        (serde_json::to_vec(&vlans).unwrap(), "leaf1/vlans".into()),
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }]);
+    let notes: Vec<&str> = e.notes["leaf1"]
+        .iter()
+        .map(String::as_str)
+        .filter(|n| n.contains("section vlans") || n.contains("of the collected state"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "Ethernet1/5: the VLANs 30,50 of the collected state differ from the VLANs 30 of the config",
+            "Ethernet1/8: VLAN 60 not active in the section vlans",
+            "Ethernet1/11: VLAN 60 not active in the section vlans",
+        ]
     );
 }

@@ -113,6 +113,34 @@ fn one_end_is_enough_when_the_far_device_has_no_section() {
 }
 
 #[test]
+fn a_named_device_with_a_port_mac_as_the_port_id_gives_the_port_of_the_mac() {
+    // The far device is named, and its port id is the MAC of its port.
+    let devices = BTreeMap::from([
+        (
+            "a".to_string(),
+            device(
+                "a",
+                &[("p1", "00:00:5e:00:53:01")],
+                &[("p1", Some("r"), "00:00:5e:00:53:0a", None)],
+                true,
+            ),
+        ),
+        (
+            "r".to_string(),
+            device(
+                "r",
+                &[("eth0", "00:00:5e:00:53:09"), ("eth1", "00:00:5e:00:53:0a")],
+                &[],
+                false,
+            ),
+        ),
+    ]);
+    let (p, notes) = peers(&devices);
+    assert_eq!(p["a:p1"], ["r/in/eth1"], "{notes:?}");
+    assert_eq!(p["r:eth1"], ["a/in/p1"]);
+}
+
+#[test]
 fn a_chassis_mac_names_the_device_and_the_port_name_the_port() {
     let devices = BTreeMap::from([
         (
@@ -1197,5 +1225,82 @@ fn a_declared_mac_on_another_edge_port_stays_out_of_the_declared_macs_of_the_far
         j.devices["node"]
             .seen_elsewhere
             .contains_key(&mac("00:00:5e:00:53:4b"))
+    );
+}
+
+/// A router with the routed port `eth0`, its MAC and the address `addr`
+/// with the length `len`.
+fn subnet_router(name: &str, port_mac: &str, addr: &str, len: u8) -> Summary {
+    let mut r = router(name, port_mac, &[]);
+    r.neighbour_section = false;
+    r.l3.insert(
+        "eth0".to_string(),
+        BTreeMap::from([(None, vec![(addr.parse().unwrap(), len)])]),
+    );
+    r
+}
+
+fn arp_row(r: &mut Summary, addr: &str, m: &str) {
+    r.arp.push((
+        None,
+        addr.parse().unwrap(),
+        mac(m),
+        SourceSpan::line("arp", 1),
+    ));
+}
+
+#[test]
+fn two_ports_of_one_subnet_with_an_arp_row_give_a_link() {
+    let mut a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 30);
+    let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 30);
+    arp_row(&mut a, "192.0.2.2", "00:00:5e:00:53:02");
+    let devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    let (peers, notes) = peers(&devices);
+    assert_eq!(peers["a:eth0"], ["b/in/eth0"]);
+    assert_eq!(peers["b:eth0"], ["a/in/eth0"]);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn a_shared_subnet_with_no_arp_row_or_a_third_port_gives_a_note() {
+    let a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 24);
+    let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 24);
+    let mut devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    let (peers, notes) = peers(&devices);
+    assert!(peers.is_empty());
+    assert!(
+        notes.contains(
+            &"eth0: subnet 192.0.2.0/24 shared with b eth0, no ARP row of the other port, no link"
+                .to_string()
+        )
+    );
+    let mut c = subnet_router("c", "00:00:5e:00:53:03", "192.0.2.3", 24);
+    arp_row(&mut c, "192.0.2.1", "00:00:5e:00:53:01");
+    devices.insert("c".to_string(), c);
+    let (peers, notes) = self::peers(&devices);
+    assert!(peers.is_empty());
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| *n == "eth0: subnet 192.0.2.0/24 shared with 2 other ports, no link")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn an_arp_row_of_a_third_address_in_the_subnet_gives_no_link() {
+    let mut a = subnet_router("a", "00:00:5e:00:53:01", "192.0.2.1", 24);
+    let b = subnet_router("b", "00:00:5e:00:53:02", "192.0.2.2", 24);
+    arp_row(&mut a, "192.0.2.2", "00:00:5e:00:53:02");
+    arp_row(&mut a, "192.0.2.50", "00:00:5e:00:53:50");
+    let devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+    let (peers, notes) = peers(&devices);
+    assert!(peers.is_empty());
+    assert!(
+        notes.contains(
+            &"eth0: subnet 192.0.2.0/24 has the address 192.0.2.50 in an ARP row of a, no link"
+                .to_string()
+        )
     );
 }

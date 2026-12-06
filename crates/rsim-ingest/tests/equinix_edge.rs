@@ -95,6 +95,7 @@ fn edge_links() -> Value {
 
 fn port() -> Value {
     json!([{"uuid": "p1", "name": "lab-p1", "state": "ACTIVE",
+            "operation": {"operationalStatus": "UP"},
             "encapsulation": {"type": "DOT1Q"}}])
 }
 
@@ -109,7 +110,8 @@ fn colo(tag: i64) -> Value {
 }
 
 fn circuit(uuid: &str, a: Value, z: Value) -> Value {
-    json!({"uuid": uuid, "type": "EVPL_VC", "state": "ACTIVE", "aSide": a, "zSide": z})
+    json!({"uuid": uuid, "type": "EVPL_VC", "state": "ACTIVE", "aSide": a, "zSide": z,
+           "operation": {"operationalStatus": "UP"}})
 }
 
 fn edge_connections() -> Value {

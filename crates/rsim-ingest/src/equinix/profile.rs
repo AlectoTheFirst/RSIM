@@ -63,3 +63,10 @@ pub const INTERFACE_STATUS: &str = "ASSIGNED";
 /// `tests/test_equinix_network_edge.py` gives the value. A member with
 /// another status or with no status is `Unknown`.
 pub const MEMBER_STATUS: &str = "PROVISIONED";
+
+/// The operational status of a Fabric port and of a connection that
+/// forwards: `operation.operationalStatus` of `PortOperation` and of
+/// `ConnectionOperation` in the Equinix Fabric v4 models of
+/// `equinix-sdk-go`. A port of `PARTIAL` or `DOWN`, a connection of `DOWN`,
+/// and an item with no operational status are `Unknown`.
+pub const OPERATIONAL_UP: &str = "UP";

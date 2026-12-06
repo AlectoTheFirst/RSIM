@@ -649,18 +649,29 @@ fn acl(dev: &Dev) -> String {
 }
 
 fn trunks(dev: &Dev) -> String {
-    let rows: Vec<Value> = dev
+    let trunks: Vec<(&String, &Vec<u16>)> = dev
         .ifaces
         .iter()
         .filter_map(|i| match &i.mode {
-            Mode::PortChannel(v) => Some(json!({"interface": i.name, "native": "1", "status": "trunking", "allowedvlans": vlan_list(v)})),
+            Mode::PortChannel(v) => Some((&i.name, v)),
             _ => None,
         })
         .collect();
-    if rows.is_empty() {
+    if trunks.is_empty() {
         return String::new();
     }
-    pretty(&json!({"TABLE_interface": {"ROW_interface": rows}}))
+    let rows: Vec<Value> = trunks
+        .iter()
+        .map(|(n, _)| json!({"interface": n, "native": "1", "status": "trunking"}))
+        .collect();
+    let allowed: Vec<Value> = trunks
+        .iter()
+        .map(|(n, v)| json!({"interface": n, "allowedvlans": vlan_list(v)}))
+        .collect();
+    pretty(&json!({
+        "TABLE_interface": {"ROW_interface": rows},
+        "TABLE_allowed_vlans": {"ROW_allowed_vlans": allowed},
+    }))
 }
 
 fn vpc(e: &Estate, d: usize) -> Option<String> {
@@ -830,6 +841,7 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("lldp", lldp(e, d));
     out.insert("cdp", NO_CDP.to_string());
     out.insert("vlans", vlans(dev));
+    out.insert("bundle_members", super::model::channel_summary(dev, short));
     out.insert("vrfs", vrfs(dev));
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));

@@ -1,8 +1,15 @@
 {
+  "TABLE_allowed_vlans": {
+    "ROW_allowed_vlans": [
+      {
+        "allowedvlans": "10,40,3001",
+        "interface": "port-channel1"
+      }
+    ]
+  },
   "TABLE_interface": {
     "ROW_interface": [
       {
-        "allowedvlans": "10,40,3001",
         "interface": "port-channel1",
         "native": "1",
         "status": "trunking"

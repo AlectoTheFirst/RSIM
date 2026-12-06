@@ -174,6 +174,7 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
             ),
             _ => None,
         },
+        bundles: st.l3.bundles.clone(),
         ..nxos::state::State::default()
     };
     if let Some(Ok(m)) = &st.l3.interfaces {

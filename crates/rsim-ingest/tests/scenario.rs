@@ -43,6 +43,8 @@ fn inputs(mismatch: bool) -> Vec<Input> {
                 .map(|(i, (iface, mac))| LinkRow {
                     interface: iface.clone(),
                     mac: Some(mac.clone()),
+                    admin_up: None,
+                    oper_state: None,
                     parent: None,
                     vlan: None,
                     span: row_span(&name, "links", "b2", i as u64),
@@ -789,6 +791,8 @@ fn inputs_with_free_ports() -> Vec<Input> {
             collected.links.push(LinkRow {
                 interface: "Ethernet1/4".into(),
                 mac: Some(triangle::mac(n + 1, 4)),
+                admin_up: None,
+                oper_state: None,
                 parent: None,
                 vlan: None,
                 span: row_span(name, "links", "b2", 9),

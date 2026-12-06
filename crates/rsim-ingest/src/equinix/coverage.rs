@@ -43,7 +43,15 @@ const PORTS: Rows = &[
     ("*/notifications", I, S),
     ("*/project", I, S),
     ("*/package", I, S),
+    ("*/operation", H, N),
+    ("*/operation/operationalStatus", H, S),
     ("*/operation/opStatusChangedAt", I, S),
+    ("*/operation/connectionCount", I, S),
+    ("*/operation/evplVCCount", I, S),
+    ("*/operation/fgVCCount", I, S),
+    ("*/operation/accessVCCount", I, S),
+    ("*/operation/maintenanceStatus", I, S),
+    ("*/operation/lockEnabled", I, S),
 ];
 
 const SIDE: Rows = &[
@@ -92,7 +100,14 @@ const CONNECTIONS: Rows = &[
     ("*/redundancy", I, S),
     ("*/direction", I, S),
     ("*/isRemote", I, S),
+    ("*/operation", H, N),
+    ("*/operation/operationalStatus", H, S),
     ("*/operation/opStatusChangedAt", I, S),
+    ("*/operation/providerStatus", I, S),
+    ("*/operation/equinixStatus", I, S),
+    ("*/operation/errors", I, S),
+    ("*/operation/maintenanceStatus", I, S),
+    ("*/operation/lockEnabled", I, S),
 ];
 
 const EDGE_DEVICES: Rows = &[

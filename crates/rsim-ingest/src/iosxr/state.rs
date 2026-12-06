@@ -130,6 +130,9 @@ pub struct State {
     pub lldp: Section<Vec<Neighbour>>,
     pub cdp: Section<Vec<Neighbour>>,
     pub hsrp: Section<Vec<HsrpRow>>,
+    /// The members of the section `bundle_members`, if it is in the
+    /// snapshot.
+    pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
 }
 
 /// The templates that the crate carries.
@@ -274,7 +277,22 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
         lldp: section(sections, "lldp", |p| Ok(lldp(p, names))),
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),
+        bundles: bundles(sections, &super::profile::BUNDLE, names),
     }
+}
+
+/// The members of the section `bundle_members` by the rules `rules`.
+pub(crate) fn bundles(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    rules: &crate::bundles::Rules,
+    names: &Names,
+) -> Option<Result<BTreeMap<String, crate::bundles::Member>, String>> {
+    let (b, _) = sections.get("bundle_members")?;
+    Some(crate::bundles::read(
+        &String::from_utf8_lossy(b),
+        rules,
+        names,
+    ))
 }
 
 /// The VRFs with a path or a line of the route table section, if the

@@ -786,6 +786,18 @@ mod twin {
     }
 
     #[test]
+    fn a_collected_blackhole_route_drops_its_packets() {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            interface: Some("blackhole".into()),
+            ..route("198.51.100.0/24", "static", "eth1")
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
+        assert!(matches!(v, Verdict::Drop(_)), "{v:?} {path:?}");
+    }
+
+    #[test]
     fn a_main_default_route_over_wireguard_is_not_an_edge() {
         let mut col = collected();
         col.routes[0] = RouteRow {
@@ -1448,4 +1460,28 @@ mod twin {
         let (_, notes) = build();
         assert!(!notes.iter().any(|n| n.contains("for state")), "{notes:?}");
     }
+}
+
+#[test]
+fn a_link_that_is_not_up_disables_its_interface_and_the_interfaces_over_it() {
+    let mut cfg = vyos::read(&read_json(CONFIG).unwrap());
+    let link = |name: &str, admin: bool, oper: &str| rsim_ingest::collected::LinkRow {
+        interface: name.into(),
+        mac: None,
+        admin_up: Some(admin),
+        oper_state: Some(oper.into()),
+        parent: None,
+        vlan: None,
+        span: rsim_core::SourceSpan::line("r1/links", 1),
+    };
+    let links = [
+        link("eth0", true, "UNKNOWN"),
+        link("eth1", false, "DOWN"),
+        link("eth2", true, "LOWERLAYERDOWN"),
+    ];
+    let mut off = vyos::lower::disable_down_links(&mut cfg, &links);
+    off.sort();
+    assert_eq!(off, ["eth1", "eth2", "pppoe0"]);
+    let eth0 = cfg.interfaces.iter().find(|i| i.name == "eth0").unwrap();
+    assert!(!eth0.disabled);
 }

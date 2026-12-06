@@ -752,10 +752,22 @@ pub fn join(
                 let mut identified = sw.is_some();
                 let end = match sw {
                     Some(other) => {
+                        // When the port name is no port of the named
+                        // device, the far end is the port of the port MAC on
+                        // that device.
                         let o = &switches[*other];
-                        n.remote_port
-                            .as_deref()
-                            .map(|rp| End((*other).to_string(), o.port(rp)))
+                        let named = n.remote_port.as_deref().map(|rp| o.port(rp));
+                        match named {
+                            Some(p) if o.entries.contains_key(&p) => {
+                                Some(End((*other).to_string(), p))
+                            }
+                            _ => n
+                                .port_mac
+                                .and_then(port_of_mac)
+                                .filter(|(dev, _)| dev == *other)
+                                .map(|(dev, p)| End(dev, p))
+                                .or_else(|| named.map(|p| End((*other).to_string(), p))),
+                        }
                     }
                     None => {
                         // The port of the port MAC, else the device of the
@@ -1047,6 +1059,16 @@ pub fn join(
         }
     }
     links.extend(bound);
+    let linked: BTreeSet<End> = links
+        .iter()
+        .flat_map(|(a, b, _)| [a.clone(), b.clone()])
+        .chain(
+            vpc_links
+                .iter()
+                .flat_map(|(a, ends, _)| std::iter::once(a.clone()).chain(ends.iter().cloned())),
+        )
+        .collect();
+    links.extend(subnet_links(switches, &linked, &named, &mut out.notes));
 
     // An end that 2 links claim gets no link.
     let mut claims: BTreeMap<&End, u32> = BTreeMap::new();
@@ -1693,6 +1715,128 @@ fn address_links(
         .into_iter()
         .map(|((a, b), spans)| (a, b, spans))
         .collect()
+}
+
+/// The rule `subnet-and-arp`: the untagged addresses of the ports that can
+/// end a link and that no other rule links or names, by subnet. When a
+/// subnet holds exactly 2 such ports of 2 devices and no other port, an ARP
+/// row of one device for the address of the other port with the MAC of
+/// that port gives a link, unless an ARP row with no VLAN of one of the 2
+/// devices holds a third address of the subnet. Each other port of a
+/// subnet that a port of
+/// another device shares gets a note. A link-local address and a host
+/// prefix give no subnet.
+fn subnet_links(
+    devices: &BTreeMap<String, Summary>,
+    linked: &BTreeSet<End>,
+    named: &BTreeMap<End, (Option<End>, Vec<SourceSpan>)>,
+    notes: &mut BTreeMap<String, Vec<String>>,
+) -> Vec<(End, End, Vec<SourceSpan>)> {
+    // The ports of each subnet, each with its address.
+    let mut subnets: BTreeMap<Prefix, BTreeMap<End, IpAddr>> = BTreeMap::new();
+    // The number of ports of each subnet, also the linked and named ones.
+    let mut all: BTreeMap<Prefix, BTreeSet<End>> = BTreeMap::new();
+    for (d, s) in devices {
+        for (port, vlans) in &s.l3 {
+            if !s.entries.contains_key(port) {
+                continue;
+            }
+            let Some(list) = vlans.get(&None) else {
+                continue;
+            };
+            for (a, len) in list {
+                let link_local = match a {
+                    IpAddr::V4(v) => v.is_link_local(),
+                    IpAddr::V6(v) => v.is_unicast_link_local(),
+                };
+                let host = *len == if a.is_ipv4() { 32 } else { 128 };
+                if link_local || host {
+                    continue;
+                }
+                let net = Prefix::new(*a, *len);
+                let end = End(d.clone(), port.clone());
+                all.entry(net).or_default().insert(end.clone());
+                let free = !linked.contains(&end) && !matches!(named.get(&end), Some((Some(_), _)));
+                if free {
+                    subnets.entry(net).or_default().insert(end, *a);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (net, ends) in &subnets {
+        let members = &all[net];
+        let devs: BTreeSet<&str> = members.iter().map(|End(d, _)| d.as_str()).collect();
+        if devs.len() < 2 {
+            continue;
+        }
+        let list: Vec<(&End, &IpAddr)> = ends.iter().collect();
+        if let [(x, ax), (y, ay)] = list.as_slice()
+            && members.len() == 2
+            && x.0 != y.0
+        {
+            // An ARP row of `from` for the address and the MAC of `to`.
+            let arp = |from: &End, to: &End, addr: IpAddr| -> Option<SourceSpan> {
+                let mac = devices[&to.0].port_macs.get(&to.1)?;
+                devices[&from.0]
+                    .arp
+                    .iter()
+                    .find(|(vlan, ip, m, _)| vlan.is_none() && *ip == addr && m == mac)
+                    .map(|(_, _, _, span)| span.clone())
+            };
+            let spans: Vec<SourceSpan> = [arp(x, y, **ay), arp(y, x, **ax)]
+                .into_iter()
+                .flatten()
+                .collect();
+            let other = [x, y].into_iter().find_map(|e| {
+                devices[&e.0]
+                    .arp
+                    .iter()
+                    .find(|(vlan, ip, ..)| {
+                        vlan.is_none() && net.contains(*ip) && ip != *ax && ip != *ay
+                    })
+                    .map(|(_, ip, ..)| (e, *ip))
+            });
+            if let Some((e, ip)) = other {
+                for f in [x, y] {
+                    add_note(
+                        notes,
+                        &f.0,
+                        format!(
+                            "{}: subnet {net} has the address {ip} in an ARP row of {}, no link",
+                            f.1, e.0
+                        ),
+                    );
+                }
+            } else if spans.is_empty() {
+                for (e, f) in [(x, y), (y, x)] {
+                    add_note(
+                        notes,
+                        &e.0,
+                        format!(
+                            "{}: subnet {net} shared with {} {}, no ARP row of the other port, no link",
+                            e.1, f.0, f.1
+                        ),
+                    );
+                }
+            } else {
+                out.push(((*x).clone(), (*y).clone(), spans));
+            }
+            continue;
+        }
+        for (e, _) in &list {
+            add_note(
+                notes,
+                &e.0,
+                format!(
+                    "{}: subnet {net} shared with {} other ports, no link",
+                    e.1,
+                    members.len() - 1
+                ),
+            );
+        }
+    }
+    out
 }
 
 /// The BGP peer facts of each device with one, each configured neighbour

@@ -31,18 +31,18 @@ fn colo(port: &str, tag: i64) -> Value {
 fn loaded() -> Loaded {
     let port = |uuid: &str| {
         json!({"uuid": uuid, "name": format!("lab-{uuid}"), "state": "ACTIVE",
-               "encapsulation": {"type": "DOT1Q"}})
+               "encapsulation": {"type": "DOT1Q"}, "operation": {"operationalStatus": "UP"}})
     };
     let sections: BTreeMap<String, (Vec<u8>, String)> = [
         section("ports", json!([port("p1"), port("p2")])),
         section(
             "connections",
             json!([
-                {"uuid": "c-1", "name": "dc-a-to-dc-b", "type": "EVPL_VC", "state": "ACTIVE",
+                {"uuid": "c-1", "name": "dc-a-to-dc-b", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
                  "aSide": colo("p1", 100), "zSide": colo("p2", 200)},
-                {"uuid": "c-2", "type": "EVPL_VC", "state": "DEPROVISIONED",
+                {"uuid": "c-2", "type": "EVPL_VC", "state": "DEPROVISIONED", "operation": {"operationalStatus": "UP"},
                  "aSide": colo("p1", 300), "zSide": colo("p2", 300)},
-                {"uuid": "c-3", "type": "EVPL_VC", "state": "PENDING",
+                {"uuid": "c-3", "type": "EVPL_VC", "state": "PENDING", "operation": {"operationalStatus": "UP"},
                  "aSide": colo("p1", 400), "zSide": colo("p2", 400)},
             ]),
         ),
@@ -93,7 +93,7 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "port lab-p2 DOT1Q tag 200",
                 "lowered",
                 null,
-                [format!("{ACCT}/connections@b1:2-31")]
+                [format!("{ACCT}/connections@b1:2-34")]
             ]),
             json!([
                 ACCT,
@@ -105,7 +105,7 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "port lab-p2 DOT1Q tag 300",
                 "ended",
                 null,
-                [format!("{ACCT}/connections@b1:32-60")]
+                [format!("{ACCT}/connections@b1:35-66")]
             ]),
             json!([
                 ACCT,
@@ -117,7 +117,7 @@ fn each_circuit_of_the_account_is_a_row_with_its_result() {
                 "port lab-p2 DOT1Q tag 400",
                 "unknown",
                 "the circuit state PENDING is not handled",
-                [format!("{ACCT}/connections@b1:61-89")]
+                [format!("{ACCT}/connections@b1:67-98")]
             ]),
         ]
     );

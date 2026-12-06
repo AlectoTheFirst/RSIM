@@ -216,6 +216,35 @@ fn max_len(a: IpAddr) -> u8 {
 }
 
 /// The addresses of each interface: the config, then the collected rows.
+/// Disables each interface whose collected link is administratively down or
+/// in an operational state outside `OPER_UP` of `vyos/profile.rs`, and each
+/// interface over such an interface. Gives the names of the interfaces that
+/// it disables.
+pub fn disable_down_links(cfg: &mut Config, links: &[crate::collected::LinkRow]) -> Vec<String> {
+    let down: BTreeSet<&str> = links
+        .iter()
+        .filter(|l| {
+            l.admin_up == Some(false)
+                || l.oper_state
+                    .as_deref()
+                    .is_some_and(|s| !super::profile::OPER_UP.contains(&s))
+        })
+        .map(|l| l.interface.as_str())
+        .collect();
+    let mut out = Vec::new();
+    for i in &mut cfg.interfaces {
+        let under = i
+            .source_interface
+            .as_deref()
+            .is_some_and(|s| down.contains(s));
+        if !i.disabled && (down.contains(i.name.as_str()) || under) {
+            i.disabled = true;
+            out.push(i.name.clone());
+        }
+    }
+    out
+}
+
 /// A disabled interface has no addresses.
 fn addresses(cfg: &Config, col: &Collected) -> Addrs {
     let mut m: Addrs = BTreeMap::new();
@@ -1394,6 +1423,10 @@ impl L<'_> {
                     t.insert(p, Route::new(kind, Vec::new(), spans));
                     continue;
                 }
+                if null_route(&rows) {
+                    t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                    continue;
+                }
                 // A route whose next hop does not resolve stays in the table
                 // with no next hop, so its packets are unknown and do not
                 // fall to a shorter prefix.
@@ -2062,6 +2095,18 @@ fn path_of(r: &crate::collected::RouteRow) -> Path {
     }
 }
 
+/// True when each row of a route is a next hop with no gateway whose
+/// interface is a word of `NULL_HOPS` of `vyos/profile.rs`.
+fn null_route(rows: &[&crate::collected::RouteRow]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|r| {
+            r.next_hop.is_none()
+                && r.interface
+                    .as_deref()
+                    .is_some_and(|i| super::profile::NULL_HOPS.contains(&i))
+        })
+}
+
 /// The rows of a route that forward. FRR gives a recursive next hop as a
 /// row with no interface, followed by a row with an interface for each
 /// next hop that resolves it; the rows with an interface are the next hops
@@ -2097,6 +2142,8 @@ fn resolver(
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let target = if rows[0].protocol == "local" {
             Target::Local
+        } else if null_route(rows) {
+            Target::Null
         } else {
             Target::Paths(forwarding_rows(rows).iter().map(|r| path_of(r)).collect())
         };

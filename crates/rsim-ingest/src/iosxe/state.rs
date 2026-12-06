@@ -148,6 +148,7 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             lldp: section(sections, "lldp", |p, _| Ok(lldp(p, names))),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
             hsrp: section(sections, "hsrp", |p, _| hsrp(p, names)),
+            bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
             ..Default::default()
         },
         acls: section(sections, "acls", |p, _| acls(p)),

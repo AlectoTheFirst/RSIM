@@ -241,6 +241,11 @@ pub fn lower(
         })
         .collect();
     routed_summary(&l, &mut sum, &router_ports, NO_LINK, &st.l3, &active);
+    for n in crate::iosxr::lower::keep_bundled(&mut sum, &st.l3) {
+        if !l.out.notes.contains(&n) {
+            l.note(n);
+        }
+    }
     sum.next_hops.extend(
         cfg.static_routes
             .iter()

@@ -24,8 +24,12 @@ pub use mask::{JSON as JSON_MASK, mask};
 pub use profile::profile;
 pub use table::{dynamic_vrfs, table};
 
-/// The JSON sections of a switch that the lowering reads.
+/// The sections of a switch that the lowering reads. `bundle_members` is
+/// text, and each other section is JSON.
 pub const SECTIONS: &[&str] = &[
+    "bundle_members",
+    "vlans",
+    "trunks",
     "interfaces",
     "hsrp",
     "vrrp",

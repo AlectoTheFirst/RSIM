@@ -9,6 +9,7 @@ pub mod bgp_neighbors;
 pub mod bgp_peers;
 pub mod bgp_routes;
 pub mod bgp_table;
+pub mod bundles;
 pub mod collected;
 pub mod control;
 pub mod coverage;

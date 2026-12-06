@@ -3,6 +3,7 @@ version.txt	show version
 interfaces.txt	show interfaces
 lldp.txt	show lldp neighbors detail
 cdp.txt	show cdp neighbors detail
+bundle_members.txt	show bundle
 vrfs.txt	show vrf all detail
 rib.txt	show route vrf all ipv4
 arp.txt	show arp vrf all

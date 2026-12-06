@@ -159,6 +159,13 @@ const SPECS: &[Spec] = {
         ("vlans", "show vlan brief", Configuration, true, NONE),
         ("hsrp_detail", "show standby", Observation, true, HSRP),
         ("vrrp_detail", "show vrrp", Observation, true, VRRP),
+        (
+            "bundle_members",
+            "show etherchannel summary",
+            Observation,
+            true,
+            NONE,
+        ),
         (ARP_VRFS, "show ip arp vrf <name>", Observation, true, ARP),
     ]
 };
