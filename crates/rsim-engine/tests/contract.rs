@@ -562,6 +562,16 @@ fn the_router_macs_of_the_encapsulation_partition_its_input() {
         router_macs: Some(rsim_functions::RouterMacs {
             local: BTreeMap::from([(tenant.clone(), "00:00:5e:00:53:71".parse().unwrap())]),
             peers: BTreeMap::from([(ip("198.51.100.1"), "00:00:5e:00:53:72".parse().unwrap())]),
+            twin: BTreeMap::from([
+                (
+                    ip("198.51.100.4"),
+                    BTreeMap::from([(tenant.clone(), Ok("00:00:5e:00:53:74".parse().unwrap()))]),
+                ),
+                (
+                    ip("198.51.100.5"),
+                    BTreeMap::from([(tenant.clone(), Err("not known".to_string()))]),
+                ),
+            ]),
         }),
     };
     let ctx = Context {
@@ -569,7 +579,12 @@ fn the_router_macs_of_the_encapsulation_partition_its_input() {
         ..Context::default()
     };
     let input = single(&arena, udp("10.0.0.2", 53, "10.0.0.1", 40000).untagged());
-    for (peer, unknown) in [("198.51.100.1", false), ("198.51.100.3", true)] {
+    for (peer, unknown) in [
+        ("198.51.100.1", false),
+        ("198.51.100.3", true),
+        ("198.51.100.4", false),
+        ("198.51.100.5", true),
+    ] {
         let branches = encap(peer).apply(&input, &ctx, &FlowState::new());
         rsim_engine::check_partition(&input, &branches).unwrap();
         assert_eq!(branches.len(), 1, "{peer}");

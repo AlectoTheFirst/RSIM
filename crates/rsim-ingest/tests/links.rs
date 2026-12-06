@@ -931,6 +931,7 @@ fn vtep(name: &str, addr: &str, peer: &str, segment: u32, host: (u16, &str, &str
         address: Some(addr.parse().unwrap()),
         peers: BTreeSet::from([peer.parse().unwrap()]),
         segments: BTreeMap::from([(vlan, segment)]),
+        ..TunnelSummary::default()
     });
     s
 }

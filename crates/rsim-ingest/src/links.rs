@@ -490,6 +490,27 @@ pub struct TunnelSummary {
     pub peers: BTreeSet<IpAddr>,
     /// The segment identifier of each VLAN in the tunnel.
     pub segments: BTreeMap<u16, u32>,
+    /// The address of the tunnel end of a routed packet, the next hop of
+    /// its EVPN routes.
+    pub routed: Option<IpAddr>,
+    /// The local router MAC of each layer 3 VNI, or why it is not known.
+    pub router_macs: BTreeMap<u32, Result<Mac, String>>,
+    /// The source spans of the layer 3 VNIs.
+    pub router_mac_spans: Vec<SourceSpan>,
+    /// True for a device of an add-device layer.
+    pub added: bool,
+}
+
+/// The router MACs of a tunnel end of the twin, by the address of its
+/// routed packets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelEnd {
+    /// The local router MAC of each layer 3 VNI, or why it is not known.
+    pub router_macs: BTreeMap<u32, Result<Mac, String>>,
+    /// The source spans of the layer 3 VNIs of the switches of the address.
+    pub spans: Vec<SourceSpan>,
+    /// True for a device of an add-device layer.
+    pub added: bool,
 }
 
 /// The vPC facts of a switch.
@@ -581,6 +602,9 @@ pub struct External {
     pub endpoints: Vec<Placed>,
     /// The peer switch of the vPC pair, if it is in the estate.
     pub vpc_peer: Option<VpcPeer>,
+    /// The tunnel ends of the twin by the address of their routed packets,
+    /// when a device of an add-device layer has a tunnel end. Else empty.
+    pub tunnel_ends: Arc<BTreeMap<IpAddr, TunnelEnd>>,
     /// The MAC of the far end of the link of each port with one peer, when
     /// the far end is a routed port: a port that is not a switch port and
     /// has layer 3 addresses.
@@ -1278,6 +1302,63 @@ pub fn join(
                         provenance: spans.clone(),
                         remote: facts(&a),
                     });
+            }
+        }
+    }
+
+    // The tunnel ends of the twin, when a device of an add-device layer has
+    // one. 2 tunnel ends with the same address and different router MACs
+    // of a VNI make that router MAC not known.
+    if switches
+        .values()
+        .any(|s| s.tunnel.as_ref().is_some_and(|t| t.added))
+    {
+        let mut by_address: BTreeMap<IpAddr, Vec<&TunnelSummary>> = BTreeMap::new();
+        for t in switches.values().filter_map(|s| s.tunnel.as_ref()) {
+            if let Some(a) = t.routed {
+                by_address.entry(a).or_default().push(t);
+            }
+        }
+        let ends: BTreeMap<IpAddr, TunnelEnd> = by_address
+            .into_iter()
+            .map(|(a, ts)| {
+                let vnis: BTreeSet<u32> = ts
+                    .iter()
+                    .flat_map(|t| t.router_macs.keys().copied())
+                    .collect();
+                let router_macs = vnis
+                    .into_iter()
+                    .map(|vni| {
+                        let macs: BTreeSet<Option<&Result<Mac, String>>> =
+                            ts.iter().map(|t| t.router_macs.get(&vni)).collect();
+                        let m = match macs.into_iter().collect::<Vec<_>>().as_slice() {
+                            [Some(m)] => (*m).clone(),
+                            _ => Err(format!(
+                                "router MACs of VNI {vni} of the switches of tunnel end {a} differ"
+                            )),
+                        };
+                        (vni, m)
+                    })
+                    .collect();
+                let added = ts.iter().any(|t| t.added);
+                let spans = ts
+                    .iter()
+                    .flat_map(|t| t.router_mac_spans.iter().cloned())
+                    .collect();
+                (
+                    a,
+                    TunnelEnd {
+                        router_macs,
+                        spans,
+                        added,
+                    },
+                )
+            })
+            .collect();
+        let ends = Arc::new(ends);
+        for (d, s) in switches {
+            if s.tunnel.is_some() {
+                out.devices.entry(d.clone()).or_default().tunnel_ends = ends.clone();
             }
         }
     }
