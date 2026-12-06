@@ -321,6 +321,8 @@ async fn the_first_cycle_fills_the_tables() {
     assert!(one.contains("\"ROW_l2route_evpn_mac_ip_all\":["), "{one}");
     let oif = blob(&e, "mroutes");
     assert!(oif.contains("\"ROW_oif\":["), "{oif}");
+    let ir = blob(&e, "nve_ir");
+    assert!(!ir.contains("\"ROW_peer\":{"), "{ir}");
 }
 
 #[tokio::test(start_paused = true)]
