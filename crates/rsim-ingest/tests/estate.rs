@@ -36,6 +36,7 @@ fn route(prefix: &str, protocol: &str, iface: &str) -> RouteRow {
         selected: true,
         next_hop: None,
         interface: Some(iface.into()),
+        kind: None,
         span: row_span("r1", "routes", "b1", 0),
         distance: None,
         metric: None,
@@ -118,7 +119,9 @@ fn inputs_from(
             span: row_span("r1", "link_speeds", "b5", 0),
         }],
         macs: Vec::new(),
+        lldp: None,
         ospf: None,
+        routes_v1: false,
     };
     let sections: BTreeMap<String, (Vec<u8>, String)> =
         ["networks", "wlans", "devices", "clients", "port_profiles"]

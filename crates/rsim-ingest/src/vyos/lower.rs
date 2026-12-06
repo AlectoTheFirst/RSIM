@@ -406,6 +406,9 @@ pub fn lower_in(
         bgp,
         out: Lowered::default(),
     };
+    if let Some(Err(e)) = &col.lldp {
+        l.note(format!("section lldp not read: {e}"));
+    }
     let active: Vec<&Interface> = cfg
         .interfaces
         .iter()
@@ -1079,21 +1082,33 @@ pub fn interface_addresses(cfg: &Config, col: &Collected) -> BTreeMap<String, Ve
 /// its layer 3 hand-off. The source row of an interface is its row of the
 /// links table. Its layer 3 addresses are the addresses of
 /// the interface and of its VLAN subinterfaces. Each neighbour row with a
-/// MAC and an address is an ARP row, with the VLAN of its subinterface. A
-/// router has no neighbour section.
+/// MAC and an address is an ARP row, with the VLAN of its subinterface. The
+/// host name is `system host-name`. A router whose section `lldp` is read
+/// has a neighbour section with its LLDP records. A section that is not
+/// read gives no records and no neighbour section.
 pub fn link_summary(
     device: &str,
     file: SourceFile<'_>,
     cfg: &Config,
     col: &Collected,
 ) -> crate::links::Summary {
-    let mut s = crate::links::Summary::default();
+    let mut s = crate::links::Summary {
+        host_name: cfg
+            .host_name
+            .as_deref()
+            .and_then(crate::nxos::state::neighbour_name),
+        ..crate::links::Summary::default()
+    };
+    if let Some(Ok(rows)) = &col.lldp {
+        s.neighbour_section = true;
+        s.neighbours.extend(rows.iter().cloned());
+    }
     let addrs = interface_addresses(cfg, col);
     let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| r.selected && r.vrf == VRF) {
         by_prefix.entry(r.prefix.clone()).or_default().push(r);
     }
-    s.routes = resolver(&by_prefix, &[]);
+    s.routes = resolver(&by_prefix, &[], col.routes_v1);
     for l in col.links.iter().filter(|l| l.parent.is_none()) {
         let Some(m) = l.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()) else {
             continue;
@@ -1467,7 +1482,7 @@ impl L<'_> {
             for r in rib {
                 by_prefix.entry(r.prefix.clone()).or_default().push(r);
             }
-            let resolver = resolver(&by_prefix, locals);
+            let resolver = resolver(&by_prefix, locals, col.routes_v1);
             for (prefix, rows) in by_prefix {
                 let Ok(p) = prefix.parse::<Prefix>() else {
                     self.note(format!("route {prefix}: prefix not valid"));
@@ -1487,8 +1502,21 @@ impl L<'_> {
                     t.insert(p, Route::new(kind, Vec::new(), spans));
                     continue;
                 }
-                if null_route(&rows) {
+                if null_route(&rows, col.routes_v1) {
                     t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                    continue;
+                }
+                if v1_no_hop(&rows, col.routes_v1) {
+                    self.note(format!("route {prefix}: {V1_NO_HOP}"));
+                    t.insert(
+                        p,
+                        Route::unknown_with(
+                            kind,
+                            rsim_core::ReasonCode::NotCollected,
+                            V1_NO_HOP,
+                            spans,
+                        ),
+                    );
                     continue;
                 }
                 // A route whose next hop does not resolve stays in the table
@@ -2169,16 +2197,34 @@ fn path_of(r: &crate::collected::RouteRow) -> Path {
     }
 }
 
-/// True when each row of a route is a next hop with no gateway whose
-/// interface is a word of `NULL_HOPS` of `vyos/profile.rs`.
-fn null_route(rows: &[&crate::collected::RouteRow]) -> bool {
+/// True when each row of a route is a next hop with no gateway that
+/// discards the packets: its kind is a word of `NULL_HOPS` of
+/// `vyos/profile.rs`, or in a row of a routes table of version 1 (`v1`)
+/// its interface is such a word.
+fn null_route(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
     !rows.is_empty()
         && rows.iter().all(|r| {
+            let word = if v1 { &r.interface } else { &r.kind };
             r.next_hop.is_none()
-                && r.interface
+                && word
                     .as_deref()
-                    .is_some_and(|i| super::profile::NULL_HOPS.contains(&i))
+                    .is_some_and(|w| super::profile::NULL_HOPS.contains(&w))
         })
+}
+
+/// The reason of a route of a routes table of version 1 whose rows have no
+/// next hop and no interface. Version 1 has no column `kind`, so such a row
+/// can be a next hop that discards the packets.
+const V1_NO_HOP: &str =
+    "no next hop and no interface in a routes table of version 1, which has no kind of next hop";
+
+/// True for a route of a routes table of version 1 (`v1`) whose rows have
+/// no next hop and no interface.
+fn v1_no_hop(rows: &[&crate::collected::RouteRow], v1: bool) -> bool {
+    v1 && !rows.is_empty()
+        && rows
+            .iter()
+            .all(|r| r.next_hop.is_none() && r.interface.is_none())
 }
 
 /// The rows of a route that forward. FRR gives a recursive next hop as a
@@ -2204,6 +2250,7 @@ fn forwarding_rows<'a>(
 fn resolver(
     by_prefix: &BTreeMap<String, Vec<&crate::collected::RouteRow>>,
     locals: &[(Prefix, Route)],
+    v1: bool,
 ) -> Resolver {
     let mut out = Resolver::new();
     for (p, r) in locals {
@@ -2216,7 +2263,7 @@ fn resolver(
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let target = if rows[0].protocol == "local" {
             Target::Local
-        } else if null_route(rows) {
+        } else if null_route(rows, v1) {
             Target::Null
         } else {
             Target::Paths(forwarding_rows(rows).iter().map(|r| path_of(r)).collect())

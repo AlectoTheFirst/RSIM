@@ -60,6 +60,7 @@ fn vyos_file(section: &str) -> &'static str {
         "routes_ipv4" => "vyos/routes_ipv4.json",
         "routes_ipv6" => "vyos/routes_ipv6.json",
         "bgp_sessions" => "vyos/bgp_sessions.json",
+        "lldp" => "vyos/lldp.json",
         s => panic!("no fixture for {s}"),
     }
 }
@@ -316,7 +317,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "0",
                 "-",
-                "eth1.10"
+                "eth1.10",
+                "forward"
             ]),
             row(&[
                 "default",
@@ -326,7 +328,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "1",
                 "0",
                 "198.51.100.254",
-                "eth1"
+                "eth1",
+                "forward"
             ]),
             row(&[
                 "default",
@@ -336,7 +339,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "0",
                 "-",
-                "eth0"
+                "eth0",
+                "forward"
             ]),
             row(&[
                 "default",
@@ -346,7 +350,8 @@ async fn the_first_cycle_stores_all_devices_and_their_tables() {
                 "0",
                 "0",
                 "-",
-                "eth0"
+                "eth0",
+                "forward"
             ]),
         ]
     );
@@ -457,7 +462,7 @@ async fn volatile_changes_write_nothing_until_the_forced_full_collection() {
     let raw = String::from_utf8(e.c.store().read_blob(&v.blob.unwrap()).unwrap()).unwrap();
     assert!(raw.contains("2 days"));
     assert_eq!(rows(&e, table("neighbours").unwrap(), "r1")[0][3], "STALE");
-    assert_eq!(e.t.calls(), 16 * (9 + 9));
+    assert_eq!(e.t.calls(), 16 * (10 + 9));
 }
 
 #[tokio::test(start_paused = true)]
@@ -684,7 +689,8 @@ async fn the_time_limits_of_a_device_replace_the_limits_of_the_cycle() {
     );
     let start = tokio::time::Instant::now();
     let r = c.run_cycle().await.unwrap();
-    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    // r3 reads the section lldp after its config, in 2 steps of 15 s.
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
     assert_eq!(r.failed, ["r1", "r2"]);
     let s = c.store().latest().unwrap().unwrap();
     for d in ["r1", "r2"] {
@@ -1091,4 +1097,42 @@ async fn a_cycle_in_the_second_of_the_newest_snapshot_waits_for_the_next_second(
         .map(|n| c.store().snapshot(*n).unwrap().manifest.time)
         .collect();
     assert_eq!(times, [T0 + 250, T0 + 1_000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lldp_section_of_vyos_is_read_with_service_lldp_and_its_age_is_volatile() {
+    let mut e = env(vec![vyos("r1"), vyos("r2")], Limits::default());
+    let config = String::from_utf8(fixture("vyos/config.json"))
+        .unwrap()
+        .replace("HOST", "r1")
+        .replace(r#""service":{"lldp":{"interface":{"all":{}}}},"#, "");
+    set(&e.t, &vyos("r1"), "config", config.into_bytes());
+    let d = vyos("r2");
+    let r = e.c.run_cycle().await.unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    let s = latest(&e);
+    let absent = s.devices["r1"].section("lldp").unwrap();
+    assert!(
+        matches!(&absent.status, SectionStatus::Absent { reason } if reason == "not found: no service lldp in the config"),
+        "{absent:?}"
+    );
+    let read = s.devices["r2"].section("lldp").unwrap();
+    assert!(matches!(read.status, SectionStatus::Fresh), "{read:?}");
+    let raw = e.c.store().read_blob(&read.blob.unwrap()).unwrap();
+    assert!(
+        String::from_utf8(raw)
+            .unwrap()
+            .contains("core1.example.net")
+    );
+
+    // A new age, index and TTL of the neighbour give no new snapshot.
+    let lldp = String::from_utf8(fixture("vyos/lldp.json"))
+        .unwrap()
+        .replace("01:02:03", "01:03:03")
+        .replace(r#""rid":"1""#, r#""rid":"2""#)
+        .replace(r#""120""#, r#""119""#);
+    set(&e.t, &d, "lldp", lldp.into_bytes());
+    tokio::time::advance(MINUTE).await;
+    let r = e.c.run_cycle().await.unwrap();
+    assert_eq!(r.snapshot, None, "{r:?}");
 }

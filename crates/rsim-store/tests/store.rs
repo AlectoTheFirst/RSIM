@@ -906,3 +906,110 @@ fn a_prune_that_stops_in_each_step_leaves_a_store_that_reads() {
         assert_eq!(states(&partial, &[4, 5]), want, "{step}");
     }
 }
+
+/// The cells of the column `name` of a batch as text, `-` for null.
+fn column_text(b: &arrow_array::RecordBatch, name: &str) -> Vec<String> {
+    let c = b
+        .column_by_name(name)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .clone();
+    (0..c.len())
+        .map(|i| {
+            if c.is_null(i) {
+                "-".to_string()
+            } else {
+                c.value(i).to_string()
+            }
+        })
+        .collect()
+}
+
+fn route_row(prefix: &str, interface: Option<&str>, kind: Option<&str>) -> Row {
+    let text = |v: Option<&str>| v.map_or(Cell::Null, |v| Cell::Str(v.into()));
+    vec![
+        Cell::Str("default".into()),
+        Cell::Str(prefix.into()),
+        Cell::Str("static".into()),
+        Cell::Bool(true),
+        Cell::Null,
+        Cell::Null,
+        Cell::Null,
+        text(interface),
+        text(kind),
+    ]
+}
+
+/// Writes the device manifest `d` and names it for `r1` in the snapshot
+/// manifest of cycle 0.
+fn replace_manifest(dir: &Path, d: &serde_json::Value) {
+    let bytes = serde_json::to_vec(d).unwrap();
+    let name = keys().hash(&bytes);
+    fs::write(dir.join("devices").join(name.to_string()), &bytes).unwrap();
+    let snap = snapshot_file(dir, 0);
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&snap).unwrap()).unwrap();
+    m["devices"]["r1"] = name.to_string().into();
+    fs::write(&snap, serde_json::to_vec(&m).unwrap()).unwrap();
+}
+
+#[test]
+fn a_routes_file_of_version_1_reads_with_a_null_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let mut u = update(&store, "r1", "a", None);
+    let b = store.put_blob(b"routes", &mut Replay(0)).unwrap();
+    u.tables.insert(
+        "routes".to_string(),
+        vec![(
+            b,
+            vec![
+                route_row("192.0.2.0/24", Some("eth0"), Some("forward")),
+                route_row("198.51.100.0/24", None, Some("blackhole")),
+            ],
+        )],
+    );
+    let s0 = commit(&store, 0, vec![u]).unwrap();
+    assert_eq!(s0.devices["r1"].tables["routes"].version, 2);
+    let rows = store.read_table(&s0, &ROUTES).unwrap();
+    assert_eq!(column_text(&rows[0].1, "kind"), ["forward", "blackhole"]);
+
+    // The same rows in a file of version 1, which has no column `kind`.
+    let v1 = ROUTES.arrow_schema_of_version(1).unwrap();
+    let batch = &rows[0].1;
+    let cols = v1
+        .fields()
+        .iter()
+        .map(|f| batch.column_by_name(f.name()).unwrap().clone())
+        .collect();
+    let old = arrow_array::RecordBatch::try_new(v1.clone(), cols).unwrap();
+    let mut buf = Vec::new();
+    let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, v1, None).unwrap();
+    w.write(&old).unwrap();
+    w.close().unwrap();
+    let path = dir
+        .path()
+        .join("tables")
+        .join("routes")
+        .join(format!("{:020}.parquet", 0));
+    fs::write(&path, buf).unwrap();
+    let mut d: serde_json::Value = serde_json::to_value(&s0.devices["r1"]).unwrap();
+    d["tables"]["routes"]["version"] = 1.into();
+    replace_manifest(dir.path(), &d);
+    let s = store.snapshot(0).unwrap();
+    assert_eq!(s.devices["r1"].tables["routes"].version, 1);
+    let rows = store.read_table(&s, &ROUTES).unwrap();
+    assert_eq!(rows[0].1.schema(), ROUTES.arrow_schema());
+    assert_eq!(column_text(&rows[0].1, "interface"), ["eth0", "-"]);
+    assert_eq!(column_text(&rows[0].1, "kind"), ["-", "-"]);
+
+    // A version that the reader does not know is refused.
+    d["tables"]["routes"]["version"] = 7.into();
+    replace_manifest(dir.path(), &d);
+    let s = store.snapshot(0).unwrap();
+    assert!(matches!(
+        store.read_table(&s, &ROUTES),
+        Err(StoreError::SchemaVersion { found: 7, .. })
+    ));
+}

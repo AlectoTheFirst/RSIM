@@ -465,7 +465,7 @@ impl Store {
             if !keep(device) {
                 continue;
             }
-            if r.version != table.version {
+            if table.columns_of(r.version).is_none() {
                 return Err(StoreError::SchemaVersion {
                     table: table.name.to_string(),
                     found: r.version,
@@ -473,7 +473,7 @@ impl Store {
                 });
             }
             if let std::collections::btree_map::Entry::Vacant(v) = files.entry(r.cycle) {
-                v.insert(self.read_table_file(table, r.cycle)?);
+                v.insert(self.read_table_file(table, r.cycle, r.version)?);
             }
             let batch = &files[&r.cycle];
             let end = r.first_row.checked_add(r.rows);
@@ -491,11 +491,25 @@ impl Store {
         Ok(out)
     }
 
-    fn read_table_file(&self, table: &TableSchema, cycle: u64) -> Result<RecordBatch, StoreError> {
+    /// The rows of a table file of `version` in the schema of the current
+    /// version of the table.
+    fn read_table_file(
+        &self,
+        table: &TableSchema,
+        cycle: u64,
+        version: u32,
+    ) -> Result<RecordBatch, StoreError> {
         let path = self.table_path(table.name, cycle);
         let file = fs::File::open(&path).map_err(|e| StoreError::io(&path, e))?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
-        let schema = table.arrow_schema();
+        let schema =
+            table
+                .arrow_schema_of_version(version)
+                .ok_or_else(|| StoreError::SchemaVersion {
+                    table: table.name.to_string(),
+                    found: version,
+                    expected: table.version,
+                })?;
         let mut batches = Vec::new();
         for b in reader {
             batches.push(b?);
@@ -506,10 +520,15 @@ impl Store {
             return Err(StoreError::Integrity(format!(
                 "{} has a schema that is not the schema of version {}",
                 path.display(),
-                table.version
+                version
             )));
         }
-        Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+        let batch = arrow_select::concat::concat_batches(&schema, &batches)?;
+        if version == table.version {
+            Ok(batch)
+        } else {
+            table.upgrade(&batch)
+        }
     }
 }
 

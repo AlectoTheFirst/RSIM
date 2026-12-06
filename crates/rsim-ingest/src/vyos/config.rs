@@ -264,6 +264,8 @@ pub struct Qos {
 /// The handled parts of a VyOS configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
+    /// The value of `system host-name`.
+    pub host_name: Option<String>,
     pub interfaces: Vec<Interface>,
     pub zones: Vec<Zone>,
     pub rule_sets: Vec<RuleSet>,
@@ -405,6 +407,10 @@ pub fn read(doc: &Document) -> Config {
         })
         .collect();
     let mut c = Config {
+        host_name: root
+            .at(&["system", "host-name"])
+            .and_then(|s| s.text())
+            .map(str::to_string),
         gate_stanzas,
         broadcast_relay_ports: root
             .at(&["service", "broadcast-relay", "id"])

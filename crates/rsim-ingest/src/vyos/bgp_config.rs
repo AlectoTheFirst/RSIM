@@ -1131,6 +1131,7 @@ mod tests {
             selected: true,
             next_hop: Some("192.0.2.1".into()),
             interface: None,
+            kind: None,
             span: row_span("r1", "routes", "b1", i),
             distance: None,
             metric: None,

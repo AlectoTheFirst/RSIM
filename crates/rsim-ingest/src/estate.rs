@@ -692,12 +692,17 @@ pub fn inputs(store: &Store, snap: &Snapshot) -> Result<(Vec<Input>, Vec<String>
         };
         match m.vendor.as_str() {
             "vyos" => match section("config")? {
-                Some((config, file)) => out.push(Input::Vyos {
-                    name: device.clone(),
-                    config,
-                    file,
-                    collected: states.remove(device).unwrap_or_default(),
-                }),
+                Some((config, file)) => {
+                    let mut collected = states.remove(device).unwrap_or_default();
+                    collected.lldp =
+                        section(vyos::lldp::SECTION)?.map(|(b, f)| vyos::lldp::read(&b, &f));
+                    out.push(Input::Vyos {
+                        name: device.clone(),
+                        config,
+                        file,
+                        collected,
+                    });
+                }
                 None => skipped.push(format!("{device}: no config section")),
             },
             "nxos" => match section("config")? {
