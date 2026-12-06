@@ -943,6 +943,47 @@ fn is_encapsulated(p: &PacketPair) -> bool {
     !p.current.encap.is_empty()
 }
 
+/// The address family that the encoding records for `h`: the family of a
+/// known address, else of the source of the first GRE, VXLAN, WireGuard or
+/// VCMP encapsulation. `None` if the header records no family.
+fn header_family(h: &Header) -> Option<bool> {
+    match (h.src_ip, h.dst_ip, h.encap.first()) {
+        (FieldValue::Known(a), _, _) | (_, FieldValue::Known(a), _) => Some(a.is_ipv6()),
+        (
+            _,
+            _,
+            Some(
+                Encap::Gre { src, .. }
+                | Encap::Vxlan { src, .. }
+                | Encap::Wireguard { src, .. }
+                | Encap::Vcmp { src, .. },
+            ),
+        ) => Some(src.is_ipv6()),
+        _ => None,
+    }
+}
+
+/// The address families of the current header and of its inner header in
+/// the set: a header with no family of its own takes the family of the
+/// original request, and an original request with none takes the family of
+/// the current header.
+fn current_families(p: &PacketPair) -> (Option<bool>, Option<bool>) {
+    let current = header_family(&p.current);
+    let original = header_family(&p.original).or(current);
+    let inner = p
+        .current
+        .inner
+        .as_deref()
+        .and_then(|h| header_family(h).or(original));
+    (current.or(original), inner)
+}
+
+/// True if 2 families of the set can be the same: a family that the set
+/// does not record has each value.
+fn same_or_free(a: Option<bool>, b: Option<bool>) -> bool {
+    a.is_none() || b.is_none() || a == b
+}
+
 fn currents(e: &Explicit) -> Vec<Header> {
     e.iter().map(|p| p.current.clone()).collect()
 }
@@ -1003,7 +1044,13 @@ proptest! {
         for p in ea.iter().chain(&eb) {
             for q in ea.iter().chain(&eb) {
                 let probe = PacketPair { original: q.original.clone(), current: p.current.clone() };
-                let kept = ea.iter().any(|r| r.current == p.current);
+                // A current header with no family of its own keeps the
+                // family of its original request.
+                let (pc, pi) = current_families(&probe);
+                let kept = ea.iter().any(|r| {
+                    let (rc, ri) = current_families(r);
+                    r.current == p.current && same_or_free(rc, pc) && same_or_free(ri, pi)
+                });
                 prop_assert_eq!(forgot.contains(&probe), kept, "{:?}", probe);
             }
         }
