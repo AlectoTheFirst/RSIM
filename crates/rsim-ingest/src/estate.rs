@@ -3653,8 +3653,9 @@ fn assemble_pass(
     // The rounds of the routing calculation: OSPF with the BGP routes that
     // the round before installs, the IGP views of the devices with BGP, and
     // BGP over them, until a round installs the BGP routes of the round
-    // before. A cycle or round-limit stop marks the oscillating prefixes and
-    // their dependents unknown.
+    // before. A cycle marks the oscillating prefixes and their dependents
+    // unknown. A stop at the round limit marks each prefix of each routing
+    // component with a changed prefix unknown.
     if let Some(first) = bgp_build.take() {
         let start = first.installed.clone();
         let mut last = first;
@@ -3740,7 +3741,9 @@ fn assemble_pass(
             } => {
                 let why = format!("routing rounds: did not settle in {rounds} rounds");
                 add_changed(&mut changed, &prev, &last_state);
-                let oscillating = changed;
+                let mut adj = bgp_adjacency(&bgp_devices, &e.bgp);
+                connect_igp(&mut adj, &bgp_devices, &ospf_in);
+                let oscillating = unsettled_components(&changed, &[&prev, &last_state], &adj);
                 let settled = settled_with_unknown(&prev, &oscillating);
                 for (d, input) in ospf_in.iter_mut() {
                     input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d));
@@ -4428,6 +4431,138 @@ fn settled_with_unknown(
     out
 }
 
+/// The graph of the `(device, vrf)` BGP processes: an edge for each session
+/// between 2 processes of the twin, for each EVPN link of a VRF to the
+/// default VRF of its device, and for each route-target leak between 2 VRFs
+/// of a device.
+fn bgp_adjacency(
+    bgp_devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
+    peers: &BTreeMap<String, Vec<BgpPeerFact>>,
+) -> BTreeMap<(String, String), BTreeSet<(String, String)>> {
+    let mut adj: BTreeMap<(String, String), BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut connect = |a: (String, String), b: (String, String)| {
+        if a != b {
+            adj.entry(a.clone()).or_default().insert(b.clone());
+            adj.entry(b).or_default().insert(a);
+        }
+    };
+    for facts in peers.values() {
+        for fact in facts {
+            if let Some(crate::links::BgpFar::Device { device, vrf, .. }) = &fact.far {
+                connect(
+                    (fact.device.clone(), fact.vrf.clone()),
+                    (device.clone(), vrf.clone()),
+                );
+            }
+        }
+    }
+    for (device, dev) in bgp_devices {
+        for p in &dev.bgp.processes {
+            let a = (device.clone(), p.vrf.clone());
+            if p.vrf != "default" && (p.targets.advertise_evpn || !p.targets.evpn_import.is_empty())
+            {
+                connect(a.clone(), (device.clone(), "default".to_string()));
+            }
+            for q in &dev.bgp.processes {
+                if p.vrf != q.vrf
+                    && (!p.targets.export.is_disjoint(&q.targets.import)
+                        || !q.targets.export.is_disjoint(&p.targets.import))
+                {
+                    connect(a.clone(), (device.clone(), q.vrf.clone()));
+                }
+            }
+        }
+    }
+    adj
+}
+
+/// Connects in `adj` the `(device, vrf)` BGP processes of each VRF name that
+/// redistribute or that have an OSPF process in their VRF. Each pair of
+/// them can exchange routes through OSPF.
+fn connect_igp(
+    adj: &mut BTreeMap<(String, String), BTreeSet<(String, String)>>,
+    bgp_devices: &BTreeMap<String, crate::bgp_build::DeviceInput>,
+    ospf_in: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
+) {
+    let mut by_vrf: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    for (device, dev) in bgp_devices {
+        for p in &dev.bgp.processes {
+            let has_ospf = ospf_in
+                .get(device)
+                .is_some_and(|o| o.config.processes.iter().any(|op| op.vrf == p.vrf));
+            if has_ospf || !p.redistributions.is_empty() {
+                by_vrf
+                    .entry(p.vrf.as_str())
+                    .or_default()
+                    .push((device.clone(), p.vrf.clone()));
+            }
+        }
+    }
+    for members in by_vrf.values() {
+        for pair in members.windows(2) {
+            adj.entry(pair[0].clone())
+                .or_default()
+                .insert(pair[1].clone());
+            adj.entry(pair[1].clone())
+                .or_default()
+                .insert(pair[0].clone());
+        }
+    }
+}
+
+/// The `(device, vrf)` processes that `adj` connects to `start`, with
+/// `start`.
+fn component_of(
+    adj: &BTreeMap<(String, String), BTreeSet<(String, String)>>,
+    start: &(String, String),
+) -> BTreeSet<(String, String)> {
+    let mut seen = BTreeSet::from([start.clone()]);
+    let mut queue = std::collections::VecDeque::from([start.clone()]);
+    while let Some(u) = queue.pop_front() {
+        if let Some(ns) = adj.get(&u) {
+            for v in ns {
+                if seen.insert(v.clone()) {
+                    queue.push_back(v.clone());
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// The prefixes of the routing components that do not settle: for each
+/// component of `adj` with a `(device, vrf)` of `changed`, each prefix of
+/// `changed` and of `states` at any member, at each member.
+fn unsettled_components(
+    changed: &BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>>,
+    states: &[&crate::bgp_build::Rounds],
+    adj: &BTreeMap<(String, String), BTreeSet<(String, String)>>,
+) -> BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> {
+    let mut out: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
+    for dv in changed.keys() {
+        if out.contains_key(dv) {
+            continue;
+        }
+        let members = component_of(adj, dv);
+        let mut prefixes: BTreeSet<rsim_core::Prefix> = BTreeSet::new();
+        for m in &members {
+            if let Some(ps) = changed.get(m) {
+                prefixes.extend(ps.iter().copied());
+            }
+            for s in states {
+                if let Some(inst) = s.get(m) {
+                    prefixes.extend(inst.routes.keys().copied());
+                    prefixes.extend(inst.unknown.iter().copied());
+                }
+            }
+        }
+        for m in members {
+            out.insert(m, prefixes.clone());
+        }
+    }
+    out
+}
+
 /// `mark_oscillating` attaches the gap `why` to redistributing and
 /// OSPF-metric-dependent BGP processes, and marks oscillating prefixes and
 /// their BGP group dependents unknown in `build`.
@@ -4470,54 +4605,7 @@ fn mark_oscillating(
     if oscillating.is_empty() {
         return;
     }
-    let mut adj: BTreeMap<(String, String), BTreeSet<(String, String)>> = BTreeMap::new();
-    let mut connect = |a: (String, String), b: (String, String)| {
-        if a != b {
-            adj.entry(a.clone()).or_default().insert(b.clone());
-            adj.entry(b).or_default().insert(a);
-        }
-    };
-    for facts in peers.values() {
-        for fact in facts {
-            if let Some(crate::links::BgpFar::Device { device, vrf, .. }) = &fact.far {
-                connect(
-                    (fact.device.clone(), fact.vrf.clone()),
-                    (device.clone(), vrf.clone()),
-                );
-            }
-        }
-    }
-    for (device, dev) in bgp_devices {
-        for p in &dev.bgp.processes {
-            let a = (device.clone(), p.vrf.clone());
-            if p.vrf != "default" && (p.targets.advertise_evpn || !p.targets.evpn_import.is_empty())
-            {
-                connect(a.clone(), (device.clone(), "default".to_string()));
-            }
-            for q in &dev.bgp.processes {
-                if p.vrf != q.vrf
-                    && (!p.targets.export.is_disjoint(&q.targets.import)
-                        || !q.targets.export.is_disjoint(&p.targets.import))
-                {
-                    connect(a.clone(), (device.clone(), q.vrf.clone()));
-                }
-            }
-        }
-    }
-    let component_of = |start: &(String, String)| -> BTreeSet<(String, String)> {
-        let mut seen = BTreeSet::from([start.clone()]);
-        let mut queue = std::collections::VecDeque::from([start.clone()]);
-        while let Some(u) = queue.pop_front() {
-            if let Some(ns) = adj.get(&u) {
-                for v in ns {
-                    if seen.insert(v.clone()) {
-                        queue.push_back(v.clone());
-                    }
-                }
-            }
-        }
-        seen
-    };
+    let adj = bgp_adjacency(bgp_devices, peers);
     let mut affected_by_vrf: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> =
         BTreeMap::new();
     for (dv, prefixes) in oscillating {
@@ -4529,7 +4617,7 @@ fn mark_oscillating(
                 }
             }
         }
-        for member in component_of(dv) {
+        for member in component_of(&adj, dv) {
             affected_by_vrf
                 .entry(member)
                 .or_default()
@@ -5427,6 +5515,171 @@ mod layer_tests {
         }
         assert_eq!(changed[&key], BTreeSet::from([early, late]));
         assert!(!oscillating_prefixes(&states[4..])[&key].contains(&early));
+    }
+
+    #[test]
+    fn rounds_that_do_not_settle_mark_each_prefix_of_the_component_with_a_changed_prefix() {
+        use crate::bgp_build::{BgpBuild, DeviceInput, Installed, Rounds, VrfBgp};
+        use crate::bgp_config::DeviceBgp;
+        use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
+        use rsim_routing::Platform;
+        use rsim_routing::bgp::{Asn, BgpProcess};
+        use rsim_routing::ospf::Version;
+        use rsim_routing::ospf::build::RouterInput;
+        use rsim_routing::ospf::config::{Process as OspfProcess, RouterConfig};
+
+        let moving: Prefix = "203.0.113.0/24".parse().unwrap();
+        let still: Prefix = "198.51.100.0/24".parse().unwrap();
+        let apart: Prefix = "192.0.2.0/24".parse().unwrap();
+        let dv = |d: &str| (d.to_string(), "default".to_string());
+        let (r1, r2, r3, r4) = (dv("r1"), dv("r2"), dv("r3"), dv("r4"));
+        let inst = |ps: &[Prefix]| Installed {
+            routes: ps.iter().map(|p| (*p, false)).collect(),
+            unknown: BTreeSet::new(),
+            next_hops: BTreeMap::new(),
+        };
+        let prev = Rounds::from([
+            (r1.clone(), inst(&[moving])),
+            (r2.clone(), inst(&[still])),
+            (r3.clone(), inst(&[still])),
+            (r4.clone(), inst(&[apart])),
+        ]);
+        let last = Rounds::from([
+            (r1.clone(), inst(&[])),
+            (r2.clone(), inst(&[still])),
+            (r3.clone(), inst(&[still])),
+            (r4.clone(), inst(&[apart])),
+        ]);
+        let mut changed = BTreeMap::new();
+        add_changed(&mut changed, &prev, &last);
+        assert_eq!(
+            changed,
+            BTreeMap::from([(r1.clone(), BTreeSet::from([moving]))])
+        );
+
+        // r1 and r2 have a session. r2 and r3 have OSPF in the VRF and no
+        // session. r4 has neither.
+        let mut bgp_devices = BTreeMap::new();
+        let mut ospf_in = BTreeMap::new();
+        for (name, asn) in [("r1", 65001), ("r2", 65002), ("r3", 65003), ("r4", 65004)] {
+            bgp_devices.insert(
+                name.to_string(),
+                DeviceInput {
+                    platform: Platform::Iosxe,
+                    bgp: DeviceBgp {
+                        processes: vec![BgpProcess::new(
+                            name,
+                            "default",
+                            Some(Platform::Iosxe),
+                            Asn(asn),
+                            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap(),
+                        )],
+                        gaps: Vec::new(),
+                    },
+                    igp: BTreeMap::new(),
+                    tables: Vec::new(),
+                    collected: Vec::new(),
+                    router_ids: BTreeMap::new(),
+                    evpn_next_hop: None,
+                },
+            );
+        }
+        for name in ["r2", "r3"] {
+            let ospf_proc = OspfProcess {
+                version: Version::V2,
+                vrf: "default".into(),
+                process: "1".into(),
+                router_id: None,
+                reference_bandwidth_mbps: None,
+                max_paths: None,
+                areas: BTreeMap::new(),
+                interfaces: Vec::new(),
+                redistribute: Vec::new(),
+                default_originate: None,
+                passive_default: false,
+                unhandled: Vec::new(),
+                span: SourceSpan::line("config", 1),
+            };
+            ospf_in.insert(
+                name.to_string(),
+                RouterInput::new(
+                    RouterConfig {
+                        processes: vec![ospf_proc],
+                    },
+                    Platform::Iosxe,
+                ),
+            );
+        }
+        let mut adj = BTreeMap::from([
+            (r1.clone(), BTreeSet::from([r2.clone()])),
+            (r2.clone(), BTreeSet::from([r1.clone()])),
+        ]);
+        connect_igp(&mut adj, &bgp_devices, &ospf_in);
+        let unsettled = unsettled_components(&changed, &[&prev, &last], &adj);
+        let both = BTreeSet::from([moving, still]);
+        assert_eq!(
+            unsettled,
+            BTreeMap::from([
+                (r1.clone(), both.clone()),
+                (r2.clone(), both.clone()),
+                (r3.clone(), both.clone()),
+            ])
+        );
+        let settled = settled_with_unknown(&prev, &unsettled);
+        assert!(settled[&r3].routes.is_empty());
+        assert!(settled[&r3].unknown.contains(&still));
+        assert_eq!(settled[&r4].routes, BTreeMap::from([(apart, false)]));
+
+        let hop = RouteNextHop {
+            interface: rsim_core::InterfaceId::new("eth0"),
+            gateway: None,
+            next: rsim_core::FunctionId::new("r3/out"),
+        };
+        let bgp_kind = RouteKind::Learned(RouteProtocol::Bgp);
+        let vrf_bgp = |p: Prefix| {
+            let mut v = VrfBgp::default();
+            v.candidates.push(rsim_routing::Candidate::new(
+                p,
+                20,
+                Route::new(bgp_kind, vec![hop.clone()], Vec::new()),
+            ));
+            v
+        };
+        let mut build = BgpBuild {
+            input: Default::default(),
+            igp: BTreeMap::new(),
+            result: None,
+            vrfs: BTreeMap::from([
+                (
+                    "r3".into(),
+                    BTreeMap::from([("default".into(), vrf_bgp(still))]),
+                ),
+                (
+                    "r4".into(),
+                    BTreeMap::from([("default".into(), vrf_bgp(apart))]),
+                ),
+            ]),
+            gaps: BTreeMap::new(),
+            notes: BTreeMap::new(),
+            installed: settled,
+            refused: Vec::new(),
+            changed: Vec::new(),
+            reads: Vec::new(),
+        };
+        let why = "routing rounds: did not settle in 64 rounds";
+        mark_oscillating(
+            &mut build,
+            &bgp_devices,
+            &BTreeMap::new(),
+            &ospf_in,
+            &unsettled,
+            why,
+            rsim_routing::bgp::ConvergenceKind::Unknown,
+        );
+        let c_still = &build.vrfs["r3"]["default"].candidates[0];
+        assert_eq!(c_still.route.unknown_reason(), Some(why));
+        let c_apart = &build.vrfs["r4"]["default"].candidates[0];
+        assert_eq!(c_apart.route.unknown_reason(), None);
     }
 
     #[test]
