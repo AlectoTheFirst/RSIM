@@ -2215,13 +2215,14 @@ fn transport(
     functions: &mut Vec<Arc<dyn NetFunction>>,
 ) -> Vec<String> {
     let id = |f: &str| FunctionId::new(format!("{name}/{f}"));
+    let all: Vec<SourceSpan> = t.members.iter().flat_map(|m| m.spans.clone()).collect();
+    // A function with no span of its own has the spans of each member.
     let meta = |f: &str, spans: Vec<SourceSpan>| {
         let mut m = Meta::new(id(f), name, profile);
-        m.provenance = spans;
+        m.provenance = if spans.is_empty() { all.clone() } else { spans };
         m
     };
     let mut notes = Vec::new();
-    let all: Vec<SourceSpan> = t.members.iter().flat_map(|m| m.spans.clone()).collect();
     let mut hosts: BTreeMap<Prefix, Vec<HostEnd>> = BTreeMap::new();
     let mut vrf = BTreeMap::new();
     let mut egress = BTreeMap::new();
@@ -2333,7 +2334,7 @@ fn transport(
         },
     }));
     functions.push(Arc::new(NextHopResolution {
-        meta: meta("nexthop", all),
+        meta: meta("nexthop", all.clone()),
         neighbours: TriePrefixTable::new(),
         complete: false,
         egress,

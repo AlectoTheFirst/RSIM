@@ -47,6 +47,15 @@ impl<'a> SourceFile<'a> {
         self.file
     }
 
+    /// The span of line 1 of the config, in the base config for a candidate
+    /// config.
+    pub fn first_line(&self) -> SourceSpan {
+        match self.base {
+            Some(m) => SourceSpan::line(&m.file, 1),
+            None => SourceSpan::line(self.file, 1),
+        }
+    }
+
     /// The span of the lines `first` to `last`. In a candidate config, a
     /// range gives lines of the base config in 2 cases:
     ///

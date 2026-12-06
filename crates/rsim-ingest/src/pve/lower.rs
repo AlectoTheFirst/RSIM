@@ -202,8 +202,8 @@ impl L<'_> {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
     /// The meta of the function `f` with the spans `spans`, else with the
-    /// span of the node, else of its first interface, when `spans` is
-    /// empty.
+    /// span of the node, else of its first interface, else of the PVE
+    /// version of the cluster, when `spans` is empty.
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev.as_str(), self.profile);
         m.provenance = if spans.is_empty() {
@@ -212,6 +212,7 @@ impl L<'_> {
                 .span
                 .clone()
                 .or_else(|| first.map(|i| i.span.clone()))
+                .or_else(|| self.cluster.version.as_ref().map(|v| v.1.clone()))
                 .into_iter()
                 .collect()
         } else {
