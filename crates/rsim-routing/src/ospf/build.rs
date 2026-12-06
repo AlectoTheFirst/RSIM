@@ -3518,6 +3518,33 @@ mod tests {
     }
 
     #[test]
+    fn router_lsas_of_an_area_in_2_stores_give_the_routes_of_one_store() {
+        let built = linked_pair(None);
+        let mut db = built.databases[&key("r1")].clone();
+        let mut extra = db
+            .iter_lsas()
+            .find(|l| l.lsa_type == LsaType::Router && l.adv_router == v4("203.0.113.2"))
+            .cloned()
+            .unwrap();
+        extra.lsid = v4("203.0.113.3");
+        extra.adv_router = v4("203.0.113.3");
+        db.insert(extra);
+        let mut materialized = db.clone();
+        materialized.materialize_lsas();
+        assert!(materialized.shared.is_empty());
+        let rid = v4("203.0.113.1");
+        let profile = OspfProfile::of(Platform::Iosxe);
+        assert_eq!(
+            compute(&db, rid, &profile),
+            compute(&materialized, rid, &profile)
+        );
+
+        let store = &built.databases[&key("r1")].shared[0];
+        assert_eq!(store.index(Version::V2).version(), Version::V2);
+        assert_eq!(store.index(Version::V3).version(), Version::V3);
+    }
+
+    #[test]
     fn an_adjacency_to_another_device_than_the_far_end_of_the_link_is_a_router_gap_of_both_ends() {
         let built = linked_pair(Some("r3"));
         let all = |gaps: &[Gap]| -> Vec<Ipv4Addr> {
