@@ -1878,3 +1878,24 @@ fn a_switchname_line_gives_the_host_name() {
     );
     assert_eq!(cfg.hostname.as_deref(), Some("Leaf9"));
 }
+
+#[test]
+fn an_allowed_vlan_add_line_with_no_list_before_it_keeps_each_vlan() {
+    let doc = nxos::read_text(
+        b"interface Ethernet1/7\n  switchport mode trunk\n  switchport trunk allowed vlan add 10\n",
+    );
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let i = cfg
+        .interfaces
+        .iter()
+        .find(|i| i.name == "Ethernet1/7")
+        .unwrap();
+    assert!(
+        i.allowed.as_ref().is_some_and(|l| l.contains(&(1, 4094))),
+        "{:?}",
+        i.allowed
+    );
+}

@@ -732,7 +732,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                     _ => None,
                 };
                 match list {
-                    Some((true, v)) => i.allowed.get_or_insert_with(Vec::new).extend(v),
+                    Some((true, v)) => i.allowed.get_or_insert_with(|| vec![(1, 4094)]).extend(v),
                     Some((false, v)) => i.allowed = Some(v),
                     None => i.unhandled.push(r.table.report_key(&c.key)),
                 }
