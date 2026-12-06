@@ -16,6 +16,8 @@ A layer 3 VNI of a VRF gives `vxlan/encap-l3`: a route path with a VXLAN encapsu
 
 The words after the match of an IP ACL entry follow `ACE_WORDS` of the vendor profile (`AceWords`): a match option of `narrow` gives match bounds, a word of `inert` changes nothing, and each other word makes the entry an unhandled rule for the packets of its match (`Rule::unhandled_within` of `rsim-functions`), with a note. IOS-XR and IOS-XE use the same reader with their own lists.
 
+`nxos/state.rs` reads the sections `vlans` (`show vlan | json`) and `trunks` (`show interface trunk | json`) into `VlanPorts`, after HST `nxos.parse_vlan_ports`: the VLANs in the state `active`, and the VLANs of each port from the port list of each VLAN and the allowed list of each trunk in `ROW_allowed_vlans`, with only the VLANs of `show vlan`. The keys are not confirmed on a device. When the section `vlans` is in the snapshot, a switch port with a VLAN of the config that is not active, or whose active VLANs differ from the VLANs of its config, is `Unknown` with a note. A trunk is compared only when the section `trunks` is in the snapshot. The spanning tree section `stp` is not read.
+
 An interface `service-policy` line is handled only as `service-policy input`, `output` and `type qos`, and `type queuing` is known-irrelevant. Each other form, for example `type pbr` and `type epbr`, is an unhandled line of the interface, which makes the packets in and out of it unknown.
 
 `nxos/profile.rs` holds the vendor profile and the port defaults. A table can have a mask, and the coverage report and `coverage::unread` print each key through it. The tests use the synthetic running config and JSON sections in `crates/rsim-ingest/tests/fixtures/nxos/`; the config has fake secrets.

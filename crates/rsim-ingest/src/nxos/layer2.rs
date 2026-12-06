@@ -398,6 +398,19 @@ impl L<'_> {
                         (None, None, Some(line)) => {
                             Plan::Unknown(format!("{line} not lowered"), i.lines)
                         }
+                        (None, None, None)
+                            if let Some(why) = st.vlan_ports.as_ref().and_then(|vp| {
+                                vlan_state_differs(
+                                    vp,
+                                    &i.name,
+                                    mode == PortMode::Trunk,
+                                    &used,
+                                    &vlans,
+                                )
+                            }) =>
+                        {
+                            Plan::Unknown(why, i.lines)
+                        }
                         (None, None, None) => Plan::Exact {
                             native,
                             qos_in: i.qos_in.clone(),
@@ -1283,4 +1296,53 @@ impl L<'_> {
         let none = super::vxlan::Plan::None;
         self.layer2(active, gws, st, col, names, ext, &none, sum)
     }
+}
+
+/// The reason when the collected VLAN state of the port `port` differs from
+/// the VLANs `used` of its config: a VLAN of the config `vlans` that is not
+/// active, or other active VLANs on the port. A trunk is compared only when
+/// the section `trunks` is in the snapshot.
+fn vlan_state_differs(
+    vp: &super::state::VlanPorts,
+    port: &str,
+    trunk: bool,
+    used: &[u16],
+    vlans: &BTreeSet<u16>,
+) -> Option<String> {
+    if let Some(v) = used
+        .iter()
+        .find(|v| vlans.contains(v) && !vp.active.contains(v))
+    {
+        return Some(format!("VLAN {v} not active in the section vlans"));
+    }
+    if trunk && !vp.trunks {
+        return None;
+    }
+    let config: BTreeSet<u16> = used
+        .iter()
+        .copied()
+        .filter(|v| vp.active.contains(v))
+        .collect();
+    let collected: BTreeSet<u16> = vp
+        .ports
+        .get(port)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|v| vp.active.contains(v))
+        .collect();
+    (config != collected).then(|| {
+        let list = |s: &BTreeSet<u16>| {
+            if s.is_empty() {
+                "none".to_string()
+            } else {
+                s.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
+            }
+        };
+        format!(
+            "the VLANs {} of the collected state differ from the VLANs {} of the config",
+            list(&collected),
+            list(&config)
+        )
+    })
 }

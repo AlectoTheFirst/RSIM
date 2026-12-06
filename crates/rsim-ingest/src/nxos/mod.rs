@@ -28,6 +28,8 @@ pub use table::{dynamic_vrfs, table};
 /// text, and each other section is JSON.
 pub const SECTIONS: &[&str] = &[
     "bundle_members",
+    "vlans",
+    "trunks",
     "interfaces",
     "hsrp",
     "vrrp",
