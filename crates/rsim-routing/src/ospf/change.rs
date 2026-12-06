@@ -11,7 +11,7 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::spf::v2_prefix;
 use super::{
-    AreaId, AreaType, Body, Database, Gap, GapReach, LinkKind, Lsa, LsaKey, LsaType, Reference,
+    AreaId, BACKBONE, Body, Database, Gap, GapReach, LinkKind, Lsa, LsaKey, LsaType, Reference,
     RouterId, RouterLink, Version,
 };
 
@@ -1242,9 +1242,11 @@ impl Database {
     /// when the router has none there, and removes a router LSA with no
     /// link and no prefix left. The prefixes of the interface come from the
     /// sources of `with_v3_interface_cost`, and with none the change is a
-    /// gap of the prefixes in the old area and in `area`. The stated area
-    /// types get `area` as a normal area when they do not hold it. An
-    /// OSPFv2 database stays the same.
+    /// gap of the prefixes in the old area and in `area`. A move of an
+    /// interface of the calculating router keeps the area types of the
+    /// areas of its router LSAs, and an area other than the backbone with
+    /// no known type is a gap of each route. An OSPFv2 database stays the
+    /// same.
     pub fn with_v3_interface_in_area(
         &self,
         router: RouterId,
@@ -1494,7 +1496,23 @@ impl Database {
                             .is_none_or(|name| names.iter().any(|m| m == name)))
             });
         }
-        new.area_types.entry(area).or_insert(AreaType::Normal);
+        if new.router_id == Some(router) {
+            let router_areas: BTreeSet<AreaId> = new
+                .router_lsas(router)
+                .iter()
+                .filter_map(|l| l.area)
+                .collect();
+            new.area_types.retain(|a, _| router_areas.contains(a));
+            if area != BACKBONE && !new.area_types.contains_key(&area) {
+                new.gaps.push(Gap {
+                    lsa_type: LsaType::Router,
+                    lsid: Ipv4Addr::UNSPECIFIED,
+                    area: Some(area),
+                    detail: format!("the type of area {area} is not known"),
+                    reach: GapReach::All,
+                });
+            }
+        }
         new.invalidate_derived(true);
         (new, true)
     }
@@ -2095,6 +2113,8 @@ mod tests {
         let mut db = v3_p2p_pair(R1);
         db.area_types
             .insert(v4(AREA0), crate::ospf::AreaType::Normal);
+        db.area_types
+            .insert(v4(AREA1), crate::ospf::AreaType::Normal);
         db.insert(v3_link_lsa(R1, AREA0, 1, "2001:db8:12::/64"));
         let (new, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
         assert!(touched);
@@ -2138,6 +2158,48 @@ mod tests {
                 (pfx("2001:db8:ffff::1/128"), 0)
             ]
         );
+    }
+
+    #[test]
+    fn an_ospfv3_move_into_an_area_of_no_known_type_is_a_gap_of_each_route() {
+        let type_gap = |db: &Database, area: &str| {
+            db.gaps.iter().any(|g| {
+                g.reach == GapReach::All
+                    && g.area == Some(v4(area))
+                    && g.detail == format!("the type of area {area} is not known")
+            })
+        };
+        let mut db = v3_p2p_pair(R1);
+        db.area_types
+            .insert(v4(AREA0), crate::ospf::AreaType::Normal);
+        let (moved, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert!(type_gap(&moved, AREA1));
+        assert_eq!(moved.area_types.get(&v4(AREA1)), None);
+
+        db.area_types.insert(v4(AREA1), crate::ospf::AreaType::Stub);
+        let (moved, _) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(!type_gap(&moved, AREA1));
+        assert_eq!(
+            moved.area_types.get(&v4(AREA1)),
+            Some(&crate::ospf::AreaType::Stub)
+        );
+
+        let mut in_area1 = Database::new(Version::V3, "default", "1");
+        in_area1.router_id = Some(v4(R1));
+        in_area1
+            .interfaces
+            .push(v3_iface("lo0", AREA1, 2, "2001:db8:ffff::1/128", 0));
+        in_area1.insert(v3_router_lsa(R1, AREA1, Vec::new()));
+        in_area1.insert(v3_prefix_lsa(
+            R1,
+            AREA1,
+            Reference::Router,
+            &[("2001:db8:ffff::1/128", 0)],
+        ));
+        let (moved, touched) = in_area1.with_v3_interface_in_area(v4(R1), 2, None, v4(AREA0));
+        assert!(touched);
+        assert!(moved.gaps.iter().all(|g| g.reach != GapReach::All));
     }
 
     #[test]
