@@ -96,6 +96,9 @@ pub struct State {
     pub host_name: Option<String>,
     /// The state of the vPC domain, if the section is in the snapshot.
     pub vpc: Option<VpcState>,
+    /// The members of the section `bundle_members`, if it is in the
+    /// snapshot.
+    pub bundles: Option<BTreeMap<String, crate::bundles::Member>>,
     /// The peer tunnel ends, if the section was collected. An error names a
     /// row that is not read.
     pub nve_peers: Option<Result<Vec<NvePeer>, String>>,
@@ -213,7 +216,10 @@ fn up(s: Option<&str>) -> Option<bool> {
 /// Reads the sections. `sections` maps a section name to its bytes and its
 /// file name. A section that is not JSON reads as absent.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    let mut st = State::default();
+    let mut st = State {
+        bundles: crate::iosxr::state::bundles(sections, crate::bundles::Form::Summary, names),
+        ..State::default()
+    };
     let json = |n: &str| -> Option<(Value, &str)> {
         let (b, f) = sections.get(n)?;
         Some((serde_json::from_slice(b).ok()?, f.as_str()))

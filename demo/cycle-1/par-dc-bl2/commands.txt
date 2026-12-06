@@ -4,6 +4,7 @@ interfaces.json	show interface | json
 lldp.json	show lldp neighbors detail | json
 cdp.json	show cdp neighbors | json
 vlans.json	show vlan | json
+bundle_members.txt	show port-channel summary
 vrfs.json	show vrf | json
 rib.json	show ip route vrf all | json
 mac_table.json	show mac address-table | json

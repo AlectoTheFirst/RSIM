@@ -345,6 +345,9 @@ pub fn lower(
     cross_check(&mut l, cfg, &st);
     let groups = hsrp(&mut l, cfg, &st, &active, &names);
     let mut sum = summary(&l, cfg, &st, &active, &names);
+    for n in keep_bundled(&mut sum, &st) {
+        l.note(n);
+    }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
             && sum.entries.contains_key(&i.name)
@@ -595,6 +598,15 @@ fn summary(
         .collect();
     routed_summary(l, &mut sum, &ports, NO_LINK, st, active);
     sum
+}
+
+/// Removes from the channel map of `sum` each member that the section
+/// `bundle_members` does not hold as bundled, and gives the notes.
+pub(crate) fn keep_bundled(sum: &mut Summary, st: &state::State) -> Vec<String> {
+    match &st.bundles {
+        Some(m) => crate::bundles::keep_bundled(&mut sum.channel, m),
+        None => Vec::new(),
+    }
 }
 
 /// An interface of a router for the summary: its config name, the bundle

@@ -40,6 +40,7 @@ pub const SECTIONS: &[&str] = &[
     "vlans",
     "hsrp_detail",
     "vrrp_detail",
+    "bundle_members",
     "arp_vrfs",
 ];
 

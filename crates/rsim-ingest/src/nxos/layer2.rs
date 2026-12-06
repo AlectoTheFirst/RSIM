@@ -241,6 +241,11 @@ impl L<'_> {
                 channel.insert(i.name.clone(), name);
             }
         }
+        if let Some(m) = &st.bundles {
+            for n in crate::bundles::keep_bundled(&mut channel, m) {
+                self.note(n);
+            }
+        }
         let port_of = |name: &str| -> String {
             let n = names.resolve(name);
             channel.get(&n).cloned().unwrap_or(n)

@@ -774,6 +774,7 @@ pub fn render(
     out.insert("vlans", l2(vlans(dev)));
     out.insert("hsrp_detail", hsrp_detail(dev));
     out.insert("vrrp_detail", String::new());
+    out.insert("bundle_members", channel_summary(dev, short));
     out.insert("bgp_sessions", bgp_summary(e, t, d));
     if dev.bgp.is_some() {
         out.insert(

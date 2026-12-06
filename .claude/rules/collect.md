@@ -30,6 +30,8 @@ The secrets (the keys of the HST `SECRET_KEYS`, the keys with a word of `SECRET_
 
 The VyOS route extract (`vyos::RouteExtract`) gives a row for each next hop of a route with `fib` true, or for each next hop when none has `fib` true, and writes the FRR key `blackhole`, `reject` or `unreachable` of a null next hop in the column `interface` (`vyos::NULL_HOPS`).
 
+The optional section `bundle_members` holds the text of `show port-channel summary` on NX-OS, `show etherchannel summary` on IOS XE and `show bundle` on IOS XR.
+
 The IOS XR source in `iosxr.rs` and the IOS XE source in `iosxe.rs` keep each answer as text; the ages, counters, uptimes and timers are volatile line shapes and word shapes.
 
 The IOS XE source reads the MAC table (`mac_table`), the spanning tree (`spanning_tree`), `show vlan brief` (`vlans`), `show standby` (`hsrp_detail`) and `show vrrp` (`vrrp_detail`); `show ip arp` gives the ARP table of the global routing table, and the section `arp_vrfs` gives the ARP table of each VRF: after the other sections, the fetch reads the VRF names from the answer of `show vrf detail` of the same cycle and sends `show ip arp vrf <name>` for each VRF in name order, and the section holds a line `VRF: <name>` before each answer, or the line `VRF: <name> failed` for a failed command. With no answer of the VRFs, `arp_vrfs` is absent, except after a connect error or a timeout of the VRFs or of each command of the VRFs, which `arp_vrfs` takes as its error, so the section keeps its last blob.

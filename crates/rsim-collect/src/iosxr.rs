@@ -104,6 +104,7 @@ const SPECS: &[Spec] = {
             LLDP,
         ),
         ("cdp", "show cdp neighbors detail", Observation, true, CDP),
+        ("bundle_members", "show bundle", Observation, true, TIME),
         ("vrfs", "show vrf all detail", Configuration, false, TIME),
         ("rib", "show route vrf all ipv4", Observation, false, AGES),
         ("arp", "show arp vrf all", Observation, true, AGES),

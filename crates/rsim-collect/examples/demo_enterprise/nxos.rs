@@ -830,6 +830,7 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("lldp", lldp(e, d));
     out.insert("cdp", NO_CDP.to_string());
     out.insert("vlans", vlans(dev));
+    out.insert("bundle_members", super::model::channel_summary(dev, short));
     out.insert("vrfs", vrfs(dev));
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));

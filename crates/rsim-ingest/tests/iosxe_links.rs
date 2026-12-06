@@ -2252,3 +2252,44 @@ fn an_ipv6_traffic_filter_makes_its_switch_port_unknown() {
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(says(&steps, "ipv6 traffic-filter"), "{steps:#?}");
 }
+
+#[test]
+fn a_member_that_the_etherchannel_summary_does_not_bundle_keeps_its_port_name() {
+    let mut sections = fixtures("acc1", "switch-");
+    let sum = summary_of("acc1", ACC1, &sections);
+    assert_eq!(sum.port("Gi1/0/48"), "Port-channel1");
+    sections.insert(
+        "bundle_members".into(),
+        (
+            b"Group  Port-channel  Protocol    Ports\n\
+------+-------------+-----------+-----------------------------------------------\n\
+1      Po1(SU)         LACP      Gi1/0/47(P)     Gi1/0/48(s)\n"
+                .to_vec(),
+            "acc1/bundle_members".into(),
+        ),
+    );
+    let doc = iosxe::read_text(ACC1);
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    let (lowered, sum) = iosxe::lower(
+        "acc1",
+        "acc1/config".into(),
+        &iosxe::profile(),
+        &cfg,
+        &sections,
+        &Default::default(),
+    );
+    assert_eq!(sum.port("Gi1/0/47"), "Port-channel1");
+    assert_eq!(sum.port("Gi1/0/48"), "GigabitEthernet1/0/48");
+    let notes: Vec<&String> = lowered
+        .notes
+        .iter()
+        .filter(|n| n.contains("member state"))
+        .collect();
+    assert_eq!(
+        notes,
+        ["GigabitEthernet1/0/48: member state s of Port-channel1, not in the port channel"]
+    );
+}
