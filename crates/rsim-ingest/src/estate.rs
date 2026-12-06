@@ -2809,7 +2809,7 @@ fn assemble_pass(
                     }
                     input
                         .neighbors
-                        .entry((d.vrf.clone(), d.version))
+                        .entry((d.vrf.clone(), d.version, d.process.clone()))
                         .or_default()
                         .extend(
                             d.neighbors
@@ -5064,8 +5064,8 @@ fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix, O
 /// The `(vrf, version)` pairs whose collected route table has a selected
 /// default route that is not from OSPF.
 /// True for a collected OSPF neighbour state FULL or 2WAY, in each form of
-/// the vendors, such as `FULL/DR`, `2-Way/DROther` and `2WAY/DROTHER`, and
-/// for a neighbour with no state.
+/// the vendors, such as `FULL/DR`, `2-Way/DROther`, `2WAY/DROTHER`,
+/// `Twoway` and `TWOWAY`, and for a neighbour with no state.
 fn neighbour_up(state: Option<&str>) -> bool {
     let Some(s) = state else { return true };
     let word: String = s
@@ -5076,7 +5076,7 @@ fn neighbour_up(state: Option<&str>) -> bool {
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_lowercase();
-    matches!(word.as_str(), "full" | "2way")
+    matches!(word.as_str(), "full" | "2way" | "twoway")
 }
 
 /// The bandwidth in kbit/s of each VyOS interface of the collected link
@@ -5279,6 +5279,27 @@ mod layer_tests {
             down(&e, "pve/node/n1:eth0"),
             set(&[("nx1", &["Ethernet1/1"]), ("pve/node/n1", &["eth0"])])
         );
+    }
+
+    #[test]
+    fn the_neighbour_states_full_and_2way_of_each_vendor_are_up() {
+        for s in [
+            "FULL/  -",
+            "FULL",
+            "Full/-",
+            "Full",
+            "FULL/DR",
+            "2WAY/DROTHER",
+            "2-Way/DROther",
+            "Twoway",
+            "TWOWAY",
+        ] {
+            assert!(neighbour_up(Some(s)), "{s}");
+        }
+        for s in ["INIT/DROTHER", "EXSTART/BDR", "Loading", "Down/-"] {
+            assert!(!neighbour_up(Some(s)), "{s}");
+        }
+        assert!(neighbour_up(None));
     }
 
     #[test]

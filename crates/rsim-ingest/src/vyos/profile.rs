@@ -176,3 +176,9 @@ pub const NULL_HOPS: &[&str] = &["blackhole", "reject", "unreachable"];
 /// `UNKNOWN`, which the kernel document `Documentation/networking/operstates.rst`
 /// says to consider for user data, because not each driver sets the state.
 pub const OPER_UP: &[&str] = &["UP", "UNKNOWN"];
+
+/// The `auto-cost reference-bandwidth` that VyOS writes into the FRR config
+/// of OSPFv2 and OSPFv3 when the config has none: the `defaultValue` of
+/// `interface-definitions/include/ospf/auto-cost.xml.i` of `vyos-1x`, and
+/// the assert of `smoketest/scripts/cli/test_protocols_ospf.py`.
+pub const OSPF_REFERENCE_BANDWIDTH_MBPS: u32 = 100;
