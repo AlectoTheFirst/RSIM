@@ -25,6 +25,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
 use rsim_core::{Prefix, PrefixTable, SourceSpan, TriePrefixTable};
 
@@ -63,83 +64,164 @@ enum Vid {
 
 /// The router LSAs of one router in one area. OSPFv3 joins the links of
 /// all router LSAs of the router.
-struct RouterV<'a> {
-    links: Vec<&'a RouterLink>,
+#[derive(Debug)]
+struct RouterV {
+    links: Vec<RouterLink>,
     expired: bool,
     span: SourceSpan,
 }
 
-struct Index<'a> {
-    routers: BTreeMap<(AreaId, RouterId), RouterV<'a>>,
-    networks: BTreeMap<(AreaId, NetKey), &'a Lsa>,
-    links: BTreeMap<(AreaId, RouterId, u32), &'a Lsa>,
-    areas: Vec<AreaId>,
-    area_types: BTreeMap<AreaId, AreaType>,
+/// The index of the router, network and link LSAs of one area of an LSA
+/// store.
+#[derive(Debug, Default)]
+pub struct AreaIndex {
+    routers: BTreeMap<RouterId, RouterV>,
+    /// The newest instance of each network LSA.
+    networks: BTreeMap<NetKey, Lsa>,
+    /// The link LSAs that are not expired, by advertising router and
+    /// interface ID. Of 2 LSAs with one key, the later one in the store
+    /// stays.
+    links: BTreeMap<(RouterId, u32), Lsa>,
+}
+
+impl AreaIndex {
+    fn add(&mut self, version: Version, lsa: &Lsa) {
+        match (&lsa.body, lsa.lsa_type) {
+            (Body::Router { links }, LsaType::Router) => {
+                let e = self
+                    .routers
+                    .entry(lsa.adv_router)
+                    .or_insert_with(|| RouterV {
+                        links: Vec::new(),
+                        expired: true,
+                        span: lsa.span.clone(),
+                    });
+                if !lsa.expired() {
+                    if e.expired {
+                        e.span = lsa.span.clone();
+                    }
+                    e.expired = false;
+                    e.links.extend(links.iter().cloned());
+                }
+            }
+            (Body::Network { .. }, LsaType::Network) => {
+                let key = match version {
+                    Version::V2 => NetKey::V2(lsa.lsid),
+                    Version::V3 => NetKey::V3(lsa.adv_router, u32::from(lsa.lsid)),
+                };
+                let newer = self.networks.get(&key).is_none_or(|held| lsa.fresher(held));
+                if newer {
+                    self.networks.insert(key, lsa.clone());
+                }
+            }
+            (Body::Link { .. }, LsaType::Link) if !lsa.expired() => {
+                self.links
+                    .insert((lsa.adv_router, u32::from(lsa.lsid)), lsa.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// True when the area has a router or a network vertex.
+    fn has_vertices(&self) -> bool {
+        !self.routers.is_empty() || !self.networks.is_empty()
+    }
+}
+
+/// The index of an LSA store: the index of each area of its LSAs, the areas
+/// with an NSSA LSA and the routers of its ASBR-summary LSAs.
+#[derive(Debug)]
+pub struct StoreIndex {
+    version: Version,
+    areas: BTreeMap<AreaId, Arc<AreaIndex>>,
+    nssa: BTreeSet<AreaId>,
     asbr_summaries: BTreeSet<RouterId>,
 }
 
-impl<'a> Index<'a> {
-    fn new(db: &'a Database) -> Index<'a> {
-        let mut ix = Index {
-            routers: BTreeMap::new(),
-            networks: BTreeMap::new(),
-            links: BTreeMap::new(),
-            areas: Vec::new(),
-            area_types: db.area_types.clone(),
-            asbr_summaries: BTreeSet::new(),
-        };
-        let mut area_set: BTreeSet<AreaId> = BTreeSet::new();
-        for lsa in db.iter_lsas() {
-            if let Some(area) = lsa.area {
-                area_set.insert(area);
-                if lsa.lsa_type == LsaType::NssaExternal {
-                    ix.area_types.insert(area, AreaType::Nssa);
-                }
-            }
+impl StoreIndex {
+    /// The index of `lsas`, in their order, for the databases of `version`.
+    pub fn new<'a>(version: Version, lsas: impl Iterator<Item = &'a Lsa>) -> StoreIndex {
+        let mut areas: BTreeMap<AreaId, AreaIndex> = BTreeMap::new();
+        let mut nssa = BTreeSet::new();
+        let mut asbr_summaries = BTreeSet::new();
+        for lsa in lsas {
             if let Body::AsbrSummary { router, .. } = &lsa.body {
-                ix.asbr_summaries.insert(*router);
+                asbr_summaries.insert(*router);
             }
             let Some(area) = lsa.area else { continue };
-            match (&lsa.body, lsa.lsa_type) {
-                (Body::Router { links }, LsaType::Router) => {
-                    let e = ix
-                        .routers
-                        .entry((area, lsa.adv_router))
-                        .or_insert_with(|| RouterV {
-                            links: Vec::new(),
-                            expired: true,
-                            span: lsa.span.clone(),
-                        });
-                    if !lsa.expired() {
-                        if e.expired {
-                            e.span = lsa.span.clone();
-                        }
-                        e.expired = false;
-                        e.links.extend(links.iter());
-                    }
-                }
-                (Body::Network { .. }, LsaType::Network) => {
-                    let key = match db.version {
-                        Version::V2 => NetKey::V2(lsa.lsid),
-                        Version::V3 => NetKey::V3(lsa.adv_router, u32::from(lsa.lsid)),
-                    };
-                    let newer = ix
-                        .networks
-                        .get(&(area, key))
-                        .is_none_or(|held| lsa.fresher(held));
-                    if newer {
-                        ix.networks.insert((area, key), lsa);
-                    }
-                }
-                (Body::Link { .. }, LsaType::Link) if !lsa.expired() => {
-                    ix.links
-                        .insert((area, lsa.adv_router, u32::from(lsa.lsid)), lsa);
-                }
-                _ => {}
+            if lsa.lsa_type == LsaType::NssaExternal {
+                nssa.insert(area);
             }
+            areas.entry(area).or_default().add(version, lsa);
         }
-        ix.areas = area_set.into_iter().collect();
-        ix
+        StoreIndex {
+            version,
+            areas: areas.into_iter().map(|(a, x)| (a, Arc::new(x))).collect(),
+            nssa,
+            asbr_summaries,
+        }
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// The index of an area of the store.
+    pub fn area(&self, area: AreaId) -> Option<&Arc<AreaIndex>> {
+        self.areas.get(&area)
+    }
+}
+
+/// The index of a database for one calculation: the stores of the database,
+/// its own LSAs first, and the index of each area. An area whose router and
+/// network LSAs are in one store takes the index of that store. An area with
+/// router or network LSAs in 2 or more stores gets an index of its LSAs in
+/// the order of `Database::iter_lsas`.
+struct Index {
+    sources: Vec<Arc<StoreIndex>>,
+    areas: BTreeMap<AreaId, Arc<AreaIndex>>,
+    area_types: BTreeMap<AreaId, AreaType>,
+}
+
+impl Index {
+    fn new(db: &Database) -> Index {
+        let mut sources = vec![Arc::new(StoreIndex::new(db.version, db.lsas.values()))];
+        sources.extend(db.shared.iter().map(|s| s.index(db.version)));
+        let mut area_types = db.area_types.clone();
+        let mut ids: BTreeSet<AreaId> = BTreeSet::new();
+        for s in &sources {
+            for a in &s.nssa {
+                area_types.insert(*a, AreaType::Nssa);
+            }
+            ids.extend(s.areas.keys().copied());
+        }
+        let areas = ids
+            .into_iter()
+            .map(|a| {
+                let with: Vec<&Arc<AreaIndex>> = sources
+                    .iter()
+                    .filter_map(|s| s.areas.get(&a))
+                    .filter(|x| x.has_vertices())
+                    .collect();
+                let index = match with.as_slice() {
+                    [] => Arc::default(),
+                    [one] => Arc::clone(one),
+                    _ => {
+                        let mut merged = AreaIndex::default();
+                        for lsa in db.iter_lsas().filter(|l| l.area == Some(a)) {
+                            merged.add(db.version, lsa);
+                        }
+                        Arc::new(merged)
+                    }
+                };
+                (a, index)
+            })
+            .collect();
+        Index {
+            sources,
+            areas,
+            area_types,
+        }
     }
 
     fn area_type(&self, area: AreaId) -> AreaType {
@@ -148,12 +230,38 @@ impl<'a> Index<'a> {
             .copied()
             .unwrap_or(AreaType::Normal)
     }
+
+    fn router(&self, area: AreaId, rid: RouterId) -> Option<&RouterV> {
+        self.areas.get(&area)?.routers.get(&rid)
+    }
+
+    fn network(&self, area: AreaId, key: NetKey) -> Option<&Lsa> {
+        self.areas.get(&area)?.networks.get(&key)
+    }
+
+    /// The link LSA of a router and an interface ID. Of 2 stores with the
+    /// LSA, the later store gives it.
+    fn link(&self, area: AreaId, rid: RouterId, id: u32) -> Option<&Lsa> {
+        self.sources
+            .iter()
+            .rev()
+            .find_map(|s| s.areas.get(&area)?.links.get(&(rid, id)))
+    }
+
+    /// True when a router LSA of `rid` is in an area of the database.
+    fn has_router(&self, rid: RouterId) -> bool {
+        self.areas.values().any(|a| a.routers.contains_key(&rid))
+    }
+
+    fn asbr_summary(&self, rid: RouterId) -> bool {
+        self.sources.iter().any(|s| s.asbr_summaries.contains(&rid))
+    }
 }
 
 /// The fixed inputs of one calculation.
 struct Cx<'a> {
     db: &'a Database,
-    index: Index<'a>,
+    index: Index,
     root: RouterId,
     profile: OspfProfile,
     by_address: BTreeMap<IpAddr, &'a str>,
@@ -467,8 +575,7 @@ fn p2p_hops(
             {
                 let root_links = cx
                     .index
-                    .routers
-                    .get(&(area, root))
+                    .router(area, root)
                     .map(|r| r.links.as_slice())
                     .unwrap_or_default();
                 if let Some(p) = root_links
@@ -581,7 +688,7 @@ fn v3_hops(
             );
             continue;
         };
-        let link_lsa = cx.index.links.get(&(area, far, id));
+        let link_lsa = cx.index.link(area, far, id);
         let address = link_lsa.and_then(|l| match &l.body {
             Body::Link { address, .. } => *address,
             _ => None,
@@ -627,8 +734,7 @@ fn direct_hops(
 ) -> Hops {
     let own = cx
         .index
-        .routers
-        .get(&(area, cx.root))
+        .router(area, cx.root)
         .and_then(|r| {
             r.links
                 .iter()
@@ -682,10 +788,10 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
         match vid {
             Vid::Router(rid) => {
                 tree.routers.insert(rid, vertex.clone());
-                let Some(rv) = cx.index.routers.get(&(area, rid)) else {
+                let Some(rv) = cx.index.router(area, rid) else {
                     continue;
                 };
-                for link in rv.links.iter().copied() {
+                for link in &rv.links {
                     let next = cost.saturating_add(link.metric);
                     match link.kind {
                         LinkKind::Stub => {}
@@ -719,7 +825,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                                 );
                                 continue;
                             };
-                            let Some(net) = cx.index.networks.get(&(area, key)) else {
+                            let Some(net) = cx.index.network(area, key) else {
                                 out.gap(
                                     version,
                                     LsaType::Network,
@@ -741,7 +847,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                             front.offer(&tree, Vid::Network(key), next, hops, rid == root);
                         }
                         LinkKind::PointToPoint | LinkKind::Virtual => {
-                            let Some(far) = cx.index.routers.get(&(area, link.id)) else {
+                            let Some(far) = cx.index.router(area, link.id) else {
                                 out.gap(
                                     version,
                                     LsaType::Router,
@@ -761,7 +867,6 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                             let backs: Vec<&RouterLink> = far
                                 .links
                                 .iter()
-                                .copied()
                                 .filter(|b| {
                                     matches!(b.kind, LinkKind::PointToPoint | LinkKind::Virtual)
                                         && b.id == rid
@@ -785,7 +890,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
             }
             Vid::Network(key) => {
                 tree.networks.insert(key, vertex.clone());
-                let Some(net) = cx.index.networks.get(&(area, key)) else {
+                let Some(net) = cx.index.network(area, key) else {
                     continue;
                 };
                 let direct = vertex.direct;
@@ -794,7 +899,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                     if rid == root {
                         continue;
                     }
-                    let Some(far) = cx.index.routers.get(&(area, rid)) else {
+                    let Some(far) = cx.index.router(area, rid) else {
                         out.gap(
                             version,
                             LsaType::Router,
@@ -811,7 +916,6 @@ fn spf(cx: &Cx<'_>, out: &mut Out, area: AreaId) -> Tree {
                     let backs: Vec<&RouterLink> = far
                         .links
                         .iter()
-                        .copied()
                         .filter(|b| b.kind == LinkKind::Transit && cx.net_key(b) == Some(key))
                         .collect();
                     if backs.is_empty() {
@@ -840,7 +944,7 @@ fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
     match cx.version() {
         Version::V2 => {
             for (rid, v) in &tree.routers {
-                let Some(rv) = cx.index.routers.get(&(area, *rid)) else {
+                let Some(rv) = cx.index.router(area, *rid) else {
                     continue;
                 };
                 for link in rv.links.iter().filter(|l| l.kind == LinkKind::Stub) {
@@ -858,7 +962,7 @@ fn prefixes(cx: &Cx<'_>, out: &mut Out, area: AreaId, tree: &mut Tree) {
                 }
             }
             for (key, v) in &tree.networks {
-                let Some(net) = cx.index.networks.get(&(area, *key)) else {
+                let Some(net) = cx.index.network(area, *key) else {
                     continue;
                 };
                 let mask = match &net.body {
@@ -1085,7 +1189,7 @@ fn inter_area(
             .filter(|b| b.path_type == PathType::IntraArea)
             .cloned();
         let Some(border) = border else {
-            if !cx.index.routers.contains_key(&(area, adv)) {
+            if cx.index.router(area, adv).is_none() {
                 let reach: Vec<Prefix> = match &lsa.body {
                     Body::Summary { prefix, .. } => {
                         if table
@@ -1268,8 +1372,7 @@ fn external_path(
             .unwrap_or_default();
         if paths.is_empty() {
             let adv = lsa.adv_router;
-            let known = cx.index.routers.keys().any(|(_, r)| *r == adv)
-                || cx.index.asbr_summaries.contains(&adv);
+            let known = cx.index.has_router(adv) || cx.index.asbr_summary(adv);
             if !known && entries.is_none_or(BTreeMap::is_empty) {
                 out.gap(
                     db.version,
@@ -1574,7 +1677,7 @@ fn externals(
 
 /// The own interface addresses of `router_id` known from `db.interfaces` and
 /// from its own non-expired LSAs.
-fn own_addresses(db: &Database, index: &Index<'_>, router_id: RouterId) -> BTreeSet<IpAddr> {
+fn own_addresses(db: &Database, index: &Index, router_id: RouterId) -> BTreeSet<IpAddr> {
     let mut out = BTreeSet::new();
     for i in &db.interfaces {
         if let Some((a, _)) = i.address {
@@ -1590,8 +1693,12 @@ fn own_addresses(db: &Database, index: &Index<'_>, router_id: RouterId) -> BTree
     }
     match db.version {
         Version::V2 => {
-            for ((_, rid), rv) in &index.routers {
-                if *rid != router_id || rv.expired {
+            for rv in index
+                .areas
+                .values()
+                .filter_map(|a| a.routers.get(&router_id))
+            {
+                if rv.expired {
                     continue;
                 }
                 for l in &rv.links {
@@ -1671,9 +1778,9 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
     let attached: Vec<AreaId> = cx
         .index
         .areas
-        .iter()
+        .keys()
         .copied()
-        .filter(|a| cx.index.routers.contains_key(&(*a, root)))
+        .filter(|a| cx.index.router(*a, root).is_some())
         .collect();
     let mut calc = Calculation {
         router_id,

@@ -52,7 +52,6 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
@@ -60,7 +59,7 @@ use super::config::{Area, NetworkType, OspfInterface, Process, RouterConfig, Sou
 use super::{
     AreaId, AreaType, BACKBONE, Body, Database, ForwardingRule, Gap, GapReach, Interface, LinkKind,
     Lsa, LsaKey, LsaType, Neighbor, Note, OspfProfile, PathType, Reference, RouterId, RouterLink,
-    Version, compute,
+    SharedLsas, Version, compute,
 };
 use crate::platform::Platform;
 
@@ -447,8 +446,8 @@ struct Builder<'a> {
     nodes: BTreeMap<(usize, AreaId), usize>,
     /// The node of the AS of each process.
     as_nodes: BTreeMap<usize, usize>,
-    area_store: BTreeMap<usize, Arc<Store>>,
-    as_store: BTreeMap<usize, Arc<Store>>,
+    area_store: BTreeMap<usize, SharedLsas>,
+    as_store: BTreeMap<usize, SharedLsas>,
     /// Next OSPFv3 link-state ID per `(scope_id, area, lsa_type, adv_router)`.
     v3_lsid: BTreeMap<(usize, Option<AreaId>, LsaType, RouterId), u32>,
     link_store: BTreeMap<Ref, Lsa>,
@@ -1248,7 +1247,7 @@ impl<'a> Builder<'a> {
         let Some(inst) = self.inst(pi, area) else {
             return;
         };
-        let store = Arc::make_mut(self.area_store.entry(inst).or_default());
+        let store = self.area_store.entry(inst).or_default().lsas_mut();
         let key = lsa.key();
         if store.contains_key(&key) {
             let detail = format!(
@@ -1988,7 +1987,7 @@ impl<'a> Builder<'a> {
             if normal {
                 self.asbrs.insert(pi);
                 let as_id = self.as_of(pi);
-                let store = Arc::make_mut(self.as_store.entry(as_id).or_default());
+                let store = self.as_store.entry(as_id).or_default().lsas_mut();
                 let mut as_lost = Vec::new();
                 for &(prefix, e) in &ordered_exts {
                     if !add_prefix_lsa(
@@ -2053,7 +2052,7 @@ impl<'a> Builder<'a> {
                     }
                     continue;
                 }
-                let store = Arc::make_mut(self.area_store.entry(inst).or_default());
+                let store = self.area_store.entry(inst).or_default().lsas_mut();
                 let mut area_lost = Vec::new();
                 let mut fa_unknown = Vec::new();
                 for &(prefix, e) in &ordered_exts {
@@ -2134,6 +2133,7 @@ impl<'a> Builder<'a> {
             .flat_map(|(as_id, store)| {
                 let as_id = *as_id;
                 store
+                    .lsas()
                     .values()
                     .filter_map(|l| prefix_of(&l.body))
                     .map(move |x| (as_id, x))
@@ -2154,7 +2154,7 @@ impl<'a> Builder<'a> {
                 .collect();
             let area_version = self.procs[first].version();
             let (comp_of, comp_dangling) = nssa_reachability(
-                self.area_store.get(&inst).map(|s| s.as_ref()),
+                self.area_store.get(&inst).map(|s| s.lsas()),
                 a,
                 area_version,
             );
@@ -2251,7 +2251,8 @@ impl<'a> Builder<'a> {
                     .chain(r.advertising_router)
                     .collect();
                 let Some(source) = self.area_store.get(&inst).and_then(|s| {
-                    s.values()
+                    s.lsas()
+                        .values()
                         .filter(|l| {
                             l.lsa_type == LsaType::NssaExternal
                                 && tied.contains(&l.adv_router)
@@ -2296,7 +2297,7 @@ impl<'a> Builder<'a> {
             let mut lost = Vec::new();
             if !lsas.is_empty() {
                 self.asbrs.insert(pi);
-                let store = Arc::make_mut(self.as_store.entry(as_id).or_default());
+                let store = self.as_store.entry(as_id).or_default().lsas_mut();
                 for l in lsas {
                     let prefix = prefix_of(&l.body);
                     if add_prefix_lsa(store, &mut self.v3_lsid, as_id, version, l) {
@@ -2455,7 +2456,7 @@ impl<'a> Builder<'a> {
         }
         for a in areas {
             if let Some(store) = self.inst(pi, *a).and_then(|i| self.area_store.get(&i)) {
-                db.shared.push(Arc::clone(store));
+                db.shared.push(store.clone());
             }
         }
         let normal = areas.iter().any(|a| p.area_type(*a) == AreaType::Normal);
@@ -2463,7 +2464,7 @@ impl<'a> Builder<'a> {
             && normal
             && let Some(store) = self.as_store.get(&self.as_of(pi))
         {
-            db.shared.push(Arc::clone(store));
+            db.shared.push(store.clone());
         }
         for a in areas {
             if let Some(gaps) = self.inst(pi, *a).and_then(|i| self.area_gaps.get(&i)) {
@@ -2607,7 +2608,7 @@ impl<'a> Builder<'a> {
                 (Reverse(p.map_or(0, |x| x.len())), p)
             });
         }
-        let store = Arc::make_mut(self.area_store.entry(inst).or_default());
+        let store = self.area_store.entry(inst).or_default().lsas_mut();
         let mut lost = Vec::new();
         for l in lsas {
             let prefix = prefix_of(&l.body);
@@ -3488,6 +3489,32 @@ mod tests {
             ("r1".to_string(), r1),
             ("r2".to_string(), r2),
         ]))
+    }
+
+    #[test]
+    fn the_databases_of_an_area_share_one_area_index_and_a_changed_store_gets_its_own() {
+        use std::sync::Arc;
+
+        let built = linked_pair(None);
+        let index = |dev: &str| {
+            let db = &built.databases[&key(dev)];
+            let found: Vec<Arc<crate::ospf::AreaIndex>> = db
+                .shared
+                .iter()
+                .filter_map(|s| s.index(Version::V2).area(BACKBONE).cloned())
+                .collect();
+            assert_eq!(found.len(), 1, "{dev}");
+            found[0].clone()
+        };
+        assert!(Arc::ptr_eq(&index("r1"), &index("r2")));
+
+        let held = built.databases[&key("r1")].shared[0].clone();
+        let mut changed = held.clone();
+        let first = changed.lsas().keys().next().copied().unwrap();
+        changed.lsas_mut().remove(&first);
+        let area = |s: &SharedLsas| s.index(Version::V2).area(BACKBONE).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&area(&held), &area(&changed)));
+        assert!(Arc::ptr_eq(&area(&held), &index("r2")));
     }
 
     #[test]
