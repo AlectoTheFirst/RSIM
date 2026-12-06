@@ -145,10 +145,11 @@ impl From<StoreError> for ScenarioError {
     }
 }
 
-/// The pass of an estate.
+/// The pass of an estate. `Base` holds the devices of the add-device
+/// layers of the twin with the source layers.
 enum Plan {
     Snapshot,
-    Base,
+    Base(BTreeSet<String>),
     Scenario(Box<ScenarioPlan>),
 }
 
@@ -341,6 +342,9 @@ struct ScenarioPlan {
     /// The position of the link-down layer of each device and interface.
     named: BTreeMap<(String, String), usize>,
     filters: Vec<crate::session_check::FilterCheck>,
+    /// The sessions that the base does not have and whose packets the
+    /// filter check lets through.
+    cleared: Vec<rsim_routing::bgp::Session>,
     /// With a filter check: the span of a changed filter and the OSPFv2
     /// interfaces of the base that are up and not passive.
     checked: Option<(SourceSpan, Vec<crate::session_check::OspfPort>)>,
@@ -512,7 +516,11 @@ impl Plan {
 
     /// True if `device` was added by an `add-device` layer.
     fn is_added_device(&self, device: &str) -> bool {
-        matches!(self, Plan::Scenario(sc) if sc.added_devices.contains(device))
+        match self {
+            Plan::Snapshot => false,
+            Plan::Base(added) => added.contains(device),
+            Plan::Scenario(sc) => sc.added_devices.contains(device),
+        }
     }
 
     /// Pass used during pass 1 (summary lowering) so added devices synthesize
@@ -532,7 +540,11 @@ impl Plan {
     fn pass(&mut self, device: &str) -> Pass {
         match self {
             Plan::Snapshot => Pass::Snapshot,
-            Plan::Base => Pass::Base,
+            Plan::Base(added) if added.contains(device) => Pass::Scenario(DeviceScenario {
+                added_device: true,
+                ..DeviceScenario::default()
+            }),
+            Plan::Base(_) => Pass::Base,
             Plan::Scenario(sc) => {
                 let mut d = sc.devices.remove(device).unwrap_or_else(|| DeviceScenario {
                     spans: sc.spans.clone(),
@@ -1072,7 +1084,13 @@ pub fn assemble_base(
         covered: None,
         keep: true,
     };
-    let (estate, _) = assemble_pass(inputs, sessions, Plan::Base, &Patches::new(), reuse);
+    let (estate, _) = assemble_pass(
+        inputs,
+        sessions,
+        Plan::Base(BTreeSet::new()),
+        &Patches::new(),
+        reuse,
+    );
     let (parts, builder) = BaseParts::of(estate);
     // The filter check of a build on the base takes `twin` as the twin of
     // the base pass.
@@ -1192,7 +1210,7 @@ fn assemble_layers(
             let pass = assemble_pass(
                 inputs.clone(),
                 sessions,
-                Plan::Base,
+                Plan::Base(BTreeSet::new()),
                 &Patches::new(),
                 Reuse::default(),
             );
@@ -1487,7 +1505,7 @@ fn assemble_layers(
         let source = assemble_pass(
             inputs.clone(),
             sessions,
-            Plan::Base,
+            Plan::Base(plan.added_devices.clone()),
             &patches,
             Reuse {
                 keep: false,
@@ -1509,12 +1527,28 @@ fn assemble_layers(
             now: &now,
             changed: &filters,
             igp: plan.base_bgp.as_ref().map_or(&no_tables, |b| &b.igp),
+            now_igp: source.0.bgp_routing.as_ref().map_or(&no_tables, |b| &b.igp),
             rules: &rules,
             word: &word,
         };
-        let sessions = plan.base_bgp.as_ref().map(|b| &b.input.sessions[..]);
-        let checked = check.sessions(sessions.unwrap_or_default());
+        let sessions = plan
+            .base_bgp
+            .as_ref()
+            .map(|b| &b.input.sessions[..])
+            .unwrap_or_default();
+        let mut checked = check.sessions(sessions);
+        let new: Vec<rsim_routing::bgp::Session> = source
+            .0
+            .bgp_routing
+            .iter()
+            .flat_map(|b| &b.input.sessions)
+            .filter(|s| !sessions.contains(s))
+            .cloned()
+            .collect();
+        let (new_checks, cleared) = check.new_sessions(&new);
+        checked.extend(new_checks);
         plan.filters = checked;
+        plan.cleared = cleared;
         plan.checked = filters
             .values()
             .find_map(|c| c.spans.first().cloned())
@@ -2812,7 +2846,7 @@ fn assemble_pass(
         }
     }
     match &plan {
-        Plan::Snapshot | Plan::Base => {
+        Plan::Snapshot | Plan::Base(_) => {
             for (device, o) in &collected_ospf {
                 let Some(input) = ospf_in.get_mut(device) else {
                     continue;
@@ -3437,6 +3471,7 @@ fn assemble_pass(
             sessions: &sc.sessions,
             graceful: &sc.graceful,
             filters: &sc.filters,
+            cleared: &sc.cleared,
             checked: sc.checked.is_some(),
             routes: &sc.routes,
             spans: &sc.spans,
@@ -3536,7 +3571,7 @@ fn assemble_pass(
             }
         }
     }
-    if matches!(plan, Plan::Base) {
+    if matches!(plan, Plan::Base(_)) {
         for (d, ext) in &joined.devices {
             if !ext.endpoints.is_empty() {
                 e.endpoints.insert(d.clone(), ext.endpoints.clone());
@@ -3644,8 +3679,8 @@ fn assemble_pass(
     // a scenario keeps what each calculation reads.
     let mut calls = BgpCalls {
         scenario,
-        keep: matches!(plan, Plan::Base),
-        results: matches!(plan, Plan::Base),
+        keep: matches!(plan, Plan::Base(_)),
+        results: matches!(plan, Plan::Base(_)),
         reads: Vec::new(),
         held: reuse.bgp,
         call: 0,
@@ -3683,6 +3718,7 @@ fn assemble_pass(
                 &ios_ospf,
                 &ospf_in,
                 patches,
+                &plan,
             );
             last = calls.build(&bgp_devices, &e.bgp, state);
             let next = last.installed.clone();
@@ -3722,6 +3758,7 @@ fn assemble_pass(
                     &ios_ospf,
                     &ospf_in,
                     patches,
+                    &plan,
                 );
                 last = calls.build(&bgp_devices, &e.bgp, &settled);
                 mark_oscillating(
@@ -3767,6 +3804,7 @@ fn assemble_pass(
                     &ios_ospf,
                     &ospf_in,
                     patches,
+                    &plan,
                 );
                 last = calls.build(&bgp_devices, &e.bgp, &settled);
                 mark_oscillating(
@@ -3909,7 +3947,7 @@ fn assemble_pass(
                     provenance: p.provenance.clone(),
                 })
             });
-        if matches!(plan, Plan::Base)
+        if matches!(plan, Plan::Base(_))
             && let Some(r) = &router
         {
             e.unifi_routers
@@ -3942,7 +3980,7 @@ fn assemble_pass(
                 },
             },
         );
-        if matches!(plan, Plan::Base) {
+        if matches!(plan, Plan::Base(_)) {
             e.unifi_behind.insert(device.clone(), low.behind);
         }
         segments.extend(low.segments.clone());
@@ -4240,7 +4278,7 @@ fn assemble_pass(
                 },
             },
         );
-        if matches!(plan, Plan::Base) {
+        if matches!(plan, Plan::Base(_)) {
             e.pve_segments.extend(low.segments);
         }
         for d in &low.devices {
@@ -4821,10 +4859,12 @@ fn bgp_igp(
     ios_ospf: &BTreeMap<String, crate::ospf::DeviceOspf>,
     ospf_in: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
     patches: &Patches,
+    plan: &Plan,
 ) {
     for (device, x) in bgp_devices.iter_mut() {
         let ext = || crate::links::External {
             ospf: ios_ospf.get(device).cloned(),
+            pass: plan.summary_pass(device),
             ..Default::default()
         };
         let (fibs, ospf) = if let Some(r) = routers.get(device) {
@@ -4839,7 +4879,10 @@ fn bgp_igp(
                 r.col.ospf.as_ref(),
             )
         } else if let Some((cfg, col, file, sections)) = switches.get(device) {
-            let ext = crate::links::External::default();
+            let ext = crate::links::External {
+                pass: plan.summary_pass(device),
+                ..Default::default()
+            };
             let (low, _) = nxos::lower(
                 device,
                 source(patches, device, file),
