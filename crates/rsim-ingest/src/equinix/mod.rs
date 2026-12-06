@@ -138,7 +138,11 @@ pub fn summary(account: &Account) -> Summaries {
         }
     }
     for (uuid, plan) in &low.ports {
-        for leg in plan.legs.iter().filter(|l| l.near.inner.is_none()) {
+        for leg in plan
+            .legs
+            .iter()
+            .filter(|l| l.near.inner.is_none() && !l.near.keep_inner)
+        {
             // A leg to a Network Edge interface gives no transit.
             let rsim_functions::FarEnd::Port { port, tags, .. } = &leg.far else {
                 continue;
@@ -147,7 +151,7 @@ pub fn summary(account: &Account) -> Summaries {
                 continue;
             }
             let here = format!("port/{uuid}");
-            if tags.inner.is_some() || here.as_str() >= port.as_str() {
+            if tags.inner.is_some() || tags.keep_inner || here.as_str() >= port.as_str() {
                 continue;
             }
             let tag = |v: u16| (!leg.port_based).then_some(v);

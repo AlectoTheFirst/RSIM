@@ -490,3 +490,67 @@ fn a_binding_by_a_name_of_2_fabric_ports_binds_no_port() {
         &"the binding of lab-shared names 2 Fabric ports of the account, no binding".to_string()
     ));
 }
+
+#[test]
+fn a_qinq_end_with_no_inner_tag_keeps_the_inner_tag_of_the_frame() {
+    let qinq = |s: i64, c: Option<i64>| {
+        let mut v = json!({"type": "QINQ", "vlanSTag": s});
+        if let Some(c) = c {
+            v["vlanCTag"] = json!(c);
+        }
+        v
+    };
+    let sections = sections(&[
+        (
+            "ports",
+            json!([
+                port("q1", "ACTIVE", "QINQ", Some("0x88A8")),
+                port("q2", "ACTIVE", "QINQ", Some("0x88A8")),
+                port("p1", "ACTIVE", "DOT1Q", None),
+            ]),
+        ),
+        (
+            "connections",
+            json!([
+                active(
+                    "c-stag",
+                    colo("q1", qinq(310, None)),
+                    colo("q2", qinq(320, None))
+                ),
+                active(
+                    "c-over",
+                    colo("q1", qinq(340, None)),
+                    colo("q2", qinq(350, None))
+                ),
+                active(
+                    "c-over-c",
+                    colo("q1", qinq(340, Some(5))),
+                    colo("q2", qinq(351, Some(5)))
+                ),
+                active(
+                    "c-two",
+                    colo("q1", qinq(360, Some(6))),
+                    colo("q2", qinq(361, Some(6)))
+                ),
+                active("c-mix", colo("q1", qinq(330, None)), colo("p1", dot1q(330))),
+            ]),
+        ),
+    ]);
+    let account = equinix::read(ACCT, &Parsed::new(&sections));
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    let s = |vlan| Tags::outer_only(VlanTag { vlan, tpid: 0x88a8 });
+    assert_eq!(verdict(&l, "c-stag"), Verdict::Lowered);
+    assert_eq!(leg(&l, "q1", "c-stag").near, s(310));
+    assert_eq!(far_port(leg(&l, "q1", "c-stag")).1, s(320));
+    assert_eq!(verdict(&l, "c-two"), Verdict::Lowered);
+    let r = "2 circuits use VLAN 340 TPID 0x88a8, each inner tag on the Fabric port lab-q1";
+    assert_eq!(unknown(&l, "c-over"), r);
+    assert_eq!(
+        unknown(&l, "c-over-c"),
+        "2 circuits use VLAN 340 TPID 0x88a8, inner VLAN 5 on the Fabric port lab-q1"
+    );
+    assert_eq!(
+        unknown(&l, "c-mix"),
+        "the circuit has a QINQ end with no inner tag and an end with fixed tags"
+    );
+}
