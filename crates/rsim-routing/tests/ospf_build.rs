@@ -407,7 +407,7 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
         (Platform::Iosxe, Some(1), Some(20)),
         (Platform::Iosxr, Some(1), Some(20)),
         (Platform::FrrTraditional, Some(20), Some(20)),
-        (Platform::Nxos, Some(20), Some(20)),
+        (Platform::Nxos, Some(1), Some(20)),
     ] {
         assert_eq!(
             redistribute_metric(platform, &Source::Bgp),
@@ -467,6 +467,40 @@ fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_plat
         }]
     );
     assert!(kinds(&built, "r1").is_empty());
+}
+
+#[test]
+fn a_redistribution_of_bgp_with_no_metric_on_nx_os_has_the_metric_1() {
+    let mut r = router(
+        Platform::Nxos,
+        vec![process(
+            Version::V2,
+            Some("203.0.113.1"),
+            vec![p2p("eth0", BACKBONE, "192.0.2.1/30")],
+        )],
+    );
+    r.config.processes[0].redistribute = vec![redistribute(Source::Bgp, None, None)];
+    let mut bgp = rsim_routing::ospf::build::BgpRoutes::default();
+    bgp.routes.insert(pfx("198.51.100.0/24"), false);
+    r.bgp.insert("default".to_string(), bgp);
+    let built = twin(vec![("r1", r)]);
+    let metrics: Vec<(Prefix, u32, Option<u8>)> = find(
+        db(&built, "r1", Version::V2),
+        LsaType::External,
+        "203.0.113.1",
+    )
+    .into_iter()
+    .filter_map(|l| match l.body {
+        Body::External {
+            prefix,
+            metric,
+            metric_type,
+            ..
+        } => Some((prefix, metric, metric_type)),
+        _ => None,
+    })
+    .collect();
+    assert_eq!(metrics, vec![(pfx("198.51.100.0/24"), 1, Some(2))]);
 }
 
 #[test]

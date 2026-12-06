@@ -251,14 +251,13 @@ pub fn default_router_id(platform: Platform, addresses: &[Address]) -> Option<Ro
 /// - IOS-XR: 1 for BGP, else 20 (ASR 9000 routing configuration guide,
 ///   "Redistribute Routes into OSPF").
 /// - FRR: 20 for each source (`ospfd/ospf_lsa.h` `DEFAULT_DEFAULT_METRIC`).
-/// - NX-OS: 20 with the type 2 for each source, BGP included (Cisco Nexus
-///   9000 Series NX-OS Unicast Routing Configuration Guide and Command
-///   Reference).
+/// - NX-OS: 1 for BGP, else 20, with the type 2 (Cisco Nexus 9000 Series
+///   NX-OS Unicast Routing Configuration Guide, "Configuring OSPFv2", "Route
+///   Redistribution").
 pub fn redistribute_metric(platform: Platform, source: &Source) -> Option<u32> {
     match (platform, source) {
-        (Platform::Iosxe | Platform::Iosxr, Source::Bgp) => Some(1),
-        (Platform::Iosxe | Platform::Iosxr, _) => Some(20),
-        (Platform::FrrTraditional | Platform::FrrDatacenter | Platform::Nxos, _) => Some(20),
+        (Platform::Iosxe | Platform::Iosxr | Platform::Nxos, Source::Bgp) => Some(1),
+        _ => Some(20),
     }
 }
 
