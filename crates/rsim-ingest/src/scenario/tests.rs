@@ -214,6 +214,21 @@ fn an_ospf_route_of_the_scenario_in_an_area_whose_database_differs_is_unknown() 
 }
 
 #[test]
+fn an_entry_of_the_lowering_with_no_collected_route_and_no_computed_route_stays() {
+    let t = run(
+        &[(
+            "2001:db8::/32",
+            Route::new(RouteKind::Static, Vec::new(), Vec::new()),
+        )],
+        &[],
+        &[],
+        &[],
+    );
+    let r = t.get(&p("2001:db8::/32")).unwrap();
+    assert_eq!(r.unknown_reason(), None);
+}
+
+#[test]
 fn a_collected_route_that_the_base_and_the_scenario_do_not_compute_is_unknown() {
     let t = run(
         &[(

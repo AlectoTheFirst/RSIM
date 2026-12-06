@@ -344,9 +344,14 @@ pub fn forward(
         .collect();
     let view = |r: Option<&Route>| r.map(View::of);
     let known = |r: Option<&Route>| r.is_none_or(|r| View::of(r).unknown.is_none());
-    // True if the guard of the base matches for the prefix.
+    // True if the guard of the base matches for the prefix, or if the
+    // collected table has an entry of the lowering with no collected route
+    // and the base computes no route of the prefix.
     let matches = |p: Prefix| {
         let b = was.get(&p);
+        if b.is_none() && !base.routes.contains_key(&p) {
+            return true;
+        }
         let collected_base = base.collected.get(&p);
         let same = || view(collected_base.as_ref()) == view(b) && known(b);
         match rows.get(&p) {
