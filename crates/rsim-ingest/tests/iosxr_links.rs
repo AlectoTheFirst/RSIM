@@ -72,6 +72,8 @@ fn core1() -> Input {
     let link = |i: &str, mac: &str, n: u64| LinkRow {
         interface: i.into(),
         mac: Some(mac.into()),
+        admin_up: None,
+        oper_state: None,
         parent: None,
         vlan: None,
         span: row_span("core1", "links", "b1", n),

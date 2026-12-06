@@ -130,6 +130,8 @@ fn link(dev: &str, iface: &str, mac: &str) -> LinkRow {
     LinkRow {
         interface: iface.into(),
         mac: Some(mac.into()),
+        admin_up: None,
+        oper_state: None,
         parent: None,
         vlan: None,
         span: row_span(dev, "links", "b4", 0),

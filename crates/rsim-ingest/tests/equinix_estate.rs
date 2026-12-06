@@ -70,6 +70,8 @@ fn collected(dev: &str, vlan: u16, host: (&str, &str), far: (&str, &str)) -> Col
             } else {
                 "00:00:5e:00:53:02".into()
             }),
+            admin_up: None,
+            oper_state: None,
             parent: None,
             vlan: None,
             span: row_span(dev, "links", "b4", 0),
@@ -408,6 +410,8 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
         links: vec![LinkRow {
             interface: "eth1".into(),
             mac: Some(NE_MAC.into()),
+            admin_up: None,
+            oper_state: None,
             parent: None,
             vlan: None,
             span: row_span("r1", "links", "b4", 0),

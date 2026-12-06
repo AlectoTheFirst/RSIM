@@ -112,6 +112,8 @@ fn link(iface: &str, parent: Option<&str>) -> LinkRow {
     LinkRow {
         interface: iface.into(),
         mac: Some("00:00:5e:00:53:01".into()),
+        admin_up: None,
+        oper_state: None,
         parent: parent.map(str::to_string),
         vlan: None,
         span: row_span("r1", "links", "b4", 0),

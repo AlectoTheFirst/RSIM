@@ -72,6 +72,8 @@ fn link(iface: &str, mac: &str) -> LinkRow {
     LinkRow {
         interface: iface.into(),
         mac: Some(mac.into()),
+        admin_up: None,
+        oper_state: None,
         parent: None,
         vlan: None,
         span: row_span("leaf1", "links", "b4", 0),

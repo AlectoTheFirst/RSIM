@@ -145,6 +145,8 @@ pub fn lower(
                     "{:?}",
                     crate::scenario::synthetic_mac(device, &i.name)
                 )),
+                admin_up: None,
+                oper_state: None,
                 parent: None,
                 vlan: None,
                 span: l.span(i.lines),

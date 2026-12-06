@@ -171,3 +171,8 @@ pub const FILTERS: FilterRules = FilterRules {
 /// `reject` and `unreachable`, which the VyOS route extract of
 /// `rsim-collect` writes there.
 pub const NULL_HOPS: &[&str] = &["blackhole", "reject", "unreachable"];
+
+/// The Linux operational states of a link that passes packets: `UP`, and
+/// `UNKNOWN`, which the kernel document `Documentation/networking/operstates.rst`
+/// says to consider for user data, because not each driver sets the state.
+pub const OPER_UP: &[&str] = &["UP", "UNKNOWN"];

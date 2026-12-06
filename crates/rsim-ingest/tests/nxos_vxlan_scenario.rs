@@ -120,6 +120,8 @@ fn collected(n: u8) -> Collected {
     let mut links = vec![LinkRow {
         interface: "Vlan10".into(),
         mac: Some(svi_mac(n)),
+        admin_up: None,
+        oper_state: None,
         parent: None,
         vlan: None,
         span: row_span(d, "links", "b4", 0),
@@ -149,6 +151,8 @@ fn collected(n: u8) -> Collected {
         links.push(LinkRow {
             interface: iface.clone(),
             mac: Some(port_mac(n, port)),
+            admin_up: None,
+            oper_state: None,
             parent: None,
             vlan: None,
             span: row_span(d, "links", "b4", u64::from(port)),

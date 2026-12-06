@@ -216,6 +216,35 @@ fn max_len(a: IpAddr) -> u8 {
 }
 
 /// The addresses of each interface: the config, then the collected rows.
+/// Disables each interface whose collected link is administratively down or
+/// in an operational state outside `OPER_UP` of `vyos/profile.rs`, and each
+/// interface over such an interface. Gives the names of the interfaces that
+/// it disables.
+pub fn disable_down_links(cfg: &mut Config, links: &[crate::collected::LinkRow]) -> Vec<String> {
+    let down: BTreeSet<&str> = links
+        .iter()
+        .filter(|l| {
+            l.admin_up == Some(false)
+                || l.oper_state
+                    .as_deref()
+                    .is_some_and(|s| !super::profile::OPER_UP.contains(&s))
+        })
+        .map(|l| l.interface.as_str())
+        .collect();
+    let mut out = Vec::new();
+    for i in &mut cfg.interfaces {
+        let under = i
+            .source_interface
+            .as_deref()
+            .is_some_and(|s| down.contains(s));
+        if !i.disabled && (down.contains(i.name.as_str()) || under) {
+            i.disabled = true;
+            out.push(i.name.clone());
+        }
+    }
+    out
+}
+
 /// A disabled interface has no addresses.
 fn addresses(cfg: &Config, col: &Collected) -> Addrs {
     let mut m: Addrs = BTreeMap::new();

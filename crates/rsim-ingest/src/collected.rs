@@ -47,6 +47,10 @@ pub struct NeighbourRow {
 pub struct LinkRow {
     pub interface: String,
     pub mac: Option<String>,
+    /// `admin_up`, `None` in a row that does not hold it.
+    pub admin_up: Option<bool>,
+    /// `oper_state`, for example `UP`, `DOWN` or `UNKNOWN`.
+    pub oper_state: Option<String>,
     pub parent: Option<String>,
     pub vlan: Option<u64>,
     pub span: SourceSpan,
@@ -207,6 +211,8 @@ fn collect(
         Some(LinkRow {
             interface: c.s("interface", i)?,
             mac: c.s("mac", i),
+            admin_up: c.b("admin_up", i),
+            oper_state: c.s("oper_state", i),
             parent: c.s("parent", i),
             vlan: c.u("vlan", i),
             span: c.span(d, LINKS.name, i),
