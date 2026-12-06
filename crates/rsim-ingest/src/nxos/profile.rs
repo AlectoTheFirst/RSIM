@@ -321,3 +321,11 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     }
     t
 }
+
+/// The member states of `show port-channel summary`, after HST
+/// `cisco_common.parse_mtu`: `P` is a member that forwards.
+pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
+    form: crate::bundles::Form::Summary,
+    bundled: "P",
+    known: &["P", "D", "H", "I", "s", "r", "M", "w"],
+};

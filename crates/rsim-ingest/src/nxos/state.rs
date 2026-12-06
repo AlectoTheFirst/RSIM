@@ -98,7 +98,7 @@ pub struct State {
     pub vpc: Option<VpcState>,
     /// The members of the section `bundle_members`, if it is in the
     /// snapshot.
-    pub bundles: Option<BTreeMap<String, crate::bundles::Member>>,
+    pub bundles: Option<Result<BTreeMap<String, crate::bundles::Member>, String>>,
     /// The VLAN state of the section `vlans`, with the allowed lists of the
     /// section `trunks`, if the section `vlans` is in the snapshot.
     pub vlan_ports: Option<VlanPorts>,
@@ -316,7 +316,7 @@ fn up(s: Option<&str>) -> Option<bool> {
 /// file name. A section that is not JSON reads as absent.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
     let mut st = State {
-        bundles: crate::iosxr::state::bundles(sections, crate::bundles::Form::Summary, names),
+        bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
         ..State::default()
     };
     let json = |n: &str| -> Option<(Value, &str)> {

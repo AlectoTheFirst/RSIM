@@ -18,6 +18,16 @@ pub enum Form {
     Bundle,
 }
 
+/// The answer form and the member states of a vendor.
+#[derive(Clone, Copy, Debug)]
+pub struct Rules {
+    pub form: Form,
+    /// The flag or the state of a member that forwards.
+    pub bundled: &'static str,
+    /// The flags or the states that the reader knows.
+    pub known: &'static [&'static str],
+}
+
 /// A member port in the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
@@ -30,19 +40,19 @@ pub struct Member {
     /// that the reader does not know.
     pub bundled: Option<bool>,
 }
-/// The member flags of a port channel summary that the reader knows.
-const SUMMARY_FLAGS: &[&str] = &["P", "D", "H", "I", "s", "r", "M", "w"];
-/// The member states of `show bundle` that the reader knows.
-const BUNDLE_STATES: &[&str] = &["Active", "Standby", "Configured", "Detached", "Negotiating"];
-
 /// The members of each port channel or bundle of the answer `text`, by the
-/// config name of the member port.
-pub fn read(text: &str, form: Form, names: &Names) -> BTreeMap<String, Member> {
+/// config name of the member port. An answer with a line that starts with
+/// `%`, or with no line of a port channel or a bundle, is an error.
+pub fn read(text: &str, rules: &Rules, names: &Names) -> Result<BTreeMap<String, Member>, String> {
+    if text.lines().any(|l| l.trim_start().starts_with('%')) {
+        return Err("the answer is an error".into());
+    }
+    let mut heads = 0;
     let mut out = BTreeMap::new();
     let mut aggregate: Option<String> = None;
     let mut up: Option<bool> = None;
     for line in text.lines() {
-        let found: Vec<(String, String)> = match form {
+        let found: Vec<(String, String)> = match rules.form {
             Form::Bundle => {
                 let t = line.trim();
                 if let Some(n) = t
@@ -52,6 +62,7 @@ pub fn read(text: &str, form: Form, names: &Names) -> BTreeMap<String, Member> {
                 {
                     aggregate = Some(format!("Bundle-Ether{n}"));
                     up = None;
+                    heads += 1;
                 } else if t.starts_with("Bundle-") {
                     aggregate = None;
                 }
@@ -78,6 +89,7 @@ pub fn read(text: &str, form: Form, names: &Names) -> BTreeMap<String, Member> {
                 if let Some((agg, flags, after)) = summary_head(line) {
                     aggregate = Some(agg.to_string());
                     up = Some(flags.contains('U'));
+                    heads += 1;
                     rest = after;
                 } else if !line.trim().is_empty() && !line.starts_with(char::is_whitespace) {
                     aggregate = None;
@@ -87,10 +99,8 @@ pub fn read(text: &str, form: Form, names: &Names) -> BTreeMap<String, Member> {
         };
         let Some(agg) = &aggregate else { continue };
         for (port, status) in found {
-            let (eligible, known) = match form {
-                Form::Bundle => (status == "Active", BUNDLE_STATES.contains(&status.as_str())),
-                Form::Summary => (status == "P", SUMMARY_FLAGS.contains(&status.as_str())),
-            };
+            let eligible = status == rules.bundled;
+            let known = rules.known.contains(&status.as_str());
             out.insert(
                 names.resolve(&port),
                 Member {
@@ -101,7 +111,10 @@ pub fn read(text: &str, form: Form, names: &Names) -> BTreeMap<String, Member> {
             );
         }
     }
-    out
+    if heads == 0 {
+        return Err("the answer has no port channel".into());
+    }
+    Ok(out)
 }
 
 /// The port channel, its flags and the rest of a line
@@ -181,11 +194,21 @@ fn xr_member_name(token: &str) -> bool {
 /// config, each member that `members` does not hold as a bundled member of
 /// that port channel, so the link join reads its neighbour records on the
 /// port itself. Gives a note for each removed member and for each member
-/// whose state the reader does not know.
+/// whose state the reader does not know. An answer that is not read keeps
+/// `channel` and gives 1 note when `channel` is not empty.
 pub fn keep_bundled(
     channel: &mut BTreeMap<String, String>,
-    members: &BTreeMap<String, Member>,
+    members: &Result<BTreeMap<String, Member>, String>,
 ) -> Vec<String> {
+    let members = match members {
+        Ok(m) => m,
+        Err(_) if channel.is_empty() => return Vec::new(),
+        Err(e) => {
+            return vec![format!(
+                "section bundle_members not read: {e}, the members of the config stay in their port channels"
+            )];
+        }
+    };
     let mut notes = Vec::new();
     channel.retain(|port, ch| match members.get(port) {
         Some(m) if !m.aggregate.eq_ignore_ascii_case(ch) => {
@@ -229,6 +252,9 @@ pub fn keep_bundled(
 mod tests {
     use super::*;
 
+    const SUMMARY: Rules = crate::nxos::profile::BUNDLE;
+    const BUNDLE: Rules = crate::iosxr::profile::BUNDLE;
+
     #[test]
     fn a_member_of_a_port_channel_summary_is_bundled_with_the_flag_p_in_a_channel_that_is_up() {
         let text = "\
@@ -239,7 +265,7 @@ Group Port-       Type     Protocol  Member Ports
                                      Eth1/3(P)
 20    Po20(SD)    Eth      LACP      Eth1/4(D)
 ";
-        let m = read(text, Form::Summary, &Names::default());
+        let m = read(text, &SUMMARY, &Names::default()).unwrap();
         let bundled: Vec<(&str, Option<bool>)> =
             m.iter().map(|(p, m)| (p.as_str(), m.bundled)).collect();
         assert_eq!(
@@ -268,7 +294,7 @@ Bundle-Ether2
   Status:                                    Down
   Gi0/0/0/3             Local            Active       0x8000, 0x0004     1000000
 ";
-        let m = read(text, Form::Bundle, &Names::default());
+        let m = read(text, &BUNDLE, &Names::default()).unwrap();
         assert_eq!(m["Gi0/0/0/0"].bundled, Some(true));
         assert_eq!(m["Gi0/0/0/1"].bundled, Some(false));
         assert_eq!(m["Gi0/0/0/2"].bundled, None);
@@ -294,8 +320,28 @@ Bundle-Ether2
             ("b".to_string(), member(Some(false))),
             ("c".to_string(), member(None)),
         ]);
-        let notes = keep_bundled(&mut channel, &members);
+        let notes = keep_bundled(&mut channel, &Ok(members));
         assert_eq!(channel.keys().collect::<Vec<_>>(), ["a", "c"]);
         assert_eq!(notes.len(), 3);
+    }
+
+    #[test]
+    fn an_error_or_an_answer_with_no_port_channel_keeps_the_config_members() {
+        let names = Names::default();
+        for (text, form) in [
+            ("% Invalid input detected at '^' marker.\n", BUNDLE),
+            ("", BUNDLE),
+            (
+                "Flags:  D - Down        P - Up in port-channel (members)\n",
+                SUMMARY,
+            ),
+        ] {
+            let mut channel = BTreeMap::from([("a".to_string(), "Po1".to_string())]);
+            let notes = keep_bundled(&mut channel, &read(text, &form, &names));
+            assert_eq!(channel.len(), 1, "{text}");
+            assert_eq!(notes.len(), 1, "{text}");
+        }
+        let mut empty = BTreeMap::new();
+        assert!(keep_bundled(&mut empty, &read("", &SUMMARY, &names)).is_empty());
     }
 }
