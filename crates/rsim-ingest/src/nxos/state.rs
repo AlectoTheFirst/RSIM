@@ -311,6 +311,30 @@ fn up(s: Option<&str>) -> Option<bool> {
     }
 }
 
+/// The bandwidth in kbit/s of each interface of the section `interfaces`,
+/// from the key `eth_bw` or `svi_bw` of `show interface`.
+pub fn interface_bandwidths(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, u64> {
+    let Some(v) = sections
+        .get("interfaces")
+        .and_then(|(b, _)| serde_json::from_slice::<Value>(b).ok())
+    else {
+        return BTreeMap::new();
+    };
+    rows(&v, "interface")
+        .iter()
+        .filter_map(|r| {
+            let name = text(r, "interface")?;
+            let bw = ["eth_bw", "svi_bw"].iter().find_map(|k| {
+                let x = r.get(*k)?;
+                x.as_u64().or_else(|| x.as_str()?.trim().parse().ok())
+            })?;
+            (bw > 0).then(|| (Names::default().resolve(name), bw))
+        })
+        .collect()
+}
+
 /// Reads the sections. `sections` maps a section name to its bytes and its
 /// file name. A section that is not JSON reads as absent.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {

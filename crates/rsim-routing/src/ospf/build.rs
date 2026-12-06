@@ -94,6 +94,9 @@ pub struct RouterInput {
     /// By VRF: the IPv4 addresses of the interfaces for the router ID rule.
     /// The rule also reads the addresses of the OSPF interfaces.
     pub addresses: BTreeMap<String, Vec<Address>>,
+    /// By interface name: the collected bandwidth in kbit/s, or `None` if
+    /// the device reports that the speed is not known.
+    pub bandwidths: BTreeMap<String, Option<u64>>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
 }
@@ -110,6 +113,7 @@ impl RouterInput {
             default_route: BTreeSet::new(),
             addresses: BTreeMap::new(),
             link_local: BTreeMap::new(),
+            bandwidths: BTreeMap::new(),
         }
     }
 }
@@ -167,16 +171,6 @@ pub fn loopback_cost(platform: Platform, version: Version, configured: Option<u3
     }
 }
 
-/// The cost of an interface with no configured cost and no known bandwidth.
-/// FRR: 10. The Cisco platforms: the cost of a 1 Gb/s interface. Not
-/// confirmed by a vendor document.
-pub fn unknown_bandwidth_cost(profile: &OspfProfile) -> u32 {
-    match profile.platform {
-        Platform::FrrTraditional | Platform::FrrDatacenter => 10,
-        _ => profile.interface_cost(1_000_000),
-    }
-}
-
 /// The metric of a redistributed route with no metric in the statement, from
 /// HST `simul/platforms.py` `ospf_redistribute_metric`. Not confirmed by a
 /// vendor document.
@@ -231,6 +225,9 @@ struct Proc<'a> {
     left_out: bool,
     /// The up interfaces.
     ifs: Vec<If<'a>>,
+    /// The area, the prefix and the detail of each passive interface whose
+    /// cost is not known.
+    unknown_stubs: Vec<(AreaId, Prefix, String)>,
 }
 
 impl Proc<'_> {
@@ -632,6 +629,25 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The area gap of the prefix of each passive interface whose cost is
+    /// not known.
+    fn unknown_stub_gaps(&mut self) {
+        for pi in 0..self.procs.len() {
+            if self.procs[pi].rid.is_none() {
+                continue;
+            }
+            for (area, prefix, detail) in self.procs[pi].unknown_stubs.clone() {
+                self.area_gap(
+                    pi,
+                    area,
+                    LsaType::Router,
+                    GapReach::Prefixes(vec![prefix]),
+                    detail,
+                );
+            }
+        }
+    }
+
     /// Adds a gap of AS-external LSAs to the AS of a process.
     fn as_gap(&mut self, pi: usize, reach: GapReach, detail: String) {
         let gap = self.stated(pi, LsaType::External, None, reach, detail);
@@ -668,6 +684,8 @@ impl<'a> Builder<'a> {
         order.sort_by(|a, b| a.name.cmp(&b.name));
         let mut ifs = Vec::new();
         let mut no_address = Vec::new();
+        let mut no_cost = Vec::new();
+        let mut unknown_stubs = Vec::new();
         for (i, f) in order.iter().copied().enumerate() {
             if !f.up {
                 continue;
@@ -687,23 +705,34 @@ impl<'a> Builder<'a> {
             if addr.is_none() && !loopback && !f.passive {
                 no_address.push(f.name.clone());
             }
-            let cost = if loopback {
+            let bandwidth = f
+                .bandwidth_kbps
+                .or_else(|| match input.bandwidths.get(&f.name) {
+                    Some(Some(b)) => Some(*b),
+                    Some(None) => profile.unknown_speed_kbps,
+                    None => None,
+                });
+            let cost = if loopback || f.loopback {
                 loopback_cost(input.platform, version, f.cost)
             } else if let Some(c) = f.cost {
                 c
-            } else if let Some(bw) = f.bandwidth_kbps {
+            } else if let Some(bw) = bandwidth {
                 profile.interface_cost(bw)
+            } else if f.passive {
+                if let Some(p) = prefix {
+                    unknown_stubs.push((
+                        f.area,
+                        p,
+                        format!(
+                            "the passive interface {} has no configured cost and no known bandwidth, and its stub link is left out",
+                            f.name
+                        ),
+                    ));
+                }
+                continue;
             } else {
-                let c = unknown_bandwidth_cost(&profile);
-                notes.push(Note::new(
-                    "ospf-cost-default",
-                    subject.clone(),
-                    format!(
-                        "interface {} has no configured cost and no known bandwidth, and its cost is {c}",
-                        f.name
-                    ),
-                ));
-                c
+                no_cost.push(f.name.clone());
+                continue;
             };
             ifs.push(If {
                 cfg: f,
@@ -748,6 +777,15 @@ impl<'a> Builder<'a> {
             Version::V2 => "IPv4 address",
             Version::V3 => "global IPv6 address",
         };
+        for name in &no_cost {
+            notes.push(Note::new(
+                "ospf-cost-unknown",
+                subject.clone(),
+                format!(
+                    "the active interface {name} has no configured cost and no known bandwidth, and each LSA of the process is left out"
+                ),
+            ));
+        }
         for name in &no_address {
             notes.push(Note::new(
                 "ospf-no-address",
@@ -763,8 +801,9 @@ impl<'a> Builder<'a> {
             cfg,
             profile,
             rid,
-            left_out: !cfg.unhandled.is_empty() || !no_address.is_empty(),
+            left_out: !cfg.unhandled.is_empty() || !no_address.is_empty() || !no_cost.is_empty(),
             ifs,
+            unknown_stubs,
         });
         self.notes.push(notes);
     }
@@ -2568,6 +2607,7 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     b.originate_intra();
     b.originate_externals();
     b.left_out_gaps();
+    b.unknown_stub_gaps();
     b.translate_nssa();
     b.originate_summaries();
     b.finish()
@@ -2599,6 +2639,7 @@ mod tests {
             cost: Some(10),
             bandwidth_kbps: None,
             network,
+            loopback: network == NetworkType::Loopback,
             passive,
             priority: 1,
             up,

@@ -1901,3 +1901,26 @@ fn an_allowed_vlan_add_line_with_no_list_before_it_keeps_each_vlan() {
         i.allowed
     );
 }
+
+#[test]
+fn the_bandwidth_of_an_interface_is_the_key_eth_bw_in_kbit() {
+    let json = r#"{"TABLE_interface": {"ROW_interface": [
+        {"interface": "Ethernet1/1", "eth_bw": 10000000},
+        {"interface": "Ethernet1/2", "eth_bw": "1000000"},
+        {"interface": "Vlan10", "svi_bw": 1000000},
+        {"interface": "Ethernet1/3"}
+    ]}}"#;
+    let sections = BTreeMap::from([(
+        "interfaces".to_string(),
+        (json.as_bytes().to_vec(), "n1/interfaces".to_string()),
+    )]);
+    let b = nxos::interface_bandwidths(&sections);
+    assert_eq!(
+        b.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("Ethernet1/1".to_string(), 10_000_000),
+            ("Ethernet1/2".to_string(), 1_000_000),
+            ("Vlan10".to_string(), 1_000_000),
+        ]
+    );
+}

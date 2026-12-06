@@ -882,3 +882,16 @@ fn an_allowed_vlan_add_line_with_no_list_before_it_keeps_each_vlan() {
         i.allowed
     );
 }
+
+#[test]
+fn the_bandwidth_of_an_interface_is_the_bw_field_in_kbit() {
+    let sections = BTreeMap::from([(
+        "interfaces".to_string(),
+        (
+            include_bytes!("fixtures/iosxe/interfaces.txt").to_vec(),
+            "r1/interfaces".to_string(),
+        ),
+    )]);
+    let b = iosxe::interface_bandwidths(&sections);
+    assert_eq!(b.get("Loopback0"), Some(&1_000_000));
+}

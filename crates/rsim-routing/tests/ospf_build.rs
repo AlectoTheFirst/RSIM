@@ -35,6 +35,7 @@ fn iface(name: &str, area: AreaId, addr: &str, network: NetworkType) -> OspfInte
         cost: Some(10),
         bandwidth_kbps: None,
         network,
+        loopback: network == NetworkType::Loopback,
         passive: false,
         priority: 1,
         up: true,
@@ -330,15 +331,79 @@ fn the_cost_is_the_configured_cost_else_the_reference_bandwidth_over_the_bandwid
     let mut b = p2p("eth1", BACKBONE, "192.0.2.5/30");
     b.cost = None;
     let mut p = process(Version::V2, Some("203.0.113.1"), vec![a, b]);
-    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p.clone()]))]);
+    let with_speed = |p: &Process| {
+        let mut r = router(Platform::Iosxe, vec![p.clone()]);
+        r.bandwidths.insert("eth1".to_string(), Some(1_000_000));
+        r
+    };
+    let built = twin(vec![("r1", with_speed(&p))]);
     let links = router_links(db(&built, "r1", Version::V2), BACKBONE, "203.0.113.1");
     assert_eq!(links[0].metric, 10);
     assert_eq!(links[1].metric, 1);
-    assert_eq!(kinds(&built, "r1"), vec!["ospf-cost-default".to_string()]);
+    assert!(kinds(&built, "r1").is_empty());
     p.reference_bandwidth_mbps = Some(1000);
-    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    let built = twin(vec![("r1", with_speed(&p))]);
     let links = router_links(db(&built, "r1", Version::V2), BACKBONE, "203.0.113.1");
     assert_eq!(links[0].metric, 100);
+}
+
+#[test]
+fn an_active_interface_with_no_cost_and_no_bandwidth_leaves_out_its_process() {
+    let mut b = p2p("eth1", BACKBONE, "192.0.2.5/30");
+    b.cost = None;
+    let p = process(
+        Version::V2,
+        Some("203.0.113.1"),
+        vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), b],
+    );
+    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    assert!(db(&built, "r1", Version::V2).is_empty_lsas());
+    assert_eq!(kinds(&built, "r1"), vec!["ospf-cost-unknown".to_string()]);
+}
+
+#[test]
+fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
+    let mut b = p2p("eth1", BACKBONE, "192.0.2.5/30");
+    b.cost = None;
+    b.passive = true;
+    let p = process(
+        Version::V2,
+        Some("203.0.113.1"),
+        vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), b],
+    );
+    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    let d = db(&built, "r1", Version::V2);
+    let links = router_links(d, BACKBONE, "203.0.113.1");
+    assert!(links.iter().all(|l| l.id != ip("192.0.2.4")), "{links:?}");
+    assert!(
+        d.own_gaps
+            .iter()
+            .any(|g| g.reach == GapReach::Prefixes(vec![pfx("192.0.2.4/30")])),
+        "{:#?}",
+        d.own_gaps
+    );
+}
+
+#[test]
+fn a_loopback_with_the_network_type_point_to_point_has_the_cost_of_a_loopback() {
+    let mut l = iface(
+        "lo0",
+        BACKBONE,
+        "203.0.113.64/27",
+        NetworkType::PointToPoint,
+    );
+    l.cost = None;
+    l.loopback = true;
+    let p = process(
+        Version::V2,
+        Some("203.0.113.1"),
+        vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), l],
+    );
+    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    assert!(kinds(&built, "r1").is_empty());
+    let links = router_links(db(&built, "r1", Version::V2), BACKBONE, "203.0.113.1");
+    let stub = links.iter().find(|l| l.id == ip("203.0.113.64")).unwrap();
+    assert_eq!(stub.metric, 1);
 }
 
 #[test]

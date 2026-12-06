@@ -81,6 +81,9 @@ pub struct OspfInterface {
     /// The network type of the config, else the default of the interface
     /// kind.
     pub network: NetworkType,
+    /// True for a loopback interface by its kind, also with another network
+    /// type.
+    pub loopback: bool,
     pub passive: bool,
     /// The priority of the interface for the election of the designated
     /// router, 1 if the config states none.

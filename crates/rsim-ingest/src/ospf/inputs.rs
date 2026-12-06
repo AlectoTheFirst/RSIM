@@ -45,8 +45,10 @@ pub fn router_input(
     ifaces: &[Iface],
     statics: &[(String, Prefix, Option<IpAddr>)],
     defaults: BTreeSet<(String, Version)>,
+    bandwidths: BTreeMap<String, Option<u64>>,
 ) -> RouterInput {
     let mut input = RouterInput::new(config, platform);
+    input.bandwidths = bandwidths;
     for i in ifaces {
         for (a, l) in &i.addresses {
             let max = if a.is_ipv4() { 32 } else { 128 };

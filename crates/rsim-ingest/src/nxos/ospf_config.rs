@@ -702,6 +702,7 @@ fn interface(
     let passive = l.passive.unwrap_or(p.passive_default);
     p.interfaces.push(OspfInterface {
         name: name.to_string(),
+        loopback: crate::ospf::inputs::loopback_name(name),
         area,
         address: addr,
         secondaries: secs,

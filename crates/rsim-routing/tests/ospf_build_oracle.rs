@@ -196,6 +196,7 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
                     } else {
                         NetworkType::PointToPoint
                     },
+                    loopback: false,
                     passive: p.passive,
                     priority: p.priority,
                     up: p.up,
@@ -212,6 +213,7 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
                 cost: Some(cost),
                 bandwidth_kbps: None,
                 network: NetworkType::Loopback,
+                loopback: true,
                 passive: false,
                 priority: 1,
                 up: true,

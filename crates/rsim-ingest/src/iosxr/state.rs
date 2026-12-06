@@ -323,6 +323,35 @@ pub fn rib_defaults(
     }
 }
 
+/// The bandwidth in kbit/s of each interface of the section `interfaces`,
+/// from the field `BW` of `show interfaces`.
+pub fn interface_bandwidths(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, u64> {
+    match section(sections, "interfaces", |p| Ok(bandwidths_of(p))) {
+        Some(Ok(b)) => b,
+        _ => BTreeMap::new(),
+    }
+}
+
+/// The bandwidth of each record of a parsed `show interfaces` section.
+pub(crate) fn bandwidths_of(p: &Parsed) -> BTreeMap<String, u64> {
+    let names = Names::default();
+    p.records()
+        .filter_map(|(r, _)| {
+            let bw = kbit(p.text(r, "BANDWIDTH"))?;
+            Some((names.resolve(p.text(r, "INTERFACE")), bw))
+        })
+        .collect()
+}
+
+/// A bandwidth text such as `1000000 Kbit` in kbit/s.
+fn kbit(s: &str) -> Option<u64> {
+    let (n, unit) = s.trim().split_once(char::is_whitespace)?;
+    let n: u64 = n.parse().ok()?;
+    (unit.trim() == "Kbit" && n > 0).then_some(n)
+}
+
 /// The VRFs and OSPF versions of `r` with a default route whose route code
 /// is not `O`.
 pub(crate) fn defaults_of(r: &Rib) -> BTreeSet<(String, rsim_routing::ospf::Version)> {

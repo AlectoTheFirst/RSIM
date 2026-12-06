@@ -1063,8 +1063,8 @@ fn the_ospf_defaults_of_each_platform() {
     assert_eq!(of(Platform::Iosxe), (100, true));
     assert_eq!(of(Platform::Nxos), (40_000, false));
     assert_eq!(of(Platform::Iosxr), (100, false));
-    assert_eq!(of(Platform::FrrTraditional), (100, false));
-    assert_eq!(of(Platform::FrrDatacenter), (100, false));
+    assert_eq!(of(Platform::FrrTraditional), (100_000, false));
+    assert_eq!(of(Platform::FrrDatacenter), (100_000, false));
 }
 
 #[test]
@@ -1074,7 +1074,9 @@ fn the_interface_cost_from_the_bandwidth() {
     assert_eq!(cost(Platform::Iosxe, 1_000_000), 1);
     assert_eq!(cost(Platform::Nxos, 10_000_000), 4);
     assert_eq!(cost(Platform::Iosxe, 60_000), 1);
-    assert_eq!(cost(Platform::FrrTraditional, 60_000), 2);
+    assert_eq!(cost(Platform::FrrTraditional, 60_000), 1667);
+    assert_eq!(cost(Platform::FrrTraditional, 1_000_000), 100);
+    assert_eq!(cost(Platform::FrrTraditional, 10_000_000), 10);
     assert_eq!(cost(Platform::Iosxe, 1), 65_535);
 }
 

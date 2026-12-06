@@ -203,6 +203,52 @@ fn a_host_prefix_of_a_loopback_is_redistributed_as_a_connected_route() {
     );
 }
 
+#[test]
+fn the_ospf_cost_of_an_interface_with_no_cost_line_comes_from_the_collected_bandwidth() {
+    let no_cost = |c: String| {
+        c.replace(
+            "   cost 10\n   network point-to-point",
+            "   network point-to-point",
+        )
+    };
+    let unknown = |e: &Estate| {
+        e.guard["x1"]
+            .iter()
+            .find(|r| r.prefix.to_string() == "192.0.2.2/32")
+            .and_then(|r| r.computed.as_ref())
+            .map(|v| v.unknown.is_some())
+    };
+    let e = assemble(inputs_x2(no_cost, |r| r));
+    assert_eq!(unknown(&e), Some(true));
+    let mut inputs = inputs_x2(no_cost, |r| r);
+    for i in &mut inputs {
+        if let Input::Iosxr { name, sections, .. } = i
+            && name == "x2"
+        {
+            sections.insert(
+                "interfaces".to_string(),
+                (
+                    concat!(
+                        "Tue Nov 17 10:00:01.000 UTC\n",
+                        "TenGigE0/0/0/0 is up, line protocol is up\n",
+                        "  Interface state transitions: 1\n",
+                        "  Hardware is TenGigE, address is 0000.5e00.5302\n",
+                        "  Internet address is 198.51.100.6/30\n",
+                        "  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)\n",
+                        "  Encapsulation ARPA,\n",
+                        "  Full-duplex, 10000Mb/s\n",
+                    )
+                    .as_bytes()
+                    .to_vec(),
+                    "x2/interfaces".to_string(),
+                ),
+            );
+        }
+    }
+    let e = assemble(inputs);
+    assert_eq!(unknown(&e), Some(false));
+}
+
 /// The BGP routes of the twin with their devices.
 const BGP_ROUTES: &[(&str, &str)] = &[
     ("n1", "192.0.2.64/27"),

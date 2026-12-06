@@ -366,6 +366,19 @@ pub fn rib_defaults(
     }
 }
 
+/// The bandwidth in kbit/s of each interface of the section `interfaces`,
+/// from the field `BW` of `show interfaces`.
+pub fn interface_bandwidths(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeMap<String, u64> {
+    match section(sections, "interfaces", |p, _| {
+        Ok(crate::iosxr::state::bandwidths_of(p))
+    }) {
+        Some(Ok(b)) => b,
+        _ => BTreeMap::new(),
+    }
+}
+
 pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<String> {
     match routes(sections, &Names::default()) {
         Some(Ok(r)) => crate::iosxr::state::vrfs_of(&r),

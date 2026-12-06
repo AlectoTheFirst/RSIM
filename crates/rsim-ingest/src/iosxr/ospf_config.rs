@@ -801,6 +801,7 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
                 let down = i.map_or(!UP_WITHOUT_SHUTDOWN, |i| i.shutdown);
                 interfaces.push(OspfInterface {
                     name: oi.name.clone(),
+                    loopback: crate::ospf::inputs::loopback_name(&oi.name),
                     area: a.id,
                     address,
                     secondaries: secs,

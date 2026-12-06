@@ -753,6 +753,7 @@ fn run(
             };
             b.process.interfaces.push(OspfInterface {
                 name: i.name.clone(),
+                loopback: crate::ospf::inputs::loopback_name(&i.name),
                 area,
                 address,
                 secondaries: secs,
