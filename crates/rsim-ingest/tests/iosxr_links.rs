@@ -746,9 +746,10 @@ GigabitEthernet0/0/0/2 is up",
 
 /// pe1 with `stanza` added before `Loopback0`.
 fn pe1_with(stanza: &str) -> Input {
-    let config = String::from_utf8_lossy(CONFIG).replace(
-        "interface Loopback0\n",
-        &format!("{stanza}interface Loopback0\n"),
+    let config = String::from_utf8_lossy(CONFIG).replacen(
+        "\ninterface Loopback0\n",
+        &format!("\n{stanza}interface Loopback0\n"),
+        1,
     );
     Input::Iosxr {
         name: "pe1".into(),
