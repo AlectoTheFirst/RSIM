@@ -263,6 +263,15 @@ impl Lab {
     pub fn run(&self) -> rsim_routing::bgp::BgpResult {
         rsim_routing::bgp::compute(&self.input, &self.igp).unwrap()
     }
+
+    /// [`Lab::run`] with an event of each round of the forward pass.
+    pub fn run_with_rounds(&self) -> rsim_routing::bgp::BgpResult {
+        let options = rsim_routing::bgp::ComputeOptions {
+            round_events: true,
+            ..Default::default()
+        };
+        rsim_routing::bgp::compute_with(&self.input, &self.igp, &options, None).unwrap()
+    }
 }
 
 /// The best path of `prefix` at `device`, `None` for no route.

@@ -527,6 +527,8 @@ pub(crate) struct Net<'a> {
     pub leaks: Vec<LeakLink>,
     /// Indices into `leaks` where `leak.to == i`, per process `i`.
     pub leaks_in: Vec<Vec<usize>>,
+    /// Indices into `leaks` where `leak.from == i`, per process `i`.
+    pub leaks_out: Vec<Vec<usize>>,
     /// The installed route of each process and prefix.
     pub igp_routes: BTreeMap<(usize, rsim_core::Prefix), &'a IgpRoute>,
     /// Prefixes of `igp_routes` per process `i`.
@@ -864,6 +866,7 @@ impl<'a> Net<'a> {
             has_seed,
             leaks,
             leaks_in,
+            leaks_out,
             igp_routes,
             igp_prefixes,
             igp_by_prefix,
@@ -965,7 +968,74 @@ impl<'a> Net<'a> {
         out
     }
 
-    /// Process indices that hold `key`, in ascending order.
+    /// The processes that a path of one of `keys` reaches, by process
+    /// index: each process with a `network` or an `aggregate` statement, a
+    /// redistributed route or a seed of a key, and each process that a
+    /// session or a leak reaches from such a process.
+    pub fn reached(&self, keys: &BTreeSet<RouteKey>) -> Vec<bool> {
+        let mut seen = vec![false; self.procs.len()];
+        let mut queue: Vec<usize> = Vec::new();
+        let mut origin = |i: usize, queue: &mut Vec<usize>| {
+            if !seen[i] {
+                seen[i] = true;
+                queue.push(i);
+            }
+        };
+        for k in keys {
+            if let Some(ns) = self.networks_by_prefix.get(&k.prefix) {
+                for &(pi, ni) in ns {
+                    if self.procs[pi].networks[ni].key == *k {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+            if self.aggregate_prefixes.contains(&k.prefix) {
+                for (pi, p) in self.procs.iter().enumerate() {
+                    if p.aggregates.iter().any(|a| a.key == *k) {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+            if k.family != Family::EvpnIpPrefix
+                && let Some(ps) = self.igp_by_prefix.get(&k.prefix)
+            {
+                for &pi in ps {
+                    if !self.procs[pi].redistributions.is_empty() {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+            if let Some(sis) = self.seeds_by_prefix.get(&k.prefix) {
+                for &si in sis {
+                    let sd = self.seeds[si];
+                    if sd.key != *k {
+                        continue;
+                    }
+                    if let Ok(pi) = self.procs.binary_search_by(|p| {
+                        (p.device.as_str(), p.vrf.as_str())
+                            .cmp(&(sd.device.as_str(), sd.vrf.as_str()))
+                    }) {
+                        origin(pi, &mut queue);
+                    }
+                }
+            }
+        }
+        while let Some(i) = queue.pop() {
+            let to = self.links_out[i]
+                .iter()
+                .map(|&l| self.links[l].to)
+                .chain(self.leaks_out[i].iter().map(|&li| self.leaks[li].to));
+            for j in to {
+                if !seen[j] {
+                    seen[j] = true;
+                    queue.push(j);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Process indices that can hold `key`, in ascending order.
     pub fn holders(&self, key: &RouteKey) -> Vec<usize> {
         if key.family != Family::EvpnIpPrefix {
             return self.unicast_procs.clone();
@@ -1078,10 +1148,13 @@ pub(crate) struct Group<'n, 'a> {
 
 impl<'n, 'a> Group<'n, 'a> {
     pub fn new(net: &'n Net<'a>, keys: &BTreeSet<RouteKey>) -> Group<'n, 'a> {
+        let reached = net.reached(keys);
         let mut vars = Vec::new();
         for &k in keys {
             for i in net.holders(&k) {
-                vars.push((i, k));
+                if reached[i] {
+                    vars.push((i, k));
+                }
             }
         }
         let index: BTreeMap<(usize, RouteKey), usize> =
@@ -1665,6 +1738,11 @@ mod tests {
                 IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
                 Neighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), Asn(65100)),
             );
+            p.networks.push(crate::bgp::process::Network {
+                key: RouteKey::unicast("198.51.100.0/24".parse().unwrap()),
+                policy: None,
+                spans: Vec::new(),
+            });
             p
         };
         let r2_default = BgpProcess::new(
