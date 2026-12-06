@@ -641,6 +641,37 @@ fn an_added_tunnel_end_whose_filter_drops_bgp_has_no_evpn_route() {
     );
 }
 
+#[test]
+fn an_added_tunnel_end_that_only_waits_for_a_connection_that_its_filter_drops_is_a_gap() {
+    let filtered = |text: String| {
+        text.replace(
+            "interface Ethernet1/49\n  no switchport\n",
+            "ip access-list NO-BGP-IN\n  10 deny tcp any any eq 179\n  20 permit ip any any\ninterface Ethernet1/49\n  no switchport\n  ip access-group NO-BGP-IN in\n",
+        )
+    };
+    // leaf2 opens the connection, and its filter lets the reply through.
+    let branches = from_added_leaf2(added_leaf2_scenario(filtered(added_leaf2_config())));
+    assert!(
+        branches
+            .iter()
+            .any(|(_, steps)| has(steps, "via 192.0.2.1 on nve1")),
+        "{branches:#?}"
+    );
+    // leaf2 waits for leaf1 to open the connection, and its filter drops
+    // the packets of that connection.
+    let passive = filtered(added_leaf2_config()).replace(
+        "    update-source loopback1\n",
+        "    update-source loopback1\n    transport connection-mode passive\n",
+    );
+    let e = added_leaf2_scenario(passive);
+    let notes = e.notes.get("leaf2").cloned().unwrap_or_default();
+    assert!(
+        notes.iter().any(|n| n
+            == "bgp gap: neighbor 192.0.2.1: session filters not decided: the end that opens the connection is not read on leaf2"),
+        "{notes:#?}"
+    );
+}
+
 /// The lowering of leaf2 of [`added_leaf2_config`] in a scenario, with the BGP
 /// routes `bgp` of VRF RED.
 fn lowered_added_leaf2(bgp: VrfBgp) -> Twin {
