@@ -1500,7 +1500,8 @@ pub fn build(
     }
     // The install of each IGP view with an unknown candidate of each BGP
     // prefix of its VRF: the keys of its component, its collected BGP
-    // prefixes and the default routes.
+    // prefixes, the BGP prefixes that the round before installs in the VRF,
+    // and the default routes.
     for ((d, v), t) in igp.iter_mut() {
         let mut set: BTreeSet<Prefix> = comps
             .of(d, v)
@@ -1509,6 +1510,9 @@ pub fn build(
             .unwrap_or_default();
         if let Some(x) = devices.get(d) {
             set.extend(x.collected.iter().filter(|c| &c.vrf == v).map(|c| c.prefix));
+        }
+        if let Some(held) = before.get(&(d.clone(), v.clone())) {
+            set.extend(held.routes.keys().chain(&held.unknown).copied());
         }
         set.insert(Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));

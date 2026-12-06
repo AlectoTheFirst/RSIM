@@ -419,6 +419,35 @@ fn the_import_policy_of_x1_selects_the_path_of_n1_by_the_local_preference() {
 }
 
 #[test]
+fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_view() {
+    // n1 redistributes its connected 203.0.113.0/30 to x1 over eBGP. x1 has
+    // a floating static route of it and no collected BGP route of it.
+    let n1 = fixture("n1-config.txt")
+        .replace(
+            "    network 203.0.113.128/26\n",
+            "    network 203.0.113.128/26\n    redistribute direct route-map ALL\n",
+        )
+        .replace(
+            "route-map FROM-ISP permit 10\n",
+            "route-map ALL permit 10\nroute-map FROM-ISP permit 10\n",
+        );
+    let x1 = format!(
+        "{}router static\n address-family ipv4 unicast\n  203.0.113.0/30 198.51.100.1 250\n !\n!\n",
+        fixture("x1-config.txt")
+    );
+    let e = assemble(inputs_with(&n1, &x1));
+    let b = e.bgp_routing.as_ref().unwrap();
+    let resolve = |d: &str| {
+        format!(
+            "{:?}",
+            b.igp[&(d.to_string(), "default".to_string())].resolve(ip("203.0.113.2"))
+        )
+    };
+    assert!(resolve("x1").contains("Unknown"), "{}", resolve("x1"));
+    assert!(resolve("n1").contains("Resolved"), "{}", resolve("n1"));
+}
+
+#[test]
 fn a_redistribution_that_is_not_lowered_on_n1_makes_each_bgp_route_of_its_component_not_computed() {
     let n1 = fixture("n1-config.txt").replace(
         "    network 203.0.113.128/26\n",
