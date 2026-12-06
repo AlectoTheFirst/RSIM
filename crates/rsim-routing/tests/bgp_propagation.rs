@@ -502,6 +502,37 @@ fn a_selection_holds_its_best_path_once_and_2_prefixes_share_the_attributes() {
 }
 
 #[test]
+fn a_process_that_no_path_reaches_holds_no_variable_and_a_round_gives_no_event() {
+    let mut lab = Lab::default();
+    for (d, asn) in [("r0", 65000), ("r1", 65001), ("r8", 65008), ("r9", 65009)] {
+        lab.router(
+            d,
+            Platform::Iosxe,
+            asn,
+            &format!("10.255.0.{}", asn - 65000),
+        );
+    }
+    lab.peer("r0", "10.0.1.0", "r1", "10.0.1.1");
+    lab.peer("r8", "10.0.8.8", "r9", "10.0.8.9");
+    lab.originate("r0", P);
+    let r = lab.run();
+    let variables: usize = r.groups[0].parts.iter().map(|p| p.variables).sum();
+    assert_eq!(variables, 2);
+    assert_eq!(as_path_of(&r, "r1", P), Some(vec![65000]));
+    assert!(state(&r, "r9", P).is_none());
+    assert!(!r.events.iter().any(|e| matches!(e, Event::Round { .. })));
+    let rounds = lab.run_with_rounds();
+    assert!(
+        rounds
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Round { .. }))
+    );
+    assert_eq!(rounds.routes, r.routes);
+    assert_eq!(rounds.groups, r.groups);
+}
+
+#[test]
 fn a_dual_homed_ebgp_prefix_under_maximum_paths_converges_with_2_paths() {
     let lab = dual_homed(Some(2));
     let r = lab.run();
@@ -960,7 +991,7 @@ fn each_round_of_a_chain_records_the_routes_that_it_changes() {
     lab.peer("r0", "10.0.1.0", "r1", "10.0.1.1");
     lab.peer("r1", "10.1.2.1", "r2", "10.1.2.2");
     lab.originate("r0", P);
-    let r = lab.run();
+    let r = lab.run_with_rounds();
     let rounds: Vec<Vec<String>> = r
         .events
         .iter()

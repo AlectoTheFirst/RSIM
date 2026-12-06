@@ -457,11 +457,7 @@ fn run_case(label: &str, sites: u16, tenants: u8, with_default: bool) {
     let t = Instant::now();
     let r = compute(&input, &view).expect("the input is valid");
     let secs = t.elapsed().as_secs_f64();
-    let rounds = r
-        .events
-        .iter()
-        .filter(|e| matches!(e, Event::Round { .. }))
-        .count();
+    let rounds: usize = r.groups.iter().map(|g| g.rounds).sum();
     let searches = r
         .events
         .iter()

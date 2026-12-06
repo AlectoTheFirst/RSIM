@@ -441,6 +441,13 @@ pub struct RouteEdit {
     pub span: SourceSpan,
 }
 
+/// The settings of the BGP calculation of an estate: the rounds of the
+/// forward pass give the notes of the groups at each device.
+const ROUND_EVENTS: rsim_routing::bgp::ComputeOptions = rsim_routing::bgp::ComputeOptions {
+    limit: rsim_routing::bgp::converge::SEARCH_STEP_LIMIT,
+    round_events: true,
+};
+
 /// What one BGP calculation reads, with its result.
 #[derive(Clone, Debug)]
 pub struct Read {
@@ -1943,16 +1950,22 @@ pub fn build(
                 let res = comp.result.as_deref()?.as_ref().ok()?;
                 Some((br, res))
             }) {
-                Some((br, base_res)) => rsim_routing::bgp::compute_on(
+                Some((br, base_res)) => rsim_routing::bgp::compute_with(
                     &input,
                     &Igp { tables: &igp },
-                    &rsim_routing::bgp::BaseBgp {
+                    &ROUND_EVENTS,
+                    Some(&rsim_routing::bgp::BaseBgp {
                         input: &br.input,
                         igp: &Igp { tables: &br.igp },
                         result: base_res,
-                    },
+                    }),
                 ),
-                None => rsim_routing::bgp::compute(&input, &Igp { tables: &igp }),
+                None => rsim_routing::bgp::compute_with(
+                    &input,
+                    &Igp { tables: &igp },
+                    &ROUND_EVENTS,
+                    None,
+                ),
             };
             Arc::new(r.map_err(|e| e.to_string()))
         }),

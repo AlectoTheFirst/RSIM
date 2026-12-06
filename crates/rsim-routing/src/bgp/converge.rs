@@ -584,19 +584,56 @@ fn has_local_source(g: &Group<'_, '_>, v: usize) -> bool {
     g.network[v].is_some() || !g.redistributed[v].is_empty() || !g.seeds[v].is_empty()
 }
 
+/// One synchronous round of the forward pass on `state` in place. The
+/// variables of `dirty` take their selection from the state before the
+/// round, and `dirty` becomes the readers of the variables that change.
+/// `pos` gives the position of a variable in `state`. Gives the variables
+/// that change, in the order of `dirty`.
+fn round_in_place(
+    g: &Group<'_, '_>,
+    readers: &[Vec<usize>],
+    pos: &dyn Fn(usize) -> usize,
+    state: &mut [BestPath],
+    dirty: &mut Vec<usize>,
+) -> Vec<usize> {
+    let mut picks = Vec::new();
+    {
+        let get = |w: usize| Some(state[pos(w)].clone());
+        for &v in dirty.iter() {
+            let cands = g.candidates(v, &get).expect("a full state");
+            let pick = g.choose(v, &cands).pick();
+            if pick != state[pos(v)] {
+                picks.push((v, pick));
+            }
+        }
+    }
+    let mut next = BTreeSet::new();
+    let mut changed = Vec::with_capacity(picks.len());
+    for (v, pick) in picks {
+        state[pos(v)] = pick;
+        changed.push(v);
+        next.extend(readers[v].iter().copied());
+    }
+    *dirty = next.into_iter().collect();
+    changed
+}
+
+/// The forward pass of each component of `parts`. With `round_events`, each
+/// round gives an [`Event::Round`].
 fn forward(
     g: &Group<'_, '_>,
     gi: usize,
     parts: &[Vec<usize>],
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
+    round_events: bool,
 ) -> (Vec<PartCycle>, usize, Vec<Option<Vec<BestPath>>>) {
     let n = g.vars.len();
     if parts.is_empty() {
         return (Vec::new(), 0, Vec::new());
     }
     if parts.len() == 1 {
-        let (cycle, rounds, fp) = forward_full(g, gi, readers, events);
+        let (cycle, rounds, fp) = forward_full(g, gi, readers, events, round_events);
         return (vec![cycle], rounds, vec![fp]);
     }
     let mut max_rounds = 0usize;
@@ -609,24 +646,7 @@ fn forward(
         for (idx, &v) in part.iter().enumerate() {
             pos_of[v] = idx;
         }
-        let step_part =
-            |s: &[BestPath], dirty: &[usize]| -> (Vec<BestPath>, Vec<usize>, Vec<usize>) {
-                let get = |w: usize| Some(s[pos_of[w]].clone());
-                let mut next = s.to_vec();
-                let mut changed = Vec::new();
-                let mut next_dirty = BTreeSet::new();
-                for &v in dirty {
-                    let idx = pos_of[v];
-                    let cands = g.candidates(v, &get).expect("component is closed");
-                    let pick = g.choose(v, &cands).pick();
-                    if pick != next[idx] {
-                        next[idx] = pick;
-                        changed.push(v);
-                        next_dirty.extend(readers[v].iter().copied());
-                    }
-                }
-                (next, changed, next_dirty.into_iter().collect())
-            };
+        let pos = |v: usize| pos_of[v];
         let step_part_full = |s: &[BestPath]| -> Vec<BestPath> {
             let get = |w: usize| Some(s[pos_of[w]].clone());
             part.iter()
@@ -637,35 +657,35 @@ fn forward(
                 .collect()
         };
         let x0 = vec![BestPath::None; m];
-        let init_dirty: Vec<usize> = part
+        let mut dirty: Vec<usize> = part
             .iter()
             .copied()
             .filter(|&v| has_local_source(g, v))
             .collect();
         let mut rounds = 0usize;
-        let mut step = |s: &[BestPath], dirty: &[usize]| {
-            let (next, changed, next_dirty) = step_part(s, dirty);
+        let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
+            let changed = round_in_place(g, readers, &pos, state, dirty);
             rounds += 1;
-            let entry = round_changed.entry(rounds).or_default();
-            for &v in &changed {
-                entry.insert(route_at(g, v));
+            if round_events {
+                let entry = round_changed.entry(rounds).or_default();
+                for &v in &changed {
+                    entry.insert(route_at(g, v));
+                }
             }
-            (next, changed.is_empty(), next_dirty)
+            changed.is_empty()
         };
         let mut power = 1usize;
         let mut lam = 1usize;
         let mut tortoise = x0.clone();
-        let (mut hare, mut same, mut dirty) = step(&x0, &init_dirty);
+        let mut hare = x0.clone();
+        let mut same = step(&mut hare, &mut dirty);
         while !same && tortoise != hare {
             if power == lam {
-                tortoise = hare.clone();
+                tortoise.clone_from(&hare);
                 power *= 2;
                 lam = 0;
             }
-            let (next_hare, is_same, next_dirty) = step(&hare, &dirty);
-            hare = next_hare;
-            same = is_same;
-            dirty = next_dirty;
+            same = step(&mut hare, &mut dirty);
             lam += 1;
         }
         if same {
@@ -708,53 +728,44 @@ fn forward(
     (cycles, max_rounds, fixed_states)
 }
 
+/// The forward pass of a group of 1 component, on 1 state in place.
 fn forward_full(
     g: &Group<'_, '_>,
     gi: usize,
     readers: &[Vec<usize>],
     events: &mut Vec<Event>,
+    round_events: bool,
 ) -> (PartCycle, usize, Option<Vec<BestPath>>) {
     let n = g.vars.len();
     let x0 = vec![BestPath::None; n];
-    let init_dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
+    let mut dirty: Vec<usize> = (0..n).filter(|&v| has_local_source(g, v)).collect();
     let mut rounds = 0;
-    let mut step = |s: &[BestPath], dirty: &[usize], events: &mut Vec<Event>| {
-        let get = |w: usize| Some(s[w].clone());
-        let mut next = s.to_vec();
-        let mut changed = Vec::new();
-        let mut next_dirty = BTreeSet::new();
-        for &v in dirty {
-            let cands = g.candidates(v, &get).expect("a full state");
-            let pick = g.choose(v, &cands).pick();
-            if pick != next[v] {
-                next[v] = pick;
-                changed.push(v);
-                next_dirty.extend(readers[v].iter().copied());
-            }
-        }
+    let pos = |v: usize| v;
+    let mut step = |state: &mut [BestPath], dirty: &mut Vec<usize>| {
+        let changed = round_in_place(g, readers, &pos, state, dirty);
         rounds += 1;
         let same = changed.is_empty();
-        events.push(Event::Round {
-            group: gi,
-            round: rounds,
-            changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
-        });
-        (next, same, next_dirty.into_iter().collect::<Vec<usize>>())
+        if round_events {
+            events.push(Event::Round {
+                group: gi,
+                round: rounds,
+                changed: changed.into_iter().map(|v| route_at(g, v)).collect(),
+            });
+        }
+        same
     };
     let mut power = 1usize;
     let mut lam = 1usize;
     let mut tortoise = x0.clone();
-    let (mut hare, mut same, mut dirty) = step(&x0, &init_dirty, events);
+    let mut hare = x0.clone();
+    let mut same = step(&mut hare, &mut dirty);
     while !same && tortoise != hare {
         if power == lam {
-            tortoise = hare.clone();
+            tortoise.clone_from(&hare);
             power *= 2;
             lam = 0;
         }
-        let (next_hare, is_same, next_dirty) = step(&hare, &dirty, events);
-        hare = next_hare;
-        same = is_same;
-        dirty = next_dirty;
+        same = step(&mut hare, &mut dirty);
         lam += 1;
     }
     if same || lam == 1 {
@@ -2288,14 +2299,16 @@ fn run_group(
     net: &Net<'_>,
     gi: usize,
     keys: &BTreeSet<RouteKey>,
-    limit: usize,
+    options: &ComputeOptions,
     events: &mut Vec<Event>,
 ) -> (GroupResult, BTreeMap<RouteAt, RouteState>) {
+    let limit = options.limit;
     let g = Group::new(net, keys);
     let n = g.vars.len();
     let parts = components(&g, &vec![None; n]);
     let readers = readers_graph(&g);
-    let (cycles, rounds, fixed_states) = forward(&g, gi, &parts, &readers, events);
+    let (cycles, rounds, fixed_states) =
+        forward(&g, gi, &parts, &readers, events, options.round_events);
     let dom = domains(&g, &readers);
     let possible_path = |v: usize| dom[v].iter().any(|b| *b != BestPath::None);
     // The uniqueness check runs on each component of the variables where it
@@ -2643,10 +2656,39 @@ pub struct BaseBgp<'a> {
     pub result: &'a BgpResult,
 }
 
+/// The settings of a BGP calculation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeOptions {
+    /// The steps of the search of one component.
+    pub limit: usize,
+    /// True to list each round of the forward pass as an [`Event::Round`].
+    pub round_events: bool,
+}
+
+impl Default for ComputeOptions {
+    fn default() -> ComputeOptions {
+        ComputeOptions {
+            limit: SEARCH_STEP_LIMIT,
+            round_events: false,
+        }
+    }
+}
+
 /// The BGP calculation: the selection of each route at each process, with
 /// the convergence result of each prefix group.
 pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputError> {
-    compute_with_limit(input, igp, SEARCH_STEP_LIMIT)
+    compute_with(input, igp, &ComputeOptions::default(), None)
+}
+
+/// [`compute`] with `options`, and with the groups of `base` as
+/// [`compute_on`] takes them.
+pub fn compute_with(
+    input: &BgpInput,
+    igp: &dyn IgpView,
+    options: &ComputeOptions,
+    base: Option<&BaseBgp<'_>>,
+) -> Result<BgpResult, InputError> {
+    compute_classes(input, igp, options, base, true)
 }
 
 /// [`compute`] reusing each prefix group whose participating processes,
@@ -2658,7 +2700,7 @@ pub fn compute_on(
     igp: &dyn IgpView,
     base: &BaseBgp<'_>,
 ) -> Result<BgpResult, InputError> {
-    compute_with_limit_on(input, igp, SEARCH_STEP_LIMIT, Some(base))
+    compute_with(input, igp, &ComputeOptions::default(), Some(base))
 }
 
 /// Collects all prefix lists and inline prefix sets across all processes in
@@ -3126,11 +3168,22 @@ pub fn compute_with_limit(
     igp: &dyn IgpView,
     limit: usize,
 ) -> Result<BgpResult, InputError> {
-    compute_with_limit_on(input, igp, limit, None)
+    let options = ComputeOptions {
+        limit,
+        ..ComputeOptions::default()
+    };
+    compute_with(input, igp, &options, None)
+}
+
+/// The routes of one group: its own table, or the rows of the group `rep`
+/// with the key map `keys`.
+enum Rows {
+    Own(Table),
+    Of { rep: usize, keys: Vec<(u32, u32)> },
 }
 
 /// The result of one group: the group result, its routes and its events.
-type Slot = (GroupResult, Table, Vec<Event>);
+type Slot = (GroupResult, Rows, Vec<Event>);
 
 /// The rows of `t` with the key indices of its group.
 fn own_rows(t: &Table) -> Vec<(RouteAt, RouteState)> {
@@ -3213,16 +3266,43 @@ fn reused(net: &Net<'_>, groups_keys: &[BTreeSet<RouteKey>], b: &BaseBgp<'_>) ->
             .get(&bgi)
             .map(|e| e.iter().map(|&e| e.clone()).collect())
             .unwrap_or_default();
-        slots[gi] = Some((map.group(res, |k| k), table, map.events(&evs, gi)));
+        slots[gi] = Some((
+            map.group(res, |k| k),
+            Rows::Own(table),
+            map.events(&evs, gi),
+        ));
     }
     slots
 }
 
-fn compute_with_limit_on(
+/// True if the groups of a class can take the result `res` and the rows
+/// `rows` of the group of its first prefix `prefix`: the result is known,
+/// no route of it is unknown with the reason "convergence not determined",
+/// and no text of the result holds the prefix.
+fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
+    let Rows::Own(t) = rows else {
+        return false;
+    };
+    let text = prefix.to_string();
+    !matches!(res.convergence, Convergence::Unknown { .. })
+        && res.parts.iter().all(|p| p.observed.is_empty())
+        && !format!("{:?}", res.convergence).contains(&text)
+        && t.rows.iter().all(|(_, s)| match s {
+            RouteState::Selected(_) => true,
+            RouteState::Unknown(u) => {
+                !matches!(u.reason, Reason::ConvergenceNotDetermined)
+                    && !u.details.iter().any(|d| d.contains(&text))
+            }
+        })
+}
+
+/// [`compute_with`]. With `classes` false, each group runs alone.
+fn compute_classes(
     input: &BgpInput,
     igp: &dyn IgpView,
-    limit: usize,
+    options: &ComputeOptions,
     base: Option<&BaseBgp<'_>>,
+    classes: bool,
 ) -> Result<BgpResult, InputError> {
     let net = Net::new(input, igp)?;
     let groups_keys = key_groups(&net);
@@ -3240,7 +3320,7 @@ fn compute_with_limit_on(
         if slots[gi].is_some() {
             continue;
         }
-        match pec_signature(&net, keys, &matchers) {
+        match pec_signature(&net, keys, &matchers).filter(|_| classes) {
             Some((prefix, sig)) => {
                 pec_map.entry(sig).or_default().push((gi, prefix));
             }
@@ -3255,19 +3335,14 @@ fn compute_with_limit_on(
 
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
-        let (r, rs) = run_group(&net, gi, &groups_keys[gi], limit, &mut ev);
-        (r, Table::own(rs.into_iter().collect()), ev)
+        let (r, rs) = run_group(&net, gi, &groups_keys[gi], options, &mut ev);
+        (r, Rows::Own(Table::own(rs.into_iter().collect())), ev)
     };
     let solve_unit = |unit: &[(usize, Option<Prefix>)]| -> Vec<(usize, Slot)> {
-        let (rep_gi, _) = unit[0];
-        let (rep_res, rep_table, rep_events) = run(rep_gi);
-        let reusable = unit.len() > 1
-            && !matches!(rep_res.convergence, Convergence::Unknown { .. })
-            && rep_res.parts.iter().all(|p| p.observed.is_empty())
-            && rep_table.rows.iter().all(|(_, s)| match s {
-                RouteState::Selected(_) => true,
-                RouteState::Unknown(u) => !matches!(u.reason, Reason::ConvergenceNotDetermined),
-            });
+        let (rep_gi, rep_prefix) = unit[0];
+        let (rep_res, rep_rows, rep_events) = run(rep_gi);
+        let reusable =
+            unit.len() > 1 && rep_prefix.is_some_and(|p| shareable(&rep_res, &rep_rows, p));
         let mut out = Vec::with_capacity(unit.len());
         for &(gi, p) in &unit[1..] {
             if !reusable {
@@ -3279,17 +3354,21 @@ fn compute_with_limit_on(
                 processes: None,
                 keys: key_map(&net, &groups_keys[rep_gi], to),
             };
-            let table = Table::own(map.rows(&rep_table.rows));
+            let res = map.group(&rep_res, |k| remap_key(k, to));
+            let events = map.events(&rep_events, gi);
             out.push((
                 gi,
                 (
-                    map.group(&rep_res, |k| remap_key(k, to)),
-                    table,
-                    map.events(&rep_events, gi),
+                    res,
+                    Rows::Of {
+                        rep: rep_gi,
+                        keys: map.keys,
+                    },
+                    events,
                 ),
             ));
         }
-        out.push((rep_gi, (rep_res, rep_table, rep_events)));
+        out.push((rep_gi, (rep_res, rep_rows, rep_events)));
         out
     };
 
@@ -3338,22 +3417,40 @@ fn compute_with_limit_on(
     }
 
     let mut table_of = vec![u32::MAX; net.key_list.len()];
-    let mut tables = Vec::with_capacity(total);
     let mut groups = Vec::with_capacity(total);
     let mut events = Vec::new();
     let mut attrs = Interner::default();
+    let mut rows: Vec<Rows> = Vec::with_capacity(total);
     for (gi, slot) in slots.into_iter().enumerate() {
         let (r, mut t, ev) = slot.expect("every prefix group ran");
         for k in &groups_keys[gi] {
             table_of[net.key_id(k) as usize] = gi as u32;
         }
-        if let Some(rows) = Arc::get_mut(&mut t.rows) {
-            attrs.rows(rows);
+        if let Rows::Own(t) = &mut t
+            && let Some(rs) = Arc::get_mut(&mut t.rows)
+        {
+            attrs.rows(rs);
         }
-        tables.push(t);
+        rows.push(t);
         groups.push(r);
         events.extend(ev);
     }
+    let mut tables: Vec<Table> = Vec::with_capacity(total);
+    for r in &rows {
+        tables.push(match r {
+            Rows::Own(t) => t.clone(),
+            Rows::Of { rep, keys } => {
+                let Rows::Own(t) = &rows[*rep] else {
+                    unreachable!("a class shares the rows of its first group");
+                };
+                Table {
+                    rows: t.rows.clone(),
+                    keys: keys.clone(),
+                }
+            }
+        });
+    }
+    drop(rows);
     let worst = groups
         .iter()
         .map(|g| g.convergence.kind())
@@ -3605,6 +3702,106 @@ mod tests {
 
     fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(v4(a, b, c, d))
+    }
+
+    /// r1, r2 and r3 in a chain of eBGP sessions. r1 originates each prefix
+    /// of `prefixes` with a `network` statement with the spans `spans`.
+    fn chain(prefixes: &[(&str, Vec<SourceSpan>)]) -> BgpInput {
+        let mut procs = Vec::new();
+        for i in 1..=3u8 {
+            let mut p = BgpProcess::new(
+                format!("r{i}"),
+                DEFAULT_VRF,
+                Some(Platform::Iosxe),
+                Asn(65000 + u32::from(i)),
+                v4(10, 255, 0, i),
+            );
+            let mut peer = |addr: u8, local: u8, asn: u32| {
+                let mut n = Neighbor::new(ip4(192, 0, 2, addr), Asn(asn));
+                n.local_address = Some(ip4(192, 0, 2, local));
+                n.activated = [Family::Ipv4Unicast].into();
+                p.neighbors.insert(ip4(192, 0, 2, addr), n);
+            };
+            if i > 1 {
+                peer(2 * i - 3, 2 * i - 2, 65000 + u32::from(i) - 1);
+            }
+            if i < 3 {
+                peer(2 * i, 2 * i - 1, 65000 + u32::from(i) + 1);
+            }
+            procs.push(p);
+        }
+        for (prefix, spans) in prefixes {
+            procs[0].networks.push(crate::bgp::process::Network {
+                key: RouteKey::unicast(prefix.parse().unwrap()),
+                policy: None,
+                spans: spans.clone(),
+            });
+        }
+        let end = |d: &str, n: IpAddr| SessionEnd {
+            device: d.to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            neighbor: n,
+        };
+        BgpInput {
+            processes: procs,
+            sessions: vec![
+                Session {
+                    a: end("r1", ip4(192, 0, 2, 2)),
+                    b: end("r2", ip4(192, 0, 2, 1)),
+                },
+                Session {
+                    a: end("r2", ip4(192, 0, 2, 4)),
+                    b: end("r3", ip4(192, 0, 2, 3)),
+                },
+            ],
+            ..BgpInput::default()
+        }
+    }
+
+    /// The routes of `r` with their states.
+    fn rows(r: &BgpResult) -> Vec<(RouteAt, RouteState)> {
+        r.routes.iter().map(|(a, s)| (a, s.into_owned())).collect()
+    }
+
+    /// The result with the classes and the result with each group alone.
+    fn with_and_without_classes(input: &BgpInput) -> (BgpResult, BgpResult) {
+        let options = ComputeOptions {
+            round_events: true,
+            ..ComputeOptions::default()
+        };
+        (
+            compute_classes(input, &FlatIgp, &options, None, true).unwrap(),
+            compute_classes(input, &FlatIgp, &options, None, false).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_groups_of_a_class_share_the_rows_of_its_first_group() {
+        let input = chain(&[
+            ("198.51.100.0/24", Vec::new()),
+            ("203.0.113.0/24", Vec::new()),
+            ("192.0.2.128/25", Vec::new()),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(on.routes.len(), 9);
+        assert_eq!(rows(&on), rows(&off));
+        assert_eq!(on.groups, off.groups);
+        assert_eq!(on.events, off.events);
+        assert_eq!(
+            install_candidates(&on, &input.processes),
+            install_candidates(&off, &input.processes)
+        );
+        let t = &on.routes.tables;
+        assert_eq!(t.len(), 3);
+        assert!(t.iter().all(|x| Arc::ptr_eq(&x.rows, &t[0].rows)));
+        let u = &off.routes.tables;
+        assert!(!Arc::ptr_eq(&u[0].rows, &u[1].rows));
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let r3 = on.routes.route("r3", DEFAULT_VRF, &key);
+        let Some(RouteState::Selected(s)) = r3.as_deref() else {
+            panic!("{:?}", on.routes);
+        };
+        assert_eq!(s.best.as_path, AsPath::sequence(&[65002, 65001]));
     }
 
     #[test]
@@ -3892,7 +4089,7 @@ mod tests {
     }
 
     #[test]
-    fn same_group_inputs_ignores_unused_observed_entries_and_detects_evpn_rt_and_inactive_var_changes()
+    fn same_group_inputs_ignores_unused_observed_entries_and_unreached_processes_and_detects_evpn_rt_changes()
      {
         let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
         let mut r1 = BgpProcess::new(
@@ -3961,7 +4158,7 @@ mod tests {
         used.used_observed = true;
         assert!(!same_group_inputs(&base_net, &keys, &obs_net, &used));
 
-        // The scenario adds an inactive unicast variable to the group.
+        // The scenario adds a process that no path of the group reaches.
         let mut with_extra = base_input.clone();
         let mut r2 = BgpProcess::new(
             "r2",
@@ -3976,7 +4173,7 @@ mod tests {
         );
         with_extra.processes.push(r2);
         let extra_net = Net::new(&with_extra, &igp).unwrap();
-        assert!(!same_group_inputs(&extra_net, &keys, &base_net, base_group));
+        assert!(same_group_inputs(&extra_net, &keys, &base_net, base_group));
 
         // The scenario changes the EVPN route targets of the net.
         let rt_a: AdminValue = "65100:10".parse().unwrap();

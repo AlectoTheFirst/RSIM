@@ -28,9 +28,9 @@ use std::sync::Arc;
 use rsim_core::{Prefix, SourceSpan};
 
 pub use converge::{
-    BaseBgp, BgpResult, Convergence, ConvergenceKind, CycleWitness, Event, GroupResult, Method,
-    Note, Outcome, OverlayCandidate, PartResult, RouteAt, RouteState, Routes, WheelSpoke, compute,
-    compute_on, install_candidates, overlay_candidates,
+    BaseBgp, BgpResult, ComputeOptions, Convergence, ConvergenceKind, CycleWitness, Event,
+    GroupResult, Method, Note, Outcome, OverlayCandidate, PartResult, RouteAt, RouteState, Routes,
+    WheelSpoke, compute, compute_on, compute_with, install_candidates, overlay_candidates,
 };
 pub use decision::{
     Decision, DecisionStage, DecisionStep, ORDER_WINNERS_LIMIT, decide, med_group, order_winners,

@@ -348,7 +348,7 @@ fn a_chain_of_201_routers_converges_after_more_than_200_rounds() {
         );
     }
     lab.originate("r000", SPP_PREFIX);
-    let r = lab.run();
+    let r = lab.run_with_rounds();
     assert_eq!(only_group(&r), &Convergence::Converged { note: None });
     let last = r
         .events
