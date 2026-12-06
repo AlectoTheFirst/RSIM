@@ -1172,10 +1172,10 @@ impl L<'_> {
                 peer_link: peer_links.iter().next().cloned(),
             });
         }
-        self.vxlan_split_horizon(tunnel, &tables, &egress, &flood, &bdf, st.no_mac_table);
         if st.no_mac_table && has_mac {
             self.far_macs(&plans, &own, ext, &mut tables);
         }
+        self.vxlan_split_horizon(tunnel, &tables, &egress, &flood, &bdf, st.no_mac_table);
         if has_mac {
             let meta = self.meta("mac", Vec::new());
             self.out.functions.push(Arc::new(MacLookup {

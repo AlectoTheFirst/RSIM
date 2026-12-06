@@ -47,6 +47,8 @@ struct Opts {
     leaf2_mac_section: Option<&'static str>,
     /// True if leaf1 has no NVE VNI section.
     leaf1_no_vnis: bool,
+    /// True if the LLDP section of leaf2 has the router r3 on Ethernet1/5.
+    r3: bool,
 }
 
 impl Default for Opts {
@@ -63,6 +65,7 @@ impl Default for Opts {
             leaf2_no_macs: false,
             leaf2_mac_section: None,
             leaf1_no_vnis: false,
+            r3: false,
         }
     }
 }
@@ -273,6 +276,12 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
     if let (1, Some(raw)) = (n, o.leaf1_peers) {
         m.insert("nve_peers".into(), raw.into());
     }
+    if n == 2 && o.r3 {
+        m.insert(
+            "lldp".into(),
+            r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[{"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/49"},{"l_port_id":"Eth1/5","sys_name":"r3","port_id":"GigabitEthernet0/0/0/1"}]}}"#.into(),
+        );
+    }
     if n == 1 && o.leaf1_no_vnis {
         m.remove("nve_vnis");
     }
@@ -282,6 +291,75 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
     m.into_iter()
         .map(|(k, v)| (k.clone(), (v.into_bytes(), format!("{host}/{k}"))))
         .collect()
+}
+
+const R3_MAC: &str = "00:00:5e:00:53:33";
+
+/// The IOS-XR router r3 with its routed port GigabitEthernet0/0/0/1 on
+/// Ethernet1/5 of leaf2.
+fn r3() -> Input {
+    let sections = [
+        (
+            "interfaces",
+            "Tue Nov 17 10:00:01.000 UTC
+GigabitEthernet0/0/0/1 is up, line protocol is up
+  Interface state transitions: 1
+  Hardware is GigabitEthernet, address is 0000.5e00.5333 (bia 0000.5e00.5333)
+  Internet address is 198.51.100.13/24
+  MTU 1514 bytes, BW 1000000 Kbit (Max: 1000000 Kbit)
+  Encapsulation ARPA,
+",
+        ),
+        (
+            "rib",
+            "Tue Nov 17 10:00:02.000 UTC
+
+Codes: C - connected, S - static, R - RIP, B - BGP, (>) - Diversion path
+       L - local, (!) - FRR Backup path
+
+Gateway of last resort is not set
+
+C    198.51.100.0/24 is directly connected, 3d04h, GigabitEthernet0/0/0/1
+L    198.51.100.13/32 is directly connected, 3d04h, GigabitEthernet0/0/0/1
+",
+        ),
+        (
+            "lldp",
+            "Tue Nov 17 10:00:06.000 UTC
+Capability codes:
+        (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+        (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+
+------------------------------------------------
+Local Interface: GigabitEthernet0/0/0/1
+Chassis id: 0000.5e00.5300
+Port id: Ethernet1/5
+Port Description: access
+System Name: leaf2
+
+System Description:
+Example NX-OS Software
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B
+Enabled Capabilities: B
+
+Total entries displayed: 1
+
+",
+        ),
+    ]
+    .into_iter()
+    .map(|(n, t)| (n.to_string(), (t.as_bytes().to_vec(), format!("r3/{n}"))))
+    .collect();
+    Input::Iosxr {
+        name: "r3".into(),
+        config: b"hostname r3\ninterface GigabitEthernet0/0/0/1\n ipv4 address 198.51.100.13 255.255.255.0\n!\nend\n".to_vec(),
+        file: "r3/config".into(),
+        collected: Collected::default(),
+        sections,
+    }
 }
 
 fn estate(o: &Opts) -> Estate {
@@ -616,6 +694,58 @@ fn miss_of(t: &Twin, f: &str) -> Vec<String> {
         .map(ToString::to_string)
         .filter(|s| !s.contains("/port/") && !s.contains("/svi/") && !s.contains("vxlan/"))
         .collect()
+}
+
+#[test]
+fn with_no_mac_table_a_frame_out_of_the_tunnel_finds_the_router_at_the_far_end_of_a_port() {
+    let o = Opts {
+        leaf2_no_macs: true,
+        r3: true,
+        ..Opts::default()
+    };
+    let mut leaf1 = collected(1, &o);
+    leaf1
+        .macs
+        .push(mac_row("leaf1", R3_MAC, "nve1(192.0.2.2)", 2));
+    leaf1
+        .neighbours
+        .push(arp("leaf1", "Vlan10", "198.51.100.13", R3_MAC, 3));
+    let mut inputs: Vec<Input> = vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: config(1, &o).into_bytes(),
+            file: "leaf1/config".into(),
+            collected: leaf1,
+            sections: sections(1, &o),
+        },
+        Input::Nxos {
+            name: "leaf2".into(),
+            config: config(2, &o).into_bytes(),
+            file: "leaf2/config".into(),
+            collected: collected(2, &o),
+            sections: sections(2, &o),
+        },
+    ];
+    inputs.push(r3());
+    let t = assemble(inputs).builder.build().expect("the twin builds");
+    let h = Header::request(ip("172.16.0.1"), ip("198.51.100.13"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Ethernet1/49")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let branches = show(&a);
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/mac-tunnel 00:00:5e:00:53:33 on port Ethernet1/5"
+        ),
+        "{branches:#?}"
+    );
 }
 
 #[test]
