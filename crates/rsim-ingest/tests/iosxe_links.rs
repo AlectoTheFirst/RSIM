@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{FunctionId, Header, InterfaceId, Mac, PROTO_TCP, Prefix, PrefixTable, SourceSpan};
-use rsim_core::{TriePrefixTable, VerdictKind};
+use rsim_core::{TriePrefixTable, VerdictKind, VlanTag};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_functions::{HostMac, HostResolution, Meta};
 use rsim_ingest::collected::Collected;
@@ -1215,9 +1215,17 @@ fn the_tagging_of_the_native_vlan_makes_each_trunk_unknown() {
 /// The estate of edge1 with one line of its running config changed, pe1
 /// and the router `pe3` given.
 fn routers_with_config(from: &str, to: &str, pe3: Input) -> Estate {
-    let text = String::from_utf8(EDGE1.to_vec()).unwrap();
-    assert!(text.contains(from), "{from}");
-    let config = text.replacen(from, to, 1);
+    routers_with_lines(&[(from, to)], pe3)
+}
+
+/// The estate of edge1 with each text `from` of its running config replaced
+/// by `to`, pe1 and the router `pe3` given.
+fn routers_with_lines(changes: &[(&str, &str)], pe3: Input) -> Estate {
+    let mut config = String::from_utf8(EDGE1.to_vec()).unwrap();
+    for (from, to) in changes {
+        assert!(config.contains(from), "{from}");
+        config = config.replacen(from, to, 1);
+    }
     assemble(vec![
         xe("edge1", config.as_bytes(), fixtures("edge1", "")),
         pe1(),
@@ -1259,7 +1267,7 @@ fn a_sub_interface_with_a_vlan_that_is_not_lowered_makes_its_frames_unknown() {
             "native VLAN of GigabitEthernet0/0/1.100 not lowered",
         ),
         (
-            " encapsulation dot1Q 100 second-dot1q 20\n",
+            " encapsulation dot1Q 100 second-dot1q any\n",
             "dot1q VLAN of GigabitEthernet0/0/1.100 not read",
         ),
     ] {
@@ -1286,6 +1294,78 @@ fn a_sub_interface_with_a_vlan_that_is_not_lowered_makes_its_frames_unknown() {
             "{line}: {steps:#?}"
         );
     }
+}
+
+/// pe3 with the line `encap` in place of the line `from`.
+fn pe3_with_encapsulation(from: &str, encap: &str) -> Input {
+    let config = PE3_CONFIG.replacen(from, &format!(" {encap}\n"), 1);
+    assert_ne!(config, PE3_CONFIG);
+    xr(
+        "pe3",
+        config.as_bytes(),
+        text_sections(
+            "pe3",
+            &[
+                ("interfaces", PE3_INTERFACES),
+                ("rib", PE3_RIB),
+                ("arp", PE3_ARP),
+                ("lldp", PE3_LLDP),
+            ],
+        ),
+    )
+}
+
+#[test]
+fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
+    // The route map of the sub-interface is not lowered.
+    let edge1 = [
+        (
+            " encapsulation dot1Q 200\n",
+            " encapsulation dot1Q 200 second-dot1q 20\n",
+        ),
+        (" ip policy route-map PBR-BLUE\n", ""),
+    ];
+    let t = twin_of(routers_with_lines(
+        &edge1,
+        pe3_with_encapsulation(
+            " encapsulation dot1q 200\n",
+            "encapsulation dot1q 200 second-dot1q 20",
+        ),
+    ));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe3",
+        "GigabitEthernet0/0/0/0.200",
+        "192.0.2.140",
+        "192.0.2.129",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "edge1/handoff/GigabitEthernet0/0/1 VLAN 200, inner VLAN 20 to edge1/in/GigabitEthernet0/0/1.200"
+        ),
+        "{steps:#?}"
+    );
+    let f = t
+        .function(&FunctionId::new("edge1/out/GigabitEthernet0/0/1.200"))
+        .unwrap();
+    let any: &dyn std::any::Any = f.as_ref();
+    let egress = any.downcast_ref::<rsim_functions::Egress>().unwrap();
+    assert_eq!(
+        egress.tag,
+        rsim_functions::Tag::Two(VlanTag::dot1q(200), VlanTag::dot1q(20))
+    );
+    // A frame with the outer tag only is not a frame of the sub-interface.
+    let t = twin_of(routers_with_lines(&edge1, pe3()));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe3",
+        "GigabitEthernet0/0/0/0.200",
+        "192.0.2.140",
+        "192.0.2.129",
+    ));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
 }
 
 #[test]
@@ -2456,5 +2536,136 @@ interface TenGigE0/0/0/2
         m.iter()
             .all(|(_, c, d)| c.as_deref() == Some("Bundle-Ether3") && *d),
         "{m:?}"
+    );
+}
+
+/// The VyOS router r1 with the subinterface `eth1.100.20` of the S-tag 100
+/// with the protocol `protocol` and the C-tag 20, on the trunk of pe3.
+fn r1_stacked(protocol: Option<&str>) -> Input {
+    use rsim_ingest::collected::{LinkRow, NeighbourRow, RouteRow, row_span};
+    let protocol = protocol.map_or(String::new(), |p| format!("\"protocol\": \"{p}\", "));
+    let config = format!(
+        r#"{{"interfaces": {{"ethernet": {{"eth1": {{"hw-id": "00:00:5e:00:53:11",
+            "vif-s": {{"100": {{{protocol}"vif-c": {{"20": {{"address": "192.0.2.2/26"}}}}}}}}}}}}}}}}"#
+    );
+    let collected = Collected {
+        links: vec![LinkRow {
+            interface: "eth1".into(),
+            mac: Some("00:00:5e:00:53:11".into()),
+            admin_up: Some(true),
+            oper_state: Some("UP".into()),
+            parent: None,
+            vlan: None,
+            span: row_span("r1", "links", "b1", 0),
+        }],
+        routes: vec![RouteRow {
+            vrf: "default".into(),
+            prefix: "192.0.2.0/26".into(),
+            protocol: "connected".into(),
+            selected: true,
+            next_hop: None,
+            interface: Some("eth1.100.20".into()),
+            span: row_span("r1", "routes", "b2", 0),
+            distance: None,
+            metric: None,
+        }],
+        neighbours: vec![NeighbourRow {
+            interface: "eth1.100.20".into(),
+            ip: "192.0.2.4".into(),
+            mac: Some("00:00:5e:00:53:90".into()),
+            state: Some("REACHABLE".into()),
+            span: row_span("r1", "neighbours", "b3", 0),
+        }],
+        ..Collected::default()
+    };
+    Input::Vyos {
+        name: "r1".into(),
+        config: config.into_bytes(),
+        file: "r1/config".into(),
+        collected,
+    }
+}
+
+/// pe3 with the sub-interface of VLAN 100 on the S-tag 100 and the C-tag 20,
+/// and r1 in place of edge1 on its trunk.
+fn pe3_to_r1() -> Input {
+    let config = PE3_CONFIG.replacen(
+        " encapsulation dot1q 100\n",
+        " encapsulation dot1q 100 second-dot1q 20\n",
+        1,
+    );
+    let lldp = PE3_LLDP.replacen(
+        "Chassis id: 0000.5e00.53f2\nPort id: Gi0/0/1\nPort Description: LAN trunk\nSystem Name: edge1\n",
+        "Chassis id: 0000.5e00.5311\nPort id: eth1\nPort Description: LAN trunk\nSystem Name: r1\n",
+        1,
+    );
+    assert_ne!(lldp, PE3_LLDP);
+    xr(
+        "pe3",
+        config.as_bytes(),
+        text_sections(
+            "pe3",
+            &[
+                ("interfaces", PE3_INTERFACES),
+                ("rib", PE3_RIB),
+                ("arp", PE3_ARP),
+                ("lldp", &lldp),
+            ],
+        ),
+    )
+}
+
+#[test]
+fn a_vyos_subinterface_of_an_s_tag_and_a_c_tag_sends_and_takes_the_frames_of_both_tags() {
+    let t = twin_of(assemble(vec![pe3_to_r1(), r1_stacked(Some("802.1q"))]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe3",
+        "GigabitEthernet0/0/0/0.100",
+        "192.0.2.20",
+        "192.0.2.2",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "r1/handoff/eth1 VLAN 100, inner VLAN 20 to r1/in/eth1.100.20"
+        ),
+        "{steps:#?}"
+    );
+    let (verdict, steps) = only(&query(&t, "r1", "eth1.100.20", "192.0.2.20", "192.0.2.4"));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "pe3/handoff/GigabitEthernet0/0/0/0 VLAN 100, inner VLAN 20 to pe3/in/GigabitEthernet0/0/0/0.100"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_vyos_s_tag_with_no_protocol_has_the_tpid_0x88a8() {
+    let t = twin_of(assemble(vec![pe3_to_r1(), r1_stacked(None)]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe3",
+        "GigabitEthernet0/0/0/0.100",
+        "192.0.2.20",
+        "192.0.2.2",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(&steps, "2 VLAN tags, device behaviour not known"),
+        "{steps:#?}"
+    );
+    let (verdict, steps) = only(&query(&t, "r1", "eth1.100.20", "192.0.2.20", "192.0.2.4"));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "pe3/handoff/GigabitEthernet0/0/0/0 2 VLAN tags, device behaviour not known"
+        ),
+        "{steps:#?}"
     );
 }

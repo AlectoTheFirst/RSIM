@@ -1414,7 +1414,10 @@ mod tests {
         // Target router r1: drops VLAN 20 at Layer3HandOff when vlan_up is false.
         let mut r1_tagged = BTreeMap::new();
         if vlan_up {
-            r1_tagged.insert(20, FunctionId::new("r1/out/wan0"));
+            r1_tagged.insert(
+                rsim_core::VlanTag::dot1q(20),
+                FunctionId::new("r1/out/wan0"),
+            );
         }
         b.add(Layer3HandOff {
             tags: rsim_functions::TagRules::not_known(None),
@@ -1423,6 +1426,7 @@ mod tests {
             untagged: None,
             unknown_mac_reason: None,
             tagged: r1_tagged,
+            stacked: BTreeMap::new(),
         });
         b.add(Egress {
             meta: meta("r1/out/wan0", "r1"),
@@ -1442,6 +1446,7 @@ mod tests {
             untagged: None,
             unknown_mac_reason: None,
             tagged: BTreeMap::new(),
+            stacked: BTreeMap::new(),
         });
 
         // Bystander hypervisor hv1 without VLAN 20 on its trunk port.
@@ -1492,7 +1497,7 @@ mod tests {
                 meta: meta(out_id.as_str(), "sw1"),
                 port: pid.clone(),
                 native: None,
-                tagged: BTreeMap::from([(bd.clone(), 20)]),
+                tagged: BTreeMap::from([(bd.clone(), rsim_core::VlanTag::dot1q(20))]),
                 peers: peer
                     .map(|t| PortPeer {
                         target: FunctionId::new(t),
@@ -1566,7 +1571,7 @@ mod tests {
                 meta: meta(&format!("{ap}/port/1/out"), ap),
                 port: up.clone(),
                 native: None,
-                tagged: BTreeMap::from([(bd.clone(), 20)]),
+                tagged: BTreeMap::from([(bd.clone(), rsim_core::VlanTag::dot1q(20))]),
                 peers: vec![PortPeer {
                     target: FunctionId::new(sw_in),
                     link: None,

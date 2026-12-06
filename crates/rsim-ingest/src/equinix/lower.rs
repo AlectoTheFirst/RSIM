@@ -105,25 +105,31 @@ enum At<'a> {
     Away(String),
 }
 
-/// The TPID of a port: `tagProtocolId` in hex, else
-/// [`super::profile::DOT1Q_TPID`] for a port other than a QinQ port.
+/// The TPID of a port: `tagProtocolId` ([`read_tpid`]), else
+/// [`super::profile::QINQ_DEFAULT_TPID`] for a QinQ port and
+/// [`super::profile::DOT1Q_TPID`] for another port.
 fn port_tpid(p: &Port) -> Result<u16, String> {
     let qinq = p.encapsulation.as_deref() == Some("QINQ");
     match &p.tpid {
-        None if qinq => Err(format!(
-            "the QINQ Fabric port {} has no tagProtocolId",
-            p.name
-        )),
+        None if qinq => Ok(super::profile::QINQ_DEFAULT_TPID),
         None => Ok(super::profile::DOT1Q_TPID),
-        Some(t) => {
-            let hex = t.trim();
-            let hex = hex
-                .strip_prefix("0x")
-                .or_else(|| hex.strip_prefix("0X"))
-                .unwrap_or(hex);
-            u16::from_str_radix(hex, 16)
-                .map_err(|_| format!("the TPID {t} of the Fabric port {} does not read", p.name))
-        }
+        Some(t) => read_tpid(t)
+            .ok_or_else(|| format!("the TPID {t} of the Fabric port {} does not read", p.name)),
+    }
+}
+
+/// A TPID as hex with the prefix `0x` in any case, for example `0x88A8`, or
+/// as a decimal number, for example `34984`. A decimal value below 33024
+/// (0x8100) does not read, so a hex value with no prefix, such as `8100`,
+/// gives `None`.
+fn read_tpid(text: &str) -> Option<u16> {
+    let t = text.trim();
+    match t.get(..2) {
+        Some(p) if p.eq_ignore_ascii_case("0x") => u16::from_str_radix(&t[2..], 16).ok(),
+        _ => t
+            .parse::<u16>()
+            .ok()
+            .filter(|v| *v >= rsim_core::bits::TPID_8021Q),
     }
 }
 
@@ -999,4 +1005,28 @@ pub fn lower_with(
     }
     out.circuits = plans.into_iter().map(|p| p.row).collect();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_tpid;
+
+    #[test]
+    fn a_tpid_reads_as_hex_with_its_prefix_and_as_a_decimal_number() {
+        for (text, tpid) in [
+            ("0x8100", Some(0x8100)),
+            ("0x88a8", Some(0x88a8)),
+            ("0X88A8", Some(0x88a8)),
+            ("33024", Some(0x8100)),
+            ("34984", Some(0x88a8)),
+            (" 37120 ", Some(0x9100)),
+            ("8100", None),
+            ("88a8", None),
+            ("0x", None),
+            ("0x1ffff", None),
+            ("", None),
+        ] {
+            assert_eq!(read_tpid(text), tpid, "{text}");
+        }
+    }
 }

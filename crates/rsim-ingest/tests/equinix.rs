@@ -239,6 +239,15 @@ fn a_qinq_end_has_the_service_tag_with_the_tpid_of_its_port() {
 }
 
 #[test]
+fn a_qinq_port_with_no_tpid_has_the_outer_tpid_0x8100() {
+    let l = lowered(&BTreeMap::new());
+    assert_eq!(verdict(&l, "c-notpid"), Verdict::Lowered);
+    let qinq = Tags::two(VlanTag::dot1q(700), VlanTag::dot1q(1700));
+    assert_eq!(leg(&l, "p8", "c-notpid").near, qinq);
+    assert_eq!(far_port(leg(&l, "p1", "c-notpid")).1, qinq);
+}
+
+#[test]
 fn a_port_based_circuit_carries_each_frame_with_its_tags() {
     let l = lowered(&BTreeMap::new());
     assert_eq!(verdict(&l, "c-pb"), Verdict::Lowered);
@@ -280,11 +289,6 @@ fn an_end_that_the_twin_does_not_follow_sends_its_frames_to_a_sink() {
             "c-pair",
             "p2",
             "the link protocol DOT1Q on the UNTAGGED Fabric port lab-p6 is not handled",
-        ),
-        (
-            "c-notpid",
-            "p1",
-            "the QINQ Fabric port lab-p8 has no tagProtocolId",
         ),
         (
             "c-partial",
@@ -553,4 +557,40 @@ fn a_qinq_end_with_no_inner_tag_keeps_the_inner_tag_of_the_frame() {
         unknown(&l, "c-mix"),
         "the circuit has a QINQ end with no inner tag and an end with fixed tags"
     );
+}
+
+#[test]
+fn a_tpid_as_a_decimal_string_or_a_number_reads() {
+    for tpid in [json!("34984"), json!(34984), json!("0x88a8")] {
+        let mut p3 = port("p3", "ACTIVE", "QINQ", None);
+        p3["encapsulation"]["tagProtocolId"] = tpid.clone();
+        let parsed = Parsed::new(&sections(&[
+            ("ports", json!([port("p1", "ACTIVE", "DOT1Q", None), p3])),
+            (
+                "connections",
+                json!([active(
+                    "c-qinq",
+                    colo("p1", dot1q(500)),
+                    colo(
+                        "p3",
+                        json!({"type": "QINQ", "vlanSTag": 600, "vlanCTag": 500})
+                    )
+                )]),
+            ),
+        ]));
+        let account = equinix::read(ACCT, &parsed);
+        let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+        assert_eq!(verdict(&l, "c-qinq"), Verdict::Lowered, "{tpid}");
+        assert_eq!(
+            leg(&l, "p3", "c-qinq").near,
+            Tags::two(
+                VlanTag {
+                    vlan: 600,
+                    tpid: 0x88a8
+                },
+                VlanTag::dot1q(500)
+            ),
+            "{tpid}"
+        );
+    }
 }

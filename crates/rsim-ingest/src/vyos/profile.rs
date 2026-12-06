@@ -53,6 +53,21 @@ pub const RELAY_PORTS: &[(&str, (u16, u16))] = &[
     ("service/dhcpv6-relay", (546, 547)),
 ];
 
+/// The TPID of the S-tag of a `vif-s` subinterface for its `protocol`.
+/// `802.1ad` gives 0x88a8, `802.1q` gives 0x8100, and another value gives
+/// `None`. With no `protocol`, the S-tag has the TPID 0x88a8. Sources: the
+/// VyOS documentation, Configuration, Interfaces, Ethernet, section
+/// "802.1ad (QinQ)", where `vif-s` is the S-tag with the Ethertype 0x88a8,
+/// and the completion help of `set interfaces ethernet <name> vif-s <id>
+/// protocol`, which marks `802.1ad` as the default.
+pub fn vif_s_tpid(protocol: Option<&str>) -> Option<u16> {
+    match protocol {
+        None | Some("802.1ad") => Some(0x88a8),
+        Some("802.1q") => Some(rsim_core::bits::TPID_8021Q),
+        Some(_) => None,
+    }
+}
+
 /// VyOS 1.4 and 1.5.
 ///
 /// - `firewall_default`: the default action of a zone is `drop`.
@@ -163,6 +178,35 @@ pub const IMPACT: &ImpactTable = &[
     ("interfaces/*/*/vif/*/vrf", &[ForwardingOnly, Igp, Bgp]),
     ("interfaces/*/*/vif/*/mtu", &[LinkAttributes]),
     ("interfaces/*/*/vif/*/description", &[]),
+    (
+        "interfaces/*/*/vif-s/*/protocol",
+        &[ForwardingOnly, Igp, Bgp],
+    ),
+    (
+        "interfaces/*/*/vif-s/*/address",
+        &[ForwardingOnly, Igp, Bgp],
+    ),
+    (
+        "interfaces/*/*/vif-s/*/disable",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    ("interfaces/*/*/vif-s/*/vrf", &[ForwardingOnly, Igp, Bgp]),
+    ("interfaces/*/*/vif-s/*/mtu", &[LinkAttributes]),
+    ("interfaces/*/*/vif-s/*/description", &[]),
+    (
+        "interfaces/*/*/vif-s/*/vif-c/*/address",
+        &[ForwardingOnly, Igp, Bgp],
+    ),
+    (
+        "interfaces/*/*/vif-s/*/vif-c/*/disable",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "interfaces/*/*/vif-s/*/vif-c/*/vrf",
+        &[ForwardingOnly, Igp, Bgp],
+    ),
+    ("interfaces/*/*/vif-s/*/vif-c/*/mtu", &[LinkAttributes]),
+    ("interfaces/*/*/vif-s/*/vif-c/*/description", &[]),
     ("system", &[]),
 ];
 
