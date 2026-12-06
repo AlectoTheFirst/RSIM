@@ -326,12 +326,12 @@ pub struct VxlanDecap {
     pub port: Option<PortId>,
     /// What happens to the packets of a VNI that is not in `vnis`.
     pub unmatched: Unmatched,
-    /// The local router MAC of each VRF segment, or why it is not known. A
-    /// decapsulated packet of a VRF segment goes on only when its inner
-    /// destination MAC is that MAC, and another MAC drops it. A VRF with no
-    /// entry and a MAC that is not known give `Unknown`. `None` checks no
-    /// inner MAC.
-    pub router_macs: Option<BTreeMap<VrfId, Result<Mac, String>>>,
+    /// The router MACs that the tunnel end accepts for each VRF segment, or
+    /// why they are not known. A decapsulated packet of a VRF segment goes
+    /// on only when its inner destination MAC is one of the MACs, and
+    /// another MAC drops it. A VRF with no entry or an empty list, and MACs
+    /// that are not known give `Unknown`. `None` checks no inner MAC.
+    pub router_macs: Option<BTreeMap<VrfId, Result<Vec<Mac>, String>>>,
 }
 
 /// What a decapsulation does with the packets of a VNI that it does not
@@ -347,7 +347,7 @@ pub enum Unmatched {
 }
 
 impl VxlanDecap {
-    /// The packets of `inner` whose destination MAC is the router MAC of
+    /// The packets of `inner` whose destination MAC is a router MAC of
     /// `vrf`. The other packets go to `out` as a drop or as `Unknown`.
     /// `None` when no packet goes on.
     fn check_router_mac(
@@ -355,12 +355,12 @@ impl VxlanDecap {
         out: &mut Vec<Branch>,
         inner: PacketSet,
         vrf: &VrfId,
-        macs: &BTreeMap<VrfId, Result<Mac, String>>,
+        macs: &BTreeMap<VrfId, Result<Vec<Mac>, String>>,
         ctx: &Context,
         state: &FlowState,
     ) -> Option<PacketSet> {
-        let mac = match macs.get(vrf) {
-            Some(Ok(m)) => *m,
+        let list = match macs.get(vrf) {
+            Some(Ok(m)) if !m.is_empty() => m,
             Some(Err(why)) => {
                 push_nonempty(
                     out,
@@ -369,7 +369,7 @@ impl VxlanDecap {
                 );
                 return None;
             }
-            None => {
+            Some(Ok(_)) | None => {
                 push_nonempty(
                     out,
                     self.meta.unknown(
@@ -383,17 +383,16 @@ impl VxlanDecap {
                 return None;
             }
         };
-        let table = BTreeMap::from([(mac, ())]);
+        let table: BTreeMap<Mac, ()> = list.iter().map(|m| (*m, ())).collect();
         let p = inner.partition_by_dst_mac(&table);
+        let why = match list.as_slice() {
+            [mac] => format!("inner destination MAC not the router MAC {mac:?}"),
+            _ => format!("inner destination MAC not a router MAC of {list:?}"),
+        };
         push_nonempty(
             out,
-            self.meta.drop(
-                p.unmatched,
-                ReasonCode::Denied,
-                format!("inner destination MAC not the router MAC {mac:?}"),
-                ctx,
-                state,
-            ),
+            self.meta
+                .drop(p.unmatched, ReasonCode::Denied, why, ctx, state),
         );
         push_nonempty(
             out,
@@ -405,7 +404,10 @@ impl VxlanDecap {
                 state,
             ),
         );
-        p.matched.into_iter().map(|m| m.2).next()
+        p.matched
+            .into_iter()
+            .map(|m| m.2)
+            .reduce(|a, b| a.union(&b))
     }
 }
 
@@ -1006,7 +1008,7 @@ mod tests {
             unmatched: Unmatched::Drop,
             router_macs: Some(BTreeMap::from([(
                 VrfId::new(TENANT),
-                rmac.map(mac).map_err(str::to_string),
+                rmac.map(|m| vec![mac(m)]).map_err(str::to_string),
             )])),
         }
     }
