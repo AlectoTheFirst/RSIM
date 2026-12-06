@@ -51,6 +51,8 @@ struct Entry {
 struct Summary {
     count: u32,
     uniform: u32,
+    /// True if a route of the subtree differs from the collected route.
+    differs: bool,
 }
 
 /// A forwarding table. Each route holds the number of its next-hop group
@@ -132,6 +134,8 @@ pub struct GroupRoutes<'a> {
     pub protocols: Vec<Option<RouteProtocol>>,
     /// The RIB guard result of each route of the sample.
     pub guards: Vec<RibGuardFlag>,
+    /// True if a route of the group differs from the collected route.
+    pub differs: bool,
     /// The provenance of the routes of the sample.
     pub spans: Vec<SourceSpan>,
     pub packets: PacketSet,
@@ -216,6 +220,7 @@ impl Fib {
     pub fn set_guard(&mut self, prefix: &Prefix, flag: RibGuardFlag) {
         if let Some(i) = self.trie.get(prefix) {
             self.entries[*i as usize].guard = flag;
+            self.summary = OnceLock::new();
         }
     }
 
@@ -355,7 +360,8 @@ impl Fib {
             let mut out = vec![
                 Summary {
                     count: 0,
-                    uniform: NONE
+                    uniform: NONE,
+                    differs: false,
                 };
                 self.trie.node_count()
             ];
@@ -385,14 +391,18 @@ impl Fib {
             // The groups of the subtree: the entry, then the children. NONE
             // stands for a child with mixed groups.
             let mut seen: Vec<u32> = Vec::new();
+            let mut differs = false;
             if let Some((_, _, id)) = node.entry {
                 count += 1;
-                seen.push(self.entries[*id as usize].group);
+                let e = &self.entries[*id as usize];
+                seen.push(e.group);
+                differs = e.guard == RibGuardFlag::DiffersFromCollected;
             }
             for c in node.children.into_iter().flatten() {
                 let s = out[c as usize];
                 count += s.count;
                 seen.push(s.uniform);
+                differs |= s.differs;
             }
             let mixed = seen.contains(&NONE) || seen.windows(2).any(|w| w[0] != w[1]);
             let uniform = seen.first().copied();
@@ -400,7 +410,11 @@ impl Fib {
                 (false, Some(u)) => u,
                 _ => NONE,
             };
-            out[n as usize] = Summary { count, uniform };
+            out[n as usize] = Summary {
+                count,
+                uniform,
+                differs,
+            };
         }
     }
 
@@ -593,6 +607,10 @@ impl Fib {
                     routes.pop_last();
                 }
                 let exact = g.subtrees.is_empty();
+                let mut differs = g.entries.iter().any(|i| {
+                    let (_, id) = self.trie.entry(*i);
+                    self.entries[*id as usize].guard == RibGuardFlag::DiffersFromCollected
+                });
                 let mut count = g.entries.len();
                 let mut subtrees: Vec<(Prefix, u32)> = g
                     .subtrees
@@ -605,14 +623,25 @@ impl Fib {
                 subtrees.sort_by_key(|(p, _)| *p);
                 for (_, n) in subtrees {
                     count += self.summary()[n as usize].count as usize;
+                    if !differs && self.summary()[n as usize].differs {
+                        let mut all = std::collections::BTreeMap::new();
+                        self.subtree_matched(n, &g.packets, usize::MAX, &mut all);
+                        differs = all.values().any(|id| {
+                            self.entries[*id as usize].guard == RibGuardFlag::DiffersFromCollected
+                        });
+                    }
                     self.subtree_matched(n, &g.packets, sample, &mut routes);
                 }
                 let routes: Vec<(Prefix, u32)> = routes.into_iter().collect();
+                differs |= routes.iter().any(|(_, id)| {
+                    self.entries[*id as usize].guard == RibGuardFlag::DiffersFromCollected
+                });
                 count = count.max(routes.len());
                 GroupRoutes {
                     group: &self.groups[g.key as usize],
                     count,
                     exact,
+                    differs,
                     spans: routes
                         .iter()
                         .flat_map(|(_, id)| self.spans_of(*id))
@@ -798,6 +827,26 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].sample, vec![deep]);
         assert_eq!(groups[0].guards, vec![RibGuardFlag::MatchesCollected]);
+    }
+
+    #[test]
+    fn a_group_differs_with_a_differing_route_after_its_sample() {
+        let mut f = Fib::new();
+        for second in 0..10u8 {
+            let p: Prefix = format!("10.{second}.0.0/16").parse().unwrap();
+            f.insert(p, route("eth1"));
+            f.set_guard(&p, RibGuardFlag::MatchesCollected);
+        }
+        f.set_guard(
+            &"10.9.0.0/16".parse().unwrap(),
+            RibGuardFlag::DiffersFromCollected,
+        );
+        let (groups, _, _) = f.split(&set("10.0.0.0/8"), 5);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].sample.len(), 5);
+        assert!(groups[0].differs);
+        let (groups, _, _) = f.split(&set("10.0.0.0/13"), 5);
+        assert!(!groups[0].differs);
     }
 
     #[test]

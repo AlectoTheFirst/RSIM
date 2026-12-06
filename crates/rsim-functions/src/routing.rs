@@ -513,7 +513,7 @@ impl RouteLookup {
 /// of the sample differs. It is `MatchesCollected` if the sample holds each
 /// route of the group and each route matches. Else it is `NotChecked`.
 fn group_guard(g: &GroupRoutes<'_>) -> RibGuardFlag {
-    if g.guards.contains(&RibGuardFlag::DiffersFromCollected) {
+    if g.differs {
         return RibGuardFlag::DiffersFromCollected;
     }
     let whole = g.exact && g.count == g.guards.len() && !g.guards.is_empty();

@@ -56,15 +56,19 @@ fn multicast() -> RulePredicate {
     })
 }
 
-/// The destination MAC of an IPv4 multicast group: `01:00:5e` and the low
-/// 23 bits of the group.
+/// The destination MAC of a multicast group: for IPv4 `01:00:5e` and the
+/// low 23 bits of the group, for IPv6 `33:33` and the low 32 bits of the
+/// group (RFC 2464 section 7).
 pub fn group_mac(group: IpAddr) -> Option<Mac> {
     match group {
         IpAddr::V4(a) => {
             let o = a.octets();
             Some(Mac([0x01, 0x00, 0x5e, o[1] & 0x7f, o[2], o[3]]))
         }
-        IpAddr::V6(_) => None,
+        IpAddr::V6(a) => {
+            let o = a.octets();
+            Some(Mac([0x33, 0x33, o[12], o[13], o[14], o[15]]))
+        }
     }
 }
 
@@ -255,8 +259,9 @@ impl NetFunction for MulticastLookup {
                 );
                 continue;
             }
-            let set = match (r.group.len(), group_mac(r.group.addr())) {
-                (32, Some(mac)) => m.rewrite(&Rewrite {
+            let host = if r.group.addr().is_ipv4() { 32 } else { 128 };
+            let set = match (r.group.len() == host, group_mac(r.group.addr())) {
+                (true, Some(mac)) => m.rewrite(&Rewrite {
                     dst_mac: Some(FieldValue::Known(mac)),
                     ..Rewrite::default()
                 }),
@@ -313,6 +318,13 @@ mod tests {
     fn the_group_mac_has_the_low_23_bits_of_the_group() {
         let m = group_mac("233.252.0.20".parse().unwrap()).unwrap();
         assert_eq!(m, Mac([0x01, 0x00, 0x5e, 0x7c, 0x00, 0x14]));
-        assert_eq!(group_mac("ff02::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn the_group_mac_of_an_ipv6_group_has_the_low_32_bits_of_the_group() {
+        assert_eq!(
+            group_mac("ff02::1:ff00:53".parse().unwrap()),
+            Some(Mac([0x33, 0x33, 0xff, 0x00, 0x00, 0x53]))
+        );
     }
 }
