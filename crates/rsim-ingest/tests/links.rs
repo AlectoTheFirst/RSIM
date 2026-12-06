@@ -1658,3 +1658,37 @@ fn a_host_on_a_port_with_a_link_is_not_an_endpoint() {
             .any(|n| n.ends_with("a port with a link, not an endpoint"))
     );
 }
+
+#[test]
+fn a_neighbour_name_resolves_the_full_host_name_before_the_short_name() {
+    let mut a = device(
+        "a",
+        &[("e1", "00:00:5e:00:53:01"), ("e2", "00:00:5e:00:53:02")],
+        &[
+            ("e1", Some("sw1.b.test"), "q1", None),
+            ("e2", Some("leaf2.example.test"), "q1", None),
+        ],
+        true,
+    );
+    a.host_name = Some("a.example.test".into());
+    let back = [("q1", Some("a"), "e1", None)];
+    let mut b1 = device("b1", &[("q1", "00:00:5e:00:53:11")], &[], true);
+    b1.host_name = Some("sw1.a.test".into());
+    let mut b2 = device("b2", &[("q1", "00:00:5e:00:53:21")], &back, true);
+    b2.host_name = Some("sw1.b.test".into());
+    let leaf = device(
+        "leaf2",
+        &[("q1", "00:00:5e:00:53:31")],
+        &[("q1", Some("a"), "e2", None)],
+        true,
+    );
+    let devices = BTreeMap::from([
+        ("a".to_string(), a),
+        ("b1".to_string(), b1),
+        ("b2".to_string(), b2),
+        ("leaf2".to_string(), leaf),
+    ]);
+    let (peers, notes) = peers(&devices);
+    assert_eq!(peers["a:e1"], ["b2/in/q1"], "{notes:?}");
+    assert_eq!(peers["a:e2"], ["leaf2/in/q1"], "{notes:?}");
+}

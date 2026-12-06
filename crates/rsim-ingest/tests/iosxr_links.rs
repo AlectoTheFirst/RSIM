@@ -401,7 +401,11 @@ fn the_summary_of_the_router() {
     assert_eq!(
         rows,
         [
-            ("Bundle-Ether10".into(), Some("core1"), Some("Ethernet1/2")),
+            (
+                "Bundle-Ether10".into(),
+                Some("core1.example.net"),
+                Some("Ethernet1/2")
+            ),
             (
                 "Bundle-Ether20".into(),
                 Some("pe2"),

@@ -691,7 +691,35 @@ pub fn join(
             name_owners.entry(n).or_default().push(d.as_str());
         }
     }
+    // A neighbour name gives the device with the same full host name, else
+    // the 1 device with the same name before the first dot when the
+    // neighbour name or the host name has no domain.
+    let short = |n: &str| n.split('.').next().unwrap_or(n).to_string();
+    let mut short_owners: BTreeMap<String, Vec<(&str, bool)>> = BTreeMap::new();
+    for (d, s) in switches {
+        if let Some(n) = s.host_name.as_deref() {
+            short_owners
+                .entry(short(n))
+                .or_default()
+                .push((d.as_str(), n.contains('.')));
+        }
+    }
     let mut by_name: BTreeMap<&str, &str> = BTreeMap::new();
+    let device_of = |by_name: &BTreeMap<&str, &str>, x: &str| -> Option<String> {
+        if name_owners.contains_key(x) {
+            return by_name.get(x).map(|d| (*d).to_string());
+        }
+        let list: Vec<&str> = short_owners
+            .get(&short(x))?
+            .iter()
+            .filter(|(_, domain)| !domain || !x.contains('.'))
+            .map(|(d, _)| *d)
+            .collect();
+        match list.as_slice() {
+            [one] => Some((*one).to_string()),
+            _ => None,
+        }
+    };
     for (n, list) in &name_owners {
         match list.as_slice() {
             [one] => {
@@ -746,8 +774,9 @@ pub fn join(
                 let sw = n
                     .name
                     .as_deref()
-                    .and_then(|x| by_name.get(x))
-                    .filter(|x| **x != d.as_str());
+                    .and_then(|x| device_of(&by_name, x))
+                    .filter(|x| x != d);
+                let sw = sw.as_ref();
                 // True when a name, a port MAC or a chassis MAC names a
                 // device of the twin, with or without its port.
                 let mut identified = sw.is_some();
@@ -756,7 +785,7 @@ pub fn join(
                         // When the port name is no port of the named
                         // device, the far end is the port of the port MAC on
                         // that device.
-                        let o = &switches[*other];
+                        let o = &switches[other];
                         let named = n.remote_port.as_deref().map(|rp| o.port(rp));
                         match named {
                             Some(p) if o.entries.contains_key(&p) => {
@@ -765,7 +794,7 @@ pub fn join(
                             _ => n
                                 .port_mac
                                 .and_then(port_of_mac)
-                                .filter(|(dev, _)| dev == *other)
+                                .filter(|(dev, _)| dev == other)
                                 .map(|(dev, p)| End(dev, p))
                                 .or_else(|| named.map(|p| End((*other).to_string(), p))),
                         }
