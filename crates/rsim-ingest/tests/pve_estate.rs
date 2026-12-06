@@ -135,6 +135,7 @@ fn neighbour(iface: &str, ip: &str, mac: &str, i: u64) -> NeighbourRow {
 
 fn collected() -> Collected {
     Collected {
+        link_mtu: Default::default(),
         addresses: vec![AddressRow {
             interface: "pppoe0".into(),
             prefix: "203.0.113.10/32".into(),

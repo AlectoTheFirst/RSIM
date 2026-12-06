@@ -5,8 +5,8 @@
 pub use rsim_core::VlanTag;
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, FlowState, FunctionId,
-    FunctionKind, Match, NetFunction, PacketSet, PortCond, PortId, ReasonCode, RulePredicate,
-    SourceSpan,
+    FunctionKind, Match, MtuCondition, NetFunction, Outcome, PacketSet, PortCond, PortId,
+    ReasonCode, RulePredicate, SourceSpan,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -460,6 +460,15 @@ impl NetFunction for TagStack {
                         state,
                     ),
                 );
+            }
+        }
+        let c = match self.op {
+            TagOp::Push(_) => MtuCondition::TagPush,
+            TagOp::Pop(_) | TagOp::Untag(_) => MtuCondition::TagPop,
+        };
+        for b in &mut out {
+            if matches!(b.outcome, Outcome::Forward(_)) {
+                b.mtu = Some(c);
             }
         }
         out

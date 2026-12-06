@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rsim_core::{
     AlternativeKind, Context, Delay, Destination, DeviceId, FlowState, FunctionId, InterfaceId,
-    PacketSet, Reason, ReasonCode, SourceSpan, TraceStep, Verdict, VerdictKind,
+    PacketSet, PathMtu, Reason, ReasonCode, SourceSpan, TraceStep, Verdict, VerdictKind,
 };
 
 /// The result of a query over all of its paths for one part of the packets.
@@ -154,6 +154,7 @@ impl Run {
                 state: &end.state,
                 packets: &self.input,
                 delay: Delay::zero(),
+                mtu: None,
             }),
             RunBody::Walked(nodes) => walk_branches(nodes, run, &mut out),
         }
@@ -183,6 +184,8 @@ pub struct BranchView<'a> {
     /// The packets at the end of the branch.
     pub packets: &'a PacketSet,
     pub delay: Delay,
+    /// The MTU of the path. `None` if no step is a link.
+    pub mtu: Option<PathMtu>,
 }
 
 /// The answer to the reply of one delivered forward branch.
@@ -282,6 +285,7 @@ fn walk_branches<'a>(nodes: &'a [ExecNode], run: usize, out: &mut Vec<BranchView
         }
         if let Some(end) = &edge.end {
             let delay = path.iter().fold(Delay::zero(), |d, s| d.add(&s.delay));
+            let mtu = PathMtu::of(path.iter().map(|s| (&s.function, s.mtu.as_ref())));
             out.push(BranchView {
                 index: out.len(),
                 run,
@@ -291,6 +295,7 @@ fn walk_branches<'a>(nodes: &'a [ExecNode], run: usize, out: &mut Vec<BranchView
                 state: &end.state,
                 packets: &edge.step.output,
                 delay,
+                mtu,
             });
         }
         path.pop();

@@ -633,6 +633,7 @@ fn the_encapsulation_clears_the_ingress_of_the_tenant() {
         underlay: rsim_core::VrfId::new("default"),
         next: fid("r1/vxlan/route"),
         router_macs: None,
+        overhead: rsim_functions::Overhead::default(),
     };
     assert!(encap.clears().contains(&ContextAttr::IngressInterface));
     let ctx = Context {
@@ -690,6 +691,7 @@ fn exit_mark_default_route_ipv6_gateway_does_not_exit_ipv4_packets() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let egress = Egress {
+        mtu: None,
         meta: Meta::new("r1/out/eth0", "r1", &profile),
         interface: InterfaceId::new("eth0"),
         mode: EgressMode::Transparent,
@@ -746,6 +748,7 @@ fn validate_composition_rejects_unprovided_attribute_on_bidirectional_cycle() {
     let r2 = Dev::new("r2", profile);
     b.add(r1.ingress("eth0", "need-nh", 1));
     b.add(Egress {
+        mtu: None,
         meta: Meta::new("r1/need-nh", "r1", &generic_router()),
         interface: InterfaceId::new("eth0"),
         mode: EgressMode::Routed,
@@ -974,6 +977,7 @@ fn vxlan_encap_falls_back_to_vrf_when_bridge_domain_has_no_vni() {
         },
         next: fid("leaf1/underlay"),
         router_macs: None,
+        overhead: rsim_functions::Overhead::default(),
     };
     let ctx = Context {
         bridge_domain: Attr::Known(rsim_core::BridgeDomainId::new("bd99")),

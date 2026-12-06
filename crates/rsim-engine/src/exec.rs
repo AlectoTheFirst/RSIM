@@ -1049,6 +1049,7 @@ fn trace_step(f: &dyn NetFunction, input: &PacketSet, b: &Branch) -> TraceStep {
             queue: b.ctx.queue.clone(),
         },
         rate_condition: b.rate_condition.clone(),
+        mtu: b.mtu,
         assumption: b.assumption.clone(),
         rib_guard: if f.kind() == FunctionKind::RouteLookup {
             b.rib_guard.unwrap_or(RibGuardFlag::NotChecked)

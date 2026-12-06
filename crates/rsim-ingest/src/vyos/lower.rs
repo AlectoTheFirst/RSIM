@@ -882,6 +882,7 @@ pub fn lower_in(
             None => (None, Rewrite::default(), Tag::Keep),
         };
         l.add(Egress {
+            mtu: None,
             meta,
             interface: InterfaceId::new(&i.name),
             mode: EgressMode::Routed,
@@ -1251,6 +1252,7 @@ impl L<'_> {
             peers,
             WireguardSettings {
                 dscp: FieldValue::Known(super::profile::WIREGUARD_OUTER_DSCP),
+                overhead: super::profile::WIREGUARD_OVERHEAD,
                 listen_port: i.port.as_deref().and_then(|x| x.parse().ok()),
                 unknown,
                 src_zone,

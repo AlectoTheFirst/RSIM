@@ -203,7 +203,45 @@ pub struct BranchJson {
     pub verdict: VerdictJson,
     pub packets: PacketSetJson,
     pub delay: DelayJson,
+    /// Path MTU
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<PathMtuJson>,
     pub steps: Vec<TraceStepJson>,
+}
+
+/// Path MTU
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PathMtuJson {
+    pub bytes: Option<u64>,
+    pub upper_bound: bool,
+    /// Links outside a tunnel
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_tunnel: Option<MtuBoundJson>,
+    /// Links inside a tunnel
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside_tunnel: Option<MtuBoundJson>,
+    pub missing: Vec<MtuGapJson>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MtuBoundJson {
+    pub bytes: Option<u64>,
+    pub upper_bound: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MtuGapJson {
+    /// MTU gap kind
+    pub kind: String,
+    pub function: String,
+}
+
+/// MTU condition
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MtuConditionJson {
+    /// MTU condition kind
+    pub kind: String,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -245,6 +283,9 @@ pub struct TraceStepJson {
     pub flood_copy: Option<FloodCopyJson>,
     pub qos: QosJson,
     pub rate_condition: Option<RateConditionJson>,
+    /// MTU condition
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<MtuConditionJson>,
     pub rib_guard: String,
     /// Assumption
     #[serde(default, skip_serializing_if = "Option::is_none")]

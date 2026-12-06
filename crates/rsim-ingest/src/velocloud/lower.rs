@@ -682,6 +682,7 @@ impl<'a> L<'a> {
             let meta = self.meta(&format!("out/{}", i.name), vec![i.span.clone()]);
             let link = self.link(&i.name);
             self.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&i.name),
                 mode: EgressMode::Routed,
@@ -1628,6 +1629,7 @@ impl<'a> L<'a> {
                     None => NextHop::Connected,
                 },
                 next: self.id("nexthop/wan"),
+                overhead: super::profile::VCMP_OVERHEAD,
             });
         }
     }
@@ -1798,6 +1800,7 @@ impl<'a> L<'a> {
             let exit = link.is_none().then_some(ExitMark::AccessLink);
             let rewrite = self.far_rewrite(&iface);
             self.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&iface),
                 mode: EgressMode::Routed,
@@ -1896,6 +1899,7 @@ impl<'a> L<'a> {
             let meta = self.meta(&format!("out/{iface}"), l.spans.clone());
             let rewrite = self.far_rewrite(&iface);
             self.add(Egress {
+                mtu: None,
                 meta,
                 interface: InterfaceId::new(&iface),
                 mode: EgressMode::Routed,
@@ -2234,6 +2238,7 @@ fn transport(
         egress.insert(InterfaceId::new(&m.port), id(&format!("out/{}", m.port)));
         p2p.insert(InterfaceId::new(&m.port), m.edge.clone());
         functions.push(Arc::new(Egress {
+            mtu: None,
             meta: meta(&format!("out/{}", m.port), m.spans.clone()),
             interface: InterfaceId::new(&m.port),
             mode: EgressMode::Routed,
@@ -2261,6 +2266,7 @@ fn transport(
         egress.insert(InterfaceId::new(&port), id(&format!("out/{port}")));
         p2p.insert(InterfaceId::new(&port), format!("gateway {g}"));
         functions.push(Arc::new(Egress {
+            mtu: None,
             meta: meta(&format!("out/{port}"), vec![span.clone()]),
             interface: InterfaceId::new(&port),
             mode: EgressMode::Routed,

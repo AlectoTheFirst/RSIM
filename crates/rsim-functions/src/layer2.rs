@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rsim_core::{
     AddrField, Alternative, AlternativeKind, Attr, Branch, BridgeDomainId, Context, ContextAttr,
     Dependency, Destination, EndpointId, FieldValue, FloodCopy, FlowState, FunctionId,
-    FunctionKind, InterfaceId, Mac, MacCond, Match, NetFunction, Outcome, PacketSet, PortCond,
-    PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan,
+    FunctionKind, InterfaceId, Mac, MacCond, Match, MtuCondition, NetFunction, Outcome, PacketSet,
+    PortCond, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan,
     TriePrefixTable, VlanTag,
 };
 
@@ -1187,7 +1187,7 @@ impl NetFunction for PortEgress {
                         state,
                     );
                     let spans = p.link.as_ref().map(LinkFacts::spans).unwrap_or_default();
-                    b = b.with_spans(spans);
+                    b = b.with_spans(spans).with_mtu(MtuCondition::Link(None));
                     if count > 1 {
                         b = b.with_alternative(Alternative {
                             kind: AlternativeKind::Choice,
@@ -1215,16 +1215,18 @@ impl NetFunction for PortEgress {
                 for (_, e, matched) in mp.matched {
                     push_nonempty(
                         &mut out,
-                        self.meta.branch(
-                            matched,
-                            Outcome::Deliver(Destination::Endpoint(e.clone())),
-                            Reason::new(
-                                ReasonCode::Delivered,
-                                format!("deliver to {e} on port {} {shown}", self.port),
-                            ),
-                            delivered.clone(),
-                            state,
-                        ),
+                        self.meta
+                            .branch(
+                                matched,
+                                Outcome::Deliver(Destination::Endpoint(e.clone())),
+                                Reason::new(
+                                    ReasonCode::Delivered,
+                                    format!("deliver to {e} on port {} {shown}", self.port),
+                                ),
+                                delivered.clone(),
+                                state,
+                            )
+                            .with_mtu(MtuCondition::Link(None)),
                     );
                 }
                 push_nonempty(

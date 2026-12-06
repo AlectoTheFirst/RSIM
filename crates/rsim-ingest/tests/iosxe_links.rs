@@ -2310,6 +2310,24 @@ fn the_mtu_of_show_interfaces_is_the_layer_3_mtu() {
 }
 
 #[test]
+fn the_egress_of_an_interface_has_the_layer_3_mtu_of_the_interface() {
+    let t = twin_of(routers());
+    let mtu = |device: &str, interface: &str| {
+        t.functions()
+            .find_map(|f| {
+                let any: &dyn std::any::Any = f.as_ref();
+                let e = any.downcast_ref::<rsim_functions::Egress>()?;
+                (e.meta.device.as_str() == device && e.interface.as_str() == interface)
+                    .then_some(e.mtu)
+            })
+            .unwrap_or_else(|| panic!("no egress {device}:{interface}"))
+    };
+    assert_eq!(mtu("pe1", "Bundle-Ether10"), Some(9202));
+    assert_eq!(mtu("pe1", "Bundle-Ether20.100"), Some(1500));
+    assert_eq!(mtu("edge1", "GigabitEthernet0/0/0"), Some(1500));
+}
+
+#[test]
 fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_glbp() {
     let standby = replace(
         "hsrp",

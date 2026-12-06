@@ -27,3 +27,10 @@ pub fn profile() -> VendorProfile {
         )],
     }
 }
+
+/// The bytes that a VCMP encapsulation adds to a packet. No published
+/// document gives the VCMP header, so the value is not known.
+pub const VCMP_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
+    ipv4: None,
+    ipv6: None,
+};

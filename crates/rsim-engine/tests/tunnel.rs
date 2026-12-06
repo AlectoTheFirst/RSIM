@@ -161,3 +161,31 @@ fn a_packet_that_is_encapsulated_already_is_unknown_at_the_tunnel_end() {
         FunctionId::new("leaf1/vxlan-encap")
     );
 }
+
+#[test]
+fn the_trace_holds_the_vxlan_overhead_and_the_path_mtu_is_an_upper_bound_with_no_collected_mtu() {
+    use rsim_core::{MtuCondition, MtuGap};
+    let twin = twin();
+    let a = run(&twin, &tcp("10.1.0.10", 40000, "10.2.0.10", 22));
+    let b = &a.branches()[0];
+    let mtu = |f: &str| {
+        b.steps
+            .iter()
+            .find(|s| s.function.as_str() == f)
+            .and_then(|s| s.mtu)
+    };
+    assert_eq!(
+        mtu("leaf1/vxlan-encap"),
+        Some(MtuCondition::Encapsulation(Some(50)))
+    );
+    assert_eq!(mtu("leaf2/vxlan-decap"), Some(MtuCondition::Decapsulation));
+    let m = b.mtu.as_ref().expect("the path has links");
+    assert!(
+        m.inside_tunnel.is_some() && m.outside_tunnel.is_some(),
+        "{m:?}"
+    );
+    let all = m.all();
+    assert_eq!((all.bytes, all.upper_bound), (None, true));
+    assert!(m.missing.iter().all(|g| matches!(g, MtuGap::Link(_))));
+    assert!(!m.missing.is_empty());
+}

@@ -601,6 +601,7 @@ impl L<'_> {
                         peer: TunnelPeer::Fixed(*peer),
                         vnis: vnis.clone(),
                         outer: outer(),
+                        overhead: super::profile::VXLAN_OVERHEAD,
                         underlay: VrfId::new(super::lower::DEFAULT_VRF),
                         next,
                         router_macs: None,
@@ -631,6 +632,7 @@ impl L<'_> {
                                 peer: TunnelPeer::Fixed(g),
                                 vnis: vnis.clone(),
                                 outer: outer(),
+                                overhead: super::profile::VXLAN_OVERHEAD,
                                 underlay: VrfId::new(super::lower::DEFAULT_VRF),
                                 next,
                                 router_macs: None,
@@ -915,6 +917,7 @@ impl L<'_> {
                 .map(|(v, x)| (Segment::Vrf(VrfId::new(v)), x.vni))
                 .collect(),
             outer: outer(),
+            overhead: super::profile::VXLAN_OVERHEAD,
             underlay: VrfId::new(super::lower::DEFAULT_VRF),
             next,
             router_macs: Some(RouterMacs {

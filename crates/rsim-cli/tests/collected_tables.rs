@@ -256,6 +256,16 @@ fn path_mtu_on_a_store_twin_reads_the_collected_mtu() {
             || r1.observed.as_ref().is_some_and(|x| x["mtu"] == 1500),
         "{r1:?}"
     );
+    // The egress of an interface with a collected `links` row has its MTU.
+    let egress: Vec<Option<u64>> = t
+        .functions()
+        .filter_map(|f| {
+            let any: &dyn std::any::Any = f.as_ref();
+            let e = any.downcast_ref::<rsim_functions::Egress>()?;
+            (e.meta.device.as_str() == "r1").then_some(e.mtu)
+        })
+        .collect();
+    assert!(egress.contains(&Some(1500)), "{egress:?}");
 }
 
 #[test]

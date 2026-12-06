@@ -120,6 +120,7 @@ impl Dev {
         line: u32,
     ) -> Egress {
         Egress {
+            mtu: None,
             meta: self.meta(&format!("out/{iface}"), line, line),
             interface: InterfaceId::new(iface),
             mode,
