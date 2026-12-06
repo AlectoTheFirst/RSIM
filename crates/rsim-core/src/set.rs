@@ -11,7 +11,7 @@ use crate::addr::Prefix;
 use crate::bits::{self, Bank, FieldBits, level};
 use crate::describe::{DescCubes, build_desc_base};
 use crate::field::FieldValue;
-use crate::packet_set::Uniform;
+use crate::packet_set::{PacketSet, Uniform};
 use crate::predicate::{AddrCond, FlagsCond, FragmentCond, MacCond, Match, PortCond, ValueCond};
 
 /// The frozen base of the packet sets of one twin: the relation "original
@@ -517,7 +517,8 @@ impl SetArena {
         self.lock().fault.clone()
     }
 
-    /// The number of nodes of this arena, without the base.
+    /// The number of nodes that this arena made, without the base. A node
+    /// that a sweep freed counts.
     pub fn local_nodes(&self) -> usize {
         self.lock().dd.local_nodes()
     }
@@ -538,6 +539,69 @@ impl SetArena {
         if g.kind.is_none() {
             g.kind = Some(Kind::Summary);
             reserve_room(&mut g.dd, &self.base.summary_room, self.budget);
+        }
+    }
+
+    /// The number of local nodes that hold a function. A sweep frees the
+    /// others (`SetArena::sweep`).
+    pub fn live_nodes(&self) -> usize {
+        self.lock().dd.live_nodes()
+    }
+
+    /// The number of nodes that the sweeps of this arena freed.
+    pub fn freed_nodes(&self) -> usize {
+        self.lock().dd.freed_nodes()
+    }
+
+    /// Turns the reuse of the slots of swept nodes on or off
+    /// (`rsim_dd::Dd::set_reuse`).
+    pub fn set_slot_reuse(&self, on: bool) {
+        self.lock().dd.set_reuse(on);
+    }
+
+    /// True if the arena has no fault, and its live local nodes are at least
+    /// `threshold` and at least twice the live local nodes after the last
+    /// sweep.
+    pub fn sweep_due(&self, threshold: usize) -> bool {
+        let g = self.lock();
+        g.fault.is_none() && g.dd.sweep_due(threshold)
+    }
+
+    /// Sweeps each local node that no root reaches (`rsim_dd::Dd::collect`).
+    /// `roots` calls its argument with each set that the caller keeps, and
+    /// a set of another arena is not a root. The compiled predicates and the
+    /// cubes of the arena are roots too. The sweep drops the results of the
+    /// unary operations and of the QoS field reads. Each kept set keeps its
+    /// edge. A fault of the sweep is the fault of the arena. Gives the
+    /// number of swept nodes.
+    pub fn sweep(&self, roots: impl FnOnce(&mut dyn FnMut(&PacketSet))) -> usize {
+        let mut edges = Vec::new();
+        roots(&mut |s: &PacketSet| {
+            if std::ptr::eq(Arc::as_ptr(s.arena()), self) {
+                edges.push(s.edge());
+            }
+        });
+        let mut g = self.lock();
+        if g.fault.is_some() {
+            return 0;
+        }
+        let inner = &mut *g;
+        edges.extend(
+            inner
+                .compiled
+                .values()
+                .flat_map(|c| [c.definite, c.upper])
+                .flatten()
+                .chain(inner.cubes.values().copied()),
+        );
+        inner.memo = BTreeMap::new();
+        inner.qos = BTreeMap::new();
+        match inner.dd.collect(&edges) {
+            Ok(n) => n,
+            Err(e) => {
+                inner.fault = Some(e);
+                0
+            }
         }
     }
 

@@ -39,6 +39,12 @@ impl FlowState {
         self.sessions.get(device).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Each session, by device and in creation order.
+    pub(crate) fn all_sessions(&self) -> impl Iterator<Item = &Session> {
+        let FlowState { sessions } = self;
+        sessions.values().flatten()
+    }
+
     pub fn session(&self, device: &DeviceId, index: u32) -> Option<&Session> {
         self.sessions.get(device)?.get(index as usize)
     }

@@ -148,6 +148,81 @@ proptest! {
         prop_assert_eq!(&p2, &pool);
         prop_assert_eq!(again.local_nodes(), 0);
     }
+
+    #[test]
+    fn a_sweep_keeps_each_root_and_changes_no_result(
+        twin in prop::collection::vec(step(), 1..20),
+        query in prop::collection::vec(step(), 1..60),
+        keep in prop::collection::vec(any::<bool>(), 60),
+    ) {
+        let mut root = Dd::new(N);
+        let mut pool = vec![Edge::TRUE, Edge::FALSE];
+        run(&mut root, &mut pool, &twin).unwrap();
+        let frozen = root.freeze().unwrap();
+        let mut plain = Dd::scratch(Arc::clone(&frozen), None);
+        let mut swept = Dd::scratch(Arc::clone(&frozen), None);
+        let (mut p_plain, mut p_swept) = (pool.clone(), pool);
+        for (k, s) in query.iter().enumerate() {
+            run(&mut plain, &mut p_plain, std::slice::from_ref(s)).unwrap();
+            run(&mut swept, &mut p_swept, std::slice::from_ref(s)).unwrap();
+            if !keep[k] && p_plain.len() > 2 {
+                p_plain.pop();
+                p_swept.pop();
+            }
+            swept.collect(&p_swept).unwrap();
+            swept.validate().unwrap();
+        }
+        prop_assert!(swept.live_nodes() <= plain.live_nodes());
+        prop_assert!(swept.local_nodes() >= plain.local_nodes());
+        for (i, (a, b)) in p_plain.iter().zip(&p_swept).enumerate() {
+            prop_assert_eq!(plain.sat_count(*a).unwrap(), swept.sat_count(*b).unwrap());
+            prop_assert_eq!(plain.size(*a).unwrap(), swept.size(*b).unwrap());
+            for (c, d) in p_plain.iter().zip(&p_swept).skip(i) {
+                prop_assert_eq!(a == c, b == d);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sweep_frees_the_nodes_that_no_root_reaches_and_reuses_their_slots() {
+    let frozen = Dd::new(N).freeze().unwrap();
+    let mut dd = Dd::scratch(frozen, None);
+    let keep = dd.var(0).unwrap();
+    sample(&mut dd);
+    let made = dd.local_nodes();
+    let live = dd.live_nodes();
+    assert!(dd.collect(&[keep]).unwrap() > 0);
+    assert_eq!(dd.live_nodes(), 1);
+    assert_eq!(dd.local_nodes(), made);
+    assert_eq!(dd.var(0).unwrap(), keep);
+    // The function comes back in the free slots with the same members.
+    let again = sample(&mut dd);
+    assert_eq!(dd.live_nodes(), live);
+    assert_eq!(dd.sat_count(again).unwrap(), 1u128 << (N - 8));
+    dd.validate().unwrap();
+}
+
+#[test]
+fn an_edge_to_a_swept_node_gives_an_error_with_no_reuse() {
+    let frozen = Dd::new(N).freeze().unwrap();
+    let mut dd = Dd::scratch(frozen, None);
+    dd.set_reuse(false);
+    let keep = dd.var(1).unwrap();
+    let gone = dd.var(2).unwrap();
+    dd.collect(&[keep]).unwrap();
+    assert!(dd.and(keep, gone).is_err());
+    assert!(dd.and(keep, keep).is_ok());
+    let v = dd.var(3).unwrap();
+    assert_ne!(v, gone);
+    dd.validate().unwrap();
+}
+
+#[test]
+fn a_root_arena_does_not_sweep() {
+    let mut dd = Dd::new(N);
+    let v = dd.var(0).unwrap();
+    assert!(dd.collect(&[v]).is_err());
 }
 
 fn sample(dd: &mut Dd) -> Edge {
@@ -432,4 +507,21 @@ fn an_arena_with_start_room_gives_the_same_edges_as_an_arena_with_none() {
     let h = plain.var(N - 1).unwrap();
     assert_eq!(g, h);
     roomy.validate().unwrap();
+}
+
+#[test]
+fn the_node_budget_counts_the_nodes_made_also_after_a_sweep() {
+    let frozen = Dd::new(N).freeze().unwrap();
+    let mut dd = Dd::scratch(frozen, Some(4));
+    let keep = dd.var(0).unwrap();
+    for l in 1..4 {
+        dd.var(l).unwrap();
+    }
+    assert!(matches!(dd.var(4), Err(DdError::NodeBudget { budget: 4 })));
+    dd.collect(&[keep]).unwrap();
+    assert_eq!(dd.live_nodes(), 1);
+    assert_eq!(dd.local_nodes(), 4);
+    assert!(matches!(dd.var(4), Err(DdError::NodeBudget { budget: 4 })));
+    assert_eq!(dd.var(0).unwrap(), keep);
+    dd.validate().unwrap();
 }
