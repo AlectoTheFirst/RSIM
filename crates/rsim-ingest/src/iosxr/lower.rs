@@ -131,6 +131,9 @@ pub(crate) struct Hops<'a> {
     /// The static routes of the config and the routing defaults, for the
     /// computed route table of the RIB guard.
     pub(crate) config_statics: &'a [nxos::config::StaticRoute],
+    /// The interface names of the device, for the interface of a static
+    /// route.
+    pub(crate) names: &'a crate::names::Names,
     pub(crate) platform: Platform,
     pub(crate) ospf: Option<&'a crate::ospf::DeviceOspf>,
     pub(crate) pass: &'a crate::scenario::Pass,
@@ -388,6 +391,7 @@ pub fn lower(
         resolver: &resolver,
         computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
         config_statics: &cfg.static_routes,
+        names: &names,
         ospf: ext.ospf.as_ref(),
         platform: Platform::Iosxr,
         pass: &ext.pass,
@@ -1433,10 +1437,11 @@ pub(crate) fn fib(
                         ),
                     )
                 } else if let Some(i) = &r.interface {
+                    let i = hops.names.resolve(i);
                     Candidate::new(
                         p,
                         r.preference,
-                        Route::new(RouteKind::Static, vec![hop(l, i, gw)], span),
+                        Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
                     )
                 } else {
                     Candidate::via(
@@ -1601,10 +1606,11 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
                 ),
             )
         } else if let Some(i) = &r.interface {
+            let i = hops.names.resolve(i);
             Candidate::new(
                 p,
                 r.preference,
-                Route::new(RouteKind::Static, vec![hop(l, i, gw)], span),
+                Route::new(RouteKind::Static, vec![hop(l, &i, gw)], span),
             )
         } else {
             Candidate::via(

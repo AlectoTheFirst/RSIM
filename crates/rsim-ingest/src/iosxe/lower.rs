@@ -324,6 +324,9 @@ pub fn lower(
     // `arp_vrfs` gives its ARP table, else to `arp/<vrf>`, which gives
     // `Unknown`.
     let rib = st.l3.rib.as_ref().and_then(|x| x.as_ref().ok());
+    for n in rib.iter().flat_map(|r| &r.notes) {
+        l.note(n.clone());
+    }
     if st.l3.rib.is_none() {
         l.note(
             "no route table section, each route lookup unknown, static routes of the config not lowered"
@@ -361,6 +364,7 @@ pub fn lower(
             resolver: &resolver,
             computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
             config_statics: &cfg.static_routes,
+            names: &names,
             ospf: ext.ospf.as_ref(),
             platform: Platform::Iosxe,
             pass: &ext.pass,

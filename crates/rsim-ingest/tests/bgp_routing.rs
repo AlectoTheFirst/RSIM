@@ -1586,3 +1586,13 @@ fn the_control_summary_has_each_session_and_the_state_that_a_layer_gives() {
     assert!(!s.control.adjacencies.iter().any(|a| a.device == "x2"));
     assert!(s.control.adjacencies.len() < base.control.adjacencies.len());
 }
+
+#[test]
+fn the_short_interface_name_of_a_static_route_resolves_to_the_config_name() {
+    let e = assemble(with_x3_static("192.0.2.77/32 Te0/0/0/0"));
+    let (_, _, hops) = row(&e, "x3", "192.0.2.77/32");
+    assert!(
+        hops.iter().all(|h| h.contains("TenGigE0/0/0/0")) && !hops.is_empty(),
+        "{hops:?}"
+    );
+}

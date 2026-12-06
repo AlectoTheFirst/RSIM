@@ -1496,3 +1496,21 @@ fn an_acl_entry_with_a_word_that_is_not_read_is_unknown_before_a_wider_permit() 
         assert!(!has(&steps, "edge1/route"), "{steps:#?}");
     }
 }
+
+#[test]
+fn the_global_table_stays_when_the_section_of_all_vrfs_is_not_collected() {
+    let doc = iosxe::read_text(CONFIG);
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    let global = "Gateway of last resort is 198.51.100.5 to network 0.0.0.0\n\nS*    0.0.0.0/0 [1/0] via 198.51.100.5\n";
+    let mut s = with_section("rib_global", global);
+    s.remove("rib");
+    let st = iosxe::state::read(&s, &iosxe::names(&cfg));
+    let rib = st.l3.rib.unwrap().expect("the global table is read");
+    assert!(rib.paths.iter().all(|p| p.vrf == "default"));
+    assert_eq!(rib.paths.len(), 1);
+    assert_eq!(rib.notes.len(), 1, "{:?}", rib.notes);
+    assert!(rib.notes[0].starts_with("section rib not collected"));
+}
