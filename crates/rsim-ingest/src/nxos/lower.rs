@@ -259,7 +259,7 @@ pub fn lower(
     }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description
-            && sum.entries.contains_key(&i.name)
+            && (sum.entries.contains_key(&i.name) || sum.channel.contains_key(&i.name))
         {
             sum.descriptions
                 .insert(i.name.clone(), (text.clone(), l.span(*lines)));

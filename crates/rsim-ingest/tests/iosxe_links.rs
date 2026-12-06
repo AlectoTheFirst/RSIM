@@ -697,7 +697,11 @@ fn the_summary_of_the_router() {
     assert_eq!(
         rows,
         [
-            ("GigabitEthernet0".into(), Some("pe1"), Some("Gi0/0/0/3")),
+            (
+                "GigabitEthernet0".into(),
+                Some("pe1.example.test"),
+                Some("Gi0/0/0/3")
+            ),
             (
                 "GigabitEthernet0/0/1".into(),
                 Some("pe3"),

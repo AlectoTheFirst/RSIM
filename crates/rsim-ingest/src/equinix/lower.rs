@@ -454,6 +454,7 @@ pub fn lower_with(
         if c.state
             .as_deref()
             .is_some_and(|s| ENDED_STATES.contains(&s))
+            && items.iter().all(|x| agree(x, c))
         {
             plan.row.verdict = Verdict::Ended;
             plans.push(plan);

@@ -36,15 +36,14 @@ pub struct GroupState {
 pub use crate::links::Neighbour;
 
 /// The name of a neighbour: the text without a serial number in
-/// parentheses (CDP of NX-OS) and without the domain, in lower case.
+/// parentheses (CDP of NX-OS), with its domain, in lower case.
 pub fn neighbour_name(s: &str) -> Option<String> {
     let s = s.trim();
     let s = match s.find('(') {
         Some(i) if s.ends_with(')') => s[..i].trim(),
         _ => s,
     };
-    let s = s.split('.').next().unwrap_or(s).trim();
-    (!s.is_empty() && s != "null").then(|| s.to_ascii_lowercase())
+    (!s.is_empty() && s != "null" && !s.starts_with('.')).then(|| s.to_ascii_lowercase())
 }
 
 /// A peer tunnel end of `show nve peers`.
@@ -628,10 +627,10 @@ mod tests {
     }
 
     #[test]
-    fn a_neighbour_name_has_no_domain_and_no_serial() {
+    fn a_neighbour_name_keeps_its_domain_and_has_no_serial() {
         assert_eq!(
-            neighbour_name("leaf2.example.test(FDO1234)"),
-            Some("leaf2".into())
+            neighbour_name("Leaf2.example.test(FDO1234)"),
+            Some("leaf2.example.test".into())
         );
         assert_eq!(neighbour_name("Leaf2"), Some("leaf2".into()));
         assert_eq!(neighbour_name("null"), None);

@@ -914,6 +914,7 @@ impl L<'_> {
         // The collected MAC table.
         let mut missing: BTreeSet<u16> = BTreeSet::new();
         let mut own_rows: BTreeMap<(u16, Mac), (String, SourceSpan)> = BTreeMap::new();
+        let mut rows: BTreeMap<(u16, Mac), Vec<(String, SourceSpan)>> = BTreeMap::new();
         for r in &col.macs {
             let (Ok(v), Some(m)) = (u16::try_from(r.vlan), state::mac(&r.mac)) else {
                 continue;
@@ -931,14 +932,34 @@ impl L<'_> {
             let Some(port) = r.port.as_deref().map(port_of) else {
                 continue;
             };
-            sum.macs.insert((v, m), (port.clone(), r.span.clone()));
-            tables.entry(self.bd(v)).or_default().insert(
-                m,
-                MacEntry {
-                    port: PortId::new(port),
-                    spans: vec![r.span.clone()],
-                },
-            );
+            rows.entry((v, m)).or_default().push((port, r.span.clone()));
+        }
+        // A MAC with rows on 2 or more ports of one VLAN goes to a sink that
+        // gives `Unknown`.
+        for ((v, m), list) in rows {
+            let ports: BTreeSet<&String> = list.iter().map(|(p, _)| p).collect();
+            let spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
+            let port = if ports.len() > 1 {
+                let names: Vec<&str> = ports.iter().map(|p| p.as_str()).collect();
+                let why = format!(
+                    "VLAN {v} MAC {m:?}: rows of the MAC table on the ports {}",
+                    names.join(", ")
+                );
+                self.note(format!("{why}, not known"));
+                let f = format!("mac-dup/vlan{v}/{m:?}");
+                let sink = self.sink(&f, why, spans[0].clone());
+                self.add(sink);
+                egress.insert(PortId::new(&f), self.id(&f));
+                PortId::new(&f)
+            } else {
+                let (port, span) = &list[0];
+                sum.macs.insert((v, m), (port.clone(), span.clone()));
+                PortId::new(port)
+            };
+            tables
+                .entry(self.bd(v))
+                .or_default()
+                .insert(m, MacEntry { port, spans });
         }
 
         for v in missing {

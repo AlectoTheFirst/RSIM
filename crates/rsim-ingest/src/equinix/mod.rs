@@ -69,6 +69,20 @@ pub fn summary(account: &Account) -> Summaries {
         });
     }
     for b in &account.bindings {
+        let by_name: std::collections::BTreeSet<&str> = account
+            .ports
+            .iter()
+            .filter(|p| p.name == b.fabric_port)
+            .map(|p| p.uuid.as_str())
+            .collect();
+        if by_name.len() > 1 && !account.ports.iter().any(|p| p.uuid == b.fabric_port) {
+            notes.push(format!(
+                "the binding of {} names {} Fabric ports of the account, no binding",
+                b.fabric_port,
+                by_name.len()
+            ));
+            continue;
+        }
         let found = account
             .ports
             .iter()
@@ -124,11 +138,7 @@ pub fn summary(account: &Account) -> Summaries {
         }
     }
     for (uuid, plan) in &low.ports {
-        for leg in plan
-            .legs
-            .iter()
-            .filter(|l| !l.port_based && l.near.inner.is_none())
-        {
+        for leg in plan.legs.iter().filter(|l| l.near.inner.is_none()) {
             // A leg to a Network Edge interface gives no transit.
             let rsim_functions::FarEnd::Port { port, tags, .. } = &leg.far else {
                 continue;
@@ -140,10 +150,11 @@ pub fn summary(account: &Account) -> Summaries {
             if tags.inner.is_some() || here.as_str() >= port.as_str() {
                 continue;
             }
+            let tag = |v: u16| (!leg.port_based).then_some(v);
             s.transits.push(crate::links::Transit {
                 circuit: leg.circuit.clone(),
-                a: (here, leg.near.outer.vlan),
-                b: (port.to_string(), tags.outer.vlan),
+                a: (here, tag(leg.near.outer.vlan)),
+                b: (port.to_string(), tag(tags.outer.vlan)),
                 span: leg.spans[0].clone(),
             });
         }

@@ -449,3 +449,44 @@ fn a_masked_connection_shows_no_service_key() {
     assert!(!text.contains("fake-service-key"), "{text}");
     assert!(text.contains("authenticationKey"));
 }
+
+#[test]
+fn an_ended_circuit_whose_items_differ_is_unknown() {
+    let ended = |tag| {
+        circuit(
+            "c-e",
+            Some("DEPROVISIONED"),
+            colo("p1", dot1q(100)),
+            colo("p2", dot1q(tag)),
+        )
+    };
+    let p = Parsed::new(&sections(&[
+        ("ports", ports()),
+        ("connections", json!([ended(100), ended(101)])),
+    ]));
+    let account = equinix::read(ACCT, &p);
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(unknown(&l, "c-e"), "the 2 items of the circuit c-e differ");
+}
+
+#[test]
+fn a_binding_by_a_name_of_2_fabric_ports_binds_no_port() {
+    let named = |uuid: &str| {
+        let mut p = port(uuid, "ACTIVE", "DOT1Q", None);
+        p["name"] = json!("lab-shared");
+        p
+    };
+    let p = Parsed::new(&sections(&[
+        ("ports", json!([named("p1"), named("p2")])),
+        ("connections", json!([])),
+        (
+            "bindings",
+            json!([{"fabric_port": "lab-shared", "device": "sw-a", "port": "e1"}]),
+        ),
+    ]));
+    let s = equinix::summary(&equinix::read(ACCT, &p));
+    assert!(s.account.bindings.is_empty());
+    assert!(s.notes.contains(
+        &"the binding of lab-shared names 2 Fabric ports of the account, no binding".to_string()
+    ));
+}
