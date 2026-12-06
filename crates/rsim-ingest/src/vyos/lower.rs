@@ -267,7 +267,7 @@ fn addresses(cfg: &Config, col: &Collected) -> Addrs {
         .iter()
         .filter(|r| !disabled.contains(r.interface.as_str()))
     {
-        if let Some((ip, len)) = iface_addr(&row.prefix) {
+        if let Some((ip, len)) = iface_addr(&row.prefix).filter(|(ip, _)| !ip.is_loopback()) {
             let v = m.entry(row.interface.clone()).or_default();
             if !v.iter().any(|(a, _, _)| *a == ip) {
                 v.push((ip, len, Some(row.span.clone())));
@@ -1019,8 +1019,8 @@ pub fn interface_addresses(cfg: &Config, col: &Collected) -> BTreeMap<String, Ve
 
 /// The summary of a router for the join of the links: each physical
 /// interface with a collected MAC can end a link, and a frame enters it at
-/// its layer 3 hand-off. The source row of an interface is the first row of
-/// the links table with its MAC. Its layer 3 addresses are the addresses of
+/// its layer 3 hand-off. The source row of an interface is its row of the
+/// links table. Its layer 3 addresses are the addresses of
 /// the interface and of its VLAN subinterfaces. Each neighbour row with a
 /// MAC and an address is an ARP row, with the VLAN of its subinterface. A
 /// router has no neighbour section.
@@ -1047,13 +1047,7 @@ pub fn link_summary(
             FunctionId::new(format!("{device}/handoff/{iface}")),
         );
         s.port_macs.insert(iface.clone(), m);
-        if let Some(row) = col
-            .links
-            .iter()
-            .find(|r| r.mac.as_deref().and_then(|x| x.parse::<Mac>().ok()) == Some(m))
-        {
-            s.port_spans.insert(iface.clone(), row.span.clone());
-        }
+        s.port_spans.insert(iface.clone(), l.span.clone());
         if let Some(f) = interface_facts(col, &iface) {
             s.facts.insert(iface.clone(), f);
         }

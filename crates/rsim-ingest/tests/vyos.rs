@@ -1444,6 +1444,46 @@ mod twin {
     }
 
     #[test]
+    fn the_span_of_a_port_is_its_own_row_of_the_links_table() {
+        let row = |name: &str, n: u64| rsim_ingest::collected::LinkRow {
+            interface: name.into(),
+            mac: Some("00:00:5e:00:53:20".into()),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: row_span("r1", "links", "b4", n),
+        };
+        let mut col = collected();
+        col.links = vec![row("bond0", 0), row("eth2", 1)];
+        let cfg = vyos::read(&read_json(CONFIG).unwrap());
+        let sum = vyos::link_summary("r1", "r1/config".into(), &cfg, &col);
+        assert_eq!(sum.port_spans["eth2"], row_span("r1", "links", "b4", 1));
+    }
+
+    #[test]
+    fn the_loopback_network_of_lo_gives_no_connected_route() {
+        let mut col = collected();
+        col.routes.clear();
+        col.addresses.push(AddressRow {
+            interface: "lo".into(),
+            prefix: "127.0.0.1/8".into(),
+            span: row_span("r1", "addresses", "b2", 1),
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "127.0.0.5", 443));
+        let steps: Vec<String> = a
+            .branches()
+            .iter()
+            .flat_map(|b| b.steps.iter().map(|s| format!("{:?}", s.reason)))
+            .collect();
+        assert!(
+            !steps.iter().any(|s| s.contains("127.0.0.0/8")),
+            "{steps:#?}"
+        );
+    }
+
+    #[test]
     fn a_state_option_of_a_policy_route_rule_gives_match_bounds() {
         let config = super::edited(|v| {
             super::put(
