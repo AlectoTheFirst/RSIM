@@ -3439,6 +3439,7 @@ fn assemble_pass(
             checked: sc.checked.is_some(),
             routes: &sc.routes,
             spans: &sc.spans,
+            sourced: &sc.sourced,
         }),
         _ => None,
     };

@@ -523,6 +523,8 @@ pub struct Scenario<'a> {
     pub routes: &'a [RouteEdit],
     /// The spans of the layers of the scenario.
     pub spans: &'a [SourceSpan],
+    /// The devices with a source layer.
+    pub sourced: &'a BTreeSet<String>,
 }
 
 /// The state of the transport of a session in a scenario.
@@ -1020,6 +1022,31 @@ pub fn build(
     }
     collected_down.sort_by(|x, y| x.0.cmp(&y.0));
     collected_down.dedup_by(|x, y| x.0 == y.0);
+    // A session with an end on a device with a source layer is a gap.
+    let sourced = |e: &SessionEnd| scenario.is_some_and(|sc| sc.sourced.contains(&e.device));
+    let changed_ends: BTreeSet<SessionEnd> = sessions
+        .iter()
+        .filter(|s| sourced(&s.a) || sourced(&s.b))
+        .flat_map(|s| [s.a.clone(), s.b.clone()])
+        .collect();
+    collected_down.retain(|(end, state)| {
+        if !changed_ends.contains(end) {
+            return true;
+        }
+        gaps.push((
+            end.device.clone(),
+            Gap {
+                vrf: end.vrf.clone(),
+                families: UNICAST.into_iter().collect(),
+                text: format!(
+                    "neighbor {}: the collected session state is {state}, and a source layer changes the config",
+                    end.neighbor
+                ),
+                spans: Vec::new(),
+            },
+        ));
+        false
+    });
     for (end, _) in &collected_down {
         if let Some(&i) = index.get(&(end.device.clone(), end.vrf.clone()))
             && let Some(n) = processes[i].neighbors.get_mut(&end.neighbor)

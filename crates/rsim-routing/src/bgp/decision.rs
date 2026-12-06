@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::process::{BgpOptions, BgpProcess};
-use super::profile::BgpProfile;
+use super::profile::{BgpProfile, ConfedMed};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{BgpOrigin, BgpPath, LocalOrigin, NeighbourAs, Reason, RouteKey, SessionKind, Unknown};
 
@@ -141,14 +141,8 @@ impl Comparator<'_> {
             .unwrap_or(if self.missing_worst { u32::MAX } else { 0 })
     }
 
-    /// The neighbour AS of `p` for the MED step. With `med_confed`, each
-    /// path with only confederation segments has 1 group, `Confed` of AS 0,
-    /// which RFC 7607 reserves.
     fn med_as(&self, p: &BgpPath) -> NeighbourAs {
-        match p.as_path.neighbour_as() {
-            NeighbourAs::Confed(_) if self.med_confed => NeighbourAs::Confed(super::Asn(0)),
-            n => n,
-        }
+        med_group(self.profile, self.med_confed, p)
     }
 
     fn med_compares(&self, a: &BgpPath, b: &BgpPath) -> bool {
@@ -334,6 +328,22 @@ impl Comparator<'_> {
             }
         }
         Some((win, tie_step))
+    }
+}
+
+/// The group of `p` for the MED step: 2 paths of the same group other than
+/// `Set` compare their MED. A path with only confederation segments is in
+/// `Local` under [`ConfedMed::Local`]. Under [`ConfedMed::Knob`] it is in
+/// `Confed` of AS 0, which RFC 7607 reserves, with `med_confed`, and else in
+/// `Set`.
+pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> NeighbourAs {
+    match (p.as_path.neighbour_as(), profile.confed_med) {
+        (NeighbourAs::Confed(_), ConfedMed::Local) => NeighbourAs::Local,
+        (NeighbourAs::Confed(_), ConfedMed::Knob) if med_confed => {
+            NeighbourAs::Confed(super::Asn(0))
+        }
+        (NeighbourAs::Confed(_), ConfedMed::Knob) => NeighbourAs::Set,
+        (n, _) => n,
     }
 }
 
