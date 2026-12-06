@@ -264,9 +264,9 @@ impl Read<'_> {
 }
 
 /// The items of a page: the objects of its `data` list or of the page as a
-/// list, with the `pagination.total` of the page. A page of another shape
-/// is an error.
-fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>), String> {
+/// list, the `pagination.total` of the page and the count of the elements
+/// of the list. A page of another shape is an error.
+fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>, usize), String> {
     let (items, total) = match page {
         Value::Array(a) => (a, None),
         Value::Object(mut m) => {
@@ -281,7 +281,12 @@ fn page_items(page: Value, path: &str) -> Result<(Vec<Value>, Option<u64>), Stri
         }
         _ => return Err(format!("{path}: a page is not a list")),
     };
-    Ok((items.into_iter().filter(Value::is_object).collect(), total))
+    let n = items.len();
+    Ok((
+        items.into_iter().filter(Value::is_object).collect(),
+        total,
+        n,
+    ))
 }
 
 /// The error of a status of a read. A 404 of an optional Network Edge list
@@ -376,8 +381,7 @@ impl EquinixSource {
             };
             let page: Value = serde_json::from_slice(&body)
                 .map_err(|e| failed(format!("{path}: the answer is not JSON: {e}")))?;
-            let (page, total) = page_items(page, path).map_err(failed)?;
-            let n = page.len();
+            let (page, total, n) = page_items(page, path).map_err(failed)?;
             offset += n;
             items.extend(page);
             match total {
@@ -528,14 +532,14 @@ mod tests {
 
     #[test]
     fn a_page_is_a_data_list_with_a_total_or_a_list() {
-        let (items, total) = page_items(
+        let (items, total, n) = page_items(
             json!({"data": [{"uuid": "a"}, 7], "pagination": {"total": 3}}),
             PORTS,
         )
         .unwrap();
-        assert_eq!((items, total), (vec![json!({"uuid": "a"})], Some(3)));
-        let (items, total) = page_items(json!([{"uuid": "b"}]), PORTS).unwrap();
-        assert_eq!((items, total), (vec![json!({"uuid": "b"})], None));
+        assert_eq!((items, total, n), (vec![json!({"uuid": "a"})], Some(3), 2));
+        let (items, total, n) = page_items(json!([{"uuid": "b"}]), PORTS).unwrap();
+        assert_eq!((items, total, n), (vec![json!({"uuid": "b"})], None, 1));
         assert!(page_items(json!({"items": []}), PORTS).is_err());
         assert!(page_items(json!("x"), PORTS).is_err());
     }
