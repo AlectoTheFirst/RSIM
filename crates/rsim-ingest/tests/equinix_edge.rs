@@ -24,7 +24,7 @@ const FW_MAC: &str = "00:00:5e:00:53:31";
 
 fn interface(id: i64, name: &str, mac: Option<&str>) -> Value {
     let mut i = json!({"id": id, "name": name, "type": "DATA", "status": "ASSIGNED",
-                       "uuid": format!("{name}-uuid")});
+                       "operationStatus": "UP", "uuid": format!("{name}-uuid")});
     if let Some(m) = mac {
         i["macAddress"] = json!(m);
     }
@@ -41,7 +41,8 @@ fn edge_devices() -> Value {
             "sshIpAddress": "192.0.2.50",
             "vendorConfig": {"adminPassword": "[redacted]"},
             "interfaces": [
-                {"id": 1, "name": "eth0", "type": "DATA", "status": "ASSIGNED", "uuid": FW_ETH0,
+                {"id": 1, "name": "eth0", "type": "DATA", "status": "ASSIGNED",
+                 "operationStatus": "UP", "uuid": FW_ETH0,
                  "macAddress": FW_MAC},
                 interface(2, "eth1", None),
                 interface(3, "eth2", Some("00:00:5e:00:53:35")),
@@ -755,6 +756,53 @@ fn a_network_edge_device_interface_or_member_that_is_not_up_is_unknown() {
         &Context::default(),
     );
     assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+}
+
+#[test]
+fn a_network_edge_interface_that_is_not_operationally_up_is_unknown() {
+    let mut devices = edge_devices();
+    devices[0]["interfaces"][1]["operationStatus"] = json!("DOWN");
+    devices[1]["interfaces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("operationStatus");
+    devices[2]["interfaces"][1]["operationStatus"] = json!("DOWN");
+    let links = json!([
+        {"uuid": "g-two", "groupName": "lab-two", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), member(HUB, 3)]},
+    ]);
+    let circuits = json!([
+        circuit("c-up", vd(FW, json!({"id": 1})), colo(830)),
+        circuit("c-down", vd(FW, json!({"id": 2})), colo(831)),
+        circuit("c-none", vd(RTR, json!({"id": 6})), colo(832)),
+    ]);
+    let l = equinix::lower(
+        &account_of(devices, links, circuits),
+        &equinix::profile(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(verdict(&l, "c-up"), Verdict::Lowered);
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}/ne-{HUB}/3/in"),
+        &frame_of("00:00:5e:00:53:34"),
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let r = "the operational status DOWN of the Network Edge interface lab-hub GigabitEthernet0/3 is not handled";
+    assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
+    for (c, r) in [
+        (
+            "c-down",
+            "the operational status DOWN of the Network Edge interface lab-fw eth1 is not handled",
+        ),
+        (
+            "c-none",
+            "the Network Edge interface lab-rtr GigabitEthernet6 has no operational status",
+        ),
+    ] {
+        assert_eq!(verdict(&l, c), Verdict::Unknown(r.to_string()), "{c}");
+    }
 }
 
 #[test]

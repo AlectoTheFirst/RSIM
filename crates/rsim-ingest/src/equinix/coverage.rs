@@ -133,6 +133,7 @@ const EDGE_DEVICES: Rows = &[
     ("*/interfaces/*/uuid", H, S),
     ("*/interfaces/*/macAddress", H, S),
     ("*/interfaces/*/status", H, S),
+    ("*/interfaces/*/operationStatus", H, S),
     ("*/interfaces/*/assignedType", I, S),
     ("*/licenseStatus", I, S),
     ("*/licenseType", I, S),
