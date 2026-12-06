@@ -706,6 +706,80 @@ fn a_mac_behind_the_trunk_and_a_flood_copy_to_the_trunk_give_unknown() {
     assert!(show(&a).iter().all(|b| b.0 != VerdictKind::Deliver));
 }
 
+/// The steps of the flood of VLAN 30 with the section `spanning_tree`.
+fn flood_with_stp(text: &str) -> Vec<String> {
+    let mut sections = sections();
+    sections.insert(
+        "spanning_tree".into(),
+        (text.as_bytes().to_vec(), "leaf1/spanning_tree".into()),
+    );
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
+    show(&a).into_iter().flat_map(|b| b.1).collect()
+}
+
+/// The text of `show spanning-tree` with the trees of the VLANs of
+/// port-channel10, where the port has `vlan10` in VLAN 10 and forwards in the
+/// other VLANs.
+fn stp_text(vlan10: &str) -> String {
+    let mut out = String::new();
+    for v in [10, 20, 30, 50] {
+        let row = if v == 10 { vlan10 } else { "Desg FWD" };
+        out.push_str(&format!(
+            "
+VLAN{v:04}
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    {}
+             Address     0000.5e00.5301
+             This bridge is the root
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po10             {row} 1         128.4105 (vPC peer-link) Network P2p
+",
+            32768 + v
+        ));
+    }
+    out
+}
+
+#[test]
+fn the_spanning_tree_state_decides_the_flood_copy_to_the_trunk() {
+    let fwd = flood_with_stp(&stp_text("Desg FWD"));
+    assert!(!has(&fwd, "port/port-channel10/stp"), "{fwd:#?}");
+    assert!(has(&fwd, "flood copy to port port-channel10"), "{fwd:#?}");
+    let blk = flood_with_stp(&stp_text("Altn BLK"));
+    assert!(!has(&blk, "port/port-channel10/stp"), "{blk:#?}");
+    assert!(!has(&blk, "flood copy to port port-channel10"), "{blk:#?}");
+    let other = flood_with_stp(&stp_text("Desg BKN*"));
+    assert!(
+        has(
+            &other,
+            "port-channel10: spanning tree state not known in VLAN 10"
+        ),
+        "{other:#?}"
+    );
+    let mst = flood_with_stp(
+        "
+MST0000
+  Spanning tree enabled protocol mstp
+",
+    );
+    assert!(
+        has(&mst, "port-channel10: spanning tree state not read"),
+        "{mst:#?}"
+    );
+}
+
 #[test]
 fn an_hsrp_state_that_is_not_known_gives_unknown() {
     let mut sections = sections();
@@ -1864,6 +1938,39 @@ fn a_port_whose_collected_vlans_differ_from_the_config_is_unknown() {
             "Ethernet1/11: VLAN 60 not active in the section vlans",
         ]
     );
+}
+
+#[test]
+fn a_vlans_section_that_is_not_read_makes_the_switch_ports_unknown() {
+    for (bytes, why) in [
+        (
+            &b"% Invalid command at '^' marker."[..],
+            "the section vlans is not JSON",
+        ),
+        (
+            &br#"{"TABLE_vlan": {"ROW_vlan": []}}"#[..],
+            "the expected JSON table key TABLE_vlanbrief is missing in the section vlans",
+        ),
+    ] {
+        let mut sections = sections();
+        sections.insert("vlans".into(), (bytes.to_vec(), "leaf1/vlans".into()));
+        let e = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: collected(),
+            sections,
+        }]);
+        let notes: Vec<&String> = e.notes["leaf1"]
+            .iter()
+            .filter(|n| n.ends_with(why))
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.starts_with("Ethernet1/5: ")),
+            "{why}: {:#?}",
+            e.notes["leaf1"]
+        );
+    }
 }
 
 #[test]

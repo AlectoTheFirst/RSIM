@@ -163,6 +163,15 @@ const ROUTE_KEEP: &[&str] = &[
 /// change is never missed.
 const TABLE_TIMES: &[&str] = &["/*/*/*/*uptime*", "/*/*/*/*up-time*", "/*/*/*/*expir*"];
 
+/// The up times of `show nve vni ingress-replication`, in the VNI rows and
+/// in the peer rows below them. The keys are not confirmed on a device.
+const IR_TIMES: &[&str] = &[
+    "/*/*/*/*up-time*",
+    "/*/*/*/*uptime*",
+    "/*/*/*/*/*/*/*up-time*",
+    "/*/*/*/*/*/*/*uptime*",
+];
+
 /// The times and ages of `show ip mroute`: the VRF rows, the route rows and
 /// the outgoing interface rows. The keys are not confirmed on a device.
 const MROUTE_TIMES: &[&str] = &[
@@ -301,6 +310,21 @@ const SPECS: &[Spec] = {
         )
         .volatile(TABLE_TIMES),
         row("nve_vnis", "show nve vni | json", Observation, Json, true).volatile(TABLE_TIMES),
+        row(
+            "nve_ir",
+            "show nve vni ingress-replication | json",
+            Observation,
+            Json,
+            true,
+        )
+        .volatile(IR_TIMES),
+        row(
+            "spanning_tree",
+            "show spanning-tree",
+            Observation,
+            Text,
+            true,
+        ),
         row(
             "evpn_macs",
             "show l2route evpn mac all | json",

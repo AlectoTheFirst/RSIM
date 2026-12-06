@@ -413,6 +413,7 @@ fn tenant_decap(profile: &rsim_functions::VendorProfile) -> VxlanDecap {
         plain: Some(fid("r1/local")),
         port: None,
         unmatched: Unmatched::Drop,
+        router_macs: None,
     }
 }
 
@@ -476,6 +477,7 @@ fn the_encapsulation_clears_the_ingress_of_the_tenant() {
         },
         underlay: rsim_core::VrfId::new("default"),
         next: fid("r1/vxlan/route"),
+        router_macs: None,
     };
     assert!(encap.clears().contains(&ContextAttr::IngressInterface));
     let ctx = Context {
@@ -506,6 +508,7 @@ fn vxlan_decap_passes_wireguard_packets_to_plain() {
         plain: Some(fid("r1/wg-or-local")),
         port: None,
         unmatched: Unmatched::Drop,
+        router_macs: None,
     };
     let inner = udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged();
     let mut outer = Header::request(ip("198.51.100.1"), ip("198.51.100.2"), PROTO_UDP)
@@ -815,6 +818,7 @@ fn vxlan_encap_falls_back_to_vrf_when_bridge_domain_has_no_vni() {
             ecn: FieldValue::Known(0),
         },
         next: fid("leaf1/underlay"),
+        router_macs: None,
     };
     let ctx = Context {
         bridge_domain: Attr::Known(rsim_core::BridgeDomainId::new("bd99")),

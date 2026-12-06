@@ -1,0 +1,4 @@
+{"TABLE_nve_vni_ingress_replication": {"ROW_nve_vni_ingress_replication": [
+ {"if-name": "nve1", "vni": "10010", "TABLE_peer": {"ROW_peer": [
+  {"repl-ip": "192.0.2.2", "source": "BGP-IMET", "up-time": "P1D"},
+  {"repl-ip": "192.0.2.3", "source": "BGP-IMET", "up-time": "P2D"}]}}]}}
