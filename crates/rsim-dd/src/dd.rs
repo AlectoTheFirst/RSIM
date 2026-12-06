@@ -283,6 +283,9 @@ pub struct Dd {
     offset: u32,
     nodes: Vec<Node>,
     unique: Map<Node, u32>,
+    /// True when [`Dd::release_tables`] freed the unique table. The next
+    /// operation that reads it builds it again from `nodes`.
+    unique_released: bool,
     cache: OpCache,
     caches: bool,
     /// Edges already verified as valid cubes.
@@ -318,6 +321,7 @@ impl Dd {
             offset,
             nodes,
             unique: Map::default(),
+            unique_released: false,
             cache: OpCache::new(),
             caches: true,
             cubes: Map::default(),
@@ -357,10 +361,12 @@ impl Dd {
         if self.base.is_some() {
             return Err(broken("only a root arena can freeze"));
         }
+        let mut s = self;
+        s.restore_unique();
         let f = Frozen {
-            levels: self.levels,
-            nodes: self.nodes,
-            unique: self.unique,
+            levels: s.levels,
+            nodes: s.nodes,
+            unique: s.unique,
         };
         f.validate()?;
         Ok(Arc::new(f))
@@ -388,6 +394,39 @@ impl Dd {
     /// The number of entries of the operation caches.
     pub fn cache_entries(&self) -> usize {
         self.cache.len()
+    }
+
+    /// The number of entries of the unique table of the local nodes.
+    pub fn unique_entries(&self) -> usize {
+        self.unique.len()
+    }
+
+    /// Frees the operation cache, the unique table, the table of the checked
+    /// cubes and the stacks of the evaluator. The nodes and each edge stay
+    /// valid. The next operation that needs the unique table builds it again
+    /// from the nodes, so a function keeps its canonical edge.
+    pub fn release_tables(&mut self) {
+        self.cache = OpCache::new();
+        self.unique = Map::default();
+        self.unique_released = true;
+        self.cubes = Map::default();
+        self.tasks = Vec::new();
+        self.vals = Vec::new();
+    }
+
+    /// Builds the unique table again after [`Dd::release_tables`].
+    fn restore_unique(&mut self) {
+        if !self.unique_released {
+            return;
+        }
+        self.unique_released = false;
+        let first = usize::from(self.base.is_none());
+        let mut unique = Map::default();
+        unique.reserve(self.nodes.len() - first);
+        for (i, n) in self.nodes.iter().enumerate().skip(first) {
+            unique.insert(*n, self.offset + i as u32);
+        }
+        self.unique = unique;
     }
 
     /// Turns the operation caches on or off.
@@ -472,6 +511,7 @@ impl Dd {
         {
             return Ok(Edge::new(i, c));
         }
+        self.restore_unique();
         if let Some(&i) = self.unique.get(&n) {
             return Ok(Edge::new(i, c));
         }
@@ -540,6 +580,7 @@ impl Dd {
 
     /// Checks the nodes that were added since the last check.
     fn validate_new(&mut self) -> Result<(), DdError> {
+        self.restore_unique();
         let total = self.total();
         for i in self.checked..self.nodes.len() {
             let index = self.offset + i as u32;

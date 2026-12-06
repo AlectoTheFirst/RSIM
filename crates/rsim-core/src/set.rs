@@ -2,7 +2,6 @@
 //! arena of one query.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rsim_dd::{Dd, DdError, Edge, Frozen, MapId};
@@ -57,22 +56,6 @@ pub struct SetBase {
     pub(crate) desc_encap: DescCubes,
     pub(crate) definite: BTreeMap<Match, Edge>,
     pub(crate) upper: BTreeMap<Match, Edge>,
-    /// The largest table sizes of the run arenas on this base so far.
-    room: Room,
-}
-
-/// The table room of a new arena when no run arena has given a size: nodes
-/// and cache entries.
-const ROOM: usize = 1 << 16;
-/// The most table room that a run arena takes from the sizes of the run
-/// arenas before it.
-const MAX_ROOM: usize = 1 << 18;
-
-/// The largest number of local nodes and of cache entries of a run arena.
-#[derive(Debug, Default)]
-struct Room {
-    nodes: AtomicUsize,
-    cache: AtomicUsize,
 }
 
 impl SetBase {
@@ -234,7 +217,6 @@ impl SetBase {
             desc_encap,
             definite,
             upper,
-            room: Room::default(),
         }))
     }
 
@@ -285,9 +267,6 @@ pub(crate) struct Inner {
 pub struct SetArena {
     pub(crate) base: Arc<SetBase>,
     budget: Option<usize>,
-    /// True for a run arena: it records its table sizes on the base when
-    /// it drops.
-    run: bool,
     inner: Mutex<Inner>,
 }
 
@@ -301,38 +280,14 @@ impl std::fmt::Debug for Inner {
 }
 
 impl SetArena {
-    /// An arena whose tables start with room for 65,536 nodes and cache
-    /// entries, or for the budget if it is smaller.
+    /// An arena whose tables start empty and grow with the nodes that its
+    /// operations make.
     pub fn new(base: &Arc<SetBase>, budget: Option<usize>) -> Arc<SetArena> {
-        SetArena::with_room(base, budget, false, ROOM, ROOM)
-    }
-
-    /// An arena for one run of a query. Its tables start with room for the
-    /// largest number of nodes and of cache entries of the run arenas on
-    /// the base before it, at least 65,536 and at most 262,144 each,
-    /// and at most the budget. When it drops, it records its own sizes on
-    /// the base. The room changes no result.
-    pub fn for_run(base: &Arc<SetBase>, budget: Option<usize>) -> Arc<SetArena> {
-        let room = |seen: &AtomicUsize| seen.load(Ordering::Relaxed).clamp(ROOM, MAX_ROOM);
-        let (nodes, cache) = (room(&base.room.nodes), room(&base.room.cache));
-        SetArena::with_room(base, budget, true, nodes, cache)
-    }
-
-    fn with_room(
-        base: &Arc<SetBase>,
-        budget: Option<usize>,
-        run: bool,
-        nodes: usize,
-        cache: usize,
-    ) -> Arc<SetArena> {
         let mut dd = Dd::scratch(Arc::clone(&base.frozen), budget);
         dd.set_shadow(false);
-        let cap = budget.unwrap_or(usize::MAX);
-        dd.reserve_tables(nodes.min(cap), cache.min(cap));
         Arc::new(SetArena {
             base: Arc::clone(base),
             budget,
-            run,
             inner: Mutex::new(Inner {
                 dd,
                 fault: None,
@@ -382,6 +337,26 @@ impl SetArena {
         self.lock().dd.local_nodes()
     }
 
+    /// The entries of the tables that only speed up the operations: the
+    /// operation cache, the unique table and the results of the unary
+    /// operations and of the QoS field reads.
+    pub fn table_entries(&self) -> usize {
+        let g = self.lock();
+        g.dd.cache_entries() + g.dd.unique_entries() + g.memo.len() + g.qos.len()
+    }
+
+    /// Frees the operation cache, the unique table, the scratch stacks and
+    /// the results of the unary operations and of the QoS field reads. The
+    /// nodes and each set of the arena stay. A later operation builds the
+    /// unique table again from the nodes, so each set keeps its canonical
+    /// edge.
+    pub fn release_tables(&self) {
+        let mut g = self.lock();
+        g.dd.release_tables();
+        g.memo = BTreeMap::new();
+        g.qos = BTreeMap::new();
+    }
+
     /// Runs `f` on the arena. A fault before or in `f` gives `None`, and the
     /// first fault stays as the fault of the query.
     pub(crate) fn run<R>(&self, f: impl FnOnce(&mut Ops<'_>) -> Result<R, DdError>) -> Option<R> {
@@ -415,20 +390,6 @@ impl SetArena {
         if g.fault.is_none() {
             g.fault = Some(e);
         }
-    }
-}
-
-impl Drop for SetArena {
-    fn drop(&mut self) {
-        if !self.run {
-            return;
-        }
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        let room = &self.base.room;
-        room.nodes
-            .fetch_max(inner.dd.local_nodes(), Ordering::Relaxed);
-        room.cache
-            .fetch_max(inner.dd.cache_entries(), Ordering::Relaxed);
     }
 }
 

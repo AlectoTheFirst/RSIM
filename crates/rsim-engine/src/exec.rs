@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, DdError, Destination, DeviceId, FlowState, FunctionId,
     FunctionKind, Header, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet, QosView,
-    Reason, ReasonCode, RibGuardFlag, SourceSpan, TraceStep, Verdict,
+    Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep, Verdict,
 };
 
 use crate::answer::{
@@ -174,31 +174,77 @@ struct RunOut {
     replies: Vec<(usize, ReplyResult)>,
 }
 
+/// The arenas of the query that runs.
+#[derive(Default)]
+struct Arenas {
+    /// Each arena that the query made.
+    made: Vec<Weak<SetArena>>,
+    /// The arena of the summaries of all replies.
+    replies: Option<Arc<SetArena>>,
+}
+
 pub struct Executor<'t> {
     twin: &'t Twin,
     opts: ExecOptions,
+    arenas: Mutex<Arenas>,
 }
 
 impl<'t> Executor<'t> {
     pub fn new(twin: &'t Twin) -> Self {
-        Executor {
-            twin,
-            opts: ExecOptions::default(),
-        }
+        Executor::with_options(twin, ExecOptions::default())
     }
 
     pub fn with_options(twin: &'t Twin, opts: ExecOptions) -> Self {
-        Executor { twin, opts }
+        Executor {
+            twin,
+            opts,
+            arenas: Mutex::new(Arenas::default()),
+        }
     }
 
+    fn arenas(&self) -> std::sync::MutexGuard<'_, Arenas> {
+        self.arenas.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new arena of the query.
+    fn arena(&self, budget: Option<usize>) -> Arc<SetArena> {
+        let a = self.twin.arena(budget);
+        self.arenas().made.push(Arc::downgrade(&a));
+        a
+    }
+
+    /// The one arena of the summaries of the replies of the query.
+    fn reply_summary_arena(&self) -> Arc<SetArena> {
+        if let Some(a) = &self.arenas().replies {
+            return Arc::clone(a);
+        }
+        let a = self.arena(None);
+        self.arenas().replies = Some(Arc::clone(&a));
+        a
+    }
+
+    /// Runs a query. When the answer is final, the arena of the query and
+    /// each arena that the query made free their operation tables
+    /// (`SetArena::release_tables`).
     pub fn run(&self, q: &Query) -> Result<Answer, ExecError> {
+        *self.arenas() = Arenas::default();
+        let answer = self.run_query(q);
+        let arenas = std::mem::take(&mut *self.arenas());
+        for a in arenas.made.iter().filter_map(Weak::upgrade) {
+            a.release_tables();
+        }
+        q.packets.arena().release_tables();
+        answer
+    }
+
+    fn run_query(&self, q: &Query) -> Result<Answer, ExecError> {
         let mut outs = Vec::new();
         let mut count = Count::default();
         let summary_arena =
             if q.packets.arena().budget().is_none() && q.packets.arena().fault().is_none() {
                 Arc::clone(q.packets.arena())
             } else {
-                self.twin.arena(None)
+                self.arena(None)
             };
         for (set, ingress) in self.resolve(q)? {
             if set.is_empty() {
@@ -335,7 +381,7 @@ impl<'t> Executor<'t> {
     ) -> Result<(), ExecError> {
         count.runs += 1;
         let branches = count.branches;
-        let s = input.copy_to(&self.twin.run_arena(self.opts.node_budget));
+        let s = input.copy_to(&self.arena(self.opts.node_budget));
         let (state, n) = (FlowState::new(), &mut count.branches);
         let r = fault_of(&s).and_then(|()| self.try_run(&s, ingress, start, q, state, n));
         match r {
@@ -343,7 +389,7 @@ impl<'t> Executor<'t> {
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
                 drop(s);
                 count.branches = branches;
-                let safe_input = input.copy_to(&self.twin.arena(None));
+                let safe_input = input.copy_to(&self.arena(None));
                 let can_split = count.runs + pending + 1 < self.opts.max_runs;
                 let split = if can_split {
                     safe_input.split_on_first_bit()
@@ -457,7 +503,7 @@ impl<'t> Executor<'t> {
                                     function: f.clone(),
                                     basis: IngressBasis::Reply,
                                 };
-                                let reply_arena = self.twin.run_arena(self.opts.node_budget);
+                                let reply_arena = self.arena(self.opts.node_budget);
                                 let rs_fwd = b.packets.copy_to(&reply_arena);
                                 let rs = rs_fwd.reply();
                                 if let Err(Stop::Fault(DdError::NodeBudget { budget })) =
@@ -467,7 +513,7 @@ impl<'t> Executor<'t> {
                                         "reply over the node budget {budget}"
                                     ))
                                 } else if *branches >= self.opts.max_branches {
-                                    let sa = self.twin.arena(None);
+                                    let sa = self.reply_summary_arena();
                                     let rs_summary = rs.copy_to(&sa);
                                     drop(rs);
                                     drop(rs_fwd);
@@ -497,13 +543,10 @@ impl<'t> Executor<'t> {
                                             if routed {
                                                 assume_reply_start(&mut o.run, e, dev, iface);
                                             }
-                                            let sa = self.twin.arena(None);
-                                            ReplyResult::Ran(Box::new(assemble(
-                                                mode,
-                                                &rs,
-                                                &sa,
-                                                vec![o],
-                                            )))
+                                            let sa = self.reply_summary_arena();
+                                            let a = assemble(mode, &rs, &sa, vec![o]);
+                                            reply_arena.release_tables();
+                                            ReplyResult::Ran(Box::new(a))
                                         }
                                         Err(Stop::Fault(DdError::NodeBudget { budget })) => {
                                             *branches = saved_branches;
@@ -1318,14 +1361,14 @@ mod tests {
     #[test]
     fn a_parts_check_that_reaches_the_node_budget_gives_the_budget_fault() {
         let twin = crate::TwinBuilder::new().build().unwrap();
-        let arena = twin.run_arena(None);
+        let arena = twin.arena(None);
         let (s, parts) = input_and_parts(&arena);
         let before = arena.local_nodes();
         check_parts(&parts, &s).unwrap();
         let after = arena.local_nodes();
         assert!(after > before);
         for budget in before..=after {
-            let arena = twin.run_arena(Some(budget));
+            let arena = twin.arena(Some(budget));
             let (s, parts) = input_and_parts(&arena);
             match check_run_parts(&parts, &s) {
                 Ok(()) | Err(Stop::Fault(DdError::NodeBudget { .. })) => {}
