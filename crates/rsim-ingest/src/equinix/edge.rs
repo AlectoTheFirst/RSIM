@@ -19,7 +19,7 @@ use rsim_functions::{
 };
 
 use super::lower::Scenario;
-use super::profile::{DEVICE_STATUS, INTERFACE_STATUS, MEMBER_STATUS};
+use super::profile::{DEVICE_STATUS, INTERFACE_OPERATION_STATUS, INTERFACE_STATUS, MEMBER_STATUS};
 use super::reader::{Account, EdgeDevice, EdgeInterface, LinkGroup};
 
 /// The status of a device link group that carries traffic, from the HST
@@ -43,8 +43,10 @@ pub fn port_name(d: &EdgeDevice, i: &EdgeInterface) -> String {
 }
 
 /// The reason why an interface of a Network Edge device does not forward: 2
-/// items of the device that differ, or a status of the device or of the
-/// interface other than [`DEVICE_STATUS`] and [`INTERFACE_STATUS`].
+/// items of the device that differ, a status of the device or of the
+/// interface other than [`DEVICE_STATUS`] and [`INTERFACE_STATUS`], or an
+/// operational status of the interface other than
+/// [`INTERFACE_OPERATION_STATUS`].
 pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
     if let Some(r) = &d.conflict {
         return Some(r.clone());
@@ -60,13 +62,28 @@ pub fn not_up(d: &EdgeDevice, i: &EdgeInterface) -> Option<String> {
         None => return Some(format!("the Network Edge device {} has no status", d.name)),
     }
     match i.status.as_deref() {
-        Some(INTERFACE_STATUS) => None,
+        Some(INTERFACE_STATUS) => {}
+        Some(s) => {
+            return Some(format!(
+                "the status {s} of the Network Edge interface {} {} is not handled",
+                d.name, i.name
+            ));
+        }
+        None => {
+            return Some(format!(
+                "the Network Edge interface {} {} has no status",
+                d.name, i.name
+            ));
+        }
+    }
+    match i.operation_status.as_deref() {
+        Some(INTERFACE_OPERATION_STATUS) => None,
         Some(s) => Some(format!(
-            "the status {s} of the Network Edge interface {} {} is not handled",
+            "the operational status {s} of the Network Edge interface {} {} is not handled",
             d.name, i.name
         )),
         None => Some(format!(
-            "the Network Edge interface {} {} has no status",
+            "the Network Edge interface {} {} has no operational status",
             d.name, i.name
         )),
     }

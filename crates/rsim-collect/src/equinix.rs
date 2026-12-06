@@ -120,6 +120,7 @@ const EDGE_DEVICES_KEEP: &[&str] = &[
     "*/interfaces/*/name",
     "*/interfaces/*/type",
     "*/interfaces/*/status",
+    "*/interfaces/*/operationStatus",
     "*/interfaces/*/assignedType",
     "*/interfaces/*/uuid",
     "*/interfaces/*/macAddress",
@@ -583,6 +584,21 @@ mod tests {
             panic!("a 403 fails the section");
         };
         assert!(e.ends_with("not authorized"), "{e}");
+    }
+
+    #[test]
+    fn the_edge_device_keep_list_covers_the_operational_status_of_an_interface() {
+        let device = |op: &str| {
+            json!([{"uuid": "d1", "interfaces": [
+                {"id": 3, "name": "GigabitEthernet3", "status": "ASSIGNED", "operationStatus": op}
+            ]}])
+        };
+        let up = rsim_store::keep_only(&device("UP"), EDGE_DEVICES_KEEP);
+        assert_eq!(up[0]["interfaces"][0]["operationStatus"], "UP");
+        assert_ne!(
+            up,
+            rsim_store::keep_only(&device("DOWN"), EDGE_DEVICES_KEEP)
+        );
     }
 
     #[test]
