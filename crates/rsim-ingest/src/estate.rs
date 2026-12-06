@@ -2857,7 +2857,14 @@ fn assemble_pass(
         }
     }
     collected_ospf.extend(ios_ospf.iter().map(|(d, o)| (d.clone(), o.clone())));
-    let ios_names: Vec<String> = xr.keys().chain(xe.keys()).cloned().collect();
+    let ios_names: Vec<(String, rsim_routing::Platform)> = xr
+        .keys()
+        .map(|d| (d.clone(), rsim_routing::Platform::Iosxr))
+        .chain(
+            xe.keys()
+                .map(|d| (d.clone(), rsim_routing::Platform::Iosxe)),
+        )
+        .collect();
     for (device, o) in &collected_ospf {
         if let Plan::Scenario(sc) = &plan
             && sc.sourced.contains(device)
@@ -4855,15 +4862,16 @@ fn bgp_routes(
 }
 
 /// The built OSPF databases in the place of the OSPF state of each VyOS
-/// router, each NX-OS switch and each IOS device of `ios`. A device with no
-/// built database gets none.
+/// router, each NX-OS switch and each IOS device of `ios` with its platform,
+/// with the OSPF routes of each VRF of the databases. A device with no built
+/// database gets none.
 #[allow(clippy::type_complexity)]
 fn place_ospf(
     databases: BTreeMap<rsim_routing::ospf::build::ProcessKey, rsim_routing::ospf::Database>,
     routers: &mut BTreeMap<String, Router>,
     switches: &mut BTreeMap<String, (nxos::Config, Collected, String, Sections)>,
     ios_ospf: &mut BTreeMap<String, crate::ospf::DeviceOspf>,
-    ios: &[String],
+    ios: &[(String, rsim_routing::Platform)],
 ) {
     let mut by_device: BTreeMap<String, Vec<rsim_routing::ospf::Database>> = BTreeMap::new();
     for ((device, ..), db) in databases {
@@ -4880,11 +4888,29 @@ fn place_ospf(
     for (device, s) in switches.iter_mut() {
         s.1.ospf = take(device);
     }
-    for device in ios {
+    for (device, _) in ios {
         if let Some(o) = take(device) {
             ios_ospf.insert(device.clone(), o);
         }
     }
+    let mut devices: Vec<(&crate::ospf::DeviceOspf, rsim_routing::Platform)> = Vec::new();
+    devices.extend(
+        routers
+            .values()
+            .filter_map(|r| r.col.ospf.as_ref())
+            .map(|o| (o, vyos::lower::PLATFORM)),
+    );
+    devices.extend(
+        switches
+            .values()
+            .filter_map(|s| s.1.ospf.as_ref())
+            .map(|o| (o, nxos::lower::PLATFORM)),
+    );
+    devices.extend(
+        ios.iter()
+            .filter_map(|(d, p)| ios_ospf.get(d).map(|o| (o, *p))),
+    );
+    crate::ospf::routes::fill(&devices);
 }
 
 /// The far device of each port of `device` that the link join links to

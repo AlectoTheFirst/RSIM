@@ -386,6 +386,30 @@ fn the_ospf_candidates_leave_out_ospfv3_on_request_and_a_vrf_with_no_database_is
         == Some("more than one OSPF process gives the route")));
 }
 
+#[test]
+fn a_second_lookup_of_the_ospf_routes_of_a_filled_device_takes_the_held_calculations() {
+    use rsim_ingest::ospf::routes::{OspfRoutes, fill};
+
+    let d = ospf::read("nxos", &sections("nxos"));
+    let fresh = OspfRoutes::of(Some(&d), "default", Platform::Nxos);
+    let again = OspfRoutes::of(Some(&d), "default", Platform::Nxos);
+    assert!(!OspfRoutes::shared(&fresh, &again));
+
+    fill(&[(&d, Platform::Nxos)]);
+    let first = OspfRoutes::of(Some(&d), "default", Platform::Nxos);
+    let second = OspfRoutes::of(Some(&d), "default", Platform::Nxos);
+    let clone = OspfRoutes::of(Some(&d.clone()), "default", Platform::Nxos);
+    assert!(OspfRoutes::shared(&first, &second));
+    assert!(OspfRoutes::shared(&first, &clone));
+    assert_eq!(first.metrics(), fresh.metrics());
+    assert_eq!(first.route_types(), fresh.route_types());
+    assert_eq!(first.tags(), fresh.tags());
+    assert!(!first.metrics().is_empty());
+
+    let other = OspfRoutes::of(Some(&d), "default", Platform::Iosxe);
+    assert!(!OspfRoutes::shared(&first, &other));
+}
+
 /// The sections of a vendor with the first `from` of a section replaced by
 /// `to`.
 fn edited(vendor: &str, name: &str, from: &str, to: &str) -> OspfSections {
