@@ -863,7 +863,8 @@ pub fn read(
                         ["neighbor", name, more @ ..] => {
                             r.neighbor_line(&vrf, Some(f), name, more, a, read);
                         }
-                        ["no", "neighbor", ..] | ["exit-address-family"] => {}
+                        ["no", "neighbor", _, "activate"] | ["exit-address-family"] => {}
+                        ["no", "neighbor", ..] => gap(&mut out, &vrf, &[f], a),
                         w if r.af_item(&vrf, f, w, a) => {
                             read.insert(a.first_line);
                         }
@@ -875,11 +876,12 @@ pub fn read(
             ["neighbor", name, more @ ..] => {
                 r.neighbor_line(DEFAULT_VRF, None, name, more, c, read);
             }
-            ["no", "neighbor", ..]
+            ["no", "neighbor", _, "activate"]
             | ["bgp", "confederation", ..]
             | ["bgp", "listen", ..]
             | ["exit-peer-session" | "exit-peer-policy" | "exit-address-family"] => {}
             ["no", "bgp", "default", "ipv4-unicast"] => no_default_ipv4 = true,
+            ["no", "neighbor", ..] => gap(&mut out, DEFAULT_VRF, &UNICAST, c),
             ["bgp", rest @ ..] => {
                 let ok = match rest {
                     ["router-id", a] => match a.parse::<Ipv4Addr>() {
@@ -1091,7 +1093,11 @@ vrf definition RED
 ";
 
     fn lowered() -> (DeviceBgp, BTreeSet<u32>) {
-        let doc = super::super::read_text(CONFIG.as_bytes());
+        lowered_from(CONFIG)
+    }
+
+    fn lowered_from(config: &str) -> (DeviceBgp, BTreeSet<u32>) {
+        let doc = super::super::read_text(config.as_bytes());
         let mut read = BTreeSet::new();
         let rb = doc
             .root
@@ -1149,6 +1155,21 @@ vrf definition RED
         assert!(red.neighbors.contains_key(&addr("203.0.113.9")));
         assert!(p.policy.community_lists.contains_key("10"));
         assert!(p.policy.as_path_lists.contains_key("5"));
+    }
+
+    #[test]
+    fn a_no_neighbor_line_other_than_activate_is_a_gap() {
+        let config = CONFIG.replace(
+            "  neighbor 198.51.100.1 route-map IN in\n",
+            "  neighbor 198.51.100.1 route-map IN in\n  no neighbor 198.51.100.9 activate\n  no neighbor 198.51.100.1 send-community\n",
+        );
+        let (d, _) = lowered_from(&config);
+        let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
+        assert!(
+            texts.contains(&"no neighbor 198.51.100.1 send-community"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.ends_with("activate")), "{texts:?}");
     }
 
     #[test]

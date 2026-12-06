@@ -308,8 +308,21 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
     );
     assert_eq!(s.best.next_hop, Some(ip("192.0.2.11")));
     assert_eq!(s.best.peer.kind, SessionKind::Ibgp);
-    assert_eq!(s.best.peer.address, None);
+    assert_eq!(s.best.peer.address, Some(ip("10.0.0.1")));
+    assert_eq!(s.best.cluster_list, vec![v4("10.0.0.1")]);
     assert_eq!(s.best.peer.router_id, Some(v4("10.0.0.11")));
+    // An iBGP neighbour of the VRF gets the imported path with the address
+    // of the session as its next hop.
+    let l2 = input
+        .processes
+        .iter()
+        .find(|p| p.device == "l2" && p.vrf == "A")
+        .unwrap();
+    let ce = neighbor("198.51.100.2", 65100, "198.51.100.1");
+    match rsim_routing::bgp::export(l2, &ce, ip("198.51.100.1"), &key("10.1.1.0/24"), &s.best) {
+        rsim_routing::bgp::Offer::Path(p) => assert_eq!(p.next_hop, Some(ip("198.51.100.1"))),
+        o => panic!("{o:?}"),
+    }
     assert!(
         s.best
             .ext_communities
@@ -538,7 +551,7 @@ fn a_mutual_redistribution_that_withdraws_its_own_source_is_a_cycle_of_the_round
 }
 
 #[test]
-fn local_vrf_to_vrf_evpn_leak_and_peer_rewrite_and_per_af_default_and_ospf_tags() {
+fn a_vrf_imports_no_local_evpn_route_with_its_own_tunnel_end_and_per_af_default_and_ospf_tags() {
     use rsim_routing::bgp::{Offer, Reason, redistribute_offer};
     let mut input = BgpInput::default();
     let d1_def = BgpProcess::new(
@@ -575,12 +588,8 @@ fn local_vrf_to_vrf_evpn_leak_and_peer_rewrite_and_per_af_default_and_ospf_tags(
     input.processes = vec![d1_def, red, blue];
     input.igp_routes = vec![route("d1", "RED", "10.9.0.0/24", IgpSource::Connected, 0)];
     let r = compute(&input, &View::default()).unwrap();
-    let s = selected(&r, "d1", "BLUE", "10.9.0.0/24").expect("local EVPN leak RED -> BLUE");
-    assert_eq!(s.best.weight, 0);
-    assert_eq!(s.best.peer.kind, SessionKind::Ibgp);
-    assert_eq!(s.best.peer.address, None);
-    assert_eq!(s.best.originator_id, None);
-    assert!(s.best.cluster_list.is_empty());
+    assert!(selected(&r, "d1", "RED", "10.9.0.0/24").is_some());
+    assert!(selected(&r, "d1", "BLUE", "10.9.0.0/24").is_none());
 
     let mut p = BgpProcess::new(
         "r1",

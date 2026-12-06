@@ -251,6 +251,7 @@ pub fn export(
         }
         _ => {
             let self_hop = (local && key.family != Family::EvpnIpPrefix)
+                || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self == NextHopSelf::All
                 || (neighbor.next_hop_self == NextHopSelf::On && !reflect);

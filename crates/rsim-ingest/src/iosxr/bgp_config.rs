@@ -887,57 +887,117 @@ impl Groups<'_> {
             for a in c.children() {
                 let aw = words(a);
                 if let ["use", "af-group", g] = aw.as_slice() {
-                    group = Some((*g).to_string());
+                    group = Some(((*g).to_string(), a));
                 }
                 if af_line(&aw, &mut own) == Line::Gap {
                     gaps.push(((self.mask)(&a.key), lines(a)));
                 }
             }
         }
-        if let Some(g) = group
-            && let Some(t) = self.af_groups.get(&(g, f))
-        {
-            let mut x = AfSettings::default();
-            for a in t.children() {
-                if af_line(&words(a), &mut x) == Line::Gap {
-                    gaps.push(((self.mask)(&a.key), lines(a)));
-                }
-            }
+        if let Some((g, line)) = group {
+            let x = self.af_group(&g, line, f, &mut BTreeSet::new(), gaps);
             own.fill(&x);
         }
         own
     }
 
+    /// The settings of the af-group `name` of the family `f`, then of the
+    /// af-groups that it uses. `line` is the `use af-group` line. A use that
+    /// returns to a group of `seen` is a gap.
+    fn af_group(
+        &self,
+        name: &str,
+        line: &Stanza,
+        f: Family,
+        seen: &mut BTreeSet<String>,
+        gaps: &mut Vec<GapLine>,
+    ) -> AfSettings {
+        let mut x = AfSettings::default();
+        if !seen.insert(name.to_string()) {
+            gaps.push(((self.mask)(&line.key), lines(line)));
+            return x;
+        }
+        let Some(t) = self.af_groups.get(&(name.to_string(), f)) else {
+            return x;
+        };
+        let mut next = None;
+        for a in t.children() {
+            let aw = words(a);
+            if let ["use", "af-group", g] = aw.as_slice() {
+                next = Some(((*g).to_string(), a));
+            }
+            if af_line(&aw, &mut x) == Line::Gap {
+                gaps.push(((self.mask)(&a.key), lines(a)));
+            }
+        }
+        if let Some((g, a)) = next {
+            let y = self.af_group(&g, a, f, seen, gaps);
+            x.fill(&y);
+        }
+        x
+    }
+
     /// The settings of the family `f` of a neighbour: its own, then of its
-    /// neighbor-group.
+    /// neighbor-group and of the neighbor-groups that the group uses.
     fn af_of(&self, s: &Stanza, f: Family, gaps: &mut Vec<GapLine>) -> AfSettings {
+        self.af_of_in(s, f, &mut BTreeSet::new(), gaps)
+    }
+
+    fn af_of_in(
+        &self,
+        s: &Stanza,
+        f: Family,
+        seen: &mut BTreeSet<String>,
+        gaps: &mut Vec<GapLine>,
+    ) -> AfSettings {
         let mut own = self.family(s, f, gaps);
         for c in s.children() {
-            if let ["use", "neighbor-group", g] = words(c).as_slice()
-                && let Some(t) = self
+            if let ["use", "neighbor-group", g] = words(c).as_slice() {
+                if !seen.insert((*g).to_string()) {
+                    gaps.push(((self.mask)(&c.key), lines(c)));
+                    continue;
+                }
+                if let Some(t) = self
                     .groups
                     .get(&("neighbor-group".to_string(), (*g).to_string()))
-            {
-                let x = self.family(t, f, gaps);
-                own.fill(&x);
+                {
+                    let x = self.af_of_in(t, f, seen, gaps);
+                    own.fill(&x);
+                }
+                seen.remove(*g);
             }
         }
         own
     }
 
     /// The gap lines outside the address families of a neighbour and of
-    /// the groups that it uses, and of the session-group of a group.
-    fn session_gaps(&self, s: &Stanza, depth: usize, gaps: &mut Vec<GapLine>) {
+    /// the groups that it uses, and of the session-groups of a group. A use
+    /// that returns to a group of the chain is a gap.
+    fn session_gaps(&self, s: &Stanza, gaps: &mut Vec<GapLine>) {
+        self.session_gaps_in(s, &mut BTreeSet::new(), gaps);
+    }
+
+    fn session_gaps_in(
+        &self,
+        s: &Stanza,
+        seen: &mut BTreeSet<(String, String)>,
+        gaps: &mut Vec<GapLine>,
+    ) {
         for c in s.children() {
             let w = words(c);
             if session_line(&w) == Line::Gap {
                 gaps.push(((self.mask)(&c.key), lines(c)));
             }
-            if let ["use", kind @ ("neighbor-group" | "session-group"), g] = w.as_slice()
-                && depth < 2
-                && let Some(t) = self.groups.get(&((*kind).to_string(), (*g).to_string()))
-            {
-                self.session_gaps(t, depth + 1, gaps);
+            if let ["use", kind @ ("neighbor-group" | "session-group"), g] = w.as_slice() {
+                let key = ((*kind).to_string(), (*g).to_string());
+                if !seen.insert(key.clone()) {
+                    gaps.push(((self.mask)(&c.key), lines(c)));
+                    continue;
+                }
+                if let Some(t) = self.groups.get(&key) {
+                    self.session_gaps_in(t, seen, gaps);
+                }
+                seen.remove(&key);
             }
         }
     }
@@ -1425,7 +1485,7 @@ impl Scope<'_, '_> {
                 continue;
             };
             let mut gaps = Vec::new();
-            self.g.session_gaps(ns, 0, &mut gaps);
+            self.g.session_gaps(ns, &mut gaps);
             let mut af = BTreeMap::new();
             for f in UNICAST {
                 af.insert(f, self.g.af_of(ns, f, &mut gaps));
@@ -1558,7 +1618,11 @@ router bgp 64502
 ";
 
     fn lowered() -> (DeviceBgp, BTreeSet<u32>) {
-        let doc = crate::stanza::read_indented(CONFIG);
+        lowered_from(CONFIG)
+    }
+
+    fn lowered_from(config: &str) -> (DeviceBgp, BTreeSet<u32>) {
+        let doc = crate::stanza::read_indented(config);
         let mut read = BTreeSet::new();
         let bgp = crate::iosxr::bgp::read(
             doc.root
@@ -1641,6 +1705,35 @@ router bgp 64502
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_neighbour_takes_the_settings_of_nested_groups_and_a_group_cycle_is_a_gap() {
+        let config = CONFIG
+            .replace(
+                " af-group RR-AF address-family ipv4 unicast\n  route-reflector-client\n",
+                " af-group BASE-AF address-family ipv4 unicast\n  route-reflector-client\n !\n af-group RR-AF address-family ipv4 unicast\n  use af-group BASE-AF\n !\n af-group LOOP address-family ipv4 unicast\n  use af-group LOOP\n !\n neighbor-group BASE\n  address-family ipv4 unicast\n   route-policy FROM-PEER in\n  !\n",
+            )
+            .replace(
+                " neighbor-group CLIENTS\n  remote-as 64502\n",
+                " neighbor-group CLIENTS\n  use neighbor-group BASE\n  remote-as 64502\n",
+            )
+            .replace(
+                " neighbor 198.51.100.1\n  remote-as 64501\n",
+                " neighbor 198.51.100.9\n  remote-as 64501\n  address-family ipv4 unicast\n   use af-group LOOP\n  !\n !\n neighbor 198.51.100.1\n  remote-as 64501\n",
+            );
+        assert!(config.contains("use af-group LOOP"));
+        assert!(config.contains("use neighbor-group BASE"));
+        let (d, _) = lowered_from(&config);
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        let client = &p.neighbors[&"192.0.2.2".parse::<IpAddr>().unwrap()];
+        assert!(client.route_reflector_client);
+        assert_eq!(client.import_policy.as_deref(), Some("FROM-PEER"));
+        assert!(
+            d.gaps.iter().any(|g| g.text == "use af-group LOOP"),
+            "{:?}",
+            d.gaps
+        );
     }
 
     #[test]
