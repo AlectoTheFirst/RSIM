@@ -1535,3 +1535,15 @@ fn an_ip_nat_line_that_is_not_lowered_with_no_outside_interface_makes_the_nat_un
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "edge1/dnat config not supported"), "{steps:#?}");
 }
+
+#[test]
+fn an_interface_filter_with_no_access_group_has_the_span_of_its_interface() {
+    let t = twin();
+    let f = t
+        .function(&FunctionId::new("edge1/acl-in/GigabitEthernet0/0/1.100"))
+        .expect("the filter exists");
+    let spans = f.provenance();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(&*spans[0].file, "edge1/config");
+    assert_eq!(spans[0].first_line, 147);
+}

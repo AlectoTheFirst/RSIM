@@ -1017,7 +1017,11 @@ fn terminal(step: TraceStep, verdict: Verdict, b: Branch) -> ExecEdge {
 
 fn trace_step(f: &dyn NetFunction, input: &PacketSet, b: &Branch) -> TraceStep {
     let mut provenance = f.provenance().to_vec();
-    provenance.extend(b.spans.iter().cloned());
+    for span in &b.spans {
+        if !provenance.contains(span) {
+            provenance.push(span.clone());
+        }
+    }
     TraceStep {
         function: f.id().clone(),
         kind: f.kind(),
