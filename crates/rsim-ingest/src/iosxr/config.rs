@@ -283,7 +283,7 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
             n if n.chars().next().is_some_and(char::is_alphabetic)
                 && n.chars().any(|c| c.is_ascii_digit())
                 && r.interface.is_none()
-                && r.next_hop.is_none() =>
+                && distance.is_none() =>
             {
                 r.interface = Some(n.to_string());
             }
