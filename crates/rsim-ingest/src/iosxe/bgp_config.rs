@@ -274,7 +274,9 @@ fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
             af.send_community = Some(true);
             af.send_community_extended = Some(true);
         }
-        ["remove-private-as"] => af.remove_private_as = Some(true),
+        ["remove-private-as"] => {
+            af.remove_private_as = Some(rsim_routing::bgp::RemovePrivateAs::Plain)
+        }
         ["remote-as", ..]
         | ["peer-group"]
         | ["peer-group", _]

@@ -15,7 +15,7 @@ use rsim_routing::bgp::{
     RouteKey, RoutePolicy, RouteState, Session, SessionEnd, SessionKind, SessionStage, SetAction,
     compute, export, install_candidates, receive,
 };
-use rsim_routing::bgp::{BaseBgp, compute_on};
+use rsim_routing::bgp::{BaseBgp, RemovePrivateAs, compute_on};
 use rsim_routing::bgp::{ConvergenceKind, Method, Note, Observed, RouteAt, RoutingStage};
 
 const P: &str = "203.0.113.0/24";
@@ -1284,7 +1284,7 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
             },
         );
         lab.neighbor_mut("r1", "10.0.0.2").export_policy = Some("OUT".into());
-        lab.neighbor_mut("r1", "10.0.0.2").remove_private_as = true;
+        lab.neighbor_mut("r1", "10.0.0.2").remove_private_as = RemovePrivateAs::Plain;
         lab
     };
     let sent_path = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
@@ -1325,6 +1325,86 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
 }
 
 #[test]
+fn remove_private_as_all_and_replace_as_of_nxos_act_before_the_export_policy() {
+    use rsim_routing::bgp::Reason;
+    let lab_of = |asn: u32, mode: RemovePrivateAs, prepend: bool| {
+        let mut lab = Lab::default();
+        lab.router("r1", Platform::Nxos, asn, "10.255.0.1");
+        lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+        lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+        let mut c = Clause::new(10, true);
+        if prepend {
+            c.sets.push(SetAction::AsPathPrepend(vec![Asn(65020)]));
+        }
+        lab.proc("r1").policy.policies.insert(
+            "OUT".into(),
+            RoutePolicy {
+                name: "OUT".into(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        let n = lab.neighbor_mut("r1", "10.0.0.2");
+        n.export_policy = Some("OUT".into());
+        n.remove_private_as = mode;
+        lab
+    };
+    let sent_path = |lab: &Lab, asns: &[u32]| match transfer(lab, &ibgp("10.9.9.9", asns)).0 {
+        Offer::Path(p) => Ok(p.as_path),
+        Offer::Unknown(u) => Err(u.reason),
+        o => panic!("{o:?}"),
+    };
+    let seq = |a: &[u32]| Ok(AsPath::sequence(a));
+    let all = lab_of(64496, RemovePrivateAs::All, false);
+    assert_eq!(
+        sent_path(&all, &[65010, 64500, 65011]),
+        seq(&[64496, 64500])
+    );
+    assert_eq!(sent_path(&all, &[65010, 65002]), seq(&[64496]));
+    let replace = lab_of(64496, RemovePrivateAs::ReplaceAs, false);
+    assert_eq!(
+        sent_path(&replace, &[65010, 64500]),
+        seq(&[64496, 64496, 64500])
+    );
+    // The removal runs before the export policy, so a prepended private AS
+    // stays.
+    let all = lab_of(64496, RemovePrivateAs::All, true);
+    assert_eq!(sent_path(&all, &[65010]), seq(&[64496, 65020]));
+    // A private local AS gives no known result for a path with a private
+    // AS.
+    let private = lab_of(65001, RemovePrivateAs::All, false);
+    assert_eq!(
+        sent_path(&private, &[65010, 64500]),
+        Err(Reason::VendorRuleNotKnown)
+    );
+    assert_eq!(sent_path(&private, &[64500]), seq(&[65001, 64500]));
+}
+
+#[test]
+fn a_graceful_shutdown_path_of_nxos_ranks_below_each_other_path_unless_not_aware() {
+    let lab_of = |aware: Option<bool>| {
+        let mut lab = Lab::default();
+        lab.router("r1", Platform::Nxos, 65001, "10.255.0.1")
+            .options
+            .graceful_shutdown_aware = aware;
+        lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+        lab.seed("r1", "192.0.2.5", 64501, P, &[64501, 64510], None);
+        lab.input.seeds[0]
+            .path
+            .communities
+            .insert(Community::GRACEFUL_SHUTDOWN);
+        lab
+    };
+    let r = lab_of(None).run();
+    let sel = best(&r, "r1", P).unwrap();
+    assert_eq!(sel.best.next_hop, Some(ip("192.0.2.5")));
+    let r = lab_of(Some(false)).run();
+    let sel = best(&r, "r1", P).unwrap();
+    assert_eq!(sel.best.next_hop, Some(ip("192.0.2.1")));
+    assert_eq!(sel.best.local_pref, None);
+}
+
+#[test]
 fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform() {
     let tagged = |sender: Platform, r2_as: u32, send_community: bool| {
         let mut lab = Lab::default();
@@ -1358,7 +1438,6 @@ fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform
 
 #[test]
 fn the_receiver_of_the_graceful_shutdown_community_follows_its_platform() {
-    use rsim_routing::bgp::Reason;
     let accepted = |receiver: Platform, r2_as: u32| {
         let mut lab = Lab::default();
         lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
@@ -1375,10 +1454,7 @@ fn the_receiver_of_the_graceful_shutdown_community_follows_its_platform() {
     };
     assert_eq!(accepted(Platform::FrrDatacenter, 65002), Ok(Some(0)));
     assert_eq!(accepted(Platform::Iosxe, 65002), Ok(None));
-    assert_eq!(
-        accepted(Platform::Nxos, 65002),
-        Err(Reason::VendorRuleNotKnown)
-    );
+    assert_eq!(accepted(Platform::Nxos, 65002), Ok(None));
     // FRR keeps the local preference of an iBGP path with the community.
     assert_eq!(accepted(Platform::FrrDatacenter, 65001), Ok(Some(100)));
 }
@@ -1402,7 +1478,7 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
     let n = lab.neighbor_mut("r1", "10.0.0.2");
     n.local_address = None;
     n.export_policy = Some("OUT".into());
-    n.remove_private_as = true;
+    n.remove_private_as = RemovePrivateAs::Plain;
 
     let mut local_as_ibgp = ibgp("10.9.9.9", &[]);
     local_as_ibgp.local_pref = Some(250);
