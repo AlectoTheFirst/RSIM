@@ -618,7 +618,7 @@ mod tests {
             "interfaces".to_string(),
             (bytes.to_vec(), "s1/interfaces".to_string()),
         )]);
-        let names = Names::new(["Ethernet1/1", "Ethernet1/2", "Vlan10"]);
+        let names = crate::nxos::names::new(["Ethernet1/1", "Ethernet1/2", "Vlan10"]);
         let st = read(&sections, &names);
         for n in ["Ethernet1/1", "Ethernet1/2", "Vlan10"] {
             assert_eq!(st.interfaces[n].admin_up, Some(true), "{n}");

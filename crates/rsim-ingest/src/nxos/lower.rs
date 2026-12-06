@@ -129,7 +129,7 @@ pub fn lower(
         cfg,
         out: Lowered::default(),
     };
-    let names = Names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read(sections, &names);
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let col_owned;
