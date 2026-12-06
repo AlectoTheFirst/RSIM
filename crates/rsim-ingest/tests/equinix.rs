@@ -558,3 +558,39 @@ fn a_qinq_end_with_no_inner_tag_keeps_the_inner_tag_of_the_frame() {
         "the circuit has a QINQ end with no inner tag and an end with fixed tags"
     );
 }
+
+#[test]
+fn a_tpid_as_a_decimal_string_or_a_number_reads() {
+    for tpid in [json!("34984"), json!(34984), json!("0x88a8")] {
+        let mut p3 = port("p3", "ACTIVE", "QINQ", None);
+        p3["encapsulation"]["tagProtocolId"] = tpid.clone();
+        let parsed = Parsed::new(&sections(&[
+            ("ports", json!([port("p1", "ACTIVE", "DOT1Q", None), p3])),
+            (
+                "connections",
+                json!([active(
+                    "c-qinq",
+                    colo("p1", dot1q(500)),
+                    colo(
+                        "p3",
+                        json!({"type": "QINQ", "vlanSTag": 600, "vlanCTag": 500})
+                    )
+                )]),
+            ),
+        ]));
+        let account = equinix::read(ACCT, &parsed);
+        let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+        assert_eq!(verdict(&l, "c-qinq"), Verdict::Lowered, "{tpid}");
+        assert_eq!(
+            leg(&l, "p3", "c-qinq").near,
+            Tags::two(
+                VlanTag {
+                    vlan: 600,
+                    tpid: 0x88a8
+                },
+                VlanTag::dot1q(500)
+            ),
+            "{tpid}"
+        );
+    }
+}
