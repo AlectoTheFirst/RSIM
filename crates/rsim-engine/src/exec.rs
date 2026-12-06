@@ -403,10 +403,10 @@ impl<'t> Executor<'t> {
             ));
         }
         let nodes = self.walk(start, s.clone(), state, branches)?;
-        let parts = aggregate(&nodes).map_err(ExecError::Aggregation)?;
+        let parts = aggregate(&nodes);
         fault_of(s)?;
-        check_parts(&parts, s).map_err(ExecError::Aggregation)?;
-        fault_of(s)?;
+        let parts = parts.map_err(ExecError::Aggregation)?;
+        check_run_parts(&parts, s)?;
         let run = Run {
             ingress: ingress.clone(),
             input: s.clone(),
@@ -951,6 +951,14 @@ fn assemble(
     }
 }
 
+/// Checks the summary parts of a run. A fault of the arena in the check is
+/// the error. The set operations after a fault give empty sets.
+fn check_run_parts(parts: &[Part], s: &PacketSet) -> Result<(), Stop> {
+    let checked = check_parts(parts, s);
+    fault_of(s)?;
+    checked.map_err(|e| ExecError::Aggregation(e).into())
+}
+
 /// Checks that the summary parts are disjoint and cover the input, by
 /// original request.
 fn check_parts(parts: &[Part], input: &PacketSet) -> Result<(), String> {
@@ -1170,4 +1178,57 @@ pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), Str
         return Err("the branches do not cover the input".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsim_core::{PROTO_TCP, SetSpec};
+
+    /// The input of a run and 2 summary parts that cover it.
+    fn input_and_parts(arena: &Arc<rsim_core::SetArena>) -> (PacketSet, Vec<Part>) {
+        let set = |dst: &str| {
+            PacketSet::from_spec(
+                arena,
+                &SetSpec {
+                    src_ip: Some(vec!["192.0.2.0/24".parse().unwrap()]),
+                    dst_ip: Some(vec![dst.parse().unwrap()]),
+                    protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+                    dst_port: Some(vec![(1, 1000)]),
+                    ..SetSpec::default()
+                },
+            )
+            .rewrite(&rsim_core::Rewrite {
+                dst_port: Some(rsim_core::FieldValue::Known(443)),
+                ..rsim_core::Rewrite::default()
+            })
+        };
+        let (a, b) = (set("198.51.100.0/25"), set("203.0.113.0/24"));
+        let part = |s: &PacketSet| Part {
+            packets: s.project_original(),
+            summary: Summary::Same(Verdict::Unknown(Reason::new(ReasonCode::MatchUnknown, ""))),
+        };
+        let parts = vec![part(&a), part(&b)];
+        (a.union(&b), parts)
+    }
+
+    #[test]
+    fn a_parts_check_that_reaches_the_node_budget_gives_the_budget_fault() {
+        let twin = crate::TwinBuilder::new().build().unwrap();
+        let arena = twin.run_arena(None);
+        let (s, parts) = input_and_parts(&arena);
+        let before = arena.local_nodes();
+        check_parts(&parts, &s).unwrap();
+        let after = arena.local_nodes();
+        assert!(after > before);
+        for budget in before..=after {
+            let arena = twin.run_arena(Some(budget));
+            let (s, parts) = input_and_parts(&arena);
+            match check_run_parts(&parts, &s) {
+                Ok(()) | Err(Stop::Fault(DdError::NodeBudget { .. })) => {}
+                Err(Stop::Fault(e)) => panic!("budget {budget}: {e:?}"),
+                Err(Stop::Error(e)) => panic!("budget {budget}: {e:?}"),
+            }
+        }
+    }
 }
