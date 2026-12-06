@@ -13,12 +13,12 @@ use rsim_core::{
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
-    ConnState, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib, FirewallPolicy,
-    Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, Meta, NatAction, Neighbour,
-    NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop,
-    Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateAction, StateActions,
-    Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer, WireguardSettings, ZoneLookup,
-    ZoneRole, ZoneScope,
+    AclMatch, ConnState, DestinationNat, DeviceDelivery, Egress, EgressMode, ExitMark, Fib,
+    FirewallPolicy, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, LocalInput, Meta, NatAction,
+    Neighbour, NextHopResolution, PolicyRoute, QosNotEvaluated, Route, RouteKind, RouteLookup,
+    RouteNextHop, Rule as FRule, RuleAction, SessionCommit, SessionLookup, SourceNat, StateAction,
+    StateActions, Tag, VendorProfile, VrfSelection, WireguardEncap, WireguardPeer,
+    WireguardSettings, ZoneLookup, ZoneRole, ZoneScope,
 };
 
 use rsim_routing::{Candidate, Platform, install};
@@ -114,6 +114,80 @@ impl L<'_> {
     fn span(&self, l: Lines) -> SourceSpan {
         self.file.span(l.first.max(1), l.last.max(l.first).max(1))
     }
+    /// A function at `f` that gives `Unknown` for each packet when the
+    /// interface has an unhandled stanza. At an ingress, the unhandled
+    /// stanzas of the device and an input QoS policy apply too.
+    fn unhandled_sink(&self, i: &Interface, f: &str) -> Option<AclMatch> {
+        let mut items: Vec<(String, String, Lines)> = i
+            .unhandled
+            .iter()
+            .map(|(p, x)| (i.name.clone(), p.clone(), *x))
+            .collect();
+        if f.starts_with("in/") {
+            items.extend(
+                self.cfg
+                    .device_unhandled
+                    .iter()
+                    .map(|(p, x)| (self.dev.to_string(), p.clone(), *x)),
+            );
+            items.extend(
+                self.cfg
+                    .qos
+                    .iter()
+                    .filter(|q| q.direction != "egress")
+                    .map(|q| {
+                        let p = format!("qos interface {} {}", q.interface, q.direction);
+                        (self.dev.to_string(), p, q.lines)
+                    }),
+            );
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
+        let rules = items
+            .iter()
+            .map(|(name, path, x)| {
+                let span = self.span(*x);
+                let rname = format!("{name}: {path} not lowered");
+                match self.gate_scope(path) {
+                    Some(m) => FRule::unhandled_within(rname, RulePredicate::exact(m), span),
+                    None => FRule::unhandled(rname, span),
+                }
+            })
+            .collect();
+        Some(AclMatch {
+            meta: self.meta(f, spans),
+            acl: ObjectId::new(format!("{}:{f}", self.dev)),
+            rules,
+            default: RuleAction::Permit,
+            next: self.id(f),
+        })
+    }
+
+    /// The packets that a relay of the device gate changes: UDP to the
+    /// ports of the relay. `None` for each other path.
+    fn gate_scope(&self, path: &str) -> Option<Match> {
+        let ports: Vec<(u16, u16)> = if path == "service/broadcast-relay" {
+            self.cfg
+                .broadcast_relay_ports
+                .as_ref()?
+                .iter()
+                .map(|p| (*p, *p))
+                .collect()
+        } else {
+            let (_, r) = crate::vyos::profile::RELAY_PORTS
+                .iter()
+                .find(|(p, _)| *p == path)?;
+            vec![*r]
+        };
+        Some(Match {
+            protocol: ValueCond::one(17),
+            dst_port: PortCond::In(ports),
+            ..Match::any()
+        })
+    }
+
     fn meta(&self, f: &str, spans: Vec<SourceSpan>) -> Meta {
         let mut m = Meta::new(self.id(f), self.dev, self.profile);
         m.provenance = spans;
@@ -301,13 +375,21 @@ pub fn lower_in(
 
     // Ingress, VRF and source zone.
     for i in &active {
+        let sink = l.unhandled_sink(i, &format!("in/{}/unhandled", i.name));
         let span = l.span(i.lines);
         let meta = l.meta(&format!("in/{}", i.name), vec![span]);
         l.add(Ingress {
             meta,
             interface: InterfaceId::new(&i.name),
-            next: l.id("vrf"),
+            next: match &sink {
+                Some(s) => s.next.clone(),
+                None => l.id("vrf"),
+            },
         });
+        if let Some(mut s) = sink {
+            s.next = l.id("vrf");
+            l.add(s);
+        }
     }
     let vrf_meta = l.meta("vrf", Vec::new());
     l.add(VrfSelection {
@@ -445,7 +527,7 @@ pub fn lower_in(
                     }
                     None => {
                         l.note(format!("{name}: action not a route table"));
-                        FRule::unhandled(name, span)
+                        unhandled_in(Family::V4, name, span)
                     }
                 };
                 rules.push((Some(scope.clone()), rule));
@@ -519,16 +601,26 @@ pub fn lower_in(
         l.id("snat"),
     )));
     let meta = l.meta("local", zone_spans.clone());
+    let local_policy = local_zone.is_some() || !cfg.input_filter.is_empty();
     l.add(LocalInput {
         meta,
         zone: local_zone.as_deref().map(ZoneId::new),
-        next: l.id(if local_zone.is_some() {
+        next: l.id(if local_policy {
             "policy-local"
         } else {
             "deliver"
         }),
     });
-    if local_zone.is_some() {
+    if local_zone.is_none() && local_policy {
+        let meta = l.meta("policy-local", zone_spans);
+        l.add(AclMatch {
+            meta,
+            acl: ObjectId::new(format!("{device}:firewall:input")),
+            rules: local_rules.into_iter().map(|(_, r)| r).collect(),
+            default: RuleAction::Permit,
+            next: l.id("deliver"),
+        });
+    } else if local_policy {
         let meta = l.meta("policy-local", zone_spans);
         l.add(evaluate(FirewallPolicy::new(
             meta,
@@ -682,6 +774,10 @@ pub fn lower_in(
         if i.kind == Kind::Wireguard {
             continue;
         }
+        if let Some(s) = l.unhandled_sink(i, &format!("out/{}", i.name)) {
+            l.add(s);
+            continue;
+        }
         let span = l.span(i.lines);
         let meta = l.meta(&format!("out/{}", i.name), vec![span]);
         let (phys, vlan) = physical(&i.name);
@@ -726,6 +822,14 @@ pub fn lower_in(
             continue;
         };
         let has = |n: &str| active.iter().any(|i| i.name == n);
+        let port = cfg
+            .interfaces
+            .iter()
+            .find(|i| i.name == *phys && !i.disabled);
+        if let Some(s) = port.and_then(|i| l.unhandled_sink(i, &format!("handoff/{phys}"))) {
+            l.add(s);
+            continue;
+        }
         let meta = l.meta(&format!("handoff/{phys}"), prov.clone());
         let vrrp: Vec<&(String, Lines)> = cfg
             .vrrp
@@ -1556,23 +1660,23 @@ impl L<'_> {
         // A global filter that the handlers do not read comes first, so the
         // policy is unknown for each packet.
         let whole = self.file.span(1, 1);
-        if self.cfg.forward_filter {
-            self.note("global forward filter not lowered".into());
+        for f in self.cfg.forward_filter.clone() {
+            self.note(format!("global {f:?} forward filter not lowered"));
             forward.insert(
                 0,
                 (
                     ZoneScope::default(),
-                    FRule::unhandled("firewall forward filter", whole.clone()),
+                    unhandled_in(f, format!("firewall {f:?} forward filter"), whole.clone()),
                 ),
             );
         }
-        if self.cfg.input_filter {
-            self.note("global input filter not lowered".into());
+        for f in self.cfg.input_filter.clone() {
+            self.note(format!("global {f:?} input filter not lowered"));
             to_local.insert(
                 0,
                 (
                     ZoneScope::default(),
-                    FRule::unhandled("firewall input filter", whole),
+                    unhandled_in(f, format!("firewall {f:?} input filter"), whole.clone()),
                 ),
             );
         }
@@ -1611,7 +1715,10 @@ impl L<'_> {
             Some(Action::Drop | Action::Reject) => RuleAction::Deny,
             Some(Action::Other(a)) => {
                 self.note(format!("{name}: action {a} not lowered"));
-                return FRule::unhandled(name.to_string(), span);
+                return match family {
+                    Some(f) => unhandled_in(f, name.to_string(), span),
+                    None => FRule::unhandled(name.to_string(), span),
+                };
             }
             None => self.profile.firewall_default,
         };
@@ -1634,7 +1741,7 @@ impl L<'_> {
                 None,
                 None,
                 None,
-                FRule::unhandled(msg, self.file.span(1, 1)),
+                unhandled_in(family, msg, self.file.span(1, 1)),
             )];
         };
         let mut out = Vec::new();
@@ -1645,7 +1752,7 @@ impl L<'_> {
                 Ok(s) => s,
                 Err(e) => {
                     self.note(format!("{rname}: state {e} not lowered"));
-                    out.push((None, None, None, FRule::unhandled(rname, span)));
+                    out.push((None, None, None, unhandled_in(family, rname, span)));
                     continue;
                 }
             };
@@ -1654,7 +1761,7 @@ impl L<'_> {
                 Some(Action::Drop | Action::Reject) => RuleAction::Deny,
                 ref a => {
                     self.note(format!("{rname}: action {a:?} not lowered"));
-                    out.push((None, None, None, FRule::unhandled(rname, span)));
+                    out.push((None, None, None, unhandled_in(family, rname, span)));
                     continue;
                 }
             };
@@ -1680,7 +1787,7 @@ impl L<'_> {
             }
             _ => {
                 self.note(format!("{dname}: default action not known"));
-                FRule::unhandled(dname, span)
+                unhandled_in(family, dname, span)
             }
         };
         out.push((None, None, None, rule));
@@ -1847,6 +1954,11 @@ fn interface_scope(name: &mut Option<String>) -> Option<BTreeSet<InterfaceId>> {
 }
 
 /// A match of all packets of a family, or of all packets.
+/// An unhandled rule for the packets of one address family.
+fn unhandled_in<A>(family: Family, name: String, span: SourceSpan) -> FRule<A> {
+    FRule::unhandled_within(name, RulePredicate::exact(family_match(Some(family))), span)
+}
+
 fn family_match(family: Option<Family>) -> Match {
     let all = |s: &str| AddrCond::In(vec![s.parse().expect("a valid prefix")]);
     match family {
@@ -2051,5 +2163,35 @@ mod tests {
             ]
         );
         assert!(s.sightings.is_empty());
+    }
+
+    #[test]
+    fn an_unhandled_rule_of_an_ipv4_rule_set_holds_only_ipv4_packets() {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../tests/fixtures/vyos/r1-config.json"))
+                .unwrap();
+        v["firewall"]["ipv4"]["name"]["WAN-LAN"]["rule"]["7"] =
+            serde_json::json!({"action": "jump", "jump-target": "X"});
+        let doc = crate::read_json(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let cfg = crate::vyos::read(&doc);
+        let profile = crate::vyos::profile();
+        let bgp = BTreeMap::new();
+        let mut l = L {
+            dev: "r1",
+            file: "r1/config".into(),
+            profile: &profile,
+            cfg: &cfg,
+            pass: &crate::scenario::Pass::Snapshot,
+            bgp: &bgp,
+            out: Lowered::default(),
+        };
+        let rules = l.rule_set(Family::V4, "WAN-LAN");
+        let r = rules.iter().find(|r| r.3.name == "WAN-LAN/7").unwrap();
+        assert_eq!(
+            r.3.body,
+            rsim_functions::RuleBody::UnhandledWithin {
+                within: RulePredicate::exact(family_match(Some(Family::V4))),
+            }
+        );
     }
 }
