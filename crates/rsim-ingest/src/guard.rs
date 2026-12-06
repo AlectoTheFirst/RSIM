@@ -54,7 +54,8 @@ pub fn sides(
         .into_iter()
         .map(|(p, (d, m))| (p, attrs(d, m)))
         .collect();
-    let mut seen: BTreeMap<Prefix, Vec<(Option<u64>, Option<u64>)>> = BTreeMap::new();
+    type Values = Vec<(Option<u64>, Option<u64>)>;
+    let mut seen: BTreeMap<Prefix, Values> = BTreeMap::new();
     for (p, d, m) in rows {
         seen.entry(p).or_default().push((d, m));
     }

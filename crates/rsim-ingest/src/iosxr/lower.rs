@@ -1704,6 +1704,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         &routes,
         computed,
         &sides,
+        &ospf,
         &mut l.out.guard,
         &mut l.out.base,
     );

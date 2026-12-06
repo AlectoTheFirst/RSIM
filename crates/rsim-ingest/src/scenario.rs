@@ -35,6 +35,16 @@ pub const BGP_NOT_COMPUTED: &str = "bgp route not computed";
 /// collected table.
 pub const GUARD_MISMATCH: &str = "route table guard mismatch";
 
+/// The reason of an OSPF route of a scenario in an area whose built database
+/// of the base differs from the collected database.
+pub const OSPF_DATABASE_DIFFERS: &str =
+    "ospf database of the base differs from the collected database";
+
+/// The VRF and the area of each LSA of the database guard of the base that
+/// differs from the collected database or that only one database holds.
+/// The area is `None` for an AS-external LSA.
+pub type OspfDiffers = BTreeSet<(String, Option<rsim_routing::ospf::AreaId>)>;
+
 /// The reason of a flood copy to a port that does not forward in a VLAN of
 /// a port that a layer takes down.
 pub const STP_AFTER_LINK_DOWN: &str = "spanning tree state not known after link down";
@@ -123,6 +133,9 @@ pub struct DeviceScenario {
     /// True if a layer of the scenario can change a route: each layer other
     /// than `link-override` and `ha-active`.
     pub routing: bool,
+    /// The VRFs and areas of the database guard of the base, of each device,
+    /// with an LSA that differs.
+    pub ospf_differs: Arc<OspfDiffers>,
 }
 
 /// The tables of one VRF of the base with a guard.
@@ -193,6 +206,7 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
 /// It then replaces `t` with the table of [`forward`], or of [`fallback`]
 /// for a VRF with no tables in the base, if that table differs from `t` in
 /// a route or in a guard result.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     pass: &Pass,
     vrf: &str,
@@ -200,6 +214,7 @@ pub(crate) fn finish(
     routes: &BTreeMap<Prefix, CollectedRoute>,
     computed: Fib,
     sides: &rsim_guard::Sides,
+    ospf: &crate::ospf::routes::OspfRoutes,
     rows: &mut Vec<Row>,
     tables: &mut Vec<(String, BaseVrf)>,
 ) {
@@ -224,7 +239,8 @@ pub(crate) fn finish(
             let new = match s.base.get(vrf) {
                 Some(b) => {
                     rsim_guard::mark(t, &b.rows);
-                    forward(t, b, &computed, &s.down, &s.spans, s.routing)
+                    let doubt = ospf.in_areas(&s.ospf_differs, vrf);
+                    forward(t, b, &computed, &s.down, &s.spans, s.routing, &doubt)
                 }
                 None => fallback(t, &s.down, &s.spans),
             };
@@ -311,8 +327,10 @@ pub fn forward(
     down: &BTreeSet<String>,
     spans: &[SourceSpan],
     routing: bool,
+    doubt: &BTreeSet<Prefix>,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
+    const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
     let rows: BTreeMap<Prefix, Category> =
         base.rows.iter().map(|r| (r.prefix, r.category)).collect();
     let mine: BTreeMap<Prefix, Route> = t.entries().into_iter().collect();
@@ -340,6 +358,15 @@ pub fn forward(
             None => same(),
         }
     };
+    // The computed route of the scenario for a prefix that takes it: unknown
+    // for an OSPF route of `doubt`.
+    let taken = |p: Prefix, r: &Route| {
+        if r.kind == OSPF && doubt.contains(&p) {
+            unknown(r, OSPF_DATABASE_DIFFERS, spans)
+        } else {
+            with_layers(r, spans)
+        }
+    };
     let mut out = Fib::new();
     for p in prefixes {
         let col = mine.get(&p);
@@ -359,12 +386,12 @@ pub fn forward(
                 col.map(|c| kept(c, flag, down, spans))
             }
             _ if b.is_none() && base.collected.get(&p).is_none() && col.is_none() => {
-                s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
+                s.map(|r| (taken(p, r), RibGuardFlag::NotChecked))
             }
             _ => {
                 let collected_base = base.collected.get(&p);
                 if matches(p) {
-                    s.map(|r| (with_layers(r, spans), RibGuardFlag::NotChecked))
+                    s.map(|r| (taken(p, r), RibGuardFlag::NotChecked))
                 } else {
                     let from = col.or(b).or(s).or(collected_base.as_ref());
                     from.map(|r| {

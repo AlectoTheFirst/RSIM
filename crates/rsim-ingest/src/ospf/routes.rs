@@ -163,6 +163,32 @@ impl OspfRoutes {
         out
     }
 
+    /// The prefixes of the computed routes of the VRF `vrf` in an area of
+    /// `differs`, and of each external route when `differs` has the VRF.
+    pub fn in_areas(
+        &self,
+        differs: &crate::scenario::OspfDiffers,
+        vrf: &str,
+    ) -> std::collections::BTreeSet<Prefix> {
+        let any = differs.iter().any(|(v, _)| v == vrf);
+        let mut out = std::collections::BTreeSet::new();
+        if !any {
+            return out;
+        }
+        for calcs in self.by_version.values() {
+            let Ok(calcs) = calcs else {
+                continue;
+            };
+            for r in calcs.iter().flat_map(|c| c.routes.iter()) {
+                let external = matches!(r.path_type, PathType::External1 | PathType::External2);
+                if external || differs.contains(&(vrf.to_string(), r.area)) {
+                    out.insert(r.prefix);
+                }
+            }
+        }
+        out
+    }
+
     /// The metric of each computed route of each version that is computed,
     /// or the reason why the route is unknown: a route that depends on a
     /// gap, or whose prefix more than one calculation of its version gives.

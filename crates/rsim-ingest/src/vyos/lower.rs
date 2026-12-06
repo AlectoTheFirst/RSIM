@@ -1327,6 +1327,7 @@ impl L<'_> {
             &routes,
             computed,
             &sides,
+            &ospf,
             &mut self.out.guard,
             &mut self.out.base,
         );

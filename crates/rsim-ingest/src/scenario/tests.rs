@@ -64,6 +64,18 @@ fn run_with(
     now: &[(&str, Route)],
     routing: bool,
 ) -> Fib {
+    run_doubt(col, routes, was, now, routing, &BTreeSet::new())
+}
+
+/// [`run_with`] with the OSPF prefixes `doubt`.
+fn run_doubt(
+    col: &[(&str, Route)],
+    routes: &[(&str, CollectedRoute)],
+    was: &[(&str, Route)],
+    now: &[(&str, Route)],
+    routing: bool,
+    doubt: &BTreeSet<Prefix>,
+) -> Fib {
     let routes: BTreeMap<Prefix, CollectedRoute> =
         routes.iter().map(|(x, c)| (p(x), c.clone())).collect();
     let mut collected = fib(col);
@@ -77,7 +89,15 @@ fn run_with(
         routes,
     };
     let down = BTreeSet::from(["eth1".to_string()]);
-    forward(&collected, &base, &fib(now), &down, &layers(), routing)
+    forward(
+        &collected,
+        &base,
+        &fib(now),
+        &down,
+        &layers(),
+        routing,
+        doubt,
+    )
 }
 
 fn files(r: &Route) -> Vec<String> {
@@ -170,6 +190,27 @@ fn an_unchanged_prefix_whose_base_differs_from_the_collected_route_is_unknown() 
     let t = run_with(&args.0, &args.1, &args.2, &args.3, false);
     let r = t.get(&p("192.0.2.0/24")).unwrap();
     assert_eq!(r.next_hops(), [hop("eth3", "198.51.100.3")]);
+}
+
+#[test]
+fn an_ospf_route_of_the_scenario_in_an_area_whose_database_differs_is_unknown() {
+    let t = run_doubt(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth1", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[("192.0.2.0/24", via(OSPF, "eth1", "198.51.100.1", "base"))],
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth2", "198.51.100.2", "scenario"),
+        )],
+        true,
+        &BTreeSet::from([p("192.0.2.0/24")]),
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty());
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
 }
 
 #[test]
