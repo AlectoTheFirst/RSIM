@@ -3,7 +3,10 @@
 //! Each router has a loopback and a point-to-point link of cost 10 to the
 //! router on its right and to the router below it, so the area has many
 //! equal-cost paths. A counting allocator measures the peak heap above the
-//! start of each measure.
+//! start of each measure and the count of allocations. Each thread counts
+//! in its own cell and adds the cell to the shared counters each `BATCH`
+//! bytes, so the peak is exact to `BATCH` bytes for each thread. With
+//! `RSIM_OSPF_COUNT=0` the allocator counts nothing.
 //!
 //! The benchmark prints the time and the peak heap of the build of the
 //! databases, of the calculation of each router on 1 thread, and of the
@@ -15,10 +18,11 @@
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Instant;
 
 use rsim_core::SourceSpan;
@@ -33,21 +37,51 @@ struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
+static ALLOCS: AtomicIsize = AtomicIsize::new(0);
+static COUNT: AtomicBool = AtomicBool::new(true);
+
+/// The bytes that a thread counts in its cell before it adds them to `LIVE`.
+const BATCH: isize = 64 * 1024;
+
+thread_local! {
+    /// The bytes and the allocations of the thread that are not in `LIVE`
+    /// and `ALLOCS`.
+    static PENDING: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+fn grew(by: isize, allocs: isize) {
+    if !COUNT.load(Ordering::Relaxed) {
+        return;
+    }
+    let (bytes, count) = PENDING.with(|c| {
+        let (b, n) = c.get();
+        let next = (b + by, n + allocs);
+        if next.0.abs() < BATCH {
+            c.set(next);
+            (0, 0)
+        } else {
+            c.set((0, 0));
+            next
+        }
+    });
+    if bytes != 0 {
+        let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        PEAK.fetch_max(now, Ordering::Relaxed);
+        ALLOCS.fetch_add(count, Ordering::Relaxed);
+    }
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let now = LIVE.fetch_add(l.size() as isize, Ordering::Relaxed) + l.size() as isize;
-        PEAK.fetch_max(now, Ordering::Relaxed);
+        grew(l.size() as isize, 1);
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size() as isize, Ordering::Relaxed);
+        grew(-(l.size() as isize), 0);
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        let by = n as isize - l.size() as isize;
-        let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
-        PEAK.fetch_max(now, Ordering::Relaxed);
+        grew(n as isize - l.size() as isize, 1);
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -55,16 +89,23 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
-/// Sets the peak to the live heap, and gives the live heap.
+/// Sets the peak to the live heap and the count of allocations to 0, and
+/// gives the live heap.
 fn reset_peak() -> isize {
     let now = LIVE.load(Ordering::Relaxed);
     PEAK.store(now, Ordering::Relaxed);
+    ALLOCS.store(0, Ordering::Relaxed);
     now
 }
 
-/// The peak above `start` in MiB.
-fn peak_above(start: isize) -> f64 {
-    (PEAK.load(Ordering::Relaxed) - start) as f64 / (1024.0 * 1024.0)
+/// The peak above `start` in MiB and the count of allocations since the
+/// reset.
+fn peak_above(start: isize) -> String {
+    format!(
+        "peak {:.1} MiB, {} allocations",
+        (PEAK.load(Ordering::Relaxed) - start) as f64 / (1024.0 * 1024.0),
+        ALLOCS.load(Ordering::Relaxed)
+    )
 }
 
 fn out(line: String) {
@@ -197,6 +238,9 @@ fn grid(routers: usize, columns: usize) -> BTreeMap<String, RouterInput> {
 }
 
 fn main() {
+    // The heap stays counted or not counted for the whole run, so a free
+    // after the switch matches its allocation.
+    COUNT.store(env_num("RSIM_OSPF_COUNT", 1) != 0, Ordering::Relaxed);
     let routers = env_num("RSIM_OSPF_ROUTERS", 1000).max(1);
     let columns = env_num("RSIM_OSPF_COLUMNS", 32).max(1);
     let threads = env_num("RSIM_OSPF_THREADS", threads_for(routers));
@@ -206,7 +250,7 @@ fn main() {
     let t = Instant::now();
     let built = build(&inputs);
     out(format!(
-        "ospf area: {routers} routers in {columns} columns, build of {} databases in {:.2} s, peak {:.1} MiB",
+        "ospf area: {routers} routers in {columns} columns, build of {} databases in {:.3} s, {}",
         built.databases.len(),
         t.elapsed().as_secs_f64(),
         peak_above(start)
@@ -224,7 +268,7 @@ fn main() {
     let sequential = compute_all(&jobs, 1);
     let routes: usize = sequential.iter().map(|c| c.routes.len()).sum();
     out(format!(
-        "ospf area: shortest paths of {} routers on 1 thread, {routes} routes in {:.2} s, peak {:.1} MiB",
+        "ospf area: shortest paths of {} routers on 1 thread, {routes} routes in {:.3} s, {}",
         jobs.len(),
         t.elapsed().as_secs_f64(),
         peak_above(start)
@@ -234,7 +278,7 @@ fn main() {
     let t = Instant::now();
     let parallel = compute_all(&jobs, threads);
     out(format!(
-        "ospf area: shortest paths of {} routers on {threads} threads in {:.2} s, peak {:.1} MiB",
+        "ospf area: shortest paths of {} routers on {threads} threads in {:.3} s, {}",
         jobs.len(),
         t.elapsed().as_secs_f64(),
         peak_above(start)

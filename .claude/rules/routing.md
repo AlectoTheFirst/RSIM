@@ -67,4 +67,4 @@ A removal with an order that is not known runs in both orders, and 2 different r
 | BGP propagation tests | `cargo test -p rsim-routing --test bgp_propagation` |
 | Redistribution and EVPN tests | `cargo test -p rsim-routing --test bgp_redistribution` |
 | Routing benchmark | `RSIM_ROUTING_SITES=<n> cargo bench -p rsim-routing --bench routing`: OSPF, the shortest paths and BGP over `n` EVPN sites of 20 devices and 2 hubs |
-| OSPF area benchmark | `RSIM_OSPF_ROUTERS=<n> cargo bench -p rsim-routing --bench ospf_area`: the build and the shortest paths of 1 area of `n` routers (default 1000) in a grid of `RSIM_OSPF_COLUMNS` columns (default 32), on 1 thread and on `RSIM_OSPF_THREADS` threads |
+| OSPF area benchmark | `RSIM_OSPF_ROUTERS=<n> cargo bench -p rsim-routing --bench ospf_area`: the build and the shortest paths of 1 area of `n` routers (default 1000) in a grid of `RSIM_OSPF_COLUMNS` columns (default 32), on 1 thread and on `RSIM_OSPF_THREADS` threads, with the peak heap and the count of allocations of each part. `RSIM_OSPF_COUNT=0` turns the count off. |
