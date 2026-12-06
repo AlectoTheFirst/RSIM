@@ -114,14 +114,15 @@ pub fn cable_ids(description: &str) -> Vec<String> {
     out
 }
 
-/// A circuit of a device between 2 of its ports, with one VLAN at each end:
-/// a frame of the VLAN of one end leaves the other end with the VLAN of
-/// that end.
+/// A circuit of a device between 2 of its ports, with one tag at each end:
+/// a frame with the tag of one end leaves the other end with the tag of
+/// that end. A port-based circuit has `None` at both ends, and a frame
+/// leaves the other end with its own tag, or with no tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transit {
     pub circuit: String,
-    pub a: (String, u16),
-    pub b: (String, u16),
+    pub a: (String, Option<u16>),
+    pub b: (String, Option<u16>),
     pub span: SourceSpan,
 }
 
@@ -1021,7 +1022,7 @@ pub fn join(
     // The transit map of the circuits between 2 bound ports, and the notes
     // of a circuit whose VLAN the bound port does not carry.
     let bound_port: BTreeMap<&End, &End> = bound.iter().map(|(a, b, _)| (a, b)).collect();
-    let mut transit: BTreeMap<(String, String, u16), (String, String, u16)> = BTreeMap::new();
+    let mut transit: TransitMap = BTreeMap::new();
     for (d, s) in switches {
         for t in &s.transits {
             let ends = [&t.a, &t.b].map(|(p, v)| {
@@ -1040,14 +1041,20 @@ pub fn join(
                 (eb.0.clone(), eb.1.clone(), vb),
                 (ea.0.clone(), ea.1.clone(), va),
             );
-            let carried = |e: &End, v: u16| -> Option<bool> {
-                let pv = switches.get(&e.0)?.ports.get(&e.1)?.as_ref()?;
-                Some(pv.tagged.contains(&v) || pv.native == Some(v))
+            // A tagged frame of a circuit needs the VLAN as a tag of a switch
+            // port, or a sub-interface of the VLAN on a routed port.
+            let carried = |e: &End, v: Option<u16>| -> Option<bool> {
+                let v = v?;
+                let s = switches.get(&e.0)?;
+                match s.ports.get(&e.1) {
+                    Some(pv) => Some(pv.as_ref()?.tagged.contains(&v)),
+                    None => Some(s.l3.get(&e.1)?.contains_key(&Some(v))),
+                }
             };
             let missing: Vec<String> = [(&ea, va), (&eb, vb)]
                 .into_iter()
                 .filter(|(e, v)| carried(e, *v) == Some(false))
-                .map(|(e, v)| format!("VLAN {v} on {} {}", e.0, e.1))
+                .map(|(e, v)| format!("VLAN {} on {} {}", v.unwrap_or_default(), e.0, e.1))
                 .collect();
             match missing.len() {
                 0 => {}
@@ -1108,7 +1115,7 @@ pub fn join(
             .push(format!("{what}: 2 links claim the port, no link"));
     }
 
-    let mut l2_far: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut l2_far: L2Far = BTreeMap::new();
     let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };
     for (a, b, spans) in links {
         if doubled.contains(&a) || doubled.contains(&b) {
@@ -1125,8 +1132,14 @@ pub fn join(
         // The far end of each switch port with a link, for the placement of
         // the endpoints.
         if switches[&a.0].ports.contains_key(&a.1) && switches[&b.0].ports.contains_key(&b.1) {
-            l2_far.insert((a.0.clone(), a.1.clone()), (b.0.clone(), b.1.clone()));
-            l2_far.insert((b.0.clone(), b.1.clone()), (a.0.clone(), a.1.clone()));
+            l2_far
+                .entry((a.0.clone(), a.1.clone()))
+                .or_default()
+                .push((b.0.clone(), b.1.clone()));
+            l2_far
+                .entry((b.0.clone(), b.1.clone()))
+                .or_default()
+                .push((a.0.clone(), a.1.clone()));
         }
         for (End(d, p), to, t) in [(&a, &b, tb), (&b, &a, ta)] {
             if let Some(bh) = switches[&to.0].behind.get(&to.1) {
@@ -1199,7 +1212,14 @@ pub fn join(
             {
                 let End(d2, p2) = e;
                 if switches[&a.0].ports.contains_key(&a.1) && switches[d2].ports.contains_key(p2) {
-                    l2_far.insert((d2.clone(), p2.clone()), (a.0.clone(), a.1.clone()));
+                    l2_far
+                        .entry((d2.clone(), p2.clone()))
+                        .or_default()
+                        .push((a.0.clone(), a.1.clone()));
+                    l2_far
+                        .entry((a.0.clone(), a.1.clone()))
+                        .or_default()
+                        .push((d2.clone(), p2.clone()));
                 }
                 out.devices
                     .entry(d2.clone())
@@ -2041,11 +2061,122 @@ fn far_end(
 /// lead there. A MAC of a collected device, a MAC with an address of a
 /// device that the join links by address and a MAC with an address that is
 /// a next hop are not an endpoint.
+/// The far end of each circuit end of a bound port: the device, the port
+/// and the tag, `None` for a port-based circuit.
+type TransitMap = BTreeMap<(String, String, Option<u16>), (String, String, Option<u16>)>;
+
+/// The far ends of each switch port with a link. A port that ends a vPC
+/// link toward the 2 switches of a pair has 2 far ends.
+type L2Far = BTreeMap<(String, String), Vec<(String, String)>>;
+
+/// The walk of the MAC table rows of the MAC `m` from the device `dev` in
+/// the VLAN `vlan` to an edge access port, across the links and the bound
+/// circuits: the device, the port and the VLAN of the place. A port with 2
+/// far ends gives a place only when both far ends give the same place.
+fn walk(
+    (switches, far, transit): (&BTreeMap<String, Summary>, &L2Far, &TransitMap),
+    m: Mac,
+    mut dev: String,
+    mut vlan: u16,
+    seen: &mut BTreeSet<String>,
+    spans: &mut Vec<SourceSpan>,
+) -> Option<(String, String, u16)> {
+    while seen.insert(dev.clone()) {
+        let here = &switches[&dev];
+        let (port, row) = here.macs.get(&(vlan, m))?;
+        spans.push(row.clone());
+        let pv = here.ports.get(port)?.as_ref()?;
+        let tagged = pv.tagged.contains(&vlan);
+        let untagged = pv.native == Some(vlan);
+        let Some(ends) = far.get(&(dev.clone(), port.clone())) else {
+            // A port bound to a circuit leads on to the far bound port. A
+            // tagged circuit takes only a frame with its tag, and a
+            // port-based circuit keeps the tag of the frame.
+            let t = |v: Option<u16>| transit.get(&(dev.clone(), port.clone(), v));
+            let next = if tagged {
+                match t(Some(vlan)) {
+                    Some((d2, q, Some(v2))) => Some((d2, q, Some(*v2))),
+                    _ => match t(None) {
+                        Some((d2, q, None)) => Some((d2, q, Some(vlan))),
+                        _ => None,
+                    },
+                }
+            } else if untagged {
+                match t(None) {
+                    Some((d2, q, None)) => Some((d2, q, None)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((d2, q, tag)) = next {
+                let qv = switches.get(d2)?.ports.get(q)?.as_ref()?;
+                vlan = match tag {
+                    Some(v) if qv.tagged.contains(&v) => v,
+                    None => qv.native?,
+                    _ => return None,
+                };
+                dev = d2.clone();
+                continue;
+            }
+            return (pv.edge && untagged).then(|| (dev.clone(), port.clone(), vlan));
+        };
+        // The tag of the frame on the link gives the VLAN on the far switch.
+        let next: Vec<(String, u16)> = ends
+            .iter()
+            .filter_map(|(d2, q)| {
+                let qv = switches[d2].ports.get(q)?.as_ref()?;
+                let v = if tagged && qv.tagged.contains(&vlan) {
+                    vlan
+                } else if untagged {
+                    qv.native?
+                } else {
+                    return None;
+                };
+                Some((d2.clone(), v))
+            })
+            .collect();
+        match next.as_slice() {
+            [(d2, v)] => {
+                dev = d2.clone();
+                vlan = *v;
+            }
+            [] => return None,
+            several => {
+                let mut found = Vec::new();
+                for (d2, v) in several {
+                    let mut s2 = seen.clone();
+                    let mut sp = Vec::new();
+                    found.push((
+                        walk(
+                            (switches, far, transit),
+                            m,
+                            d2.clone(),
+                            *v,
+                            &mut s2,
+                            &mut sp,
+                        ),
+                        sp,
+                    ));
+                }
+                let (first, sp) = found.first()?.clone();
+                let first = first?;
+                if found.iter().all(|(x, _)| x.as_ref() == Some(&first)) {
+                    spans.extend(sp);
+                    return Some(first);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
 fn place(
     switches: &BTreeMap<String, Summary>,
     out: &mut Joined,
-    far: &BTreeMap<(String, String), (String, String)>,
-    transit: &BTreeMap<(String, String, u16), (String, String, u16)>,
+    far: &L2Far,
+    transit: &TransitMap,
     leave: &Leave,
 ) {
     // Each ARP row leads to a place, or to none.
@@ -2060,51 +2191,15 @@ fn place(
     for (s, sum) in switches {
         for (v, ip, m, span) in &sum.arp {
             let Some(v) = v else { continue };
-            let (mut dev, mut vlan) = (s.clone(), *v);
-            let mut seen = BTreeSet::new();
             let mut spans = Vec::new();
-            let mut place = None;
-            while seen.insert(dev.clone()) {
-                let here = &switches[&dev];
-                let Some((port, row)) = here.macs.get(&(vlan, *m)) else {
-                    break;
-                };
-                spans.push(row.clone());
-                let Some(Some(pv)) = here.ports.get(port) else {
-                    break;
-                };
-                // A port with a link leads on; it is never an edge port.
-                let Some((d2, q)) = far.get(&(dev.clone(), port.clone())) else {
-                    // A port bound to a circuit leads on with the VLAN of
-                    // the far end.
-                    let carried = pv.tagged.contains(&vlan) || pv.native == Some(vlan);
-                    if carried
-                        && let Some((d2, _, v2)) = transit.get(&(dev.clone(), port.clone(), vlan))
-                    {
-                        vlan = *v2;
-                        dev = d2.clone();
-                        continue;
-                    }
-                    if pv.edge && pv.native == Some(vlan) {
-                        place = Some((dev.clone(), port.clone()));
-                    }
-                    break;
-                };
-                let Some(Some(qv)) = switches[d2].ports.get(q) else {
-                    break;
-                };
-                // The tag of the frame on the link gives the VLAN on the far
-                // switch.
-                vlan = if pv.tagged.contains(&vlan) && qv.tagged.contains(&vlan) {
-                    vlan
-                } else if pv.native == Some(vlan) && qv.native.is_some() {
-                    qv.native.unwrap_or(vlan)
-                } else {
-                    break;
-                };
-                dev = d2.clone();
-            }
-            let Some((dev, port)) = place else {
+            let Some((dev, port, vlan)) = walk(
+                (switches, far, transit),
+                *m,
+                s.clone(),
+                *v,
+                &mut BTreeSet::new(),
+                &mut spans,
+            ) else {
                 continue;
             };
             let e = at.entry((dev, port, *m)).or_insert_with(|| At {
