@@ -90,6 +90,7 @@ const PARAMETERS: &[&str] = &[
     "bestpath/compare-routerid",
     "bestpath/as-path/multipath-relax",
     "bestpath/med/missing-as-worst",
+    "bestpath/med/confed",
     "default/local-pref",
 ];
 
@@ -460,9 +461,12 @@ fn set_actions(s: &Stanza, rule: &str) -> Vec<SetAction> {
                 .and_then(crate::nxos::bgp_config::origin)
                 .map(SetAction::Origin),
             "tag" => t.and_then(|v| v.parse().ok()).map(SetAction::Tag),
-            "ip-next-hop" => t
-                .and_then(|v| v.parse().ok())
-                .map(|a| SetAction::NextHop(NextHopSet::Address(a))),
+            "ip-next-hop" => match t {
+                Some("unchanged") => Some(SetAction::NextHop(NextHopSet::Unchanged)),
+                _ => t
+                    .and_then(|v| v.parse().ok())
+                    .map(|a| SetAction::NextHop(NextHopSet::Address(a))),
+            },
             "community" => match c.children() {
                 [x] => match x.key.as_str() {
                     "none" => Some(SetAction::CommunityReplace(Vec::new())),
@@ -714,8 +718,19 @@ fn parameters(p: Option<&Stanza>, read: &mut BTreeSet<u32>, gaps: &mut Vec<GapLi
                             out.options.multipath_relax = true;
                             true
                         }
-                        ("med", [x]) if x.key == "missing-as-worst" => {
-                            out.options.missing_as_worst = Some(true);
+                        ("med", xs)
+                            if !xs.is_empty()
+                                && xs.iter().all(|x| {
+                                    matches!(x.key.as_str(), "missing-as-worst" | "confed")
+                                        && x.children().is_empty()
+                                }) =>
+                        {
+                            for x in xs {
+                                match x.key.as_str() {
+                                    "confed" => out.options.med_confed = true,
+                                    _ => out.options.missing_as_worst = Some(true),
+                                }
+                            }
                             true
                         }
                         _ => false,

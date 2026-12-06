@@ -381,6 +381,15 @@ fn mark(
     }
 }
 
+/// The state word of the first session row of `f` when `f` has session
+/// rows and none is Established.
+fn not_established(f: &BgpPeerFact) -> Option<String> {
+    match f.sessions.first() {
+        Some(r) if !f.sessions.iter().any(|r| r.established) => Some(r.state.clone()),
+        _ => None,
+    }
+}
+
 /// A layer that takes a BGP session down or up.
 #[derive(Clone, Debug)]
 pub struct SessionEdit {
@@ -924,6 +933,9 @@ pub fn build(
     let mut edges: Vec<Edge> = Vec::new();
     let mut sessions: BTreeSet<Session> = BTreeSet::new();
     let mut outside: BTreeSet<(String, String, IpAddr)> = BTreeSet::new();
+    // The ends of the sessions whose collected rows of an end are not
+    // Established, with the state word of the first row.
+    let mut collected_down: Vec<(SessionEnd, String)> = Vec::new();
     for (d, list) in facts {
         if !devices.contains_key(d) {
             continue;
@@ -968,7 +980,16 @@ pub fn build(
                                         Some(format!("far end {fd} not lowered"))
                                     } else {
                                         if has(d, &f.vrf, *a) && has(fd, fv, *x) {
-                                            sessions.insert(session(d, &f.vrf, *a, fd, fv, *x));
+                                            let s = session(d, &f.vrf, *a, fd, fv, *x);
+                                            if let Some(state) =
+                                                not_established(f).or_else(|| not_established(g))
+                                            {
+                                                for end in [&s.a, &s.b] {
+                                                    collected_down
+                                                        .push((end.clone(), state.clone()));
+                                                }
+                                            }
+                                            sessions.insert(s);
                                         }
                                         None
                                     }
@@ -995,6 +1016,15 @@ pub fn build(
                     }
                 }
             }
+        }
+    }
+    collected_down.sort_by(|x, y| x.0.cmp(&y.0));
+    collected_down.dedup_by(|x, y| x.0 == y.0);
+    for (end, _) in &collected_down {
+        if let Some(&i) = index.get(&(end.device.clone(), end.vrf.clone()))
+            && let Some(n) = processes[i].neighbors.get_mut(&end.neighbor)
+        {
+            n.shutdown = true;
         }
     }
     // The neighbours outside the twin whose import policy differs from the
@@ -1948,6 +1978,12 @@ pub fn build(
         }
     }
     let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (end, state) in &collected_down {
+        notes.entry(end.device.clone()).or_default().push(format!(
+            "bgp neighbor {}: the collected session state is {state}, and the session sends no route",
+            end.neighbor
+        ));
+    }
     for x in &filtered {
         notes.entry(x.device.clone()).or_default().push(format!(
             "bgp neighbor {}: the filters of the scenario take the session down",

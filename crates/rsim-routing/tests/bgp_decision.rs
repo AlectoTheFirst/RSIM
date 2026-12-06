@@ -183,6 +183,41 @@ fn the_lower_med_wins_within_the_same_neighbour_as_only() {
 }
 
 #[test]
+fn the_med_of_2_member_ases_compares_only_with_med_confed() {
+    let confed = |addr: &str, member: u32, med: u32| {
+        let mut p = path(SessionKind::ConfedEbgp, addr, &[]);
+        p.as_path = rsim_routing::bgp::AsPath::default().prepend_confed(Asn(member));
+        p.med = Some(med);
+        p
+    };
+    let step = |a: BgpPath, b: BgpPath, options: &BgpOptions| match best_of(
+        &[a, b],
+        options,
+        Platform::Iosxe,
+    ) {
+        Decision::Best { best, step, .. } => (best, step),
+        d => panic!("{d:?}"),
+    };
+    let plain = BgpOptions::default();
+    let med_confed = BgpOptions {
+        med_confed: true,
+        ..BgpOptions::default()
+    };
+    let a = confed("192.0.2.2", 65001, 50);
+    let b = confed("192.0.2.1", 65002, 10);
+    assert_ne!(
+        step(a.clone(), b.clone(), &plain).1,
+        Some(DecisionStep::Med)
+    );
+    assert_eq!(
+        step(a.clone(), b, &med_confed),
+        (1, Some(DecisionStep::Med))
+    );
+    let c = confed("192.0.2.1", 65001, 10);
+    assert_eq!(step(a, c, &plain), (1, Some(DecisionStep::Med)));
+}
+
+#[test]
 fn med_is_compared_before_ebgp_over_ibgp() {
     let mut e = ebgp("192.0.2.1", &[64500]);
     e.med = Some(100);
@@ -734,6 +769,35 @@ fn oldest_path_tie_with_non_transitive_med_gives_true_arrival_winners() {
         matches!(&d2, Decision::Tie { tied, .. } if tied == &[0, 2]),
         "{d2:?}"
     );
+}
+
+#[test]
+fn the_order_winners_of_more_candidates_than_the_limit_are_unknown() {
+    use rsim_routing::bgp::{ORDER_WINNERS_LIMIT, Reason, order_winners};
+    let profile = BgpProfile::of(Platform::Iosxe);
+    let options = BgpOptions {
+        deterministic_med: Some(false),
+        ..BgpOptions::default()
+    };
+    // Each pair ties, except the MED pair of the first 2 paths of AS 64500.
+    let make = |n: usize| {
+        let mut out = Vec::new();
+        let mut y = ebgp("198.51.100.1", &[64500]);
+        y.med = Some(20);
+        out.push(y);
+        for i in 0..n - 1 {
+            let mut x = ebgp(&format!("192.0.2.{}", i + 1), &[64500 + i as u32]);
+            x.med = Some(10);
+            out.push(x);
+        }
+        out
+    };
+    let ok = order_winners(&make(ORDER_WINNERS_LIMIT), &options, Some(&profile))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok.len(), ORDER_WINNERS_LIMIT);
+    let err = order_winners(&make(ORDER_WINNERS_LIMIT + 1), &options, Some(&profile)).unwrap_err();
+    assert_eq!(err.reason, Reason::SelectionNotKnown);
 }
 
 #[test]

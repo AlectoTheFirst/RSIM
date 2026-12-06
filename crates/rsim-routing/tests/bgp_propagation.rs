@@ -323,6 +323,61 @@ fn an_export_policy_that_sets_the_present_next_hop_keeps_it_on_an_ebgp_session()
 }
 
 #[test]
+fn an_ebgp_export_keeps_the_tunnel_end_of_a_local_evpn_route_and_of_an_unchanged_next_hop() {
+    use rsim_routing::bgp::{
+        BgpProcess, LocalOrigin, NextHopSet, Offer, RouteDistinguisher, export,
+    };
+    let mut leaf = BgpProcess::new(
+        "l1",
+        "default",
+        Some(Platform::Nxos),
+        Asn(65001),
+        v4("10.255.0.1"),
+    );
+    let mut n = neighbor("10.0.0.2", 65002, "10.0.0.1");
+    n.activated.insert(rsim_routing::bgp::Family::EvpnIpPrefix);
+    leaf.neighbors.insert(ip("10.0.0.2"), n.clone());
+    let rd = RouteDistinguisher("10.255.0.1:3".parse().unwrap());
+    let key = RouteKey::evpn_ip_prefix(rd, "198.51.100.0/24".parse().unwrap());
+    let mut local = path(
+        SessionKind::Local(LocalOrigin::Redistribute),
+        "10.255.0.1",
+        &[],
+    );
+    local.peer.address = None;
+    local.next_hop = Some(ip("192.0.2.11"));
+    let next_hop = |o: Offer| match o {
+        Offer::Path(p) => p.next_hop,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(
+        next_hop(export(&leaf, &n, ip("10.0.0.1"), &key, &local)),
+        Some(ip("192.0.2.11"))
+    );
+    let mut learned = ebgp("10.0.0.9", &[65009]);
+    learned.next_hop = Some(ip("192.0.2.12"));
+    assert_eq!(
+        next_hop(export(&leaf, &n, ip("10.0.0.1"), &key, &learned)),
+        Some(ip("10.0.0.1"))
+    );
+    let mut c = Clause::new(10, true);
+    c.sets.push(SetAction::NextHop(NextHopSet::Unchanged));
+    leaf.policy.policies.insert(
+        "unchanged".to_string(),
+        RoutePolicy {
+            name: "unchanged".to_string(),
+            body: PolicyBody::RouteMap(vec![c]),
+            spans: Vec::new(),
+        },
+    );
+    n.export_policy = Some("unchanged".to_string());
+    assert_eq!(
+        next_hop(export(&leaf, &n, ip("10.0.0.1"), &key, &learned)),
+        Some(ip("192.0.2.12"))
+    );
+}
+
+#[test]
 fn a_full_mesh_picks_the_exit_with_the_lower_igp_cost() {
     let mut lab = Lab::default();
     for (d, rid) in [

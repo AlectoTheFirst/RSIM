@@ -70,6 +70,7 @@ const PROCESS_LINES: &[&str] = &[
     "bgp deterministic-med",
     "bgp bestpath compare-routerid",
     "bgp bestpath med missing-as-worst",
+    "bgp bestpath med confed",
     "bgp bestpath as-path multipath-relax",
     "bgp default local-preference *",
     "no synchronization",
@@ -912,6 +913,10 @@ pub fn read(
                     }
                     ["bestpath", "med", "missing-as-worst"] => {
                         options.missing_as_worst = Some(true);
+                        true
+                    }
+                    ["bestpath", "med", "confed"] => {
+                        options.med_confed = true;
                         true
                     }
                     ["bestpath", "as-path", "multipath-relax"] => {

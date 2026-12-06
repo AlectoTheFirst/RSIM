@@ -17,6 +17,9 @@ use crate::platform::Platform;
 pub struct BgpOptions {
     /// `bgp always-compare-med`, `bestpath med always` on IOS-XR.
     pub always_compare_med: bool,
+    /// `bgp bestpath med confed`: the MED of 2 paths with only
+    /// confederation segments compares.
+    pub med_confed: bool,
     /// `bgp deterministic-med`. NX-OS `bestpath med non-deterministic`
     /// gives `Some(false)`.
     pub deterministic_med: Option<bool>,

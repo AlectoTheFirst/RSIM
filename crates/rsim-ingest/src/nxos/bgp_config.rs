@@ -90,6 +90,7 @@ const PROCESS_LINES: &[&str] = &[
     "bestpath always-compare-med",
     "bestpath compare-routerid",
     "bestpath med missing-as-worst",
+    "bestpath med confed",
     "bestpath med non-deterministic",
     "bestpath as-path multipath-relax",
 ];
@@ -389,6 +390,7 @@ fn set_action(w: &[&str]) -> Option<SetAction> {
                 .collect::<Option<Vec<_>>>()?,
         ),
         ["ip" | "ipv6", "next-hop", "peer-address"] => SetAction::NextHop(NextHopSet::PeerAddress),
+        ["ip" | "ipv6", "next-hop", "unchanged"] => SetAction::NextHop(NextHopSet::Unchanged),
         ["ip" | "ipv6", "next-hop", a] => SetAction::NextHop(NextHopSet::Address(a.parse().ok()?)),
         ["tag", v] => SetAction::Tag(v.parse().ok()?),
         _ => return None,
@@ -1102,6 +1104,7 @@ impl Scope<'_, '_> {
                         ["always-compare-med"] => options.always_compare_med = true,
                         ["compare-routerid"] => options.compare_routerid = true,
                         ["med", "missing-as-worst"] => options.missing_as_worst = Some(true),
+                        ["med", "confed"] => options.med_confed = true,
                         ["med", "non-deterministic"] => options.deterministic_med = Some(false),
                         ["as-path", "multipath-relax"] => options.multipath_relax = true,
                         _ => {

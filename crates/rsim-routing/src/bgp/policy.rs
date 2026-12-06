@@ -117,6 +117,9 @@ pub enum NextHopSet {
     SelfAddress,
     /// The address of the peer on import, the local address on export.
     PeerAddress,
+    /// `set ip next-hop unchanged`: the export keeps the next hop of the
+    /// path.
+    Unchanged,
 }
 
 /// A set action.
@@ -442,8 +445,12 @@ impl<'a> Run<'a> {
                 };
                 out.as_path = out.as_path.prepend(&vec![last; usize::from(*n)]);
             }
+            SetAction::NextHop(NextHopSet::Unchanged) => {
+                self.effects.next_hop_set = true;
+            }
             SetAction::NextHop(nh) => {
                 let addr = match (nh, self.ctx.direction) {
+                    (NextHopSet::Unchanged, _) => out.next_hop,
                     (NextHopSet::Address(a), _) => Some(*a),
                     (NextHopSet::SelfAddress, _) | (NextHopSet::PeerAddress, Direction::Export) => {
                         self.ctx.local_address

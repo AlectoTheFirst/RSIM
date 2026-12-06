@@ -97,6 +97,7 @@ const PROCESS_LINES: &[&str] = &[
     "bgp cluster-id *",
     "bgp bestpath med always",
     "bgp bestpath med missing-as-worst",
+    "bgp bestpath med confed",
     "bgp bestpath compare-routerid",
     "bgp bestpath as-path multipath-relax",
     "bgp default local-preference *",
@@ -1363,6 +1364,7 @@ impl Scope<'_, '_> {
                     match rest {
                         ["med", "always"] => options.always_compare_med = true,
                         ["med", "missing-as-worst"] => options.missing_as_worst = Some(true),
+                        ["med", "confed"] => options.med_confed = true,
                         ["compare-routerid"] => options.compare_routerid = true,
                         ["as-path", "multipath-relax"] => options.multipath_relax = true,
                         _ => {
