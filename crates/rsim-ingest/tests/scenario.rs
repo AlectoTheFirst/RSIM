@@ -1174,6 +1174,87 @@ fn an_ospf_route_over_the_maximum_paths_gives_candidates_with_the_assumption() {
     );
 }
 
+/// The triangle with the address 198.51.100.13/30 on r2 Ethernet1/1 and the
+/// address 198.51.100.2/30 on the point-to-point LAN port of r3, so the twin
+/// makes r1 Ethernet1/1 and r3 Ethernet1/3 OSPF neighbours. With `lldp`
+/// false, r1 and r2 have no LLDP section.
+fn moved_subnet(lldp: bool) -> Vec<Input> {
+    let mut out = inputs(false);
+    for i in &mut out {
+        if let Input::Nxos {
+            name,
+            config,
+            sections,
+            ..
+        } = i
+        {
+            let text = String::from_utf8(config.clone()).unwrap();
+            let text = match name.as_str() {
+                "r2" => text.replace("ip address 198.51.100.2/30", "ip address 198.51.100.13/30"),
+                "r3" => text.replace(
+                    "ip address 203.0.113.129/26\n",
+                    "ip address 198.51.100.2/30\n  ip ospf network point-to-point\n",
+                ),
+                _ => text,
+            };
+            *config = text.into_bytes();
+            if !lldp && name != "r3" {
+                sections.clear();
+            }
+        }
+    }
+    out
+}
+
+fn link_notes(e: &Estate, device: &str) -> Vec<String> {
+    e.notes
+        .get(device)
+        .into_iter()
+        .flatten()
+        .filter(|n| n.starts_with("ospf-adjacency-contradicted-by-link"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn an_ospf_adjacency_on_a_port_that_the_link_join_links_to_another_router_is_a_router_gap() {
+    let e = assemble(moved_subnet(true));
+    assert_eq!(
+        e.links.get(&("r1".to_string(), "Ethernet1/1".to_string())),
+        Some(&vec![("r2".to_string(), "Ethernet1/1".to_string())])
+    );
+    let detail = "the twin makes 192.0.2.3 of r3 a neighbour of 192.0.2.1 on Ethernet1/1, and the link join links Ethernet1/1 of r1 only to r2, and each route of the area is not known";
+    for d in ["r1", "r3"] {
+        assert_eq!(
+            link_notes(&e, d),
+            [format!(
+                "ospf-adjacency-contradicted-by-link default/ospfv2/1: {detail}"
+            )],
+            "{d}: {:#?}",
+            e.notes.get(d)
+        );
+    }
+    assert!(link_notes(&e, "r2").is_empty());
+    // The computed OSPF route of r1 to the LAN of r2 is unknown.
+    let row = e.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "203.0.113.64/26")
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::NotComputed, "{row:?}");
+}
+
+#[test]
+fn an_ospf_adjacency_on_a_port_with_no_link_in_the_link_join_is_no_gap() {
+    let e = assemble(moved_subnet(false));
+    assert_eq!(
+        e.links.get(&("r1".to_string(), "Ethernet1/1".to_string())),
+        None
+    );
+    for d in ["r1", "r2", "r3"] {
+        assert!(link_notes(&e, d).is_empty(), "{d}: {:#?}", e.notes.get(d));
+    }
+}
+
 /// How the collected OSPF databases of the OSPF variant of the triangle
 /// differ from the databases that the twin builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
