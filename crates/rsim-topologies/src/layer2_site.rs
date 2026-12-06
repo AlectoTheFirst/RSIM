@@ -162,6 +162,7 @@ pub fn layer2_site() -> TwinBuilder {
         });
         add!(PortEgress {
             stacked: Default::default(),
+            mtu: None,
             meta: sw.meta(&format!("port/{n}/out"), 41, 41),
             port: p.clone(),
             native: native.clone(),
@@ -235,6 +236,7 @@ pub fn layer2_site() -> TwinBuilder {
     });
     add!(PortEgress {
         stacked: Default::default(),
+        mtu: None,
         meta: ap.meta("port/1/out", 61, 61),
         port: port("port/1"),
         native: Some(lan.clone()),
@@ -253,6 +255,7 @@ pub fn layer2_site() -> TwinBuilder {
     });
     add!(PortEgress {
         stacked: Default::default(),
+        mtu: None,
         meta: ap.meta("wlan/office/out", 63, 63),
         port: port("wlan/office"),
         native: Some(v20.clone()),

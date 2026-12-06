@@ -54,7 +54,7 @@ pub const VXLAN_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
     ipv6: Some(70),
 };
 
-/// The bytes of a VCMP encapsulation of the topologies: not known.
+/// The bytes of a VCMP encapsulation of the topologies are not known.
 pub const VCMP_OVERHEAD: rsim_functions::Overhead = rsim_functions::Overhead {
     ipv4: None,
     ipv6: None,

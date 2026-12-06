@@ -1498,6 +1498,7 @@ mod tests {
             });
             b.add(PortEgress {
                 stacked: Default::default(),
+                mtu: None,
                 meta: meta(out_id.as_str(), "sw1"),
                 port: pid.clone(),
                 native: None,
@@ -1575,6 +1576,7 @@ mod tests {
             });
             b.add(PortEgress {
                 stacked: Default::default(),
+                mtu: None,
                 meta: meta(&format!("{ap}/port/1/out"), ap),
                 port: up.clone(),
                 native: None,
@@ -1593,6 +1595,7 @@ mod tests {
             });
             b.add(PortEgress {
                 stacked: Default::default(),
+                mtu: None,
                 meta: meta(&format!("{ap}/wlan/corp/out"), ap),
                 port: wlan.clone(),
                 native: Some(bd.clone()),

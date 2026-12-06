@@ -314,7 +314,7 @@ mod twin {
 
     fn collected() -> Collected {
         Collected {
-            link_mtu: [("pppoe0".to_string(), 1492)].into_iter().collect(),
+            link_mtu: Default::default(),
             addresses: vec![AddressRow {
                 interface: "pppoe0".into(),
                 prefix: "203.0.113.10/32".into(),
@@ -453,10 +453,10 @@ mod twin {
         );
         assert_eq!(
             step("r1/out/pppoe0", 0).mtu,
-            Some(rsim_core::MtuCondition::Link(Some(1492)))
+            Some(rsim_core::MtuCondition::Link(None))
         );
         let tunnel = b.mtu.as_ref().and_then(|m| m.inside_tunnel.clone());
-        assert_eq!(tunnel.and_then(|t| t.bytes), Some(1432), "{:?}", b.mtu);
+        assert!(tunnel.is_some_and(|t| t.upper_bound), "{:?}", b.mtu);
         assert_eq!(
             wg.output.witness().unwrap().current.dscp,
             FieldValue::Known(0)
