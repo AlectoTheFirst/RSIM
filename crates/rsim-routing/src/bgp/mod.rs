@@ -30,7 +30,9 @@ pub use converge::{
     Note, Outcome, OverlayCandidate, PartResult, RouteAt, RouteState, WheelSpoke, compute,
     compute_on, install_candidates, overlay_candidates,
 };
-pub use decision::{Decision, DecisionStage, DecisionStep, decide, order_winners};
+pub use decision::{
+    Decision, DecisionStage, DecisionStep, ORDER_WINNERS_LIMIT, decide, order_winners,
+};
 pub use leak::{evpn_export, evpn_import, vrf_leak};
 pub use lists::{
     AsPathLine, AsPathList, AsPathTerm, Cmp, CommunityLine, CommunityList, CommunityTerm, Half,
@@ -297,9 +299,12 @@ pub struct AsSegment {
 /// The neighbour AS of a path for the MED step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NeighbourAs {
-    /// The path has no AS outside the confederation segments. The path
-    /// comes from the local AS.
+    /// The path has no AS. The path comes from the local AS.
     Local,
+    /// The path has only confederation segments, and the first is an
+    /// AS_CONFED_SEQUENCE: its first AS, the member AS of the neighbour, as
+    /// in FRR `aspath_cmp_left_confed`.
+    Confed(Asn),
     /// The first AS of the first AS_SEQUENCE after the confederation
     /// segments.
     As(Asn),
@@ -353,7 +358,11 @@ impl AsPath {
             matches!(s.kind, SegmentKind::Sequence | SegmentKind::Set) && !s.asns.is_empty()
         });
         match first {
-            None => NeighbourAs::Local,
+            None => match self.segments.iter().find(|s| !s.asns.is_empty()) {
+                None => NeighbourAs::Local,
+                Some(s) if s.kind == SegmentKind::ConfedSequence => NeighbourAs::Confed(s.asns[0]),
+                Some(_) => NeighbourAs::Set,
+            },
             Some(s) if s.kind == SegmentKind::Sequence => NeighbourAs::As(s.asns[0]),
             Some(_) => NeighbourAs::Set,
         }

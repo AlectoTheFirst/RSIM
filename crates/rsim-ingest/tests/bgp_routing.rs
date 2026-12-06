@@ -340,6 +340,47 @@ fn n1_tables(empty: &[&str]) -> BTreeMap<String, BTreeMap<String, Section>> {
 }
 
 #[test]
+fn a_session_whose_collected_state_is_not_established_sends_no_route() {
+    let summary = "\
+BGP router identifier 192.0.2.2, local AS number 64502
+
+Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
+192.0.2.1         0 64502       0       0        0    0    0 never    Idle
+";
+    let sessions = BTreeMap::from([(
+        "x2".to_string(),
+        BTreeMap::from([(
+            rsim_ingest::bgp::SESSIONS.to_string(),
+            Section::Fresh(summary.as_bytes().to_vec(), "x2/bgp_sessions".into()),
+        )]),
+    )]);
+    let up = assemble(inputs());
+    assert_eq!(row(&up, "n1", "192.0.2.64/27").0, Category::Match);
+    let e = assemble_with(inputs(), &sessions);
+    let b = e.bgp_routing.as_ref().unwrap();
+    let shut = |d: &str, n: &str| {
+        b.input
+            .processes
+            .iter()
+            .find(|p| p.device == d)
+            .unwrap()
+            .neighbors[&n.parse::<IpAddr>().unwrap()]
+            .shutdown
+    };
+    assert!(shut("x1", "192.0.2.2") && shut("x2", "192.0.2.1"));
+    assert!(
+        b.notes["x2"].contains(
+            &"bgp neighbor 192.0.2.1: the collected session state is Idle, and the session sends no route"
+                .to_string()
+        ),
+        "{:?}",
+        b.notes
+    );
+    // The route of x2 no longer reaches n1 over x1.
+    assert_ne!(row(&e, "n1", "192.0.2.64/27").0, Category::Match);
+}
+
+#[test]
 fn a_table_that_lacks_a_collected_route_of_its_peer_is_not_a_source_of_seeds() {
     // An empty received table, as of a neighbour with no soft
     // reconfiguration, leaves the accepted table as the source.

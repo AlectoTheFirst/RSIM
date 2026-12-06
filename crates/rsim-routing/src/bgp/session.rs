@@ -236,7 +236,7 @@ pub fn export(
                 Some(l) if l.replace_as => path.prepend(&[l.asn]),
                 Some(l) => path.prepend(&[l.asn, own]),
             };
-            if !effects.next_hop_set {
+            if !effects.next_hop_set && !(local && key.family == Family::EvpnIpPrefix) {
                 q.next_hop = Some(local_address);
             }
         }

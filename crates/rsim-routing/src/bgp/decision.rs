@@ -121,6 +121,7 @@ fn router_id_reason(c: &[BgpPath]) -> Unknown {
 struct Comparator<'a> {
     profile: &'a BgpProfile,
     always_med: bool,
+    med_confed: bool,
     missing_worst: bool,
     compare_routerid: bool,
     default_lp: u32,
@@ -140,11 +141,21 @@ impl Comparator<'_> {
             .unwrap_or(if self.missing_worst { u32::MAX } else { 0 })
     }
 
+    /// The neighbour AS of `p` for the MED step. With `med_confed`, each
+    /// path with only confederation segments has 1 group, `Confed` of AS 0,
+    /// which RFC 7607 reserves.
+    fn med_as(&self, p: &BgpPath) -> NeighbourAs {
+        match p.as_path.neighbour_as() {
+            NeighbourAs::Confed(_) if self.med_confed => NeighbourAs::Confed(super::Asn(0)),
+            n => n,
+        }
+    }
+
     fn med_compares(&self, a: &BgpPath, b: &BgpPath) -> bool {
         if self.always_med {
             return true;
         }
-        let (x, y) = (a.as_path.neighbour_as(), b.as_path.neighbour_as());
+        let (x, y) = (self.med_as(a), self.med_as(b));
         x == y && x != NeighbourAs::Set
     }
 
@@ -330,6 +341,7 @@ fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'
     Comparator {
         profile,
         always_med: options.always_compare_med,
+        med_confed: options.med_confed,
         missing_worst: profile.missing_as_worst(options),
         compare_routerid: options.compare_routerid,
         default_lp: profile.default_local_pref(options),
@@ -440,6 +452,10 @@ fn smith_set(mat: &[Vec<Rank>]) -> Vec<usize> {
     last_scc
 }
 
+/// The largest Smith set for which [`order_winners`] runs the calculation
+/// over its subsets, which has 2^k states for k candidates.
+pub const ORDER_WINNERS_LIMIT: usize = 16;
+
 /// The candidates that are a best path of [`decide`] in some order of
 /// `candidates`, in ascending index order. `Ok(None)` when the result does
 /// not depend on the order: with always-compare-med, with deterministic
@@ -454,7 +470,9 @@ fn smith_set(mat: &[Vec<Rank>]) -> Vec<usize> {
 /// set has a tie edge, subset dynamic programming tracks the reachable single
 /// winners over subsets of the Smith set. A comparison inside the Smith set
 /// that needs a router ID that is not known gives `Unknown` with the reason
-/// "router id not known".
+/// "router id not known". A Smith set with a tie and more than
+/// [`ORDER_WINNERS_LIMIT`] candidates gives `Unknown` with the reason
+/// "selection not known".
 pub fn order_winners(
     candidates: &[BgpPath],
     options: &BgpOptions,
@@ -482,12 +500,8 @@ pub fn order_winners(
     if !med_pair {
         return Ok(None);
     }
-    let first = candidates[top[0]].as_path.neighbour_as();
-    if first != NeighbourAs::Set
-        && top
-            .iter()
-            .all(|&x| candidates[x].as_path.neighbour_as() == first)
-    {
+    let first = cmp.med_as(&candidates[top[0]]);
+    if first != NeighbourAs::Set && top.iter().all(|&x| cmp.med_as(&candidates[x]) == first) {
         return Ok(None);
     }
     let mat = rank_matrix(&cmp, candidates, &top);
@@ -512,7 +526,15 @@ pub fn order_winners(
         return Ok(Some(out));
     }
     let k = smith.len();
-    let winners: BTreeSet<usize> = if k <= 64 {
+    if k > ORDER_WINNERS_LIMIT {
+        return Err(Unknown {
+            reason: Reason::SelectionNotKnown,
+            details: BTreeSet::from([format!(
+                "the best path in each order of {k} candidates is not calculated, the limit is {ORDER_WINNERS_LIMIT}"
+            )]),
+        });
+    }
+    let winners: BTreeSet<usize> = {
         let mut layer: BTreeMap<u64, u64> = (0..k).map(|x| (1u64 << x, 1u64 << x)).collect();
         for _ in 1..k {
             let mut next: BTreeMap<u64, u64> = BTreeMap::new();
@@ -542,44 +564,6 @@ pub fn order_winners(
         let full = layer.into_values().fold(0u64, |a, b| a | b);
         (0..k)
             .filter(|&i| full & (1u64 << i) != 0)
-            .map(|i| top[smith[i]])
-            .collect()
-    } else {
-        let mut layer: BTreeMap<BTreeSet<usize>, BTreeSet<usize>> = (0..k)
-            .map(|x| (BTreeSet::from([x]), BTreeSet::from([x])))
-            .collect();
-        for _ in 1..k {
-            let mut next: BTreeMap<BTreeSet<usize>, BTreeSet<usize>> = BTreeMap::new();
-            for (done, wins) in &layer {
-                for (x, &sx) in smith.iter().enumerate() {
-                    if done.contains(&x) {
-                        continue;
-                    }
-                    let mut key = done.clone();
-                    key.insert(x);
-                    let entry = next.entry(key).or_default();
-                    for &w in wins {
-                        match mat[sx][smith[w]] {
-                            Rank::Better(_) => {
-                                entry.insert(x);
-                            }
-                            Rank::Worse(_) => {
-                                entry.insert(w);
-                            }
-                            Rank::Same(_) => {
-                                entry.insert(x);
-                                entry.insert(w);
-                            }
-                            Rank::Unknown => unreachable!("unknown checked in smith set"),
-                        }
-                    }
-                }
-            }
-            layer = next;
-        }
-        layer
-            .into_values()
-            .flatten()
             .map(|i| top[smith[i]])
             .collect()
     };
@@ -638,7 +622,7 @@ pub fn decide(
     } else if profile.deterministic_med(options) {
         let mut groups: BTreeMap<(NeighbourAs, Option<usize>), Vec<usize>> = BTreeMap::new();
         for &i in &top {
-            let n = candidates[i].as_path.neighbour_as();
+            let n = cmp.med_as(&candidates[i]);
             let own = (n == NeighbourAs::Set).then_some(i);
             groups.entry((n, own)).or_default().push(i);
         }

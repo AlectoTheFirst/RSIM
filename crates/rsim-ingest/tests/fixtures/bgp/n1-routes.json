@@ -23,6 +23,7 @@
                                       {
                                         "aspath": "64499",
                                         "best": "false",
+                                        "community": "64499:1",
                                         "ipnexthop": "203.0.113.2",
                                         "localpref": "100",
                                         "metric": "0",
@@ -40,6 +41,7 @@
                                       {
                                         "aspath": "64499",
                                         "best": "false",
+                                        "community": "64499:1",
                                         "ipnexthop": "203.0.113.2",
                                         "localpref": "100",
                                         "metric": "0",
@@ -87,6 +89,7 @@
                                       {
                                         "aspath": "64499",
                                         "best": "true",
+                                        "community": "64499:1",
                                         "ipnexthop": "203.0.113.2",
                                         "localpref": "100",
                                         "metric": "0",
