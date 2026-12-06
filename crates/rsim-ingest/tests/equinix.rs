@@ -89,6 +89,7 @@ fn connections() -> Value {
         active("c-dup", colo("p2", dot1q(800)), colo("p1", dot1q(800))),
         active("c-dis", colo("p1", dot1q(810)), colo("p2", dot1q(810))),
         active("c-dis", colo("p1", dot1q(810)), colo("p2", dot1q(811))),
+        active("c-811", colo("p2", dot1q(811)), colo("p1", dot1q(1811))),
         active("c-two-a", colo("p2", dot1q(900)), colo("p1", dot1q(901))),
         active("c-two-b", colo("p2", dot1q(900)), colo("p1", dot1q(902))),
         active("c-hair", colo("p1", dot1q(1000)), colo("p1", dot1q(1001))),
@@ -301,6 +302,22 @@ fn duplicate_items_merge_when_they_agree_in_either_order() {
 }
 
 #[test]
+fn each_item_of_a_circuit_whose_items_differ_claims_its_tags() {
+    let l = lowered(&BTreeMap::new());
+    let tags: Vec<u16> = l.ports["p2"]
+        .legs
+        .iter()
+        .filter(|g| g.circuit == "c-dis")
+        .map(|g| g.near.outer.vlan)
+        .collect();
+    assert_eq!(tags, [810, 811]);
+    assert_eq!(
+        unknown(&l, "c-811"),
+        "2 circuits use VLAN 811 on the Fabric port lab-p2"
+    );
+}
+
+#[test]
 fn two_circuits_on_one_tag_and_a_hairpin_circuit_are_unknown() {
     let l = lowered(&BTreeMap::new());
     let r = "2 circuits use VLAN 900 on the Fabric port lab-p2";
@@ -331,7 +348,7 @@ fn an_ended_circuit_has_no_leg_and_a_port_that_is_not_lowered_has_no_circuit() {
     assert!(
         l.notes
             .iter()
-            .any(|n| n == "connections: item 24 has no uuid")
+            .any(|n| n == "connections: item 25 has no uuid")
     );
 }
 

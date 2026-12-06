@@ -41,7 +41,8 @@ fn edge_devices() -> Value {
             "sshIpAddress": "192.0.2.50",
             "vendorConfig": {"adminPassword": "[redacted]"},
             "interfaces": [
-                {"id": 1, "name": "eth0", "type": "DATA", "uuid": FW_ETH0, "macAddress": FW_MAC},
+                {"id": 1, "name": "eth0", "type": "DATA", "status": "ASSIGNED", "uuid": FW_ETH0,
+                 "macAddress": FW_MAC},
                 interface(2, "eth1", None),
                 interface(3, "eth2", Some("00:00:5e:00:53:35")),
                 {"id": 8, "name": "eth7", "type": "SSH"},
@@ -375,16 +376,37 @@ fn a_binding_names_a_device_by_its_uuid_or_its_name_in_any_case() {
 }
 
 #[test]
-fn two_network_edge_devices_bound_to_one_device_give_a_note() {
+fn two_network_edge_devices_bound_to_one_device_are_not_bound() {
     let a = account(json!([
         {"edge_device": FW, "device": "box"},
         {"edge_device": "lab-rtr", "device": "box"},
+        {"edge_device": "lab-hub", "device": "hub-a"},
     ]));
-    let (_, notes) = equinix::edge::bound(&a);
+    let (bound, notes) = equinix::edge::bound(&a);
+    assert_eq!(
+        bound,
+        BTreeMap::from([(HUB.to_string(), "hub-a".to_string())])
+    );
     assert_eq!(
         notes,
         ["the Network Edge devices lab-rtr, lab-fw are bound to one device box"]
     );
+}
+
+#[test]
+fn a_network_edge_device_with_bindings_to_2_devices_is_not_bound() {
+    let a = account(json!([
+        {"edge_device": FW, "device": "fw-a"},
+        {"edge_device": "lab-fw", "device": "fw-b"},
+    ]));
+    let (bound, notes) = equinix::edge::bound(&a);
+    assert!(bound.is_empty(), "{bound:?}");
+    assert_eq!(
+        notes,
+        ["the Network Edge device lab-fw has 2 bindings, to fw-a and to fw-b"]
+    );
+    let s = equinix::summary(&a);
+    assert!(s.devices.contains_key(&format!("{ACCT}-ne-{FW}")));
 }
 
 #[test]
@@ -570,4 +592,274 @@ fn a_frame_to_a_mac_of_no_member_of_a_larger_group_is_unknown() {
         out.iter().map(outcome).collect::<Vec<_>>(),
         [format!("{ACCT}/link-group/g-four/flood")]
     );
+}
+
+/// The account with the Network Edge devices `devices`, the device link
+/// groups `links` and the circuits `circuits`.
+fn account_of(devices: Value, links: Value, circuits: Value) -> equinix::Account {
+    let p = Parsed::new(&sections(&[
+        ("ports", port()),
+        ("connections", json!([])),
+        ("edge_devices", devices),
+        ("edge_links", links),
+        ("edge_connections", circuits),
+        ("bindings", json!([])),
+    ]));
+    equinix::read(ACCT, &p)
+}
+
+/// The branches of the function `f` of a lowering on `input`.
+fn apply_lowered(l: &Lowered, f: &str, input: &PacketSet, ctx: &Context) -> Vec<Branch> {
+    let func = l
+        .functions
+        .iter()
+        .find(|x| x.id().to_string() == f)
+        .unwrap_or_else(|| panic!("{f} is not in the lowering"));
+    let out = func.apply(input, ctx, &FlowState::default());
+    check_partition(input, &out).unwrap();
+    out
+}
+
+/// The branches after the functions `fs` of a lowering in order.
+fn walk_lowered(l: &Lowered, fs: &[String], input: PacketSet) -> Vec<Branch> {
+    let mut packets = input;
+    let mut ctx = Context::default();
+    let mut out = Vec::new();
+    for f in fs {
+        out = apply_lowered(l, f, &packets, &ctx);
+        let Some(b) = out
+            .iter()
+            .find(|b| matches!(b.outcome, Outcome::Forward(_)))
+        else {
+            break;
+        };
+        packets = b.packets.clone();
+        ctx = b.ctx.clone();
+    }
+    out
+}
+
+#[test]
+fn two_link_groups_with_one_member_and_repeated_groups_give_one_function_for_each_id() {
+    let links = json!([
+        {"uuid": "g-a", "groupName": "lab-a", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), member(RTR, 6)]},
+        {"uuid": "g-b", "groupName": "lab-b", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), member(RTR, 7)]},
+        {"uuid": "g-b", "groupName": "lab-b", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), member(RTR, 7)]},
+        {"uuid": "g-far", "groupName": "lab-far", "status": "PROVISIONED",
+         "linkDevices": [member("far-1", 1), member("far-2", 1)]},
+        {"uuid": "g-far", "groupName": "lab-far", "status": "PROVISIONED",
+         "linkDevices": [member("far-1", 1), member("far-2", 1)]},
+        {"uuid": "g-diff", "groupName": "lab-diff", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 3), member(HUB, 4)]},
+        {"uuid": "g-diff", "groupName": "lab-diff", "status": "PROVISIONING",
+         "linkDevices": [member(HUB, 3), member(HUB, 4)]},
+    ]);
+    let a = account_of(edge_devices(), links, json!([]));
+    assert_eq!(
+        a.link_groups
+            .iter()
+            .map(|g| g.uuid.as_str())
+            .collect::<Vec<_>>(),
+        ["g-a", "g-b", "g-far", "g-diff"]
+    );
+    let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+    let ids = ids(&l);
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "{ids:#?}");
+    let frame = frame_of("00:00:5e:00:53:32");
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}/ne-{HUB}/2/in"),
+        &frame,
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}/ne-{HUB}/3/in"),
+        &frame,
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let r = "the 2 items of the device link group g-diff differ";
+    assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
+}
+
+/// One untagged frame to the MAC `dst` on a standalone arena.
+fn frame_of(dst: &str) -> PacketSet {
+    let mut h = Header::request(
+        "192.0.2.10".parse().unwrap(),
+        "192.0.2.20".parse().unwrap(),
+        PROTO_TCP,
+    )
+    .untagged();
+    h.dst_mac = FieldValue::Known(dst.parse().unwrap());
+    PacketSet::single(&rsim_core::SetArena::standalone(), &h)
+}
+
+#[test]
+fn a_network_edge_device_interface_or_member_that_is_not_up_is_unknown() {
+    let mut devices = edge_devices();
+    devices[0]["interfaces"][1]["status"] = json!("AVAILABLE");
+    devices[1]["status"] = json!("DEPROVISIONED");
+    let mut stale = member(HUB, 3);
+    stale["status"] = json!("DEPROVISIONING");
+    let links = json!([
+        {"uuid": "g-three", "groupName": "lab-three", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), stale, member(HUB, 4)]},
+    ]);
+    let circuits = json!([
+        circuit("c-ne", vd(FW, json!({"id": 1})), colo(830)),
+        circuit("c-avail", vd(FW, json!({"id": 2})), colo(831)),
+        circuit("c-dep", vd(RTR, json!({"id": 6})), colo(832)),
+    ]);
+    let l = equinix::lower(
+        &account_of(devices, links, circuits),
+        &equinix::profile(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(verdict(&l, "c-ne"), Verdict::Lowered);
+    for (c, r) in [
+        (
+            "c-avail",
+            "the status AVAILABLE of the Network Edge interface lab-fw eth1 is not handled",
+        ),
+        (
+            "c-dep",
+            "the status DEPROVISIONED of the Network Edge device lab-rtr is not handled",
+        ),
+    ] {
+        assert_eq!(verdict(&l, c), Verdict::Unknown(r.to_string()), "{c}");
+    }
+    let r = "the status DEPROVISIONING of the member lab-hub GigabitEthernet0/3 of the device link group lab-three is not handled";
+    let frame = frame_of("00:00:5e:00:53:34");
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}/ne-{HUB}/3/in"),
+        &frame,
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}/link-group/g-three/member/ne-{HUB}/3"),
+        &frame,
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+}
+
+#[test]
+fn a_down_member_of_a_larger_group_drops_the_frames_to_its_mac() {
+    let a = account(json!([]));
+    let down = BTreeMap::from([(
+        ACCT.to_string(),
+        std::collections::BTreeSet::from([format!("ne-{RTR}/7")]),
+    )]);
+    let off = std::collections::BTreeSet::new();
+    let l = equinix::lower_with(
+        &a,
+        &equinix::profile(),
+        &BTreeMap::new(),
+        Some(equinix::Scenario {
+            down: &down,
+            off: &off,
+            spans: &[],
+        }),
+    );
+    let fs: Vec<String> = [
+        format!("ne-{FW}/2/in"),
+        format!("ne-{FW}/2/ingress"),
+        "link-group/g-four/mac".to_string(),
+    ]
+    .iter()
+    .map(|f| format!("{ACCT}/{f}"))
+    .collect();
+    let to_down = frame_of("00:00:5e:00:53:33");
+    let out = walk_lowered(&l, &fs, to_down.clone());
+    let member = format!("{ACCT}/link-group/g-four/member/ne-{RTR}/7");
+    assert_eq!(
+        out.iter().map(outcome).collect::<Vec<_>>(),
+        std::slice::from_ref(&member)
+    );
+    let mut all = fs.clone();
+    all.push(member);
+    let out = walk_lowered(&l, &all, to_down);
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
+    let mut flood = fs.clone();
+    flood.push(format!("{ACCT}/link-group/g-four/unknown"));
+    flood.push(format!("{ACCT}/link-group/g-four/flood"));
+    let out = walk_lowered(&l, &flood, frame_of("ff:ff:ff:ff:ff:ff"));
+    assert!(
+        out.iter()
+            .all(|b| !outcome(b).contains(&format!("ne-{RTR}/7"))),
+        "{:#?}",
+        out.iter().map(outcome).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_network_edge_device_whose_items_differ_is_unknown() {
+    let mut devices = edge_devices();
+    let mut other = devices[0].clone();
+    other["version"] = json!("2.0");
+    devices.as_array_mut().unwrap().push(other);
+    let circuits = json!([circuit("c-ne", vd(FW, json!({"id": 1})), colo(830))]);
+    let a = account_of(devices, json!([]), circuits);
+    assert_eq!(a.edge_devices.len(), 3);
+    let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(
+        verdict(&l, "c-ne"),
+        Verdict::Unknown(format!(
+            "the 2 items of the Network Edge device {FW} differ"
+        ))
+    );
+}
+
+#[test]
+fn a_network_edge_interface_of_a_later_item_of_a_circuit_is_claimed() {
+    let circuits = json!([
+        circuit("c-x", vd(FW, json!({"id": 1})), colo(830)),
+        circuit("c-x", vd(FW, json!({"id": 3})), colo(830)),
+        circuit("c-y", vd(FW, json!({"id": 3})), colo(831)),
+    ]);
+    let a = account_of(edge_devices(), json!([]), circuits);
+    let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(
+        verdict(&l, "c-x"),
+        Verdict::Unknown("the 2 items of the circuit c-x differ".to_string())
+    );
+    assert_eq!(
+        verdict(&l, "c-y"),
+        Verdict::Unknown(
+            "the Network Edge interface lab-fw eth2 is in more than one circuit or device link group"
+                .to_string()
+        )
+    );
+    assert!(l.edge_ports.contains_key(&format!("ne-{FW}/3")));
+    assert!(ids(&l).contains(&format!("{ACCT}/ne-{FW}/3/in")));
+}
+
+#[test]
+fn a_network_edge_device_whose_bindings_are_refused_has_the_reason_at_its_ports() {
+    let a = account(json!([
+        {"edge_device": FW, "device": "fw-a"},
+        {"edge_device": "lab-fw", "device": "fw-b"},
+    ]));
+    let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}-ne-{FW}/eth0/in"),
+        &frame_of(FW_MAC),
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let r = "the Network Edge device lab-fw has 2 bindings, to fw-a and to fw-b";
+    assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
 }

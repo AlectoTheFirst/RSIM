@@ -269,12 +269,16 @@ fn at<'a>(
                     d.name
                 )),
                 Some(i) => {
-                    let bad = e.protocol.as_ref().map(|t| {
-                        format!(
-                            "the link protocol {t} on the Network Edge device {} is not handled",
-                            d.name
-                        )
-                    });
+                    let bad = e
+                        .protocol
+                        .as_ref()
+                        .map(|t| {
+                            format!(
+                                "the link protocol {t} on the Network Edge device {} is not handled",
+                                d.name
+                            )
+                        })
+                        .or_else(|| edge::not_up(d, i));
                     At::Edge(d, i, bad)
                 }
             },
@@ -288,7 +292,26 @@ fn at<'a>(
 struct Plan<'a> {
     row: CircuitRow,
     ends: [At<'a>; 2],
+    /// The Fabric port ends of the other items of a circuit whose items
+    /// differ, with tags that the ends of the first item do not have.
+    others: Vec<(&'a Port, Spec)>,
+    /// The Network Edge interfaces that only the other items of a circuit
+    /// whose items differ name.
+    other_edges: Vec<(&'a EdgeDevice, &'a EdgeInterface)>,
     reason: Option<String>,
+}
+
+/// The Network Edge interfaces of the ends of a circuit and of its other
+/// items.
+fn edge_ends<'a>(plan: &Plan<'a>) -> Vec<(&'a EdgeDevice, &'a EdgeInterface)> {
+    plan.ends
+        .iter()
+        .filter_map(|e| match e {
+            At::Edge(d, f, _) => Some((*d, *f)),
+            _ => None,
+        })
+        .chain(plan.other_edges.iter().copied())
+        .collect()
 }
 
 /// The id of a function of the account device.
@@ -408,6 +431,8 @@ pub fn lower_with(
         let mut plan = Plan {
             row,
             ends,
+            others: Vec::new(),
+            other_edges: Vec::new(),
             reason: None,
         };
         if c.state
@@ -421,6 +446,38 @@ pub fn lower_with(
         let reason = if !items.iter().all(|x| agree(x, c)) {
             let r = format!("the {} items of the circuit {uuid} differ", items.len());
             out.notes.push(r.clone());
+            for e in items[1..].iter().flat_map(|x| [&x.a, &x.z]) {
+                let (p, s) = match at(e, &by_uuid, &states, &account.edge_devices) {
+                    At::Port(p, s) => (p, s),
+                    At::Edge(d, f, _) => {
+                        let port = edge::port_name(d, f);
+                        let named = plan.ends.iter().any(
+                            |e| matches!(e, At::Edge(d2, f2, _) if edge::port_name(d2, f2) == port),
+                        ) || plan
+                            .other_edges
+                            .iter()
+                            .any(|(d2, f2)| edge::port_name(d2, f2) == port);
+                        if !named {
+                            plan.other_edges.push((d, f));
+                        }
+                        continue;
+                    }
+                    At::Away(_) => continue,
+                };
+                // A port-based end shares its port with no other end.
+                let covers = |q: &Port, t: &Spec| {
+                    q.uuid == p.uuid && (*t == s || *t == Spec::PortBased || s == Spec::PortBased)
+                };
+                let known = tag_key(&s).is_none()
+                    || plan
+                        .ends
+                        .iter()
+                        .any(|e| matches!(e, At::Port(q, t) if covers(q, t)))
+                    || plan.others.iter().any(|(q, t)| covers(q, t));
+                if !known {
+                    plan.others.push((p, s));
+                }
+            }
             Some(r)
         } else if c.kind.as_deref() != Some("EVPL_VC") {
             Some(match &c.kind {
@@ -479,14 +536,12 @@ pub fn lower_with(
         if plan.row.verdict == Verdict::Ended {
             continue;
         }
-        for e in &plan.ends {
-            if let At::Edge(d, f, _) = e {
-                edge_claims
-                    .entry(edge::port_name(d, f))
-                    .or_insert_with(|| (format!("{} {}", d.name, f.name), Vec::new()))
-                    .1
-                    .push(i);
-            }
+        for (d, f) in edge_ends(plan) {
+            edge_claims
+                .entry(edge::port_name(d, f))
+                .or_insert_with(|| (format!("{} {}", d.name, f.name), Vec::new()))
+                .1
+                .push(i);
         }
     }
     for (port, (text, list)) in &edge_claims {
@@ -515,6 +570,11 @@ pub fn lower_with(
             if let At::Port(p, s) = e
                 && let Some(k) = tag_key(s)
             {
+                claims.entry(p.uuid.as_str()).or_default().push((k, i));
+            }
+        }
+        for (p, s) in &plan.others {
+            if let Some(k) = tag_key(s) {
                 claims.entry(p.uuid.as_str()).or_default().push((k, i));
             }
         }
@@ -625,28 +685,44 @@ pub fn lower_with(
                 port_based,
             });
         }
+        for &(p, ref s) in &plan.others {
+            let (near, port_based) = match s {
+                Spec::Tags(t) => (*t, false),
+                Spec::PortBased => (Tags::one(VlanTag::dot1q(1)), true),
+                Spec::Bad(_) => continue,
+            };
+            if states[p.uuid.as_str()].is_err() {
+                continue;
+            }
+            used_sink = true;
+            legs.entry(p.uuid.as_str()).or_default().push(CircuitLeg {
+                circuit: uuid.clone(),
+                near,
+                far: FarEnd::Sink(fid(device, &sink_f)),
+                spans: plan.row.spans.clone(),
+                port_based,
+            });
+        }
         if let Some(r) = &plan.reason {
             plan.row.verdict = Verdict::Unknown(r.clone());
             if used_sink {
                 sinks.push((sink_f, r.clone(), plan.row.spans[0].clone()));
             }
-            for e in &plan.ends {
-                if let At::Edge(d, f, _) = e {
-                    let port = edge::port_name(d, f);
-                    out.edge_ports.insert(
-                        port.clone(),
-                        EdgePort {
-                            device: d.uuid.clone(),
-                            interface: f.name.clone(),
-                            mac: f.mac,
-                            span: d.span.clone(),
-                        },
-                    );
-                    if !group_ports.contains(&port) {
-                        edge_unknown
-                            .entry(port)
-                            .or_insert_with(|| (r.clone(), plan.row.spans[0].clone()));
-                    }
+            for (d, f) in edge_ends(plan) {
+                let port = edge::port_name(d, f);
+                out.edge_ports.insert(
+                    port.clone(),
+                    EdgePort {
+                        device: d.uuid.clone(),
+                        interface: f.name.clone(),
+                        mac: f.mac,
+                        span: d.span.clone(),
+                    },
+                );
+                if !group_ports.contains(&port) {
+                    edge_unknown
+                        .entry(port)
+                        .or_insert_with(|| (r.clone(), plan.row.spans[0].clone()));
                 }
             }
         }
@@ -834,10 +910,11 @@ pub fn lower_with(
     for (port, e) in groups.ports {
         out.edge_ports.entry(port).or_insert(e);
     }
-    let (bound, notes) = edge::bound(account);
+    let (bound, refused, notes) = edge::bindings(account);
     out.notes.extend(notes);
-    out.functions
-        .extend(edge::unbound_devices(account, profile, &bound, scenario));
+    out.functions.extend(edge::unbound_devices(
+        account, profile, &bound, &refused, scenario,
+    ));
     out.bound = bound;
     for (f, r, span) in &sinks {
         out.functions.push(sink(device, profile, f, r, span));
