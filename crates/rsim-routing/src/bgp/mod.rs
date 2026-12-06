@@ -46,7 +46,7 @@ pub use policy::{
 };
 pub use process::{
     Aggregate, BgpOptions, BgpProcess, LocalAs, MaximumPaths, Neighbor, Network, NextHopSelf,
-    OspfRouteType, PolicySet, RedistSource, Redistribution, VrfTargets,
+    OspfRouteType, PolicySet, RedistSource, Redistribution, RemovePrivateAs, VrfTargets,
 };
 pub use profile::{
     BgpProfile, ConfedMed, DECISION_ORDER, GshutReceive, GshutSend, MatchReads, NetworkMed,

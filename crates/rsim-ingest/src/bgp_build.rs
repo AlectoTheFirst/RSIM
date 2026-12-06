@@ -444,7 +444,7 @@ pub struct RouteEdit {
 /// What one BGP calculation reads, with its result.
 #[derive(Clone, Debug)]
 pub struct Read {
-    /// The input with no collected selection.
+    /// The input with the collected selection.
     pub input: BgpInput,
     pub igp: Arc<BTreeMap<(String, String), IgpTable>>,
     /// The collected selection and the result of the calculation. `None`
@@ -544,8 +544,11 @@ pub struct Scenario<'a> {
     /// The sessions that the filters of the scenario take down, and the
     /// sessions whose state the filter check does not decide.
     pub filters: &'a [crate::session_check::FilterCheck],
+    /// The sessions that the base does not have and whose packets the
+    /// filter check lets through.
+    pub cleared: &'a [Session],
     /// True if the filter check ran. A session that the base does not have
-    /// is then a gap.
+    /// and that the check neither clears nor takes down is then a gap.
     pub checked: bool,
     pub routes: &'a [RouteEdit],
     /// The spans of the layers of the scenario.
@@ -585,8 +588,11 @@ struct EndAs {
 ///   is up.
 /// - A peer outside the twin on a connected route of the base and on
 ///   another route in the scenario is unknown.
-/// - A VRF with a view in only one of the 2 is unknown. A VRF with no view
-///   is unknown, and up for a session of the base.
+/// - A VRF with a view in only one of the 2 is unknown, except a VRF with
+///   a view only in the scenario for a session that the base does not
+///   have to a peer of the twin, which takes the rules above on the view
+///   of the scenario. A VRF with no view is unknown, and up for a session
+///   of the base.
 /// - Each other peer is up.
 fn transport(
     base: Option<&IgpTable>,
@@ -596,12 +602,13 @@ fn transport(
     was_up: bool,
 ) -> Transport {
     let (base, now) = match (base, now) {
-        (Some(b), Some(n)) => (b, n),
+        (Some(b), Some(n)) => (Some(b), n),
+        (None, Some(n)) if !was_up && !outside => (None, n),
         (None, None) if was_up => return Transport::Up,
         _ => return Transport::Unknown("no computed route table of the VRF".to_string()),
     };
     if now.no_route(peer) {
-        return if was_up && base.no_route(peer) {
+        return if was_up && base.is_some_and(|b| b.no_route(peer)) {
             Transport::Up
         } else {
             Transport::Down
@@ -613,8 +620,12 @@ fn transport(
             .is_some_and(|(_, r)| r.kind == RouteKind::Connected)
     };
     match now.resolve(peer) {
-        Resolution::Unknown(why) if !was_up || route(base) != route(now) => Transport::Unknown(why),
-        Resolution::Resolved { .. } if outside && connected(base) && !connected(now) => {
+        Resolution::Unknown(why) if !was_up || base.map(route) != Some(route(now)) => {
+            Transport::Unknown(why)
+        }
+        Resolution::Resolved { .. }
+            if outside && base.is_some_and(connected) && !connected(now) =>
+        {
             Transport::Unknown("the connected route of the peer is not in the scenario".into())
         }
         _ => Transport::Up,
@@ -1673,7 +1684,7 @@ pub fn build(
                         ));
                     }
                 }
-                None if sc.checked && !was_sessions.contains(s) => {
+                None if sc.checked && !was_sessions.contains(s) && !sc.cleared.contains(s) => {
                     let why = "session filters not decided: the base does not have the session";
                     mark(
                         &mut changed,
@@ -1900,10 +1911,11 @@ pub fn build(
         igp_routes,
         observed,
     };
-    // A calculation of a scenario takes the collected selection for the
-    // full input when it reads what the base calculation at the same
-    // position reads; otherwise unchanged prefix groups reuse the base
-    // result through `compute_on`.
+    // A calculation of a scenario takes the collected selection when it
+    // reads what the base calculation at the same position reads. Else it
+    // has no collected selection, and `compute_on` takes the base result of
+    // each unchanged prefix group that the collected selection does not
+    // decide in the base.
     let base_read = scenario.and_then(|sc| {
         let b = sc.base?;
         b.reads.get(sc.call).or_else(|| b.reads.last())

@@ -205,7 +205,7 @@ fn af_node(s: &Stanza, af: &mut AfSettings, read: &mut BTreeSet<u32>) -> Line {
             Line::Read
         }
         "remove-private-as" if s.children().is_empty() => {
-            af.remove_private_as = Some(true);
+            af.remove_private_as = Some(rsim_routing::bgp::RemovePrivateAs::Plain);
             read.insert(s.first_line);
             Line::Read
         }

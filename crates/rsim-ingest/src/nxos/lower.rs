@@ -1427,10 +1427,39 @@ impl L<'_> {
                     gateway: gw,
                     next: self.id(next),
                 };
+                let igp = guard.then(|| {
+                    let mut igp = cands.clone();
+                    for i in active.iter().filter(|i| vrf_of(i) == vrf) {
+                        for a in &i.addresses {
+                            if let Some((ip, _)) = iface_addr(&a.prefix) {
+                                igp.push(Candidate::new(
+                                    Prefix::host(ip),
+                                    PLATFORM.distance(rsim_routing::Origin::Connected),
+                                    Route::new(
+                                        RouteKind::Local,
+                                        Vec::new(),
+                                        vec![self.span(a.lines)],
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    igp.extend(ospf.candidates(PLATFORM, true, &nh, &interface_of));
+                    igp
+                });
                 cands.extend(ospf.candidates(PLATFORM, false, &nh, &interface_of));
                 if let Some(b) = vx.bgp.get(vrf) {
                     cands.extend(b.candidates.iter().cloned());
                     cands.extend(overlay_candidates(b, vrf, vx.tunnel, &nh));
+                }
+                if let Some(cands) = igp {
+                    self.out.igp.push((
+                        vrf.to_string(),
+                        crate::guard::IgpRoutes {
+                            cands,
+                            through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+                        },
+                    ));
                 }
                 t = install(cands, super::profile::COMPUTED_THROUGH_DEFAULT);
             } else {

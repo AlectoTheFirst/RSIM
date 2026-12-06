@@ -202,6 +202,9 @@ pub struct GroupResult {
     /// The result of each component of the group, with the method that
     /// decides it.
     pub parts: Vec<PartResult>,
+    /// True if the collected selection decides a tie of a variable, a pair
+    /// of the uniqueness check or the stable state of a component.
+    pub used_observed: bool,
 }
 
 /// The method that decides the result of a component of a group.
@@ -2173,6 +2176,7 @@ fn run_group(
             };
             match check {
                 Ok(state) => {
+                    g.observed_used.set(true);
                     for (idx, &v) in part.iter().enumerate() {
                         fixed[v] = Some(state[idx].clone());
                     }
@@ -2471,6 +2475,7 @@ fn run_group(
             rounds,
             fixed_point,
             parts: results,
+            used_observed: g.observed_used.get(),
         },
         routes,
     )
@@ -2491,7 +2496,8 @@ pub fn compute(input: &BgpInput, igp: &dyn IgpView) -> Result<BgpResult, InputEr
 
 /// [`compute`] reusing each prefix group whose participating processes,
 /// sessions, leaks, originations, seeds, redistributed routes and resolved
-/// candidate domains are equal to those of `base`.
+/// candidate domains are equal to those of `base`, when the collected
+/// selection decides nothing in the result of the group in `base`.
 pub fn compute_on(
     input: &BgpInput,
     igp: &dyn IgpView,
@@ -2753,6 +2759,7 @@ fn remap_group(
         rounds: rep_res.rounds,
         fixed_point: rep_res.fixed_point,
         parts,
+        used_observed: rep_res.used_observed,
     };
     let routes: BTreeMap<RouteAt, RouteState> = rep_routes
         .iter()
@@ -2779,10 +2786,20 @@ fn remap_group(
 }
 
 /// True if the prefix group `keys` has the same variable set, domains,
-/// observed entries, EVPN route-target metadata, participating processes,
-/// links, leaks, originations, seeds, redistributed routes and aggregate
-/// dependencies in `net` as in `base_net`.
-fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_>) -> bool {
+/// EVPN route-target metadata, participating processes, links, leaks,
+/// originations, seeds, redistributed routes and aggregate dependencies in
+/// `net` as in `base_net`, and the collected selection decides nothing in
+/// `base`, the result of the group in `base_net`. The collected selections
+/// of `net` and `base_net` are not compared.
+fn same_group_inputs(
+    net: &Net<'_>,
+    keys: &BTreeSet<RouteKey>,
+    base_net: &Net<'_>,
+    base: &GroupResult,
+) -> bool {
+    if base.used_observed {
+        return false;
+    }
     if keys.iter().any(|k| k.family == Family::EvpnIpPrefix) {
         if net.evpn_policy_adds_rt != base_net.evpn_policy_adds_rt
             || net.unicast_seed_rts != base_net.unicast_seed_rts
@@ -2898,7 +2915,6 @@ fn same_group_inputs(net: &Net<'_>, keys: &BTreeSet<RouteKey>, base_net: &Net<'_
     for v in 0..g.vars.len() {
         if var_id(net, &g, v) != var_id(base_net, &bg, v)
             || dom[v] != base_dom[v]
-            || net.observed.get(&g.vars[v]).copied() != base_net.observed.get(&bg.vars[v]).copied()
             || inlinks(net, &g, v) != inlinks(base_net, &bg, v)
             || inleaks(net, &g, v) != inleaks(base_net, &bg, v)
             || refs(net, &g, &g.contributors[v]) != refs(base_net, &bg, &bg.contributors[v])
@@ -2984,7 +3000,7 @@ fn compute_with_limit_on(
         }
         let mut reused_bgi: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (gi, bgi) in candidates {
-            if same_group_inputs(&net, &groups_keys[gi], &base_net) {
+            if same_group_inputs(&net, &groups_keys[gi], &base_net, &b.result.groups[bgi]) {
                 reused_bgi.entry(bgi).or_default().push(gi);
             }
         }
@@ -3636,7 +3652,8 @@ mod tests {
     }
 
     #[test]
-    fn same_group_inputs_detects_observed_evpn_rt_and_inactive_var_changes() {
+    fn same_group_inputs_ignores_unused_observed_entries_and_detects_evpn_rt_and_inactive_var_changes()
+     {
         let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
         let mut r1 = BgpProcess::new(
             "r1",
@@ -3673,10 +3690,14 @@ mod tests {
         };
         let igp = FlatIgp;
         let base_net = Net::new(&base_input, &igp).unwrap();
+        let base_res = compute(&base_input, &igp).unwrap();
+        let base_group = &base_res.groups[0];
+        assert!(!base_group.used_observed);
         let keys = BTreeSet::from([key]);
-        assert!(same_group_inputs(&base_net, &keys, &base_net));
+        assert!(same_group_inputs(&base_net, &keys, &base_net, base_group));
 
-        // The scenario changes the observed entry of an active variable.
+        // The base holds an observed entry that decides nothing, and the
+        // scenario holds none.
         let mut with_obs = base_input.clone();
         with_obs.observed.push(Observed {
             device: "r1".to_string(),
@@ -3686,7 +3707,19 @@ mod tests {
             next_hops: BTreeSet::from([ip4(192, 0, 2, 1)]),
         });
         let obs_net = Net::new(&with_obs, &igp).unwrap();
-        assert!(!same_group_inputs(&obs_net, &keys, &base_net));
+        let obs_res = compute(&with_obs, &igp).unwrap();
+        assert!(!obs_res.groups[0].used_observed);
+        assert!(same_group_inputs(
+            &base_net,
+            &keys,
+            &obs_net,
+            &obs_res.groups[0]
+        ));
+
+        // A base group whose result the collected selection decides.
+        let mut used = obs_res.groups[0].clone();
+        used.used_observed = true;
+        assert!(!same_group_inputs(&base_net, &keys, &obs_net, &used));
 
         // The scenario adds an inactive unicast variable to the group.
         let mut with_extra = base_input.clone();
@@ -3703,7 +3736,7 @@ mod tests {
         );
         with_extra.processes.push(r2);
         let extra_net = Net::new(&with_extra, &igp).unwrap();
-        assert!(!same_group_inputs(&extra_net, &keys, &base_net));
+        assert!(!same_group_inputs(&extra_net, &keys, &base_net, base_group));
 
         // The scenario changes the EVPN route targets of the net.
         let rt_a: AdminValue = "65100:10".parse().unwrap();
@@ -3749,7 +3782,8 @@ mod tests {
         assert!(!same_group_inputs(
             &evpn_changed_net,
             &evpn_keys,
-            &evpn_base_net
+            &evpn_base_net,
+            base_group
         ));
     }
 }

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::SourceSpan;
-use rsim_routing::bgp::{Asn, BgpProcess, Family, LocalAs, Neighbor, NextHopSelf};
+use rsim_routing::bgp::{Asn, BgpProcess, Family, LocalAs, Neighbor, NextHopSelf, RemovePrivateAs};
 
 use crate::bgp_peers::{Neighbour, RemoteAs};
 use crate::links::BgpPeer;
@@ -122,7 +122,7 @@ pub struct AfSettings {
     pub next_hop_self: Option<NextHopSelf>,
     pub send_community: Option<bool>,
     pub send_community_extended: Option<bool>,
-    pub remove_private_as: Option<bool>,
+    pub remove_private_as: Option<RemovePrivateAs>,
 }
 
 impl AfSettings {
@@ -230,7 +230,7 @@ pub fn neighbor(
         out.next_hop_self = a.next_hop_self.unwrap_or_default();
         out.send_community = a.send_community.unwrap_or(false);
         out.send_community_extended = a.send_community_extended.unwrap_or(false);
-        out.remove_private_as = a.remove_private_as.unwrap_or(false);
+        out.remove_private_as = a.remove_private_as.unwrap_or_default();
     }
     let mut lines = vec![n.lines];
     lines.extend(n.resolved.lines.iter().copied());

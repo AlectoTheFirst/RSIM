@@ -19,11 +19,14 @@
 //! - To an eBGP peer, the local preference is removed after policy evaluation,
 //!   the MED of a non-local path is removed unless the export policy set a
 //!   MED (RFC 4271 5.1.4), the private AS numbers are removed by the rule of
-//!   `remove-private-as` of the profile, before or after the export policy
-//!   by the order of the profile, and with an order that is not known only
-//!   when the 2 orders give the same result, the confederation segments are
-//!   removed and the confederation ID, or else
-//!   the AS of the sender, is prepended. A `local-as` prepends the local AS,
+//!   `remove-private-as` before or after the export policy by the order of
+//!   the profile, and with an order that is not known only when the 2 orders
+//!   give the same result, the confederation segments are removed and the
+//!   confederation ID, or else the AS of the sender, is prepended. The plain
+//!   `remove-private-as` follows the rule of the profile. `all` removes each
+//!   private AS, and `replace-as` replaces each private AS with the local
+//!   AS. Both give `Unknown` for a path with a private AS and a private
+//!   local AS. A `local-as` prepends the local AS,
 //!   and the AS of the sender after it unless `replace-as` is set. The next
 //!   hop becomes the local address of the session, except for a local EVPN
 //!   IP prefix path, which keeps its tunnel end, and for a next hop that the
@@ -66,7 +69,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::policy::{Direction, PolicyResult, neighbor_policy_next_hop, policy_reads};
-use super::process::{BgpProcess, Neighbor, NextHopSelf};
+use super::process::{BgpProcess, Neighbor, NextHopSelf, RemovePrivateAs};
 use super::profile::{GshutReceive, GshutSend, PrivateRule};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
@@ -224,8 +227,25 @@ pub fn export(
             Some(local_address),
         )
     };
+    let local_as = neighbor
+        .local_as
+        .map_or(sender.confederation_id.unwrap_or(sender.asn), |l| l.asn);
     let strip = |path: &AsPath| {
-        strip_private(path, profile.remove_private.rule, neighbor.remote_as).map_err(|why| {
+        let stripped = match neighbor.remove_private_as {
+            RemovePrivateAs::Off => Ok(path.clone()),
+            RemovePrivateAs::Plain => {
+                strip_private(path, profile.remove_private.rule, neighbor.remote_as)
+            }
+            RemovePrivateAs::All | RemovePrivateAs::ReplaceAs if !has_private(path) => {
+                Ok(path.clone())
+            }
+            RemovePrivateAs::All | RemovePrivateAs::ReplaceAs if local_as.is_private() => {
+                Err("a private local as")
+            }
+            RemovePrivateAs::All => Ok(replace_private(path, None)),
+            RemovePrivateAs::ReplaceAs => Ok(replace_private(path, Some(local_as))),
+        };
+        stripped.map_err(|why| {
             Unknown::new(
                 Reason::VendorRuleNotKnown,
                 format!(
@@ -250,25 +270,37 @@ pub fn export(
         x.as_path = strip(&x.as_path)?;
         Ok(policy(&x))
     };
-    let ran = if out != SessionKind::Ebgp || !neighbor.remove_private_as {
+    let ran = if out != SessionKind::Ebgp || neighbor.remove_private_as == RemovePrivateAs::Off {
         Ok(policy(&p))
     } else {
+        let both = || match (before(), after()) {
+            (Ok(x), Ok(y)) if x == y => Ok(x),
+            (Err(u), _) | (_, Err(u)) => Err(u),
+            _ => Err(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                format!(
+                    "order of remove-private-as and the export policy of neighbor {} at {}",
+                    neighbor.address, sender.device
+                ),
+            )),
+        };
+        let matches_as_path = || {
+            neighbor
+                .export_policy
+                .as_deref()
+                .is_some_and(|n| super::policy::matches_as_path(&sender.policy, n))
+        };
         match profile.remove_private.before_policy {
+            Some(true)
+                if !profile.remove_private.as_path_match_order_known && matches_as_path() =>
+            {
+                both()
+            }
             Some(true) => before(),
             Some(false) => after(),
             // With no export policy, the 2 orders give the same path.
             None if neighbor.export_policy.is_none() => before(),
-            None => match (before(), after()) {
-                (Ok(x), Ok(y)) if x == y => Ok(x),
-                (Err(u), _) | (_, Err(u)) => Err(u),
-                _ => Err(Unknown::new(
-                    Reason::VendorRuleNotKnown,
-                    format!(
-                        "order of remove-private-as and the export policy of neighbor {} at {}",
-                        neighbor.address, sender.device
-                    ),
-                )),
-            },
+            None => both(),
         }
     };
     let (result, effects) = match ran {
@@ -356,6 +388,31 @@ pub fn export(
 /// `rule` toward the peer AS `peer`, on the AS numbers outside the
 /// confederation segments. An empty segment is removed. Err with the reason
 /// when the rule does not settle the path.
+/// True if `path` has a private AS outside the confederation segments.
+fn has_private(path: &AsPath) -> bool {
+    path.without_confed()
+        .segments
+        .iter()
+        .any(|s| s.asns.iter().any(|a| a.is_private()))
+}
+
+/// `path` with each private AS outside the confederation segments
+/// replaced with `with`, or removed with `None`.
+fn replace_private(path: &AsPath, with: Option<Asn>) -> AsPath {
+    let mut out = path.clone();
+    for s in &mut out.segments {
+        if matches!(s.kind, SegmentKind::Sequence | SegmentKind::Set) {
+            s.asns = s
+                .asns
+                .iter()
+                .filter_map(|&a| if a.is_private() { with } else { Some(a) })
+                .collect();
+        }
+    }
+    out.segments.retain(|s| !s.asns.is_empty());
+    out
+}
+
 fn strip_private(path: &AsPath, rule: PrivateRule, peer: Asn) -> Result<AsPath, &'static str> {
     let outside: Vec<Asn> = path
         .without_confed()
@@ -501,6 +558,7 @@ pub(crate) fn receive_with_local(
                     }
                     Offer::Path(path)
                 }
+                GshutReceive::LowestPreference => Offer::Path(path),
                 GshutReceive::NotKnown => Offer::Unknown(Unknown::new(
                     Reason::VendorRuleNotKnown,
                     format!(

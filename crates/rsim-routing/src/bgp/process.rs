@@ -56,6 +56,9 @@ pub struct BgpOptions {
     /// `network` statement with no route of its prefix. `None` and
     /// `Some(true)` originate it only with that route.
     pub network_import_check: Option<bool>,
+    /// NX-OS `graceful-shutdown aware`. `Some(false)` for `no
+    /// graceful-shutdown aware`.
+    pub graceful_shutdown_aware: Option<bool>,
 }
 
 impl BgpOptions {
@@ -94,6 +97,20 @@ pub enum NextHopSelf {
     All,
 }
 
+/// The `remove-private-as` line of a neighbour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RemovePrivateAs {
+    #[default]
+    Off,
+    /// The plain line, with the rule of the profile.
+    Plain,
+    /// NX-OS `remove-private-as all`: each private AS is removed.
+    All,
+    /// NX-OS `remove-private-as replace-as`: each private AS is replaced
+    /// with the local AS.
+    ReplaceAs,
+}
+
 /// One neighbour of a process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Neighbor {
@@ -107,7 +124,7 @@ pub struct Neighbor {
     pub next_hop_self: NextHopSelf,
     pub send_community: bool,
     pub send_community_extended: bool,
-    pub remove_private_as: bool,
+    pub remove_private_as: RemovePrivateAs,
     /// The name of the import policy.
     pub import_policy: Option<String>,
     /// The name of the export policy.
@@ -135,7 +152,7 @@ impl Neighbor {
             next_hop_self: NextHopSelf::Off,
             send_community: false,
             send_community_extended: false,
-            remove_private_as: false,
+            remove_private_as: RemovePrivateAs::Off,
             import_policy: None,
             export_policy: None,
             activated: BTreeSet::new(),
