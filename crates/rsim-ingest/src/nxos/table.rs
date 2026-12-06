@@ -49,6 +49,7 @@ const ENTRIES: &[Entry] = &[
     e("clock ..", Irrelevant, Subtree),
     e("logging ..", Irrelevant, Subtree),
     e("line ..", Irrelevant, Subtree),
+    e("banner ..", Irrelevant, Subtree),
     e("boot ..", Irrelevant, Subtree),
     e("callhome", Irrelevant, Subtree),
     e("cli alias ..", Irrelevant, Subtree),

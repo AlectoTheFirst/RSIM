@@ -332,6 +332,14 @@ impl L<'_> {
                 Some(true) if admin.is_none() => {
                     Plan::Unknown("port admin state not known".into(), i.lines)
                 }
+                Some(true)
+                    if let Some(g) = i
+                        .gates
+                        .iter()
+                        .find(|g| g.scope == crate::gate::Scope::Device) =>
+                {
+                    Plan::Unknown(g.reason(), g.lines)
+                }
                 Some(true) if !i.unhandled.is_empty() => Plan::Unknown(
                     format!("options not lowered: {}", i.unhandled.join(", ")),
                     i.lines,
@@ -386,6 +394,12 @@ impl L<'_> {
                         .native_tagging
                         .as_ref()
                         .filter(|_| mode == PortMode::Trunk && native.is_some());
+                    let vlan_gate = cfg.gates.iter().find(|g| {
+                        g.scope == crate::gate::Scope::Vlan
+                            && used
+                                .iter()
+                                .any(|v| g.vlans.iter().any(|(a, b)| (*a..=*b).contains(v)))
+                    });
                     match (
                         native.filter(|v| !vlans.contains(v)),
                         used.iter().find(|v| unknown_vlans.contains(v)),
@@ -396,6 +410,9 @@ impl L<'_> {
                         }
                         (None, Some(v), _) => {
                             Plan::Unknown(format!("VLAN {v} with a line not lowered"), i.lines)
+                        }
+                        (None, None, _) if let Some(g) = vlan_gate => {
+                            Plan::Unknown(g.reason(), g.lines)
                         }
                         (None, None, Some(line)) => {
                             Plan::Unknown(format!("{line} not lowered"), i.lines)

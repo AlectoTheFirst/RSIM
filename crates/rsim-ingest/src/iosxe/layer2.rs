@@ -147,7 +147,7 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             {
                 unhandled.push(line.clone());
             }
-            nxos::config::Interface {
+            let mut out = nxos::config::Interface {
                 name: i.name.clone(),
                 admin_up: i.admin_up.or(UP_WITHOUT_SHUTDOWN.then_some(true)),
                 vrf: i.vrf.as_ref().map(|v| v.0.clone()),
@@ -167,7 +167,9 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 unhandled,
                 lines: i.lines,
                 ..nxos::config::Interface::default()
-            }
+            };
+            out.gates = crate::gate::of(&cfg.gates, &out, super::profile::DEFAULT_VRF);
+            out
         })
         .collect()
 }

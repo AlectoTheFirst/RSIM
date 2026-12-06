@@ -1,5 +1,6 @@
 //! The vendor behaviour profile of IOS-XE.
 
+use crate::gate::{Entry, Scope};
 use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Flags, Operator, Words};
 use rsim_core::{SourceSpan, VrfId};
@@ -399,3 +400,75 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
     bundled: "P",
     known: &["P", "D", "H", "I", "s", "r", "M", "w"],
 };
+
+/// The scope of each unhandled top-level stanza and VRF stanza
+/// ([`crate::gate`]). A top-level stanza with no entry gives `Unknown` for
+/// each packet of the device, and a stanza below `vrf definition` or `ip
+/// vrf` with no entry for each packet of its VRF.
+///
+/// - The IPv6 routing lines have the scope `Ipv6Only`. They change only
+///   IPv6 packets (Cisco IOS XE IPv6 Configuration Guide, "Implementing
+///   IPv6 Addressing and Basic Connectivity" and "IPv6 Static Routing").
+/// - `class-map` and `policy-map` act only through a `service-policy` line
+///   of an interface, and `zone security` and `policy-map type inspect`
+///   only through a `zone-member security` line of an interface and a
+///   `zone-pair security` stanza (Cisco IOS XE Quality of Service Solutions
+///   Configuration Guide, "Modular Quality of Service Command-Line
+///   Interface"; Cisco IOS XE Security Configuration Guide, "Zone-Based
+///   Policy Firewall"). The lowering reads the `service-policy` lines, and
+///   `zone-member security` and `zone-pair security` give `Unknown`.
+/// - The routing processes, the route maps and the lists of the routing
+///   policies, and the routing lines of a VRF stanza: the classification
+///   table marks them unhandled only in a VRF with no collected route rows,
+///   and the route lookup of such a VRF gives `Unknown` with the reason
+///   `vrf route table not collected`.
+/// - `ip nat`, `vlan filter` and `vlan dot1q tag native`: their readers
+///   give `Unknown` for the packets that they change. A `vlan access-map`
+///   acts only through a `vlan filter` line (Cisco IOS XE Security
+///   Configuration Guide, "Configuring VLAN Maps").
+/// - `vlan configuration <list>` has the scope `Vlan`: its lines apply to
+///   the VLANs of its list (Cisco IOS XE Layer 2 Configuration Guide,
+///   "Configuring VLANs").
+/// - `bfd`: it changes the detection of a failed neighbour. The collected
+///   route table gives its result, and the filter check of a scenario
+///   reads the use of BFD.
+pub const GATE: &[Entry] = &[
+    ("bfd ..", Scope::None),
+    ("ipv6 unicast-routing", Scope::Ipv6Only),
+    ("ipv6 multicast-routing ..", Scope::Ipv6Only),
+    ("ipv6 route ..", Scope::Ipv6Only),
+    ("class-map ..", Scope::None),
+    ("policy-map ..", Scope::None),
+    ("zone security ..", Scope::None),
+    ("router bgp ..", Scope::None),
+    ("router ospf ..", Scope::None),
+    ("router eigrp ..", Scope::None),
+    ("router isis ..", Scope::None),
+    ("router rip ..", Scope::None),
+    ("route-map ..", Scope::None),
+    ("ip prefix-list ..", Scope::None),
+    ("ip community-list ..", Scope::None),
+    ("ip as-path ..", Scope::None),
+    ("ip bgp-community ..", Scope::None),
+    ("vrf definition */rd ..", Scope::None),
+    ("vrf definition */route-target ..", Scope::None),
+    (
+        "vrf definition */address-family ipv4/route-target ..",
+        Scope::None,
+    ),
+    (
+        "vrf definition */address-family ipv4/import ..",
+        Scope::None,
+    ),
+    (
+        "vrf definition */address-family ipv4/export ..",
+        Scope::None,
+    ),
+    ("ip vrf */rd ..", Scope::None),
+    ("ip vrf */route-target ..", Scope::None),
+    ("ip nat ..", Scope::None),
+    ("vlan filter ..", Scope::None),
+    ("vlan access-map ..", Scope::None),
+    ("vlan configuration ..", Scope::Vlan),
+    ("vlan dot1q tag native ..", Scope::None),
+];

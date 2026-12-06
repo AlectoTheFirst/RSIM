@@ -1,5 +1,6 @@
 //! The vendor behaviour profile of NX-OS.
 
+use crate::gate::{Entry, Scope};
 use crate::nxos::config::AceWords;
 use crate::nxos::config::OptionArgs::{Operator, Words};
 use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
@@ -329,3 +330,54 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
     bundled: "P",
     known: &["P", "D", "H", "I", "s", "r", "M", "w"],
 };
+
+/// The scope of each unhandled top-level stanza and VRF stanza
+/// ([`crate::gate`]). A top-level stanza with no entry gives `Unknown` for
+/// each packet of the switch, and a stanza below `vrf context` with no
+/// entry for each packet of its VRF. The entries with the scope `None`:
+///
+/// - The routing processes, the route maps and the lists of the routing
+///   policies, and the routing lines of a VRF stanza: the classification
+///   table marks them unhandled only in a VRF with no collected route rows,
+///   and the route lookup of such a VRF gives `Unknown` with the reason
+///   `vrf route table not collected`.
+/// - `vlan filter` and `vlan dot1q tag native`: the reader of the VLANs
+///   gives `Unknown` for the ports and the SVIs of their VLANs. A `vlan
+///   access-map` acts only through a `vlan filter` line (Cisco Nexus 9000
+///   Series NX-OS Security Configuration Guide, "Configuring VLAN ACLs").
+/// - `ip nat`: the NAT lowering gives `Unknown` for each form that it does
+///   not read.
+/// - `ip ospf` and `bfd`: they change the OSPF adjacencies and the
+///   detection of a failed neighbour. The collected OSPF state and route
+///   table give their result, and the filter check of a scenario reads the
+///   use of BFD.
+/// - `ip pim` and `ip igmp`: the multicast lookup reads the collected
+///   multicast routes.
+///
+/// `vlan configuration <list>` has the scope `Vlan`: its lines, such as
+/// IGMP snooping, apply to the VLANs of its list (Cisco Nexus 9000 Series
+/// NX-OS Multicast Routing Configuration Guide, "Configuring IGMP
+/// Snooping").
+pub const GATE: &[Entry] = &[
+    ("ip ospf ..", Scope::None),
+    ("bfd ..", Scope::None),
+    ("router bgp ..", Scope::None),
+    ("router ospf ..", Scope::None),
+    ("router eigrp ..", Scope::None),
+    ("router isis ..", Scope::None),
+    ("router rip ..", Scope::None),
+    ("route-map ..", Scope::None),
+    ("ip prefix-list ..", Scope::None),
+    ("ip community-list ..", Scope::None),
+    ("ip as-path ..", Scope::None),
+    ("evpn", Scope::None),
+    ("ip pim ..", Scope::None),
+    ("ip igmp ..", Scope::None),
+    ("vrf context */rd ..", Scope::None),
+    ("vrf context */address-family ..", Scope::None),
+    ("vlan filter ..", Scope::None),
+    ("vlan access-map ..", Scope::None),
+    ("vlan configuration ..", Scope::Vlan),
+    ("vlan dot1q tag native ..", Scope::None),
+    ("ip nat ..", Scope::None),
+];

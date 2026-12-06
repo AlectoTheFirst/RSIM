@@ -127,6 +127,9 @@ pub struct Config {
     /// The OSPFv2 and OSPFv3 processes of `router ospf` and `router
     /// ospfv3`.
     pub ospf: Vec<super::ospf_config::OspfProcess>,
+    /// The unhandled top-level and VRF stanzas with a scope
+    /// ([`crate::gate::find`]).
+    pub gates: Vec<crate::gate::Gate>,
     /// The first line of each stanza that a handler read.
     pub read: BTreeSet<u32>,
 }
@@ -218,6 +221,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     );
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
+    cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
+        k.strip_prefix("vrf ").filter(|v| !v.contains(' '))
+    });
     cfg
 }
 
