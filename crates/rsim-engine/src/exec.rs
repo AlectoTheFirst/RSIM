@@ -702,10 +702,10 @@ impl<'t> Executor<'t> {
                         .map(|list| list.iter().fold(b.packets.empty(), |acc, s| acc.union(s)));
                     let (looped, fresh) = match seen {
                         Some(s) => {
-                            // A member loops when an earlier visit of an
-                            // original request of the branch had its current
-                            // header.
-                            let s = s.filter_original(&b.packets).forget_original();
+                            // A member loops when it has the current header
+                            // of a member that an earlier visit held with the
+                            // same original request and current header.
+                            let s = b.packets.intersect(&s).forget_original();
                             let l = b.packets.intersect(&s);
                             let r = b.packets.difference(&s);
                             (l, r)
