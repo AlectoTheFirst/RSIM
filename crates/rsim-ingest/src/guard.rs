@@ -10,9 +10,10 @@ use rsim_routing::{Candidate, Origin, Platform, UNKNOWN_DISTANCE};
 
 /// The candidates of the collected routes that the calculation does not
 /// compare. A seeded route is an input of the calculation with its next
-/// hops. A route that is not computed is an unknown candidate, so a
-/// computed next hop that resolves through it is unknown. The distance is
-/// the default of the platform for the kind of the collected route.
+/// hops and the default distance of the platform for its kind. A route that
+/// is not computed is an unknown candidate with [`lowest_distance`], so a
+/// computed next hop that resolves through it is unknown and no computed
+/// route other than a connected or a local route takes its prefix.
 pub fn outside(
     routes: &BTreeMap<Prefix, CollectedRoute>,
     collected: &Fib,
@@ -23,13 +24,12 @@ pub fn outside(
         let Some(r) = collected.get(p) else {
             continue;
         };
-        let d = distance(platform, r.kind);
         match &c.class {
             Class::Compared => {}
-            Class::Seeded => out.push(Candidate::new(*p, d, r)),
+            Class::Seeded => out.push(Candidate::new(*p, distance(platform, r.kind), r)),
             Class::NotComputed(why) => out.push(Candidate::new(
                 *p,
-                d,
+                lowest_distance(platform),
                 Route::unknown(r.kind, why.clone(), r.spans.clone()),
             )),
         }
@@ -184,5 +184,49 @@ mod tests {
         );
         let through_seed = fib.get(&p("192.0.2.64/26")).unwrap();
         assert_eq!(through_seed.next_hops().len(), 1);
+    }
+
+    #[test]
+    fn a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_a_floating_static_route() {
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("eth0"),
+            gateway: Some("198.51.100.1".parse().unwrap()),
+            next: FunctionId::new("r1/next"),
+        };
+        let span = vec![SourceSpan::new("r1/routes", 1, 1)];
+        let collected: Fib = [(
+            p("192.0.2.0/24"),
+            Route::new(
+                RouteKind::Learned(RouteProtocol::Isis),
+                vec![hop.clone()],
+                span.clone(),
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let routes = BTreeMap::from([(
+            p("192.0.2.0/24"),
+            CollectedRoute {
+                protocol: "isis".into(),
+                class: Class::NotComputed("isis not computed".into()),
+            },
+        )]);
+        let mut cands = outside(&routes, &collected, Platform::Nxos);
+        cands.push(Candidate::new(
+            p("198.51.100.0/24"),
+            0,
+            Route::new(RouteKind::Connected, vec![hop], span.clone()),
+        ));
+        cands.push(Candidate::via(
+            p("192.0.2.0/24"),
+            250,
+            RouteKind::Static,
+            vec!["198.51.100.7".parse().unwrap()],
+            span,
+        ));
+        let fib = install(cands, false);
+        let r = fib.get(&p("192.0.2.0/24")).unwrap();
+        assert!(r.next_hops().is_empty(), "{r:?}");
+        assert!(r.unknown_reason().unwrap().contains("isis not computed"));
     }
 }
