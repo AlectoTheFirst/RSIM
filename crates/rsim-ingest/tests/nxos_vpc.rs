@@ -20,6 +20,12 @@ fn leaf(name: &str, svi: &str, o: &Opts) -> String {
     } else {
         ""
     };
+    // The routed port channel of acc1 sends untagged frames.
+    let native = if o.acc_routed {
+        "  switchport trunk native vlan 10\n"
+    } else {
+        ""
+    };
     format!(
         "hostname {name}
 vlan 1,10
@@ -43,13 +49,13 @@ interface Ethernet1/53
 interface port-channel20
   switchport
   switchport mode trunk
-  switchport trunk allowed vlan 10
+{native}  switchport trunk allowed vlan 10
   vpc 20
   no shutdown
 interface Ethernet1/20
   switchport
   switchport mode trunk
-  switchport trunk allowed vlan 10
+{native}  switchport trunk allowed vlan 10
   channel-group 20 mode active
   no shutdown
 interface Ethernet1/5
@@ -321,12 +327,27 @@ fn estate_with(o: &Opts) -> Estate {
     };
     let c = if o.acc_routed {
         Collected {
-            routes: vec![RouteRow {
-                interface: Some("port-channel30".into()),
-                ..route("acc1")
-            }],
+            routes: vec![
+                RouteRow {
+                    interface: Some("port-channel30".into()),
+                    ..route("acc1")
+                },
+                RouteRow {
+                    prefix: "0.0.0.0/0".into(),
+                    protocol: "static".into(),
+                    next_hop: Some("192.0.2.1".into()),
+                    interface: Some("port-channel30".into()),
+                    ..route("acc1")
+                },
+            ],
             links: vec![link("acc1", "port-channel30", "00:00:5e:00:53:30")],
-            neighbours: vec![arp("acc1", "port-channel30", "192.0.2.1", VMAC, 0)],
+            neighbours: vec![arp(
+                "acc1",
+                "port-channel30",
+                "192.0.2.1",
+                "00:00:0c:9f:f0:0a",
+                0,
+            )],
             ..Collected::default()
         }
     } else {
@@ -857,19 +878,55 @@ fn a_flood_copy_toward_an_svi_with_no_collected_mac_is_unknown() {
 }
 
 #[test]
-fn a_routed_port_channel_to_the_2_switches_of_the_pair_has_no_link_and_no_exit() {
+fn a_routed_port_channel_to_the_2_switches_of_the_pair_is_a_forwarding_choice() {
     let o = Opts {
         acc_routed: true,
         ..Opts::default()
     };
     let t = estate_with(&o).builder.build().expect("the twin builds");
-    let f = t
-        .function(&FunctionId::new("acc1/out/port-channel30"))
-        .expect("the egress exists");
-    let any: &dyn std::any::Any = f.as_ref();
-    let egress = any
-        .downcast_ref::<rsim_functions::Egress>()
-        .expect("an egress");
-    assert!(egress.link.is_none(), "{:?}", egress.link);
-    assert!(egress.exit.is_none(), "{:?}", egress.exit);
+    // acc1 routes the packet on its default route out of port-channel30.
+    let h = Header::request(ip("192.0.2.50"), ip("10.9.9.9"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("acc1", "port-channel30")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 2, "{branches:#?}");
+    let mut alternatives = Vec::new();
+    for (b, dev) in a.branches().iter().zip(["vpca", "vpcb"]) {
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "acc1/out/port-channel30")
+            .expect("the egress step");
+        let alt = step.alternative.as_ref().expect("an alternative");
+        alternatives.push((alt.kind, alt.key.clone(), alt.index, alt.count));
+        assert!(
+            b.steps
+                .iter()
+                .any(|s| s.function.as_str() == format!("{dev}/port/port-channel20/in")),
+            "{dev}: {branches:#?}"
+        );
+        // The peer routes the packet and has no route.
+        assert!(
+            b.steps
+                .iter()
+                .any(|s| s.function.as_str() == format!("{dev}/route")
+                    && s.reason.detail.starts_with("no route")),
+            "{dev}: {branches:#?}"
+        );
+        assert_eq!(b.verdict.kind(), VerdictKind::Drop, "{branches:#?}");
+    }
+    assert_eq!(
+        alternatives,
+        [
+            (AlternativeKind::Choice, "port-channel30".to_string(), 0, 2),
+            (AlternativeKind::Choice, "port-channel30".to_string(), 1, 2),
+        ]
+    );
 }

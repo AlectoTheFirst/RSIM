@@ -45,7 +45,7 @@ fn links(t: &Loaded) -> Vec<(String, String, String, Option<&LinkFacts>)> {
         let any: &dyn Any = f.as_ref();
         let peers: Vec<(&rsim_core::FunctionId, Option<&LinkFacts>)> =
             if let Some(e) = any.downcast_ref::<Egress>() {
-                e.link
+                e.links
                     .iter()
                     .filter_map(|l| Some((l.peer.as_ref()?, l.facts.as_ref())))
                     .collect()
@@ -82,9 +82,10 @@ fn device_nodes(t: &Loaded) -> BTreeMap<String, TopoNode> {
             if any.is::<TransportLookup>() {
                 networks.insert(d.to_string());
             }
-            if any.downcast_ref::<Egress>().is_some_and(|e| {
-                e.exit.is_some() && e.link.as_ref().and_then(|l| l.peer.as_ref()).is_none()
-            }) {
+            if any
+                .downcast_ref::<Egress>()
+                .is_some_and(|e| e.exit.is_some() && e.links.iter().all(|l| l.peer.is_none()))
+            {
                 edges.insert(d.to_string());
             }
             if any.is::<RouteLookup>() {
@@ -1130,7 +1131,7 @@ mod tests {
             meta: Meta::new("edge1/out/wan0", "edge1", &profile),
             interface: InterfaceId::new("wan0"),
             mode: rsim_functions::EgressMode::Transparent,
-            link: None,
+            links: Vec::new(),
             rewrite: Default::default(),
             tag: Default::default(),
             exit: Some(rsim_functions::ExitMark::AccessLink),
@@ -1139,12 +1140,12 @@ mod tests {
             meta: Meta::new("r1/out/eth0", "r1", &profile),
             interface: InterfaceId::new("eth0"),
             mode: rsim_functions::EgressMode::Transparent,
-            link: Some(rsim_functions::Link {
+            links: vec![rsim_functions::Link {
                 peer: Some("sw1/local".into()),
                 delay_ns: None,
                 provenance: Vec::new(),
                 facts: None,
-            }),
+            }],
             rewrite: Default::default(),
             tag: Default::default(),
             exit: Some(rsim_functions::ExitMark::Owner),

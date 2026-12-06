@@ -51,10 +51,10 @@ fn links<'a>(
         }
         let any: &dyn Any = f.as_ref();
         if let Some(e) = any.downcast_ref::<Egress>() {
-            if let Some(l) = &e.link
-                && let Some(peer) = &l.peer
-            {
-                out.push((format!("{} to {peer}", f.id()), l.facts.as_ref()));
+            for l in &e.links {
+                if let Some(peer) = &l.peer {
+                    out.push((format!("{} to {peer}", f.id()), l.facts.as_ref()));
+                }
             }
         } else if let Some(p) = any.downcast_ref::<PortEgress>() {
             for peer in &p.peers {

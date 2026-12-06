@@ -4,12 +4,14 @@
 
 use proptest::prelude::*;
 use rsim_core::{
-    AddrCond, Context, FieldValue, FlowState, Header, Match, MatchClass, NetFunction, Outcome,
-    PROTO_ICMP, PROTO_TCP, PROTO_UDP, PacketSet, PortCond, RulePredicate, SetArena, SetBase,
-    SourceSpan, Uniform, ValueCond,
+    AddrCond, AlternativeKind, Attr, Context, FieldValue, FlowState, Header, InterfaceId, Match,
+    MatchClass, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP, PROTO_TCP, PROTO_UDP, PacketSet,
+    PortCond, Rewrite, RulePredicate, SetArena, SetBase, SourceSpan, Uniform, ValueCond, VlanTag,
 };
 use rsim_engine::{Executor, Query, Twin, check_partition};
-use rsim_functions::{AclMatch, HostPort, Meta, PortState, Rule, RuleAction, RuleBody};
+use rsim_functions::{
+    AclMatch, Egress, EgressMode, HostPort, Link, Meta, PortState, Rule, RuleAction, RuleBody, Tag,
+};
 use rsim_topologies::*;
 
 const ADDRS: [&str; 13] = [
@@ -320,5 +322,68 @@ proptest! {
         let out = f.apply(&input, &Context::default(), &FlowState::new());
         prop_assert!(check_partition(&input, &out).is_ok(), "{:?}", check_partition(&input, &out));
         prop_assert_eq!(&out, &f.apply(&input, &Context::default(), &FlowState::new()));
+    }
+}
+
+proptest! {
+    /// An egress with 2 or more links partitions its input in each
+    /// alternative of its forwarding choice, in the order of the peers, and
+    /// is deterministic.
+    #[test]
+    fn an_egress_with_2_or_more_links_partitions_each_alternative(
+        peers in prop::collection::vec(prop::option::weighted(0.8, 0u8..6), 2..5),
+        headers in prop::collection::vec(header(), 1..4),
+        routed in prop::bool::ANY,
+        tag in prop_oneof![
+            Just(Tag::Keep),
+            Just(Tag::Untagged),
+            Just(Tag::Vlan(VlanTag::dot1q(10))),
+        ],
+    ) {
+        let f = Egress {
+            meta: Meta::new("r1/out/po1", "r1", &generic_router()),
+            interface: InterfaceId::new("po1"),
+            mode: if routed { EgressMode::Routed } else { EgressMode::Transparent },
+            links: peers
+                .iter()
+                .map(|p| Link {
+                    peer: p.map(|n| fid(&format!("sw{n}/in/po1"))),
+                    delay_ns: None,
+                    provenance: Vec::new(),
+                    facts: None,
+                })
+                .collect(),
+            rewrite: Rewrite::default(),
+            tag,
+            exit: None,
+        };
+        let ctx = Context {
+            neighbour: Attr::Known(NeighbourTarget::Link),
+            ..Context::default()
+        };
+        let arena = SetArena::standalone();
+        let input = headers
+            .iter()
+            .map(|h| PacketSet::single(&arena, h))
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let out = f.apply(&input, &ctx, &FlowState::new());
+        prop_assert!(check_partition(&input, &out).is_ok(), "{:?}", check_partition(&input, &out));
+        prop_assert_eq!(&out, &f.apply(&input, &ctx, &FlowState::new()));
+        let peered = peers.iter().filter(|p| p.is_some()).count();
+        if peered >= 2 {
+            prop_assert_eq!(out.len(), peered);
+            let mut last: Option<String> = None;
+            for (i, b) in out.iter().enumerate() {
+                let a = b.alternative.as_ref().unwrap();
+                prop_assert_eq!(a.kind, AlternativeKind::Choice);
+                prop_assert_eq!(a.index as usize, i);
+                prop_assert_eq!(a.count as usize, peered);
+                prop_assert!(last.as_ref() <= Some(&a.label));
+                last = Some(a.label.clone());
+            }
+        } else {
+            prop_assert!(out.iter().all(|b| b.alternative.is_none()));
+        }
     }
 }

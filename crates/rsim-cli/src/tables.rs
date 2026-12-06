@@ -435,13 +435,12 @@ pub fn twin_links(t: &Loaded) -> Vec<TwinLink> {
         let any: &dyn Any = f.as_ref();
         let device = f.device().map(|d| d.to_string());
         if let Some(e) = any.downcast_ref::<Egress>() {
-            if let Some(l) = &e.link
-                && let Some(peer) = &l.peer
-            {
+            for l in &e.links {
+                let Some(peer) = &l.peer else { continue };
                 let (peer_device, peer_interface) = far(peer);
                 out.push(TwinLink {
                     function: f.id().clone(),
-                    device,
+                    device: device.clone(),
                     interface: e.interface.to_string(),
                     peer: peer.clone(),
                     peer_device,
@@ -485,9 +484,9 @@ pub fn open_ends(t: &Loaded) -> Vec<OpenEnd> {
     for f in t.functions() {
         let any: &dyn Any = f.as_ref();
         let interface = if let Some(e) = any.downcast_ref::<Egress>() {
-            e.link
-                .as_ref()
-                .is_none_or(|l| l.peer.is_none())
+            e.links
+                .iter()
+                .all(|l| l.peer.is_none())
                 .then(|| e.interface.to_string())
         } else if let Some(p) = any.downcast_ref::<PortEgress>() {
             p.peers.is_empty().then(|| p.port.to_string())

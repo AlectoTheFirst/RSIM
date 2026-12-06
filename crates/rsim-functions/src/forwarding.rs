@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{
-    AddrCond, Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, Destination,
-    ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, Match,
-    NeighbourTarget, NetFunction, NextHop, Outcome, PacketSet, Prefix, Reason, ReasonCode, Rewrite,
-    RulePredicate, SourceSpan, VlanTag, VrfId, ZoneId,
+    AddrCond, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Delay, DelayGap,
+    Dependency, Destination, ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField,
+    InterfaceId, Match, NeighbourTarget, NetFunction, NextHop, Outcome, PacketSet, Prefix, Reason,
+    ReasonCode, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -293,7 +293,10 @@ pub struct Egress {
     pub meta: Meta,
     pub interface: InterfaceId,
     pub mode: EgressMode,
-    pub link: Option<Link>,
+    /// The links of the interface. The packets go to each link with a peer
+    /// as an alternative of a forwarding choice, in the order of the peers,
+    /// for example on a port channel to the 2 switches of a vPC pair.
+    pub links: Vec<Link>,
     /// The rewrite of the frames that leave on the link, for example the
     /// source MAC of the interface.
     pub rewrite: Rewrite,
@@ -357,115 +360,146 @@ pub enum Tag {
 }
 
 impl Egress {
+    /// The delay of the one link of the interface. With no link or with 2
+    /// or more links, the delay is not known.
     fn link_delay(&self) -> Delay {
-        Delay::from_option(
-            self.link.as_ref().and_then(|l| l.delay_ns),
-            DelayGap::Link(self.meta.id.clone()),
-        )
+        self.delay_of(match self.links.as_slice() {
+            [l] => l.delay_ns,
+            _ => None,
+        })
+    }
+
+    fn delay_of(&self, ns: Option<u64>) -> Delay {
+        Delay::from_option(ns, DelayGap::Link(self.meta.id.clone()))
     }
 
     fn to_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if input.is_empty() {
             return Vec::new();
         }
-        match self
-            .link
-            .as_ref()
-            .and_then(|l| l.peer.as_ref().map(|p| (l, p)))
-        {
-            Some((l, peer)) => {
+        let mut peered: Vec<(&Link, &FunctionId)> = self
+            .links
+            .iter()
+            .filter_map(|l| l.peer.as_ref().map(|p| (l, p)))
+            .collect();
+        peered.sort_by(|a, b| a.1.cmp(b.1));
+        if peered.is_empty() {
+            return self.no_link(input, ctx, state);
+        }
+        let set = match self.tag {
+            Tag::Keep => input.rewrite(&self.rewrite),
+            Tag::Untagged => input.rewrite(&self.rewrite).set_vlan(None),
+            Tag::Vlan(t) => input
+                .rewrite(&self.rewrite)
+                .set_vlan(Some(t))
+                .clear_inner_vlan(),
+            Tag::Two(outer, inner) => {
+                crate::circuit::Tags::two(outer, inner).put(&input.rewrite(&self.rewrite))
+            }
+        };
+        let count = u32::try_from(peered.len()).expect("too many links");
+        peered
+            .into_iter()
+            .enumerate()
+            .map(|(i, (l, peer))| {
                 let facts = l
                     .facts
                     .as_ref()
                     .map_or(String::new(), |f| format!(", {}", f.text()));
                 let mut b = self.meta.forward(
-                    match self.tag {
-                        Tag::Keep => input.rewrite(&self.rewrite),
-                        Tag::Untagged => input.rewrite(&self.rewrite).set_vlan(None),
-                        Tag::Vlan(t) => input
-                            .rewrite(&self.rewrite)
-                            .set_vlan(Some(t))
-                            .clear_inner_vlan(),
-                        Tag::Two(outer, inner) => crate::circuit::Tags::two(outer, inner)
-                            .put(&input.rewrite(&self.rewrite)),
-                    },
+                    set.clone(),
                     peer,
                     ReasonCode::LinkHandOff,
                     format!("leave on {} to {peer}{facts}", self.interface),
                     ctx.clone(),
                     state,
                 );
-                b.delay = b.delay.add(&self.link_delay());
+                b.delay = b.delay.add(&self.delay_of(l.delay_ns));
                 b.spans = l.provenance.clone();
                 if let Some(f) = &l.facts {
                     b.spans.extend(f.spans());
                 }
-                vec![b]
+                if count > 1 {
+                    b = b.with_alternative(Alternative {
+                        kind: AlternativeKind::Choice,
+                        choice: self.meta.id.clone(),
+                        key: self.interface.to_string(),
+                        index: u32::try_from(i).expect("too many links"),
+                        count,
+                        label: peer.to_string(),
+                    });
+                }
+                b
+            })
+            .collect()
+    }
+
+    /// The packets of an interface with no link: they leave the twin at an
+    /// edge, else they are unknown.
+    fn no_link(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        match self
+            .exit
+            .as_ref()
+            .and_then(|mark| mark.exit_family(&ctx.next_hop).map(|fam| (mark, fam)))
+        {
+            Some((mark, None)) => {
+                let at = ExitPoint {
+                    device: self.meta.device.clone(),
+                    interface: self.interface.clone(),
+                };
+                let detail = format!("exit at {at}, {}", mark.text());
+                vec![self.meta.branch(
+                    input.clone(),
+                    Outcome::Exit(at),
+                    Reason::new(ReasonCode::Exited, detail),
+                    ctx.clone(),
+                    state,
+                )]
             }
-            None => match self
-                .exit
-                .as_ref()
-                .and_then(|mark| mark.exit_family(&ctx.next_hop).map(|fam| (mark, fam)))
-            {
-                Some((mark, None)) => {
-                    let at = ExitPoint {
-                        device: self.meta.device.clone(),
-                        interface: self.interface.clone(),
-                    };
-                    let detail = format!("exit at {at}, {}", mark.text());
-                    vec![self.meta.branch(
-                        input.clone(),
+            Some((mark, Some(v6))) => {
+                let prefix: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }
+                    .parse()
+                    .expect("valid default prefix");
+                let pred = RulePredicate::exact(Match {
+                    dst_ip: AddrCond::In(vec![prefix]),
+                    ..Match::any()
+                });
+                let s = input.split(&pred);
+                let at = ExitPoint {
+                    device: self.meta.device.clone(),
+                    interface: self.interface.clone(),
+                };
+                let detail = format!("exit at {at}, {}", mark.text());
+                let mut out = Vec::new();
+                push_nonempty(
+                    &mut out,
+                    self.meta.branch(
+                        s.matched,
                         Outcome::Exit(at),
                         Reason::new(ReasonCode::Exited, detail),
                         ctx.clone(),
                         state,
-                    )]
-                }
-                Some((mark, Some(v6))) => {
-                    let prefix: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }
-                        .parse()
-                        .expect("valid default prefix");
-                    let pred = RulePredicate::exact(Match {
-                        dst_ip: AddrCond::In(vec![prefix]),
-                        ..Match::any()
-                    });
-                    let s = input.split(&pred);
-                    let at = ExitPoint {
-                        device: self.meta.device.clone(),
-                        interface: self.interface.clone(),
-                    };
-                    let detail = format!("exit at {at}, {}", mark.text());
-                    let mut out = Vec::new();
-                    push_nonempty(
-                        &mut out,
-                        self.meta.branch(
-                            s.matched,
-                            Outcome::Exit(at),
-                            Reason::new(ReasonCode::Exited, detail),
-                            ctx.clone(),
-                            state,
-                        ),
-                    );
-                    push_nonempty(
-                        &mut out,
-                        self.meta.unknown(
-                            s.unmatched.union(&s.uncertain),
-                            ReasonCode::NoLink,
-                            format!("no link on interface {}", self.interface),
-                            ctx,
-                            state,
-                        ),
-                    );
-                    out
-                }
-                None => vec![self.meta.unknown(
-                    input.clone(),
-                    ReasonCode::NoLink,
-                    format!("no link on interface {}", self.interface),
-                    ctx,
-                    state,
-                )],
-            },
+                    ),
+                );
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        s.unmatched.union(&s.uncertain),
+                        ReasonCode::NoLink,
+                        format!("no link on interface {}", self.interface),
+                        ctx,
+                        state,
+                    ),
+                );
+                out
+            }
+            None => vec![self.meta.unknown(
+                input.clone(),
+                ReasonCode::NoLink,
+                format!("no link on interface {}", self.interface),
+                ctx,
+                state,
+            )],
         }
     }
 }
@@ -501,7 +535,7 @@ impl NetFunction for Egress {
         for s in &self.meta.provenance {
             f(s);
         }
-        if let Some(l) = &self.link {
+        for l in &self.links {
             for s in &l.provenance {
                 f(s);
             }
@@ -531,7 +565,9 @@ impl NetFunction for Egress {
         )]
     }
     fn successors(&self) -> Vec<FunctionId> {
-        self.link.iter().filter_map(|l| l.peer.clone()).collect()
+        let mut peers: Vec<FunctionId> = self.links.iter().filter_map(|l| l.peer.clone()).collect();
+        peers.sort();
+        peers
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if input.is_empty() {
@@ -755,12 +791,12 @@ mod tests {
             },
             interface: InterfaceId::new("eth0.100"),
             mode: EgressMode::Transparent,
-            link: Some(Link {
+            links: vec![Link {
                 peer: Some(FunctionId::new("sw1/port/1/in")),
                 delay_ns: None,
                 provenance: Vec::new(),
                 facts: None,
-            }),
+            }],
             rewrite: Rewrite::default(),
             tag: Tag::Vlan(tag),
             exit: None,
@@ -796,12 +832,12 @@ mod tests {
             },
             interface: InterfaceId::new("eth0.100.20"),
             mode: EgressMode::Transparent,
-            link: Some(Link {
+            links: vec![Link {
                 peer: Some(FunctionId::new("sw1/port/1/in")),
                 delay_ns: None,
                 provenance: Vec::new(),
                 facts: None,
-            }),
+            }],
             rewrite: Rewrite::default(),
             tag: Tag::Two(outer, inner),
             exit: None,

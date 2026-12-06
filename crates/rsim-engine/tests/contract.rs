@@ -535,7 +535,7 @@ fn exit_mark_default_route_ipv6_gateway_does_not_exit_ipv4_packets() {
         meta: Meta::new("r1/out/eth0", "r1", &profile),
         interface: InterfaceId::new("eth0"),
         mode: EgressMode::Transparent,
-        link: None,
+        links: Vec::new(),
         exit: Some(ExitMark::DefaultRoute {
             gateways: BTreeSet::from([ip("2001:db8::1")]),
         }),
@@ -591,12 +591,12 @@ fn validate_composition_rejects_unprovided_attribute_on_bidirectional_cycle() {
         meta: Meta::new("r1/need-nh", "r1", &generic_router()),
         interface: InterfaceId::new("eth0"),
         mode: EgressMode::Routed,
-        link: Some(rsim_functions::Link {
+        links: vec![rsim_functions::Link {
             peer: Some(fid("r2/in/eth0")),
             delay_ns: None,
             provenance: Vec::new(),
             facts: None,
-        }),
+        }],
         exit: None,
         rewrite: Rewrite::default(),
         tag: Tag::Keep,

@@ -1432,7 +1432,7 @@ mod tests {
             meta: meta("r1/out/wan0", "r1"),
             interface: InterfaceId::new("wan0"),
             mode: EgressMode::Transparent,
-            link: None,
+            links: Vec::new(),
             rewrite: Default::default(),
             tag: Default::default(),
             exit: Some(ExitMark::AccessLink),

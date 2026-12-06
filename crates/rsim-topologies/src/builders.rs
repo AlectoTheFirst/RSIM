@@ -123,12 +123,15 @@ impl Dev {
             meta: self.meta(&format!("out/{iface}"), line, line),
             interface: InterfaceId::new(iface),
             mode,
-            link: link.map(|(peer, delay)| Link {
-                peer: (!peer.is_empty()).then(|| fid(peer)),
-                delay_ns: delay,
-                provenance: vec![SourceSpan::line("topology/links.yaml", line)],
-                facts: None,
-            }),
+            links: link
+                .map(|(peer, delay)| Link {
+                    peer: (!peer.is_empty()).then(|| fid(peer)),
+                    delay_ns: delay,
+                    provenance: vec![SourceSpan::line("topology/links.yaml", line)],
+                    facts: None,
+                })
+                .into_iter()
+                .collect(),
             rewrite: Default::default(),
             tag: Default::default(),
             exit: None,
