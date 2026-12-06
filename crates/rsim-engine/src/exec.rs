@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, DdError, Destination, DeviceId, FlowState, FunctionId,
-    FunctionKind, Header, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet, QosView,
-    Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep, Verdict,
+    FunctionKind, Header, HeaderField, HoldsSets, InterfaceId, NetFunction, Outcome, PacketSet,
+    QosView, Reason, ReasonCode, RibGuardFlag, SetArena, SourceSpan, TraceStep, Verdict,
 };
 
 use crate::answer::{
@@ -88,6 +88,42 @@ pub struct ExecOptions {
     /// and a part of the input that starts after it, end as `Unknown` with
     /// the reason `StepBudget`.
     pub max_branches: usize,
+    /// When a walk sweeps the dead nodes of its arena.
+    pub sweep: Sweep,
+}
+
+/// When a walk sweeps the nodes of its arena that no set of the walk
+/// reaches (`SetArena::sweep`). The roots are the sets of the trace, the
+/// open frames, the loop and memo tables and the input of the run. A sweep
+/// changes no set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    /// At the start of a step, when the live local nodes of the arena are at
+    /// least this number and at least twice the live local nodes after the
+    /// last sweep (`SetArena::sweep_due`).
+    Grown(usize),
+    /// At the start of each step. With `reuse` false, a swept slot stays
+    /// free, so a set that the roots miss is a fault of the query.
+    EachStep { reuse: bool },
+}
+
+impl Sweep {
+    /// The live local nodes of the default threshold.
+    pub const THRESHOLD: usize = 1 << 18;
+}
+
+impl Default for Sweep {
+    /// `EachStep` with the feature `sweep-check` (no reuse) or
+    /// `sweep-each-step` (reuse), else `Grown` at [`Sweep::THRESHOLD`].
+    fn default() -> Self {
+        if cfg!(feature = "sweep-check") {
+            Sweep::EachStep { reuse: false }
+        } else if cfg!(feature = "sweep-each-step") {
+            Sweep::EachStep { reuse: true }
+        } else {
+            Sweep::Grown(Sweep::THRESHOLD)
+        }
+    }
 }
 
 impl Default for ExecOptions {
@@ -98,6 +134,7 @@ impl Default for ExecOptions {
             node_budget: Some(1_000_000),
             max_runs: 256,
             max_branches: 100_000,
+            sweep: Sweep::default(),
         }
     }
 }
@@ -450,7 +487,7 @@ impl<'t> Executor<'t> {
                 Verdict::Unknown(Reason::new(ReasonCode::StepBudget, "step limit 0 reached")),
             ));
         }
-        let nodes = self.walk(start, s.clone(), state, branches)?;
+        let nodes = self.walk(start, s.clone(), state, branches, &[s, &q.packets])?;
         let parts = aggregate(&nodes);
         fault_of(s)?;
         let parts = parts.map_err(ExecError::Aggregation)?;
@@ -528,6 +565,7 @@ impl<'t> Executor<'t> {
                                     )))
                                 } else {
                                     let saved_branches = *branches;
+                                    drop(rs_fwd);
                                     let reply_state = b.state.copy_to(&reply_arena);
                                     let r = fault_of(&rs).and_then(|()| {
                                         let q = Query {
@@ -645,7 +683,10 @@ impl<'t> Executor<'t> {
     /// Follows every branch from the start function, depth first, in the
     /// order of the branches, and adds each path to `branches`. Clean
     /// subtrees that reconverge at an identical `(function, packets, ctx,
-    /// state)` are reused as DAG nodes. The walk uses an explicit stack.
+    /// state)` are reused as DAG nodes. The walk uses an explicit stack. At
+    /// the start of a step, the walk sweeps the arena of `packets` by
+    /// [`ExecOptions::sweep`], with the sets of the walk and `keep` as the
+    /// roots.
     #[allow(
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
@@ -656,6 +697,7 @@ impl<'t> Executor<'t> {
         packets: PacketSet,
         state: FlowState,
         branches: &mut usize,
+        keep: &[&PacketSet],
     ) -> Result<Vec<ExecNode>, Stop> {
         #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
         struct MemoKey {
@@ -670,6 +712,33 @@ impl<'t> Executor<'t> {
             paths: usize,
             keys: std::collections::BTreeSet<LoopKey>,
         }
+        impl HoldsSets for MemoKey {
+            fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+                let MemoKey {
+                    function: _,
+                    packets,
+                    ctx,
+                    state,
+                } = self;
+                f(packets);
+                ctx.each_set(f);
+                state.each_set(f);
+            }
+        }
+        impl HoldsSets for MemoEntry {
+            fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+                let MemoEntry {
+                    node: _,
+                    max_depth: _,
+                    paths: _,
+                    keys,
+                } = self;
+                for k in keys {
+                    k.each_set(f);
+                }
+            }
+        }
+        let arena = Arc::clone(packets.arena());
         let mut nodes = Vec::new();
         let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
         let mut memo: BTreeMap<MemoKey, MemoEntry> = BTreeMap::new();
@@ -684,6 +753,30 @@ impl<'t> Executor<'t> {
             &mut visited,
         )?];
         while !stack.is_empty() {
+            let due = match self.opts.sweep {
+                Sweep::Grown(threshold) => arena.sweep_due(threshold),
+                Sweep::EachStep { reuse } => {
+                    arena.set_slot_reuse(reuse);
+                    true
+                }
+            };
+            if due {
+                arena.sweep(|f| {
+                    for s in keep {
+                        f(s);
+                    }
+                    nodes.each_set(f);
+                    for (k, sets) in &visited {
+                        k.each_set(f);
+                        sets.each_set(f);
+                    }
+                    for (k, m) in &memo {
+                        k.each_set(f);
+                        m.each_set(f);
+                    }
+                    stack.each_set(f);
+                });
+            }
             let depth = stack.len();
             let top = stack.last_mut().expect("stack is non-empty");
             let Some(b) = top.pending.next() else {
@@ -904,6 +997,41 @@ struct Frame {
     max_depth: usize,
     paths: usize,
     subtree_keys: std::collections::BTreeSet<LoopKey>,
+}
+
+impl HoldsSets for LoopKey {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let LoopKey {
+            function: _,
+            ctx,
+            state,
+        } = self;
+        ctx.each_set(f);
+        state.each_set(f);
+    }
+}
+
+impl HoldsSets for Frame {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let Frame {
+            node: _,
+            f: _,
+            key,
+            packets,
+            pending,
+            emitted: _,
+            clean: _,
+            max_depth: _,
+            paths: _,
+            subtree_keys,
+        } = self;
+        key.each_set(f);
+        f(packets);
+        pending.as_slice().each_set(f);
+        for k in subtree_keys {
+            k.each_set(f);
+        }
+    }
 }
 
 /// A run that ended before a function.

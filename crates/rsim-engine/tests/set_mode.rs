@@ -9,7 +9,9 @@ use rsim_core::{
     Outcome, PROTO_TCP, PROTO_UDP, PacketPair, PacketSet, PortCond, PortId, Prefix, Reason,
     ReasonCode, RulePredicate, SourceSpan, Verdict, VrfId,
 };
-use rsim_engine::{Answer, ExecOptions, Executor, Query, Summary, Twin, TwinBuilder};
+use rsim_engine::{
+    Answer, ExecOptions, Executor, Query, ReplyResult, Summary, Sweep, Twin, TwinBuilder,
+};
 use rsim_functions::{EgressMode, Ingress, McastRoute, Meta, MulticastLookup};
 use rsim_topologies::*;
 
@@ -136,6 +138,7 @@ fn a_run_over_the_node_budget_splits_its_input() {
         let opts = ExecOptions {
             node_budget: budget,
             max_runs: 8,
+            sweep: Sweep::Grown(usize::MAX),
             ..ExecOptions::default()
         };
         Executor::with_options(&twin, opts)
@@ -443,6 +446,98 @@ proptest! {
             let w = p.packets.witness().unwrap();
             let one = ex.run(&Query::path(twin, &w.original).without_reply()).unwrap();
             prop_assert_eq!(one.single_summary(), Some(&p.summary), "{:?}", w.original);
+        }
+    }
+}
+
+/// The verdicts, the steps and the members of each set of an answer and of
+/// its replies.
+fn render(a: &Answer) -> String {
+    let mut out = String::new();
+    for p in &a.summary {
+        out += &format!("part {:?} {:?}\n", p.summary, p.packets.describe());
+    }
+    for b in a.branches() {
+        out += &format!(
+            "branch {} {:?} {:?}\n",
+            b.index,
+            b.verdict,
+            b.packets.describe()
+        );
+        for s in &b.steps {
+            out += &format!(
+                "  {} {:?} {:?} {:?} {:?}\n",
+                s.function,
+                s.outcome,
+                s.reason,
+                s.input.describe(),
+                s.output.describe()
+            );
+        }
+    }
+    for r in &a.replies {
+        match &r.result {
+            ReplyResult::Ran(x) => {
+                out += &format!("reply {}\n{}", r.forward_branch, render(x));
+            }
+            ReplyResult::NotRun(d) => {
+                out += &format!("reply {} not run {d}\n", r.forward_branch);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_sweep_of_the_arena_of_a_walk_changes_no_answer() {
+    let mini = mini_enterprise(MiniOpts::default()).build().unwrap();
+    let ecmp = ecmp().build().unwrap();
+    let queries: Vec<(&Twin, Vec<Header>)> = vec![
+        (&mini, vec![udp("172.31.10.20", 40000, "10.20.0.53", 53)]),
+        (
+            &mini,
+            vec![
+                tcp("172.31.10.20", 40000, "10.20.0.53", 53),
+                udp("172.31.10.21", 40001, "10.20.0.53", 53),
+                tcp("172.31.10.22", 40002, "10.20.0.80", 80),
+            ],
+        ),
+        (
+            &ecmp,
+            vec![
+                tcp("10.1.0.10", 40000, "10.4.0.10", 80).untagged(),
+                tcp("10.1.0.10", 40001, "10.4.0.10", 22).untagged(),
+            ],
+        ),
+    ];
+    for (twin, hs) in queries {
+        let run = |sweep| {
+            let arena = twin.arena(None);
+            let mut s = PacketSet::single(&arena, &hs[0]);
+            for h in &hs[1..] {
+                s = s.union(&PacketSet::single(&arena, h));
+            }
+            let opts = ExecOptions {
+                sweep,
+                ..ExecOptions::default()
+            };
+            Executor::with_options(twin, opts)
+                .run(&Query::set(s))
+                .unwrap()
+        };
+        let want = render(&run(Sweep::Grown(usize::MAX)));
+        for sweep in [
+            Sweep::EachStep { reuse: false },
+            Sweep::EachStep { reuse: true },
+            Sweep::Grown(1),
+        ] {
+            let a = run(sweep);
+            assert_eq!(render(&a), want, "{sweep:?}");
+            let freed = a
+                .runs
+                .iter()
+                .any(|r| r.input.arena().live_nodes() < r.input.arena().local_nodes());
+            assert!(freed, "{sweep:?}");
         }
     }
 }

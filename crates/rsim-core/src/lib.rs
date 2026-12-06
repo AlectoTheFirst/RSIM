@@ -19,6 +19,7 @@ pub mod prefix_table;
 pub mod provenance;
 pub mod set;
 pub mod spec;
+pub mod sweep;
 pub mod trace;
 
 pub use addr::{Mac, Prefix};
@@ -53,4 +54,5 @@ pub use provenance::SourceSpan;
 pub use rsim_dd::DdError;
 pub use set::{SetArena, SetBase};
 pub use spec::SetSpec;
+pub use sweep::HoldsSets;
 pub use trace::{QosView, RibGuardFlag, TraceStep};

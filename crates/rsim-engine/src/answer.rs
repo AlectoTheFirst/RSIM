@@ -78,6 +78,33 @@ pub struct ExecEdge {
     pub end: Option<End>,
 }
 
+impl rsim_core::HoldsSets for ExecNode {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let ExecNode { function: _, edges } = self;
+        edges.each_set(f);
+    }
+}
+
+impl rsim_core::HoldsSets for ExecEdge {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let ExecEdge { step, next: _, end } = self;
+        step.each_set(f);
+        end.each_set(f);
+    }
+}
+
+impl rsim_core::HoldsSets for End {
+    fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let End {
+            verdict: _,
+            ctx,
+            state,
+        } = self;
+        ctx.each_set(f);
+        state.each_set(f);
+    }
+}
+
 /// The end of a branch, with the context and the flow state at the end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct End {
