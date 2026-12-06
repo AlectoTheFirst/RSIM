@@ -288,3 +288,79 @@ fn a_set_query_over_all_ports_crosses_both_circuits() {
         }
     }
 }
+
+#[test]
+fn a_path_and_its_reply_cross_the_circuit_that_swaps_the_s_tag_and_keeps_the_c_tag() {
+    let t = twin();
+    let a = run(&t, &tcp("192.0.2.130", 40000, "192.0.2.140", 443));
+    assert_eq!(a.verdict(), Some(&deliver("hb5")));
+    let b = &a.branches()[0];
+    assert_eq!(
+        functions(b),
+        [
+            "sw-a/host/port/7",
+            "sw-a/port/7/in",
+            "sw-a/mac",
+            "sw-a/port/6/out",
+            "equinix-acct/port/fp-a2/push",
+            "equinix-acct/port/fp-a2/in",
+            "equinix-acct/port/fp-a2/circuit",
+            "equinix-acct/port/fp-b3/pop",
+            "sw-b/port/5/in",
+            "sw-b/mac",
+            "sw-b/port/6/out",
+        ]
+    );
+    let s_tag = |vlan| -> TagFields {
+        (
+            FieldValue::Known(vlan),
+            FieldValue::Known(0x88a8),
+            FieldValue::Known(500),
+            FieldValue::Known(0x8100),
+        )
+    };
+    assert_eq!(tags_after(b, "equinix-acct/port/fp-a2/push"), s_tag(310));
+    assert_eq!(tags_after(b, "equinix-acct/port/fp-a2/circuit"), s_tag(320));
+    assert_eq!(tags_after(b, "equinix-acct/port/fp-b3/pop"), one_tag(500));
+
+    let reply = a.reply_of(0).expect("a reply");
+    assert_eq!(reply.verdict(), Some(&deliver("ha5")));
+    let r = &reply.branches()[0];
+    assert_eq!(tags_after(r, "equinix-acct/port/fp-b3/circuit"), s_tag(310));
+}
+
+#[test]
+fn an_end_of_the_outer_tag_only_takes_each_inner_tag_and_partitions_the_frames() {
+    use rsim_core::NetFunction;
+    let t = twin();
+    let arena = t.arena(None);
+    let frames = |vlan, inner: Option<u16>| {
+        PacketSet::from_spec(
+            &arena,
+            &SetSpec {
+                vlan: Some(vec![(vlan, vlan)]),
+                vlan_tpid: Some(vec![(0x88a8, 0x88a8)]),
+                inner_vlan: inner.map(|v| vec![(v, v)]),
+                ..SetSpec::default()
+            },
+        )
+    };
+    let with_c = frames(310, Some(500));
+    let without_c = frames(310, None).union(&frames(310, Some(501)));
+    let other = frames(311, Some(500));
+    let input = with_c.union(&without_c).union(&other);
+    let f = t.function(&fid("equinix-acct/port/fp-a2/circuit")).unwrap();
+    let out = f.apply(&input, &Context::default(), &FlowState::default());
+    check_partition(&input, &out).unwrap();
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(
+        out[0].outcome,
+        Outcome::Forward(fid("equinix-acct/port/fp-b3/pop"))
+    );
+    assert_eq!(
+        out[0].packets.project_original(),
+        with_c.union(&without_c).project_original()
+    );
+    assert_eq!(out[1].outcome, Outcome::Unknown);
+    assert_eq!(out[1].packets.project_original(), other.project_original());
+}

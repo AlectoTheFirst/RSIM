@@ -199,9 +199,7 @@ fn spec(e: &End, tpid: u16, port: &Port) -> Spec {
         },
         Some("QINQ") => match (vlan(e.s_tag).or(vlan(e.tag)), vlan(e.c_tag)) {
             (Some(o), Some(i)) => Spec::Tags(Tags::two(outer(o), VlanTag::dot1q(i))),
-            (Some(_), None) => Spec::Bad(format!(
-                "the QINQ end on the Fabric port {port} has no inner tag"
-            )),
+            (Some(o), None) => Spec::Tags(Tags::outer_only(outer(o))),
             (None, _) => Spec::Bad(format!(
                 "the QINQ end on the Fabric port {port} has no outer tag"
             )),
@@ -531,6 +529,23 @@ pub fn lower_with(
                 | [At::Edge(..), At::Port(_, Spec::PortBased)] => {
                     Some("the circuit has a port-based end and a Network Edge end".to_string())
                 }
+                [At::Port(_, Spec::Tags(a)), At::Port(_, Spec::Tags(b))]
+                    if a.keep_inner != b.keep_inner =>
+                {
+                    Some(
+                        "the circuit has a QINQ end with no inner tag and an end with fixed tags"
+                            .to_string(),
+                    )
+                }
+                [At::Port(_, Spec::Tags(t)), At::Edge(..)]
+                | [At::Edge(..), At::Port(_, Spec::Tags(t))]
+                    if t.keep_inner =>
+                {
+                    Some(
+                        "the circuit has a QINQ end with no inner tag and a Network Edge end"
+                            .to_string(),
+                    )
+                }
                 [At::Port(_, Spec::Tags(t)), At::Edge(..)]
                 | [At::Edge(..), At::Port(_, Spec::Tags(t))]
                     if t.inner.is_some() =>
@@ -603,18 +618,31 @@ pub fn lower_with(
     }
     for (port, list) in &claims {
         let name = &by_uuid[port].name;
-        // The plans of each tag of the port, with `None` for each frame.
-        let mut plans_of: BTreeMap<Option<Tags>, BTreeSet<usize>> = BTreeMap::new();
+        // The claims of each outer tag of the port, with `None` for each
+        // frame. 2 claims overlap only with the same outer tag.
+        let mut by_outer: BTreeMap<Option<VlanTag>, Vec<(Option<Tags>, usize)>> = BTreeMap::new();
         for (k, i) in list {
-            plans_of.entry(*k).or_default().insert(*i);
+            by_outer
+                .entry(k.map(|t| t.outer))
+                .or_default()
+                .push((*k, *i));
         }
-        let other_than = |set: Option<&BTreeSet<usize>>, i: usize| {
-            set.is_some_and(|s| s.iter().any(|j| *j != i))
-        };
+        let claimed: BTreeSet<usize> = list.iter().map(|(_, i)| *i).collect();
         for (k, i) in list {
             let others = match k {
-                None => plans_of.values().any(|s| other_than(Some(s), *i)),
-                Some(_) => other_than(plans_of.get(k), *i) || other_than(plans_of.get(&None), *i),
+                None => claimed.iter().any(|j| j != i),
+                Some(t) => {
+                    by_outer
+                        .get(&Some(t.outer))
+                        .into_iter()
+                        .flatten()
+                        .any(|(k2, j)| j != i && k2.is_some_and(|t2| t.overlaps(&t2)))
+                        || by_outer
+                            .get(&None)
+                            .into_iter()
+                            .flatten()
+                            .any(|(_, j)| j != i)
+                }
             };
             if !others {
                 continue;

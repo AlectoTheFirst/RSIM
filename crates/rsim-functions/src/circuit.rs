@@ -1,5 +1,6 @@
 //! A point-to-point circuit of a provider and the push and the pop of one
-//! VLAN tag.
+//! VLAN tag. A circuit end has one tag, 2 tags, or an outer tag over the
+//! inner tag of the frame.
 
 use rsim_core::bits::TPID_8021Q;
 use rsim_core::{
@@ -36,29 +37,53 @@ impl VlanTag {
     }
 }
 
-/// The tags of a frame at one end of a circuit: one tag, or an outer tag
-/// and an inner tag.
+/// The tags of a frame at one end of a circuit: one tag, an outer tag and
+/// an inner tag, or an outer tag over the inner tag of the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tags {
     pub outer: VlanTag,
     pub inner: Option<VlanTag>,
+    /// True for an end of the outer tag only: a frame with the outer tag,
+    /// with or without an inner tag, and the inner tag of the frame stays.
+    /// `inner` is then `None`.
+    pub keep_inner: bool,
 }
 
 impl Tags {
     pub fn one(outer: VlanTag) -> Self {
-        Tags { outer, inner: None }
+        Tags {
+            outer,
+            inner: None,
+            keep_inner: false,
+        }
     }
 
     pub fn two(outer: VlanTag, inner: VlanTag) -> Self {
         Tags {
             outer,
             inner: Some(inner),
+            keep_inner: false,
         }
+    }
+
+    /// An end of the outer tag only.
+    pub fn outer_only(outer: VlanTag) -> Self {
+        Tags {
+            outer,
+            inner: None,
+            keep_inner: true,
+        }
+    }
+
+    /// True if a frame can have both these tags and the tags `other`.
+    pub fn overlaps(&self, other: &Tags) -> bool {
+        self == other || ((self.keep_inner || other.keep_inner) && self.outer == other.outer)
     }
 
     /// The tags as text, the outer tag first.
     pub fn text(&self) -> String {
         match &self.inner {
+            None if self.keep_inner => format!("{}, each inner tag", self.outer.text()),
             None => self.outer.text(),
             Some(i) => format!("{}, inner {}", self.outer.text(), i.text()),
         }
@@ -82,6 +107,10 @@ impl Tags {
     /// The frames with exactly these tags, the other frames, and the frames
     /// whose tags are not known.
     fn split(&self, input: &PacketSet) -> (PacketSet, PacketSet, PacketSet) {
+        if self.keep_inner {
+            let s = input.split(&self.predicate());
+            return (s.matched, s.unmatched, s.uncertain);
+        }
         let (two, one) = input.split_inner_vlan();
         let (scope, other) = match self.inner {
             None => (one, two),
@@ -92,8 +121,15 @@ impl Tags {
     }
 
     /// The frames with their tags replaced by these tags. Each tag gets an
-    /// unknown layer 2 priority.
+    /// unknown layer 2 priority. An end of the outer tag only replaces the
+    /// outer tag.
     fn put(&self, input: &PacketSet) -> PacketSet {
+        if self.keep_inner {
+            return input
+                .pop_vlan()
+                .push_vlan(self.outer.vlan, self.outer.tpid)
+                .done;
+        }
         let mut s = input.set_vlan(None);
         if let Some(i) = &self.inner {
             s = s.push_vlan(i.vlan, i.tpid).done;
@@ -130,10 +166,11 @@ pub struct CircuitLeg {
     pub port_based: bool,
 }
 
-/// The circuits of a provider port. A frame with exactly the tags of the
-/// near end of a circuit leaves the far end with the tags of the far end,
-/// or goes to the sink of the far end. Each other frame is unknown. The
-/// circuit gives no link delay.
+/// The circuits of a provider port. A frame with the tags of the near end
+/// of a circuit leaves the far end with the tags of the far end, or goes to
+/// the sink of the far end. An end of the outer tag only takes each frame
+/// with its outer tag and replaces only the outer tag. Each other frame is
+/// unknown. The circuit gives no link delay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Circuit {
     pub meta: Meta,
