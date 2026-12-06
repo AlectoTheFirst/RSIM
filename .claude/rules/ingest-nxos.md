@@ -20,7 +20,7 @@ The words after the match of an IP ACL entry follow `ACE_WORDS` of the vendor pr
 
 An interface `service-policy` line is handled only as `service-policy input`, `output` and `type qos`, and `type queuing` is known-irrelevant. Each other form, for example `type pbr` and `type epbr`, is an unhandled line of the interface, which makes the packets in and out of it unknown.
 
-`nxos/profile.rs` holds the vendor profile and the port defaults. A table can have a mask, and the coverage report and `coverage::unread` print each key through it. The tests use the synthetic running config and JSON sections in `crates/rsim-ingest/tests/fixtures/nxos/`; the config has fake secrets.
+`nxos/profile.rs` holds the vendor profile and the port defaults. `nxos::profile::port_tags` gives the tag rules of a switch port: a trunk takes a frame with the tag of the native VLAN into the native VLAN, each switch port drops a frame of VLAN 0, and a tagged frame of the VLAN of an access port is `Unknown`. A table can have a mask, and the coverage report and `coverage::unread` print each key through it. The tests use the synthetic running config and JSON sections in `crates/rsim-ingest/tests/fixtures/nxos/`; the config has fake secrets.
 
 ## Commands
 

@@ -311,14 +311,18 @@ pub const FILTERS: FilterRules = FilterRules {
 /// The tag rules of a switch port of NX-OS. On a trunk, a frame with the
 /// tag of the native VLAN goes to the native VLAN with no tag: "Cisco Nexus
 /// 9000 Series NX-OS Interfaces Configuration Guide, Release 9.3(x)",
-/// chapter "Configuring Layer 2 Interfaces". The handling of a frame of
-/// VLAN 0, and of a tagged frame of the VLAN of an access port, has no
-/// source and is `Unknown`.
+/// chapter "Configuring Layer 2 Interfaces". A frame of VLAN 0, a priority
+/// tag, is dropped on each switch port: "Cisco Nexus 9000 Series NX-OS
+/// Interfaces Configuration Guide", Release 10.6(x), section "Guidelines and
+/// Limitations" of "Configuring Layer 2 Interfaces", "802.1p priority-tag or
+/// VLAN 0 packet is not supported". The handling of a tagged frame of the
+/// VLAN of an access port has no source and is `Unknown`.
 pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
     let mut t = rsim_functions::TagRules::not_known(native);
     if trunk {
         t.native_tagged = rsim_functions::TagAction::Native;
     }
+    t.priority_tagged = rsim_functions::TagAction::Drop;
     t
 }
 
@@ -329,3 +333,20 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
     bundled: "P",
     known: &["P", "D", "H", "I", "s", "r", "M", "w"],
 };
+
+#[cfg(test)]
+mod tests {
+    use rsim_functions::TagAction;
+
+    #[test]
+    fn a_frame_of_vlan_0_is_dropped_on_a_trunk_and_an_access_port() {
+        assert_eq!(
+            super::port_tags(true, Some(1)).priority_tagged,
+            TagAction::Drop
+        );
+        assert_eq!(
+            super::port_tags(false, Some(10)).priority_tagged,
+            TagAction::Drop
+        );
+    }
+}
