@@ -57,6 +57,9 @@ pub struct Interface {
     pub ipv6: Vec<(String, Lines)>,
     /// The line `ipv6 enable`.
     pub ipv6_enable: Option<Lines>,
+    /// The line of an IPv6 address that the config does not state:
+    /// `ipv6 address dhcp` or `ipv6 address autoconfig`.
+    pub ipv6_dynamic: Option<Lines>,
     /// The IPv4 ACLs of the `in` and the `out` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
@@ -314,7 +317,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 cfg.filtered_vlans
                     .extend(list.unwrap_or_else(|| vec![(1, 4094)]));
             }
-            ["vlan", "dot1q", "tag", "native"] if r.state(&[&s.key]) == State::Unhandled => {
+            ["vlan", "dot1q", "tag", "native", ..] if r.state(&[&s.key]) == State::Unhandled => {
                 cfg.native_tagging = Some(table.report_key(&s.key));
             }
             ["vtp", "mode", m] if r.state(&[&s.key]) == State::Handled => {
@@ -449,6 +452,7 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
                 lines,
             });
         }
+        ["ipv6", "address", "dhcp" | "autoconfig", ..] => i.ipv6_dynamic = Some(lines),
         ["ipv6", "address", a, ..] => i.ipv6.push(((*a).to_string(), lines)),
         ["ipv6", "enable"] => i.ipv6_enable = Some(lines),
         // `ospf_config` reads the OSPF lines and the bandwidth.
@@ -522,7 +526,7 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
                 _ => None,
             };
             match list {
-                Some((true, v)) => i.allowed.get_or_insert_with(Vec::new).extend(v),
+                Some((true, v)) => i.allowed.get_or_insert_with(|| vec![(1, 4094)]).extend(v),
                 Some((false, v)) => i.allowed = Some(v),
                 None => return false,
             }

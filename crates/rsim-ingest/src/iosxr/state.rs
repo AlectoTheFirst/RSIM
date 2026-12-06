@@ -105,6 +105,9 @@ pub struct UnreadRoute {
 pub struct Rib {
     pub paths: Vec<RoutePath>,
     pub unread: Vec<UnreadRoute>,
+    /// The notes of a route table section that is not read, when another
+    /// route table section of the device is read.
+    pub notes: Vec<String>,
 }
 
 /// An ARP row with a MAC of a neighbour.

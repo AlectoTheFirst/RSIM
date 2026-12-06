@@ -397,7 +397,7 @@ pub struct Config {
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
-    /// The name of the line `hostname`.
+    /// The name of the line `hostname` or `switchname`.
     pub hostname: Option<String>,
     pub vpc_domain: Option<VpcDomain>,
     /// The masked `vlan` lines whose list the handler cannot read.
@@ -553,7 +553,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 );
             }
             ["ip", "nat", "translation", ..] => {}
-            ["hostname", h] => cfg.hostname = Some((*h).to_string()),
+            ["hostname" | "switchname", h] => cfg.hostname = Some((*h).to_string()),
             ["router", "bgp", ..] => {
                 fn find(s: &Stanza) -> Option<Lines> {
                     s.children().iter().find_map(|c| {
@@ -732,7 +732,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                     _ => None,
                 };
                 match list {
-                    Some((true, v)) => i.allowed.get_or_insert_with(Vec::new).extend(v),
+                    Some((true, v)) => i.allowed.get_or_insert_with(|| vec![(1, 4094)]).extend(v),
                     Some((false, v)) => i.allowed = Some(v),
                     None => i.unhandled.push(r.table.report_key(&c.key)),
                 }
@@ -807,7 +807,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             ["ip", "address", a, rest @ ..] => {
-                let secondary = rest.first() == Some(&"secondary");
+                let secondary = rest.contains(&"secondary");
                 let prefix = if a.contains('/') {
                     Some((*a).to_string())
                 } else {

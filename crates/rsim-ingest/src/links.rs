@@ -14,7 +14,7 @@ use std::sync::Arc;
 use rsim_core::{FunctionId, Mac, Prefix, PrefixTable, SourceSpan, TriePrefixTable};
 use rsim_functions::{HostMac, LinkEnd};
 
-use crate::nxos::names::Names;
+use crate::names::Names;
 
 /// A neighbour record of a port, from LLDP, CDP or an uplink record.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -55,10 +55,12 @@ pub(super) fn bd_of(dev: &str, vlan: u16) -> BridgeDomainId {
 
 /// True for the name of a physical port or a port channel: `Ethernet1/1`
 /// and `port-channel10` of NX-OS, and `GigabitEthernet1/0/1`,
-/// `TwentyFiveGigE1/0/1` and `Port-channel1` of IOS-XE.
+/// `TwentyFiveGigE1/0/1` and `Port-channel1` of IOS-XE. A sub-interface
+/// name, with a dot, is no switch port.
 fn is_switch_port(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
-    l.starts_with("port-channel") || l.contains("ethernet") || l.contains("gige")
+    !l.contains('.')
+        && (l.starts_with("port-channel") || l.contains("ethernet") || l.contains("gige"))
 }
 
 /// The plan of a switch port.
@@ -440,6 +442,7 @@ impl L<'_> {
 
         // The SVIs and their MACs.
         let mut svis: BTreeMap<String, (u16, Mac, SourceSpan)> = BTreeMap::new();
+        let mut no_mac: Vec<(String, u16, SourceSpan)> = Vec::new();
         for i in active {
             let Some(v) = svi_vlan(&i.name) else {
                 continue;
@@ -452,10 +455,13 @@ impl L<'_> {
                 Some((m, span)) => {
                     svis.insert(i.name.clone(), (v, m, span));
                 }
-                None => self.note(format!(
-                    "{}: no collected MAC, SVI not joined to the VLAN",
-                    i.name
-                )),
+                None => {
+                    self.note(format!(
+                        "{}: no collected MAC, SVI not joined to the VLAN",
+                        i.name
+                    ));
+                    no_mac.push((i.name.clone(), v, self.span(i.lines)));
+                }
             }
         }
         // The MACs of the switch itself in each VLAN: the MAC of each SVI and
@@ -804,6 +810,16 @@ impl L<'_> {
         let bdf = move |v: u16| bd_of(dev, v);
         let vx = self.vxlan_layer2(tunnel, col, &bdf);
         sum.tunnel = super::vxlan::summary(cfg, st, active, col);
+        // A flood copy toward an SVI with no collected MAC gives `Unknown`.
+        for (name, v, span) in no_mac {
+            let f = format!("svi/{name}/no-mac");
+            let sink = self.sink(&f, format!("{name}: no collected MAC of the SVI"), span);
+            self.add(sink);
+            flood
+                .entry(self.bd(v))
+                .or_default()
+                .push((PortId::new(format!("svi-no-mac/{name}")), self.id(&f)));
+        }
         egress.extend(vx.egress);
         for (b, ports) in vx.flood {
             flood.entry(b).or_default().extend(ports);

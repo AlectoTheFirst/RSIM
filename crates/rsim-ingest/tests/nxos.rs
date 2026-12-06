@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind, VrfId};
+use rsim_core::{FunctionId, Header, PROTO_TCP, PROTO_UDP, VerdictKind, VrfId};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_functions::RouteLookup;
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
@@ -1834,5 +1834,68 @@ fn a_port_whose_collected_vlans_differ_from_the_config_is_unknown() {
             "Ethernet1/8: VLAN 60 not active in the section vlans",
             "Ethernet1/11: VLAN 60 not active in the section vlans",
         ]
+    );
+}
+
+#[test]
+fn a_secondary_address_with_a_dotted_mask_is_secondary() {
+    let text: &[u8] = b"interface Vlan99\n  ip address 192.0.2.1 255.255.255.0\n  ip address 198.51.100.1 255.255.255.0 secondary\n";
+    let doc = nxos::read_text(text);
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let i = cfg.interfaces.iter().find(|i| i.name == "Vlan99").unwrap();
+    let flags: Vec<(&str, bool)> = i
+        .addresses
+        .iter()
+        .map(|a| (a.prefix.as_str(), a.secondary))
+        .collect();
+    assert_eq!(flags, [("192.0.2.1/24", false), ("198.51.100.1/24", true)]);
+}
+
+#[test]
+fn a_sub_interface_with_no_address_is_no_switch_port() {
+    let text = format!(
+        "system default switchport\n{}interface Ethernet1/5.20\n  no shutdown\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let t = estate_of(text.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let port = |p: &str| t.function(&FunctionId::new(format!("leaf1/port/{p}/in")));
+    assert!(port("Ethernet1/5").is_some());
+    assert!(port("Ethernet1/5.20").is_none());
+}
+
+#[test]
+fn a_switchname_line_gives_the_host_name() {
+    let doc = nxos::read_text(b"switchname Leaf9\n");
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    assert_eq!(cfg.hostname.as_deref(), Some("Leaf9"));
+}
+
+#[test]
+fn an_allowed_vlan_add_line_with_no_list_before_it_keeps_each_vlan() {
+    let doc = nxos::read_text(
+        b"interface Ethernet1/7\n  switchport mode trunk\n  switchport trunk allowed vlan add 10\n",
+    );
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let i = cfg
+        .interfaces
+        .iter()
+        .find(|i| i.name == "Ethernet1/7")
+        .unwrap();
+    assert!(
+        i.allowed.as_ref().is_some_and(|l| l.contains(&(1, 4094))),
+        "{:?}",
+        i.allowed
     );
 }

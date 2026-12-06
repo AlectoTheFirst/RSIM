@@ -496,3 +496,19 @@ fn router_static_gives_the_static_routes_of_the_default_vrf_and_of_each_vrf() {
     );
     assert!(cfg.static_routes.iter().all(|r| r.unhandled.is_empty()));
 }
+
+#[test]
+fn a_static_route_with_the_next_hop_before_the_interface_has_both() {
+    let doc = iosxr::read_text(
+        b"router static\n address-family ipv4 unicast\n  192.0.2.0/24 198.51.100.1 GigabitEthernet0/0/0/1 5\n !\n!\n",
+    );
+    let table = iosxr::table(&RouteTables::uniform(false, iosxr::dynamic_vrfs(&doc)));
+    let cfg = iosxr::read(&doc, &table);
+    let [r] = cfg.static_routes.as_slice() else {
+        panic!("{:?}", cfg.static_routes);
+    };
+    assert_eq!(r.next_hop.as_deref(), Some("198.51.100.1"));
+    assert_eq!(r.interface.as_deref(), Some("GigabitEthernet0/0/0/1"));
+    assert_eq!(r.preference, 5);
+    assert!(r.unhandled.is_empty(), "{:?}", r.unhandled);
+}

@@ -239,6 +239,8 @@ struct Opts {
     acc_routed: bool,
     /// True if vpcb has the ARP row of the host 192.0.2.40.
     b_host_arp: bool,
+    /// True if vpcb has the interface row of the SVI Vlan10 with its MAC.
+    b_svi_mac: bool,
 }
 
 impl Default for Opts {
@@ -252,6 +254,7 @@ impl Default for Opts {
             b_down: Vec::new(),
             acc_routed: false,
             b_host_arp: true,
+            b_svi_mac: true,
         }
     }
 }
@@ -278,7 +281,10 @@ fn estate_with(o: &Opts) -> Estate {
     };
     let b = Collected {
         routes: vec![route("vpcb")],
-        links: vec![link("vpcb", "Vlan10", "00:00:5e:00:53:1b")],
+        links: [link("vpcb", "Vlan10", "00:00:5e:00:53:1b")]
+            .into_iter()
+            .filter(|_| o.b_svi_mac)
+            .collect(),
         neighbours: [
             arp("vpcb", "Vlan10", "192.0.2.40", HOST, 0),
             arp("vpcb", "Vlan10", "192.0.2.43", LOOPED, 1),
@@ -743,4 +749,35 @@ fn a_mac_with_rows_on_2_ports_of_one_vlan_is_unknown() {
         assert_eq!(b.0, VerdictKind::Unknown, "{b:#?}");
         assert!(b.1.iter().any(|s| s.contains("mac-dup")), "{b:#?}");
     }
+}
+
+#[test]
+fn a_flood_copy_toward_an_svi_with_no_collected_mac_is_unknown() {
+    let o = Opts {
+        b_svi_mac: false,
+        ..Opts::default()
+    };
+    let e = estate_with(&o);
+    let t = e.builder.build().expect("the twin builds");
+    let id = FunctionId::new("vpcb/svi/Vlan10/no-mac");
+    let f = t.function(&id).expect("the sink of the SVI");
+    assert!(format!("{f:?}").contains("Vlan10: no collected MAC of the SVI"));
+}
+
+#[test]
+fn a_routed_port_channel_to_the_2_switches_of_the_pair_has_no_link_and_no_exit() {
+    let o = Opts {
+        acc_routed: true,
+        ..Opts::default()
+    };
+    let t = estate_with(&o).builder.build().expect("the twin builds");
+    let f = t
+        .function(&FunctionId::new("acc1/out/port-channel30"))
+        .expect("the egress exists");
+    let any: &dyn std::any::Any = f.as_ref();
+    let egress = any
+        .downcast_ref::<rsim_functions::Egress>()
+        .expect("an egress");
+    assert!(egress.link.is_none(), "{:?}", egress.link);
+    assert!(egress.exit.is_none(), "{:?}", egress.exit);
 }

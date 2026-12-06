@@ -255,9 +255,10 @@ fn stp(p: &Parsed, text: &str, names: &Names) -> Result<Stp, String> {
     Ok(out)
 }
 
-/// The VLANs of `show vlan brief`.
+/// The VLANs of `show vlan brief`. An answer with no VLAN row is not read.
 fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
-    p.records()
+    let rows = p
+        .records()
         .map(|(r, span)| {
             let vlan = p.text(r, "VLAN_ID");
             Ok(VlanRow {
@@ -268,7 +269,11 @@ fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
                 span,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    if rows.is_empty() {
+        return Err("no VLAN row".into());
+    }
+    Ok(rows)
 }
 
 /// The ARP table of each VRF of the section `arp_vrfs`: each line
@@ -314,8 +319,29 @@ fn arp_vrfs(text: &str, file: &str, names: &Names) -> Result<VrfArp, String> {
 fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Section<Rib> {
     let all = section(sections, "rib", |p, text| Ok(rib(p, text, names)));
     let global = section(sections, "rib_global", |p, text| Ok(rib(p, text, names)));
-    let (Some(Ok(mut global)), Some(Ok(all))) = (global, all) else {
-        return section(sections, "rib", |p, text| Ok(rib(p, text, names)));
+    let (mut global, all) = match (global, all) {
+        (Some(Ok(g)), Some(Ok(a))) => (g, a),
+        // The global table of `rib_global` stays when `rib` is not read, and
+        // the other VRFs have no rows.
+        (Some(Ok(mut g)), Some(Err(e))) => {
+            g.notes.push(format!(
+                "section rib not read: {e}, only the global table of the section rib_global"
+            ));
+            return Some(Ok(g));
+        }
+        (Some(Err(e)), Some(Ok(mut a))) => {
+            a.notes.push(format!(
+                "section rib_global not read: {e}, the global table of the section rib"
+            ));
+            return Some(Ok(a));
+        }
+        (Some(Ok(mut g)), None) => {
+            g.notes.push(
+                "section rib not collected, only the global table of the section rib_global".into(),
+            );
+            return Some(Ok(g));
+        }
+        (_, all) => return all,
     };
     let named = |vrf: &Option<String>| vrf.as_deref() != Some(DEFAULT_VRF);
     global

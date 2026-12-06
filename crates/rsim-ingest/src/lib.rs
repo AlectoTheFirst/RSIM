@@ -22,6 +22,7 @@ pub mod iosxr;
 pub mod links;
 pub mod mask;
 pub mod mtu;
+pub mod names;
 pub mod nxos;
 pub mod ospf;
 pub mod pve;

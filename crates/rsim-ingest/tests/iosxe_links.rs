@@ -1955,14 +1955,20 @@ fn show_vlan_brief_gives_the_vlans_of_a_switch_with_no_vtp_mode_line() {
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "acc1/port/Port-channel1/in"), "{steps:#?}");
-    // In VTP mode transparent the running config holds the VLANs, and the
-    // section does not change them.
+    // In VTP mode transparent the running config holds the VLANs, and a
+    // VLAN of the config that is not active in the section makes each port
+    // that carries it unknown.
     let sum = summary_of(
         "acc1",
         &acc1_clean(),
         &acc1_sections(&[("vlans", &suspended)]),
     );
-    assert!(sum.ports.values().all(Option::is_some), "{:?}", sum.ports);
+    assert!(sum.ports["Port-channel1"].is_none(), "{:?}", sum.ports);
+    assert!(
+        sum.ports["GigabitEthernet1/0/2"].is_some(),
+        "{:?}",
+        sum.ports
+    );
 }
 
 /// `show standby` of the group 1 of Vlan10 of acc1 in the state `state`,
@@ -2311,4 +2317,61 @@ fn the_arp_rows_of_an_untagged_routed_port_have_no_vlan() {
         rows.contains(&"198.51.100.1 00:00:5e:00:53:01".to_string()),
         "{rows:?}"
     );
+}
+
+#[test]
+fn a_port_with_only_an_ipv6_address_is_no_switch_port() {
+    let from = "interface GigabitEthernet1/0/47\n description uplink member\n switchport trunk allowed vlan 10,20,99\n switchport mode trunk\n channel-group 1 mode active\n";
+    let text = String::from_utf8(acc1_clean()).unwrap();
+    assert!(text.contains(from));
+    for line in ["ipv6 address 2001:db8:10::1/64", "ipv6 address dhcp"] {
+        let text = text.replacen(
+            from,
+            &format!("interface GigabitEthernet1/0/47\n description uplink member\n {line}\n"),
+            1,
+        );
+        let t = twin_of(campus_with(text.as_bytes()));
+        let port = |p: &str| t.function(&FunctionId::new(format!("acc1/port/{p}/in")));
+        assert!(port("GigabitEthernet1/0/1").is_some(), "{line}");
+        assert!(port("GigabitEthernet1/0/47").is_none(), "{line}");
+    }
+}
+
+#[test]
+fn a_native_vlan_tagging_line_with_options_makes_each_trunk_unknown() {
+    let config = String::from_utf8(acc1_clean()).unwrap().replacen(
+        "vtp mode transparent\n",
+        "vtp mode transparent\nvlan dot1q tag native exclude control\n",
+        1,
+    );
+    let e = campus_with(config.as_bytes());
+    assert!(
+        e.notes["acc1"]
+            .iter()
+            .any(|n| n
+                == "Port-channel1: options not lowered: vlan dot1q tag native exclude control"),
+        "{:#?}",
+        e.notes["acc1"]
+    );
+}
+
+#[test]
+fn a_vlan_section_with_no_row_is_not_read() {
+    let e = campus_plus(
+        &acc1_clean(),
+        &[("vlans", "% Invalid input detected at '^' marker.\n")],
+    );
+    assert!(
+        e.notes["acc1"]
+            .iter()
+            .any(|n| n == "section vlans not read: no VLAN row"),
+        "{:#?}",
+        e.notes["acc1"]
+    );
+    let sum = summary_of(
+        "acc1",
+        &acc1_clean(),
+        &acc1_sections(&[("vlans", "% Invalid input detected at '^' marker.\n")]),
+    );
+    assert!(sum.ports["Port-channel1"].is_some(), "{:?}", sum.ports);
 }

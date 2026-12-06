@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::nxos::names::Names;
+use crate::names::Names;
 
 /// The form of the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

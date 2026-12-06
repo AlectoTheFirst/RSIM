@@ -40,9 +40,9 @@ fn vlans_in_config(cfg: &Config) -> bool {
 /// The VLANs of the device as ranges, with the default VLAN, and the VLANs
 /// that make a port `Unknown`: the VLANs of a `vlan` stanza with a line
 /// that the lowering does not read, the VLANs of a `vlan filter` line, and
-/// on a switch whose VLANs are not in the running config, the VLANs of
-/// `show vlan brief` with a status other than active. A reserved VLAN that
-/// the switch does not support is not a VLAN of the switch.
+/// the VLANs of [`inactive_vlans`]. On a switch whose VLANs are not in the
+/// running config, the VLANs are those of `show vlan brief`. A reserved
+/// VLAN that the switch does not support is not a VLAN of the switch.
 pub(super) fn vlans(cfg: &Config, st: &State) -> (Ranges, Ranges) {
     let mut all = vec![(DEFAULT_VLAN, DEFAULT_VLAN)];
     let mut unknown = cfg.filtered_vlans.clone();
@@ -57,25 +57,42 @@ pub(super) fn vlans(cfg: &Config, st: &State) -> (Ranges, Ranges) {
     {
         for r in rows.iter().filter(|r| supported(r)) {
             all.push((r.vlan, r.vlan));
-            if !r.status.eq_ignore_ascii_case(VLAN_ACTIVE) {
-                unknown.push((r.vlan, r.vlan));
-            }
         }
     }
+    unknown.extend(inactive_vlans(cfg, st).into_iter().map(|(v, _)| (v, v)));
     (all, unknown)
 }
 
-/// The VLANs of `show vlan brief` that are not active, on a switch whose
-/// VLANs are not in the running config, each with its status.
+/// The VLANs of `show vlan brief` that are not active, each with its
+/// status. On a switch whose VLANs are in the running config, these are
+/// the VLANs of the config with a status other than active, and the VLANs
+/// of the config that the section does not list.
 pub(super) fn inactive_vlans(cfg: &Config, st: &State) -> Vec<(u16, String)> {
-    match &st.vlans {
-        Some(Ok(rows)) if !vlans_in_config(cfg) => rows
-            .iter()
-            .filter(|r| supported(r) && !r.status.eq_ignore_ascii_case(VLAN_ACTIVE))
-            .map(|r| (r.vlan, r.status.clone()))
-            .collect(),
-        _ => Vec::new(),
+    let Some(Ok(rows)) = &st.vlans else {
+        return Vec::new();
+    };
+    let not_active = rows
+        .iter()
+        .filter(|r| supported(r) && !r.status.eq_ignore_ascii_case(VLAN_ACTIVE))
+        .map(|r| (r.vlan, r.status.clone()));
+    if !vlans_in_config(cfg) {
+        return not_active.collect();
     }
+    let in_config: std::collections::BTreeSet<u16> = cfg
+        .vlans
+        .iter()
+        .flat_map(|v| v.ranges.iter().flat_map(|(a, b)| *a..=*b))
+        .collect();
+    let listed: std::collections::BTreeSet<u16> = rows.iter().map(|r| r.vlan).collect();
+    let mut out: Vec<(u16, String)> = not_active.filter(|(v, _)| in_config.contains(v)).collect();
+    out.extend(
+        in_config
+            .iter()
+            .filter(|v| !listed.contains(v))
+            .map(|v| (*v, "not listed".to_string())),
+    );
+    out.sort();
+    out
 }
 
 /// False for a VLAN of `show vlan brief` with the status of a reserved
@@ -85,7 +102,8 @@ fn supported(r: &super::state::VlanRow) -> bool {
 }
 
 /// The interfaces in the form of the NX-OS layer 2 lowering. A port with an
-/// address, with a sub-interface or with `no switchport` is a routed port. A
+/// IPv4 or IPv6 address, a sub-interface, a port with a sub-interface and a
+/// port with `no switchport` are routed ports. A
 /// switch port with no `switchport mode` line gets an unhandled line, so it
 /// gives `Unknown`. So does each switch port of a switch whose VLANs are not
 /// in the running config, unless the section `vlans` gives them, and each
@@ -111,7 +129,10 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             });
             let routed = i.switchport == Some(false)
                 || !i.addresses.is_empty()
+                || !i.ipv6.is_empty()
+                || i.ipv6_dynamic.is_some()
                 || i.dynamic_address.is_some()
+                || i.name.contains('.')
                 || has_sub;
             let switchport = if routed { Some(false) } else { i.switchport };
             let mut unhandled = i.unhandled.clone();
