@@ -170,6 +170,8 @@ pub struct Nve {
     /// `global` line.
     pub global: Option<Replication>,
     pub members: Vec<NveMember>,
+    /// The lines of `advertise virtual-rmac`, if the interface has it.
+    pub virtual_rmac: Option<Lines>,
     /// The masked lines that the lowering does not read.
     pub unhandled: Vec<String>,
     pub lines: Lines,
@@ -924,6 +926,10 @@ fn nve(r: &mut R, s: &Stanza, name: &str) -> Nve {
             }
             ["host-reachability", "protocol", "bgp"] => {
                 n.bgp = true;
+                true
+            }
+            ["advertise", "virtual-rmac"] => {
+                n.virtual_rmac = Some(lines);
                 true
             }
             ["global", rest @ ..] => match replication(rest) {
