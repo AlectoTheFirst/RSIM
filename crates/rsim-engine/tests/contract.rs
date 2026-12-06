@@ -1156,3 +1156,41 @@ fn subset_loop_with_unstated_rewrite_returns_partial_loop_unknown() {
         Some(Verdict::Unknown(r)) if r.code == ReasonCode::Loop
     ));
 }
+
+#[test]
+fn a_path_query_whose_parts_drop_with_different_reasons_is_a_drop() {
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    let r1 = Dev::new("r1", profile.clone());
+    b.add(r1.ingress("eth0", "acl", 1));
+    b.add(AclMatch {
+        meta: Meta::new("r1/acl", "r1", &profile),
+        acl: "in".into(),
+        rules: vec![rule(
+            "web",
+            Match {
+                dst_port: rsim_core::PortCond::one(80),
+                ..Match::any()
+            },
+            RuleAction::Deny,
+            SourceSpan::line("r1.conf", 2),
+        )],
+        default: RuleAction::Deny,
+        next: fid("r1/deliver"),
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    let twin = b.build().unwrap();
+    let mut h = tcp("10.0.0.1", 40000, "10.0.0.2", 80).untagged();
+    h.dst_port = FieldValue::Unstated;
+    let q = Query::path(&twin, &h)
+        .with_ingress("r1", "eth0")
+        .without_reply();
+    let ans = Executor::new(&twin).run(&q).unwrap();
+    assert_eq!(ans.summary.len(), 1);
+    assert_eq!(
+        ans.summary[0].summary,
+        Summary::SameKind(rsim_core::VerdictKind::Drop)
+    );
+}
