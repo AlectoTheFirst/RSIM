@@ -117,6 +117,15 @@ impl NetFunction for MulticastLookup {
     fn provides(&self) -> Vec<ContextAttr> {
         vec![ContextAttr::EgressInterface]
     }
+    /// The branch of the unicast packets keeps the context. The successor
+    /// of that branch is not the successor of an outgoing interface.
+    fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
+        if self.unicast.as_ref() == Some(next) {
+            Vec::new()
+        } else {
+            self.provides()
+        }
+    }
     fn reads(&self) -> Vec<Dependency> {
         self.routes
             .keys()

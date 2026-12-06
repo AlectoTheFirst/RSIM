@@ -69,7 +69,9 @@ impl Query {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecOptions {
     /// Check the partition rule and the QoS rule of the function contract at
-    /// each step. A violation is an error of the query.
+    /// each step with packet set operations. A violation is an error of the
+    /// query. The executor checks the other rules of the contract at each
+    /// step in each build ([`check_structure`]).
     pub check_contract: bool,
     /// The maximum number of steps of one branch. A branch that reaches it
     /// ends as `Unknown` with the reason `StepBudget`. Loops are
@@ -91,7 +93,7 @@ pub struct ExecOptions {
 impl Default for ExecOptions {
     fn default() -> Self {
         ExecOptions {
-            check_contract: cfg!(debug_assertions),
+            check_contract: cfg!(any(debug_assertions, feature = "contract-check")),
             max_steps: 10_000,
             node_budget: Some(1_000_000),
             max_runs: 256,
@@ -565,8 +567,9 @@ impl<'t> Executor<'t> {
             .ok_or_else(|| ExecError::UnknownFunction(id.clone()))?;
         let branches = f.apply(&packets, &ctx, &state);
         fault_of(&packets)?;
+        check_structure(f.as_ref(), &ctx, &branches)?;
         if self.opts.check_contract {
-            check_contract(f.as_ref(), &packets, &ctx, &branches)?;
+            check_sets(f.as_ref(), &packets, &branches)?;
             fault_of(&packets)?;
         }
         let key = LoopKey {
@@ -699,6 +702,10 @@ impl<'t> Executor<'t> {
                         .map(|list| list.iter().fold(b.packets.empty(), |acc, s| acc.union(s)));
                     let (looped, fresh) = match seen {
                         Some(s) => {
+                            // A member loops when it has the current header
+                            // of a member that an earlier visit held with the
+                            // same original request and current header.
+                            let s = b.packets.intersect(&s).forget_original();
                             let l = b.packets.intersect(&s);
                             let r = b.packets.difference(&s);
                             (l, r)
@@ -1071,19 +1078,34 @@ fn ctx_attr_eq(a: &Context, b: &Context, attr: ContextAttr) -> bool {
     }
 }
 
-/// Checks the partition rule, QoS header rule, and context attribute rule of
-/// the function contract.
+/// Checks the function contract: the rules of [`check_structure`], the
+/// partition rule and the QoS header rule.
 pub fn check_contract(
     f: &dyn NetFunction,
     input: &PacketSet,
     ctx: &Context,
     branches: &[Branch],
 ) -> Result<(), ExecError> {
-    let violation = |detail: String| ExecError::ContractViolation {
+    check_structure(f, ctx, branches)?;
+    check_sets(f, input, branches)
+}
+
+fn contract_violation(f: &dyn NetFunction) -> impl Fn(String) -> ExecError + '_ {
+    move |detail| ExecError::ContractViolation {
         function: f.id().clone(),
         detail,
-    };
-    check_partition(input, branches).map_err(violation)?;
+    }
+}
+
+/// Checks the partition rule and the QoS header rule of the function
+/// contract with packet set operations.
+fn check_sets(
+    f: &dyn NetFunction,
+    input: &PacketSet,
+    branches: &[Branch],
+) -> Result<(), ExecError> {
+    let violation = contract_violation(f);
+    check_partition(input, branches).map_err(&violation)?;
     let qos_written = f.qos_writes();
     let kept_qos: Vec<HeaderField> = HeaderField::QOS
         .into_iter()
@@ -1103,10 +1125,47 @@ pub fn check_contract(
             }
         }
     }
+    Ok(())
+}
+
+/// Checks the rules of the function contract that need no packet set
+/// operation: the shape of the branches ([`check_shape`]) and the context
+/// attribute rule. A `Forward` branch to `next` sets each attribute of
+/// `provides_to(next)`, clears each other attribute of `clears_to(next)`,
+/// and clears no attribute outside them.
+pub fn check_structure(
+    f: &dyn NetFunction,
+    ctx: &Context,
+    branches: &[Branch],
+) -> Result<(), ExecError> {
+    let violation = contract_violation(f);
+    check_shape(branches).map_err(&violation)?;
     let provides = f.provides();
     let clears = f.clears();
     let enters = f.enters_device();
     for b in branches {
+        let edge_clears = match &b.outcome {
+            Outcome::Forward(next) => {
+                let edge_provides = f.provides_to(next);
+                let edge_clears = f.clears_to(next);
+                for attr in &edge_provides {
+                    if !b.ctx.is_set(*attr) {
+                        return Err(violation(format!(
+                            "attribute {attr:?} not set on the branch to {next}"
+                        )));
+                    }
+                }
+                for attr in &edge_clears {
+                    if !edge_provides.contains(attr) && b.ctx.is_set(*attr) {
+                        return Err(violation(format!(
+                            "attribute {attr:?} not cleared on the branch to {next}"
+                        )));
+                    }
+                }
+                edge_clears
+            }
+            _ => clears.clone(),
+        };
         for attr in ContextAttr::ALL {
             if provides.contains(&attr) {
                 continue;
@@ -1119,7 +1178,7 @@ pub fn check_contract(
                 }
                 continue;
             }
-            if clears.contains(&attr) && !b.ctx.is_set(attr) {
+            if edge_clears.contains(&attr) && !b.ctx.is_set(attr) {
                 continue;
             }
             if !ctx_attr_eq(&b.ctx, ctx, attr) {
@@ -1136,28 +1195,12 @@ pub fn check_contract(
 /// forwarding choice and in each copy of a flood. The input is compared by
 /// original request, because a branch can rewrite the current header.
 pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), String> {
+    check_shape(branches)?;
     let orig = |s: &PacketSet| s.project_original();
     let mut plain = Vec::new();
     let mut groups: BTreeMap<(u8, String, String), BTreeMap<u32, PacketSet>> = BTreeMap::new();
-    let mut alt_kinds: BTreeMap<(String, String), rsim_core::AlternativeKind> = BTreeMap::new();
     for b in branches {
-        if b.packets.is_empty() {
-            return Err("a branch is empty".into());
-        }
-        if b.alternative.is_some() && b.flood_copy.is_some() {
-            return Err("a branch has both an alternative and a flood copy".into());
-        }
         if let Some(a) = &b.alternative {
-            let k = (a.choice.to_string(), a.key.clone());
-            if let Some(&prev) = alt_kinds.get(&k)
-                && prev != a.kind
-            {
-                return Err(format!(
-                    "choice {} key {} mixes alternative kinds",
-                    a.choice, a.key
-                ));
-            }
-            alt_kinds.insert(k, a.kind);
             let g = groups
                 .entry((0, a.choice.to_string(), a.key.clone()))
                 .or_default()
@@ -1208,6 +1251,33 @@ pub fn check_partition(input: &PacketSet, branches: &[Branch]) -> Result<(), Str
     }
     if covered != orig(input) {
         return Err("the branches do not cover the input".into());
+    }
+    Ok(())
+}
+
+/// Checks that no branch is empty, that no branch has both an alternative
+/// and a flood copy, and that the alternatives of one choice have one kind.
+pub fn check_shape(branches: &[Branch]) -> Result<(), String> {
+    let mut alt_kinds: BTreeMap<(String, String), rsim_core::AlternativeKind> = BTreeMap::new();
+    for b in branches {
+        if b.packets.is_empty() {
+            return Err("a branch is empty".into());
+        }
+        if b.alternative.is_some() && b.flood_copy.is_some() {
+            return Err("a branch has both an alternative and a flood copy".into());
+        }
+        if let Some(a) = &b.alternative {
+            let k = (a.choice.to_string(), a.key.clone());
+            if let Some(&prev) = alt_kinds.get(&k)
+                && prev != a.kind
+            {
+                return Err(format!(
+                    "choice {} key {} mixes alternative kinds",
+                    a.choice, a.key
+                ));
+            }
+            alt_kinds.insert(k, a.kind);
+        }
     }
     Ok(())
 }

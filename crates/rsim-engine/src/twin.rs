@@ -336,13 +336,17 @@ fn validate_composition(
     let n = ids.len();
     let index_of: BTreeMap<&FunctionId, usize> =
         ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mask = |attrs: Vec<ContextAttr>| attrs.into_iter().fold(0u16, |m, a| m | a.bit());
+    // Each entry holds the successor and the masks of the attributes that
+    // the edge provides and clears.
+    let mut succs: Vec<Vec<(usize, u16, u16)>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (from, tos) in successors {
         let u = index_of[from];
+        let f = &functions[from];
         for to in tos {
             let v = index_of[to];
-            succs[u].push(v);
+            succs[u].push((v, mask(f.provides_to(to)), mask(f.clears_to(to))));
             preds[v].push(u);
         }
     }
@@ -358,7 +362,7 @@ fn validate_composition(
         }
     }
     while let Some(u) = queue.pop_front() {
-        for &v in &succs[u] {
+        for &(v, _, _) in &succs[u] {
             if !reachable[v] {
                 reachable[v] = true;
                 queue.push_back(v);
@@ -369,32 +373,14 @@ fn validate_composition(
         .iter()
         .map(|id| functions[*id].enters_device())
         .collect();
-    let provides: Vec<u16> = ids
-        .iter()
-        .map(|id| {
-            functions[*id]
-                .provides()
-                .into_iter()
-                .fold(0u16, |m, a| m | a.bit())
-        })
-        .collect();
-    let clears: Vec<u16> = ids
-        .iter()
-        .map(|id| {
-            functions[*id]
-                .clears()
-                .into_iter()
-                .fold(0u16, |m, a| m | a.bit())
-        })
-        .collect();
-    let out_of = |i: usize, input: u16| -> u16 {
+    let out_of = |i: usize, input: u16, provides: u16, clears: u16| -> u16 {
         let mut o = if enters[i] {
             input & ContextAttr::cross_device_mask()
         } else {
             input
         };
-        o &= !clears[i];
-        o |= provides[i];
+        o &= !clears;
+        o |= provides;
         o
     };
     let all = ContextAttr::all_mask();
@@ -412,12 +398,11 @@ fn validate_composition(
     }
     while let Some(u) = queue.pop_front() {
         in_queue[u] = false;
-        let out_u = out_of(u, avail[u]);
-        for &v in &succs[u] {
+        for &(v, provides, clears) in &succs[u] {
             if !reachable[v] || is_entry[v] {
                 continue;
             }
-            let next = avail[v] & out_u;
+            let next = avail[v] & out_of(u, avail[u], provides, clears);
             if next != avail[v] {
                 avail[v] = next;
                 if !in_queue[v] {
@@ -440,7 +425,12 @@ fn validate_composition(
             let via = preds[i]
                 .iter()
                 .copied()
-                .find(|&p| reachable[p] && out_of(p, avail[p]) & attr.bit() == 0)
+                .find(|&p| {
+                    reachable[p]
+                        && succs[p].iter().any(|&(v, provides, clears)| {
+                            v == i && out_of(p, avail[p], provides, clears) & attr.bit() == 0
+                        })
+                })
                 .map(|p| ids[p].clone());
             errors.push(BuildError::MissingContext {
                 function: id.clone(),

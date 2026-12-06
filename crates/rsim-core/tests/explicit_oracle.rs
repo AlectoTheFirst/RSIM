@@ -997,6 +997,16 @@ proptest! {
             let kept = ea.iter().any(|q| q.original == p.original && q.current.dscp == p.current.dscp);
             prop_assert_eq!(related.contains(p), kept, "{:?}", p);
         }
+        let forgot = sa.forget_original();
+        prop_assert!(forgot.has_free_levels());
+        prop_assert!(sa.is_subset(&forgot));
+        for p in ea.iter().chain(&eb) {
+            for q in ea.iter().chain(&eb) {
+                let probe = PacketPair { original: q.original.clone(), current: p.current.clone() };
+                let kept = ea.iter().any(|r| r.current == p.current);
+                prop_assert_eq!(forgot.contains(&probe), kept, "{:?}", probe);
+            }
+        }
     }
 
     #[test]
