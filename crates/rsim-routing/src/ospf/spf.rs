@@ -1777,7 +1777,15 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             tag: e.tag,
             next_hops: e.hops.into_iter().collect(),
             spans: e.spans.into_iter().collect(),
-            unknown: gap.map(|g| format!("database gap: {}", g.detail)),
+            unknown: gap
+                .map(|g| format!("database gap: {}", g.detail))
+                .or_else(|| {
+                    let external = matches!(e.path_type, PathType::External1 | PathType::External2);
+                    let fa = e.forwarding.filter(|_| external && !profile.resolves_forwarding_address)?;
+                    Some(format!(
+                        "the platform does not route through the forwarding address {fa} of the external LSA"
+                    ))
+                }),
         });
     }
     for (rid, m) in &routers {

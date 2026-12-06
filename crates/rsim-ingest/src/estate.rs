@@ -4293,16 +4293,17 @@ fn add_changed(
     prev: &crate::bgp_build::Rounds,
     next: &crate::bgp_build::Rounds,
 ) {
-    for (k, v) in oscillating_prefixes(&[prev.clone(), next.clone()]) {
+    for (k, v) in oscillating_prefixes(&[prev, next]) {
         changed.entry(k).or_default().extend(v);
     }
 }
 
-fn oscillating_prefixes(
-    states: &[crate::bgp_build::Rounds],
+fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
+    states: &[S],
 ) -> BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> {
+    let states: Vec<&crate::bgp_build::Rounds> = states.iter().map(|s| s.borrow()).collect();
     let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
-    for s in states {
+    for s in &states {
         keys.extend(s.keys().cloned());
     }
     let mut out: BTreeMap<(String, String), BTreeSet<rsim_core::Prefix>> = BTreeMap::new();
@@ -4311,7 +4312,7 @@ fn oscillating_prefixes(
     };
     for key in keys {
         let mut prefixes: BTreeSet<rsim_core::Prefix> = BTreeSet::new();
-        for s in states {
+        for s in &states {
             if let Some(inst) = s.get(&key) {
                 prefixes.extend(inst.routes.keys().copied());
                 prefixes.extend(inst.unknown.iter().copied());
