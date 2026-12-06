@@ -551,7 +551,7 @@ mod tests {
                 .iter()
                 .find(|r| r.vrf == "default" && r.prefix == prefix)
                 .unwrap_or_else(|| panic!("fra-core1 has no route to {prefix:?}"));
-            assert_eq!((r.kind, r.external, r.metric), (Kind::Ospf, true, 20));
+            assert_eq!((r.kind, r.external, r.metric), (Kind::Ospf, true, 1));
         }
     }
 

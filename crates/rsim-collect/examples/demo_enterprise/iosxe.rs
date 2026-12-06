@@ -167,7 +167,7 @@ fn config_body(dev: &Dev) -> String {
     {
         let _ = writeln!(s, "router ospf 1\n router-id {}", rid.0);
         if dev.role == Role::Inet {
-            s.push_str(" default-information originate\n");
+            s.push_str(" default-information originate metric 1\n");
         }
         s.push_str(" passive-interface default\n");
         for i in dev

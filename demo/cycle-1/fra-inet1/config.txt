@@ -1,6 +1,6 @@
 Building configuration...
 
-Current configuration : 2428 bytes
+Current configuration : 2437 bytes
 !
 ! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
 !
@@ -70,7 +70,7 @@ interface GigabitEthernet0
 !
 router ospf 1
  router-id 10.16.255.1
- default-information originate
+ default-information originate metric 1
  passive-interface default
  no passive-interface TenGigabitEthernet0/1/0
  no passive-interface TenGigabitEthernet0/1/1
