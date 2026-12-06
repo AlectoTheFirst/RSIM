@@ -337,7 +337,8 @@ fn validate_composition(
     let index_of: BTreeMap<&FunctionId, usize> =
         ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let mask = |attrs: Vec<ContextAttr>| attrs.into_iter().fold(0u16, |m, a| m | a.bit());
-    // The successor, and the attributes that the edge provides and clears.
+    // Each entry holds the successor and the masks of the attributes that
+    // the edge provides and clears.
     let mut succs: Vec<Vec<(usize, u16, u16)>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (from, tos) in successors {

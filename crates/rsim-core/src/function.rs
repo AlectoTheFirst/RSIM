@@ -89,15 +89,15 @@ pub trait NetFunction: Debug + Send + Sync + std::any::Any {
     fn clears(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
-    /// The context attributes that each `Forward` branch to `next` sets. A
-    /// subset of `provides`.
+    /// The context attributes that each `Forward` branch to `next` sets. They
+    /// are a subset of `provides`.
     fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
         let _ = next;
         self.provides()
     }
     /// The context attributes that each `Forward` branch to `next` clears,
-    /// other than the attributes of `provides_to`. A subset of `clears`. A
-    /// `Forward` branch to `next` clears no other attribute.
+    /// other than the attributes of `provides_to`. They are a subset of
+    /// `clears`. A `Forward` branch to `next` clears no other attribute.
     fn clears_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
         let _ = next;
         self.clears()
