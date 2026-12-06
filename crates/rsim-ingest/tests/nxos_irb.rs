@@ -153,6 +153,7 @@ fn route(
         selected: true,
         next_hop: gw.map(Into::into),
         interface: iface.map(Into::into),
+        kind: None,
         span: row_span(dev, "routes", "b1", i),
         distance: None,
         metric: None,

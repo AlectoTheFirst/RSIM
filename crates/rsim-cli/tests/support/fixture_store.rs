@@ -111,6 +111,7 @@ fn write_with(dir: &Path, l2: bool) {
             Cell::Null,
             Cell::Null,
             s(i),
+            s("forward"),
         ]
     };
     let link = |i: &str, parent: Option<&str>| -> Row {
@@ -323,6 +324,7 @@ fn triangle_updates(store: &Store, change: Option<(&str, &str)>) -> Vec<DeviceUp
                     Cell::Null,
                     opt(hop),
                     opt(iface),
+                    Cell::Null,
                 ]
             })
             .collect();

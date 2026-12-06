@@ -29,6 +29,10 @@ pub struct RouteRow {
     pub selected: bool,
     pub next_hop: Option<String>,
     pub interface: Option<String>,
+    /// The kind of the next hop of the column `kind`: `forward`,
+    /// `blackhole`, `reject` or `unreachable`. `None` in a row whose source
+    /// does not give it and in a row of a routes table of version 1.
+    pub kind: Option<String>,
     /// The administrative distance, `None` in a row that does not hold it.
     pub distance: Option<u64>,
     /// The metric, `None` in a row that does not hold it.
@@ -86,10 +90,16 @@ pub struct Collected {
     pub addresses: Vec<AddressRow>,
     /// The routes. Empty if the device has no collected RIB.
     pub routes: Vec<RouteRow>,
+    /// True if the route rows come from a routes table of version 1, which
+    /// has no column `kind`.
+    pub routes_v1: bool,
     pub neighbours: Vec<NeighbourRow>,
     pub links: Vec<LinkRow>,
     pub speeds: Vec<SpeedRow>,
     pub macs: Vec<MacRow>,
+    /// The LLDP neighbours of a VyOS router from its section `lldp`, or
+    /// the error of a section that is not read. `None` with no section.
+    pub lldp: Option<Result<Vec<crate::links::Neighbour>, String>>,
     /// The OSPF databases of the device, if its vendor reads OSPF.
     pub ospf: Option<crate::ospf::DeviceOspf>,
 }
@@ -193,13 +203,21 @@ fn collect(
             selected: c.b("selected", i).unwrap_or(false),
             next_hop: c.s("next_hop", i),
             interface: c.s("interface", i),
+            kind: c.s("kind", i),
             distance: c.u("distance", i),
             metric: c.u("metric", i),
             span: c.span(d, ROUTES.name, i),
         })
     })?;
     for (d, v) in routes {
-        out.entry(d).or_default().routes = v;
+        let v1 = snapshot
+            .devices
+            .get(&d)
+            .and_then(|m| m.tables.get(ROUTES.name))
+            .is_some_and(|r| r.version == 1);
+        let c = out.entry(d).or_default();
+        c.routes = v;
+        c.routes_v1 = v1;
     }
     let neighbours = rows(store, snapshot, &NEIGHBOURS, only, |d, c, i| {
         Some(NeighbourRow {

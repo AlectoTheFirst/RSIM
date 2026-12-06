@@ -33,6 +33,7 @@ fn inputs(mismatch: bool) -> Vec<Input> {
                     selected: true,
                     next_hop: hop.clone(),
                     interface: iface.clone(),
+                    kind: None,
                     span: row_span(&name, "routes", "b1", i as u64),
                     distance: None,
                     metric: None,

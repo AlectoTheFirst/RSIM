@@ -880,6 +880,7 @@ impl Extract for RouteExtract {
     /// One row for each path. A path with `ubest` false is not selected; a
     /// path with no `ubest` is selected. The next hop is kept as NX-OS
     /// prints it, also with a `%vrf` suffix of a next hop in another VRF.
+    /// The kind of the next hop is null.
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
         let v = json(bytes)?;
         let mut out = Vec::new();
@@ -901,6 +902,7 @@ impl Extract for RouteExtract {
                             number(path, &["metric"]).map_or(Cell::Null, Cell::U64),
                             cell(text(path, "ipnexthop")),
                             cell(text(path, "ifname")),
+                            Cell::Null,
                         ]);
                     }
                 }

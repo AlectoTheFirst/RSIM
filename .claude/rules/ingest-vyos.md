@@ -14,7 +14,9 @@ An unhandled stanza inside the lines of an interface and outside its subinterfac
 
 An interface whose collected link row has `admin_up` false or an `oper_state` outside `OPER_UP` of `vyos/profile.rs` (`UP` and `UNKNOWN`), and each interface over it, is lowered as disabled with a note of its device (`vyos::lower::disable_down_links`).
 
-A collected route whose rows have no gateway and the interface `blackhole`, `reject` or `unreachable` (`NULL_HOPS` of `vyos/profile.rs`) is a null route, which drops its packets.
+A collected route whose rows have no gateway and the kind `blackhole`, `reject` or `unreachable` (`NULL_HOPS` of `vyos/profile.rs`) is a null route, which drops its packets. A route of a routes table of version 1 (`Collected::routes_v1`) has no kind: its rows with no gateway and one of these words in the column `interface` are a null route, and its rows with no gateway and no interface give `Unknown` with the code `NotCollected`, the reason `no next hop and no interface in a routes table of version 1, which has no kind of next hop` and a note of the device.
+
+The host name of the link summary is `system host-name` (`Config::host_name`). `vyos/lldp.rs` reads the section `lldp`, the form `json0` of `lldpcli`, into `links::Neighbour` rows (`Collected::lldp`): the local port is the interface name, the name is the chassis name, the remote port is the port ID, and a chassis ID or a port ID of the type `mac` gives the chassis MAC or the port MAC. The span of a row is its index in the section from 1. A section that is read gives the link summary a neighbour section with these rows. A section of another shape is not read, gives no neighbour section and gives the note `section lldp not read: <reason>` of the device. The form is not confirmed on a device.
 
 A group of `high-availability vrrp group` makes each frame of the hand-off of the physical port of its interface to a MAC that the hand-off does not hold unknown (`Layer3HandOff::unknown_mac_reason`).
 
