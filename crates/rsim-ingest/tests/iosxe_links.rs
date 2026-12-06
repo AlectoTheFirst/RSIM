@@ -2324,15 +2324,17 @@ fn a_port_with_only_an_ipv6_address_is_no_switch_port() {
     let from = "interface GigabitEthernet1/0/47\n description uplink member\n switchport trunk allowed vlan 10,20,99\n switchport mode trunk\n channel-group 1 mode active\n";
     let text = String::from_utf8(acc1_clean()).unwrap();
     assert!(text.contains(from));
-    let text = text.replacen(
-        from,
-        "interface GigabitEthernet1/0/47\n description uplink member\n ipv6 address 2001:db8:10::1/64\n",
-        1,
-    );
-    let t = twin_of(campus_with(text.as_bytes()));
-    let port = |p: &str| t.function(&FunctionId::new(format!("acc1/port/{p}/in")));
-    assert!(port("GigabitEthernet1/0/1").is_some());
-    assert!(port("GigabitEthernet1/0/47").is_none());
+    for line in ["ipv6 address 2001:db8:10::1/64", "ipv6 address dhcp"] {
+        let text = text.replacen(
+            from,
+            &format!("interface GigabitEthernet1/0/47\n description uplink member\n {line}\n"),
+            1,
+        );
+        let t = twin_of(campus_with(text.as_bytes()));
+        let port = |p: &str| t.function(&FunctionId::new(format!("acc1/port/{p}/in")));
+        assert!(port("GigabitEthernet1/0/1").is_some(), "{line}");
+        assert!(port("GigabitEthernet1/0/47").is_none(), "{line}");
+    }
 }
 
 #[test]
@@ -2351,4 +2353,25 @@ fn a_native_vlan_tagging_line_with_options_makes_each_trunk_unknown() {
         "{:#?}",
         e.notes["acc1"]
     );
+}
+
+#[test]
+fn a_vlan_section_with_no_row_is_not_read() {
+    let e = campus_plus(
+        &acc1_clean(),
+        &[("vlans", "% Invalid input detected at '^' marker.\n")],
+    );
+    assert!(
+        e.notes["acc1"]
+            .iter()
+            .any(|n| n == "section vlans not read: no VLAN row"),
+        "{:#?}",
+        e.notes["acc1"]
+    );
+    let sum = summary_of(
+        "acc1",
+        &acc1_clean(),
+        &acc1_sections(&[("vlans", "% Invalid input detected at '^' marker.\n")]),
+    );
+    assert!(sum.ports["Port-channel1"].is_some(), "{:?}", sum.ports);
 }

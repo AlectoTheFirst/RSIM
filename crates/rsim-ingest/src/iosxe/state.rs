@@ -255,9 +255,10 @@ fn stp(p: &Parsed, text: &str, names: &Names) -> Result<Stp, String> {
     Ok(out)
 }
 
-/// The VLANs of `show vlan brief`.
+/// The VLANs of `show vlan brief`. An answer with no VLAN row is not read.
 fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
-    p.records()
+    let rows = p
+        .records()
         .map(|(r, span)| {
             let vlan = p.text(r, "VLAN_ID");
             Ok(VlanRow {
@@ -268,7 +269,11 @@ fn vlans(p: &Parsed) -> Result<Vec<VlanRow>, String> {
                 span,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    if rows.is_empty() {
+        return Err("no VLAN row".into());
+    }
+    Ok(rows)
 }
 
 /// The ARP table of each VRF of the section `arp_vrfs`: each line

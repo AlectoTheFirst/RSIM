@@ -763,3 +763,21 @@ fn a_flood_copy_toward_an_svi_with_no_collected_mac_is_unknown() {
     let f = t.function(&id).expect("the sink of the SVI");
     assert!(format!("{f:?}").contains("Vlan10: no collected MAC of the SVI"));
 }
+
+#[test]
+fn a_routed_port_channel_to_the_2_switches_of_the_pair_has_no_link_and_no_exit() {
+    let o = Opts {
+        acc_routed: true,
+        ..Opts::default()
+    };
+    let t = estate_with(&o).builder.build().expect("the twin builds");
+    let f = t
+        .function(&FunctionId::new("acc1/out/port-channel30"))
+        .expect("the egress exists");
+    let any: &dyn std::any::Any = f.as_ref();
+    let egress = any
+        .downcast_ref::<rsim_functions::Egress>()
+        .expect("an egress");
+    assert!(egress.link.is_none(), "{:?}", egress.link);
+    assert!(egress.exit.is_none(), "{:?}", egress.exit);
+}
