@@ -1461,7 +1461,8 @@ impl<'n, 'a> Group<'n, 'a> {
         if let Some(u) = cands.iter().find_map(|c| c.offer.as_ref().err()) {
             return Choice::Unknown(u.clone());
         }
-        let (p, _) = self.at(v);
+        let (p, key) = self.at(v);
+        let options = p.options.of_family(key.family);
         let paths: Vec<BgpPath> = cands
             .iter()
             .filter_map(|c| c.offer.as_ref().ok().cloned())
@@ -1474,16 +1475,16 @@ impl<'n, 'a> Group<'n, 'a> {
         let tie = |tied: &[usize], profile: &BgpProfile| {
             let mut out = Vec::new();
             for &t in tied {
-                match multipath_for(&paths, t, &p.options, profile) {
+                match multipath_for(&paths, t, &options, profile) {
                     Ok(mp) => out.push((cands[t].source, sel(t, &mp))),
                     Err(u) => return Choice::Unknown(u),
                 }
             }
             Choice::Tie(out)
         };
-        let decision = decide(&paths, &p.options, profile.as_ref());
+        let decision = decide(&paths, &options, profile.as_ref());
         if matches!(decision, Decision::Best { .. } | Decision::Tie { .. }) {
-            match order_winners(&paths, &p.options, profile.as_ref()) {
+            match order_winners(&paths, &options, profile.as_ref()) {
                 Err(u) => return Choice::Unknown(u),
                 Ok(Some(winners)) if winners.len() > 1 => {
                     let profile = profile.expect("order winners have a profile");
@@ -1492,7 +1493,7 @@ impl<'n, 'a> Group<'n, 'a> {
                 Ok(Some(winners)) if winners.len() == 1 => {
                     let profile = profile.expect("order winners have a profile");
                     let best = winners[0];
-                    return match multipath_for(&paths, best, &p.options, &profile) {
+                    return match multipath_for(&paths, best, &options, &profile) {
                         Ok(mp) => Choice::Best(cands[best].source, Box::new(sel(best, &mp))),
                         Err(u) => Choice::Unknown(u),
                     };

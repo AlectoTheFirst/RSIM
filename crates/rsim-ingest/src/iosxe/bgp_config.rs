@@ -40,6 +40,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::Prefix;
 use rsim_routing::Platform;
+use rsim_routing::bgp::MaximumPaths;
 use rsim_routing::bgp::{
     AdminValue, Aggregate, Asn, BgpOptions, BgpProcess, Family, Network, NextHopSelf,
     OspfRouteType, RedistSource, Redistribution, RouteDistinguisher, RouteKey, VrfTargets,
@@ -48,6 +49,7 @@ use rsim_routing::bgp::{
 use crate::bgp_build::CollectedBgp;
 use crate::bgp_config::{
     AfSettings, DeviceBgp, FAMILIES, UNICAST, family_of, lowered, no_effect, span, unicast_of,
+    unread_route_family,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF, family};
 use crate::coverage::{Reach, State, Table};
@@ -330,8 +332,7 @@ struct VrfLines {
     router_id: Option<Ipv4Addr>,
     networks: Vec<Network>,
     aggregates: Vec<Aggregate>,
-    ebgp_paths: Option<u32>,
-    ibgp_paths: Option<u32>,
+    family_paths: BTreeMap<Family, MaximumPaths>,
     redistributions: Vec<Redistribution>,
     default_originate: BTreeSet<Family>,
 }
@@ -470,18 +471,22 @@ impl Reader<'_> {
                     })
                     .is_some()
             }
-            ["maximum-paths", n] => n
-                .parse::<u32>()
-                .ok()
-                .filter(|n| v.ebgp_paths.is_none_or(|x| x == *n))
-                .map(|n| v.ebgp_paths = Some(n))
-                .is_some(),
-            ["maximum-paths", "ibgp", n] => n
-                .parse::<u32>()
-                .ok()
-                .filter(|n| v.ibgp_paths.is_none_or(|x| x == *n))
-                .map(|n| v.ibgp_paths = Some(n))
-                .is_some(),
+            ["maximum-paths", n] => {
+                let m = &mut v.family_paths.entry(f).or_default().ebgp;
+                n.parse::<u32>()
+                    .ok()
+                    .filter(|n| m.is_none_or(|x| x == *n))
+                    .map(|n| *m = Some(n))
+                    .is_some()
+            }
+            ["maximum-paths", "ibgp", n] => {
+                let m = &mut v.family_paths.entry(f).or_default().ibgp;
+                n.parse::<u32>()
+                    .ok()
+                    .filter(|n| m.is_none_or(|x| x == *n))
+                    .map(|n| *m = Some(n))
+                    .is_some()
+            }
             ["bgp", "router-id", a] if vrf != DEFAULT_VRF => a
                 .parse::<Ipv4Addr>()
                 .ok()
@@ -839,7 +844,9 @@ pub fn read(
             ["address-family", rest @ ..] => {
                 let (vrf, fam) = af_scope(rest);
                 let Some(f) = fam else {
-                    if vrf != DEFAULT_VRF && rest.first() == Some(&"l2vpn") {
+                    if (vrf != DEFAULT_VRF && rest.first() == Some(&"l2vpn"))
+                        || unread_route_family(rest)
+                    {
                         gap(&mut out, &vrf, &UNICAST, c);
                     }
                     continue;
@@ -852,8 +859,13 @@ pub fn read(
                     // The `l2vpn evpn` family of the default VRF gives the
                     // settings of its neighbours.
                     for a in c.children() {
-                        if let ["neighbor", name, more @ ..] = words(a).as_slice() {
-                            r.neighbor_line(&vrf, Some(f), name, more, a, read);
+                        match words(a).as_slice() {
+                            ["neighbor", name, more @ ..] => {
+                                r.neighbor_line(&vrf, Some(f), name, more, a, read);
+                            }
+                            ["no", "neighbor", _, "activate"] | ["exit-address-family"] => {}
+                            w if no_effect(w) => {}
+                            _ => gap(&mut out, &vrf, &UNICAST, a),
                         }
                     }
                     continue;
@@ -968,8 +980,7 @@ pub fn read(
         let mut p = BgpProcess::new("", &vrf, Some(Platform::Iosxe), Asn(asn), id);
         p.cluster_id = cluster_id;
         p.options = options.clone();
-        p.options.maximum_paths_ebgp = v.ebgp_paths;
-        p.options.maximum_paths_ibgp = v.ibgp_paths;
+        p.options.family_paths = v.family_paths.clone();
         // The reader of the neighbours activates IPv4 unicast in the default
         // VRF by the default of the profile, and the family of the stanza in
         // a VRF.
@@ -1131,7 +1142,7 @@ vrf definition RED
         let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
         assert_eq!(p.router_id, Some("192.0.2.1".parse::<Ipv4Addr>().unwrap()));
         assert!(p.options.always_compare_med && p.options.multipath_relax);
-        assert_eq!(p.options.maximum_paths_ebgp, Some(2));
+        assert_eq!(p.options.family_paths[&Family::Ipv4Unicast].ebgp, Some(2));
         assert_eq!(p.options.default_ipv4_unicast, Some(false));
         let nets: Vec<String> = p
             .networks
@@ -1160,6 +1171,21 @@ vrf definition RED
         assert!(red.neighbors.contains_key(&addr("203.0.113.9")));
         assert!(p.policy.community_lists.contains_key("10"));
         assert!(p.policy.as_path_lists.contains_key("5"));
+    }
+
+    #[test]
+    fn a_vpnv4_family_and_a_line_of_the_evpn_family_are_gaps() {
+        let config = CONFIG.replace(
+            "  neighbor 198.51.100.1 route-map IN in\n",
+            "  neighbor 198.51.100.1 route-map IN in\n address-family vpnv4\n  neighbor 198.51.100.1 activate\n exit-address-family\n address-family l2vpn evpn\n  bgp default route-target filter\n exit-address-family\n",
+        );
+        let (d, _) = lowered_from(&config);
+        let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
+        assert!(texts.contains(&"address-family vpnv4"), "{texts:?}");
+        assert!(
+            texts.contains(&"bgp default route-target filter"),
+            "{texts:?}"
+        );
     }
 
     #[test]
