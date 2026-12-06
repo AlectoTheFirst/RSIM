@@ -1394,6 +1394,10 @@ impl L<'_> {
                     t.insert(p, Route::new(kind, Vec::new(), spans));
                     continue;
                 }
+                if null_route(&rows) {
+                    t.insert(p, Route::new(RouteKind::Null, Vec::new(), spans));
+                    continue;
+                }
                 // A route whose next hop does not resolve stays in the table
                 // with no next hop, so its packets are unknown and do not
                 // fall to a shorter prefix.
@@ -2062,6 +2066,18 @@ fn path_of(r: &crate::collected::RouteRow) -> Path {
     }
 }
 
+/// True when each row of a route is a next hop with no gateway whose
+/// interface is a word of `NULL_HOPS` of `vyos/profile.rs`.
+fn null_route(rows: &[&crate::collected::RouteRow]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|r| {
+            r.next_hop.is_none()
+                && r.interface
+                    .as_deref()
+                    .is_some_and(|i| super::profile::NULL_HOPS.contains(&i))
+        })
+}
+
 /// The rows of a route that forward. FRR gives a recursive next hop as a
 /// row with no interface, followed by a row with an interface for each
 /// next hop that resolves it; the rows with an interface are the next hops
@@ -2097,6 +2113,8 @@ fn resolver(
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
         let target = if rows[0].protocol == "local" {
             Target::Local
+        } else if null_route(rows) {
+            Target::Null
         } else {
             Target::Paths(forwarding_rows(rows).iter().map(|r| path_of(r)).collect())
         };

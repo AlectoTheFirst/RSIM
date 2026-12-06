@@ -786,6 +786,18 @@ mod twin {
     }
 
     #[test]
+    fn a_collected_blackhole_route_drops_its_packets() {
+        let mut col = collected();
+        col.routes.push(RouteRow {
+            interface: Some("blackhole".into()),
+            ..route("198.51.100.0/24", "static", "eth1")
+        });
+        let (t, _) = build_with(CONFIG, &col);
+        let (path, v) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
+        assert!(matches!(v, Verdict::Drop(_)), "{v:?} {path:?}");
+    }
+
+    #[test]
     fn a_main_default_route_over_wireguard_is_not_an_edge() {
         let mut col = collected();
         col.routes[0] = RouteRow {

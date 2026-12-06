@@ -165,3 +165,9 @@ pub const FILTERS: FilterRules = FilterRules {
     ],
     open_mode: "passive",
 };
+
+/// The words of the column `interface` of a collected route row of a next
+/// hop that discards the packets: the FRR next hop keys `blackhole`,
+/// `reject` and `unreachable`, which the VyOS route extract of
+/// `rsim-collect` writes there.
+pub const NULL_HOPS: &[&str] = &["blackhole", "reject", "unreachable"];
