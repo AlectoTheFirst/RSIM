@@ -491,14 +491,18 @@ fn p2p_hops(
                     }
                 }
                 if addrs.len() > 1 {
-                    out.note(
-                        "ospf-ambiguous-next-hop",
-                        format!("{area}/{far}"),
-                        format!(
-                            "routers {root} and {far} share {} point-to-point links in area {area}, and no stub link pairs {own} with one of them. Each far-end address is a next hop.",
+                    out.gap(
+                        version,
+                        LsaType::Router,
+                        far,
+                        Some(area),
+                        &format!(
+                            "routers {root} and {far} share {} point-to-point links in area {area}, and no stub link pairs {own} with one of them",
                             addrs.len()
                         ),
+                        Reach::Cost(bound),
                     );
+                    return Hops::new();
                 }
             }
             let mut numbered = Vec::new();
@@ -1960,10 +1964,37 @@ mod tests {
         let route = calc.route("198.51.100.2/32".parse().unwrap()).unwrap();
         assert_eq!(route.next_hops.len(), 1);
         assert_eq!(route.next_hops[0].gateway, IpAddr::V4(v4("10.0.0.2")));
+        assert!(route.unknown.is_none());
+    }
+
+    #[test]
+    fn parallel_point_to_point_links_with_no_stub_link_that_pairs_them_make_the_far_router_unknown()
+    {
+        let r1 = "198.51.100.1";
+        let r2 = "198.51.100.2";
+        let area0 = "0.0.0.0";
+        let mut db = Database::new(Version::V2, "default", "1");
+        db.insert(router_lsa(
+            r1,
+            area0,
+            vec![p2p_link(r2, "10.0.0.1", 10), p2p_link(r2, "10.0.0.5", 20)],
+        ));
+        db.insert(router_lsa(
+            r2,
+            area0,
+            vec![
+                p2p_link(r1, "10.0.0.2", 10),
+                p2p_link(r1, "10.0.0.6", 20),
+                stub_link("198.51.100.2", "255.255.255.255", 1),
+            ],
+        ));
+        let calc = compute(&db, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        let p = "198.51.100.2/32".parse().unwrap();
         assert!(
-            calc.notes
-                .iter()
-                .all(|n| n.kind != "ospf-ambiguous-next-hop")
+            calc.route(p).is_none_or(|r| r.unknown.is_some()),
+            "{:#?}",
+            calc.routes
         );
+        assert!(calc.route(p).is_some() || calc.absent_gap(p).is_some());
     }
 }

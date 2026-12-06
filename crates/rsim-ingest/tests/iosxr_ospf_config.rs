@@ -379,6 +379,7 @@ fn a_line_that_is_not_read_goes_to_the_unhandled_lines() {
             ("range 198.51.100.0/24", 27),
             ("nssa default-information-originate", 28),
             ("mpls ldp sync", 30),
+            ("authentication <secret>", 31),
         ]
     );
     assert_eq!(p.unhandled[0].1.file.as_ref(), FILE);
@@ -428,7 +429,7 @@ fn the_states_of_the_ospf_lines() {
                 "hello-interval 1",
             ],
             Irrelevant,
-            Irrelevant,
+            Unhandled,
         ),
         (
             &["router ospf 1", "max-metric router-lsa"],
@@ -830,6 +831,7 @@ fn a_vrf_process_gets_each_unread_interface_line_of_the_default_vrf() {
             ("demand-circuit", 5),
             ("database-filter all out", 6),
             ("distribute-list prefix-list IN-FILTER in", 7),
+            ("hello-interval 5", 15),
         ]
     );
 }

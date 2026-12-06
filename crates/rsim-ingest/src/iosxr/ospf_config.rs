@@ -32,14 +32,8 @@ const IRRELEVANT: &[&str] = &[
     "nsf",
     "timers",
     "bfd",
-    "authentication",
-    "authentication-key",
-    "message-digest-key",
-    "hello-interval",
-    "dead-interval",
     "retransmit-interval",
     "transmit-delay",
-    "mtu-ignore",
 ];
 
 /// The lines of the inherited settings, at the process, area and
