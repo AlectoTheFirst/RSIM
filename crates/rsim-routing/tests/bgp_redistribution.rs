@@ -647,4 +647,11 @@ fn a_vrf_imports_no_local_evpn_route_with_its_own_tunnel_end_and_per_af_default_
         redistribute_offer(&p, &r_ospf_ext, &key("10.8.0.0/24"), &without_tag),
         Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated
     ));
+    // The tag of a static route is not collected.
+    let r_static = redistribute(RedistSource::Static, Some("TAG42"));
+    let static_route = route("r1", "default", "10.9.0.0/24", IgpSource::Static, 0);
+    assert!(matches!(
+        redistribute_offer(&p, &r_static, &key("10.9.0.0/24"), &static_route),
+        Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated
+    ));
 }

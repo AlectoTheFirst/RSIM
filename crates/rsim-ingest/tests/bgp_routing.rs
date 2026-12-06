@@ -433,7 +433,15 @@ fn a_redistribution_that_is_not_lowered_on_n1_makes_each_bgp_route_of_its_compon
             "{d} {p}"
         );
     }
-    assert_eq!(row(&e, "n1", "198.51.100.128/25").0, Category::Seeded);
+    // A gap covers the route of the peer outside the twin too.
+    assert_eq!(
+        row(&e, "n1", "198.51.100.128/25"),
+        (
+            Category::NotComputed,
+            "bgp gap: redistribute eigrp 1 route-map FROM-ISP on n1".to_string(),
+            Vec::<String>::new()
+        )
+    );
 }
 
 fn ip(s: &str) -> IpAddr {

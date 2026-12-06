@@ -1124,6 +1124,14 @@ impl<'n, 'a> Group<'n, 'a> {
     fn seed_offer(&self, i: usize, s: &Seed) -> Offer {
         let p = self.net.procs[i];
         let n = &p.neighbors[&s.neighbor];
+        if n.shutdown {
+            return Offer::None;
+        }
+        match super::session::families_carry(p, n, &s.key) {
+            Ok(true) => {}
+            Ok(false) => return Offer::None,
+            Err(u) => return Offer::Unknown(u),
+        }
         let offer = if s.received {
             receive(p, n, s.path.peer.router_id, &s.key, &s.path)
         } else {
