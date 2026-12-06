@@ -979,6 +979,15 @@ fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
     assert_eq!(on.mtu[&key("port/4")].bytes, 9198);
     assert_eq!(&*on.mtu[&key("port/1")].span.file, "site1/devices#row");
     assert_eq!(jumbo(false).mtu[&key("port/2")].bytes, 1500);
+    let t = on.builder.build().expect("the twin builds");
+    let port = |p: &str| {
+        t.functions().find_map(|f| {
+            let any: &dyn std::any::Any = f.as_ref();
+            let e = any.downcast_ref::<rsim_functions::PortEgress>()?;
+            (e.meta.device.as_str() == "sw1" && e.port.as_str() == p).then_some(e.mtu)
+        })
+    };
+    assert_eq!(port("port/1"), Some(Some(9198)));
     assert!(
         estate().mtu.keys().all(|(d, _)| d != "sw1"),
         "no flag, no MTU"

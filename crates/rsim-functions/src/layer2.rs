@@ -1073,6 +1073,9 @@ pub struct PortEgress {
     /// such a bridge domain keeps its inner tag. In the native bridge domain
     /// the port removes the outer tag only.
     pub stacked: BTreeSet<BridgeDomainId>,
+    /// The layer 3 MTU of the port in bytes. `None` if it is not
+    /// collected.
+    pub mtu: Option<u64>,
 }
 
 impl NetFunction for PortEgress {
@@ -1187,7 +1190,7 @@ impl NetFunction for PortEgress {
                         state,
                     );
                     let spans = p.link.as_ref().map(LinkFacts::spans).unwrap_or_default();
-                    b = b.with_spans(spans).with_mtu(MtuCondition::Link(None));
+                    b = b.with_spans(spans).with_mtu(MtuCondition::Link(self.mtu));
                     if count > 1 {
                         b = b.with_alternative(Alternative {
                             kind: AlternativeKind::Choice,
@@ -1226,7 +1229,7 @@ impl NetFunction for PortEgress {
                                 delivered.clone(),
                                 state,
                             )
-                            .with_mtu(MtuCondition::Link(None)),
+                            .with_mtu(MtuCondition::Link(self.mtu)),
                     );
                 }
                 push_nonempty(
@@ -1815,6 +1818,7 @@ mod tests {
         };
         let f = PortEgress {
             stacked: Default::default(),
+            mtu: None,
             meta: test_meta("sw1/port/1/out"),
             port: PortId::new("port/1"),
             native: None,

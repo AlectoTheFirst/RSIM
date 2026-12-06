@@ -80,7 +80,7 @@ pub struct PathMtu {
 
 impl PathMtu {
     /// The MTU of the steps of a path, in path order. `None` if no step is
-    /// a link.
+    /// a link and no step has a gap.
     pub fn of<'a>(
         steps: impl IntoIterator<Item = (&'a FunctionId, Option<&'a MtuCondition>)>,
     ) -> Option<PathMtu> {
@@ -98,10 +98,7 @@ impl PathMtu {
                     let (overhead, known) = match tunnel {
                         None => (tag_bytes, true),
                         Some((_, Some(b))) => (b + tag_bytes, true),
-                        Some((e, None)) => {
-                            out.missing.insert(MtuGap::Overhead(e.clone()));
-                            (tag_bytes, false)
-                        }
+                        Some((_, None)) => (tag_bytes, false),
                     };
                     if mtu.is_none() {
                         out.missing.insert(MtuGap::Link(f.clone()));
@@ -113,19 +110,27 @@ impl PathMtu {
                     };
                     set.take(mtu.map(|m| m.saturating_sub(overhead)), known);
                 }
-                Some(MtuCondition::Encapsulation(bytes)) => tunnel = Some((f, *bytes)),
+                Some(MtuCondition::Encapsulation(bytes)) => {
+                    if bytes.is_none() {
+                        out.missing.insert(MtuGap::Overhead(f.clone()));
+                    }
+                    tunnel = Some((f, *bytes));
+                }
                 Some(MtuCondition::Decapsulation) => tunnel = None,
                 Some(MtuCondition::TagPush) => tags += 1,
                 Some(MtuCondition::TagPop) => tags = tags.saturating_sub(1),
             }
         }
-        links.then_some(out)
+        (links || !out.missing.is_empty()).then_some(out)
     }
 
-    /// The smallest MTU over all links of the path.
+    /// The smallest MTU over all links of the path. With a gap, it is an
+    /// upper bound.
     pub fn all(&self) -> MtuBound {
-        MtuBound::join(self.outside_tunnel.as_ref(), self.inside_tunnel.as_ref())
-            .unwrap_or_default()
+        let mut m = MtuBound::join(self.outside_tunnel.as_ref(), self.inside_tunnel.as_ref())
+            .unwrap_or_default();
+        m.upper_bound |= !self.missing.is_empty();
+        m
     }
 }
 
@@ -218,6 +223,27 @@ mod tests {
                 bytes: Some(1500),
                 upper_bound: true
             })
+        );
+        assert_eq!(
+            p.missing,
+            [MtuGap::Overhead(id("a/encap"))].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn an_encapsulation_with_no_overhead_and_no_link_inside_is_a_gap() {
+        let p = path(&[
+            ("a/egress", MtuCondition::Link(Some(1500))),
+            ("a/encap", MtuCondition::Encapsulation(None)),
+        ])
+        .unwrap();
+        assert_eq!(p.outside_tunnel, exact(1500));
+        assert_eq!(
+            p.all(),
+            MtuBound {
+                bytes: Some(1500),
+                upper_bound: true
+            }
         );
         assert_eq!(
             p.missing,
