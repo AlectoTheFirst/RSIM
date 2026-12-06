@@ -17,3 +17,7 @@ workspace = true
 [[bench]]
 name = "routing"
 harness = false
+
+[[bench]]
+name = "ospf_area"
+harness = false

@@ -22,7 +22,7 @@ use rsim_core::{Prefix, SourceSpan};
 
 use crate::platform::{Origin, Platform};
 
-pub use spf::{AreaIndex, StoreIndex, compute, mask_len};
+pub use spf::{AreaIndex, StoreIndex, compute, compute_all, mask_len, threads_for};
 
 /// A router ID.
 pub type RouterId = Ipv4Addr;
