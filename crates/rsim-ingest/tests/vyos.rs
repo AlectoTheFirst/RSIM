@@ -1184,6 +1184,38 @@ mod twin {
     }
 
     #[test]
+    fn a_static_route_on_a_disabled_interface_is_not_installed() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &[
+                    "protocols",
+                    "static",
+                    "table",
+                    "100",
+                    "route",
+                    "198.18.0.0/15",
+                ],
+                serde_json::json!({"interface": {"eth2": {}}}),
+            );
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth2", "disable"],
+                serde_json::json!({}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "198.18.1.1", 443));
+        let (path, v) = first(&a);
+        assert!(path.contains(&"r1/route-table-100".to_string()), "{path:?}");
+        // The default route of table 100 through wg0 takes the packet.
+        assert!(
+            path.contains(&"r1/wireguard/wg0".to_string()),
+            "{path:?} {v:?}"
+        );
+    }
+
+    #[test]
     fn the_ipv6_packets_of_an_interface_with_a_route6_policy_are_unknown() {
         let config = super::edited(|v| {
             super::put(

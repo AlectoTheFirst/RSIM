@@ -1736,6 +1736,33 @@ fn a_config_static_route_whose_gateway_does_not_resolve_gives_way_to_a_floating_
 }
 
 #[test]
+fn a_config_static_route_on_a_down_interface_gives_way_to_a_floating_static_route() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let start = text.find("router ospf 1\n").unwrap();
+    let end = text.find("ip nat inside source static").unwrap();
+    let port = text.find("interface Ethernet1/2\n").unwrap();
+    let shut = port + text[port..].find("  no shutdown").unwrap();
+    let text = format!(
+        "{}  shutdown{}",
+        &text[..shut],
+        &text[shut + "  no shutdown".len()..]
+    );
+    let config = format!(
+        "{}{}\nip route 198.51.100.64/26 Ethernet1/2\nip route 198.51.100.64/26 192.0.2.9 200\n",
+        &text[..start],
+        &text[end..]
+    );
+    let t = estate_of(config.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(
+        gateways(&t, "default", "198.51.100.64/26"),
+        [Some(ip("192.0.2.9"))].into_iter().collect()
+    );
+}
+
+#[test]
 fn the_guard_keeps_no_static_route_note_and_an_unknown_static_route_is_not_computed() {
     let text = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
         "ip route 0.0.0.0/0 198.51.100.2\n",

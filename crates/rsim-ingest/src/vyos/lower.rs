@@ -1557,7 +1557,17 @@ impl L<'_> {
                 Route::new(RouteKind::Null, Vec::new(), span.clone()),
             ));
         }
+        let mut down = false;
         for i in &r.interfaces {
+            if self
+                .cfg
+                .interfaces
+                .iter()
+                .any(|x| x.name == *i && x.disabled)
+            {
+                down = true;
+                continue;
+            }
             out.push(Candidate::new(
                 p,
                 distance_of(&format!("interface {i}")),
@@ -1580,7 +1590,7 @@ impl L<'_> {
                 }
             }
         }
-        if out.is_empty() {
+        if out.is_empty() && !down {
             self.note(format!("static route {}: no next hop", r.prefix));
             return vec![unknown(lowest)];
         }

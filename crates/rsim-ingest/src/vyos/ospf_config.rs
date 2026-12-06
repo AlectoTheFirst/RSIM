@@ -666,12 +666,17 @@ impl Reader<'_> {
     }
 }
 
-/// The first IPv6 address of an interface that is not link-local.
-fn global_ipv6(link: &Link) -> Option<(IpAddr, u8)> {
+/// The IPv6 addresses of an interface that are not link-local.
+fn global_ipv6s(link: &Link) -> impl Iterator<Item = (IpAddr, u8)> + '_ {
     link.addresses
         .iter()
         .copied()
-        .find(|(a, _)| matches!(a, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 != 0xfe80))
+        .filter(|(a, _)| matches!(a, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 != 0xfe80))
+}
+
+/// The first IPv6 address of an interface that is not link-local.
+fn global_ipv6(link: &Link) -> Option<(IpAddr, u8)> {
+    global_ipv6s(link).next()
 }
 
 /// The unhandled entries of the address sources of a link whose address
@@ -875,7 +880,15 @@ fn process(
                     .collect();
                 if v4.is_empty() { vec![None] } else { v4 }
             }
-            Version::V3 => vec![global_ipv6(link)],
+            Version::V3 => {
+                if !link.disabled {
+                    for (a, l) in global_ipv6s(link).skip(1) {
+                        r.unhandled
+                            .push((format!("interfaces {name} address {a}/{l}"), line.clone()));
+                    }
+                }
+                vec![global_ipv6(link)]
+            }
         };
         for address in addresses {
             interfaces.push(interface(
@@ -1567,6 +1580,24 @@ mod tests {
         "default-information": {"originate": {}}
       }}
     }"#;
+
+    #[test]
+    fn a_second_global_ipv6_address_of_an_ospfv3_interface_is_unhandled() {
+        let p = one(r#"{
+          "interfaces": {"ethernet": {
+            "eth0": {"address": ["fe80::1/64", "2001:db8:0:1::1/64", "2001:db8:0:9::1/64"]}
+          }},
+          "protocols": {"ospfv3": {
+            "parameters": {"router-id": "192.0.2.1"},
+            "interface": {"eth0": {"area": "0"}}
+          }}
+        }"#);
+        assert_eq!(iface(&p, "eth0").address, ip("2001:db8:0:1::1/64"));
+        assert_eq!(
+            unhandled(&p),
+            ["interfaces eth0 address 2001:db8:0:9::1/64"]
+        );
+    }
 
     #[test]
     fn an_ospfv3_process_is_read() {
