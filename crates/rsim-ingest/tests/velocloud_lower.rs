@@ -194,6 +194,28 @@ fn detail(v: &Verdict) -> &str {
 }
 
 #[test]
+fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
+    let t = twin(&base());
+    let mut routes = 0;
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        let lookup = any
+            .downcast_ref::<rsim_functions::RouteLookup>()
+            .or_else(|| {
+                any.downcast_ref::<rsim_functions::TransportLookup>()
+                    .map(|t| &t.lookup)
+            });
+        if let Some(rl) = lookup {
+            for (vrf, fib) in &rl.tables {
+                assert_eq!(fib.spare_capacity(), 0, "{} {vrf}", rl.meta.id);
+                routes += fib.len();
+            }
+        }
+    }
+    assert!(routes > 0);
+}
+
+#[test]
 fn a_path_to_a_host_behind_the_hub_has_one_candidate_for_each_tunnel_that_is_up() {
     let mut m = base();
     open_firewall(&mut m);

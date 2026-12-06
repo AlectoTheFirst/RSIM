@@ -93,7 +93,8 @@ impl<'a> L<'a> {
         m.provenance = crate::source::or_span(spans, || self.first_line());
         m
     }
-    pub(crate) fn add(&mut self, f: impl NetFunction + 'static) {
+    pub(crate) fn add(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.out.functions.push(Arc::new(f));
     }
     pub(crate) fn note(&mut self, s: String) {

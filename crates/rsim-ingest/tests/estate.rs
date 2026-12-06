@@ -277,6 +277,22 @@ fn two_builds_give_the_same_answers() {
 }
 
 #[test]
+fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
+    let t = twin();
+    let mut routes = 0;
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>() {
+            for (vrf, fib) in &rl.tables {
+                assert_eq!(fib.spare_capacity(), 0, "{} {vrf}", rl.meta.id);
+                routes += fib.len();
+            }
+        }
+    }
+    assert!(routes > 0);
+}
+
+#[test]
 fn two_clients_of_one_ssid_reach_each_other_unless_the_ssid_isolates_them() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.71", 443);

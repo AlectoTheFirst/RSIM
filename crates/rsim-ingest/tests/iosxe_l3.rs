@@ -330,6 +330,22 @@ fn only_reply(a: &Answer) -> (VerdictKind, Vec<String>) {
 }
 
 #[test]
+fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
+    let t = twin();
+    let mut routes = 0;
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>() {
+            for (vrf, fib) in &rl.tables {
+                assert_eq!(fib.spare_capacity(), 0, "{} {vrf}", rl.meta.id);
+                routes += fib.len();
+            }
+        }
+    }
+    assert!(routes > 0);
+}
+
+#[test]
 fn the_route_table_gives_the_global_table_and_each_vrf() {
     let doc = iosxe::read_text(CONFIG);
     let cfg = iosxe::read(
