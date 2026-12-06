@@ -17,7 +17,7 @@ The Proxmox VE module is in `pve/`. A cluster is one store device, and each node
 
 `estate::inputs` reads a `pve` device as `Input::Pve`. `estate::assemble` reads each cluster and adds the summaries of its nodes before the join, lowers it after the UniFi sites with the links of the join, the segments and the BGP host routes (`pve_host_routes`: a selected BGP route of length 32 or 128 of a VyOS router or an NX-OS switch whose next hops are all guest addresses, grouped by device, VRF and prefix), and adds the node devices with the vendor `pve`, the MTU of each node interface with `mtu` and of each guest port with `mtu` (1 is the MTU of the bridge), and the functions. `facts::device` gives each node the OS version of `version`, with the platform and the serial `not_read`. The tests use the synthetic sections in `crates/rsim-ingest/tests/fixtures/pve/`, and `tests/pve_estate.rs` joins a node with `site1` and `r1` of `tests/estate.rs`, with port 4 of `sw1` in each network of the site.
 
-Each function of a Proxmox VE node has a source span. `mac` and `flood` have the spans of the bridges of the node. A function whose items give no span has the span of the node entry, else of the first interface of the node.
+Each function of a Proxmox VE node has a source span. `mac` and `flood` have the spans of the bridges of the node. A function whose items give no span has the span of the node entry, else of the first interface of the node, else of the PVE version.
 
 ## Commands
 

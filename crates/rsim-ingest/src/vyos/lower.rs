@@ -188,9 +188,10 @@ impl L<'_> {
         })
     }
 
-    /// The span of line 1 of the config.
+    /// The span of line 1 of the config, in the base config for a candidate
+    /// config.
     fn first_line(&self) -> SourceSpan {
-        self.file.span(1, 1)
+        self.file.first_line()
     }
     /// The meta of the function `f` with the spans `spans`, else with
     /// line 1 of the config when `spans` is empty.

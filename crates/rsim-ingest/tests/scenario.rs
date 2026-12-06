@@ -108,7 +108,9 @@ fn scenario(mismatch: bool, down: &[&str]) -> Estate {
 }
 
 fn twin(e: Estate) -> Twin {
-    e.builder.build().expect("the twin builds")
+    let t = e.builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
+    t
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -594,15 +596,9 @@ fn a_replaced_config_moves_the_path_and_changes_the_spans_of_its_changed_stanzas
     // spans have the lines of the base config.
     let was = run(&base, "203.0.113.138");
     let now = run(&t, "203.0.113.138");
-    for f in ["r1/in/Ethernet1/3", "r1/out/Ethernet1/2"] {
+    for f in ["r1/in/Ethernet1/3", "r1/out/Ethernet1/2", "r1/route"] {
         assert_eq!(step(&now, f), step(&was, f));
     }
-    // The route lookup has the span of line 1 of the config, which is the
-    // added banner line of the layer.
-    assert_eq!(
-        step(&now, "r1/route"),
-        step(&was, "r1/route").replace("[r1/config:1-1", &format!("[{layer}:1-1"))
-    );
     assert!(step(&now, "r1/in/Ethernet1/3").ends_with("[r1/config:17-22]"));
     // The stanza of Ethernet1/1 has the lines of the candidate config.
     let link = run(&t, "198.51.100.2");
