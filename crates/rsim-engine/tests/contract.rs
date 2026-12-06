@@ -1194,3 +1194,70 @@ fn a_path_query_whose_parts_drop_with_different_reasons_is_a_drop() {
         Summary::SameKind(rsim_core::VerdictKind::Drop)
     );
 }
+
+#[test]
+fn an_untracked_flow_is_unknown_at_a_nat_rule_that_can_match_it() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let snat = rsim_functions::SourceNat::new(
+        Meta::new("r1/snat", "r1", &profile),
+        rsim_core::ObjectId::new("r1:snat"),
+        vec![(
+            None,
+            Rule::new(
+                "lan",
+                RulePredicate::exact(m_src_dst(&["10.0.0.0/24"], &[])),
+                rsim_functions::NatAction::Translate {
+                    addr: ip("198.51.100.1"),
+                    port: rsim_functions::PortTranslation::Allocate,
+                },
+            ),
+        )],
+        fid("r1/next"),
+    );
+    let lan = single(
+        &arena,
+        udp("10.0.0.1", 51820, "203.0.113.9", 51820).untagged(),
+    );
+    let other = single(
+        &arena,
+        udp("10.0.1.1", 51820, "203.0.113.9", 51820).untagged(),
+    );
+    let ctx = |p: &PacketSet| Context {
+        egress_interface: Attr::Known(InterfaceId::new("eth0")),
+        session: Attr::Known(rsim_core::SessionMatch::Untracked { entry: p.clone() }),
+        ..Context::default()
+    };
+    let out = snat.apply(&lan, &ctx(&lan), &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].outcome, Outcome::Unknown);
+    let out = snat.apply(&other, &ctx(&other), &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].outcome, Outcome::Forward(fid("r1/next")));
+}
+
+#[test]
+fn the_session_commit_keeps_an_untracked_flow() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let p = single(
+        &arena,
+        udp("198.51.100.1", 51820, "203.0.113.9", 51820).untagged(),
+    );
+    let commit = rsim_functions::SessionCommit {
+        meta: Meta::new("r1/commit", "r1", &profile),
+        next: fid("r1/next"),
+        keep_untranslated: true,
+    };
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        session: Attr::Known(rsim_core::SessionMatch::Untracked { entry: p.clone() }),
+        ..Context::default()
+    };
+    let out = commit.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        out[0].ctx.session,
+        Attr::Known(rsim_core::SessionMatch::Untracked { .. })
+    ));
+}
