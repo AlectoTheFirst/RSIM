@@ -83,8 +83,22 @@ pub fn twin_device(account: &str, d: &EdgeDevice) -> String {
 /// Network Edge device with bindings to 2 devices, and 2 Network Edge
 /// devices bound to one device, are not bound.
 pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
+    let (out, _, notes) = bindings(account);
+    (out, notes)
+}
+
+/// The bound Network Edge devices as [`bound`] gives them, the reason of
+/// each Network Edge device whose bindings are refused, by its uuid, and the
+/// notes.
+pub fn bindings(
+    account: &Account,
+) -> (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Vec<String>,
+) {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
-    let mut refused: BTreeSet<String> = BTreeSet::new();
+    let mut refused: BTreeMap<String, String> = BTreeMap::new();
     let mut notes = Vec::new();
     for b in &account.edge_bindings {
         let key = b.edge_device.as_str();
@@ -115,11 +129,12 @@ pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
             }
             [d] => match out.get(&d.uuid) {
                 Some(other) if *other != b.device => {
-                    notes.push(format!(
+                    let r = format!(
                         "the Network Edge device {} has 2 bindings, to {other} and to {}",
                         d.name, b.device
-                    ));
-                    refused.insert(d.uuid.clone());
+                    );
+                    notes.push(r.clone());
+                    refused.entry(d.uuid.clone()).or_insert(r);
                 }
                 _ => {
                     out.insert(d.uuid.clone(), b.device.clone());
@@ -142,15 +157,18 @@ pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
                 .filter_map(|u| account.edge_devices.iter().find(|d| d.uuid == *u))
                 .map(|d| d.name.as_str())
                 .collect();
-            notes.push(format!(
+            let r = format!(
                 "the Network Edge devices {} are bound to one device {device}",
                 names.join(", ")
-            ));
-            refused.extend(list.iter().map(|u| u.to_string()));
+            );
+            notes.push(r.clone());
+            for u in list {
+                refused.entry(u.to_string()).or_insert_with(|| r.clone());
+            }
         }
     }
-    out.retain(|uuid, _| !refused.contains(uuid));
-    (out, notes)
+    out.retain(|uuid, _| !refused.contains_key(uuid));
+    (out, refused, notes)
 }
 
 /// The account ports of the members of the device link groups that the
@@ -631,11 +649,13 @@ fn member_not_up(
 }
 
 /// The functions of the twin device of each Network Edge device that no
-/// binding names: a sink for each interface.
+/// binding names: a sink for each interface, with the reason of `refused`
+/// for a device whose bindings are refused.
 pub fn unbound_devices(
     account: &Account,
     profile: &VendorProfile,
     bound: &BTreeMap<String, String>,
+    refused: &BTreeMap<String, String>,
     scenario: Option<Scenario<'_>>,
 ) -> Vec<Arc<dyn NetFunction>> {
     let sc_spans = scenario.map_or(&[][..], |s| s.spans);
@@ -674,11 +694,14 @@ pub fn unbound_devices(
                     sc_spans,
                 ));
             } else {
+                let reason = refused.get(&d.uuid).cloned().unwrap_or_else(|| {
+                    format!("the Network Edge device {} is not collected", d.name)
+                });
                 out.push(sink(
                     &twin,
                     profile,
                     &format!("{}/in", i.name),
-                    &format!("the Network Edge device {} is not collected", d.name),
+                    &reason,
                     &d.span,
                 ));
             }

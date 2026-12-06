@@ -821,3 +821,45 @@ fn a_network_edge_device_whose_items_differ_is_unknown() {
         ))
     );
 }
+
+#[test]
+fn a_network_edge_interface_of_a_later_item_of_a_circuit_is_claimed() {
+    let circuits = json!([
+        circuit("c-x", vd(FW, json!({"id": 1})), colo(830)),
+        circuit("c-x", vd(FW, json!({"id": 3})), colo(830)),
+        circuit("c-y", vd(FW, json!({"id": 3})), colo(831)),
+    ]);
+    let a = account_of(edge_devices(), json!([]), circuits);
+    let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(
+        verdict(&l, "c-x"),
+        Verdict::Unknown("the 2 items of the circuit c-x differ".to_string())
+    );
+    assert_eq!(
+        verdict(&l, "c-y"),
+        Verdict::Unknown(
+            "the Network Edge interface lab-fw eth2 is in more than one circuit or device link group"
+                .to_string()
+        )
+    );
+    assert!(l.edge_ports.contains_key(&format!("ne-{FW}/3")));
+    assert!(ids(&l).contains(&format!("{ACCT}/ne-{FW}/3/in")));
+}
+
+#[test]
+fn a_network_edge_device_whose_bindings_are_refused_has_the_reason_at_its_ports() {
+    let a = account(json!([
+        {"edge_device": FW, "device": "fw-a"},
+        {"edge_device": "lab-fw", "device": "fw-b"},
+    ]));
+    let l = equinix::lower(&a, &equinix::profile(), &BTreeMap::new());
+    let out = apply_lowered(
+        &l,
+        &format!("{ACCT}-ne-{FW}/eth0/in"),
+        &frame_of(FW_MAC),
+        &Context::default(),
+    );
+    assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    let r = "the Network Edge device lab-fw has 2 bindings, to fw-a and to fw-b";
+    assert!(out[0].reason.detail.contains(r), "{}", out[0].reason.detail);
+}
