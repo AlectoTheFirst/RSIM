@@ -17,6 +17,7 @@
 //! on the order of receipt, each path that is the best path in some order
 //! is a tied path of the selection.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
@@ -1025,6 +1026,8 @@ pub(crate) struct Group<'n, 'a> {
     /// The leaks into the process of each variable, with the variable of
     /// the source.
     pub inleaks: Vec<Vec<(usize, usize)>>,
+    /// True after the collected selection decides a tie of a variable.
+    pub observed_used: Cell<bool>,
 }
 
 impl<'n, 'a> Group<'n, 'a> {
@@ -1048,6 +1051,7 @@ impl<'n, 'a> Group<'n, 'a> {
             redistributed: vec![Vec::new(); vars.len()],
             seeds: vec![Vec::new(); vars.len()],
             inleaks: vec![Vec::new(); vars.len()],
+            observed_used: Cell::new(false),
             vars,
             index,
         };
@@ -1451,11 +1455,13 @@ impl<'n, 'a> Group<'n, 'a> {
     }
 
     /// The tied path of `tied` that the collected selection of `v` marks,
-    /// when it marks exactly 1 tied path, else the tie.
+    /// when it marks exactly 1 tied path, else the tie. A marked tied path
+    /// sets `observed_used`.
     pub fn observe(&self, v: usize, tied: Vec<(Source, Selection)>) -> Choice {
         if let Some(o) = self.net.observed.get(&self.vars[v]) {
             let mut hit = tied.iter().filter(|(_, s)| o.marks(&s.best));
             if let (Some((src, sel)), None) = (hit.next(), hit.next()) {
+                self.observed_used.set(true);
                 return Choice::Best(*src, Box::new(sel.clone()));
             }
         }
@@ -1463,12 +1469,17 @@ impl<'n, 'a> Group<'n, 'a> {
     }
 
     /// True if the collected selection of `v` marks exactly 1 of the paths
-    /// `a` and `b`.
+    /// `a` and `b`. A true result sets `observed_used`.
     pub fn observed_between(&self, v: usize, a: &BgpPath, b: &BgpPath) -> bool {
-        self.net
+        let between = self
+            .net
             .observed
             .get(&self.vars[v])
-            .is_some_and(|o| o.marks(a) != o.marks(b))
+            .is_some_and(|o| o.marks(a) != o.marks(b));
+        if between {
+            self.observed_used.set(true);
+        }
+        between
     }
 
     /// The selection of `v` from `cands` with no use of the collected

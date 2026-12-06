@@ -444,7 +444,7 @@ pub struct RouteEdit {
 /// What one BGP calculation reads, with its result.
 #[derive(Clone, Debug)]
 pub struct Read {
-    /// The input with no collected selection.
+    /// The input with the collected selection.
     pub input: BgpInput,
     pub igp: Arc<BTreeMap<(String, String), IgpTable>>,
     /// The collected selection and the result of the calculation. `None`
@@ -1900,10 +1900,11 @@ pub fn build(
         igp_routes,
         observed,
     };
-    // A calculation of a scenario takes the collected selection for the
-    // full input when it reads what the base calculation at the same
-    // position reads; otherwise unchanged prefix groups reuse the base
-    // result through `compute_on`.
+    // A calculation of a scenario takes the collected selection when it
+    // reads what the base calculation at the same position reads. Else it
+    // has no collected selection, and `compute_on` takes the base result of
+    // each unchanged prefix group that the collected selection does not
+    // decide in the base.
     let base_read = scenario.and_then(|sc| {
         let b = sc.base?;
         b.reads.get(sc.call).or_else(|| b.reads.last())
