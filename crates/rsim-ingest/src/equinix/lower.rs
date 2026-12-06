@@ -106,14 +106,12 @@ enum At<'a> {
 }
 
 /// The TPID of a port: `tagProtocolId` in hex, else
-/// [`super::profile::DOT1Q_TPID`] for a port other than a QinQ port.
+/// [`super::profile::QINQ_DEFAULT_TPID`] for a QinQ port and
+/// [`super::profile::DOT1Q_TPID`] for another port.
 fn port_tpid(p: &Port) -> Result<u16, String> {
     let qinq = p.encapsulation.as_deref() == Some("QINQ");
     match &p.tpid {
-        None if qinq => Err(format!(
-            "the QINQ Fabric port {} has no tagProtocolId",
-            p.name
-        )),
+        None if qinq => Ok(super::profile::QINQ_DEFAULT_TPID),
         None => Ok(super::profile::DOT1Q_TPID),
         Some(t) => {
             let hex = t.trim();
