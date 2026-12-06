@@ -1836,3 +1836,20 @@ fn a_port_whose_collected_vlans_differ_from_the_config_is_unknown() {
         ]
     );
 }
+
+#[test]
+fn a_secondary_address_with_a_dotted_mask_is_secondary() {
+    let text: &[u8] = b"interface Vlan99\n  ip address 192.0.2.1 255.255.255.0\n  ip address 198.51.100.1 255.255.255.0 secondary\n";
+    let doc = nxos::read_text(text);
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let i = cfg.interfaces.iter().find(|i| i.name == "Vlan99").unwrap();
+    let flags: Vec<(&str, bool)> = i
+        .addresses
+        .iter()
+        .map(|a| (a.prefix.as_str(), a.secondary))
+        .collect();
+    assert_eq!(flags, [("192.0.2.1/24", false), ("198.51.100.1/24", true)]);
+}

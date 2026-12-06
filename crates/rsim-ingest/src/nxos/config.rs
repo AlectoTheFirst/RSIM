@@ -807,7 +807,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             ["ip", "address", a, rest @ ..] => {
-                let secondary = rest.first() == Some(&"secondary");
+                let secondary = rest.contains(&"secondary");
                 let prefix = if a.contains('/') {
                     Some((*a).to_string())
                 } else {
