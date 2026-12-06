@@ -1108,7 +1108,7 @@ impl L<'_> {
             }
             None => RuleAction::Permit,
         };
-        let spans = bound.map(|(_, l)| vec![self.span(*l)]).unwrap_or_default();
+        let spans = vec![bound.map_or_else(|| self.span(i.lines), |(_, l)| self.span(*l))];
         let fname = format!("acl-{dir}/{}", i.name);
         let meta = self.meta(&fname, spans);
         let acl = bound.map_or_else(
