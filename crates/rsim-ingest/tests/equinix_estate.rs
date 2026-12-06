@@ -126,7 +126,7 @@ fn sections(host: &str, vlan: u16) -> BTreeMap<String, (Vec<u8>, String)> {
 
 fn account() -> BTreeMap<String, (Vec<u8>, String)> {
     let port = |uuid: &str| {
-        json!({"uuid": uuid, "name": format!("lab-{uuid}"), "state": "ACTIVE",
+        json!({"uuid": uuid, "name": format!("lab-{uuid}"), "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
                "encapsulation": {"type": "DOT1Q"}})
     };
     let colo = |p: &str, tag: u16| {
@@ -137,7 +137,7 @@ fn account() -> BTreeMap<String, (Vec<u8>, String)> {
         ("ports", json!([port("p1"), port("p2")])),
         (
             "connections",
-            json!([{"uuid": "c1", "type": "EVPL_VC", "state": "ACTIVE",
+            json!([{"uuid": "c1", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
                     "aSide": colo("p1", 100), "zSide": colo("p2", 200)}]),
         ),
         (
@@ -281,7 +281,7 @@ fn edge_account() -> BTreeMap<String, (Vec<u8>, String)> {
     [
         (
             "ports",
-            json!([{"uuid": "p1", "name": "lab-p1", "state": "ACTIVE",
+            json!([{"uuid": "p1", "name": "lab-p1", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
                     "encapsulation": {"type": "DOT1Q"}}]),
         ),
         ("connections", json!([])),
@@ -294,7 +294,7 @@ fn edge_account() -> BTreeMap<String, (Vec<u8>, String)> {
         ("edge_links", json!([])),
         (
             "edge_connections",
-            json!([{"uuid": "c-ne", "type": "EVPL_VC", "state": "ACTIVE",
+            json!([{"uuid": "c-ne", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
                     "aSide": {"accessPoint": {"type": "COLO", "port": {"uuid": "p1"},
                               "linkProtocol": {"type": "DOT1Q", "vlanTag": 100}}},
                     "zSide": {"accessPoint": {"type": "VD", "interface": {"id": 1},

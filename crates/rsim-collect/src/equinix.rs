@@ -67,6 +67,7 @@ const PORTS_KEEP: &[&str] = &[
     "*/lag/enabled",
     "*/lag/name",
     "*/physicalPorts/*/tether/crossConnectId",
+    "*/operation/operationalStatus",
 ];
 
 const CONNECTIONS_KEEP: &[&str] = &[
@@ -75,6 +76,7 @@ const CONNECTIONS_KEEP: &[&str] = &[
     "*/type",
     "*/state",
     "*/bandwidth",
+    "*/operation/operationalStatus",
     "*/aSide/accessPoint/type",
     "*/aSide/accessPoint/port/uuid",
     "*/aSide/accessPoint/interface/uuid",
