@@ -35,9 +35,11 @@ pub fn profile() -> VendorProfile {
     }
 }
 
-/// The link protocols of an end that the lowering reads on a Fabric port of
-/// each encapsulation. No source names the permitted pairs, so an end with
-/// another pair is `Unknown`.
+/// The link protocol of a connection end for the encapsulation of its Fabric
+/// port: "Equinix Fabric API v4", Ports and Connections, where the
+/// `linkProtocol.type` of a connection end matches the `encapsulation.type`
+/// of its port, and an `UNTAGGED` port also takes `NULL`. An end with another
+/// pair is `Unknown`.
 pub const LINK_PROTOCOLS: &[(&str, &[&str])] = &[
     ("DOT1Q", &["DOT1Q"]),
     ("QINQ", &["QINQ"]),
@@ -45,10 +47,14 @@ pub const LINK_PROTOCOLS: &[(&str, &[&str])] = &[
 ];
 
 /// The TPID of a `DOT1Q` port with no `tagProtocolId`: 0x8100, the TPID of
-/// 802.1Q in the Equinix Community answer on the TPIDs of Fabric ports. A
-/// `QINQ` port with no `tagProtocolId` has no source for its TPID and is not
-/// lowered.
+/// 802.1Q in the Equinix Community answer on the TPIDs of Fabric ports.
 pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The outer TPID of a `QINQ` port with no `tagProtocolId`: 0x8100.
+/// "Equinix Fabric", Port Encapsulation, gives 0x8100 and 0x88a8 as the
+/// TPIDs of a Q-in-Q port with 0x8100 as the default. The inner tag has the
+/// TPID 0x8100.
+pub const QINQ_DEFAULT_TPID: u16 = 0x8100;
 
 /// The status of a Network Edge device that forwards. A device with another
 /// status or with no status is `Unknown`. HST
