@@ -2467,10 +2467,16 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
 /// Ethernet1/22 with the lines `mapping` and the access port Ethernet1/23
 /// of VLAN 310, and a MAC on each of these ports, with the unread lines.
 fn qinq_twin(mapping: &str) -> (Twin, Vec<String>) {
+    qinq_twin_with(mapping, "")
+}
+
+/// The twin of [`qinq_twin`] with the lines `vlan300` in the stanza of
+/// VLAN 300.
+fn qinq_twin_with(mapping: &str, vlan300: &str) -> (Twin, Vec<String>) {
     let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
         "interface mgmt0\n",
         &format!(
-            "vlan 300\n\nvlan 310\n\n\
+            "vlan 300\n{vlan300}\nvlan 310\n\n\
              interface Ethernet1/20\n  switchport\n  switchport mode dot1q-tunnel\n  switchport access vlan 300\n  l2protocol tunnel stp\n  no shutdown\n\n\
              interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 300\n  no shutdown\n\n\
              interface Ethernet1/22\n  switchport\n  switchport mode trunk\n{mapping}  switchport trunk allowed vlan 310\n  no shutdown\n\n\
@@ -2719,4 +2725,16 @@ fn a_selective_qinq_mapping_stays_an_unhandled_line_of_its_port() {
         why.contains("options not lowered: switchport vlan mapping 20-30 dot1q-tunnel 310"),
         "{why}"
     );
+}
+
+#[test]
+fn a_frame_with_2_tags_of_a_tunnel_vlan_with_a_vni_is_unknown_at_the_mac_lookup() {
+    let (t, _) = qinq_twin_with("", "  vn-segment 10300\n");
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, "00:00:5e:00:53:32", Some(20), None),
+    );
+    assert_eq!(end, "leaf1/mac");
+    assert_eq!(why, "2 VLAN tags, device behaviour not known");
 }

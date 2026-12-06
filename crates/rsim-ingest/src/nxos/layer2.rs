@@ -597,20 +597,24 @@ impl L<'_> {
         };
 
         // The summary: the ports, the next hops, the ARP rows of the SVIs and
-        // the facts of each VLAN with an SVI.
+        // the facts of each VLAN with an SVI. The link join reads the tag of a
+        // frame on a link as its VLAN, so a tunnel port and a port with a VLAN
+        // mapping are not lowered for it.
         for (name, plan) in &plans {
             let v = match plan {
                 Plan::Exact {
                     native,
                     tagged,
                     edge,
+                    tunnel,
+                    mapped,
                     ..
-                } => Some(PortVlans {
+                } if !*tunnel && mapped.is_empty() => Some(PortVlans {
                     native: *native,
                     tagged: tagged.clone(),
                     edge: *edge,
                 }),
-                Plan::Unknown(..) => None,
+                _ => None,
             };
             sum.ports.insert(name.clone(), v);
         }
@@ -690,8 +694,13 @@ impl L<'_> {
             );
         }
 
-        let stacked_bds: BTreeSet<BridgeDomainId> =
-            tunnel_vlans.iter().map(|v| self.bd(*v)).collect();
+        // A VLAN with a VNI is not stacked: the VXLAN encapsulation keeps
+        // each tag of a frame.
+        let stacked_bds: BTreeSet<BridgeDomainId> = tunnel_vlans
+            .iter()
+            .filter(|v| !cfg.segments.contains_key(v))
+            .map(|v| self.bd(*v))
+            .collect();
         let mut tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
