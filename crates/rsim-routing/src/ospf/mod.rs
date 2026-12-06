@@ -448,7 +448,9 @@ pub struct OspfProfile {
     /// False: RFC 2328 section 16.4.1, where an intra-area path to the ASBR
     /// through an area other than the backbone ranks first.
     pub rfc1583_compatible: bool,
-    /// The default `auto-cost reference-bandwidth`.
+    /// The default `auto-cost reference-bandwidth`. FRR: 100000, from
+    /// `OSPF_DEFAULT_REF_BANDWIDTH` in `lib/libospf.h`, which
+    /// `ospf_vty.c` stores in Mbit/s.
     pub reference_bandwidth_mbps: u32,
     /// True if the interface cost rounds the quotient, false if it
     /// truncates it.
@@ -461,6 +463,11 @@ pub struct OspfProfile {
     /// OSPF Forwarding Address Behaviour on IOS and IOS-XR" (document
     /// 213533).
     pub resolves_forwarding_address: bool,
+    /// The bandwidth of an interface whose kernel speed is not known. FRR:
+    /// 10000 Mbit/s, from `OSPF_DEFAULT_BANDWIDTH` in `lib/libospf.h` and
+    /// `ospf_if_get_output_cost` in `ospfd/ospf_interface.c`. `None`: the
+    /// cost of the interface is not known.
+    pub unknown_speed_kbps: Option<u64>,
 }
 
 /// The rule that sets the forwarding address of an AS-external LSA to the
@@ -490,7 +497,7 @@ impl OspfProfile {
                 Platform::Iosxr => (false, 100, false, ForwardingRule::BroadcastNotPassive),
                 Platform::Nxos => (false, 40_000, false, ForwardingRule::NotKnown),
                 Platform::FrrTraditional | Platform::FrrDatacenter => {
-                    (false, 100, true, ForwardingRule::AnyInterface)
+                    (false, 100_000, true, ForwardingRule::AnyInterface)
                 }
             };
         OspfProfile {
@@ -500,6 +507,10 @@ impl OspfProfile {
             cost_rounds,
             forwarding_address,
             resolves_forwarding_address: platform != Platform::Iosxr,
+            unknown_speed_kbps: match platform {
+                Platform::FrrTraditional | Platform::FrrDatacenter => Some(10_000_000),
+                _ => None,
+            },
         }
     }
 

@@ -166,6 +166,7 @@ fn ospf_if(n: &str, addr: Ipv4Addr, len: u8, network: NetworkType, cost: u32) ->
         cost: Some(cost),
         bandwidth_kbps: None,
         network,
+        loopback: network == NetworkType::Loopback,
         passive: false,
         priority: 1,
         up: true,

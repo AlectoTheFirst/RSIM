@@ -697,6 +697,7 @@ fn interface(
 ) -> OspfInterface {
     OspfInterface {
         name: link.name.clone(),
+        loopback: link.network == NetworkType::Loopback,
         area,
         address,
         secondaries: Vec::new(),

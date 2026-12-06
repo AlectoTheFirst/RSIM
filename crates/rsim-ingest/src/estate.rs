@@ -2376,6 +2376,7 @@ fn assemble_pass(
                         &ifaces,
                         &statics,
                         collected_defaults(&col),
+                        vyos_bandwidths(&col),
                     ),
                 );
                 let (coverage, unread) = covered.of(
@@ -2464,6 +2465,7 @@ fn assemble_pass(
                         })),
                         &cisco_statics(&cfg.static_routes),
                         collected_defaults(&col),
+                        known(nxos::interface_bandwidths(&sections)),
                     ),
                 );
                 let bgp_dev = nxos::bgp_config::read(
@@ -2552,6 +2554,7 @@ fn assemble_pass(
                         })),
                         &cisco_statics(&cfg.static_routes),
                         iosxr::rib_defaults(&sections),
+                        known(iosxr::interface_bandwidths(&sections)),
                     ),
                 );
                 let bgp_dev = iosxr::bgp_config::read(
@@ -2641,6 +2644,7 @@ fn assemble_pass(
                         })),
                         &cisco_statics(&cfg.static_routes),
                         iosxe::rib_defaults(&sections),
+                        known(iosxe::interface_bandwidths(&sections)),
                     ),
                 );
                 let (coverage, unread) = covered.of(
@@ -5007,6 +5011,25 @@ fn cisco_statics(routes: &[nxos::config::StaticRoute]) -> Vec<(String, Prefix, O
 
 /// The `(vrf, version)` pairs whose collected route table has a selected
 /// default route that is not from OSPF.
+/// The bandwidth in kbit/s of each VyOS interface of the collected link
+/// speeds, `None` for a speed that is not known.
+fn vyos_bandwidths(col: &Collected) -> BTreeMap<String, Option<u64>> {
+    col.speeds
+        .iter()
+        .map(|r| {
+            (
+                r.interface.clone(),
+                r.mbps.filter(|m| *m > 0).and_then(|m| m.checked_mul(1000)),
+            )
+        })
+        .collect()
+}
+
+/// The bandwidths of a Cisco section as known values.
+fn known(b: BTreeMap<String, u64>) -> BTreeMap<String, Option<u64>> {
+    b.into_iter().map(|(k, v)| (k, Some(v))).collect()
+}
+
 fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
     col.routes
         .iter()
@@ -5187,6 +5210,32 @@ mod layer_tests {
         assert_eq!(
             down(&e, "pve/node/n1:eth0"),
             set(&[("nx1", &["Ethernet1/1"]), ("pve/node/n1", &["eth0"])])
+        );
+    }
+
+    #[test]
+    fn a_vyos_interface_with_a_speed_that_is_not_known_has_no_bandwidth_value() {
+        let row = |interface: &str, mbps| crate::collected::SpeedRow {
+            interface: interface.to_string(),
+            mbps,
+            duplex: None,
+            span: SourceSpan::line("r1/link_speeds", 1),
+        };
+        let col = Collected {
+            speeds: vec![
+                row("eth0", Some(1000)),
+                row("eth1", None),
+                row("dum0", Some(0)),
+            ],
+            ..Collected::default()
+        };
+        assert_eq!(
+            vyos_bandwidths(&col).into_iter().collect::<Vec<_>>(),
+            vec![
+                ("dum0".to_string(), None),
+                ("eth0".to_string(), Some(1_000_000)),
+                ("eth1".to_string(), None),
+            ]
         );
     }
 
