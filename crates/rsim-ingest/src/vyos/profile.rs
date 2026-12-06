@@ -39,6 +39,11 @@ pub const DEVICE_GATE: &[&str] = &[
 /// (`data/templates/firewall/nftables-nat.j2`).
 pub const PBR_BEFORE_DNAT: bool = true;
 
+/// The DSCP of the outer header of a WireGuard packet. The Linux driver sets
+/// the outer TOS with `ip_tunnel_ecn_encap(0, ...)` in
+/// `drivers/net/wireguard/send.c`: DSCP 0 and the ECN of the inner packet.
+pub const WIREGUARD_OUTER_DSCP: u8 = 0;
+
 /// The UDP ports of the packets that a gate path of a relay changes, by
 /// path. The DHCP relay takes the DHCP ports of RFC 2131 section 4.1, and
 /// the DHCPv6 relay the ports of RFC 8415 section 7.2. The broadcast relay

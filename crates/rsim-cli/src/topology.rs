@@ -825,6 +825,7 @@ mod tests {
             InterfaceId::new("wg0"),
             peers,
             WireguardSettings {
+                dscp: rsim_core::FieldValue::Known(0),
                 listen_port: Some(51820),
                 unknown: None,
                 src_zone: Attr::Unset,

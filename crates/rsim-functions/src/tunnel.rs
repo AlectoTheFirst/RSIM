@@ -549,11 +549,14 @@ pub struct WireguardEncap {
     pub underlay: VrfId,
     /// The route lookup of the underlay.
     pub next: FunctionId,
+    /// The DSCP of the outer header, from the vendor profile.
+    pub dscp: FieldValue<u8>,
 }
 
 /// The settings of a WireGuard encapsulation other than its peers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireguardSettings {
+    pub dscp: FieldValue<u8>,
     pub listen_port: Option<u16>,
     pub unknown: Option<String>,
     pub src_zone: Attr<ZoneId>,
@@ -591,6 +594,7 @@ impl WireguardEncap {
             src_zone: s.src_zone,
             underlay: s.underlay,
             next: s.next,
+            dscp: s.dscp,
         }
     }
 
@@ -603,9 +607,9 @@ impl WireguardEncap {
         h.src_port = self
             .listen_port
             .map_or(FieldValue::Unknown, FieldValue::Known);
-        // The outer header has DSCP 0. The device copies the ECN of each
-        // inner packet, so the ECN of the outer header is unknown here.
-        h.dscp = FieldValue::Known(0);
+        // The device copies the ECN of each inner packet, so the ECN of the
+        // outer header is unknown here.
+        h.dscp = self.dscp;
         h.ecn = FieldValue::Unknown;
         h.fragment = FieldValue::Known(Fragment::Unfragmented);
         h.src_mac = FieldValue::Unknown;

@@ -1205,6 +1205,7 @@ impl L<'_> {
             InterfaceId::new(&i.name),
             peers,
             WireguardSettings {
+                dscp: FieldValue::Known(super::profile::WIREGUARD_OUTER_DSCP),
                 listen_port: i.port.as_deref().and_then(|x| x.parse().ok()),
                 unknown,
                 src_zone,
