@@ -205,6 +205,11 @@ impl NetFunction for RouteLookup {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
+    fn shrink_to_fit(&mut self) {
+        for t in self.tables.values_mut() {
+            t.shrink_to_fit();
+        }
+    }
     meta_methods!(FunctionKind::RouteLookup);
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {

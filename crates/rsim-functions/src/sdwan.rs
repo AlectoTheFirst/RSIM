@@ -685,6 +685,9 @@ impl NetFunction for TransportLookup {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
+    fn shrink_to_fit(&mut self) {
+        self.lookup.shrink_to_fit();
+    }
     fn id(&self) -> &FunctionId {
         self.lookup.id()
     }

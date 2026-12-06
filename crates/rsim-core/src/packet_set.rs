@@ -995,16 +995,17 @@ impl PacketSet {
     }
 
     /// Partitions the set by the group of the longest-prefix match of an
-    /// address field. `key` gives the group of an entry. `uniform` gives the
-    /// group of a trie node if each entry of its subtree has that group; the
-    /// walk then gives the packets of the subtree to the group without a
-    /// descent, if no packet of the subtree can fall back to another group.
+    /// address field. `key` gives the group of an entry from its index and
+    /// its value. `uniform` gives the group of a trie node if each entry of
+    /// its subtree has that group; the walk then gives the packets of the
+    /// subtree to the group without a descent, if no packet of the subtree
+    /// can fall back to another group.
     /// A set with one address keeps the exact entry.
     pub fn partition_by_group<V, T, K>(
         &self,
         field: AddrField,
         table: &T,
-        key: &dyn Fn(&V) -> K,
+        key: &dyn Fn(usize, &V) -> K,
         uniform: &dyn Fn(u32) -> Option<K>,
     ) -> GroupPartition<K>
     where
@@ -1037,10 +1038,9 @@ impl PacketSet {
                     .run(&[], |ops| ops.dd.all_satisfy_lits(known.edge, &lits))
                     .unwrap_or(false)
                 {
-                    let found = table.longest_match(a).and_then(|(p, v)| {
-                        let k = key(v);
-                        find_entry(table, p).map(|i| (k, i))
-                    });
+                    let found = table
+                        .longest_match_index(a)
+                        .map(|(_, i)| (key(i, table.entry(i).1), i));
                     return match found {
                         Some((k, i)) => GroupPartition {
                             groups: vec![GroupPart {
@@ -1089,7 +1089,7 @@ impl PacketSet {
                 while let Some((n, edge, best)) = stack.pop() {
                     let node = table.walk_node(n);
                     let best = match node.entry {
-                        Some((i, _, v)) => Some((i, key(v))),
+                        Some((i, _, v)) => Some((i, key(i, v))),
                         None => best,
                     };
                     let mut give = |ops: &mut crate::set::Ops<'_>,
@@ -2140,23 +2140,6 @@ fn rewrite_field(
     ops.dd.or(e, absent)
 }
 
-/// The index of the entry of exactly `p` in a table, through its walk.
-fn find_entry<V, T: PrefixTable<V> + ?Sized>(table: &T, p: Prefix) -> Option<usize> {
-    let mut n = table.walk_root(!p.is_ipv4())?;
-    loop {
-        let node = table.walk_node(n);
-        if node.depth > p.len()
-            || Prefix::new(node.key, node.depth) != Prefix::new(p.addr(), node.depth)
-        {
-            return None;
-        }
-        if node.depth == p.len() {
-            return node.entry.map(|e| e.0);
-        }
-        n = node.children[usize::from(addr_bit(p.addr(), node.depth))]?;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2272,7 +2255,7 @@ mod tests {
                 None
             }
         };
-        let part = ps.partition_by_group(AddrField::Dst, &t, &|v| *v, &uniform);
+        let part = ps.partition_by_group(AddrField::Dst, &t, &|_, v| *v, &uniform);
         assert_eq!(part.groups.len(), 1);
         let g = &part.groups[0];
         assert_eq!(g.key, 1);
@@ -2284,7 +2267,7 @@ mod tests {
             ..SetSpec::default()
         };
         let leaf_ps = PacketSet::from_spec(&arena, &leaf_spec);
-        let leaf_part = leaf_ps.partition_by_group(AddrField::Dst, &t, &|v| *v, &uniform);
+        let leaf_part = leaf_ps.partition_by_group(AddrField::Dst, &t, &|_, v| *v, &uniform);
         assert_eq!(leaf_part.groups.len(), 1);
         let lg = &leaf_part.groups[0];
         assert_eq!(lg.key, 2);

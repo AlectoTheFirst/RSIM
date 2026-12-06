@@ -200,7 +200,8 @@ impl L<'_> {
         m.provenance = crate::source::or_span(spans, || self.first_line());
         m
     }
-    fn add(&mut self, f: impl NetFunction + 'static) {
+    fn add(&mut self, mut f: impl NetFunction + 'static) {
+        f.shrink_to_fit();
         self.out.functions.push(Arc::new(f));
     }
     fn note(&mut self, s: String) {
