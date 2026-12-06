@@ -1868,3 +1868,13 @@ fn a_sub_interface_with_no_address_is_no_switch_port() {
     assert!(port("Ethernet1/5").is_some());
     assert!(port("Ethernet1/5.20").is_none());
 }
+
+#[test]
+fn a_switchname_line_gives_the_host_name() {
+    let doc = nxos::read_text(b"switchname Leaf9\n");
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    assert_eq!(cfg.hostname.as_deref(), Some("Leaf9"));
+}

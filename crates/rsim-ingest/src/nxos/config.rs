@@ -397,7 +397,7 @@ pub struct Config {
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
-    /// The name of the line `hostname`.
+    /// The name of the line `hostname` or `switchname`.
     pub hostname: Option<String>,
     pub vpc_domain: Option<VpcDomain>,
     /// The masked `vlan` lines whose list the handler cannot read.
@@ -553,7 +553,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 );
             }
             ["ip", "nat", "translation", ..] => {}
-            ["hostname", h] => cfg.hostname = Some((*h).to_string()),
+            ["hostname" | "switchname", h] => cfg.hostname = Some((*h).to_string()),
             ["router", "bgp", ..] => {
                 fn find(s: &Stanza) -> Option<Lines> {
                     s.children().iter().find_map(|c| {

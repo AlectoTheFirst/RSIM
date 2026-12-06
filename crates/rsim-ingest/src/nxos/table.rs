@@ -22,6 +22,7 @@ const ENTRIES: &[Entry] = &[
     e("version ..", Irrelevant, Subtree),
     e("hostname ..", Irrelevant, Subtree),
     e("switchname ..", Irrelevant, Subtree),
+    e("switchname ..", Irrelevant, Subtree),
     e("vdc ..", Irrelevant, Subtree),
     e("feature ..", Irrelevant, Subtree),
     e("cfs ..", Irrelevant, Subtree),
