@@ -266,6 +266,22 @@ fn a_seed_of_an_accepted_table_keeps_its_local_preference_with_the_graceful_shut
 }
 
 #[test]
+fn a_seed_of_a_neighbour_that_is_shut_down_or_not_active_in_the_family_gives_no_path() {
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
+    lab.seed("r1", "192.0.2.1", 64500, P, &[64500], None);
+    lab.input.seeds[0].received = false;
+    assert!(best(&lab.run(), "r1", P).is_some());
+    lab.neighbor_mut("r1", "192.0.2.1").shutdown = true;
+    assert!(best(&lab.run(), "r1", P).is_none());
+    let n = lab.neighbor_mut("r1", "192.0.2.1");
+    n.shutdown = false;
+    n.activated.clear();
+    n.deactivated.insert(rsim_routing::bgp::Family::Ipv4Unicast);
+    assert!(best(&lab.run(), "r1", P).is_none());
+}
+
+#[test]
 fn a_confederation_export_prepends_the_member_as_and_keeps_the_med_and_the_next_hop() {
     let mut lab = pair(65102);
     for (d, own, other) in [("r1", 65101, 65102), ("r2", 65102, 65101)] {

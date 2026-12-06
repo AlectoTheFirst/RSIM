@@ -726,7 +726,7 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
     });
     let (source, metric, tag) = match r.kind {
         RouteKind::Connected => (IgpSource::Connected, 0, None),
-        RouteKind::Static => (IgpSource::Static, 0, None),
+        RouteKind::Static | RouteKind::Null => (IgpSource::Static, 0, None),
         RouteKind::Learned(RouteProtocol::Ospf) => {
             let metric = match t.ospf.get(&prefix) {
                 Some(Ok(m)) => *m,
@@ -1983,10 +1983,10 @@ pub fn build(
                         && sel.multipath.iter().all(from_seed)
                         && same_hops(sel)
             ));
-            let class = if seeded {
-                Class::Seeded
-            } else if let Some(why) = comps.cover(d, &c.vrf, family(c.prefix)) {
+            let class = if let Some(why) = comps.cover(d, &c.vrf, family(c.prefix)) {
                 Class::NotComputed(why)
+            } else if seeded {
+                Class::Seeded
             } else if !index.contains_key(&(d.clone(), c.vrf.clone())) {
                 Class::NotComputed("no bgp process of the vrf".to_string())
             } else {
@@ -2295,6 +2295,14 @@ mod tests {
         set.insert(pfx("::/0"));
         t.install(&set);
         t
+    }
+
+    #[test]
+    fn a_discard_static_route_is_a_static_route_of_a_redistribution() {
+        let t = view(Vec::new(), &[], &[]);
+        let null = Route::new(RouteKind::Null, Vec::new(), Vec::new());
+        let r = igp_route("r1", "default", &t, pfx("203.0.113.0/24"), &null).unwrap();
+        assert_eq!((r.source, r.unknown), (IgpSource::Static, None));
     }
 
     fn unknown(r: Resolution) -> bool {

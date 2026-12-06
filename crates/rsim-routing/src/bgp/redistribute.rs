@@ -10,6 +10,9 @@
 //! `default-information originate`, a default route is offered only when
 //! the profile does not leave it out. `redistribute ospf` with no `match`
 //! clause offers the OSPF route types of the profile.
+//!
+//! A static route and an external OSPF route with no tag have a tag that is
+//! not known, so a `match tag` term on them gives `Unknown`.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -156,13 +159,14 @@ pub fn redistribute_offer(
     let tag_unknown = route.tag.is_none()
         && matches!(
             route.source,
-            IgpSource::Ospf {
-                route_type: OspfRouteType::External1
-                    | OspfRouteType::External2
-                    | OspfRouteType::NssaExternal1
-                    | OspfRouteType::NssaExternal2,
-                ..
-            }
+            IgpSource::Static
+                | IgpSource::Ospf {
+                    route_type: OspfRouteType::External1
+                        | OspfRouteType::External2
+                        | OspfRouteType::NssaExternal1
+                        | OspfRouteType::NssaExternal2,
+                    ..
+                }
         );
     match evaluate_redistribute(policy, key, &path, &ctx, tag_unknown) {
         PolicyResult::Permit(p) => Offer::Path(p),
