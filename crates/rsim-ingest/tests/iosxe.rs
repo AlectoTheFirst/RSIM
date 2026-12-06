@@ -847,3 +847,19 @@ fn a_named_eigrp_vrf_follows_the_rows_of_its_vrf() {
     ));
     assert_eq!(with.state(&path), State::Irrelevant);
 }
+
+#[test]
+fn a_dynamic_ipv6_address_line_gives_no_address() {
+    let doc = iosxe::read_text(
+        b"interface GigabitEthernet0/1\n ipv6 address dhcp\n!\ninterface GigabitEthernet0/2\n ipv6 address autoconfig default\n!\n",
+    );
+    let cfg = iosxe::config::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    for i in &cfg.interfaces {
+        assert!(i.ipv6.is_empty(), "{}: {:?}", i.name, i.ipv6);
+        assert!(i.ipv6_dynamic.is_some(), "{}", i.name);
+    }
+    assert_eq!(cfg.interfaces.len(), 2);
+}

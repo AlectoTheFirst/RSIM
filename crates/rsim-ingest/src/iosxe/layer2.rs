@@ -130,6 +130,7 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             let routed = i.switchport == Some(false)
                 || !i.addresses.is_empty()
                 || !i.ipv6.is_empty()
+                || i.ipv6_dynamic.is_some()
                 || i.dynamic_address.is_some()
                 || i.name.contains('.')
                 || has_sub;

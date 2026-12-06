@@ -57,6 +57,9 @@ pub struct Interface {
     pub ipv6: Vec<(String, Lines)>,
     /// The line `ipv6 enable`.
     pub ipv6_enable: Option<Lines>,
+    /// The line of an IPv6 address that the config does not state:
+    /// `ipv6 address dhcp` or `ipv6 address autoconfig`.
+    pub ipv6_dynamic: Option<Lines>,
     /// The IPv4 ACLs of the `in` and the `out` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
@@ -449,6 +452,7 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
                 lines,
             });
         }
+        ["ipv6", "address", "dhcp" | "autoconfig", ..] => i.ipv6_dynamic = Some(lines),
         ["ipv6", "address", a, ..] => i.ipv6.push(((*a).to_string(), lines)),
         ["ipv6", "enable"] => i.ipv6_enable = Some(lines),
         // `ospf_config` reads the OSPF lines and the bandwidth.
