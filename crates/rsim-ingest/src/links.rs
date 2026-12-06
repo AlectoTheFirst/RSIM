@@ -1000,25 +1000,33 @@ pub fn join(
             bound.push((here, far, spans));
         }
     }
-    bound.extend(described(switches, &bound, &mut out.notes));
+    let (from_descriptions, candidates) = described(switches, &bound, &mut out.notes);
+    bound.extend(from_descriptions);
     let bound_ends: BTreeSet<End> = bound
         .iter()
         .flat_map(|(a, b, _)| [a.clone(), b.clone()])
         .collect();
+    // A bound port and each port whose description names a Fabric port
+    // lose the links of the neighbour records.
+    let cut = |e: &End| bound_ends.contains(e) || candidates.contains(e);
     links.retain(|(a, b, _)| {
-        let hit = bound_ends.contains(a) || bound_ends.contains(b);
+        let hit = cut(a) || cut(b);
         if hit {
-            for End(d, p) in [a, b].into_iter().filter(|e| bound_ends.contains(e)) {
-                out.notes.entry(d.clone()).or_default().push(format!(
-                    "{p}: a binding replaces the link of the neighbour records"
-                ));
+            for e in [a, b].into_iter().filter(|e| cut(e)) {
+                let End(d, p) = e;
+                let text = if bound_ends.contains(e) {
+                    format!("{p}: a binding replaces the link of the neighbour records")
+                } else {
+                    format!(
+                        "{p}: the description names a Fabric port, no link of the neighbour records"
+                    )
+                };
+                out.notes.entry(d.clone()).or_default().push(text);
             }
         }
         !hit
     });
-    vpc_links.retain(|(a, ends, _)| {
-        !bound_ends.contains(a) && !ends.iter().any(|e| bound_ends.contains(e))
-    });
+    vpc_links.retain(|(a, ends, _)| !cut(a) && !ends.iter().any(&cut));
     // The transit map of the circuits between 2 bound ports, and the notes
     // of a circuit whose VLAN the bound port does not carry.
     let bound_port: BTreeMap<&End, &End> = bound.iter().map(|(a, b, _)| (a, b)).collect();
@@ -1520,7 +1528,7 @@ fn described(
     switches: &BTreeMap<String, Summary>,
     operator: &[(End, End, Vec<SourceSpan>)],
     notes: &mut BTreeMap<String, Vec<String>>,
-) -> Vec<(End, End, Vec<SourceSpan>)> {
+) -> (Vec<LinkSpans>, BTreeSet<End>) {
     let taken: BTreeSet<&End> = operator.iter().flat_map(|(a, b, _)| [a, b]).collect();
     let fabric: Vec<(End, &FabricPortName)> = switches
         .iter()
@@ -1531,11 +1539,17 @@ fn described(
         })
         .collect();
     if fabric.is_empty() {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
     }
     let mut named: BTreeMap<End, Vec<(End, SourceSpan)>> = BTreeMap::new();
     for (d, s) in switches {
-        for (p, (text, span)) in &s.descriptions {
+        for (member, (text, span)) in &s.descriptions {
+            // The description of a member port is a description of its
+            // port channel.
+            let p = match s.channel.get(member) {
+                Some(c) if !s.entries.contains_key(member) => c,
+                _ => member,
+            };
             if !s.entries.contains_key(p) {
                 continue;
             }
@@ -1570,14 +1584,19 @@ fn described(
                 );
                 continue;
             }
-            named
-                .entry(fp.clone())
-                .or_default()
-                .push((End(d.clone(), p.clone()), span.clone()));
+            let list = named.entry(fp.clone()).or_default();
+            if !list.iter().any(|(e, _)| e.0 == *d && e.1 == *p) {
+                list.push((End(d.clone(), p.clone()), span.clone()));
+            }
         }
     }
     let mut out = Vec::new();
+    let mut candidates = BTreeSet::new();
     for (fp, ports) in named {
+        if taken.contains(&fp) {
+            continue;
+        }
+        candidates.extend(ports.iter().map(|(e, _)| e.clone()));
         let name = &switches[&fp.0]
             .fabric_ports
             .iter()
@@ -1600,7 +1619,7 @@ fn described(
             );
             continue;
         };
-        if taken.contains(&fp) || taken.contains(here) {
+        if taken.contains(here) {
             continue;
         }
         let mut spans = vec![span.clone()];
@@ -1609,7 +1628,7 @@ fn described(
         }
         out.push((fp, here.clone(), spans));
     }
-    out
+    (out, candidates)
 }
 
 fn add_note(notes: &mut BTreeMap<String, Vec<String>>, device: &str, text: String) {
@@ -2061,6 +2080,9 @@ fn far_end(
 /// lead there. A MAC of a collected device, a MAC with an address of a
 /// device that the join links by address and a MAC with an address that is
 /// a next hop are not an endpoint.
+/// A link with the spans of its evidence.
+type LinkSpans = (End, End, Vec<SourceSpan>);
+
 /// The far end of each circuit end of a bound port: the device, the port
 /// and the tag, `None` for a port-based circuit.
 type TransitMap = BTreeMap<(String, String, Option<u16>), (String, String, Option<u16>)>;

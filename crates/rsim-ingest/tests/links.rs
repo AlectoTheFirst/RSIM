@@ -1516,3 +1516,49 @@ fn an_arp_row_of_a_downstream_switch_leads_to_an_endpoint_behind_the_vpc_pair() 
     assert_eq!(e.len(), 1, "{:?}", j.notes);
     assert_eq!(e[0].port, "e7");
 }
+
+#[test]
+fn a_port_that_shares_a_fabric_port_name_loses_its_neighbour_link() {
+    let mut a = described("sw-a", &[("e1", "to EQX-A"), ("e2", "to EQX-A")]);
+    a.neighbours.push(Neighbour {
+        port: "e1".into(),
+        name: Some("sw-c".into()),
+        remote_port: Some("q1".into()),
+        chassis: None,
+        port_mac: None,
+        span: SourceSpan::line("sw-a/neighbours", 1),
+    });
+    let c = device(
+        "sw-c",
+        &[("q1", "00:00:5e:00:53:51")],
+        &[("q1", Some("sw-a"), "e1", None)],
+        true,
+    );
+    let devices = BTreeMap::from([
+        ("acct".to_string(), named_account(&[])),
+        ("sw-a".to_string(), a),
+        ("sw-c".to_string(), c),
+    ]);
+    let (peers, notes) = peers(&devices);
+    assert!(!peers.contains_key("sw-a:e1"), "{peers:?}");
+    assert!(notes.contains(
+        &"e1: the description names a Fabric port, no link of the neighbour records".to_string()
+    ));
+}
+
+#[test]
+fn the_descriptions_of_the_members_of_a_port_channel_bind_the_port_channel() {
+    let mut a = described("sw-a", &[("e1", "to EQX-A"), ("e2", "to EQX-A")]);
+    for m in ["e1", "e2"] {
+        a.entries.remove(m);
+        a.channel.insert(m.into(), "po1".into());
+    }
+    a.entries
+        .insert("po1".into(), FunctionId::new("sw-a/in/po1"));
+    let devices = BTreeMap::from([
+        ("acct".to_string(), named_account(&[])),
+        ("sw-a".to_string(), a),
+    ]);
+    let (peers, notes) = peers(&devices);
+    assert_eq!(peers["sw-a:po1"], ["acct/port/fp-a/in"], "{notes:?}");
+}
