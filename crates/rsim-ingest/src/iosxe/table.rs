@@ -15,8 +15,10 @@ const fn e(path: &'static str, state: State, reach: Reach) -> Entry {
 
 /// The lines with no effect on the forwarding: the build lines before the
 /// config, the management of the device, the accounts, the logging, the
-/// time and the banners. Each line that can hold a secret is here, so the
-/// report does not list it.
+/// time, the banners, and the certificates and the keys of the device
+/// (`crypto pki`, `crypto key`, `crypto logging`). The IPsec and IKE
+/// stanzas of `crypto` and the tracked objects of `track` are unhandled,
+/// and the mask hides their secrets in the report.
 const MANAGEMENT: &[Entry] = &[
     e("Building configuration...", Irrelevant, Subtree),
     e("Current configuration ..", Irrelevant, Subtree),
@@ -54,8 +56,9 @@ const MANAGEMENT: &[Entry] = &[
     e("ip ftp ..", Irrelevant, Subtree),
     e("ip forward-protocol ..", Irrelevant, Subtree),
     e("ip sla ..", Irrelevant, Subtree),
-    e("track ..", Irrelevant, Subtree),
-    e("crypto ..", Irrelevant, Subtree),
+    e("crypto pki ..", Irrelevant, Subtree),
+    e("crypto key ..", Irrelevant, Subtree),
+    e("crypto logging ..", Irrelevant, Subtree),
     e("license ..", Irrelevant, Subtree),
     e("snmp-server ..", Irrelevant, Subtree),
     e("no snmp-server ..", Irrelevant, Subtree),
@@ -138,7 +141,6 @@ const FORWARDING: &[Entry] = &[
         Irrelevant,
         Subtree,
     ),
-    e("interface */standby * track ..", Irrelevant, Subtree),
     e("interface */standby * name ..", Irrelevant, Subtree),
     e("interface */vrrp * ip ..", Handled, Subtree),
     e("interface */vrrp * priority *", Handled, Subtree),
@@ -146,7 +148,6 @@ const FORWARDING: &[Entry] = &[
     e("interface */vrrp * timers ..", Irrelevant, Subtree),
     e("interface */vrrp * authentication ..", Irrelevant, Subtree),
     e("interface */vrrp * description ..", Irrelevant, Subtree),
-    e("interface */vrrp * track ..", Irrelevant, Subtree),
     e("interface */description ..", Handled, Subtree),
     e("interface */negotiation ..", Irrelevant, Subtree),
     e("interface */speed ..", Irrelevant, Subtree),

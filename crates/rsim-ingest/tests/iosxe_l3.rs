@@ -480,7 +480,7 @@ fn a_packet_follows_a_static_route_and_the_overload_rule_translates_its_source()
     // its ARP row.
     let ingress = spans_of(&a, "edge1/in/GigabitEthernet0/0/5");
     assert!(
-        ingress.contains(&"edge1/config:211-215".to_string()),
+        ingress.contains(&"edge1/config:191-195".to_string()),
         "{ingress:?}"
     );
     assert!(ingress.iter().any(|s| s.starts_with("edge1/interfaces:")));
@@ -490,7 +490,7 @@ fn a_packet_follows_a_static_route_and_the_overload_rule_translates_its_source()
     assert!(
         spans_of(&a, "edge1/snat")
             .iter()
-            .any(|s| s.starts_with("edge1/config:271-")),
+            .any(|s| s.starts_with("edge1/config:251-")),
         "the line of the list rule"
     );
 }
@@ -736,7 +736,7 @@ fn the_unhandled_lines_of_an_interface_make_its_packets_unknown() {
     let notes = &estate().notes["edge1"];
     for n in [
         "GigabitEthernet0/0/0: options not lowered: zone-member security OUTSIDE, crypto map VPN, ip verify unicast source reachable-via rx",
-        "GigabitEthernet0/0/1.100: options not lowered: zone-member security INSIDE, ip nat inside in VRF RED",
+        "GigabitEthernet0/0/1.100: options not lowered: standby 1 track 1 decrement 20, zone-member security INSIDE, ip nat inside in VRF RED",
         "GigabitEthernet0/0/1.200: options not lowered: ip policy route-map PBR-BLUE",
         "route 0.0.0.0/0 in VRF RED, next hop in VRF default not lowered",
         "static route 0.0.0.0/0 via 198.51.100.9 in VRF default, no such static path in the route table",
@@ -1241,12 +1241,12 @@ fn a_merged_snippet_and_a_patch_change_the_path_and_each_has_its_own_spans() {
     assert_eq!(ssh[0], base[0]);
     assert_eq!(
         ssh[1],
-        "edge1/acl-in/GigabitEthernet0/0/4 permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 301 [edge1/config:207-207, layer 1: merge-snippet edge1/config:301-301]"
+        "edge1/acl-in/GigabitEthernet0/0/4 permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 281 [edge1/config:187-187, layer 1: merge-snippet edge1/config:281-281]"
     );
     let https = provenance(&flow(&t, 443));
     assert_eq!(
         https.last().unwrap(),
-        "edge1/acl-in/GigabitEthernet0/0/4 denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/20, line 302 [edge1/config:207-207, layer 2: patch-stanza edge1/config:302-302]"
+        "edge1/acl-in/GigabitEthernet0/0/4 denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/20, line 282 [edge1/config:187-187, layer 2: patch-stanza edge1/config:282-282]"
     );
     assert_eq!(provenance(&flow(&build(), 22)), ssh);
 }
@@ -1306,7 +1306,7 @@ fn the_preview_of_each_layer_has_its_stanzas_its_unhandled_lines_and_its_domains
             .iter()
             .map(|u| (u.line, u.path.as_str()))
             .collect::<Vec<_>>(),
-        [(216, "interface */zone-member security OUTSIDE")]
+        [(196, "interface */zone-member security OUTSIDE")]
     );
     assert_eq!(
         port.impact_domains.iter().copied().collect::<Vec<_>>(),
@@ -1384,7 +1384,7 @@ fn a_replaced_config_changes_the_path_and_the_spans_of_its_changed_stanzas() {
     let base = provenance(&flow(&twin()));
     assert_eq!(
         base.last().unwrap(),
-        "edge1/acl-in/GigabitEthernet0/0/4 denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 301 [edge1/config:207-207, edge1/config:301-301]"
+        "edge1/acl-in/GigabitEthernet0/0/4 denied, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 281 [edge1/config:187-187, edge1/config:281-281]"
     );
     let t = replaced(&candidate()).unwrap().builder.build().unwrap();
     let steps = provenance(&flow(&t));
@@ -1393,7 +1393,7 @@ fn a_replaced_config_changes_the_path_and_the_spans_of_its_changed_stanzas() {
     assert_eq!(steps[0], base[0]);
     assert_eq!(
         steps[1],
-        "edge1/acl-in/GigabitEthernet0/0/4 permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 303 [edge1/config:207-207, layer 1: replace-section edge1/config:303-303]"
+        "edge1/acl-in/GigabitEthernet0/0/4 permitted, ACL edge1:acl:WAN2-IN rule WAN2-IN/10, line 283 [edge1/config:187-187, layer 1: replace-section edge1/config:283-283]"
     );
     assert!(steps.len() > 2, "{steps:#?}");
     let again = replaced(&candidate()).unwrap().builder.build().unwrap();
@@ -1424,7 +1424,7 @@ fn an_unhandled_line_of_a_replaced_config_is_unknown_and_in_the_coverage() {
     assert_eq!(only(&a).0, VerdictKind::Unknown);
     assert_eq!(
         provenance(&a).last().unwrap(),
-        "edge1/acl-in/GigabitEthernet0/0/5 config not supported, ACL edge1:acl-in/GigabitEthernet0/0/5 rule GigabitEthernet0/0/5: options not lowered: zone-member security OUTSIDE, line 212 [layer 1: replace-section edge1/config:212-217]"
+        "edge1/acl-in/GigabitEthernet0/0/5 config not supported, ACL edge1:acl-in/GigabitEthernet0/0/5 rule GigabitEthernet0/0/5: options not lowered: zone-member security OUTSIDE, line 192 [layer 1: replace-section edge1/config:192-197]"
     );
 }
 
@@ -1545,5 +1545,102 @@ fn an_interface_filter_with_no_access_group_has_the_span_of_its_interface() {
     let spans = f.provenance();
     assert_eq!(spans.len(), 1);
     assert_eq!(&*spans[0].file, "edge1/config");
-    assert_eq!(spans[0].first_line, 147);
+    assert_eq!(spans[0].first_line, 127);
+}
+
+/// The config of the fixture with `stanza` before its line `end`.
+fn config_and(stanza: &str) -> String {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let at = text.rfind("end\n").unwrap();
+    format!("{}{stanza}!\n{}", &text[..at], &text[at..])
+}
+
+/// The number of the line `text` of a config, from 1.
+fn line_of(config: &str, text: &str) -> u32 {
+    u32::try_from(config.lines().position(|l| l == text).unwrap() + 1).unwrap()
+}
+
+fn lan(t: &Twin) -> Answer {
+    run(
+        t,
+        "GigabitEthernet0/0/5",
+        "192.0.2.200",
+        "198.51.100.77",
+        443,
+    )
+}
+
+#[test]
+fn an_ipsec_stanza_a_tracked_object_and_a_zone_pair_make_each_packet_of_the_router_unknown() {
+    for stanza in [
+        "crypto map VPN 10 ipsec-isakmp\n set peer 198.51.100.200\n match address VPN-TRAFFIC\n",
+        "crypto isakmp policy 10\n authentication pre-share\n",
+        "crypto ipsec transform-set TS esp-aes 256 esp-sha256-hmac\n mode tunnel\n",
+        "track 1 ip sla 1 reachability\n",
+        "zone-pair security IN-OUT source INSIDE destination OUTSIDE\n service-policy type inspect INSIDE-OUT-POLICY\n",
+    ] {
+        let config = config_and(stanza);
+        let first = stanza.lines().next().unwrap();
+        let line = line_of(&config, first);
+        let last = line + u32::try_from(stanza.lines().count()).unwrap() - 1;
+        let a = lan(&twin_of_config(&config));
+        let (verdict, steps) = only(&a);
+        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert!(has(&steps, &format!("{first} not lowered")), "{steps:#?}");
+        assert!(
+            spans_of(&a, "edge1/acl-in/GigabitEthernet0/0/5")
+                .contains(&format!("edge1/config:{line}-{last}")),
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn a_certificate_and_a_key_of_the_router_change_no_forwarding() {
+    let config = config_and(
+        "crypto pki trustpoint TP2\n enrollment selfsigned\ncrypto key generate rsa modulus 2048\ncrypto logging session\n",
+    );
+    assert_eq!(show(&lan(&twin_of_config(&config))), show(&lan(&twin())));
+}
+
+#[test]
+fn an_ipv6_route_line_makes_only_the_ipv6_packets_unknown() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let line = line_of(&text, "ipv6 route ::/0 2001:db8:3::1");
+    let reason = "ipv6 route ::/0 2001:db8:3::1 not lowered";
+    let t = twin();
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "2001:db8::1",
+        "2001:db8:1::1",
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, reason), "{steps:#?}");
+    assert!(
+        spans_of(&a, "edge1/acl-in/GigabitEthernet0/0/5")
+            .contains(&format!("edge1/config:{line}-{line}"))
+    );
+    let (_, steps) = only(&lan(&t));
+    assert!(!has(&steps, reason), "{steps:#?}");
+}
+
+#[test]
+fn the_report_of_an_ike_key_is_masked() {
+    let config = config_and("crypto isakmp key FAKEISAKMPKEY address 198.51.100.200\n");
+    let doc = iosxe::read_text(config.as_bytes());
+    let cov = classify(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    assert!(cov.unhandled.contains_key("crypto isakmp key <secret>"));
+    assert!(cov.unhandled.keys().all(|k| !k.contains("FAKEISAKMPKEY")));
+    let (_, steps) = only(&lan(&twin_of_config(&config)));
+    assert!(
+        has(&steps, "crypto isakmp key <secret> not lowered"),
+        "{steps:#?}"
+    );
+    assert!(steps.iter().all(|s| !s.contains("FAKEISAKMPKEY")));
 }

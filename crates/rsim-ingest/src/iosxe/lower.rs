@@ -120,6 +120,7 @@ pub fn lower(
         unknown_vlans,
         unreadable_vlans: cfg.unreadable_vlans.clone(),
         hostname: cfg.hostname.clone(),
+        gates: cfg.gates.clone(),
         ..nxos::Config::default()
     };
     let mut l = L::new(device, file, profile, &shared);
@@ -750,7 +751,7 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Inter
     if cfg.ip_routing.as_ref().is_some_and(|r| !r.0) {
         unhandled.push("no ip routing".into());
     }
-    nxos::config::Interface {
+    let mut out = nxos::config::Interface {
         name: i.name.clone(),
         admin_up: admin,
         vrf,
@@ -769,7 +770,9 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config) -> nxos::config::Inter
         unhandled,
         lines: i.lines,
         ..nxos::config::Interface::default()
-    }
+    };
+    out.gates = crate::gate::of(&cfg.gates, &out, DEFAULT_VRF);
+    out
 }
 
 /// Compares the entries of `show ip access-lists` with the ACLs of the

@@ -16,6 +16,7 @@ pub mod coverage;
 pub mod equinix;
 pub mod estate;
 pub mod facts;
+pub mod gate;
 pub mod guard;
 pub mod iosxe;
 pub mod iosxr;

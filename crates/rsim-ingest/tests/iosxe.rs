@@ -78,7 +78,7 @@ fn as_str(v: &[(String, u32, u32)]) -> Vec<(&str, u32, u32)> {
 
 #[test]
 fn the_coverage_shares_of_the_fixtures() {
-    for (config, handled, irrelevant, unhandled) in [(ROUTER, 151, 121, 28), (SWITCH, 49, 57, 4)] {
+    for (config, handled, irrelevant, unhandled) in [(ROUTER, 151, 107, 27), (SWITCH, 49, 57, 4)] {
         let doc = iosxe::read_text(config);
         let cov = classify(
             &doc,
@@ -98,11 +98,6 @@ fn the_coverage_lists_the_unhandled_lines() {
         ("policy-map type inspect INSIDE-OUT-POLICY", 1, 5),
         ("class-map type inspect match-any INSIDE-TO-OUTSIDE", 1, 4),
         ("class-map match-any VOICE", 1, 2),
-        (
-            "zone-pair security IN-OUT source INSIDE destination OUTSIDE",
-            1,
-            2,
-        ),
         ("interface */crypto map VPN", 1, 1),
         ("interface */ip policy route-map PBR-BLUE", 1, 1),
         (
@@ -110,6 +105,7 @@ fn the_coverage_lists_the_unhandled_lines() {
             1,
             1,
         ),
+        ("interface */standby 1 track 1 decrement 20", 1, 1),
         ("interface */tunnel destination 198.51.100.200", 1, 1),
         ("interface */tunnel source GigabitEthernet0/0/0", 1, 1),
         ("interface */zone-member security INSIDE", 1, 1),
@@ -175,7 +171,13 @@ fn the_states_of_key_stanzas() {
         (&["hostname edge1"], Irrelevant, Irrelevant),
         (&["enable secret 9 x"], Irrelevant, Irrelevant),
         (&["banner exec ^C", "text"], Irrelevant, Irrelevant),
-        (&["crypto map VPN 10 ipsec-isakmp"], Irrelevant, Irrelevant),
+        (&["crypto map VPN 10 ipsec-isakmp"], Unhandled, Unhandled),
+        (&["crypto isakmp policy 10"], Unhandled, Unhandled),
+        (&["crypto ikev2 keyring KR"], Unhandled, Unhandled),
+        (&["crypto pki trustpoint TP"], Irrelevant, Irrelevant),
+        (&["crypto key generate rsa"], Irrelevant, Irrelevant),
+        (&["crypto logging session"], Irrelevant, Irrelevant),
+        (&["track 1 ip sla 1 reachability"], Unhandled, Unhandled),
         (
             &["key chain K", "key 1", "key-string 7 x"],
             Irrelevant,
@@ -228,6 +230,8 @@ fn the_states_of_key_stanzas() {
             Irrelevant,
         ),
         (&[i, "standby use-bia"], Unhandled, Unhandled),
+        (&[i, "standby 1 track 1 decrement 20"], Unhandled, Unhandled),
+        (&[i, "vrrp 10 track 1 decrement 20"], Unhandled, Unhandled),
         (&[i, "vrrp 10 ip 192.0.2.130"], Handled, Handled),
         (&[i, "vrrp 10 address-family ipv4"], Unhandled, Unhandled),
         (&[i, "description x"], Handled, Handled),
@@ -534,7 +538,7 @@ fn the_typed_config_of_the_router() {
 
     assert!(get("GigabitEthernet0/0/1").no_address.is_some());
     let red = get("GigabitEthernet0/0/1.100");
-    assert_eq!((red.lines.first, red.lines.last), (147, 164));
+    assert_eq!((red.lines.first, red.lines.last), (127, 144));
     assert_eq!(red.vrf.as_ref().map(|v| v.0.as_str()), Some("RED"));
     assert_eq!(red.dot1q.map(|d| (d.0, d.1)), Some((100, false)));
     let addrs: Vec<(&str, bool)> = red
@@ -546,14 +550,20 @@ fn the_typed_config_of_the_router() {
     assert_eq!(red.nat.as_ref().map(|n| n.0), Some(NatRole::Inside));
     assert_eq!(red.acl_out.as_ref().map(|a| a.0.as_str()), Some("101"));
     assert_eq!(red.hsrp_version.map(|v| v.0), Some(2));
-    assert_eq!(red.unhandled, ["zone-member security INSIDE"]);
+    assert_eq!(
+        red.unhandled,
+        [
+            "standby 1 track 1 decrement 20",
+            "zone-member security INSIDE"
+        ]
+    );
     let g1 = &red.fhrp[0];
     assert_eq!((g1.kind, g1.group), (FhrpKind::Hsrp, 1));
     let vips: Vec<String> = g1.addresses.iter().map(|a| a.0.to_string()).collect();
     assert_eq!(vips, ["192.0.2.1", "192.0.2.65"]);
     assert_eq!(g1.priority.map(|p| p.0), Some(110));
     assert!(g1.preempt.is_some());
-    assert_eq!((g1.lines.first, g1.lines.last), (156, 159));
+    assert_eq!((g1.lines.first, g1.lines.last), (136, 139));
     assert!(g1.unhandled.is_empty());
     let g2 = &red.fhrp[1];
     assert_eq!(g2.group, 2);
@@ -670,7 +680,7 @@ fn the_typed_config_of_the_router() {
         n101.entries[1].destination_port,
         PortSpec::Eq(vec!["domain".into()])
     );
-    assert_eq!((n101.lines.first, n101.lines.last), (316, 318));
+    assert_eq!((n101.lines.first, n101.lines.last), (296, 298));
 
     let routes: Vec<RouteRow> = cfg
         .static_routes
