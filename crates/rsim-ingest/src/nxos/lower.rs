@@ -108,6 +108,12 @@ pub(crate) fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
     Some((a.parse().ok()?, l.parse().ok()?))
 }
 
+/// The port of a routed interface: the parent port of a sub-interface, and
+/// the interface itself for another interface.
+fn routed_port(i: &Interface) -> &str {
+    i.name.split_once('.').map_or(i.name.as_str(), |x| x.0)
+}
+
 /// Lowers one NX-OS switch. `sections` holds the JSON sections of
 /// [`super::SECTIONS`], each with its file name. `ext` gives the links and
 /// the endpoints from the estate. Gives the summary of the switch for the
@@ -223,15 +229,17 @@ pub fn lower(
     }
     let svi_links = l.layer2(&active, &gws, &st, col, &names, ext, &tunnel, &mut sum);
     // The routed ports that can end a link: a physical port or a port
-    // channel with a collected MAC.
+    // channel with a collected MAC of the port or of a routed sub-interface
+    // with a dot1q VLAN.
     sum.routed = active
         .iter()
         .filter(|i| {
-            let n = i.name.to_ascii_lowercase();
+            let n = routed_port(i).to_ascii_lowercase();
             (n.starts_with("ethernet") || n.starts_with("port-channel"))
+                && (!i.name.contains('.') || i.dot1q.is_some())
                 && gws.get(&i.name).is_some_and(|g| g.svi_mac.is_some())
         })
-        .map(|i| i.name.clone())
+        .map(|i| routed_port(i).to_string())
         .collect();
     // The entry function and the MAC of each port that can end a link.
     for p in sum.ports.keys() {
@@ -589,10 +597,13 @@ pub fn lower(
         // The routed egress of an SVI goes into its VLAN through the SVI
         // port, with the MAC of the SVI as the source MAC. A routed port with
         // a link goes to the far end.
+        let port = routed_port(i);
+        let sub_tag = i.dot1q.map(|v| Tag::Vlan(rsim_core::VlanTag::dot1q(v)));
         let routed_peers = ext
             .peers
-            .get(&i.name)
-            .filter(|_| sum.routed.contains(&i.name));
+            .get(port)
+            .filter(|_| sum.routed.contains(port))
+            .filter(|_| port == i.name || sub_tag.is_some());
         let routed_peer = routed_peers
             .and_then(|list| match list.as_slice() {
                 [p] => Some(p),
@@ -612,12 +623,13 @@ pub fn lower(
                         m,
                         p.provenance.clone(),
                         Some(rsim_functions::LinkFacts {
-                            local: sum.facts.get(&i.name).cloned().unwrap_or_default(),
+                            local: sum.facts.get(port).cloned().unwrap_or_default(),
                             remote: p.remote.clone(),
                         }),
                     )
                 })
             });
+        let svi = svi_links.contains_key(&i.name);
         let (link, rewrite, tag) = match target {
             Some((peer, m, provenance, facts)) => (
                 Some(Link {
@@ -630,40 +642,13 @@ pub fn lower(
                     src_mac: Some(FieldValue::Known(m)),
                     ..Rewrite::default()
                 },
-                Tag::Untagged,
+                match sub_tag {
+                    Some(t) if !svi => t,
+                    _ => Tag::Untagged,
+                },
             ),
             None => (None, Rewrite::default(), Tag::Keep),
         };
-        // The hand-off of a routed port with one or more links: its MAC and
-        // the active virtual MACs go to its ingress.
-        if routed_peers.is_some_and(|list| !list.is_empty()) {
-            let g = gws.get(&i.name).cloned().unwrap_or_default();
-            let f = format!("handoff/{}", i.name);
-            let span = l.span(i.lines);
-            match (&g.unknown, &g.svi_mac) {
-                (None, Some((m, mspan))) => {
-                    let mut spans = vec![span, mspan.clone()];
-                    spans.extend(g.active.iter().flat_map(|a| a.2.clone()));
-                    let meta = l.meta(&f, spans);
-                    l.add(rsim_functions::Layer3HandOff {
-                        tags: rsim_functions::TagRules::not_known(None),
-                        meta,
-                        macs: std::iter::once(*m)
-                            .chain(g.active.iter().map(|a| a.0))
-                            .chain(mcast.iter().flat_map(|x| x.macs.iter().copied()))
-                            .collect(),
-                        untagged: Some(l.id(&format!("in/{}", i.name))),
-                        tagged: BTreeMap::new(),
-                        unknown_mac_reason: None,
-                    });
-                }
-                (why, _) => {
-                    let why = why.clone().unwrap_or_else(|| "no collected MAC".into());
-                    let s = l.sink(&f, format!("{}: {why}", i.name), span);
-                    l.add(s);
-                }
-            }
-        }
         if mcast.as_ref().is_some_and(|m| m.oifs.contains(&i.name)) {
             let meta = l.meta(&format!("mcast/out/{}", i.name), vec![l.span(i.lines)]);
             l.add(Egress {
@@ -684,6 +669,66 @@ pub fn lower(
             rewrite: rewrite.clone(),
             tag,
             exit: None,
+        });
+    }
+
+    // The hand-off of a routed port with one or more links: the MACs of the
+    // port and of its routed sub-interfaces and their active virtual MACs
+    // go to the ingress of the interface of the tag of the frame.
+    for port in &sum.routed {
+        if ext.peers.get(port).is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let members: Vec<&Interface> = active
+            .iter()
+            .filter(|i| routed_port(i) == port && (i.name == *port || i.dot1q.is_some()))
+            .collect();
+        let f = format!("handoff/{port}");
+        let mut spans = Vec::new();
+        let mut macs = BTreeSet::new();
+        let mut why = None;
+        for i in &members {
+            let g = gws.get(&i.name).cloned().unwrap_or_default();
+            spans.push(l.span(i.lines));
+            match (&g.unknown, &g.svi_mac) {
+                (None, Some((m, mspan))) => {
+                    spans.push(mspan.clone());
+                    spans.extend(g.active.iter().flat_map(|a| a.2.clone()));
+                    macs.insert(*m);
+                    macs.extend(g.active.iter().map(|a| a.0));
+                }
+                (w, _) => {
+                    let w = w.clone().unwrap_or_else(|| "no collected MAC".into());
+                    why.get_or_insert((format!("{}: {w}", i.name), l.span(i.lines)));
+                }
+            }
+        }
+        if let Some((why, span)) = why {
+            let s = l.sink(&f, why, span);
+            l.add(s);
+            continue;
+        }
+        macs.extend(mcast.iter().flat_map(|x| x.macs.iter().copied()));
+        let meta = l.meta(&f, spans);
+        l.add(rsim_functions::Layer3HandOff {
+            tags: rsim_functions::TagRules::not_known(None),
+            meta,
+            macs,
+            untagged: members
+                .iter()
+                .find(|i| i.name == *port)
+                .map(|i| l.id(&format!("in/{}", i.name))),
+            tagged: members
+                .iter()
+                .filter_map(|i| {
+                    Some((
+                        rsim_core::VlanTag::dot1q(i.dot1q?),
+                        l.id(&format!("in/{}", i.name)),
+                    ))
+                })
+                .collect(),
+            stacked: BTreeMap::new(),
+            unknown_mac_reason: None,
         });
     }
 

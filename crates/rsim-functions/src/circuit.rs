@@ -80,7 +80,7 @@ impl Tags {
 
     /// The frames with exactly these tags, the other frames, and the frames
     /// whose tags are not known.
-    fn split(&self, input: &PacketSet) -> (PacketSet, PacketSet, PacketSet) {
+    pub(crate) fn split(&self, input: &PacketSet) -> (PacketSet, PacketSet, PacketSet) {
         if self.keep_inner {
             let s = input.split(&self.predicate());
             return (s.matched, s.unmatched, s.uncertain);
@@ -97,7 +97,7 @@ impl Tags {
     /// The frames with their tags replaced by these tags. Each tag gets an
     /// unknown layer 2 priority. An end of the outer tag only replaces the
     /// outer tag.
-    fn put(&self, input: &PacketSet) -> PacketSet {
+    pub(crate) fn put(&self, input: &PacketSet) -> PacketSet {
         if self.keep_inner {
             return input
                 .pop_vlan()

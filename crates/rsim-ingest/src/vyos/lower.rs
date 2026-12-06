@@ -343,6 +343,21 @@ pub fn physical(name: &str) -> (&str, Option<u16>) {
     }
 }
 
+/// The VLAN of an interface in the link join. An interface with no tag
+/// gives `Some(None)`, and an interface with one tag of TPID 0x8100 gives
+/// its VLAN. An interface with another tag or with 2 tags gives `None` and
+/// is not in the link join.
+fn join_vlan(cfg: &Config, name: &str) -> Option<Option<u16>> {
+    match cfg.interfaces.iter().find(|i| i.name == name) {
+        Some(i) => match i.tags.as_slice() {
+            [] => Some(None),
+            [t] if t.tpid == rsim_core::bits::TPID_8021Q => Some(Some(t.vlan)),
+            _ => None,
+        },
+        None => Some(physical(name).1),
+    }
+}
+
 /// Lowers one VyOS device. `l2` gives the switch port of each physical
 /// interface with a layer 2 link.
 pub fn lower(
@@ -838,7 +853,7 @@ pub fn lower_in(
         }
         let span = l.span(i.lines);
         let meta = l.meta(&format!("out/{}", i.name), vec![span]);
-        let (phys, vlan) = physical(&i.name);
+        let phys = physical(&i.name).0;
         let joined = l2.get(phys).zip(interface_mac(col, phys));
         let (link, rewrite, tag) = match joined {
             Some(((peer, prov, remote), m)) => (
@@ -855,7 +870,11 @@ pub fn lower_in(
                     src_mac: Some(FieldValue::Known(m)),
                     ..Rewrite::default()
                 },
-                vlan.map_or(Tag::Untagged, |v| Tag::Vlan(rsim_core::VlanTag::dot1q(v))),
+                match i.tags.as_slice() {
+                    [] => Tag::Untagged,
+                    [t] => Tag::Vlan(*t),
+                    [outer, inner, ..] => Tag::Two(*outer, *inner),
+                },
             ),
             None => (None, Rewrite::default(), Tag::Keep),
         };
@@ -912,8 +931,17 @@ pub fn lower_in(
             untagged: has(phys).then(|| l.id(&format!("in/{phys}"))),
             tagged: active
                 .iter()
-                .filter_map(|i| match physical(&i.name) {
-                    (p, Some(v)) if p == phys => Some((v, l.id(&format!("in/{}", i.name)))),
+                .filter(|i| physical(&i.name).0 == phys)
+                .filter_map(|i| match i.tags.as_slice() {
+                    [t] => Some((*t, l.id(&format!("in/{}", i.name)))),
+                    _ => None,
+                })
+                .collect(),
+            stacked: active
+                .iter()
+                .filter(|i| physical(&i.name).0 == phys)
+                .filter_map(|i| match i.tags.as_slice() {
+                    [outer, inner] => Some(((*outer, *inner), l.id(&format!("in/{}", i.name)))),
                     _ => None,
                 })
                 .collect(),
@@ -1082,8 +1110,9 @@ pub fn link_summary(
         }
         let mut vlans = BTreeMap::new();
         for (i, list) in &addrs {
-            let (p, vlan) = physical(i);
-            if p == iface {
+            if let (p, Some(vlan)) = (physical(i).0, join_vlan(cfg, i))
+                && p == iface
+            {
                 vlans.insert(vlan, list.clone());
             }
         }
@@ -1096,8 +1125,9 @@ pub fn link_summary(
         ) else {
             continue;
         };
-        let (_, vlan) = physical(&n.interface);
-        s.arp.push((vlan, ip, m, n.span.clone()));
+        if let Some(vlan) = join_vlan(cfg, &n.interface) {
+            s.arp.push((vlan, ip, m, n.span.clone()));
+        }
     }
     for i in &cfg.interfaces {
         if let Some((text, lines)) = &i.description

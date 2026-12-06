@@ -469,7 +469,7 @@ pub fn lower(
 fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
     let mut out: Vec<Unlowered> = active
         .iter()
-        .filter(|p| p.i.name.contains('.') && p.dot1q.is_none())
+        .filter(|p| p.i.name.contains('.') && p.dot1q.is_none() && p.qinq.is_none())
         .map(|p| {
             let native = cfg
                 .interfaces
@@ -596,7 +596,17 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         active.push(Port {
             i: port(i, admin, cfg),
             state: s.map(|s| s.span.clone()),
-            dot1q: i.dot1q.filter(|d| !d.1).map(|d| d.0),
+            dot1q: i
+                .dot1q
+                .filter(|d| !d.1 && i.second_dot1q.is_none())
+                .map(|d| d.0),
+            qinq: i.dot1q.zip(i.second_dot1q).map(|(d, c)| {
+                let tag = |vlan| rsim_core::VlanTag {
+                    vlan,
+                    tpid: super::profile::SECOND_DOT1Q_TPID,
+                };
+                (tag(d.0), tag(c))
+            }),
             ipv6: i.ipv6.iter().map(|a| a.0.clone()).collect(),
             mac: s.and_then(|s| s.mac),
         });

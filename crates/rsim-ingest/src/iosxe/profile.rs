@@ -377,6 +377,15 @@ pub const FILTERS: FilterRules = FilterRules {
     open_mode: "connection-mode",
 };
 
+/// The TPID of both tags of a sub-interface with `encapsulation dot1Q
+/// <outer> second-dot1q <inner>`: 0x8100. "IEEE 802.1Q-in-Q VLAN Tag
+/// Termination", Cisco IOS configuration guide, section "Configuring the
+/// Interfaces for IEEE 802.1Q-in-Q VLAN Tag Termination", where the line
+/// `dot1q tunneling ethertype` sets the outer Ethertype for peers that use
+/// 0x9100 or 0x9200, and 0x8100 is the default. That line is unhandled, and
+/// a sub-interface takes the unhandled lines of its parent port.
+pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
 /// The tag rules of a switch port of IOS-XE. A frame of VLAN 0 goes to the
 /// native VLAN on a trunk and is dropped on an access port: "Troubleshoot
 /// Unknown Protocol Drops in Catalyst 9000 Switches", Cisco document

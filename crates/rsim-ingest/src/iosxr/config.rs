@@ -41,8 +41,11 @@ pub struct Interface {
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
     pub qos_out: Option<(String, Lines)>,
-    /// The VLAN of `encapsulation dot1q`.
+    /// The VLAN of `encapsulation dot1q`, the outer VLAN with
+    /// `second-dot1q`.
     pub dot1q: Option<(u16, Lines)>,
+    /// The inner VLAN of `encapsulation dot1q <outer> second-dot1q <inner>`.
+    pub second_dot1q: Option<u16>,
     /// The bundle of a member port, from `bundle id`.
     pub bundle: Option<(u32, Lines)>,
     pub mtu: Option<(u32, Lines)>,
@@ -414,9 +417,17 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             ["encapsulation", "dot1q", rest @ ..] => {
+                let vlan = |v: &str| v.parse::<u16>().ok().filter(|v| (1..=4094).contains(v));
                 match rest {
-                    [v] => match v.parse::<u16>() {
-                        Ok(v) if (1..=4094).contains(&v) => i.dot1q = Some((v, lines)),
+                    [v] => match vlan(v) {
+                        Some(v) => i.dot1q = Some((v, lines)),
+                        None => unreadable = true,
+                    },
+                    [v, "second-dot1q", c] => match (vlan(v), vlan(c)) {
+                        (Some(v), Some(c)) => {
+                            i.dot1q = Some((v, lines));
+                            i.second_dot1q = Some(c);
+                        }
                         _ => unreadable = true,
                     },
                     _ => unreadable = true,
