@@ -1641,3 +1641,20 @@ fn a_circuit_on_a_port_that_2_links_claim_leads_to_no_endpoint() {
         j.notes
     );
 }
+
+#[test]
+fn a_host_on_a_port_with_a_link_is_not_an_endpoint() {
+    let mut sw = device("sw", &[("p1", "00:00:5e:00:53:01")], &[], true);
+    host_on(&mut sw, "p1", 10, "192.0.2.41", "00:00:5e:00:53:41");
+    let devices = BTreeMap::from([
+        ("acct".to_string(), account(&[("fp-a", "sw", "p1")])),
+        ("sw".to_string(), sw),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert!(j.devices["sw"].endpoints.is_empty());
+    assert!(
+        j.notes["sw"]
+            .iter()
+            .any(|n| n.ends_with("a port with a link, not an endpoint"))
+    );
+}

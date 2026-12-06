@@ -2288,6 +2288,11 @@ fn place(
     let mut keep = Vec::new();
     for ((dev, port, m), a) in at {
         let id = format!("{dev}/vlan{}/{m:?}", a.vlan);
+        let linked = out
+            .devices
+            .get(&dev)
+            .and_then(|x| x.peers.get(&port))
+            .is_some_and(|p| !p.is_empty());
         let why = if leave.device_macs.contains(&m) {
             Some("a MAC of a collected device")
         } else if leave.declared.contains(&m) {
@@ -2296,6 +2301,8 @@ fn place(
             Some("an address of a device of the twin")
         } else if a.addrs.iter().any(|(ip, _)| leave.next_hops.contains(ip)) {
             Some("a next hop of a route")
+        } else if linked {
+            Some("a port with a link")
         } else {
             None
         };
