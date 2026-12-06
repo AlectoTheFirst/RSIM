@@ -49,7 +49,7 @@ use rsim_routing::bgp::{
 };
 
 use crate::bgp_build::CollectedBgp;
-use crate::bgp_config::{AfSettings, DeviceBgp, UNICAST, neighbor, no_effect, span, unicast_words};
+use crate::bgp_config::{AfSettings, DeviceBgp, UNICAST, lowered, no_effect, span, unicast_words};
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
 use crate::coverage::{Reach, State, Table};
 use crate::nxos::bgp_config::{med, origin};
@@ -1504,12 +1504,8 @@ impl Scope<'_, '_> {
                     vec![span(file, n.lines)],
                 );
             }
-            match neighbor(n, asn, &af, file) {
-                Ok(mut nb) => {
-                    if p.session_kind(&nb).is_internal() {
-                        nb.send_community = true;
-                        nb.send_community_extended = true;
-                    }
+            match lowered(&p, n, asn, &af, file) {
+                Ok(nb) => {
                     p.neighbors.insert(nb.address, nb);
                 }
                 Err(why) => out.gap(vrf, &UNICAST, why, vec![span(file, n.lines)]),
