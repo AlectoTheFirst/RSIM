@@ -8,7 +8,7 @@ use rsim_core::{
     Dependency, Destination, EndpointId, FieldValue, FloodCopy, FlowState, FunctionId,
     FunctionKind, InterfaceId, Mac, MacCond, Match, NetFunction, Outcome, PacketSet, PortCond,
     PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan,
-    TriePrefixTable,
+    TriePrefixTable, VlanTag,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -92,10 +92,11 @@ fn exact(m: Match) -> RulePredicate {
     RulePredicate::exact(m)
 }
 
-fn vlan_is(v: u16) -> RulePredicate {
+/// The frames with the outer VLAN `v` and a TPID in `tpids`.
+fn vlan_is(v: u16, tpids: &BTreeSet<u16>) -> RulePredicate {
     exact(Match {
         vlan: PortCond::In(vec![(v, v)]),
-        vlan_tpid: PortCond::one(rsim_core::bits::TPID_8021Q),
+        vlan_tpid: PortCond::In(tpids.iter().map(|t| (*t, *t)).collect()),
         ..Match::any()
     })
 }
@@ -205,7 +206,7 @@ fn other_tags(
         .into_iter()
         .chain([(0, &rules.priority_tagged, "frame of VLAN 0")]);
     for (v, action, what) in special {
-        let s = rest.split(&vlan_is(v));
+        let s = rest.split(&vlan_is(v, &rules.tpids));
         not_known(s.uncertain, "frame tag not known", out);
         rest = s.unmatched;
         match action {
@@ -566,7 +567,7 @@ impl NetFunction for PortIngress {
             let mut rest = input.clone();
             let mut unclear = input.empty();
             for (v, bd) in &self.tagged {
-                let s = rest.split(&vlan_is(*v));
+                let s = rest.split(&vlan_is(*v, &self.tags.tpids));
                 to(s.matched, bd, format!("VLAN {v}"), &mut out);
                 unclear = unclear.union(&s.uncertain);
                 rest = s.unmatched;
@@ -946,7 +947,7 @@ pub struct PortEgress {
     pub port: PortId,
     pub native: Option<BridgeDomainId>,
     /// The tag of each tagged bridge domain.
-    pub tagged: BTreeMap<BridgeDomainId, u16>,
+    pub tagged: BTreeMap<BridgeDomainId, VlanTag>,
     /// The peers of the link of the port.
     pub peers: Vec<PortPeer>,
     /// The hosts on the port.
@@ -1037,7 +1038,7 @@ impl NetFunction for PortEgress {
             };
             let set = input.set_vlan(tag);
             let shown = match tag {
-                Some(v) => format!("VLAN {v}"),
+                Some(t) => t.text(),
                 None => "untagged".to_string(),
             };
             if !self.peers.is_empty() {
@@ -1231,7 +1232,7 @@ impl NetFunction for Layer3HandOff {
             let mut rest = s.matched;
             let mut unclear = input.empty();
             for (v, next) in &self.tagged {
-                let t = rest.split(&vlan_is(*v));
+                let t = rest.split(&vlan_is(*v, &self.tags.tpids));
                 unclear = unclear.union(&t.uncertain);
                 rest = t.unmatched;
                 push_nonempty(
@@ -1496,5 +1497,61 @@ mod tests {
                 "tagged frame of the native VLAN, device behaviour not known".into()
             )]
         );
+    }
+
+    #[test]
+    fn a_port_that_reads_a_second_tpid_takes_a_frame_of_its_vlan_with_that_tpid() {
+        let rules = TagRules {
+            tpids: BTreeSet::from([0x8100, 0x88a8]),
+            ..TagRules::not_known(Some(1))
+        };
+        let out = port(rules.clone()).apply(
+            &frames(20, 0x88a8),
+            &Context::default(),
+            &FlowState::default(),
+        );
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Forward(FunctionId::new("sw1/mac")),
+                "port port/1 VLAN 20, bridge domain sw1/vlan/20".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_port_egress_sets_the_tpid_of_the_tag_of_the_bridge_domain() {
+        let bd = BridgeDomainId::new("sw1/vlan/20");
+        let tag = VlanTag {
+            vlan: 300,
+            tpid: 0x88a8,
+        };
+        let f = PortEgress {
+            meta: test_meta("sw1/port/1/out"),
+            port: PortId::new("port/1"),
+            native: None,
+            tagged: BTreeMap::from([(bd.clone(), tag)]),
+            peers: vec![PortPeer {
+                target: FunctionId::new("sw2/port/1/in"),
+                link: None,
+            }],
+            hosts: BTreeMap::new(),
+        };
+        let ctx = Context {
+            bridge_domain: Attr::Known(bd),
+            ..Context::default()
+        };
+        let input = frames(20, 0x8100);
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(
+            outcomes(&out),
+            [(
+                Outcome::Forward(FunctionId::new("sw2/port/1/in")),
+                "leave port port/1 VLAN 300 TPID 0x88a8 to sw2/port/1/in".into()
+            )]
+        );
+        assert_eq!(out[0].packets, input.set_vlan(Some(tag)));
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
     }
 }

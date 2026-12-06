@@ -40,6 +40,7 @@ pub use outcome::{Destination, ExitPoint, Outcome, Reason, ReasonCode, Verdict, 
 pub use packet_set::{
     AddrField, Decapsulated, Encapsulated, GroupPart, GroupPartition, MacPartition, PacketPair,
     PacketSet, PrefixPartition, Pushed, Rewrite, SessionDirection, SessionSplit, Split, Uniform,
+    VlanTag,
 };
 pub use predicate::{
     AddrCond, FlagsCond, FragmentCond, MacCond, Match, MatchClass, OpenField, PortCond, RangeCond,

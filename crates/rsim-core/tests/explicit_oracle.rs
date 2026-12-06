@@ -10,7 +10,7 @@ use proptest::test_runner::TestCaseError;
 use rsim_core::{
     AddrCond, AddrField, Encap, FieldValue, Header, Mac, Match, MatchClass, PROTO_ICMP, PROTO_TCP,
     PROTO_UDP, PacketPair, PacketSet, PortCond, Prefix, PrefixTable, Rewrite, RulePredicate,
-    SessionDirection, SetArena, SetBase, TriePrefixTable, ValueCond,
+    SessionDirection, SetArena, SetBase, TriePrefixTable, ValueCond, VlanTag,
 };
 
 const ADDRS: [&str; 4] = ["10.0.0.1", "10.0.0.2", "10.0.1.7", "192.0.2.9"];
@@ -1333,14 +1333,15 @@ proptest! {
                 h.l2_priority = FieldValue::Unknown;
             }
             h.vlan = FieldValue::Known(v);
-            h.vlan_tpid = FieldValue::Known(0x8100);
+            h.vlan_tpid = FieldValue::Known(tpid);
         });
-        prop_assert_eq!(&s.set_vlan(Some(v)), &set(&ar, &retagged));
+        let tag = VlanTag { vlan: v, tpid };
+        prop_assert_eq!(&s.set_vlan(Some(tag)), &set(&ar, &retagged));
 
         let (inner, plain) = s.split_inner_vlan();
         prop_assert_eq!(&inner, &set(&ar, &full));
         prop_assert_eq!(&plain, &set(&ar, &rest));
-        for x in [&pushed.done, &pushed.full, &s.pop_vlan(), &s.set_vlan(None), &s.set_vlan(Some(v)), &inner, &plain] {
+        for x in [&pushed.done, &pushed.full, &s.pop_vlan(), &s.set_vlan(None), &s.set_vlan(Some(tag)), &inner, &plain] {
             prop_assert!(x.has_free_levels() && x.has_valid_tags());
         }
     }

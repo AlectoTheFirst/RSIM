@@ -109,7 +109,10 @@ pub fn layer2_site() -> TwinBuilder {
         );
     }
     add!(nh);
-    for (iface, tag, line) in [("eth0", Tag::Untagged, 30), ("eth0.20", Tag::Vlan(20), 31)] {
+    for (iface, tag, line) in [
+        ("eth0", Tag::Untagged, 30),
+        ("eth0.20", Tag::Vlan(rsim_core::VlanTag::dot1q(20)), 31),
+    ] {
         let mut e = r.egress(
             iface,
             EgressMode::Routed,
@@ -160,7 +163,10 @@ pub fn layer2_site() -> TwinBuilder {
             meta: sw.meta(&format!("port/{n}/out"), 41, 41),
             port: p.clone(),
             native: native.clone(),
-            tagged: tagged.iter().map(|(v, b)| (b.clone(), *v)).collect(),
+            tagged: tagged
+                .iter()
+                .map(|(v, b)| (b.clone(), rsim_core::VlanTag::dot1q(*v)))
+                .collect(),
             peers: peer
                 .map(|p| PortPeer {
                     target: fid(p),
@@ -227,7 +233,7 @@ pub fn layer2_site() -> TwinBuilder {
         meta: ap.meta("port/1/out", 61, 61),
         port: port("port/1"),
         native: Some(lan.clone()),
-        tagged: BTreeMap::from([(v20.clone(), 20)]),
+        tagged: BTreeMap::from([(v20.clone(), rsim_core::VlanTag::dot1q(20))]),
         peers: vec![PortPeer {
             target: fid("sw1/port/3/in"),
             link: None,

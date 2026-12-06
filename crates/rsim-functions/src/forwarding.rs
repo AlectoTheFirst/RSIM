@@ -7,7 +7,7 @@ use rsim_core::{
     AddrCond, Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, Destination,
     ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, Match,
     NeighbourTarget, NetFunction, NextHop, Outcome, PacketSet, Prefix, Reason, ReasonCode, Rewrite,
-    RulePredicate, SourceSpan, VrfId, ZoneId,
+    RulePredicate, SourceSpan, VlanTag, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -350,8 +350,8 @@ pub enum Tag {
     Keep,
     /// The frames leave without a tag.
     Untagged,
-    /// The frames leave with this VLAN and no inner tag.
-    Vlan(u16),
+    /// The frames leave with this tag and no inner tag.
+    Vlan(VlanTag),
 }
 
 impl Egress {
@@ -380,9 +380,9 @@ impl Egress {
                     match self.tag {
                         Tag::Keep => input.rewrite(&self.rewrite),
                         Tag::Untagged => input.rewrite(&self.rewrite).set_vlan(None),
-                        Tag::Vlan(v) => input
+                        Tag::Vlan(t) => input
                             .rewrite(&self.rewrite)
-                            .set_vlan(Some(v))
+                            .set_vlan(Some(t))
                             .clear_inner_vlan(),
                     },
                     peer,
@@ -733,5 +733,45 @@ mod tests {
             out[1].reason.detail,
             "WireGuard packet at r1, decapsulation not modelled"
         );
+    }
+
+    #[test]
+    fn an_egress_with_a_tag_sets_its_vlan_and_its_tpid() {
+        let tag = VlanTag {
+            vlan: 100,
+            tpid: 0x9100,
+        };
+        let f = Egress {
+            meta: Meta {
+                id: FunctionId::new("r1/out/eth0.100"),
+                device: rsim_core::DeviceId::new("r1"),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".to_string(),
+            },
+            interface: InterfaceId::new("eth0.100"),
+            mode: EgressMode::Transparent,
+            link: Some(Link {
+                peer: Some(FunctionId::new("sw1/port/1/in")),
+                delay_ns: None,
+                provenance: Vec::new(),
+                facts: None,
+            }),
+            rewrite: Rewrite::default(),
+            tag: Tag::Vlan(tag),
+            exit: None,
+        };
+        let arena = SetArena::standalone();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let input = PacketSet::single(
+            &arena,
+            &Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP).with_dst_port(53),
+        );
+        let out = f.apply(&input, &Context::default(), &FlowState::default());
+        assert_eq!(out.len(), 1);
+        let w = out[0].packets.witness().unwrap().current;
+        assert_eq!(w.vlan, FieldValue::Known(100));
+        assert_eq!(w.vlan_tpid, FieldValue::Known(0x9100));
+        assert_eq!(out[0].packets, input.set_vlan(Some(tag)));
     }
 }

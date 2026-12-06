@@ -209,7 +209,10 @@ fn switch(
             meta: dev.meta(&format!("{p}/out"), line + 1, line + 1),
             port: port.clone(),
             native: native.clone(),
-            tagged: tagged.iter().map(|v| (bd(name, *v), *v)).collect(),
+            tagged: tagged
+                .iter()
+                .map(|v| (bd(name, *v), rsim_core::VlanTag::dot1q(*v)))
+                .collect(),
             peers: peer
                 .map(|t| PortPeer {
                     target: fid(t),
