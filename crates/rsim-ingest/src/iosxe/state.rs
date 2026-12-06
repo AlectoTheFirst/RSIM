@@ -355,6 +355,17 @@ fn routes(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> Sect
 
 /// The VRFs with a path or a line of the route table section, if the
 /// section is in the snapshot and its template parses it.
+/// The VRFs and OSPF versions of the route table section with a default
+/// route that is not an OSPF route.
+pub fn rib_defaults(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    match routes(sections, &Names::default()) {
+        Some(Ok(r)) => crate::iosxr::state::defaults_of(&r),
+        _ => BTreeSet::new(),
+    }
+}
+
 pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<String> {
     match routes(sections, &Names::default()) {
         Some(Ok(r)) => crate::iosxr::state::vrfs_of(&r),

@@ -2542,7 +2542,7 @@ fn assemble_pass(
                             )
                         })),
                         &cisco_statics(&cfg.static_routes),
-                        BTreeSet::new(),
+                        iosxr::rib_defaults(&sections),
                     ),
                 );
                 let bgp_dev = iosxr::bgp_config::read(
@@ -2631,7 +2631,7 @@ fn assemble_pass(
                             )
                         })),
                         &cisco_statics(&cfg.static_routes),
-                        BTreeSet::new(),
+                        iosxe::rib_defaults(&sections),
                     ),
                 );
                 let (coverage, unread) = covered.of(

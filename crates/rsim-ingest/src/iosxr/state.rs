@@ -311,6 +311,39 @@ pub fn rib_vrfs(sections: &BTreeMap<String, (Vec<u8>, String)>) -> BTreeSet<Stri
 }
 
 /// The VRFs with a path or a line of a route table.
+/// The VRFs and OSPF versions of the route table section with a default
+/// route that is not an OSPF route, if the section is in the snapshot and
+/// its template parses it.
+pub fn rib_defaults(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    match section(sections, "rib", |p| Ok(rib(p, &Names::default()))) {
+        Some(Ok(r)) => defaults_of(&r),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// The VRFs and OSPF versions of `r` with a default route whose route code
+/// is not `O`.
+pub(crate) fn defaults_of(r: &Rib) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    r.paths
+        .iter()
+        .filter(|p| !p.backup && p.prefix.len() == 0)
+        .filter(|p| {
+            let first = p.protocol.split_whitespace().next().unwrap_or_default();
+            first.split('*').next().unwrap_or_default() != "O"
+        })
+        .map(|p| {
+            let v = if p.prefix.addr().is_ipv4() {
+                rsim_routing::ospf::Version::V2
+            } else {
+                rsim_routing::ospf::Version::V3
+            };
+            (p.vrf.clone(), v)
+        })
+        .collect()
+}
+
 pub(crate) fn vrfs_of(r: &Rib) -> BTreeSet<String> {
     r.paths
         .iter()
