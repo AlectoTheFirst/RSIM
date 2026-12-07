@@ -20,6 +20,7 @@ mod profiles;
 mod routing_loop;
 mod scale;
 mod sdwan_site;
+mod wide_flood;
 
 pub use builders::*;
 pub use chain::chain;
@@ -35,6 +36,7 @@ pub use profiles::*;
 pub use routing_loop::routing_loop;
 pub use scale::*;
 pub use sdwan_site::{SdwanOpts, sdwan_site};
+pub use wide_flood::wide_flood;
 
 use rsim_engine::{Twin, TwinBuilder};
 
