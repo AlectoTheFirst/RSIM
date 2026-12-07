@@ -693,6 +693,11 @@ impl PacketSet {
         let r = self.run(&[], |ops| {
             let d = ops.predicate(pred.definite(), false)?;
             let u = ops.predicate(pred.upper(), true)?;
+            if d == u {
+                let matched = ops.dd.and(self.edge, d)?;
+                let unmatched = ops.dd.diff(self.edge, d)?;
+                return Ok((matched, Edge::FALSE, unmatched));
+            }
             let matched = ops.dd.and(self.edge, d)?;
             let rest = ops.dd.diff(self.edge, d)?;
             let unmatched = ops.dd.diff(rest, u)?;
@@ -1986,6 +1991,49 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_split_with_equal_bounds_gives_the_parts_of_the_general_split() {
+        use crate::predicate::{FlagsCond, Match, MatchFields, ValueCond};
+        let a = SetArena::standalone();
+        let all = PacketSet::from_spec(&a, &SetSpec::default());
+        let preds = [
+            RulePredicate::exact(Match::any()),
+            RulePredicate::exact(Match::any().with_protocol(ValueCond::one(PROTO_TCP))),
+            RulePredicate::exact(MatchFields {
+                protocol: ValueCond::one(PROTO_TCP),
+                tcp_flags: FlagsCond::Bits {
+                    mask: 0x12,
+                    value: 0x02,
+                },
+                ..MatchFields::any()
+            }),
+        ];
+        for pred in &preds {
+            let split = all.split(pred);
+            let general = all
+                .run(&[], |ops| {
+                    let d = ops.predicate(pred.definite(), false)?;
+                    let u = ops.predicate(pred.upper(), true)?;
+                    assert_eq!(d, u);
+                    let matched = ops.dd.and(all.edge, d)?;
+                    let rest = ops.dd.diff(all.edge, d)?;
+                    let unmatched = ops.dd.diff(rest, u)?;
+                    let uncertain = ops.dd.diff(rest, unmatched)?;
+                    Ok((matched, uncertain, unmatched))
+                })
+                .unwrap();
+            assert_eq!(
+                (
+                    split.matched.edge,
+                    split.uncertain.edge,
+                    split.unmatched.edge
+                ),
+                general
+            );
+            assert!(!split.matched.is_empty() && !split.unmatched.is_empty() || *pred == preds[0]);
+        }
     }
 
     #[test]
