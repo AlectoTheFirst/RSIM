@@ -411,7 +411,6 @@ fn run(t: &Twin, src: &str, dst: &str) -> Answer {
 
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),

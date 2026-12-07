@@ -504,8 +504,7 @@ fn lookup(e: Estate, device: &str, ingress: &str, dst: &str) -> (String, Vec<Str
     let a: Answer = Executor::new(&t).run(&q).expect("the query runs");
     let name = format!("{device}/route");
     a.branches()
-        .iter()
-        .flat_map(|b| &b.steps)
+        .flat_map(|b| b.steps)
         .find(|s| s.function.to_string() == name)
         .map(|s| {
             (
@@ -939,7 +938,9 @@ fn steps(e: Estate, device: &str, ingress: &str, dst: &str) -> Vec<String> {
         .with_ingress(device, ingress)
         .without_reply();
     let a: Answer = Executor::new(&t).run(&q).expect("the query runs");
-    a.branches()[0]
+    a.branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .map(|s| {
@@ -1090,7 +1091,10 @@ fn an_unhandled_line_of_a_replaced_iosxr_config_is_unknown_and_in_the_coverage()
         "{:?}",
         a.verdict()
     );
-    let steps: Vec<String> = a.branches()[0]
+    let steps: Vec<String> = a
+        .branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.reason.detail.clone())

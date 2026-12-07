@@ -444,7 +444,6 @@ fn run(t: &Twin, dst: &str) -> Answer {
 
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -745,8 +744,7 @@ fn a_routed_port_channel_to_the_pair_has_its_hand_off() {
 /// The assumptions of the steps of the branches of an answer.
 fn assumptions(a: &Answer) -> BTreeSet<String> {
     a.branches()
-        .iter()
-        .flat_map(|b| b.steps.iter().filter_map(|s| s.assumption.clone()))
+        .flat_map(|b| b.steps.into_iter().filter_map(|s| s.assumption.clone()))
         .collect()
 }
 
@@ -774,7 +772,6 @@ fn a_host_with_the_arp_rows_of_2_svi_macs_has_2_candidate_gateways() {
     );
     let first: BTreeSet<Option<AlternativeKind>> = a
         .branches()
-        .iter()
         .map(|b| b.steps[0].alternative.as_ref().map(|x| x.kind))
         .collect();
     assert_eq!(first, BTreeSet::from([Some(AlternativeKind::Candidate)]));
@@ -898,7 +895,7 @@ fn a_routed_port_channel_to_the_2_switches_of_the_pair_is_a_forwarding_choice() 
     let branches = show(&a);
     assert_eq!(branches.len(), 2, "{branches:#?}");
     let mut alternatives = Vec::new();
-    for (b, dev) in a.branches().iter().zip(["vpca", "vpcb"]) {
+    for (b, dev) in a.branches().zip(["vpca", "vpcb"]) {
         let step = b
             .steps
             .iter()
