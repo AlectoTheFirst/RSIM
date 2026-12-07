@@ -304,9 +304,9 @@ fn a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_b
         (p("198.51.100.0/24"), compared("O")),
         (p("203.0.113.0/24"), compared("O")),
     ]);
-    let attrs = |d, m| Attrs {
-        distance: Some(d),
-        metric: m,
+    let attrs = |d: u64, m: Option<u64>| Attrs {
+        distance: Value::One(d),
+        metric: Value::of([m]),
     };
     let sides = Sides {
         computed: BTreeMap::from([

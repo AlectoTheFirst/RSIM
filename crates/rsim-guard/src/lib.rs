@@ -19,12 +19,48 @@ pub enum Class {
     Seeded,
 }
 
-/// The administrative distance and the metric of the route of one prefix.
-/// `None` for a value that the side does not know.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The administrative distance or the metric of the routes of one prefix
+/// on one side of the guard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Value {
+    /// The side does not know the value.
+    #[default]
+    NotKnown,
+    /// Each route of the prefix has this value.
+    One(u64),
+    /// The values of the routes of the prefix. The routes have more than 1
+    /// value, or some routes have no value (`None`).
+    Mixed(BTreeSet<Option<u64>>),
+}
+
+impl Value {
+    /// The value of the routes of a prefix from the value of each route:
+    /// `NotKnown` with no route or with no value on each route, `One` with
+    /// 1 value on each route, else `Mixed`.
+    pub fn of(values: impl IntoIterator<Item = Option<u64>>) -> Value {
+        let set: BTreeSet<Option<u64>> = values.into_iter().collect();
+        let mut it = set.iter();
+        match (it.next(), it.next()) {
+            (None, _) | (Some(None), None) => Value::NotKnown,
+            (Some(Some(v)), None) => Value::One(*v),
+            (Some(_), Some(_)) => Value::Mixed(set),
+        }
+    }
+
+    /// True if both sides know the value and the values are not the same.
+    fn differs(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::NotKnown, _) | (_, Value::NotKnown) => false,
+            (a, b) => a != b,
+        }
+    }
+}
+
+/// The administrative distance and the metric of the routes of one prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Attrs {
-    pub distance: Option<u8>,
-    pub metric: Option<u32>,
+    pub distance: Value,
+    pub metric: Value,
 }
 
 /// The attributes of the routes of the computed and the collected table,
@@ -119,23 +155,26 @@ pub struct Row {
     pub spans: Vec<SourceSpan>,
 }
 
-/// True for a prefix in the loopback range or the link-local range, whose
-/// routes do not forward to another device.
+/// True for a prefix in the loopback ranges or the IPv6 link-local range,
+/// and for the IPv4 link-local prefix 169.254.0.0/16 itself. Their routes
+/// do not forward to another device.
 fn host_scope(p: &Prefix) -> bool {
     let inside = |range: &str| {
         let r: Prefix = range.parse().expect("a valid prefix");
         p.len() >= r.len() && r.contains(p.addr())
     };
-    ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"]
-        .into_iter()
-        .any(inside)
+    let link_local_v4: Prefix = "169.254.0.0/16".parse().expect("a valid prefix");
+    *p == link_local_v4
+        || ["127.0.0.0/8", "::1/128", "fe80::/10"]
+            .into_iter()
+            .any(inside)
 }
 
 /// The rows of one device and VRF in prefix order. `collected` is the
 /// route table of the collected rows, and `routes` holds the collected
 /// route of each prefix of the rows. A prefix of `collected` that `routes`
 /// does not hold, for example a local route of the config, is left out, and
-/// so is a loopback or link-local prefix. If no prefix of `routes` has a
+/// so is a prefix of `host_scope`. If no prefix of `routes` has a
 /// local route in `collected`, the computed local routes are left out. A
 /// computed route with no next hop that is not a local or a discard route
 /// is not computed, with its reason.
@@ -149,7 +188,8 @@ pub fn compare(
 }
 
 /// The rows of [`compare`], where a compared route also differs in the
-/// distance or the metric of `sides` when both sides know the value.
+/// distance or the metric of `sides` when both sides know the value and
+/// the values are not the same. A mixed value differs from 1 value.
 pub fn compare_with(
     vrf: &str,
     computed: &Fib,
@@ -256,16 +296,13 @@ pub fn compare_with(
                         if mine_view.next_hops != theirs_view.next_hops {
                             fields.push("next_hops");
                         }
-                        let a = sides.computed.get(&prefix).copied().unwrap_or_default();
-                        let b = sides.collected.get(&prefix).copied().unwrap_or_default();
-                        if let (Some(x), Some(y)) = (a.distance, b.distance)
-                            && x != y
-                        {
+                        let none = Attrs::default();
+                        let a = sides.computed.get(&prefix).unwrap_or(&none);
+                        let b = sides.collected.get(&prefix).unwrap_or(&none);
+                        if a.distance.differs(&b.distance) {
                             fields.push("distance");
                         }
-                        if let (Some(x), Some(y)) = (a.metric, b.metric)
-                            && x != y
-                        {
+                        if a.metric.differs(&b.metric) {
                             fields.push("metric");
                         }
                         let category = if fields.is_empty() {

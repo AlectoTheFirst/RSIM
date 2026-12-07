@@ -11,9 +11,9 @@ use rsim_routing::{Candidate, Origin, Platform, UNKNOWN_DISTANCE};
 /// The candidates of the collected routes that the calculation does not
 /// compare. A seeded route is an input of the calculation with its next
 /// hops and the default distance of the platform for its kind. A route that
-/// is not computed is an unknown candidate with [`lowest_distance`], so a
-/// computed next hop that resolves through it is unknown and no computed
-/// route other than a connected or a local route takes its prefix.
+/// is not computed is an unknown candidate with [`not_computed_distance`],
+/// so a computed next hop that resolves through it is unknown and no
+/// computed route other than a connected or a local route takes its prefix.
 pub fn outside(
     routes: &BTreeMap<Prefix, CollectedRoute>,
     collected: &Fib,
@@ -29,7 +29,7 @@ pub fn outside(
             Class::Seeded => out.push(Candidate::new(*p, distance(platform, r.kind), r)),
             Class::NotComputed(why) => out.push(Candidate::new(
                 *p,
-                lowest_distance(platform),
+                not_computed_distance(platform),
                 Route::unknown(r.kind, why.clone(), r.spans.clone()),
             )),
         }
@@ -39,36 +39,43 @@ pub fn outside(
 
 /// The distance and the metric of the computed routes of the install of
 /// `candidates` into `computed`, and of the collected routes from the
-/// selected rows `rows` of a prefix, its distance and its metric. A value
-/// of a collected prefix whose rows differ in it is not known.
+/// selected rows `rows` of a prefix, its distance and its metric, by
+/// [`rsim_guard::Value::of`]. The computed distance and metric of a prefix
+/// whose candidates of the installed kind have more than 1 distance are not
+/// known.
 pub fn sides(
     candidates: &[Candidate],
     computed: &Fib,
     rows: impl IntoIterator<Item = (Prefix, Option<u64>, Option<u64>)>,
 ) -> rsim_guard::Sides {
-    let attrs = |d: Option<u8>, m: Option<u32>| rsim_guard::Attrs {
-        distance: d,
-        metric: m,
-    };
+    use rsim_guard::{Attrs, Value};
     let computed = rsim_routing::installed_attributes(candidates, computed)
         .into_iter()
-        .map(|(p, (d, m))| (p, attrs(d, m)))
+        .map(|(p, (distances, metrics))| {
+            let attrs = if distances.len() == 1 {
+                Attrs {
+                    distance: Value::of(distances.into_iter().map(|d| Some(u64::from(d)))),
+                    metric: Value::of(metrics.into_iter().map(|m| m.map(u64::from))),
+                }
+            } else {
+                Attrs::default()
+            };
+            (p, attrs)
+        })
         .collect();
     type Values = Vec<(Option<u64>, Option<u64>)>;
     let mut seen: BTreeMap<Prefix, Values> = BTreeMap::new();
     for (p, d, m) in rows {
         seen.entry(p).or_default().push((d, m));
     }
-    let one = |v: Vec<Option<u64>>| -> Option<u64> {
-        let first = *v.first()?;
-        v.iter().all(|x| *x == first).then_some(first)?
-    };
     let collected = seen
         .into_iter()
         .map(|(p, list)| {
-            let d = one(list.iter().map(|x| x.0).collect()).and_then(|d| u8::try_from(d).ok());
-            let m = one(list.iter().map(|x| x.1).collect()).and_then(|m| u32::try_from(m).ok());
-            (p, attrs(d, m))
+            let attrs = Attrs {
+                distance: Value::of(list.iter().map(|x| x.0)),
+                metric: Value::of(list.iter().map(|x| x.1)),
+            };
+            (p, attrs)
         })
         .collect();
     rsim_guard::Sides {
@@ -86,27 +93,19 @@ pub struct IgpRoutes {
     pub through_default: bool,
 }
 
-/// The lowest distance of a route of `platform` other than a connected or a
-/// local route.
-pub fn lowest_distance(platform: Platform) -> u8 {
-    [
-        Origin::Static,
-        Origin::Ebgp,
-        Origin::Ibgp,
-        Origin::Ospf,
-        Origin::LocalBgp,
-    ]
-    .into_iter()
-    .map(|o| platform.distance(o))
-    .min()
-    .unwrap_or(UNKNOWN_DISTANCE)
+/// The distance of the unknown candidate of a collected route that is not
+/// computed: the distance of a connected route of `platform`. The install
+/// stage selects a connected or a local route of the prefix over a
+/// candidate of another kind, and the candidate over each other route.
+pub fn not_computed_distance(platform: Platform) -> u8 {
+    platform.distance(Origin::Connected)
 }
 
 /// The candidates of the computed route table of a VRF for the IGP view of
 /// the BGP calculation: `cands`, the candidates other than BGP, with the
 /// collected routes of `routes` that are not BGP routes. A seeded route is
 /// a candidate with the default distance of its kind. A route that is not
-/// computed is an unknown candidate with [`lowest_distance`].
+/// computed is an unknown candidate with [`not_computed_distance`].
 pub fn igp(
     mut cands: Vec<Candidate>,
     routes: &BTreeMap<Prefix, CollectedRoute>,
@@ -124,7 +123,7 @@ pub fn igp(
             Class::Seeded => cands.push(Candidate::new(*p, distance(platform, r.kind), r)),
             Class::NotComputed(why) => cands.push(Candidate::new(
                 *p,
-                lowest_distance(platform),
+                not_computed_distance(platform),
                 Route::unknown(r.kind, why.clone(), r.spans.clone()),
             )),
         }

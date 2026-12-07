@@ -375,14 +375,13 @@ fn order(list: &mut [Candidate]) {
 /// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
 
-/// The distance and the metric of each known route of `fib`, the install of
-/// `candidates`, from the candidates of its prefix with its kind. The
-/// distance is known when these candidates have one distance, and the
-/// metric when they have one metric.
+/// The distances and the metrics of the candidates of the prefix and the
+/// kind of each known route of `fib`, the install of `candidates`. A
+/// candidate with no metric adds `None` to the metrics.
 pub fn installed_attributes(
     candidates: &[Candidate],
     fib: &Fib,
-) -> BTreeMap<Prefix, (Option<u8>, Option<u32>)> {
+) -> BTreeMap<Prefix, (BTreeSet<u8>, BTreeSet<Option<u32>>)> {
     let mut by_prefix: BTreeMap<Prefix, Vec<&Candidate>> = BTreeMap::new();
     for c in candidates {
         by_prefix.entry(c.prefix).or_default().push(c);
@@ -399,14 +398,9 @@ pub fn installed_attributes(
             .copied()
             .filter(|c| c.route.kind == r.kind)
             .collect();
-        let one = |values: Vec<Option<u32>>| -> Option<u32> {
-            let first = *values.first()?;
-            values.iter().all(|v| *v == first).then_some(first)?
-        };
-        let distance = one(same.iter().map(|c| Some(u32::from(c.distance))).collect())
-            .and_then(|d| u8::try_from(d).ok());
-        let metric = one(same.iter().map(|c| c.metric).collect());
-        out.insert(p, (distance, metric));
+        let distances = same.iter().map(|c| c.distance).collect();
+        let metrics = same.iter().map(|c| c.metric).collect();
+        out.insert(p, (distances, metrics));
     }
     out
 }

@@ -962,7 +962,7 @@ fn a_gap_of_another_area_or_another_type_does_not_reach_an_lsa() {
 }
 
 #[test]
-fn the_router_and_network_lsas_of_a_left_out_process_are_not_computed() {
+fn the_router_lsa_of_a_left_out_process_is_not_computed_and_its_network_lsa_is_compared() {
     let mut built = db(Version::V2, Vec::new());
     built.gaps.push(gap(
         LsaType::Router,
@@ -994,7 +994,7 @@ fn the_router_and_network_lsas_of_a_left_out_process_are_not_computed() {
         vec![
             (R1, Category::NotComputed),
             (R2, Category::OnlyCollected),
-            ("192.0.2.0/24", Category::NotComputed),
+            ("192.0.2.0/24", Category::OnlyCollected),
         ]
     );
 }

@@ -76,6 +76,27 @@ struct Entry {
     spans: Vec<SourceSpan>,
     /// The advertising router and the prefix of each LSA.
     origins: Vec<(RouterId, Option<Prefix>)>,
+    /// The text of each OSPFv2 link of the router LSAs with a known scope.
+    scopes: BTreeMap<String, LinkScope>,
+}
+
+/// The subnet or the interface address of an OSPFv2 link of a router LSA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkScope {
+    /// The subnet of a stub link or of a transit link.
+    Subnet(Prefix),
+    /// The interface address of a point-to-point link.
+    Address(IpAddr),
+}
+
+impl LinkScope {
+    /// True if a prefix of `list` is the subnet or holds the address.
+    fn within(self, list: &[Prefix]) -> bool {
+        match self {
+            LinkScope::Subnet(p) => list.contains(&p),
+            LinkScope::Address(a) => list.iter().any(|q| q.contains(a)),
+        }
+    }
 }
 
 impl Entry {
@@ -151,10 +172,24 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The subnet of an OSPFv2 transit link as text, else the designated
+    /// router, by [`Index::v2_transit_subnet`].
+    fn v2_transit(&self, area: Option<AreaId>, id: Ipv4Addr, data: Option<Ipv4Addr>) -> String {
+        match self.v2_transit_subnet(area, id, data) {
+            Some(p) => p.to_string(),
+            None => format!("dr {id}"),
+        }
+    }
+
     /// The subnet of an OSPFv2 transit link: the network LSA of the area
     /// with the link ID as its link-state ID, else the network LSA of the
     /// area whose subnet holds the link data.
-    fn v2_transit(&self, area: Option<AreaId>, id: Ipv4Addr, data: Option<Ipv4Addr>) -> String {
+    fn v2_transit_subnet(
+        &self,
+        area: Option<AreaId>,
+        id: Ipv4Addr,
+        data: Option<Ipv4Addr>,
+    ) -> Option<Prefix> {
         let nets = || {
             self.lsas()
                 .filter(move |l| l.lsa_type == LsaType::Network && l.area == area)
@@ -167,10 +202,7 @@ impl<'a> Index<'a> {
                     .find(|p| p.contains(IpAddr::V4(d)))
             })
         };
-        match by_id.or_else(by_data) {
-            Some(p) => p.to_string(),
-            None => format!("dr {id}"),
-        }
+        by_id.or_else(by_data)
     }
 
     /// The key text of an OSPFv3 network: the prefixes of a network that
@@ -374,6 +406,25 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// The scope of an OSPFv2 link of a router LSA in `area`: the subnet of
+    /// a stub link with a contiguous mask or of a transit link, or the
+    /// interface address of a point-to-point link.
+    fn link_scope(&self, area: Option<AreaId>, l: &RouterLink) -> Option<LinkScope> {
+        if self.db.version != Version::V2 {
+            return None;
+        }
+        match (l.kind, l.data) {
+            (LinkKind::Stub, Some(mask)) => {
+                mask_len(mask).map(|len| LinkScope::Subnet(Prefix::new(IpAddr::V4(l.id), len)))
+            }
+            (LinkKind::Transit, data) => self
+                .v2_transit_subnet(area, l.id, data)
+                .map(LinkScope::Subnet),
+            (LinkKind::PointToPoint, Some(a)) => Some(LinkScope::Address(IpAddr::V4(a))),
+            (LinkKind::Stub | LinkKind::PointToPoint | LinkKind::Virtual, _) => None,
+        }
+    }
+
     /// The prefix of a summary, an external or an NSSA LSA, and the subnet
     /// of an OSPFv2 network LSA.
     fn prefix(&self, lsa: &Lsa) -> Option<Prefix> {
@@ -394,11 +445,16 @@ impl<'a> Index<'a> {
                 lsa.lsa_type,
                 key,
             );
-            out.entry(k).or_default().add(
-                fields,
-                lsa.span.clone(),
-                (lsa.adv_router, self.prefix(lsa)),
-            );
+            let e = out.entry(k).or_default();
+            e.add(fields, lsa.span.clone(), (lsa.adv_router, self.prefix(lsa)));
+            if let Body::Router { links } = &lsa.body {
+                for l in links {
+                    if let Some(scope) = self.link_scope(lsa.area, l) {
+                        e.scopes
+                            .insert(self.link_text(lsa.area, lsa.adv_router, l), scope);
+                    }
+                }
+            }
         }
         out
     }
@@ -406,40 +462,81 @@ impl<'a> Index<'a> {
 
 /// The first gap of `gaps` that reaches an LSA of the type `lsa_type` in
 /// `area` from `adv` with the prefix `prefix`. The gap must have `adv` as
-/// its link-state ID and `area` as its area. It reaches the LSA if its type
-/// is `lsa_type` and its reach is `All`, `InterArea` or `External`, if its
-/// reach is `Prefixes` and holds `prefix`, or if its reach is `Prefixes` and
-/// it and the LSA are router LSAs. A gap of a router with no router ID has
-/// the link-state ID 0.0.0.0 and reaches no LSA.
-fn reaching_gap(
-    gaps: &[Gap],
+/// its link-state ID, `area` as its area and `lsa_type` as its type. It
+/// reaches the LSA if its reach is `All`, `InterArea` or `External`, or if
+/// its reach is `Prefixes` and holds the prefix of the LSA. For a router
+/// LSA, `links` holds the scopes of its differing links, and a gap with
+/// prefixes reaches it if `links` is not empty and each scope is within
+/// the prefixes of the gap. A gap of a router with no router ID has the
+/// link-state ID 0.0.0.0 and reaches no LSA.
+fn reaching_gap<'a>(
+    gaps: &'a [Gap],
     lsa_type: LsaType,
     area: Option<AreaId>,
     adv: RouterId,
     prefix: Option<Prefix>,
-) -> Option<&Gap> {
+    links: &[LinkScope],
+) -> Option<&'a Gap> {
     gaps.iter().find(|g| {
         g.lsid == adv
             && g.area == area
+            && g.lsa_type == lsa_type
             && match &g.reach {
-                GapReach::All | GapReach::InterArea | GapReach::External => g.lsa_type == lsa_type,
-                GapReach::Prefixes(list) => {
-                    prefix.is_some_and(|p| list.contains(&p))
-                        || (g.lsa_type == LsaType::Router && lsa_type == LsaType::Router)
+                GapReach::All | GapReach::InterArea | GapReach::External => true,
+                GapReach::Prefixes(list) if lsa_type == LsaType::Router => {
+                    !links.is_empty() && links.iter().all(|s| s.within(list))
                 }
+                GapReach::Prefixes(list) => prefix.is_some_and(|p| list.contains(&p)),
                 GapReach::FromCost(_) => false,
             }
     })
 }
 
+/// The scopes of the links of the router LSAs of an entry that the built
+/// entry `built` and the collected entry `collected` do not share. The list
+/// is empty if such a link has no scope.
+fn differing_links(built: Option<&Entry>, collected: &Entry) -> Vec<LinkScope> {
+    let links = |e: Option<&Entry>| -> BTreeSet<String> {
+        e.into_iter()
+            .flat_map(|e| e.fields.iter())
+            .filter(|(name, _)| *name == "links")
+            .flat_map(|(_, values)| values.iter().cloned())
+            .collect()
+    };
+    let (b, c) = (links(built), links(Some(collected)));
+    let mut out = Vec::new();
+    for text in b.symmetric_difference(&c) {
+        let found = collected
+            .scopes
+            .get(text)
+            .or_else(|| built.and_then(|e| e.scopes.get(text)));
+        match found {
+            Some(p) => out.push(*p),
+            None => return Vec::new(),
+        }
+    }
+    out
+}
+
 /// The details of the gaps of `gaps` that reach the LSAs of a collected
-/// entry, joined with `; `, or `None` if no gap reaches an LSA of the entry.
-fn not_computed(gaps: &[Gap], key: &EntryKey, entry: &Entry) -> Option<String> {
+/// entry, with the built entry of its key `built`, joined with `; `, or
+/// `None` if no gap reaches an LSA of the entry.
+fn not_computed(
+    gaps: &[Gap],
+    key: &EntryKey,
+    built: Option<&Entry>,
+    entry: &Entry,
+) -> Option<String> {
     let (no_area, area, lsa_type, _) = key;
     let area = (!no_area).then_some(*area);
+    let links = if *lsa_type == LsaType::Router {
+        differing_links(built, entry)
+    } else {
+        Vec::new()
+    };
     let mut details: Vec<&str> = Vec::new();
     for (adv, prefix) in &entry.origins {
-        let g = reaching_gap(gaps, *lsa_type, area, *adv, *prefix)?;
+        let g = reaching_gap(gaps, *lsa_type, area, *adv, *prefix, &links)?;
         if !details.contains(&g.detail.as_str()) {
             details.push(&g.detail);
         }
@@ -501,9 +598,12 @@ fn lone_networks(
 ///
 /// A collected LSA with no built LSA of its key, or with a built LSA that
 /// differs, is not computed if a gap of `built.gaps` or `built.own_gaps`
-/// with its advertising router and its area reaches its type or its prefix,
-/// and the row holds the detail of the gap as its reason. A row that is not
-/// computed is outside the match rate.
+/// with its advertising router, its area and its type reaches it, and the
+/// row holds the detail of the gap as its reason. A gap with prefixes
+/// reaches a router LSA only if each differing link is an OSPFv2 stub or
+/// transit link of 1 of its prefixes or a point-to-point link with an
+/// address in 1 of them. A row that is not computed is outside the match
+/// rate.
 pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> {
     let mut b = Index::new(built);
     let mut c = Index::new(collected);
@@ -555,7 +655,7 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
                     if fields.is_empty() {
                         (Category::Match, fields)
                     } else {
-                        reason = not_computed(&gaps, k, c);
+                        reason = not_computed(&gaps, k, Some(b), c);
                         if reason.is_some() {
                             (Category::NotComputed, Vec::new())
                         } else {
@@ -565,7 +665,7 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
                 }
                 (Some(_), None) => (Category::OnlyBuilt, Vec::new()),
                 (None, c) => {
-                    reason = c.and_then(|c| not_computed(&gaps, k, c));
+                    reason = c.and_then(|c| not_computed(&gaps, k, None, c));
                     if reason.is_some() {
                         (Category::NotComputed, Vec::new())
                     } else {

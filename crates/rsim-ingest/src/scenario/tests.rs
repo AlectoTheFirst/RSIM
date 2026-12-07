@@ -98,6 +98,7 @@ fn run_doubt(
         collected: collected.clone(),
         rows,
         routes,
+        ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
     };
     let down = BTreeSet::from(["eth1".to_string()]);
     forward(
@@ -770,7 +771,7 @@ fn a_seeded_route_through_a_gateway_with_no_connected_route_is_unknown_when_the_
     let t = run(&col, &routes, &computed("base"), &computed("scenario"));
     let r = t.get(&p("0.0.0.0/0")).unwrap();
     assert!(r.next_hops().is_empty(), "{r:?}");
-    assert!(r.unknown_reason().is_some(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(SEED_GATEWAY_NOT_CONNECTED));
     assert_eq!(files(&r), ["collected", "layer 1: link-down r1:eth1"]);
     let on_link = t.get(&p("192.0.2.0/24")).unwrap();
     assert_eq!(on_link.next_hops(), [hop("eth2", "198.51.100.9")]);

@@ -6130,30 +6130,63 @@ fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::
 
 /// The database guard rows of a device: each built database against the
 /// collected database of the same VRF, version and process, else the one
-/// collected database of the same VRF and version. A version whose
-/// collected sections are not read in full is not compared.
+/// collected database of the same VRF and version, else an empty database.
+/// Then each collected database that no built database takes, against an
+/// empty database. A version whose collected sections are not read in full
+/// is not compared.
 fn ospf_guard(
     built: &[rsim_routing::ospf::Database],
     collected: &crate::ospf::DeviceOspf,
 ) -> Vec<rsim_guard::ospf::LsaRow> {
     use crate::bgp::Outcome;
-    let mut rows = Vec::new();
-    for b in built {
-        let complete = matches!(
-            collected.outcomes.get(&b.version).map(|o| o.outcome),
+    use rsim_routing::ospf::Database;
+    let complete = |v: rsim_routing::ospf::Version| {
+        matches!(
+            collected.outcomes.get(&v).map(|o| o.outcome),
             Some(Outcome::Complete | Outcome::CompleteEmpty)
-        );
-        if !complete {
+        )
+    };
+    let mut rows = Vec::new();
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    for b in built {
+        if !complete(b.version) {
             continue;
         }
-        let same: Vec<&rsim_routing::ospf::Database> = collected.of(b.version, &b.vrf).collect();
+        let same: Vec<usize> = collected
+            .databases
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.version == b.version && c.vrf == b.vrf)
+            .map(|(i, _)| i)
+            .collect();
         let pick = same
             .iter()
-            .find(|c| c.process == b.process)
-            .or_else(|| (same.len() == 1).then(|| &same[0]));
-        if let Some(c) = pick {
-            rows.extend(rsim_guard::ospf::compare_databases(b, c));
+            .copied()
+            .find(|i| collected.databases[*i].process == b.process)
+            .or_else(|| match same.as_slice() {
+                [one] => Some(*one),
+                _ => None,
+            });
+        match pick {
+            Some(i) => {
+                taken.insert(i);
+                rows.extend(rsim_guard::ospf::compare_databases(
+                    b,
+                    &collected.databases[i],
+                ));
+            }
+            None => {
+                let empty = Database::new(b.version, &b.vrf, &b.process);
+                rows.extend(rsim_guard::ospf::compare_databases(b, &empty));
+            }
         }
+    }
+    for (i, c) in collected.databases.iter().enumerate() {
+        if taken.contains(&i) || !complete(c.version) {
+            continue;
+        }
+        let empty = Database::new(c.version, &c.vrf, &c.process);
+        rows.extend(rsim_guard::ospf::compare_databases(&empty, c));
     }
     rows
 }
