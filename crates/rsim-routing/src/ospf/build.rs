@@ -1493,6 +1493,9 @@ impl<'a> Builder<'a> {
         let vrf = &p.cfg.vrf;
         let platform = p.input.platform;
         let rid = p.rid.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        // The subnets of the up OSPF interfaces. A redistribution of the
+        // connected routes leaves them out (FRR `ospf_distribute_check_connected`
+        // in `ospfd/ospf_zebra.c`).
         let own: BTreeSet<Prefix> = p
             .cfg
             .interfaces
@@ -1500,11 +1503,9 @@ impl<'a> Builder<'a> {
             .filter(|f| f.up)
             .flat_map(|f| f.address.into_iter().chain(f.secondaries.iter().copied()))
             .filter(|(a, len)| family_ok(version, *a) && *len <= max_len(*a))
-            .flat_map(|(a, len)| [Prefix::new(a, len), Prefix::host(a)])
+            .map(|(a, len)| Prefix::new(a, len))
             .collect();
-        let usable = |prefix: &Prefix| {
-            family_ok(version, prefix.addr()) && prefix.len() > 0 && !own.contains(prefix)
-        };
+        let usable = |prefix: &Prefix| family_ok(version, prefix.addr()) && prefix.len() > 0;
         // The subnets of the up OSPF interfaces, each with true if the rule
         // of the profile takes a gateway in it as the forwarding address.
         let rule = OspfProfile::of(platform).forwarding_address;
@@ -1569,8 +1570,15 @@ impl<'a> Builder<'a> {
                     continue;
                 }
             };
+            let connected = r.source == Source::Connected;
             let prefixes: Vec<Prefix> = list
-                .map(|l| l.iter().copied().filter(usable).collect())
+                .map(|l| {
+                    l.iter()
+                        .copied()
+                        .filter(usable)
+                        .filter(|x| !connected || !own.contains(x))
+                        .collect()
+                })
                 .unwrap_or_default();
             if r.source == Source::Static {
                 let unknown: Vec<Prefix> = p

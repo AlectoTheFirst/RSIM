@@ -504,6 +504,62 @@ fn a_redistribution_of_bgp_with_no_metric_on_nx_os_has_the_metric_1() {
 }
 
 #[test]
+fn a_redistribution_leaves_out_only_the_connected_subnets_of_the_ospf_interfaces() {
+    let mut r = router(
+        Platform::Nxos,
+        vec![process(
+            Version::V2,
+            Some("203.0.113.1"),
+            vec![
+                p2p("eth0", BACKBONE, "192.0.2.1/30"),
+                lo(BACKBONE, "198.51.100.1/24"),
+            ],
+        )],
+    );
+    r.config.processes[0].redistribute = vec![
+        redistribute(Source::Connected, None, None),
+        redistribute(Source::Static, None, None),
+        redistribute(Source::Bgp, None, None),
+    ];
+    r.connected.insert(
+        "default".to_string(),
+        vec![
+            pfx("192.0.2.0/30"),
+            pfx("198.51.100.0/24"),
+            pfx("203.0.113.64/26"),
+        ],
+    );
+    r.statics.insert(
+        "default".to_string(),
+        vec![pfx("192.0.2.0/30"), pfx("198.51.100.1/32")],
+    );
+    let mut bgp = rsim_routing::ospf::build::BgpRoutes::default();
+    bgp.routes.insert(pfx("192.0.2.1/32"), false);
+    r.bgp.insert("default".to_string(), bgp);
+    let built = twin(vec![("r1", r)]);
+    let externals: Vec<(Prefix, u32)> = find(
+        db(&built, "r1", Version::V2),
+        LsaType::External,
+        "203.0.113.1",
+    )
+    .into_iter()
+    .filter_map(|l| match l.body {
+        Body::External { prefix, metric, .. } => Some((prefix, metric)),
+        _ => None,
+    })
+    .collect();
+    assert_eq!(
+        externals,
+        vec![
+            (pfx("192.0.2.0/30"), 20),
+            (pfx("192.0.2.1/32"), 1),
+            (pfx("198.51.100.1/32"), 20),
+            (pfx("203.0.113.64/26"), 20),
+        ]
+    );
+}
+
+#[test]
 fn the_cost_is_the_configured_cost_else_the_reference_bandwidth_over_the_bandwidth() {
     let mut a = p2p("eth0", BACKBONE, "192.0.2.1/30");
     a.cost = None;
