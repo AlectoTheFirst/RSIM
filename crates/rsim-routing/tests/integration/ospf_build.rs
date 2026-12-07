@@ -559,6 +559,124 @@ fn a_redistribution_leaves_out_only_the_connected_subnets_of_the_ospf_interfaces
     );
 }
 
+/// The network of an interface address with its prefix length.
+fn subnet_of(address: &str) -> Prefix {
+    let (a, len) = address.split_once('/').unwrap();
+    Prefix::new(a.parse().unwrap(), len.parse().unwrap())
+}
+
+/// r1 with a loopback of the subnet `subnet` and a redistribution of the
+/// connected routes, and r2 on a point-to-point link with r1.
+fn connected_loopback(platform: Platform, version: Version, subnet: &str) -> Built {
+    let (a1, a2) = match version {
+        Version::V2 => ("192.0.2.1/30", "192.0.2.2/30"),
+        Version::V3 => ("2001:db8:12::1/64", "2001:db8:12::2/64"),
+    };
+    let network = subnet_of(subnet);
+    let make = |rid: &str, interfaces: Vec<OspfInterface>, n: &str| {
+        let mut r = router(platform, vec![process(version, Some(rid), interfaces)]);
+        r.link_local
+            .insert("eth0".to_string(), format!("fe80::{n}").parse().unwrap());
+        r
+    };
+    let mut r1 = make(
+        "203.0.113.1",
+        vec![p2p("eth0", BACKBONE, a1), lo(BACKBONE, subnet)],
+        "1",
+    );
+    r1.config.processes[0].redistribute = vec![redistribute(Source::Connected, None, None)];
+    r1.connected.insert("default".to_string(), vec![network]);
+    let r2 = make("203.0.113.2", vec![p2p("eth0", BACKBONE, a2)], "2");
+    twin(vec![("r1", r1), ("r2", r2)])
+}
+
+#[test]
+fn the_subnet_of_a_loopback_under_a_redistribution_of_connected_routes_follows_the_platform() {
+    let gap_at_r2 = |built: &Built, version: Version, subnet: &str| {
+        let network = subnet_of(subnet);
+        let d2 = db(built, "r2", version);
+        d2.gaps
+            .iter()
+            .any(|g| matches!(&g.reach, GapReach::Prefixes(x) if x.contains(&network)))
+    };
+    let external = |built: &Built, version: Version, subnet: &str| {
+        let network = subnet_of(subnet);
+        find(db(built, "r2", version), LsaType::External, "203.0.113.1")
+            .iter()
+            .any(|l| matches!(l.body, Body::External { prefix, .. } if prefix == network))
+    };
+    for platform in [Platform::Iosxe, Platform::Iosxr, Platform::Nxos] {
+        for (version, subnet) in [
+            (Version::V2, "198.51.100.1/24"),
+            (Version::V3, "2001:db8:ffff::1/64"),
+        ] {
+            let built = connected_loopback(platform, version, subnet);
+            assert!(
+                gap_at_r2(&built, version, subnet),
+                "{platform:?} {version:?}"
+            );
+            assert!(
+                !external(&built, version, subnet),
+                "{platform:?} {version:?}"
+            );
+        }
+    }
+    let frr = connected_loopback(Platform::FrrTraditional, Version::V2, "198.51.100.1/24");
+    assert!(!gap_at_r2(&frr, Version::V2, "198.51.100.1/24"));
+    assert!(!external(&frr, Version::V2, "198.51.100.1/24"));
+    let frr = connected_loopback(Platform::FrrTraditional, Version::V3, "2001:db8:ffff::1/64");
+    assert!(external(&frr, Version::V3, "2001:db8:ffff::1/64"));
+    let host = connected_loopback(Platform::Iosxe, Version::V2, "198.51.100.1/32");
+    assert!(!gap_at_r2(&host, Version::V2, "198.51.100.1/32"));
+}
+
+#[test]
+fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_is_a_gap() {
+    let make = |configured: Option<u32>| {
+        let mut l = lo(BACKBONE, "2001:db8:ffff::1/128");
+        l.cost = configured;
+        let mut r1 = router(
+            Platform::FrrTraditional,
+            vec![process(
+                Version::V3,
+                Some("203.0.113.1"),
+                vec![p2p("eth0", BACKBONE, "2001:db8:12::1/64"), l],
+            )],
+        );
+        r1.link_local
+            .insert("eth0".to_string(), "fe80::1".parse().unwrap());
+        let mut r2 = router(
+            Platform::FrrTraditional,
+            vec![process(
+                Version::V3,
+                Some("203.0.113.2"),
+                vec![p2p("eth0", BACKBONE, "2001:db8:12::2/64")],
+            )],
+        );
+        r2.link_local
+            .insert("eth0".to_string(), "fe80::2".parse().unwrap());
+        twin(vec![("r1", r1), ("r2", r2)])
+    };
+    let lo_prefix = pfx("2001:db8:ffff::1/128");
+    let profile = OspfProfile::of(Platform::FrrTraditional);
+    for configured in [None, Some(0)] {
+        let built = make(configured);
+        let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
+        let r = c.route(lo_prefix).expect("the route of the loopback");
+        assert_eq!((r.metric, r.unknown.clone()), (10, None), "{configured:?}");
+    }
+    let built = make(Some(5));
+    let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
+    assert!(
+        c.route(lo_prefix).map_or_else(
+            || c.absent_gap(lo_prefix).is_some(),
+            |r| r.unknown.is_some()
+        ),
+        "{:#?}",
+        c.routes
+    );
+}
+
 #[test]
 fn the_cost_is_the_configured_cost_else_the_reference_bandwidth_over_the_bandwidth() {
     let mut a = p2p("eth0", BACKBONE, "192.0.2.1/30");
@@ -1734,8 +1852,9 @@ fn forwarding_addresses(db: &Database, adv: &str) -> BTreeSet<IpAddr> {
         .collect()
 }
 
-#[test]
-fn an_nssa_border_router_with_a_higher_router_id_behind_a_gap_makes_the_translator_not_known() {
+/// The chain with r4 as an ASBR in the NSSA, r3 and r5 as NSSA border
+/// routers, and r6 between r4 and r5 with an unhandled line.
+fn nssa_translator_behind_gap() -> Built {
     let mut rs = asbr_routers(AreaType::Nssa);
     rs[1].1.config.processes[0]
         .interfaces
@@ -1767,7 +1886,12 @@ fn an_nssa_border_router_with_a_higher_router_id_behind_a_gap_makes_the_translat
     r5.areas.get_mut(&AREA2).unwrap().kind = AreaType::Nssa;
     rs.push(("r5", router(Platform::Iosxe, vec![r5])));
     rs.push(("r6", router(Platform::Iosxe, vec![r6])));
-    let built = twin(rs);
+    twin(rs)
+}
+
+#[test]
+fn an_nssa_border_router_with_a_higher_router_id_behind_a_gap_makes_the_translator_not_known() {
+    let built = nssa_translator_behind_gap();
     let d1 = db(&built, "r1", Version::V2);
     assert!(find(d1, LsaType::External, "203.0.113.3").is_empty());
     assert!(find(d1, LsaType::External, "203.0.113.5").is_empty());
@@ -1776,6 +1900,22 @@ fn an_nssa_border_router_with_a_higher_router_id_behind_a_gap_makes_the_translat
         && g.reach == GapReach::External
         && g.detail.contains("is not reached past a gap")));
     let c = calc(&built, "r1", "203.0.113.1");
+    assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
+}
+
+#[test]
+fn the_nssa_border_router_behind_a_gap_has_the_gap_of_the_unknown_translator() {
+    let built = nssa_translator_behind_gap();
+    let d5 = db(&built, "r5", Version::V2);
+    let translator = |g: &rsim_routing::ospf::Gap| {
+        g.lsa_type == LsaType::External
+            && g.reach == GapReach::External
+            && g.detail.contains("the NSSA translator of area")
+    };
+    assert!(d5.gaps.iter().any(translator), "{:#?}", d5.gaps);
+    assert!(!d5.own_gaps.iter().any(translator), "{:#?}", d5.own_gaps);
+    let c = compute(d5, ip("203.0.113.5"), &OspfProfile::of(Platform::Iosxe));
+    assert!(c.gaps.iter().any(translator), "{:#?}", c.gaps);
     assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
 }
 
@@ -1838,6 +1978,82 @@ fn the_nssa_default_route_is_not_translated() {
     let d3 = db(&built, "r3", Version::V2);
     assert!(d3.gaps.iter().all(|g| !matches!(&g.reach,
         GapReach::Prefixes(x) if x.contains(&pfx("0.0.0.0/0")))));
+}
+
+#[test]
+fn the_nssa_default_route_has_no_p_bit_and_no_forwarding_address() {
+    let mut rs = asbr_routers(AreaType::Nssa);
+    rs[3].1.config.processes[0].default_originate = Some(DefaultOriginate {
+        always: true,
+        metric: Some(1),
+        metric_type: None,
+        route_map: None,
+        span: SourceSpan::line("default", 1),
+    });
+    let built = twin(rs);
+    let d4 = db(&built, "r4", Version::V2);
+    let default: Vec<Body> = find(d4, LsaType::NssaExternal, "203.0.113.4")
+        .into_iter()
+        .filter(|l| matches!(l.body, Body::External { prefix, .. } if prefix == pfx("0.0.0.0/0")))
+        .map(|l| l.body.clone())
+        .collect();
+    assert_eq!(default.len(), 1);
+    assert!(
+        matches!(
+            default[0],
+            Body::External {
+                p_bit: false,
+                forwarding: None,
+                ..
+            }
+        ),
+        "{default:#?}"
+    );
+}
+
+#[test]
+fn an_nssa_border_router_gives_the_gateway_on_an_nssa_segment_as_forwarding_address_or_a_gap() {
+    let mut rs = chain(AreaType::Nssa, false);
+    rs[2].1.config.processes[0].interfaces[1] = lan("eth1", AREA2, "192.0.2.9/29");
+    rs[3].1.config.processes[0].interfaces[0] = lan("eth0", AREA2, "192.0.2.10/29");
+    let r3 = &mut rs[2].1;
+    r3.config.processes[0].redistribute = vec![redistribute(Source::Static, None, None)];
+    r3.statics
+        .insert("default".to_string(), vec![pfx("198.51.100.0/24")]);
+    r3.static_gateways.insert(
+        "default".to_string(),
+        BTreeMap::from([(
+            pfx("198.51.100.0/24"),
+            BTreeSet::from([IpAddr::V4(ip("192.0.2.11"))]),
+        )]),
+    );
+    let built = twin(rs);
+    let d4 = db(&built, "r4", Version::V2);
+    let fa: Vec<Option<IpAddr>> = find(d4, LsaType::NssaExternal, "203.0.113.3")
+        .into_iter()
+        .filter_map(|l| match l.body {
+            Body::External {
+                prefix, forwarding, ..
+            } if prefix == pfx("198.51.100.0/24") => Some(forwarding),
+            _ => None,
+        })
+        .collect();
+    let gap = d4
+        .gaps
+        .iter()
+        .any(|g| matches!(&g.reach, GapReach::Prefixes(x) if x.contains(&pfx("198.51.100.0/24"))));
+    assert!(
+        gap || fa == [Some(IpAddr::V4(ip("192.0.2.11")))],
+        "{fa:?} {:#?}",
+        d4.gaps
+    );
+    let c = compute(d4, ip("203.0.113.4"), &OspfProfile::of(Platform::Iosxe));
+    assert!(c.route(pfx("198.51.100.0/24")).is_none_or(|r| {
+        r.unknown.is_some()
+            || r.next_hops
+                .iter()
+                .all(|h| h.gateway == IpAddr::V4(ip("192.0.2.11")))
+    }));
 }
 
 #[test]
@@ -2449,4 +2665,86 @@ fn an_ospfv3_change_gives_the_routes_of_the_build_of_the_changed_configs() {
         vec![GapReach::Prefixes(vec![segment_a])]
     );
     assert!(delta.route(segment_a).is_some_and(|r| r.unknown.is_some()));
+}
+
+/// The routes of `delta` that are known are the routes of `full`, and each
+/// prefix of `full` with no route in `delta` has a gap in `delta`.
+fn sound(delta: &Calculation, full: &Calculation) -> Result<(), String> {
+    for r in delta.routes.iter().filter(|r| r.unknown.is_none()) {
+        let held = full
+            .route(r.prefix)
+            .map(|f| (f.path_type, f.metric, &f.next_hops));
+        if held != Some((r.path_type, r.metric, &r.next_hops)) {
+            return Err(format!(
+                "{} is {r:?} and the build gives {held:?}",
+                r.prefix
+            ));
+        }
+    }
+    for f in &full.routes {
+        if delta.route(f.prefix).is_none() && delta.absent_gap(f.prefix).is_none() {
+            return Err(format!("{} has no route and no gap", f.prefix));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_ospfv3_change_of_a_secondary_prefix_or_a_move_is_the_build_or_a_gap() {
+    let secondary = |d: &str, f: &mut OspfInterface| {
+        if d == "r3" && f.name == "eth1" {
+            f.secondaries.push(("2001:db8:3a::3".parse().unwrap(), 64));
+        }
+    };
+    let cases: Vec<(&str, Built, Built, V3Change)> = vec![
+        (
+            "transit cost with a secondary prefix",
+            v3_delta_twin(secondary),
+            v3_delta_twin(|d, f| {
+                secondary(d, f);
+                if d == "r3" && f.name == "eth1" {
+                    f.cost = Some(30);
+                }
+            }),
+            Box::new(|d| d.with_v3_interface_cost(ip("203.0.113.3"), 2, None, 30)),
+        ),
+        (
+            "transit interface with a secondary prefix in another area",
+            v3_delta_twin(secondary),
+            v3_delta_twin(|d, f| {
+                secondary(d, f);
+                if d == "r3" && f.name == "eth1" {
+                    f.area = AREA1;
+                }
+            }),
+            Box::new(|d| d.with_v3_interface_in_area(ip("203.0.113.3"), 2, None, AREA1)),
+        ),
+        (
+            "interface into an area with other routers",
+            v3_delta_twin(|d, f| {
+                if d == "r3" && f.name == "eth1" {
+                    f.area = AREA1;
+                }
+            }),
+            v3_delta_twin(|_, _| {}),
+            Box::new(|d| d.with_v3_interface_in_area(ip("203.0.113.3"), 2, None, BACKBONE)),
+        ),
+    ];
+    let profile = OspfProfile::of(Platform::Iosxe);
+    for (name, base, edited, change) in &cases {
+        let mut checked = 0;
+        for (device, rid) in V3_DEVICES {
+            let (changed, touched) = change(db(base, device, Version::V3));
+            if !touched {
+                continue;
+            }
+            checked += 1;
+            let delta = compute(&changed, ip(rid), &profile);
+            let full = compute(db(edited, device, Version::V3), ip(rid), &profile);
+            if let Err(e) = sound(&delta, &full) {
+                panic!("{name} at {device}: {e}\n{:#?}", delta.gaps);
+            }
+        }
+        assert!(checked > 0, "{name} changes no database");
+    }
 }

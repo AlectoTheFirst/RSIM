@@ -891,6 +891,39 @@ fn nssa_externals_and_the_nssa_default_route() {
 }
 
 #[test]
+fn an_nssa_forwarding_address_in_an_inter_area_route_is_a_gap_at_an_ios_xr_router() {
+    let d = db(vec![
+        router(
+            R4,
+            vec![
+                p2p(R2, "192.0.2.10", 10),
+                stub("192.0.2.8", MASK_30, 10),
+                stub(R4, MASK_32, 1),
+            ],
+            AREA_1,
+        ),
+        router(
+            R2,
+            vec![p2p(R4, "192.0.2.9", 10), stub("192.0.2.8", MASK_30, 10)],
+            AREA_1,
+        ),
+        summary("198.51.100.1/32", 11, R2, AREA_1),
+        nssa("203.0.113.0/26", 20, R2, Some("198.51.100.1"), AREA_1),
+    ]);
+    let prefix = pfx("203.0.113.0/26");
+    let nxos = run(&d, R4, Platform::Nxos);
+    assert!(nxos.route(prefix).is_none());
+    assert!(nxos.absent_gap(prefix).is_none());
+    let xr = run(&d, R4, Platform::Iosxr);
+    assert!(
+        xr.route(prefix).is_none_or(|r| r.unknown.is_some()),
+        "{:#?}",
+        xr.routes
+    );
+    assert!(xr.absent_gap(prefix).is_some(), "{:#?}", xr.gaps);
+}
+
+#[test]
 fn a_cost_change_moves_the_next_hop_and_keeps_the_database() {
     let observed = db(single_area());
     let (changed, touched) = observed.with_interface_cost(ip(R1), ip("192.0.2.1"), 40);
