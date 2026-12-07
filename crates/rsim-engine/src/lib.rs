@@ -15,5 +15,5 @@ pub use exec::{
 };
 pub use twin::{
     AttachmentKind, AttachmentRecord, BuildError, Candidate, EdgeInterface, Endpoint, Functions,
-    Twin, TwinBuilder, ingress_of,
+    PATH_RUN_ROOM, SET_RUN_ROOM, Twin, TwinBuilder, ingress_of,
 };
