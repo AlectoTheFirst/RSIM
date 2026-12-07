@@ -296,7 +296,7 @@ pub struct BgpResult {
 
 /// The routes of one prefix group: rows that the groups of a prefix
 /// equivalence class share, with the keys of the group.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Table {
     /// The routes in the order of [`RouteAt`], with the key indices of the
     /// group that computes them.
@@ -342,8 +342,10 @@ impl Table {
     }
 }
 
-/// The state of each route of a [`BgpResult`] by process and key.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The state of each route of a [`BgpResult`] by process and key. 2
+/// `Routes` are equal when they hold the same processes, the same keys and
+/// the same state of each route, with the rows of a class shared or not.
+#[derive(Clone, Debug, Default)]
 pub struct Routes {
     /// The device and the VRF of each process, in this order.
     processes: Vec<(String, String)>,
@@ -354,6 +356,14 @@ pub struct Routes {
     /// The table of each group, by the index of the group.
     tables: Vec<Table>,
 }
+
+impl PartialEq for Routes {
+    fn eq(&self, other: &Routes) -> bool {
+        self.processes == other.processes && self.keys == other.keys && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Routes {}
 
 impl Routes {
     /// The device and the VRF of each process, in their order.
@@ -3180,8 +3190,9 @@ fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u3
 /// EVPN route-target metadata, participating processes, links, leaks,
 /// originations, seeds, redistributed routes and aggregate dependencies in
 /// `net` as in `base_net`, and the collected selection decides nothing in
-/// `base`, the result of the group in `base_net`. The collected selections
-/// of `net` and `base_net` are not compared.
+/// `base`, the result of the group in `base_net`. A collected selection of a
+/// variable in `net` that differs from the one in `base_net` needs a `base`
+/// that the uniqueness check decides in each component with no note.
 fn same_group_inputs(
     net: &Net<'_>,
     keys: &BTreeSet<RouteKey>,
@@ -3303,7 +3314,18 @@ fn same_group_inputs(
             .collect()
     }
 
+    let unique = matches!(base.convergence, Convergence::Converged { note: None })
+        && base
+            .parts
+            .iter()
+            .all(|p| p.method == Method::UniquenessCheck && p.observed.is_empty());
     for v in 0..g.vars.len() {
+        if !unique
+            && let Some(o) = net.observed.get(&g.vars[v])
+            && base_net.observed.get(&bg.vars[v]) != Some(o)
+        {
+            return false;
+        }
         if var_id(net, &g, v) != var_id(base_net, &bg, v)
             || dom[v] != base_dom[v]
             || inlinks(net, &g, v) != inlinks(base_net, &bg, v)
@@ -4062,6 +4084,27 @@ mod tests {
     }
 
     #[test]
+    fn routes_with_shared_rows_equal_the_routes_of_each_group_alone() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let input = chain(&[
+            ("198.51.100.0/24", vec![span(10)]),
+            ("203.0.113.0/24", vec![span(11)]),
+        ]);
+        let (on, off) = with_and_without_classes(&input);
+        let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
+        assert!(Arc::ptr_eq(&p.rows, &q.rows));
+        assert_eq!(on.routes, off.routes);
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let at = off.routes.at("r3", DEFAULT_VRF, &key).unwrap();
+        let mut changed = off.routes.clone();
+        changed.set(
+            at,
+            RouteState::Unknown(Unknown::new(Reason::Internal, "a changed route")),
+        );
+        assert_ne!(on.routes, changed);
+    }
+
+    #[test]
     fn a_span_that_takes_2_spans_runs_its_group_alone() {
         let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
         let input = chain(&[
@@ -4660,6 +4703,77 @@ mod tests {
             &evpn_keys,
             &evpn_base_net,
             base_group
+        ));
+    }
+
+    #[test]
+    fn a_group_is_not_reused_when_the_input_adds_a_collected_selection_of_a_tie() {
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        let mut r1 = BgpProcess::new(
+            "r1",
+            DEFAULT_VRF,
+            Some(Platform::Iosxe),
+            Asn(64496),
+            v4(192, 0, 2, 100),
+        );
+        let mut seeds = Vec::new();
+        for (addr, id, asn) in [
+            (ip4(192, 0, 2, 1), v4(192, 0, 2, 1), 64497),
+            (ip4(192, 0, 2, 2), v4(192, 0, 2, 2), 64498),
+        ] {
+            r1.neighbors.insert(addr, Neighbor::new(addr, Asn(asn)));
+            seeds.push(Seed {
+                device: "r1".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                neighbor: addr,
+                key,
+                path: BgpPath::new(
+                    Peer {
+                        address: Some(addr),
+                        router_id: Some(id),
+                        asn: Asn(asn),
+                        kind: SessionKind::Ebgp,
+                    },
+                    Some(addr),
+                    AsPath::sequence(&[asn]),
+                ),
+                received: false,
+            });
+        }
+        let base_input = BgpInput {
+            processes: vec![r1],
+            seeds,
+            ..BgpInput::default()
+        };
+        let igp = FlatIgp;
+        let base_res = compute(&base_input, &igp).unwrap();
+        assert!(!base_res.groups[0].used_observed);
+        let mut new_input = base_input.clone();
+        new_input.observed.push(Observed {
+            device: "r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            key,
+            peers: BTreeSet::new(),
+            next_hops: BTreeSet::from([ip4(192, 0, 2, 1)]),
+        });
+        let fresh = compute(&new_input, &igp).unwrap();
+        let base = BaseBgp {
+            input: &base_input,
+            igp: &igp,
+            result: &base_res,
+        };
+        let reused =
+            compute_with(&new_input, &igp, &ComputeOptions::default(), Some(&base)).unwrap();
+        assert_eq!(reused.groups, fresh.groups);
+        assert_eq!(reused.routes, fresh.routes);
+        let net = Net::new(&new_input, &igp).unwrap();
+        let base_net = Net::new(&base_input, &igp).unwrap();
+        let keys = BTreeSet::from([key]);
+        assert!(!same_group_inputs(
+            &net,
+            &keys,
+            &base_net,
+            &base_res.groups[0]
         ));
     }
 }

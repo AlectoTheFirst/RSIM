@@ -317,8 +317,8 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
     assert_eq!(s.best.peer.address, Some(ip("10.0.0.1")));
     assert_eq!(s.best.cluster_list, vec![v4("10.0.0.1")]);
     assert_eq!(s.best.peer.router_id, Some(v4("10.0.0.11")));
-    // An iBGP neighbour of the VRF gets the imported path with the address
-    // of the session as its next hop.
+    // The advertisement of the imported path to an iBGP neighbour of the
+    // VRF is not known on NX-OS.
     let l2 = input
         .processes
         .iter()
@@ -326,7 +326,9 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
         .unwrap();
     let ce = neighbor("198.51.100.2", 65100, "198.51.100.1");
     match rsim_routing::bgp::export(l2, &ce, ip("198.51.100.1"), &key("10.1.1.0/24"), &s.best) {
-        rsim_routing::bgp::Offer::Path(p) => assert_eq!(p.next_hop, Some(ip("198.51.100.1"))),
+        rsim_routing::bgp::Offer::Unknown(u) => {
+            assert_eq!(u.reason, rsim_routing::bgp::Reason::VendorRuleNotKnown)
+        }
         o => panic!("{o:?}"),
     }
     assert!(
@@ -438,6 +440,23 @@ fn a_vrf_that_imports_one_prefix_from_2_leaves_through_the_reflector_converges()
 fn a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes() {
     let mut input = fabric();
     for p in input.processes.iter_mut().filter(|p| p.device == "l1") {
+        p.targets.evpn_next_hop = None;
+    }
+    let r = compute(&input, &View::default()).unwrap();
+    let Some(RouteState::Unknown(u)) = get(&r, &at("l2", "A", "10.1.1.0/24")) else {
+        panic!("{:?}", get(&r, &at("l2", "A", "10.1.1.0/24")));
+    };
+    assert!(u.to_string().contains("tunnel end not known"), "{u}");
+}
+
+#[test]
+fn an_importing_vrf_with_no_tunnel_end_gives_an_unknown_imported_route() {
+    let mut input = fabric();
+    for p in input
+        .processes
+        .iter_mut()
+        .filter(|p| p.device == "l2" && p.vrf == "A")
+    {
         p.targets.evpn_next_hop = None;
     }
     let r = compute(&input, &View::default()).unwrap();
