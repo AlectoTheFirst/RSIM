@@ -1149,16 +1149,59 @@ fn underlay_evpn(in_underlay: bool, leaf2_context: bool) -> rsim_ingest::bgp_bui
             }
             let mut collected = collected(n, &o);
             collected.routes.clear();
+            let mut sections = sections(n, &o);
+            if let Some((rows, _)) = sections.get_mut("interfaces") {
+                let added: String = ["loopback0", "Ethernet1/50", "Ethernet1/3"]
+                    .iter()
+                    .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up"}},"#))
+                    .collect();
+                *rows = String::from_utf8(rows.clone())
+                    .unwrap()
+                    .replace(r#""ROW_interface":["#, &format!(r#""ROW_interface":[{added}"#))
+                    .into_bytes();
+            }
             Input::Nxos {
                 name: format!("leaf{n}"),
                 config: text.into_bytes(),
                 file: format!("leaf{n}/config"),
                 collected,
-                sections: sections(n, &o),
+                sections,
             }
         })
         .collect();
     assemble(inputs).bgp_routing.expect("a BGP calculation")
+}
+
+/// The sessions, the refused sessions, the session changes, the notes and
+/// the state of each route of VRF RED of the BGP calculation `b`.
+fn red_states(b: &rsim_ingest::bgp_build::BgpBuild) -> String {
+    let mut out = format!(
+        "sessions: {:#?}\nrefused: {:?}\nchanged: {:?}\nnotes: {:?}\n",
+        b.input.sessions, b.refused, b.changed, b.notes
+    );
+    match b.result.as_deref() {
+        Some(Ok(r)) => {
+            for (at, state) in r.routes.iter() {
+                if r.routes.vrf(at) != "RED" {
+                    continue;
+                }
+                let state = match &*state {
+                    rsim_routing::bgp::RouteState::Unknown(u) => format!("unknown: {u}"),
+                    rsim_routing::bgp::RouteState::Selected(s) => {
+                        format!("selected via {:?}", s.best.next_hop)
+                    }
+                };
+                out.push_str(&format!(
+                    "{} {:?} {state}\n",
+                    r.routes.device(at),
+                    r.routes.key(at)
+                ));
+            }
+        }
+        Some(Err(e)) => out.push_str(&format!("bgp calculation not run: {e}\n")),
+        None => out.push_str("no bgp calculation\n"),
+    }
+    out
 }
 
 #[test]
@@ -1175,8 +1218,9 @@ fn an_evpn_route_whose_tunnel_end_is_reachable_in_the_underlay_vrf_is_imported()
         overlay
             .iter()
             .any(|o| o.prefix == lan && o.tunnel_ends == [ip("192.0.2.1")]),
-        "{overlay:#?}\n{:#?}",
-        b.gaps
+        "{overlay:#?}\n{:#?}\n{}",
+        b.gaps,
+        red_states(&b)
     );
 }
 
@@ -1190,9 +1234,10 @@ fn an_evpn_route_on_a_tunnel_end_whose_underlay_vrf_has_no_vrf_context_is_unknow
             .candidates
             .iter()
             .any(|c| c.prefix == lan && c.route.unknown_reason().is_some())),
-        "{:#?}\n{:#?}",
+        "{:#?}\n{:#?}\n{}",
         red.map(|r| &r.candidates),
-        b.gaps
+        b.gaps,
+        red_states(&b)
     );
     assert!(
         red.is_none_or(|r| r.overlay.iter().all(|o| o.prefix != lan)),
@@ -1215,7 +1260,7 @@ fn an_evpn_route_whose_tunnel_end_is_reachable_only_in_the_default_vrf_is_not_im
         .installed
         .get(&("leaf2".to_string(), "RED".to_string()))
         .is_some_and(|i| i.unknown.contains(&lan));
-    assert!(!unknown, "{:#?}", b.installed);
+    assert!(!unknown, "{:#?}\n{}", b.installed, red_states(&b));
     assert!(
         b.gaps
             .values()
