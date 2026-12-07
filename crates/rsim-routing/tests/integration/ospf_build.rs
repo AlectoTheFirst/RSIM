@@ -2946,3 +2946,31 @@ fn an_ospfv3_move_of_an_interface_drops_the_link_lsas_of_the_neighbours_that_it_
         assert!(!link_on(&after, far, "eth0"), "at {device}");
     }
 }
+
+#[test]
+fn an_ospfv3_move_of_a_loopback_of_another_router_with_no_known_prefixes_is_a_gap() {
+    let base = v3_delta_twin_with(|_, _| {}, normal_area1("r1"));
+    let edited = v3_delta_twin_with(
+        |d, f| {
+            if d == "r1" && f.name == "lo0" {
+                f.area = AREA1;
+            }
+        },
+        normal_area1("r1"),
+    );
+    let profile = OspfProfile::of(Platform::Iosxe);
+    for (device, rid) in V3_DEVICES.into_iter().filter(|(d, _)| *d != "r1") {
+        let (changed, touched) = db(&base, device, Version::V3).with_v3_interface_in_area(
+            ip("203.0.113.1"),
+            3,
+            None,
+            AREA1,
+        );
+        assert!(touched, "the move alters nothing at {device}");
+        let delta = compute(&changed, ip(rid), &profile);
+        let full = compute(db(&edited, device, Version::V3), ip(rid), &profile);
+        if let Err(e) = sound(&delta, &full) {
+            panic!("at {device}: {e}\n{:#?}", delta.gaps);
+        }
+    }
+}
