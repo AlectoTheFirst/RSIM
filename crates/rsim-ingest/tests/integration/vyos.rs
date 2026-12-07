@@ -373,8 +373,9 @@ mod twin {
     use std::net::IpAddr;
 
     use rsim_core::{
-        Destination, Encap, ExitPoint, FieldValue, Header, PROTO_TCP, PROTO_UDP, PacketSet, Prefix,
-        ReasonCode, SetSpec, Verdict,
+        Attr, Context, Destination, DeviceId, Encap, ExitPoint, FieldValue, FlowState, FunctionId,
+        Header, InterfaceId, Outcome, PROTO_TCP, PROTO_UDP, PacketSet, Prefix, ReasonCode,
+        SessionMatch, SetSpec, Verdict, VrfId, ZoneId,
     };
     use rsim_engine::{Answer, Executor, Query, Summary, Twin, TwinBuilder};
     use rsim_ingest::collected::{AddressRow, Collected, NeighbourRow, RouteRow, row_span};
@@ -443,11 +444,31 @@ mod twin {
     /// The twin of r1 in an estate whose devices have the addresses `twin`.
     fn build_in(config: &[u8], col: &Collected, twin: &BTreeSet<IpAddr>) -> (Twin, Vec<String>) {
         let cfg = vyos::read(&read_json(config).unwrap());
+        build_cfg(&cfg, col, twin)
+    }
+
+    /// The twin of r1 with the unhandled stanzas of the coverage report of
+    /// the config.
+    fn build_covered(config: &[u8]) -> Twin {
+        let doc = read_json(config).unwrap();
+        let tables =
+            rsim_ingest::route_tables::RouteTables::uniform(true, vyos::dynamic_vrfs(&doc));
+        let cov = rsim_ingest::classify(&doc, &vyos::table(&tables));
+        let mut cfg = vyos::read(&doc);
+        vyos::config::set_unhandled(&mut cfg, &cov.at);
+        build_cfg(&cfg, &collected(), &BTreeSet::new()).0
+    }
+
+    fn build_cfg(
+        cfg: &vyos::Config,
+        col: &Collected,
+        twin: &BTreeSet<IpAddr>,
+    ) -> (Twin, Vec<String>) {
         let low = vyos::lower(
             "r1",
             "r1/config".into(),
             &vyos::profile(),
-            &cfg,
+            cfg,
             col,
             &Default::default(),
             twin,
@@ -1486,6 +1507,136 @@ mod twin {
             !matches!(a.verdict(), Some(Verdict::Drop(_))),
             "{:?}",
             a.verdict()
+        );
+    }
+
+    /// The outcomes of the function `f` of `t` for a TCP packet from
+    /// 192.0.2.10 on eth0.10 in the zone LAN to `dst` in the zone `to`, with
+    /// the session state `session`.
+    fn outcomes(
+        t: &Twin,
+        f: &str,
+        (dst, to): (&str, &str),
+        session: Option<SessionMatch>,
+    ) -> Vec<Outcome> {
+        let arena = t.arena(None);
+        let input = PacketSet::single(&arena, &tcp("192.0.2.10", dst, 443));
+        let ctx = Context {
+            device: Attr::Known(DeviceId::new("r1")),
+            ingress_interface: Attr::Known(InterfaceId::new("eth0.10")),
+            vrf: Attr::Known(VrfId::new("default")),
+            src_zone: Attr::Known(ZoneId::new("LAN")),
+            dst_zone: Attr::Known(ZoneId::new(to)),
+            session: Attr::Known(session.unwrap_or_else(|| SessionMatch::New {
+                entry: input.clone(),
+            })),
+            ..Context::default()
+        };
+        let func = t
+            .function(&FunctionId::new(f))
+            .expect("the function exists");
+        func.apply(&input, &ctx, &FlowState::new())
+            .into_iter()
+            .map(|b| b.outcome)
+            .collect()
+    }
+
+    #[test]
+    fn the_state_policy_decides_a_session_before_an_unhandled_global_filter_and_a_new_packet_is_unknown()
+     {
+        let reply = || {
+            Some(SessionMatch::Reply {
+                device: DeviceId::new("r1"),
+                index: 0,
+            })
+        };
+        let forward = || {
+            Some(SessionMatch::Forward {
+                device: DeviceId::new("r1"),
+                index: 0,
+            })
+        };
+        for (hook, f, target, next) in [
+            ("forward", "r1/policy", ("203.0.113.99", "WAN"), "r1/snat"),
+            (
+                "input",
+                "r1/policy-local",
+                ("192.0.2.1", "LOCAL"),
+                "r1/deliver",
+            ),
+        ] {
+            let filter = |action: &str| {
+                super::edited(|v| {
+                    super::put(
+                        v,
+                        &["firewall", "ipv4", hook, "filter"],
+                        serde_json::json!({"default-action": "accept"}),
+                    );
+                    super::put(
+                        v,
+                        &[
+                            "firewall",
+                            "global-options",
+                            "state-policy",
+                            "established",
+                            "action",
+                        ],
+                        serde_json::json!(action),
+                    );
+                })
+            };
+            let (t, _) = build_from(&filter("accept"));
+            let pass = vec![Outcome::Forward(FunctionId::new(next))];
+            assert_eq!(outcomes(&t, f, target, reply()), pass, "{hook}");
+            assert_eq!(outcomes(&t, f, target, forward()), pass, "{hook}");
+            let new = outcomes(&t, f, target, None);
+            assert!(
+                !new.is_empty() && new.iter().all(|o| *o == Outcome::Unknown),
+                "{hook}: {new:?}"
+            );
+            let (t, _) = build_from(&filter("drop"));
+            assert_eq!(outcomes(&t, f, target, reply()), [Outcome::Drop], "{hook}");
+        }
+    }
+
+    #[test]
+    fn a_packet_on_a_vif_c_below_a_vif_s_with_an_unhandled_stanza_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth1", "vif-s", "100"],
+                serde_json::json!({
+                    "mac": "00:00:5e:00:53:99",
+                    "vif-c": {"20": {"address": "198.51.100.1/30"}}
+                }),
+            );
+        });
+        let t = build_covered(&config);
+        let a = run(&t, "eth1.100.20", tcp("198.51.100.2", "192.0.2.50", 443));
+        let (path, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        assert!(
+            path.contains(&"r1/in/eth1.100.20/unhandled".to_string()),
+            "{path:?}"
+        );
+    }
+
+    #[test]
+    fn a_packet_on_a_vif_of_vlan_4095_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["interfaces", "ethernet", "eth0", "vif", "4095"],
+                serde_json::json!({"address": "198.51.100.5/30"}),
+            );
+        });
+        let t = build_covered(&config);
+        let a = run(&t, "eth0.4095", tcp("198.51.100.6", "192.0.2.50", 443));
+        let (path, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        assert!(
+            path.contains(&"r1/in/eth0.4095/unhandled".to_string()),
+            "{path:?}"
         );
     }
 
