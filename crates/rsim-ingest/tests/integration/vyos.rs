@@ -185,6 +185,91 @@ fn a_disabled_next_hop_is_left_out_and_another_next_hop_option_is_unhandled() {
 }
 
 #[test]
+fn a_vlan_that_is_not_a_number_from_1_to_4094_is_an_unhandled_stanza_of_its_subinterface() {
+    use serde_json::json;
+    let eth0 = ["interfaces", "ethernet", "eth0"];
+    let at =
+        |rest: &[&'static str]| -> Vec<&'static str> { eth0.iter().chain(rest).copied().collect() };
+    let config = edited(|v| {
+        put(
+            v,
+            &at(&["vif", "4095"]),
+            json!({"address": "198.51.100.1/30"}),
+        );
+        put(v, &at(&["vif", "x"]), json!({"address": "198.51.100.5/30"}));
+        put(
+            v,
+            &at(&["vif-s", "0"]),
+            json!({"vif-c": {"20": {"address": "198.51.100.9/30"}}}),
+        );
+        put(
+            v,
+            &at(&["vif-s", "300"]),
+            json!({"vif-c": {"4096": {"address": "198.51.100.13/30"}}}),
+        );
+    });
+    let cfg = vyos::read(&read_json(&config).unwrap());
+    let iface = |n: &str| cfg.interfaces.iter().find(|i| i.name == n).unwrap();
+    for name in [
+        "eth0.4095",
+        "eth0.x",
+        "eth0.0",
+        "eth0.0.20",
+        "eth0.300.4096",
+    ] {
+        let i = iface(name);
+        assert!(i.tags.is_empty(), "{name}: {:?}", i.tags);
+        assert!(!i.unhandled.is_empty(), "{name}");
+    }
+    assert_eq!(iface("eth0.300").tags.len(), 1);
+    assert!(iface("eth0.300").unhandled.is_empty());
+}
+
+/// The config with the unhandled stanzas of its coverage report.
+fn with_coverage(config: &[u8]) -> vyos::Config {
+    let doc = read_json(config).unwrap();
+    let table = vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc)));
+    let cov = classify(&doc, &table);
+    let mut cfg = vyos::read(&doc);
+    vyos::config::set_unhandled(&mut cfg, &cov.at);
+    cfg
+}
+
+#[test]
+fn an_unhandled_stanza_of_a_port_or_an_s_tag_is_an_unhandled_stanza_of_each_subinterface_below_it()
+{
+    use serde_json::json;
+    let config = edited(|v| {
+        put(
+            v,
+            &["interfaces", "ethernet", "eth0", "mirror"],
+            json!({"ingress": "eth1"}),
+        );
+        put(
+            v,
+            &["interfaces", "ethernet", "eth1", "vif-s", "100"],
+            json!({"mac": "00:00:5e:00:53:99", "vif-c": {"20": {"address": "198.51.100.1/30"}}}),
+        );
+    });
+    let cfg = with_coverage(&config);
+    let unhandled = |n: &str| -> Vec<String> {
+        let i = cfg.interfaces.iter().find(|i| i.name == n).unwrap();
+        i.unhandled.iter().map(|(p, _)| p.clone()).collect()
+    };
+    for name in ["eth0", "eth0.10", "eth0.110"] {
+        assert_eq!(unhandled(name), ["interfaces/ethernet/*/mirror"], "{name}");
+    }
+    for name in ["eth1.100", "eth1.100.20"] {
+        assert_eq!(
+            unhandled(name),
+            ["interfaces/ethernet/*/vif-s/*/mac"],
+            "{name}"
+        );
+    }
+    assert!(unhandled("eth1").is_empty());
+}
+
+#[test]
 fn each_handled_stanza_is_read() {
     let doc = read_json(CONFIG).unwrap();
     let table = vyos::table(&RouteTables::uniform(true, vyos::dynamic_vrfs(&doc)));
@@ -1402,6 +1487,27 @@ mod twin {
             "{:?}",
             a.verdict()
         );
+    }
+
+    #[test]
+    fn a_second_local_zone_makes_the_packets_to_the_router_unknown() {
+        let (_, base) = first(&run(
+            &build().0,
+            "eth0.10",
+            tcp("192.0.2.10", "192.0.2.1", 22),
+        ));
+        assert!(!matches!(base, Verdict::Unknown(_)), "{base:?}");
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["firewall", "zone", "LOCAL2"],
+                serde_json::json!({"local-zone": {}, "default-action": "drop"}),
+            );
+        });
+        let (t, _) = build_from(&config);
+        let (path, v) = first(&run(&t, "eth0.10", tcp("192.0.2.10", "192.0.2.1", 22)));
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        assert!(path.contains(&"r1/policy-local".to_string()), "{path:?}");
     }
 
     #[test]
