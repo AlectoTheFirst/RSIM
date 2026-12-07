@@ -106,10 +106,12 @@ pub(super) enum Plan {
     None,
     Exact(Box<Tunnel>),
     /// The tunnel end exists, and the lowering cannot make it exact.
+    /// `underlay` is the VRF of the source interface, or the default VRF.
     Unknown {
         nve: String,
         why: String,
         lines: Lines,
+        underlay: String,
     },
 }
 
@@ -131,10 +133,17 @@ pub(super) fn plan(
     let Some(n) = &cfg.nve else {
         return Plan::None;
     };
+    let underlay = n
+        .source
+        .as_ref()
+        .and_then(|(src, _)| active.iter().find(|i| i.name.eq_ignore_ascii_case(src)))
+        .and_then(|i| i.vrf.clone())
+        .unwrap_or_else(|| super::lower::DEFAULT_VRF.to_string());
     let unknown = |why: String| Plan::Unknown {
         nve: n.name.clone(),
         why,
         lines: n.lines,
+        underlay: underlay.clone(),
     };
     let admin = n
         .admin_up
@@ -215,6 +224,11 @@ pub(super) fn plan(
             (Replication::Unstated, Some(g)) => g.clone(),
             (r, _) => r.clone(),
         };
+        if let Replication::Multicast(g) = &replication
+            && group(g).is_none()
+        {
+            return unknown(format!("VNI {}: multicast group {g} not read", m.vni));
+        }
         l2.insert(
             *vlan,
             L2Vni {
@@ -398,14 +412,24 @@ pub(super) fn plan(
     }))
 }
 
+/// The multicast group of a `mcast-group` value, or `None` for a value that
+/// is not one multicast address.
+fn group(g: &str) -> Option<IpAddr> {
+    g.parse::<IpAddr>().ok().filter(IpAddr::is_multicast)
+}
+
 /// The tunnel end address of the source interface `src`. On a switch of a
 /// lowered vPC domain, it is the secondary address, which both switches of
-/// the pair share; else it is the primary address.
+/// the pair share; else it is the primary address. A source interface in a
+/// VRF other than the default VRF gives an error.
 fn source_address(active: &[Interface], src: &str, vpc: bool) -> Result<IpAddr, String> {
     let i = active
         .iter()
         .find(|i| i.name.eq_ignore_ascii_case(src))
         .ok_or_else(|| format!("source interface {src} not active"))?;
+    if let Some(v) = i.vrf.as_deref().filter(|v| *v != super::lower::DEFAULT_VRF) {
+        return Err(format!("source interface {src} in VRF {v}"));
+    }
     let first = |secondary: bool| {
         i.addresses
             .iter()
@@ -546,7 +570,9 @@ impl L<'_> {
         };
         match plan {
             Plan::None => {}
-            Plan::Unknown { nve, why, lines } => {
+            Plan::Unknown {
+                nve, why, lines, ..
+            } => {
                 let f = "vxlan/unknown";
                 let s = self.sink(f, format!("{nve}: {why}"), self.span(*lines));
                 self.add(s);
@@ -588,6 +614,19 @@ impl L<'_> {
                 }
                 for peer in &peers {
                     let f = format!("vxlan/encap/{peer}");
+                    let not_up = match &t.peers {
+                        Ok(up) if up.iter().any(|p| p.0 == *peer) => None,
+                        Ok(_) if t.down.contains(peer) => Some(format!("NVE peer {peer} down")),
+                        Ok(_) => Some(format!("NVE peer {peer} not in the NVE peers")),
+                        Err(why) => Some(format!("NVE peer {peer}: {why}")),
+                    };
+                    if let Some(why) = not_up {
+                        let s = self.sink(&f, why, t.spans[0].clone());
+                        self.add(s);
+                        out.egress
+                            .insert(PortId::new(format!("{}({peer})", t.nve)), self.id(&f));
+                        continue;
+                    }
                     let mut spans = t.spans.clone();
                     if let Some((_, s)) = t.peers.iter().flatten().find(|p| p.0 == *peer) {
                         spans.push(s.clone());
@@ -612,12 +651,8 @@ impl L<'_> {
                 let mut groups: BTreeSet<IpAddr> = BTreeSet::new();
                 for (v, x) in &t.l2 {
                     let group = match &x.replication {
-                        Replication::Multicast(g) => g
-                            .split('/')
-                            .next()
-                            .and_then(|a| a.parse::<IpAddr>().ok())
-                            .filter(IpAddr::is_multicast),
-                        _ => None,
+                        Replication::Multicast(g) => group(g),
+                        Replication::Ingress | Replication::Unstated => None,
                     };
                     if let Some(g) = group {
                         let f = format!("vxlan/encap/{g}");
@@ -789,12 +824,17 @@ impl L<'_> {
         let guide = SourceSpan::line(VXLAN_GUIDE, 1);
         let t = match plan {
             Plan::None => return None,
-            Plan::Unknown { nve, why, lines } => {
+            Plan::Unknown {
+                nve,
+                why,
+                lines,
+                underlay,
+            } => {
                 let meta = self.meta("vxlan-decap", vec![self.span(*lines), guide]);
                 let plain = Some(self.id(local));
                 self.add(VxlanDecap {
                     meta,
-                    underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                    underlay: VrfId::new(underlay),
                     local_ends: None,
                     vnis: BTreeMap::new(),
                     plain,
@@ -844,10 +884,13 @@ impl L<'_> {
             Some(_) => Unmatched::Next(self.id("vxlan-decap-l3")),
             None => Unmatched::Drop,
         };
-        let mut ends = vec![t.source, t.routed_source];
+        let mut routed_ends = vec![t.source, t.routed_source];
+        routed_ends.sort();
+        routed_ends.dedup();
+        let mut ends = routed_ends.clone();
         ends.extend(t.l2.values().filter_map(|x| match &x.replication {
-            Replication::Multicast(g) => g.parse::<IpAddr>().ok(),
-            _ => None,
+            Replication::Multicast(g) => group(g),
+            Replication::Ingress | Replication::Unstated => None,
         }));
         ends.sort();
         ends.dedup();
@@ -877,7 +920,7 @@ impl L<'_> {
             self.add(VxlanDecap {
                 meta,
                 underlay: VrfId::new(super::lower::DEFAULT_VRF),
-                local_ends: Some(ends),
+                local_ends: Some(routed_ends),
                 vnis: l3,
                 plain,
                 port: None,
@@ -924,7 +967,7 @@ impl L<'_> {
                 local: t
                     .l3
                     .iter()
-                    .filter_map(|(v, x)| Some((VrfId::new(v), *x.rmac.as_ref().ok()?)))
+                    .map(|(v, x)| (VrfId::new(v), x.rmac.clone()))
                     .collect(),
                 peers: t.peer_rmacs.iter().map(|(a, (m, _))| (*a, *m)).collect(),
                 twin: t
