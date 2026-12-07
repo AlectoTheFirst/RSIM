@@ -104,18 +104,27 @@ pub fn lower(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
     ext: &External,
 ) -> (Lowered, Summary) {
-    let names = super::names(cfg);
-    let mut st = state::read(sections, &names);
+    lower_state(device, file, profile, cfg, state_of(cfg, sections), ext)
+}
+
+/// The parsed sections of an IOS-XE device for [`lower_state`] and
+/// [`igp_tables`].
+pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) -> State {
+    state::read(sections, &super::names(cfg))
+}
+
+/// The config that the functions of the lowering share with NX-OS.
+fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     let mut acls = cfg.acls.clone();
     for acl in acls.values_mut() {
         place_unreadable(acl);
     }
-    let (vlans, unknown_vlans) = super::layer2::vlans(cfg, &st);
-    let shared = nxos::Config {
+    let (vlans, unknown_vlans) = super::layer2::vlans(cfg, st);
+    nxos::Config {
         acls,
         nat_rules: cfg.nat_rules.clone(),
         nat_pools: cfg.nat_pools.clone(),
-        interfaces: super::layer2::interfaces(cfg, &st),
+        interfaces: super::layer2::interfaces(cfg, st),
         vlans,
         vlan_lines: cfg.vlans.iter().map(|v| v.lines).collect(),
         unknown_vlans,
@@ -123,30 +132,137 @@ pub fn lower(
         hostname: cfg.hostname.clone(),
         gates: cfg.gates.clone(),
         ..nxos::Config::default()
+    }
+}
+
+/// The interface states of a device of an add-device layer with no
+/// interface section: each interface that is not shut down is up, with a
+/// synthetic MAC.
+fn added_interfaces(
+    l: &L,
+    device: &str,
+    cfg: &Config,
+) -> BTreeMap<String, crate::iosxr::state::IfState> {
+    let mut map = BTreeMap::new();
+    for i in &cfg.interfaces {
+        if i.admin_up == Some(false) {
+            continue;
+        }
+        map.insert(
+            i.name.clone(),
+            crate::iosxr::state::IfState {
+                oper_up: Some(true),
+                admin_down: false,
+                mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                speed_mbps: None,
+                full_duplex: None,
+                mtu: None,
+                span: l.span(i.lines),
+            },
+        );
+    }
+    map
+}
+
+/// The IGP candidates of each VRF of the route tables of [`lower_state`],
+/// with no other function of the lowering.
+pub fn igp_tables(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    st: &State,
+    ext: &External,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let names = super::names(cfg);
+    let shared = shared_config(cfg, st);
+    let mut l = L::new(device, file, profile, &shared);
+    let added;
+    let st = if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.l3.interfaces.is_none()
+    {
+        let mut x = st.clone();
+        x.l3.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
+        added = x;
+        &added
+    } else {
+        st
     };
+    let active = ports(&mut l, cfg, st);
+    let groups = groups(&mut l, cfg, st, &active, &names);
+    let vips = vips(&groups, &active);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let rib = st.l3.rib.as_ref().and_then(|x| x.as_ref().ok());
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|p| p.vrf().to_string()));
+    if let Some(r) = rib {
+        vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
+        vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+    }
+    let other_vrf = |v: &str| format!("next hop in VRF {v} not lowered");
+    let resolver = crate::iosxr::lower::resolver(rib, &vrfs);
+    let addressed: BTreeSet<String> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| !i.addresses.is_empty())
+        .map(|i| i.name.clone())
+        .collect();
+    for v in &vrfs {
+        let next = vrf_next(st, v);
+        let hops = Hops {
+            next: &next,
+            other_vrf: &other_vrf,
+            learned: super::profile::LEARNED_CODES,
+            statics: super::profile::STATIC_CODES,
+            dynamic: &cfg.dynamic_vrfs,
+            resolver: &resolver,
+            computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+            config_statics: &cfg.static_routes,
+            names: &names,
+            addressed: &addressed,
+            ospf: ext.ospf.as_ref(),
+            platform: Platform::Iosxe,
+            pass: &ext.pass,
+            bgp: &ext.bgp,
+        };
+        fib(&mut l, v, &active, rib, &vips, &hops);
+    }
+    l.out.igp
+}
+
+/// The function of the next hops of the route table of a VRF: the NAT of
+/// the inside to outside direction for the default VRF, the next-hop
+/// resolution for a VRF whose ARP table the section `arp_vrfs` gives, and
+/// else `arp/<vrf>`.
+fn vrf_next(st: &State, vrf: &str) -> String {
+    if vrf == DEFAULT_VRF {
+        "snat".to_string()
+    } else if vrf_arp_state(st, vrf).is_ok() {
+        "nexthop".to_string()
+    } else {
+        format!("arp/{vrf}")
+    }
+}
+
+/// [`lower`] with the sections parsed by [`state_of`].
+pub fn lower_state(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    mut st: State,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let names = super::names(cfg);
+    let shared = shared_config(cfg, &st);
     let mut l = L::new(device, file, profile, &shared);
     if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
         && st.l3.interfaces.is_none()
     {
-        let mut map = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if i.admin_up == Some(false) {
-                continue;
-            }
-            map.insert(
-                i.name.clone(),
-                crate::iosxr::state::IfState {
-                    oper_up: Some(true),
-                    admin_down: false,
-                    mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
-                    speed_mbps: None,
-                    full_duplex: None,
-                    mtu: None,
-                    span: l.span(i.lines),
-                },
-            );
-        }
-        st.l3.interfaces = Some(Ok(map));
+        st.l3.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
     }
     for (name, e) in [
         ("interfaces", error(&st.l3.interfaces)),
@@ -358,13 +474,7 @@ pub fn lower(
         .collect();
     for v in &vrfs {
         let arp_of_vrf = vrf_arp_state(&st, v);
-        let next = if v == DEFAULT_VRF {
-            "snat".to_string()
-        } else if arp_of_vrf.is_ok() {
-            "nexthop".to_string()
-        } else {
-            format!("arp/{v}")
-        };
+        let next = vrf_next(&st, v);
         let hops = Hops {
             next: &next,
             other_vrf: &other_vrf,

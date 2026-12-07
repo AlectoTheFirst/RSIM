@@ -126,56 +126,52 @@ fn routed_port(i: &Interface) -> &str {
     i.name.split_once('.').map_or(i.name.as_str(), |x| x.0)
 }
 
-/// Lowers one NX-OS switch. `sections` holds the JSON sections of
-/// [`super::SECTIONS`], each with its file name. `ext` gives the links and
-/// the endpoints from the estate. Gives the summary of the switch for the
-/// estate too.
-pub fn lower(
-    device: &str,
-    file: SourceFile<'_>,
-    profile: &VendorProfile,
+/// The parsed sections of an NX-OS switch for [`lower_state`] and
+/// [`igp_tables`].
+pub fn state_of(
     cfg: &Config,
     col: &Collected,
     sections: &BTreeMap<String, (Vec<u8>, String)>,
-    ext: &External,
-) -> (Lowered, Summary) {
-    let mut sum = Summary::default();
-    let mut l = L {
-        dev: device,
-        file,
-        profile,
-        cfg,
-        out: Lowered::default(),
-    };
+) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read(sections, &names);
-    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-    let col_owned;
-    let col = if added && col.links.is_empty() {
-        let mut c = col.clone();
-        for i in &cfg.interfaces {
-            if i.admin_up == Some(false) {
-                continue;
-            }
-            c.links.push(crate::collected::LinkRow {
-                interface: i.name.as_str().into(),
-                mac: Some(Typed::new(&format!(
-                    "{:?}",
-                    crate::scenario::synthetic_mac(device, &i.name)
-                ))),
-                admin_up: None,
-                oper_state: None,
-                parent: None,
-                vlan: None,
-                span: l.span(i.lines),
-            });
-        }
-        col_owned = c;
-        &col_owned
-    } else {
-        col
-    };
     st.no_mac_table = !super::state::mac_table_collected(sections, !col.macs.is_empty());
+    st
+}
+
+/// The collected state of a device of an add-device layer with no link
+/// rows: a link row with a synthetic MAC for each interface that is not
+/// shut down.
+fn added_links(l: &L, device: &str, cfg: &Config, col: &Collected) -> Collected {
+    let mut c = col.clone();
+    for i in &cfg.interfaces {
+        if i.admin_up == Some(false) {
+            continue;
+        }
+        c.links.push(crate::collected::LinkRow {
+            interface: i.name.as_str().into(),
+            mac: Some(Typed::new(&format!(
+                "{:?}",
+                crate::scenario::synthetic_mac(device, &i.name)
+            ))),
+            admin_up: None,
+            oper_state: None,
+            parent: None,
+            vlan: None,
+            span: l.span(i.lines),
+        });
+    }
+    c
+}
+
+/// The layer 3 interfaces that the lowering lowers: each interface that is
+/// not down and has an address, with its unhandled lines.
+fn active_interfaces(
+    l: &mut L,
+    cfg: &Config,
+    st: &super::state::State,
+    added: bool,
+) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
@@ -226,6 +222,111 @@ pub fn lower(
         }
         active.push(i);
     }
+    active
+}
+
+/// The IGP candidates of each VRF of the route tables of [`lower_state`],
+/// with no other function of the lowering.
+pub fn igp_tables(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    st: &super::state::State,
+    ext: &External,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let mut l = L {
+        dev: device,
+        file,
+        profile,
+        cfg,
+        out: Lowered::default(),
+    };
+    let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+    let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
+    let col = synthetic.as_ref().unwrap_or(col);
+    let active = active_interfaces(&mut l, cfg, st, added);
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let gws = l.gateways(&active, st, col, &names, super::layer2::vpc_ok(cfg, st));
+    let tunnel = super::vxlan::plan(
+        cfg,
+        st,
+        &active,
+        &gws,
+        ext.vpc_peer.as_ref(),
+        &ext.tunnel_ends,
+        added,
+        &mut l,
+    );
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|i| vrf_of(i).to_string()));
+    let encap_l3 = l.vxlan_encap_l3(&tunnel);
+    let resolver = resolver(col, &names, st);
+    let vx = Vx {
+        st,
+        tunnel: &tunnel,
+        encap: encap_l3.as_ref(),
+        resolver: &resolver,
+        pass: &ext.pass,
+        bgp: &ext.bgp,
+    };
+    for v in &vrfs {
+        let vips: Vec<(IpAddr, Vec<SourceSpan>)> = active
+            .iter()
+            .filter(|i| vrf_of(i) == v.as_str())
+            .filter_map(|i| gws.get(&i.name))
+            .flat_map(|g| g.active.iter().map(|(_, a, s)| (*a, s.clone())))
+            .collect();
+        l.fib(v, &active, col, &names, &vips, "snat", &vx, true);
+    }
+    l.out.igp
+}
+
+/// Lowers one NX-OS switch. `sections` holds the JSON sections of
+/// [`super::SECTIONS`], each with its file name. `ext` gives the links and
+/// the endpoints from the estate. Gives the summary of the switch for the
+/// estate too.
+pub fn lower(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let st = state_of(cfg, col, sections);
+    lower_state(device, file, profile, cfg, col, st, ext)
+}
+
+/// [`lower`] with the sections parsed by [`state_of`].
+pub fn lower_state(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    st: super::state::State,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let mut sum = Summary::default();
+    let mut l = L {
+        dev: device,
+        file,
+        profile,
+        cfg,
+        out: Lowered::default(),
+    };
+    let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
+    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
+    let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
+    let col = synthetic.as_ref().unwrap_or(col);
+    let active = active_interfaces(&mut l, cfg, &st, added);
     let nat_ifs = |role: NatRole| -> BTreeSet<InterfaceId> {
         active
             .iter()
@@ -234,7 +335,6 @@ pub fn lower(
             .collect()
     };
     let gws = l.gateways(&active, &st, col, &names, super::layer2::vpc_ok(cfg, &st));
-    let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let tunnel = super::vxlan::plan(
         cfg,
         &st,
