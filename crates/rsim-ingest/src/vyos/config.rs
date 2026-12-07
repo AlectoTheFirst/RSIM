@@ -692,10 +692,10 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
 
 fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
     for (family, f) in [("ipv4", Family::V4), ("ipv6", Family::V6)] {
-        if fw.at(&[family, "forward"]).is_some() {
+        if fw.at(&[family, "forward", "filter"]).is_some() {
             c.forward_filter.push(f);
         }
-        if fw.at(&[family, "input"]).is_some() {
+        if fw.at(&[family, "input", "filter"]).is_some() {
             c.input_filter.push(f);
         }
         c.output_filter |= fw.at(&[family, "output"]).is_some();
