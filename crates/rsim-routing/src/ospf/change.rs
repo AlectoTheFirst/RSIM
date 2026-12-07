@@ -12,7 +12,7 @@ use rsim_core::{Prefix, SourceSpan};
 use super::spf::v2_prefix;
 use super::{
     AreaId, AreaType, BACKBONE, Body, Database, Gap, GapReach, LinkKind, Lsa, LsaKey, LsaType,
-    Reference, RouterId, RouterLink, Version,
+    Neighbor, Reference, RouterId, RouterLink, Version,
 };
 
 /// True when the interface of a router at `address` with subnet `prefix` gives
@@ -1135,6 +1135,16 @@ impl Database {
         (new, changed)
     }
 
+    /// Removes the link LSAs that each router of `severed` advertises on
+    /// the interface of the calculating router that `severed` names with it.
+    fn v3_drop_link_lsas(&mut self, severed: &[(RouterId, String)]) {
+        self.lsas.retain(|_, l| {
+            !(l.lsa_type == LsaType::Link
+                && matches!(&l.body, Body::Link { interface: Some(i), .. }
+                    if severed.iter().any(|(r, n)| *r == l.adv_router && n == i)))
+        });
+    }
+
     /// The prefixes of the interface `interface_id` of `router`:
     /// `prefixes`, else those of the interface of the calculating router,
     /// else those of the link LSA of the interface.
@@ -1340,7 +1350,9 @@ impl Database {
     /// gap of the prefixes in the old area and in `area`, and so is a move
     /// of a router with no router LSA in the old area. A prefix that the
     /// database shows on another interface of the router stays in the old
-    /// area and is a gap of that prefix. A move into an area with a router
+    /// area and is a gap of that prefix. The calculating router drops the
+    /// neighbours that the move separates from it and their link LSAs on
+    /// its interface. A move into an area with a router
     /// LSA of another router is a gap of the shortest path tree from the
     /// cost 0 (`GapReach::FromCost(0)`). A move of an interface of the
     /// calculating router keeps the area types of the areas of its router
@@ -1492,6 +1504,14 @@ impl Database {
                 Some(ps) => ps,
                 None => resolved.clone(),
             };
+            let link_key = LsaKey {
+                no_area: false,
+                area: old,
+                lsa_type: LsaType::Link,
+                lsid: network_lsid(interface_id),
+                adv_router: router,
+            };
+            let has_link = new.lsas.contains_key(&link_key);
             if let Some(ps) = &prefixes_here {
                 let removable: Vec<Prefix> =
                     ps.iter().copied().filter(|p| !shared.contains(p)).collect();
@@ -1500,17 +1520,22 @@ impl Database {
                     metric.get_or_insert(m);
                 }
                 let kept: Vec<Prefix> = ps.iter().copied().filter(|p| shared.contains(p)).collect();
+                let existing = new
+                    .v3_router_prefix_lsas(Some(old), router)
+                    .iter()
+                    .flat_map(|l| prefix_entries(l).to_vec())
+                    .find(|(p, _)| kept.contains(p));
+                if let Some((_, m)) = existing {
+                    found = true;
+                    metric.get_or_insert(m);
+                }
+                if has_link {
+                    found = true;
+                }
                 if found && !kept.is_empty() {
                     new.v3_shared_gap(old, router, interface_id, kept);
                 }
             }
-            let link_key = LsaKey {
-                no_area: false,
-                area: old,
-                lsa_type: LsaType::Link,
-                lsid: network_lsid(interface_id),
-                adv_router: router,
-            };
             if let Some(link) = new.lsas.remove(&link_key) {
                 found = true;
                 new.lsas.insert(
@@ -1603,11 +1628,18 @@ impl Database {
                     names.push(iface.name.clone());
                 }
             }
+            let severed: Vec<(RouterId, String)> = new
+                .neighbors
+                .iter()
+                .filter_map(|n| n.interface.clone().map(|i| (n.router_id, i)))
+                .filter(|(_, i)| names.contains(i))
+                .collect();
             new.neighbors.retain(|n| {
                 !n.interface
                     .as_ref()
                     .is_some_and(|name| names.iter().any(|m| m == name))
             });
+            new.v3_drop_link_lsas(&severed);
         } else if let Some(own) = new.router_id
             && peers.contains(&own)
         {
@@ -1620,13 +1652,21 @@ impl Database {
                 })
                 .map(|i| i.name.clone())
                 .collect();
-            new.neighbors.retain(|n| {
-                n.router_id != router
-                    || !(names.is_empty()
+            let severs = |n: &Neighbor| {
+                n.router_id == router
+                    && (names.is_empty()
                         || n.interface
                             .as_ref()
                             .is_none_or(|name| names.iter().any(|m| m == name)))
-            });
+            };
+            let severed: Vec<(RouterId, String)> = new
+                .neighbors
+                .iter()
+                .filter(|n| severs(n))
+                .filter_map(|n| n.interface.clone().map(|i| (n.router_id, i)))
+                .collect();
+            new.neighbors.retain(|n| !severs(n));
+            new.v3_drop_link_lsas(&severed);
         }
         if new.router_id == Some(router) {
             let router_areas: BTreeSet<AreaId> = new
