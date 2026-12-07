@@ -375,28 +375,53 @@ fn order(list: &mut [Candidate]) {
 /// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
 
-/// The distances and the metrics of the candidates of the prefix and the
-/// kind of each known route of `fib`, the install of `candidates`. A
+/// The distances and the metrics of the installed candidates of each known
+/// route of `fib`, the install of `candidates`. The installed candidates of
+/// a prefix have the kind of its route and the distance at which the
+/// selection over the routes of `fib` gives that route, with
+/// `COMPUTED_THROUGH_DEFAULT` true or false. If neither selection gives
+/// the route, they are the candidates of its kind at each distance. A
 /// candidate with no metric adds `None` to the metrics.
 pub fn installed_attributes(
     candidates: &[Candidate],
     fib: &Fib,
 ) -> BTreeMap<Prefix, (BTreeSet<u8>, BTreeSet<Option<u32>>)> {
-    let mut by_prefix: BTreeMap<Prefix, Vec<&Candidate>> = BTreeMap::new();
+    let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
-        by_prefix.entry(c.prefix).or_default().push(c);
+        by_prefix.entry(c.prefix).or_default().push(c.clone());
+    }
+    for list in by_prefix.values_mut() {
+        order(list);
+    }
+    let routes: BTreeMap<Prefix, Installed> = fib
+        .entries()
+        .into_iter()
+        .map(|(p, r)| (p, (r, BTreeSet::new())))
+        .collect();
+    let mut trie: TriePrefixTable<bool> = TriePrefixTable::new();
+    for p in routes.keys() {
+        trie.insert(*p, true);
     }
     let mut out = BTreeMap::new();
     for (p, r) in fib.entries() {
         if unknown(&r) {
             continue;
         }
-        let same: Vec<&Candidate> = by_prefix
-            .get(&p)
-            .into_iter()
-            .flatten()
-            .copied()
+        let list = by_prefix.get(&p).map(Vec::as_slice).unwrap_or(&[]);
+        let selected = [false, true].into_iter().find_map(|through_default| {
+            let table = Table {
+                routes: &routes,
+                trie: &trie,
+                through_default,
+            };
+            select(list, &table)
+                .filter(|((route, _), _)| *route == r)
+                .map(|(_, (distance, _))| distance)
+        });
+        let same: Vec<&Candidate> = list
+            .iter()
             .filter(|c| c.route.kind == r.kind)
+            .filter(|c| selected.is_none_or(|d| c.distance == d))
             .collect();
         let distances = same.iter().map(|c| c.distance).collect();
         let metrics = same.iter().map(|c| c.metric).collect();

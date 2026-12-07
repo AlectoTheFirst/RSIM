@@ -40,9 +40,8 @@ pub fn outside(
 /// The distance and the metric of the computed routes of the install of
 /// `candidates` into `computed`, and of the collected routes from the
 /// selected rows `rows` of a prefix, its distance and its metric, by
-/// [`rsim_guard::Value::of`]. The computed distance and metric of a prefix
-/// whose candidates of the installed kind have more than 1 distance are not
-/// known.
+/// [`rsim_guard::Value::of`]. The computed values come from the installed
+/// candidates of `rsim_routing::installed_attributes`.
 pub fn sides(
     candidates: &[Candidate],
     computed: &Fib,
@@ -52,13 +51,9 @@ pub fn sides(
     let computed = rsim_routing::installed_attributes(candidates, computed)
         .into_iter()
         .map(|(p, (distances, metrics))| {
-            let attrs = if distances.len() == 1 {
-                Attrs {
-                    distance: Value::of(distances.into_iter().map(|d| Some(u64::from(d)))),
-                    metric: Value::of(metrics.into_iter().map(|m| m.map(u64::from))),
-                }
-            } else {
-                Attrs::default()
+            let attrs = Attrs {
+                distance: Value::of(distances.into_iter().map(|d| Some(u64::from(d)))),
+                metric: Value::of(metrics.into_iter().map(|m| m.map(u64::from))),
             };
             (p, attrs)
         })
