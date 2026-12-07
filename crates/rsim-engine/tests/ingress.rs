@@ -2,7 +2,7 @@
 //! connected network of an edge interface, no candidate or 2 candidates,
 //! and the start of the reply.
 
-use rsim_core::{Header, PacketSet, ReasonCode, SourceSpan, Verdict};
+use rsim_core::{Header, PacketSet, PrefixTable, ReasonCode, SourceSpan, Verdict};
 use rsim_engine::{
     Answer, AttachmentKind, AttachmentRecord, Executor, Ingress, IngressBasis, Query, Twin,
 };
@@ -183,4 +183,18 @@ fn the_reply_starts_at_the_interface_that_delivered_the_packets() {
             ..
         }
     ));
+}
+
+#[test]
+fn the_ingress_table_has_no_spare_capacity() {
+    let t = twin();
+    let table = t.ingress_table();
+    assert!(!table.is_empty());
+    assert_eq!(table.spare_capacity(), 0);
+    for (p, cs) in table.entries() {
+        assert_eq!(cs.capacity(), cs.len(), "{p}");
+        for c in cs {
+            assert_eq!(c.spans.capacity(), c.spans.len(), "{p}");
+        }
+    }
 }

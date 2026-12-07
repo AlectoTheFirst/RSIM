@@ -130,6 +130,22 @@ impl<V> TriePrefixTable<V> {
             + self.values.capacity() * std::mem::size_of::<(Prefix, V)>()
     }
 
+    /// The slots of the nodes and the entries that hold no node and no entry.
+    pub fn spare_capacity(&self) -> usize {
+        (self.nodes.capacity() - self.nodes.len()) + (self.values.capacity() - self.values.len())
+    }
+
+    /// Frees the spare capacity of the nodes and the entries.
+    pub fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.values.shrink_to_fit();
+    }
+
+    /// The values, in the order of insertion.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.values.iter_mut().map(|(_, v)| v)
+    }
+
     /// The key address of a node. A root with no entry below has none.
     fn key(&self, n: usize) -> Option<IpAddr> {
         let r = self.nodes[n].rep;
