@@ -1,6 +1,9 @@
 //! Principle 2: the same input gives the same output.
 
-use rsim_engine::{Answer, Executor, Query};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rsim_engine::{Answer, Executor, Query, ReplyResult};
 use rsim_topologies::*;
 
 /// The branches of an answer with their steps, verdicts and witnesses, and
@@ -74,6 +77,47 @@ fn queries_in_parallel_threads_give_the_same_answers() {
             assert_eq!(h.join().unwrap(), expected);
         }
     });
+}
+
+#[test]
+fn queries_on_one_executor_in_parallel_threads_keep_their_own_arenas() {
+    let twin = ecmp().build().unwrap();
+    let h = tcp("10.1.0.10", 40000, "10.4.0.10", 80);
+    let exec = Executor::new(&twin);
+    let expected = view(&exec.run(&Query::path(&twin, &h)).unwrap());
+    let answers: Vec<Answer> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    (0..16)
+                        .map(|_| exec.run(&Query::path(&twin, &h)).unwrap())
+                        .collect::<Vec<Answer>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    });
+    // The arena of the reply summaries of each answer belongs to that answer
+    // only.
+    let mut seen: BTreeSet<*const rsim_core::SetArena> = BTreeSet::new();
+    for a in &answers {
+        assert_eq!(view(a), expected);
+        let arenas: BTreeSet<*const rsim_core::SetArena> = a
+            .replies
+            .iter()
+            .filter_map(|r| match &r.result {
+                ReplyResult::Ran(x) => Some(Arc::as_ptr(x.input.arena())),
+                ReplyResult::NotRun(_) => None,
+            })
+            .collect();
+        assert_eq!(arenas.len(), 1);
+        for p in arenas {
+            assert!(seen.insert(p), "2 answers share the arena of their replies");
+        }
+    }
 }
 
 #[test]

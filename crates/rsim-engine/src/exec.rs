@@ -1644,6 +1644,61 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_fault_other_than_the_node_budget_is_the_error_at_the_branch_limit() {
+        let meta = |id: &str| rsim_functions::Meta {
+            id: FunctionId::new(id),
+            device: DeviceId::new("r1"),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".to_string(),
+        };
+        let mut b = crate::TwinBuilder::new();
+        b.add(rsim_functions::Ingress {
+            meta: meta("r1/in/eth0"),
+            interface: InterfaceId::new("eth0"),
+            next: FunctionId::new("r1/deliver"),
+        });
+        b.add(rsim_functions::DeviceDelivery {
+            meta: meta("r1/deliver"),
+        });
+        let twin = b.build().unwrap();
+        let exec = Executor::with_options(
+            &twin,
+            ExecOptions {
+                max_branches: 0,
+                ..ExecOptions::default()
+            },
+        );
+        let spec = SetSpec {
+            src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+            dst_ip: Some(vec!["198.51.100.1/32".parse().unwrap()]),
+            ..SetSpec::default()
+        };
+        let faulted = twin.arena(None);
+        let packets = PacketSet::from_spec(&faulted, &spec);
+        let other = PacketSet::from_spec(&twin.arena(None), &spec);
+        assert!(packets.intersect(&other).is_empty());
+        assert!(matches!(faulted.fault(), Some(DdError::InvariantBroken(_))));
+        let d = Destination::Endpoint(rsim_core::EndpointId::new("h1"));
+        let end = End {
+            verdict: Verdict::Deliver(d.clone()),
+            ctx: Arc::new(Context {
+                device: rsim_core::Attr::Known(DeviceId::new("r1")),
+                egress_interface: rsim_core::Attr::Known(InterfaceId::new("eth0")),
+                ..Context::default()
+            }),
+            state: Arc::new(FlowState::new()),
+        };
+        let mut count = Count::default();
+        match exec.reply(&packets, &end, &d, false, Mode::Path, &mut count) {
+            Err(Stop::Fault(DdError::InvariantBroken(_))) => {}
+            Err(Stop::Fault(e)) => panic!("{e:?}"),
+            Err(Stop::Error(e)) => panic!("{e:?}"),
+            Ok(r) => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
     fn a_parts_check_that_reaches_the_node_budget_gives_the_budget_fault() {
         let twin = crate::TwinBuilder::new().build().unwrap();
         let arena = twin.arena(None);
