@@ -16,7 +16,10 @@ use rsim_engine::{
     Answer, ExecOptions, Executor, Mode, PATH_RUN_ROOM, Query, ReplyResult, RunBody, SET_RUN_ROOM,
     Summary, Sweep, Twin, TwinBuilder,
 };
-use rsim_functions::{EgressMode, Ingress, McastRoute, Meta, MulticastLookup};
+use rsim_functions::{
+    EgressMode, Ingress, McastRoute, Meta, MulticastLookup, NextHopResolution, Route, RouteKind,
+    RouteLookup, RouteNextHop,
+};
 use rsim_topologies::*;
 
 fn deliver(e: &str) -> Verdict {
@@ -683,14 +686,61 @@ fn small_fan_twin() -> &'static Twin {
     TWIN.get_or_init(|| fan_stages(2, 2).build().unwrap())
 }
 
+/// Adds the route 2001:db8:1::/48 on eth1 through the IPv6 address of the
+/// peer to the route lookup of r1 and r2. The next-hop resolution of each
+/// router gets the neighbour of that address with the entry of the IPv4
+/// address of the peer in `peers`. The IPv6 address of r1 is
+/// 2001:db8:12::1, and the IPv6 address of r2 is 2001:db8:12::2.
+fn with_ipv6_route(mut b: TwinBuilder, peers: [&str; 2]) -> TwinBuilder {
+    b.replace(|f| {
+        let any: &dyn std::any::Any = f;
+        let device = f.device()?.as_str();
+        let i = ["r1", "r2"].iter().position(|d| *d == device)?;
+        let gw4 = ip(peers[i]);
+        let gw6 = ip(["2001:db8:12::2", "2001:db8:12::1"][i]);
+        if let Some(r) = any.downcast_ref::<RouteLookup>() {
+            let mut r = r.clone();
+            let hop = RouteNextHop {
+                interface: InterfaceId::new("eth1"),
+                gateway: Some(gw6),
+                next: fid(&format!("{device}/nexthop")),
+            };
+            let span = SourceSpan::line(format!("{device}.routes6"), 1);
+            for t in r.tables.values_mut() {
+                t.insert(
+                    pfx("2001:db8:1::/48"),
+                    Route::new(RouteKind::Static, vec![hop.clone()], vec![span.clone()]),
+                );
+            }
+            return Some(Arc::new(r) as Arc<dyn NetFunction>);
+        }
+        let mut nh = any.downcast_ref::<NextHopResolution>()?.clone();
+        let n = nh.neighbours.get(gw4).next()?.clone();
+        nh.neighbours.push(gw6, n);
+        Some(Arc::new(nh) as Arc<dyn NetFunction>)
+    });
+    b
+}
+
 fn loop_twin() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| routing_loop().build().unwrap())
+    TWIN.get_or_init(|| {
+        with_ipv6_route(routing_loop(), ["10.0.12.2", "10.0.12.1"])
+            .build()
+            .unwrap()
+    })
 }
 
 fn mac_loop_twin() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| crate::contract::mac_loop().build().unwrap())
+    TWIN.get_or_init(|| {
+        with_ipv6_route(
+            crate::contract::mac_loop(),
+            ["198.51.100.2", "198.51.100.1"],
+        )
+        .build()
+        .unwrap()
+    })
 }
 
 fn session_loop_twin() -> &'static Twin {
@@ -818,13 +868,13 @@ fn walk_cases() -> Vec<WalkCase> {
         },
         WalkCase {
             name: "fan IPv6",
-            twin: fan_twin(),
+            twin: small_fan_twin(),
             ingress: Some(("r1", "eth0")),
             headers: vec![
                 tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
                 udp("2001:db8::1", 40001, "2001:db8:1::1", 53),
             ],
-            check: |a| shares_subtrees(a) && delivers_with_replies(a),
+            check: |a| has_memo_hit(a) && delivers_with_replies(a),
         },
         WalkCase {
             name: "routing loop",
