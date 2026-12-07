@@ -269,4 +269,59 @@ mod tests {
         assert!(r.next_hops().is_empty(), "{r:?}");
         assert!(r.unknown_reason().unwrap().contains("isis not computed"));
     }
+
+    #[test]
+    fn a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_an_ibgp_route() {
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("eth0"),
+            gateway: Some("198.51.100.1".parse().unwrap()),
+            next: FunctionId::new("r1/next"),
+        };
+        let span = vec![SourceSpan::new("r1/routes", 1, 1)];
+        let collected: Fib = [(
+            p("192.0.2.0/24"),
+            Route::new(
+                RouteKind::Learned(RouteProtocol::Isis),
+                vec![hop.clone()],
+                span.clone(),
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let routes = BTreeMap::from([(
+            p("192.0.2.0/24"),
+            CollectedRoute {
+                protocol: "isis".into(),
+                class: Class::NotComputed("isis not computed".into()),
+            },
+        )]);
+        for platform in [
+            Platform::Iosxe,
+            Platform::Iosxr,
+            Platform::Nxos,
+            Platform::FrrTraditional,
+            Platform::FrrDatacenter,
+        ] {
+            let mut cands = outside(&routes, &collected, platform);
+            cands.push(Candidate::new(
+                p("198.51.100.0/24"),
+                0,
+                Route::new(RouteKind::Connected, vec![hop.clone()], span.clone()),
+            ));
+            cands.push(Candidate::via(
+                p("192.0.2.0/24"),
+                platform.distance(Origin::Ibgp),
+                RouteKind::Learned(RouteProtocol::Bgp),
+                vec!["198.51.100.7".parse().unwrap()],
+                span.clone(),
+            ));
+            let fib = install(cands, false);
+            let r = fib.get(&p("192.0.2.0/24")).unwrap();
+            assert!(r.next_hops().is_empty(), "{platform:?}: {r:?}");
+            assert!(
+                r.unknown_reason().unwrap().contains("isis not computed"),
+                "{platform:?}: {r:?}"
+            );
+        }
+    }
 }
