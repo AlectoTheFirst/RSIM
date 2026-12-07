@@ -265,7 +265,7 @@ fn product(
     }
     if !v6 {
         for f in [bits::SRC_IP, bits::DST_IP] {
-            zero.extend((0..96).map(|i| f.bit(i)));
+            zero.extend(bits::v4_padding(f));
         }
     }
     for x in zero {

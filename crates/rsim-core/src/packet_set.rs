@@ -262,7 +262,7 @@ impl Rewrite {
 
     /// The fields of the rewrite with their bits and their new values.
     fn fields(&self) -> Vec<(FieldBits, FieldValue<u128>)> {
-        let ip = |v: FieldValue<std::net::IpAddr>| v.map(bits::ip_bits);
+        let ip = |v: FieldValue<std::net::IpAddr>| v.map(bits::addr_value);
         let n = |v: FieldValue<u16>| v.map(u128::from);
         let b = |v: FieldValue<u8>| v.map(u128::from);
         let m = |v: FieldValue<Mac>| v.map(bits::mac_bits);
@@ -459,12 +459,13 @@ impl PacketSet {
                     let invalid = b.dd.and(f0, f1)?;
                     acc = b.dd.and(acc, invalid.not())?;
                 }
-                // An IPv4 address uses the low 32 bits when address family is free.
+                // The padding bits of an IPv4 address are 0 when the address
+                // family is free.
                 if enc[bits::AF as usize].is_none() {
                     let af = b.var(bits::AF, Bank::Current)?;
                     let mut hi = Vec::with_capacity(192);
                     for f in [bits::DST_IP, bits::SRC_IP] {
-                        hi.extend((0..96).map(|i| f.bit(i)));
+                        hi.extend(bits::v4_padding(f));
                     }
                     let z = b.zeros(&hi, Bank::Current)?;
                     let ok = b.dd.or(af, z)?;
@@ -915,9 +916,8 @@ impl PacketSet {
                     unmatched = ops.dd.or(unmatched, fam)?;
                     continue;
                 };
-                let off: u32 = if v6 { 0 } else { 96 };
                 let width: u8 = if v6 { 128 } else { 32 };
-                let bit_lvl = |i: u8| level(f.bit(off + u32::from(i)), Bank::Current);
+                let bit_lvl = |i: u8| level(f.bit(u32::from(i)), Bank::Current);
                 // (trie node, edge, best entry above)
                 let mut stack = vec![(root, fam, None::<usize>)];
                 while let Some((n, edge, best)) = stack.pop() {
@@ -1082,9 +1082,8 @@ impl PacketSet {
                     unmatched = ops.dd.or(unmatched, fam)?;
                     continue;
                 };
-                let off: u32 = if v6 { 0 } else { 96 };
                 let width: u8 = if v6 { 128 } else { 32 };
-                let bit_lvl = |i: u8| level(f.bit(off + u32::from(i)), Bank::Current);
+                let bit_lvl = |i: u8| level(f.bit(u32::from(i)), Bank::Current);
                 let mut stack: Vec<(u32, Edge, Best<K>)> = vec![(root, fam, None)];
                 while let Some((n, edge, best)) = stack.pop() {
                     let node = table.walk_node(n);
@@ -2114,7 +2113,7 @@ fn rewrite_field(
                 None => Edge::TRUE,
             };
             if f == bits::SRC_IP || f == bits::DST_IP {
-                let hi: Vec<u32> = (0..96).map(|i| f.bit(i)).collect();
+                let hi: Vec<u32> = bits::v4_padding(f).collect();
                 let z = b.zeros(&hi, c)?;
                 let af = b.var(bits::AF, c)?;
                 let ip_ok = b.dd.or(af, z)?;
