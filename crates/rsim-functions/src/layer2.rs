@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rsim_core::{
     AddrField, Alternative, AlternativeKind, Attr, Branch, BridgeDomainId, Context, ContextAttr,
     Dependency, Destination, EndpointId, FieldValue, FloodCopy, FlowState, FunctionId,
-    FunctionKind, InterfaceId, Mac, MacCond, Match, MtuCondition, NetFunction, Outcome, PacketSet,
-    PortCond, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan,
-    TriePrefixTable, VlanTag,
+    FunctionKind, InterfaceId, Mac, MacCond, Match, MatchFields, MtuCondition, NetFunction,
+    Outcome, PacketSet, PortCond, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite,
+    RulePredicate, SourceSpan, TriePrefixTable, VlanTag,
 };
 
 use crate::circuit::Tags;
@@ -89,23 +89,23 @@ impl LinkFacts {
 /// The broadcast MAC address.
 pub const BROADCAST: Mac = Mac([0xff; 6]);
 
-fn exact(m: Match) -> RulePredicate {
+fn exact(m: impl Into<Match>) -> RulePredicate {
     RulePredicate::exact(m)
 }
 
 /// The frames with the outer VLAN `v` and a TPID in `tpids`.
 fn vlan_is(v: u16, tpids: &BTreeSet<u16>) -> RulePredicate {
-    exact(Match {
+    exact(MatchFields {
         vlan: PortCond::In(vec![(v, v)]),
         vlan_tpid: PortCond::In(tpids.iter().map(|t| (*t, *t)).collect()),
-        ..Match::any()
+        ..MatchFields::any()
     })
 }
 
 fn any_tag() -> RulePredicate {
-    exact(Match {
+    exact(MatchFields {
         vlan: PortCond::In(vec![(0, 4095)]),
-        ..Match::any()
+        ..MatchFields::any()
     })
 }
 
@@ -199,10 +199,10 @@ fn other_tags(
             ),
         );
     };
-    let s = rest.split(&exact(Match {
+    let s = rest.split(&exact(MatchFields {
         vlan: PortCond::In(vec![(0, 4095)]),
         vlan_tpid: PortCond::In(outside(&rules.tpids)),
-        ..Match::any()
+        ..MatchFields::any()
     }));
     not_known(s.matched, "TPID of the frame not read by the port", out);
     not_known(s.uncertain, "frame tag not known", out);
@@ -1435,9 +1435,9 @@ pub struct HandOffPredicates {
 impl Layer3HandOff {
     fn compiled(&self) -> &HandOffPredicates {
         self.compiled.get_or_init(|| {
-            let mine = exact(Match {
+            let mine = exact(MatchFields {
                 dst_mac: MacCond::In(self.macs.clone()),
-                ..Match::any()
+                ..MatchFields::any()
             });
             let mut groups: BTreeMap<(&FunctionId, u16), Vec<VlanTag>> = BTreeMap::new();
             for (tag, next) in &self.tagged {
@@ -1453,10 +1453,10 @@ impl Layer3HandOff {
                             _ => ranges.push((t.vlan, t.vlan)),
                         }
                     }
-                    let p = exact(Match {
+                    let p = exact(MatchFields {
                         vlan: PortCond::In(ranges),
                         vlan_tpid: PortCond::one(tpid),
-                        ..Match::any()
+                        ..MatchFields::any()
                     });
                     (tags, next.clone(), p)
                 })

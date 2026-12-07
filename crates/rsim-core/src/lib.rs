@@ -46,8 +46,8 @@ pub use packet_set::{
     ValueGroup, ValuePartition, VlanTag,
 };
 pub use predicate::{
-    AddrCond, FlagsCond, FragmentCond, MacCond, Match, MatchClass, OpenField, PortCond, RangeCond,
-    RulePredicate, ValueCond,
+    AddrCond, FlagsCond, FragmentCond, MacCond, Match, MatchClass, MatchFields, OpenField,
+    PortCond, RangeCond, RulePredicate, ValueCond,
 };
 pub use prefix_table::{PrefixTable, TriePrefixTable, WalkNode};
 pub use provenance::{SourceSpan, share_span_files};

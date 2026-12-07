@@ -5,7 +5,7 @@
 pub use rsim_core::VlanTag;
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Delay, DelayGap, Dependency, FlowState, FunctionId,
-    FunctionKind, Match, MtuCondition, NetFunction, Outcome, PacketSet, PortCond, PortId,
+    FunctionKind, MatchFields, MtuCondition, NetFunction, Outcome, PacketSet, PortCond, PortId,
     ReasonCode, RulePredicate, SourceSpan,
 };
 
@@ -66,10 +66,10 @@ impl Tags {
     /// The predicate on the VLANs and the TPIDs of the tags. It does not
     /// read whether a frame has an inner tag.
     pub fn predicate(&self) -> RulePredicate {
-        let mut m = Match {
+        let mut m = MatchFields {
             vlan: PortCond::one(self.outer.vlan),
             vlan_tpid: PortCond::one(self.outer.tpid),
-            ..Match::any()
+            ..MatchFields::any()
         };
         if let Some(i) = &self.inner {
             m.inner_vlan = PortCond::one(i.vlan);

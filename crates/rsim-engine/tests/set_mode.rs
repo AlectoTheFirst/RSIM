@@ -5,9 +5,9 @@
 use proptest::prelude::*;
 use rsim_core::{
     Branch, Context, ContextAttr, Dependency, Destination, EndpointId, FieldValue, FloodCopy,
-    FlowState, FunctionId, FunctionKind, Header, HeaderField, InterfaceId, Match, NetFunction,
-    Outcome, PROTO_TCP, PROTO_UDP, PacketPair, PacketSet, PortCond, PortId, Prefix, Reason,
-    ReasonCode, RulePredicate, SourceSpan, Verdict, VrfId,
+    FlowState, FunctionId, FunctionKind, Header, HeaderField, InterfaceId, MatchFields,
+    NetFunction, Outcome, PROTO_TCP, PROTO_UDP, PacketPair, PacketSet, PortCond, PortId, Prefix,
+    Reason, ReasonCode, RulePredicate, SourceSpan, Verdict, VrfId,
 };
 use rsim_engine::{Answer, ExecOptions, Executor, Query, Summary, Twin, TwinBuilder};
 use rsim_functions::{EgressMode, Ingress, McastRoute, Meta, MulticastLookup};
@@ -227,9 +227,9 @@ impl NetFunction for TestFlood {
         Vec::new()
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let dns = RulePredicate::exact(Match {
+        let dns = RulePredicate::exact(MatchFields {
             dst_port: PortCond::one(53),
-            ..Match::any()
+            ..MatchFields::any()
         });
         let split = input.split(&dns);
         let copy = |index: u32| FloodCopy {

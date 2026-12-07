@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use rsim_core::{
     AddrCond, AlternativeKind, Attr, BridgeDomainId, Context, FieldValue, FlowState, Header,
-    InterfaceId, Mac, Match, MatchClass, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP,
-    PROTO_TCP, PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Rewrite, RulePredicate,
-    SetArena, SetBase, SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
+    InterfaceId, Mac, Match, MatchClass, MatchFields, NeighbourTarget, NetFunction, Outcome,
+    PROTO_ICMP, PROTO_TCP, PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Rewrite,
+    RulePredicate, SetArena, SetBase, SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
 };
 use rsim_engine::{Executor, Query, Twin, check_partition};
 use rsim_functions::{
@@ -202,7 +202,7 @@ prop_compose! {
         dport in prop_oneof![Just(PortCond::Any), Just(PortCond::one(53)), Just(PortCond::In(vec![(20, 80)]))],
         dscp in prop_oneof![Just(ValueCond::Any), Just(ValueCond::one(46))],
     ) -> Match {
-        Match { src_ip: src, dst_ip: dst, protocol: proto, src_port: sport, dst_port: dport, dscp, ..Match::any() }
+        MatchFields { src_ip: src, dst_ip: dst, protocol: proto, src_port: sport, dst_port: dport, dscp, ..MatchFields::any() }.into()
     }
 }
 
@@ -214,7 +214,7 @@ fn a_rule() -> impl Strategy<Value = Rule<RuleAction>> {
         // narrower than the upper bound, and inside it. The upper bound never
         // constrains the ECN.
         2 => (a_match(), action).prop_map(|(m, a)| {
-            Rule::new("bounded", RulePredicate::bounded(Match { ecn: ValueCond::one(1), ..m.clone() }, m), a)
+            Rule::new("bounded", RulePredicate::bounded(m.clone().with_ecn(ValueCond::one(1)), m), a)
         }),
         1 => Just(Rule::unhandled("unhandled", SourceSpan::line("x.conf", 1))),
         1 => a_match().prop_map(|m| {

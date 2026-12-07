@@ -18,10 +18,6 @@ use std::collections::BTreeSet;
 use rsim_core::{PacketSet, RulePredicate, SourceSpan, Tri};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "almost all rules are handled; a box would add one allocation per rule"
-)]
 pub enum RuleBody<A> {
     Handled {
         predicate: RulePredicate,
@@ -464,8 +460,8 @@ pub fn explain<A>(
 mod tests {
     use super::*;
     use rsim_core::{
-        AddrCond, FieldValue, Header, Match, PROTO_TCP, PROTO_UDP, PortCond, RulePredicate,
-        SetArena, SetSpec, ValueCond,
+        AddrCond, FieldValue, Header, Match, MatchFields, PROTO_TCP, PROTO_UDP, PortCond,
+        RulePredicate, SetArena, SetSpec, ValueCond,
     };
 
     #[test]
@@ -492,35 +488,35 @@ mod tests {
         let rules = vec![
             Rule::new(
                 "r0",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     protocol: ValueCond::one(PROTO_UDP),
                     ecn: ValueCond::one(2),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 true,
             ),
             Rule::new(
                 "r1",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     protocol: ValueCond::one(PROTO_TCP),
                     dscp: ValueCond::one(10),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 true,
             ),
             Rule::new(
                 "r2",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     src_ip: AddrCond::prefixes(&["10.0.0.2/32"]),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 true,
             ),
             Rule::new(
                 "r3",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     src_ip: AddrCond::prefixes(&["10.0.0.1/32"]),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 true,
             ),
@@ -581,28 +577,28 @@ mod tests {
                 ..SetSpec::default()
             },
         );
-        let nothing = Match {
+        let nothing = MatchFields {
             protocol: ValueCond::In(std::collections::BTreeSet::new()),
-            ..Match::any()
+            ..MatchFields::any()
         };
         let mut rules = Vec::new();
         for d in 0..5 {
             for upper in [
-                Match {
+                MatchFields {
                     dst_port: PortCond::In(port_bit(d)),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
-                Match {
+                MatchFields {
                     src_port: PortCond::In(port_bit(d)),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
-                Match {
+                MatchFields {
                     src_ip: AddrCond::In(addr_bit(d)),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
-                Match {
+                MatchFields {
                     dst_ip: AddrCond::In(addr_bit(d)),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
             ] {
                 let name = format!("r{}", rules.len());
@@ -616,16 +612,16 @@ mod tests {
         assert_eq!(rules.len(), 20);
         rules.push(Rule::new(
             "low ports",
-            RulePredicate::exact(Match {
+            RulePredicate::exact(MatchFields {
                 dst_port: PortCond::In(vec![(0, 0x7fff)]),
-                ..Match::any()
+                ..MatchFields::any()
             }),
             true,
         ));
         let parts = evaluate(&rules, &false, &input, &|_| Tri::True);
-        let low = input.split(&RulePredicate::exact(Match {
+        let low = input.split(&RulePredicate::exact(MatchFields {
             dst_port: PortCond::In(vec![(0, 0x7fff)]),
-            ..Match::any()
+            ..MatchFields::any()
         }));
         let mut all = input.empty();
         for (set, decision) in &parts {
@@ -676,9 +672,9 @@ mod tests {
         let rules = vec![
             Rule::unhandled_within(
                 "r0",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     protocol: ValueCond::one(PROTO_UDP),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 SourceSpan::line("acl", 1),
             ),

@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{
-    FieldValue, FunctionId, InterfaceId, Mac, MacCond, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId,
+    FieldValue, FunctionId, InterfaceId, Mac, MacCond, MatchFields, NeighbourTarget, ObjectId,
+    PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -1162,14 +1162,14 @@ pub(crate) fn handoffs(
             let mut rule = FRule::new(
                 format!("{port}: {}", u.reason),
                 RulePredicate::bounded(
-                    Match {
+                    MatchFields {
                         vlan: PortCond::In(Vec::new()),
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
-                    Match {
+                    MatchFields {
                         dst_mac,
                         vlan: PortCond::In(vlans),
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
                 ),
                 RuleAction::Deny,
@@ -1185,9 +1185,9 @@ pub(crate) fn handoffs(
         if !open.is_empty() {
             rules.push(FRule::new(
                 format!("{port}: a tagged frame"),
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     vlan: PortCond::In(vec![(0, 4095)]),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 RuleAction::Permit,
             ));
@@ -1201,13 +1201,13 @@ pub(crate) fn handoffs(
             let mut rule = FRule::new(
                 format!("{port}: {}", u.reason),
                 RulePredicate::bounded(
-                    Match {
+                    MatchFields {
                         dst_mac: MacCond::In(BTreeSet::new()),
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
-                    Match {
+                    MatchFields {
                         dst_mac,
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
                 ),
                 RuleAction::Deny,
@@ -1238,13 +1238,13 @@ pub(crate) fn handoffs(
                         what.join(" or ")
                     ),
                     RulePredicate::bounded(
-                        Match {
+                        MatchFields {
                             dst_mac: MacCond::In(BTreeSet::new()),
-                            ..Match::any()
+                            ..MatchFields::any()
                         },
-                        Match {
+                        MatchFields {
                             dst_mac: MacCond::In(unknown),
-                            ..Match::any()
+                            ..MatchFields::any()
                         },
                     ),
                     RuleAction::Deny,

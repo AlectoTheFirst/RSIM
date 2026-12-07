@@ -7,8 +7,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, Attr, FieldValue, FunctionId, InterfaceId, Mac, Match, NeighbourTarget, NetFunction,
-    ObjectId, PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
+    AddrCond, Attr, FieldValue, FunctionId, InterfaceId, Mac, Match, MatchFields, NeighbourTarget,
+    NetFunction, ObjectId, PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
+    ZoneId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -180,11 +181,14 @@ impl L<'_> {
                 .find(|(p, _)| *p == path)?;
             vec![*r]
         };
-        Some(Match {
-            protocol: ValueCond::one(17),
-            dst_port: PortCond::In(ports),
-            ..Match::any()
-        })
+        Some(
+            MatchFields {
+                protocol: ValueCond::one(17),
+                dst_port: PortCond::In(ports),
+                ..MatchFields::any()
+            }
+            .into(),
+        )
     }
 
     /// The span of line 1 of the config, in the base config for a candidate
@@ -1991,9 +1995,9 @@ impl L<'_> {
             RulePredicate::exact(upper)
         } else {
             self.note(format!("{name}: match bounds for {}", problems.join(", ")));
-            let nothing = Match {
+            let nothing = MatchFields {
                 src_ip: AddrCond::In(Vec::new()),
-                ..Match::any()
+                ..MatchFields::any()
             };
             RulePredicate::bounded(nothing, upper)
         }
@@ -2110,18 +2114,18 @@ fn unhandled_in<A>(family: Family, name: String, span: SourceSpan) -> FRule<A> {
     FRule::unhandled_within(name, RulePredicate::exact(family_match(Some(family))), span)
 }
 
-fn family_match(family: Option<Family>) -> Match {
+fn family_match(family: Option<Family>) -> MatchFields {
     let all = |s: &str| AddrCond::In(vec![s.parse().expect("a valid prefix")]);
     match family {
-        Some(Family::V4) => Match {
+        Some(Family::V4) => MatchFields {
             src_ip: all("0.0.0.0/0"),
-            ..Match::any()
+            ..MatchFields::any()
         },
-        Some(Family::V6) => Match {
+        Some(Family::V6) => MatchFields {
             src_ip: all("::/0"),
-            ..Match::any()
+            ..MatchFields::any()
         },
-        None => Match::any(),
+        None => MatchFields::any(),
     }
 }
 

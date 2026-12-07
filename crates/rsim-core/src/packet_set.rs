@@ -691,8 +691,8 @@ impl PacketSet {
     /// Splits the set by a predicate on the current header.
     pub fn split(&self, pred: &RulePredicate) -> Split {
         let r = self.run(&[], |ops| {
-            let d = ops.predicate(&pred.definite, false)?;
-            let u = ops.predicate(&pred.upper, true)?;
+            let d = ops.predicate(pred.definite(), false)?;
+            let u = ops.predicate(pred.upper(), true)?;
             let matched = ops.dd.and(self.edge, d)?;
             let rest = ops.dd.diff(self.edge, d)?;
             let unmatched = ops.dd.diff(rest, u)?;

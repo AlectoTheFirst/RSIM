@@ -6,9 +6,9 @@ use std::sync::Arc;
 use rsim_core::{
     Alternative, AlternativeKind, Attr, Branch, BridgeDomainId, Context, ContextAttr, Delay,
     DeviceId, Encap, EndpointId, FieldValue, FlagsCond, FlowState, FunctionId, Header, InterfaceId,
-    Match, NetFunction, NextHop, Outcome, PROTO_ICMP, PROTO_UDP, PacketSet, PortId, Prefix,
-    PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SessionMatch, SetArena, SourceSpan,
-    TriePrefixTable, ValueCond, Verdict, ZoneId,
+    Match, MatchFields, NetFunction, NextHop, Outcome, PROTO_ICMP, PROTO_UDP, PacketSet, PortId,
+    Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate, SessionMatch, SetArena,
+    SourceSpan, TriePrefixTable, ValueCond, Verdict, ZoneId,
 };
 use rsim_engine::{
     BuildError, EdgeInterface, ExecOptions, Executor, Ingress, Query, Summary, TwinBuilder,
@@ -200,7 +200,7 @@ fn a_long_path_does_not_exhaust_the_stack() {
 }
 
 /// An ACL that permits the packets that `m` matches and denies all others.
-fn permit_only(m: Match) -> AclMatch {
+fn permit_only(m: impl Into<Match>) -> AclMatch {
     AclMatch {
         meta: Meta::new("dev/acl", "dev", &nxos()),
         acl: "return-in".into(),
@@ -217,12 +217,12 @@ fn permit_only(m: Match) -> AclMatch {
 
 #[test]
 fn the_reply_to_a_syn_passes_a_rule_for_packets_with_ack() {
-    let acl = permit_only(Match {
+    let acl = permit_only(MatchFields {
         tcp_flags: FlagsCond::Bits {
             mask: 0x10,
             value: 0x10,
         },
-        ..Match::any()
+        ..MatchFields::any()
     });
     let request = tcp("10.0.0.1", 40000, "10.0.0.2", 22);
     let arena = SetArena::standalone();
@@ -251,9 +251,9 @@ fn the_reply_to_a_syn_passes_a_rule_for_packets_with_ack() {
 
 #[test]
 fn the_reply_to_an_echo_request_passes_a_rule_for_echo_replies() {
-    let acl = permit_only(Match {
+    let acl = permit_only(MatchFields {
         icmp_type: ValueCond::one(0),
-        ..Match::any()
+        ..MatchFields::any()
     });
     let mut echo = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_ICMP);
     echo.icmp_type = FieldValue::Known(8);
@@ -363,9 +363,9 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
         steering: vec![
             Rule::new(
                 "r_mand",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     dscp: ValueCond::one(46),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 wan1.clone(),
             )
@@ -917,17 +917,17 @@ fn overlay_select_disambiguates_same_named_steering_rules() {
         steering: vec![
             Rule::new(
                 "web",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     dst_port: rsim_core::PortCond::one(80),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 BTreeSet::from(["WAN1".to_string(), "WAN2".to_string()]),
             ),
             Rule::new(
                 "web",
-                RulePredicate::exact(Match {
+                RulePredicate::exact(MatchFields {
                     dst_port: rsim_core::PortCond::one(443),
-                    ..Match::any()
+                    ..MatchFields::any()
                 }),
                 BTreeSet::from(["WAN1".to_string(), "WAN2".to_string(), "WAN3".to_string()]),
             ),
@@ -1254,9 +1254,9 @@ fn subset_loop_with_unstated_rewrite_returns_partial_loop_unknown() {
             ctx: &Context,
             state: &FlowState,
         ) -> Vec<rsim_core::Branch> {
-            let pred = RulePredicate::exact(Match {
+            let pred = RulePredicate::exact(MatchFields {
                 src_port: rsim_core::PortCond::one(1000),
-                ..Match::any()
+                ..MatchFields::any()
             });
             let s = input.split(&pred);
             let mut out = Vec::new();
@@ -1329,9 +1329,9 @@ fn a_path_query_whose_parts_drop_with_different_reasons_is_a_drop() {
         acl: "in".into(),
         rules: vec![rule(
             "web",
-            Match {
+            MatchFields {
                 dst_port: rsim_core::PortCond::one(80),
-                ..Match::any()
+                ..MatchFields::any()
             },
             RuleAction::Deny,
             SourceSpan::line("r1.conf", 2),
@@ -1547,9 +1547,9 @@ impl NetFunction for Pass {
         let mut rest = input.clone();
         let mut out = Vec::new();
         if let Some((port, to)) = &self.split {
-            let s = input.split(&RulePredicate::exact(Match {
+            let s = input.split(&RulePredicate::exact(MatchFields {
                 src_port: rsim_core::PortCond::one(*port),
-                ..Match::any()
+                ..MatchFields::any()
             }));
             if !s.matched.is_empty() {
                 out.push(self.meta.forward(

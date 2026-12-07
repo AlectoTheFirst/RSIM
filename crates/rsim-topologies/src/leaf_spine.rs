@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rsim_core::{FieldValue, Match, PROTO_UDP, VrfId};
+use rsim_core::{FieldValue, Match, MatchFields, PROTO_UDP, VrfId};
 use rsim_engine::TwinBuilder;
 use rsim_functions::{
     EgressMode, Fib, OuterFields, Route, RouteKind, RouteLookup, RouteNextHop, RuleAction, Segment,
@@ -195,7 +195,7 @@ fn spine(b: &mut TwinBuilder, s: u8) {
     let first = if s == 2 { "acl" } else { "route" };
     b.add(d.vrf(&[], first, 5));
     if s == 2 {
-        let deny = Match {
+        let deny = MatchFields {
             protocol: rsim_core::ValueCond::one(PROTO_UDP),
             dst_port: rsim_core::PortCond::one(4789),
             ..m_src_dst(&[], &[&format!("{}/32", vtep(3))])

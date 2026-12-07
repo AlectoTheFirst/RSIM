@@ -1,8 +1,8 @@
 //! A builder for the functions of one device.
 
 use rsim_core::{
-    AddrCond, EndpointId, FunctionId, InterfaceId, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
+    AddrCond, EndpointId, FunctionId, InterfaceId, Match, MatchFields, NeighbourTarget, ObjectId,
+    PortCond, Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint, TwinBuilder};
 use rsim_functions::{
@@ -213,12 +213,17 @@ pub enum Target {
     Endpoint(&'static str),
 }
 
-pub fn rule(name: &str, m: Match, action: RuleAction, span: SourceSpan) -> Rule<RuleAction> {
+pub fn rule(
+    name: &str,
+    m: impl Into<Match>,
+    action: RuleAction,
+    span: SourceSpan,
+) -> Rule<RuleAction> {
     Rule::new(name, RulePredicate::exact(m), action).with_span(span)
 }
 
-pub fn m_src_dst(src: &[&str], dst: &[&str]) -> Match {
-    Match {
+pub fn m_src_dst(src: &[&str], dst: &[&str]) -> MatchFields {
+    MatchFields {
         src_ip: if src.is_empty() {
             AddrCond::Any
         } else {
@@ -229,15 +234,15 @@ pub fn m_src_dst(src: &[&str], dst: &[&str]) -> Match {
         } else {
             AddrCond::prefixes(dst)
         },
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
-pub fn with_proto_dport(m: Match, proto: u8, dport: u16) -> Match {
-    Match {
+pub fn with_proto_dport(m: impl Into<MatchFields>, proto: u8, dport: u16) -> MatchFields {
+    MatchFields {
         protocol: ValueCond::one(proto),
         dst_port: PortCond::one(dport),
-        ..m
+        ..m.into()
     }
 }
 
