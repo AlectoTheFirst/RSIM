@@ -139,11 +139,12 @@ pub struct TagRules {
 }
 
 impl TagRules {
-    /// The TPID 0x8100, and `Unknown` for a frame with the tag of the
-    /// native VLAN and for a frame of VLAN 0.
-    pub fn not_known(native_vlan: Option<u16>) -> Self {
+    /// The TPIDs `tpids` of the vendor profile, and `Unknown` for a frame
+    /// with the tag of the native VLAN and for a frame of VLAN 0. With no
+    /// TPID, each tagged frame is `Unknown`.
+    pub fn not_known(tpids: &[u16], native_vlan: Option<u16>) -> Self {
         TagRules {
-            tpids: BTreeSet::from([rsim_core::bits::TPID_8021Q]),
+            tpids: tpids.iter().copied().collect(),
             native_vlan,
             native_tagged: TagAction::Unknown(
                 "tagged frame of the native VLAN, device behaviour not known".into(),
@@ -1423,13 +1424,15 @@ pub struct Layer3HandOff {
     pub compiled: Derived<HandOffPredicates>,
 }
 
-/// The predicates of a [`Layer3HandOff`]: the MACs of the router, and the
+/// The predicates of a [`Layer3HandOff`]: the MACs of the router, the
 /// tags of `tagged` grouped by their next function and their TPID, in the
-/// order of the first tag of each group.
+/// order of the first tag of each group, and the 2 tags of each entry of
+/// `stacked`, in the order of `stacked`.
 #[derive(Debug)]
 pub struct HandOffPredicates {
     mine: RulePredicate,
     tagged: Vec<(Vec<VlanTag>, FunctionId, RulePredicate)>,
+    stacked: Vec<RulePredicate>,
 }
 
 impl Layer3HandOff {
@@ -1462,7 +1465,16 @@ impl Layer3HandOff {
                 })
                 .collect();
             tagged.sort_by_key(|(tags, _, _)| tags[0]);
-            HandOffPredicates { mine, tagged }
+            let stacked = self
+                .stacked
+                .keys()
+                .map(|(outer, inner)| Tags::two(*outer, *inner).predicate())
+                .collect();
+            HandOffPredicates {
+                mine,
+                tagged,
+                stacked,
+            }
         })
     }
 }
@@ -1509,6 +1521,7 @@ impl NetFunction for Layer3HandOff {
         let c = self.compiled();
         std::iter::once(&c.mine)
             .chain(c.tagged.iter().map(|(_, _, p)| p))
+            .chain(&c.stacked)
             .collect()
     }
     fn successors(&self) -> Vec<FunctionId> {
@@ -1529,22 +1542,22 @@ impl NetFunction for Layer3HandOff {
             let s = two.split(&compiled.mine);
             let mut rest = s.unmatched.union(&s.uncertain);
             let mut left = s.matched;
-            for ((outer, inner), next) in &self.stacked {
-                let tags = Tags::two(*outer, *inner);
-                let (matched, other, unclear) = tags.split(&left);
+            // `two` holds only frames with an inner tag.
+            for (((outer, inner), next), p) in self.stacked.iter().zip(&compiled.stacked) {
+                let t = left.split(p);
                 push_nonempty(
                     out,
                     self.meta.forward(
-                        matched.set_vlan(None),
+                        t.matched.set_vlan(None),
                         next,
                         ReasonCode::LinkHandOff,
-                        format!("{} to {next}", tags.text()),
+                        format!("{} to {next}", Tags::two(*outer, *inner).text()),
                         fresh.clone(),
                         state,
                     ),
                 );
-                rest = rest.union(&unclear);
-                left = other;
+                rest = rest.union(&t.uncertain);
+                left = t.unmatched;
             }
             rest.union(&left)
         };
@@ -1657,7 +1670,7 @@ mod tests {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let f = Layer3HandOff {
             compiled: Default::default(),
-            tags: TagRules::not_known(None),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: Meta {
                 id: FunctionId::new("r1/handoff"),
                 device: "r1".into(),
@@ -1699,7 +1712,7 @@ mod tests {
         let vrrp = Mac([0x00, 0x00, 0x5e, 0x00, 0x01, 0x01]);
         let mut f = Layer3HandOff {
             compiled: Default::default(),
-            tags: TagRules::not_known(None),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: Meta {
                 id: FunctionId::new("r1/handoff"),
                 device: "r1".into(),
@@ -1770,7 +1783,7 @@ mod tests {
 
     #[test]
     fn a_frame_with_a_tpid_that_the_port_does_not_read_is_unknown() {
-        let f = port(TagRules::not_known(Some(1)));
+        let f = port(TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1)));
         let out = f.apply(
             &frames(20, 0x88a8),
             &Context::default(),
@@ -1792,7 +1805,7 @@ mod tests {
             unknown_mac_reason: None,
             tagged: BTreeMap::from([(VlanTag::dot1q(20), FunctionId::new("r1/in/eth0.20"))]),
             stacked: BTreeMap::new(),
-            tags: TagRules::not_known(None),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         };
         let spec = SetSpec {
             dst_mac: Some(vec![mac]),
@@ -1842,7 +1855,7 @@ mod tests {
                 (outer, VlanTag::dot1q(20)),
                 FunctionId::new("r1/in/eth0.100.20"),
             )]),
-            tags: TagRules::not_known(None),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         };
         let input = two_tags(mac, outer, VlanTag::dot1q(20));
         let out = h.apply(&input, &Context::default(), &FlowState::default());
@@ -1896,7 +1909,7 @@ mod tests {
                     FunctionId::new("r1/in/eth0.100.21"),
                 ),
             ]),
-            tags: TagRules::not_known(None),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         };
         let arena = SetArena::standalone();
         let two = SetSpec {
@@ -1935,12 +1948,79 @@ mod tests {
     }
 
     #[test]
+    fn the_hand_off_gives_the_frames_of_the_tag_split_to_each_stacked_interface() {
+        let mac = doc_mac(0x01);
+        let qinq = VlanTag {
+            vlan: 100,
+            tpid: 0x88a8,
+        };
+        let stacked = BTreeMap::from([
+            (
+                (VlanTag::dot1q(100), VlanTag::dot1q(20)),
+                FunctionId::new("r1/in/eth0.100.20"),
+            ),
+            (
+                (VlanTag::dot1q(100), VlanTag::dot1q(21)),
+                FunctionId::new("r1/in/eth0.100.21"),
+            ),
+            (
+                (qinq, VlanTag::dot1q(20)),
+                FunctionId::new("r1/in/eth0.s100.20"),
+            ),
+        ]);
+        let h = Layer3HandOff {
+            compiled: Default::default(),
+            meta: test_meta("r1/handoff/eth0"),
+            macs: BTreeSet::from([mac]),
+            untagged: None,
+            unknown_mac_reason: None,
+            tagged: BTreeMap::from([(VlanTag::dot1q(100), FunctionId::new("r1/in/eth0.100"))]),
+            stacked: stacked.clone(),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+        };
+        assert_eq!(h.predicates().len(), 2 + stacked.len());
+        let arena = SetArena::standalone();
+        let two = SetSpec {
+            dst_mac: Some(vec![mac]),
+            vlan: Some(vec![(99, 101)]),
+            vlan_tpid: Some(vec![(0x8100, 0x8100), (0x88a8, 0x88a8)]),
+            inner_vlan: Some(vec![(0, 4095)]),
+            inner_vlan_tpid: Some(vec![(0x8100, 0x8100), (0x88a8, 0x88a8)]),
+            ..SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&arena, &two);
+        let out = h.apply(&input, &Context::default(), &FlowState::default());
+        let mut left = input.clone();
+        for ((outer, inner), next) in &stacked {
+            let (matched, other, unclear) = Tags::two(*outer, *inner).split(&left);
+            assert!(unclear.is_empty());
+            let got: Vec<&Branch> = out
+                .iter()
+                .filter(|b| b.outcome == Outcome::Forward(next.clone()))
+                .collect();
+            assert_eq!(got.len(), 1, "{next}");
+            assert_eq!(
+                got[0].packets.project_original(),
+                matched.project_original(),
+                "{next}"
+            );
+            left = other;
+        }
+        let rest: Vec<&Branch> = out
+            .iter()
+            .filter(|b| !matches!(b.outcome, Outcome::Forward(_)))
+            .collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].packets.project_original(), left.project_original());
+    }
+
+    #[test]
     fn a_frame_of_vlan_0_and_a_tagged_frame_of_the_native_vlan_follow_the_tag_rules() {
         let native = Outcome::Forward(FunctionId::new("sw1/mac"));
         let rules = TagRules {
             native_tagged: TagAction::Native,
             priority_tagged: TagAction::Native,
-            ..TagRules::not_known(Some(1))
+            ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
         for v in [0, 1] {
             let out = port(rules.clone()).apply(
@@ -1959,7 +2039,7 @@ mod tests {
         }
         let rules = TagRules {
             priority_tagged: TagAction::Drop,
-            ..TagRules::not_known(Some(1))
+            ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
         let out = port(rules).apply(
             &frames(0, 0x8100),
@@ -1967,7 +2047,7 @@ mod tests {
             &FlowState::default(),
         );
         assert_eq!(outcomes(&out), [(Outcome::Drop, "frame of VLAN 0".into())]);
-        let out = port(TagRules::not_known(Some(1))).apply(
+        let out = port(TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))).apply(
             &frames(1, 0x8100),
             &Context::default(),
             &FlowState::default(),
@@ -1985,7 +2065,7 @@ mod tests {
     fn a_port_that_reads_a_second_tpid_takes_a_frame_of_its_vlan_with_that_tpid() {
         let rules = TagRules {
             tpids: BTreeSet::from([0x8100, 0x88a8]),
-            ..TagRules::not_known(Some(1))
+            ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
         let out = port(rules.clone()).apply(
             &frames(20, 0x88a8),
@@ -2061,7 +2141,7 @@ mod tests {
     fn a_port_takes_a_frame_with_2_tags_only_in_a_stacked_vlan() {
         let a = SetArena::standalone();
         let input = two_frames(&a, 20, 7);
-        let plain = TagRules::not_known(Some(1));
+        let plain = TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1));
         let out = port(plain.clone()).apply(&input, &Context::default(), &FlowState::default());
         assert!(
             outcomes(&out).contains(&(
@@ -2096,7 +2176,7 @@ mod tests {
     fn a_frame_with_a_tag_of_the_unknown_tags_is_unknown() {
         let rules = TagRules {
             unknown: BTreeMap::from([(30, "frame with the translated VLAN 30".to_string())]),
-            ..TagRules::not_known(Some(1))
+            ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
         let out = port(rules).apply(
             &frames(30, 0x8100),
@@ -2228,7 +2308,7 @@ mod tests {
         let tag = VlanTag::dot1q;
         let f = Layer3HandOff {
             compiled: Default::default(),
-            tags: TagRules::not_known(None),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: test_meta("r1/handoff"),
             macs: BTreeSet::from([mac]),
             untagged: None,

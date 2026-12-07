@@ -530,7 +530,10 @@ pub fn groups(
                         next: fid(device, &ingress),
                     }));
                     out.functions.push(Arc::new(PortIngress {
-                        tags: rsim_functions::TagRules::not_known(None),
+                        tags: rsim_functions::TagRules::not_known(
+                            super::profile::EDGE_PORT_TPIDS,
+                            None,
+                        ),
                         meta: Meta::new(fid(device, &ingress), device, profile)
                             .with_span(g.span.clone()),
                         port: port.clone(),

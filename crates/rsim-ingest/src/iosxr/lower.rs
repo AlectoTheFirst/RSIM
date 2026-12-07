@@ -1282,7 +1282,7 @@ pub(crate) fn handoffs(
         });
         l.add(Layer3HandOff {
             compiled: Default::default(),
-            tags: rsim_functions::TagRules::not_known(None),
+            tags: rsim_functions::TagRules::not_known(l.port_tpids(), None),
             meta,
             macs,
             unknown_mac_reason,

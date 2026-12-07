@@ -798,7 +798,7 @@ pub fn lower(
             let in_id = format!("port/{}/in", p.idx);
             let meta = l.meta(d, &in_id, vec![span.clone()]);
             l.out.functions.push(Arc::new(PortIngress {
-                tags: rsim_functions::TagRules::not_known(None),
+                tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
                 meta,
                 port: pid.clone(),
                 native: native.map(|n| l.bd(n)),
@@ -1492,6 +1492,10 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
     }
     out
 }
+
+/// The TPIDs of a VLAN tag that a port of a UniFi device reads: none. No
+/// UniFi document states them, so each tagged frame is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[];
 
 /// The largest Ethernet frame with the FCS of a port of a UniFi device with
 /// the flag `jumboframe_enabled` off. Not confirmed against a device.

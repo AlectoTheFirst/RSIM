@@ -350,7 +350,7 @@ pub const FILTERS: FilterRules = FilterRules {
 /// VLAN 0 packet is not supported". The handling of a tagged frame of the
 /// VLAN of an access port has no source and is `Unknown`.
 pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
-    let mut t = rsim_functions::TagRules::not_known(native);
+    let mut t = rsim_functions::TagRules::not_known(PORT_TPIDS, native);
     if trunk {
         t.native_tagged = rsim_functions::TagAction::Native;
     }
@@ -395,6 +395,13 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 ///
 /// Not confirmed against a device.
 pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The TPIDs of a VLAN tag that a port of NX-OS reads: 0x8100. "The switch
+/// default EtherType is 0x8100 for 802.1Q and Q-in-Q encapsulations",
+/// section "Change the EtherType for Q-in-Q" of the chapter of
+/// [`TUNNEL_TPID`]. The line `switchport dot1q ethertype` is unhandled. A
+/// frame with another TPID is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
 
 /// The VLANs that a VLAN mapping cannot use. The chapter of
 /// [`TUNNEL_TPID`] states none. The native VLAN of the port gives `Unknown`.

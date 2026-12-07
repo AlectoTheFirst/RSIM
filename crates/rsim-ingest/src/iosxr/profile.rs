@@ -186,6 +186,11 @@ pub const ETHERNET_HEADER_BYTES: u64 = 14;
 /// sub-interface with 2 tags takes the unhandled lines of its parent port.
 pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 
+/// The TPIDs of a VLAN tag that a port of IOS-XR reads: 0x8100, the
+/// Ethertype of the dot1q tags in the source of [`SECOND_DOT1Q_TPID`]. A
+/// frame with another TPID is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[SECOND_DOT1Q_TPID];
+
 /// The bytes of one 802.1Q tag that the MTU of `show interfaces` holds on
 /// top of the Ethernet header, for the encapsulation `802.1Q Virtual LAN`
 /// with one VLAN. Not confirmed against a device.

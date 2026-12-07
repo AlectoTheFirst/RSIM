@@ -512,7 +512,7 @@ proptest! {
         } else {
             BTreeSet::new()
         };
-        let mut tags = TagRules::not_known(Some(1));
+        let mut tags = TagRules::not_known(&[0x8100], Some(1));
         tags.tpids = BTreeSet::from([0x8100]);
         if stacked {
             tags.stacked = BTreeSet::from([300]);

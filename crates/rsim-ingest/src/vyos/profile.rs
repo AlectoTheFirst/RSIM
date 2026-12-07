@@ -63,6 +63,14 @@ pub const RELAY_PORTS: &[(&str, (u16, u16))] = &[
     ("service/dhcpv6-relay", (546, 547)),
 ];
 
+/// The TPIDs of a VLAN tag that a port of VyOS reads: 0x8100, the TPID of
+/// IEEE 802.1Q. The VyOS documentation, Configuration, Interfaces,
+/// Ethernet, section "Regular VLANs (802.1q)": "IEEE 802.1q, often referred
+/// to as Dot1q, is the industry standard for implementing VLANs on Ethernet
+/// networks". A frame with another TPID and no `vif-s` of its tag is
+/// `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
+
 /// The TPID of the S-tag of a `vif-s` subinterface for its `protocol`.
 /// `802.1ad` gives 0x88a8, `802.1q` gives 0x8100, and another value gives
 /// `None`. With no `protocol`, the S-tag has the TPID 0x88a8. Sources: the

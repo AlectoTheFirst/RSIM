@@ -46,6 +46,10 @@ pub const LINK_PROTOCOLS: &[(&str, &[&str])] = &[
     ("UNTAGGED", &["UNTAGGED", "NULL"]),
 ];
 
+/// The TPIDs of a VLAN tag that the ingress of a Network Edge interface
+/// reads: none. The gate of the interface takes only untagged frames.
+pub const EDGE_PORT_TPIDS: &[u16] = &[];
+
 /// The TPID of a `DOT1Q` port with no `tagProtocolId`: 0x8100, the TPID of
 /// 802.1Q in the Equinix Community answer on the TPIDs of Fabric ports.
 pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;

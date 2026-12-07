@@ -57,7 +57,7 @@ fn wide_flood(ports: u8) -> Twin {
             next: sw.id(&format!("{pname}/in")),
         }));
         fns.push(Arc::new(PortIngress {
-            tags: rsim_functions::TagRules::not_known(None),
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: sw.meta(&format!("{pname}/in"), 100 + k as u32, 100 + k as u32),
             port: p.clone(),
             native: Some(lan.clone()),

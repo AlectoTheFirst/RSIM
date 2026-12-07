@@ -1011,7 +1011,7 @@ impl L<'_> {
             let out_f = format!("svi/{name}/out");
             let meta = self.meta(&in_f, vec![span.clone()]);
             self.add(PortIngress {
-                tags: rsim_functions::TagRules::not_known(None),
+                tags: rsim_functions::TagRules::not_known(self.port_tpids(), None),
                 meta,
                 port: pid.clone(),
                 native: Some(self.bd(*v)),
@@ -1072,7 +1072,7 @@ impl L<'_> {
                     });
                     self.add(Layer3HandOff {
                         compiled: Default::default(),
-                        tags: rsim_functions::TagRules::not_known(None),
+                        tags: rsim_functions::TagRules::not_known(self.port_tpids(), None),
                         meta,
                         unknown_mac_reason,
                         macs: std::iter::once(*m)
