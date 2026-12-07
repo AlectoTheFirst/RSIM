@@ -6,14 +6,14 @@ use std::sync::OnceLock;
 
 use proptest::prelude::*;
 use rsim_core::{
-    Branch, Context, ContextAttr, Dependency, Destination, EndpointId, FieldValue, FloodCopy,
-    FlowState, FunctionId, FunctionKind, Header, HeaderField, InterfaceId, MatchFields,
+    Branch, Context, ContextAttr, Dependency, Destination, DeviceId, EndpointId, FieldValue,
+    FloodCopy, FlowState, FunctionId, FunctionKind, Header, HeaderField, InterfaceId, MatchFields,
     NetFunction, Outcome, PROTO_TCP, PROTO_UDP, PacketPair, PacketSet, PortCond, PortId, Prefix,
     Reason, ReasonCode, RulePredicate, SourceSpan, Verdict, VrfId,
 };
 use rsim_engine::{
-    Answer, ExecOptions, Executor, Mode, PATH_RUN_ROOM, Query, ReplyResult, SET_RUN_ROOM, Summary,
-    Sweep, Twin, TwinBuilder,
+    Answer, ExecOptions, Executor, Mode, PATH_RUN_ROOM, Query, ReplyResult, RunBody, SET_RUN_ROOM,
+    Summary, Sweep, Twin, TwinBuilder,
 };
 use rsim_functions::{EgressMode, Ingress, McastRoute, Meta, MulticastLookup};
 use rsim_topologies::*;
@@ -668,4 +668,347 @@ fn a_run_past_the_sweep_threshold_frees_nodes_and_gives_the_answer_with_no_sweep
     });
     assert_eq!(off.runs[0].input.arena().freed_nodes(), 0);
     assert_eq!(render(&swept), render(&off));
+}
+
+// ------------------------------------------------------- the walks of each kind
+
+fn fan_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| fan_stages(3, 3).build().unwrap())
+}
+
+fn small_fan_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| fan_stages(2, 2).build().unwrap())
+}
+
+fn loop_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| routing_loop().build().unwrap())
+}
+
+fn mac_loop_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| crate::contract::mac_loop().build().unwrap())
+}
+
+fn session_loop_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(crate::contract::session_snat_loop)
+}
+
+fn equinix_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| equinix_fabric().build().unwrap())
+}
+
+fn layer2_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| layer2_site().build().unwrap())
+}
+
+fn snat_port_twin() -> &'static Twin {
+    static TWIN: OnceLock<Twin> = OnceLock::new();
+    TWIN.get_or_init(|| {
+        mini_enterprise(MiniOpts {
+            snat_selects_port: true,
+            ..MiniOpts::default()
+        })
+        .build()
+        .unwrap()
+    })
+}
+
+/// A set query of the sweep test: the twin, the ingress, the requests and a
+/// check of the answer.
+struct WalkCase {
+    name: &'static str,
+    twin: &'static Twin,
+    ingress: Option<(&'static str, &'static str)>,
+    headers: Vec<Header>,
+    check: fn(&Answer) -> bool,
+}
+
+fn run_case(c: &WalkCase, sweep: Sweep) -> Answer {
+    let arena = c.twin.arena(None);
+    let s = c
+        .headers
+        .iter()
+        .map(|h| PacketSet::single(&arena, h))
+        .reduce(|a, b| a.union(&b))
+        .unwrap();
+    let mut q = Query::set(s);
+    if let Some((device, interface)) = c.ingress {
+        q = q.with_ingress(device, interface);
+    }
+    let opts = ExecOptions {
+        sweep,
+        ..ExecOptions::default()
+    };
+    Executor::with_options(c.twin, opts).run(&q).unwrap()
+}
+
+fn has_loop(a: &Answer) -> bool {
+    a.branches().any(|b| {
+        matches!(b.verdict, Verdict::Drop(r) | Verdict::Unknown(r) if r.code == ReasonCode::Loop)
+    })
+}
+
+fn has_tagged_step(a: &Answer) -> bool {
+    a.branches().any(|b| {
+        b.steps.iter().any(|s| {
+            s.output
+                .witness()
+                .is_some_and(|w| matches!(w.current.vlan, FieldValue::Known(_)))
+        })
+    })
+}
+
+/// True if each run walks fewer functions than it has paths, so the walk
+/// reaches a shared subtree again, and the answer has replies.
+fn shares_subtrees(a: &Answer) -> bool {
+    !a.replies.is_empty()
+        && a.runs
+            .iter()
+            .all(|r| matches!(&r.body, RunBody::Walked(n) if n.len() < r.branch_count()))
+}
+
+fn walk_cases() -> Vec<WalkCase> {
+    let mut unknown = udp("172.31.10.20", 40000, "10.20.0.53", 53);
+    unknown.src_port = FieldValue::Unknown;
+    unknown.dscp = FieldValue::Unknown;
+    vec![
+        WalkCase {
+            name: "fan",
+            twin: fan_twin(),
+            ingress: Some(("r1", "eth0")),
+            headers: vec![
+                tcp("192.0.2.1", 40000, "198.51.100.1", 80),
+                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            ],
+            check: shares_subtrees,
+        },
+        WalkCase {
+            name: "routing loop",
+            twin: loop_twin(),
+            ingress: Some(("r1", "eth0")),
+            headers: vec![
+                tcp("10.1.0.10", 40000, "10.9.0.1", 80),
+                tcp("10.1.0.10", 40001, "10.9.0.2", 22),
+                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            ],
+            check: has_loop,
+        },
+        WalkCase {
+            name: "MAC loop",
+            twin: mac_loop_twin(),
+            ingress: Some(("r1", "eth1")),
+            headers: vec![
+                tcp("192.0.2.10", 40000, "203.0.113.1", 80),
+                tcp("192.0.2.11", 40001, "203.0.113.2", 443),
+                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            ],
+            check: has_loop,
+        },
+        WalkCase {
+            name: "session loop",
+            twin: session_loop_twin(),
+            ingress: Some(("r1", "eth0")),
+            headers: vec![
+                tcp("192.0.2.1", 40000, "198.51.100.1", 80),
+                tcp("192.0.2.2", 40000, "198.51.100.1", 80),
+            ],
+            check: has_loop,
+        },
+        WalkCase {
+            name: "circuit",
+            twin: equinix_twin(),
+            ingress: None,
+            headers: vec![tcp("192.0.2.10", 40000, "192.0.2.20", 443)],
+            check: |a| has_tagged_step(a) && !a.replies.is_empty(),
+        },
+        WalkCase {
+            name: "switched site",
+            twin: layer2_twin(),
+            ingress: None,
+            headers: vec![
+                tcp("192.0.2.10", 40000, "198.51.100.20", 443),
+                udp("192.0.2.10", 40001, "198.51.100.20", 53),
+            ],
+            check: has_tagged_step,
+        },
+        WalkCase {
+            name: "unknown fields",
+            twin: mini_twin(),
+            ingress: None,
+            headers: vec![unknown, udp("172.31.10.21", 40001, "10.20.0.53", 53)],
+            check: |a| {
+                a.summary.iter().any(|p| {
+                    p.packets
+                        .witness()
+                        .is_some_and(|w| w.original.src_port == FieldValue::Unknown)
+                })
+            },
+        },
+        WalkCase {
+            name: "source NAT with an unknown port",
+            twin: snat_port_twin(),
+            ingress: None,
+            headers: vec![udp("172.31.10.20", 40000, "10.20.0.53", 53)],
+            check: |a| matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        },
+    ]
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_shared_subtree_a_loop_a_tag_ipv6_or_an_unknown_field() {
+    let mut freed = [0usize; SWEEPS.len()];
+    for c in walk_cases() {
+        let off = run_case(&c, Sweep::Off);
+        assert!((c.check)(&off), "{}: {:?}", c.name, off.summary);
+        let want = render(&off);
+        for (i, sweep) in SWEEPS.into_iter().enumerate() {
+            let a = run_case(&c, sweep);
+            assert_eq!(render(&a), want, "{} {sweep:?}", c.name);
+            freed[i] += a
+                .runs
+                .iter()
+                .map(|r| r.input.arena().freed_nodes())
+                .sum::<usize>();
+        }
+    }
+    assert!(freed.iter().all(|n| *n > 0), "{freed:?}");
+}
+
+const WALK_ADDRS: [&str; 9] = [
+    "10.1.0.10",
+    "10.9.0.1",
+    "192.0.2.1",
+    "192.0.2.2",
+    "192.0.2.10",
+    "192.0.2.20",
+    "198.51.100.1",
+    "198.51.100.20",
+    "203.0.113.1",
+];
+
+const WALK_ADDRS6: [&str; 2] = ["2001:db8::1", "2001:db8:1::1"];
+
+fn walk_field<T: Copy + std::fmt::Debug>(
+    v: impl Strategy<Value = T>,
+) -> impl Strategy<Value = FieldValue<T>> {
+    prop_oneof![
+        4 => v.prop_map(FieldValue::Known),
+        1 => Just(FieldValue::Unstated),
+        1 => Just(FieldValue::Unknown),
+    ]
+}
+
+prop_compose! {
+    /// An IPv4 or IPv6 request with each port and the DSCP known, unknown
+    /// or unstated. The tags are unstated, or the request has 0, 1 or 2
+    /// tags.
+    fn walk_header()(
+        v6 in prop::bool::weighted(0.25),
+        src in 0..WALK_ADDRS.len(),
+        dst in 0..WALK_ADDRS.len(),
+        proto in prop_oneof![Just(PROTO_TCP), Just(PROTO_UDP)],
+        sport in walk_field(prop_oneof![Just(53u16), Just(40000)]),
+        dport in walk_field(prop_oneof![Just(22u16), Just(80), Just(443)]),
+        dscp in walk_field(prop_oneof![Just(0u8), Just(46)]),
+        tags in prop_oneof![2 => Just(None), 1 => Just(Some(0usize)), 1 => Just(Some(1)), 1 => Just(Some(2))],
+    ) -> Header {
+        let (s, d) = if v6 {
+            (WALK_ADDRS6[src % WALK_ADDRS6.len()], WALK_ADDRS6[dst % WALK_ADDRS6.len()])
+        } else {
+            (WALK_ADDRS[src], WALK_ADDRS[dst])
+        };
+        let mut h = Header::request(ip(s), ip(d), proto);
+        h.src_port = sport;
+        h.dst_port = dport;
+        h.dscp = dscp;
+        if let Some(n) = tags {
+            h = h.untagged();
+            if n > 0 {
+                h.vlan = FieldValue::Known(20);
+                h.l2_priority = FieldValue::Known(0);
+                h.vlan_tpid = FieldValue::Known(0x8100);
+            }
+            if n > 1 {
+                h.inner_vlan = FieldValue::Known(10);
+                h.inner_l2_priority = FieldValue::Known(0);
+                h.inner_vlan_tpid = FieldValue::Known(0x8100);
+            }
+        }
+        h
+    }
+}
+
+fn attached(twin: &'static Twin, addr: &str) -> (&'static Twin, DeviceId, InterfaceId) {
+    let r = twin
+        .attachments()
+        .iter()
+        .find(|r| r.address == ip(addr))
+        .unwrap_or_else(|| panic!("{addr} has no attachment"));
+    (twin, r.device.clone(), r.interface.clone())
+}
+
+/// The twins of the walks of each kind, with the ingress of their queries.
+fn walk_twins() -> Vec<(&'static Twin, DeviceId, InterfaceId)> {
+    let at = |twin: &'static Twin, device: &str, interface: &str| {
+        (twin, DeviceId::new(device), InterfaceId::new(interface))
+    };
+    vec![
+        at(loop_twin(), "r1", "eth0"),
+        at(mac_loop_twin(), "r1", "eth1"),
+        at(session_loop_twin(), "r1", "eth0"),
+        at(small_fan_twin(), "r1", "eth0"),
+        attached(equinix_twin(), "192.0.2.10"),
+        attached(layer2_twin(), "192.0.2.10"),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// The 2 rules on loops, shared subtrees, tags, IPv6 and unknown
+    /// fields, and the set query with a sweep gives the answer with no
+    /// sweep, with its replies.
+    #[test]
+    fn concrete_mode_and_set_mode_agree_on_loops_shared_subtrees_tags_ipv6_and_unknown_fields(
+        t in 0..6usize,
+        h in walk_header(),
+        sweep in 0..SWEEPS.len(),
+    ) {
+        let (twin, device, interface) = walk_twins().swap_remove(t);
+        let ex = Executor::new(twin);
+        let path_q = Query::path(twin, &h).with_ingress(device.clone(), interface.clone());
+        let path = ex.run(&path_q).unwrap();
+        let set_q = Query::set(path_q.packets.clone()).with_ingress(device.clone(), interface.clone());
+        let set = ex.run(&set_q).unwrap();
+        let path_summary = path.single_summary().unwrap().clone();
+        if let Summary::Same(v @ (Verdict::Deliver(_) | Verdict::Exit(_) | Verdict::Drop(_))) =
+            &path_summary
+        {
+            for p in &set.summary {
+                prop_assert_eq!(&p.summary, &Summary::Same(v.clone()), "{:?}", h);
+            }
+        }
+        for p in &set.summary {
+            let w = p.packets.witness().unwrap();
+            let q = Query::path(twin, &w.original)
+                .with_ingress(device.clone(), interface.clone())
+                .without_reply();
+            let one = ex.run(&q).unwrap();
+            prop_assert_eq!(one.single_summary(), Some(&p.summary), "{:?}", w.original);
+        }
+        let with = |mode: Sweep| {
+            let opts = ExecOptions {
+                sweep: mode,
+                ..ExecOptions::default()
+            };
+            render(&Executor::with_options(twin, opts).run(&set_q).unwrap())
+        };
+        prop_assert_eq!(with(SWEEPS[sweep]), with(Sweep::Off), "{:?}", h);
+    }
 }

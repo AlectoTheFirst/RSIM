@@ -146,3 +146,94 @@ proptest! {
         check_formula(16, &f)?;
     }
 }
+
+/// A truth table, up to 4 literals, and a stride with an offset below it.
+fn query_case() -> impl Strategy<Value = (u32, Tt, Vec<(u32, bool)>, u32, u32)> {
+    (1u32..=8).prop_flat_map(|n| {
+        (
+            Just(n),
+            prop::collection::vec(prop::bool::weighted(0.3), 1usize << n),
+            prop::collection::vec((0..n, any::<bool>()), 0..=4),
+            (1u32..=3).prop_flat_map(|stride| (Just(stride), 0..stride)),
+        )
+            .prop_map(|(n, t, lits, (stride, offset))| (n, t, lits, stride, offset))
+    })
+}
+
+/// The answers of `all_satisfy_lits`, `any_satisfies_lits` and
+/// `first_split_level` for a truth table.
+fn explicit_queries(
+    t: &Tt,
+    n: u32,
+    lits: &[(u32, bool)],
+    stride: u32,
+    offset: u32,
+) -> (bool, bool, Option<u32>) {
+    let size = 1usize << n;
+    let sat = |i: usize| lits.iter().all(|&(l, v)| bit(i, l) == v);
+    let all = (0..size).all(|i| !t[i] || sat(i));
+    let any = (0..size).any(|i| t[i] && sat(i));
+    let split = (0..n)
+        .filter(|&l| l % stride == offset)
+        .find(|&l| (0..size).any(|i| t[i] && !bit(i, l)) && (0..size).any(|i| t[i] && bit(i, l)));
+    (all, any, split)
+}
+
+fn queries(
+    dd: &Dd,
+    f: Edge,
+    lits: &[(u32, bool)],
+    stride: u32,
+    offset: u32,
+) -> (bool, bool, Option<u32>) {
+    (
+        dd.all_satisfy_lits(f, lits).unwrap(),
+        dd.any_satisfies_lits(f, lits).unwrap(),
+        dd.first_split_level(f, stride, offset).unwrap(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn the_literal_queries_and_the_first_split_level_agree_with_the_explicit_set(
+        (n, t, lits, stride, offset) in query_case()
+    ) {
+        let mut dd = Dd::new(n);
+        let a = build_tt(&mut dd, &t, n);
+        let cube = dd.literals(&lits).unwrap();
+        let inside = dd.and(a, cube).unwrap();
+        let t_inside = table(&dd, inside, n);
+        let fs = [(a, t.clone()), (a.not(), table(&dd, a.not(), n)), (inside, t_inside)];
+        let mut want = Vec::new();
+        for (f, tf) in &fs {
+            let w = explicit_queries(tf, n, &lits, stride, offset);
+            prop_assert_eq!(queries(&dd, *f, &lits, stride, offset), w, "{:?}", tf);
+            want.push(w);
+        }
+        // The queries make no node, so a read-only arena answers them too.
+        let ro = Dd::read_only(dd.freeze().unwrap());
+        for ((f, tf), w) in fs.iter().zip(want) {
+            prop_assert_eq!(queries(&ro, *f, &lits, stride, offset), w, "{:?}", tf);
+        }
+    }
+}
+
+#[test]
+fn the_literal_queries_and_the_first_split_level_of_the_constants() {
+    let dd = Dd::new(6);
+    let lits = [(1, true), (4, false)];
+    assert!(dd.all_satisfy_lits(Edge::FALSE, &lits).unwrap());
+    assert!(!dd.any_satisfies_lits(Edge::FALSE, &lits).unwrap());
+    assert!(!dd.all_satisfy_lits(Edge::TRUE, &lits).unwrap());
+    assert!(dd.any_satisfies_lits(Edge::TRUE, &lits).unwrap());
+    assert!(dd.all_satisfy_lits(Edge::TRUE, &[]).unwrap());
+    let conflict = [(2, true), (2, false)];
+    assert!(!dd.all_satisfy_lits(Edge::TRUE, &conflict).unwrap());
+    assert!(!dd.any_satisfies_lits(Edge::TRUE, &conflict).unwrap());
+    assert_eq!(dd.first_split_level(Edge::FALSE, 1, 0).unwrap(), None);
+    assert_eq!(dd.first_split_level(Edge::TRUE, 4, 3).unwrap(), Some(3));
+    assert_eq!(dd.first_split_level(Edge::TRUE, 0, 0).unwrap(), None);
+    assert_eq!(dd.first_split_level(Edge::TRUE, 1, 6).unwrap(), None);
+}

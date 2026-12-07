@@ -550,3 +550,95 @@ fn a_split_by_1_prefix_and_a_partition_by_1_prefix_agree_on_an_unknown_address()
         assert_eq!(split.uncertain, unknown, "{prefix}");
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn a_split_and_a_partition_of_each_address_field_agree_with_brute_force(
+        inserts in prop::collection::vec((prefix(), 0usize..8), 0..40),
+        addrs in prop::collection::vec(address(), 2..12),
+        src in any::<bool>(),
+        reuse in any::<bool>(),
+    ) {
+        // An insert of a prefix that the table holds replaces its value.
+        let mut model: BTreeMap<Prefix, usize> = BTreeMap::new();
+        let mut t: TriePrefixTable<usize> = TriePrefixTable::new();
+        for (p, v) in &inserts {
+            prop_assert_eq!(t.insert(*p, *v), model.insert(*p, *v), "{}", p);
+            prop_assert_eq!(t.len(), model.len());
+        }
+        for (p, v) in &model {
+            prop_assert_eq!(t.get(p), Some(v), "{}", p);
+        }
+        let entries: Vec<(Prefix, usize)> = t.entries().into_iter().map(|(p, v)| (p, *v)).collect();
+        let want: Vec<(Prefix, usize)> = model.iter().map(|(p, v)| (*p, *v)).collect();
+        prop_assert_eq!(entries, want);
+        let prefixes: Vec<Prefix> = model.keys().copied().collect();
+
+        let field = if src { AddrField::Src } else { AddrField::Dst };
+        let arena = SetArena::standalone();
+        arena.set_slot_reuse(reuse);
+        let one = |a: IpAddr| {
+            let other = if a.is_ipv4() { "192.0.2.1" } else { "2001:db8:ffff::1" };
+            let other: IpAddr = other.parse().unwrap();
+            let (s, d) = if src { (a, other) } else { (other, a) };
+            PacketSet::single(&arena, &Header::request(s, d, PROTO_TCP))
+        };
+        let all = addrs.iter().map(|a| one(*a)).reduce(|x, y| x.union(&y)).unwrap();
+        let part = all.partition_by_prefix(field, &t);
+        prop_assert!(part.uncertain.is_empty());
+        for a in &addrs {
+            let s = one(*a);
+            let got: Vec<(Prefix, usize)> = part
+                .matched
+                .iter()
+                .filter(|(_, _, set)| !s.intersect(set).is_empty())
+                .map(|(p, v, _)| (*p, **v))
+                .collect();
+            match brute(&prefixes, *a) {
+                Some(i) => prop_assert_eq!(got, vec![(prefixes[i], model[&prefixes[i]])], "{}", a),
+                None => {
+                    prop_assert!(got.is_empty(), "{}", a);
+                    prop_assert!(s.is_subset(&part.unmatched), "{}", a);
+                }
+            }
+            for p in &prefixes {
+                let split = s.split_prefix(field, *p);
+                prop_assert!(split.uncertain.is_empty(), "{} {}", a, p);
+                if p.contains(*a) {
+                    prop_assert_eq!(&split.matched, &s, "{} {}", a, p);
+                    prop_assert!(split.unmatched.is_empty(), "{} {}", a, p);
+                } else {
+                    prop_assert!(split.matched.is_empty(), "{} {}", a, p);
+                    prop_assert_eq!(&split.unmatched, &s, "{} {}", a, p);
+                }
+            }
+        }
+
+        // A sweep keeps the input and each set of the partition, and the
+        // partition after the sweep gives the same sets.
+        let kept: Vec<PacketSet> = part
+            .matched
+            .iter()
+            .map(|(_, _, s)| s.clone())
+            .chain([part.unmatched.clone()])
+            .collect();
+        arena.sweep(|root| {
+            root(&all);
+            for s in &kept {
+                root(s);
+            }
+        });
+        prop_assert!(arena.fault().is_none(), "{:?}", arena.fault());
+        let again = all.partition_by_prefix(field, &t);
+        let again_sets: Vec<PacketSet> = again
+            .matched
+            .iter()
+            .map(|(_, _, s)| s.clone())
+            .chain([again.unmatched.clone()])
+            .collect();
+        prop_assert_eq!(again_sets, kept);
+        prop_assert!(arena.fault().is_none(), "{:?}", arena.fault());
+    }
+}

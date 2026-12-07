@@ -65,6 +65,10 @@ jobs:
         env:
           PROPTEST_CASES: "2000"
         run: cargo nextest run -p rsim-dd -p rsim-core -p rsim-engine --locked --profile ci
+      - name: Deep engine property tests with a sweep at each step and no slot reuse
+        env:
+          PROPTEST_CASES: "1000"
+        run: cargo nextest run -p rsim-engine --locked --features sweep-check --profile ci
       - name: Deep CLI frame oracle tests
         env:
           RSIM_DEEP_TESTS: "1"

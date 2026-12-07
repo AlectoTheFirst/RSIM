@@ -4,6 +4,7 @@
 use crate::common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use common::*;
 use oxidd::bdd::BDDFunction;
@@ -199,5 +200,117 @@ fn a_swap_of_the_2_fields_with_few_and_with_many_paths_gives_the_same_sets_as_ox
         let f = pairs_of_values(n);
         same_as_oxidd(&F::Rename(Box::new(f.clone()), field_swap()));
         same_as_oxidd(&F::Rename(Box::new(F::Not(Box::new(f))), field_swap()));
+    }
+}
+
+/// The formula built with a sweep after each operation. `keep` holds the
+/// results that a later operation of the formula reads.
+fn build_sweeping(dd: &mut Dd, f: &F, keep: &mut Vec<Edge>) -> Edge {
+    let r = match f {
+        F::Const(true) => Edge::TRUE,
+        F::Const(false) => Edge::FALSE,
+        F::Var(l) => dd.var(*l).unwrap(),
+        F::Not(a) => build_sweeping(dd, a, keep).not(),
+        F::And(a, b) => {
+            let [a, b] = operands(dd, [&**a, &**b], keep);
+            dd.and(a, b).unwrap()
+        }
+        F::Or(a, b) => {
+            let [a, b] = operands(dd, [&**a, &**b], keep);
+            dd.or(a, b).unwrap()
+        }
+        F::Xor(a, b) => {
+            let [a, b] = operands(dd, [&**a, &**b], keep);
+            dd.xor(a, b).unwrap()
+        }
+        F::Diff(a, b) => {
+            let [a, b] = operands(dd, [&**a, &**b], keep);
+            dd.diff(a, b).unwrap()
+        }
+        F::Ite(c, a, b) => {
+            let [c, a, b] = operands(dd, [&**c, &**a, &**b], keep);
+            dd.ite(c, a, b).unwrap()
+        }
+        F::Exists(a, ls) => {
+            let [a] = operands(dd, [&**a], keep);
+            let cube = dd.cube(ls).unwrap();
+            dd.exists(a, cube).unwrap()
+        }
+        F::AndExists(a, b, ls) => {
+            let [a, b] = operands(dd, [&**a, &**b], keep);
+            let cube = dd.cube(ls).unwrap();
+            dd.and_exists(a, b, cube).unwrap()
+        }
+        F::Rename(a, swaps) => {
+            let [a] = operands(dd, [&**a], keep);
+            let pairs: Vec<(u32, u32)> =
+                swaps.iter().flat_map(|&(x, y)| [(x, y), (y, x)]).collect();
+            let m = dd.map(&pairs).unwrap();
+            dd.rename(a, m).unwrap()
+        }
+    };
+    keep.push(r);
+    dd.collect(&keep[..]).unwrap();
+    keep.pop();
+    r
+}
+
+/// The operands of an operation, each built with [`build_sweeping`] and
+/// kept while the next one is built.
+fn operands<const N: usize>(dd: &mut Dd, fs: [&F; N], keep: &mut Vec<Edge>) -> [Edge; N] {
+    let mark = keep.len();
+    for g in fs {
+        let e = build_sweeping(dd, g, keep);
+        keep.push(e);
+    }
+    let mut out = [Edge::FALSE; N];
+    out.copy_from_slice(&keep[mark..]);
+    keep.truncate(mark);
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn a_scratch_arena_with_sweeps_released_tables_and_imports_gives_the_same_sets_as_oxidd(
+        base in formula_with(leaf(), pool(), 4),
+        f in formula_with(leaf(), pool(), 5),
+        reuse in any::<bool>(),
+    ) {
+        let oxi = Oxi::new();
+        let mut root = Dd::new(LEVELS);
+        let g = build(&mut root, &base).unwrap();
+        let frozen = root.freeze().unwrap();
+        let mut dd = Dd::scratch(Arc::clone(&frozen), None);
+        dd.set_reuse(reuse);
+        let e = build_sweeping(&mut dd, &f, &mut Vec::new());
+        let r = dd.and(e, g).unwrap();
+        dd.collect(&[e, r]).unwrap();
+        dd.validate().unwrap();
+        let want_e = oxi.build(&f);
+        let want = oxi.build(&F::And(Box::new(f.clone()), Box::new(base.clone())));
+        prop_assert!(oxi.translate(&dd, e, &mut HashMap::new()) == want_e, "{:?}", f);
+        prop_assert!(oxi.translate(&dd, r, &mut HashMap::new()) == want, "{:?} {:?}", f, base);
+
+        // The unique table that the next operation builds again gives each
+        // kept function its edge.
+        dd.release_tables();
+        prop_assert_eq!(dd.and(e, g).unwrap(), r);
+        prop_assert_eq!(dd.and(g, e).unwrap(), r);
+        dd.validate().unwrap();
+
+        let mut other = Dd::scratch(Arc::clone(&frozen), None);
+        let i = other.import(&dd, r).unwrap();
+        prop_assert!(oxi.translate(&other, i, &mut HashMap::new()) == want, "{:?} {:?}", f, base);
+        other.validate().unwrap();
+        let mut fresh = Dd::new(LEVELS);
+        let j = fresh.import(&dd, r).unwrap();
+        prop_assert!(oxi.translate(&fresh, j, &mut HashMap::new()) == want, "{:?} {:?}", f, base);
+        fresh.validate().unwrap();
+        prop_assert_eq!(dd.import(&fresh, j).unwrap(), r);
+        prop_assert_eq!(dd.import(&other, i).unwrap(), r);
+        let k = fresh.import(&dd, g).unwrap();
+        prop_assert_eq!(dd.import(&fresh, k).unwrap(), g);
     }
 }

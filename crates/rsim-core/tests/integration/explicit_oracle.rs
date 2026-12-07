@@ -1581,3 +1581,65 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(oracle_config(48))]
+
+    #[test]
+    fn a_sweep_keeps_each_root_set_and_the_operations_after_it_give_the_same_sets(
+        a in headers(),
+        b in headers(),
+        rw in rewrite(),
+        pred in predicate(),
+        reuse in any::<bool>(),
+    ) {
+        prop_assume!(same_family(&rw, &a));
+        let ar = match SetBase::build([&pred]) {
+            Ok(base) => SetArena::new(&base, None),
+            Err(_) => arena(),
+        };
+        ar.set_slot_reuse(reuse);
+        let (ea, eb) = (explicit(&a), explicit(&b));
+        let mut union = ea.clone();
+        union.extend(eb.iter().cloned());
+        union.sort();
+        union.dedup();
+        let diff: Explicit = ea.iter().filter(|p| !eb.contains(p)).cloned().collect();
+        let (sa, sb) = (set(&ar, &ea), set(&ar, &eb));
+        let kept = [
+            sa.union(&sb),
+            sa.difference(&sb),
+            sa.rewrite(&rw),
+            sa.reply(),
+            sa.project(&[HeaderField::DstIp]),
+        ];
+        let split = sb.split(&pred);
+        let garbage = sa.intersect(&sb).rewrite(&rw).reply();
+        prop_assert!(ar.fault().is_none());
+        let swept = ar.sweep(|root| {
+            for s in kept.iter().chain([&split.matched, &split.uncertain, &split.unmatched]) {
+                root(s);
+            }
+        });
+        drop(garbage);
+        prop_assert!(ar.fault().is_none(), "{:?}", ar.fault());
+        prop_assert_eq!(ar.freed_nodes(), swept);
+        for round in 0..2 {
+            let (sa, sb) = (set(&ar, &ea), set(&ar, &eb));
+            prop_assert_eq!(&kept[0], &set(&ar, &union), "round {}", round);
+            prop_assert_eq!(&kept[1], &set(&ar, &diff), "round {}", round);
+            prop_assert_eq!(&kept[2], &sa.rewrite(&rw), "round {}", round);
+            prop_assert_eq!(&kept[3], &sa.reply(), "round {}", round);
+            prop_assert_eq!(&kept[4], &sa.project(&[HeaderField::DstIp]), "round {}", round);
+            for p in &ea {
+                prop_assert!(kept[0].contains(p));
+            }
+            let again = sb.split(&pred);
+            prop_assert_eq!(&split.matched, &again.matched, "round {}", round);
+            prop_assert_eq!(&split.uncertain, &again.uncertain, "round {}", round);
+            prop_assert_eq!(&split.unmatched, &again.unmatched, "round {}", round);
+            prop_assert!(ar.fault().is_none(), "{:?}", ar.fault());
+            ar.release_tables();
+        }
+    }
+}

@@ -600,7 +600,7 @@ mod dag {
     };
     use rsim_engine::{
         Answer, AttachmentKind, AttachmentRecord, ExecOptions, Executor, Query, ReplyResult,
-        RunBody, Summary, Twin, TwinBuilder,
+        RunBody, Summary, Sweep, Twin, TwinBuilder,
     };
     use rsim_functions::Meta;
     use rsim_topologies::*;
@@ -809,12 +809,21 @@ mod dag {
         let twin = fan_stages(20, 2).build().unwrap();
         let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
             .with_ingress("r1", "eth0");
+        // The features `sweep-check` and `sweep-each-step` set another
+        // default sweep. The time limit holds for the sweep of the product.
+        let opts = ExecOptions {
+            sweep: Sweep::Grown(Sweep::THRESHOLD),
+            ..ExecOptions::default()
+        };
         let started = std::time::Instant::now();
-        let a = Executor::new(&twin).run(&q).unwrap();
+        let a = Executor::with_options(&twin, opts).run(&q).unwrap();
         let elapsed = started.elapsed();
         assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
         let host = Verdict::Deliver(Destination::Endpoint(EndpointId::new("host")));
         assert_eq!(a.verdict(), Some(&host));
+        let by_default = Executor::new(&twin).run(&q).unwrap();
+        assert_eq!(by_default.verdict(), Some(&host));
+        assert_eq!(by_default.branch_count(), 1 << 20);
         let RunBody::Walked(nodes) = &a.runs[0].body else {
             panic!("the run has no walk")
         };
