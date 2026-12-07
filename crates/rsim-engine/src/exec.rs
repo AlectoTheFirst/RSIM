@@ -83,12 +83,14 @@ pub struct ExecOptions {
     /// The maximum number of runs of one query. When a query has this
     /// number of runs, a part over the node budget does not split again.
     pub max_runs: usize,
-    /// The maximum number of branches that the walks of one query follow,
-    /// over the forward walks and the reply walks. A branch into a shared
-    /// subtree of the walk counts once, and the paths through the subtree
-    /// do not count. A branch to a next function past this limit, and a
-    /// part of the input that starts after it, end as `Unknown` with the
-    /// reason `StepBudget`.
+    /// The maximum number of branches of one query, over the forward walks
+    /// and the reply walks. The limit applies to 2 counts. The first count
+    /// holds the branches that the walks follow, and a branch into a shared
+    /// subtree of a walk counts once. The second count holds the paths of
+    /// the runs and of the replies of the answer. A branch to a next
+    /// function past the first count, a run whose paths pass the second
+    /// count, and a part of the input that starts after either count, end
+    /// as `Unknown` with the reason `StepBudget`.
     pub max_branches: usize,
 }
 
@@ -196,11 +198,42 @@ impl SubtreeKeys {
     }
 }
 
-/// The runs and the branches of one query so far.
+/// The runs, the followed branches and the paths of one query so far.
 #[derive(Default)]
 struct Count {
     runs: usize,
     branches: usize,
+    paths: usize,
+}
+
+impl Count {
+    /// True if the query has a branch or a path left under `max`.
+    fn below(&self, max: usize) -> bool {
+        self.branches < max && self.paths < max
+    }
+
+    /// Adds `n` paths if they fit under `max`. Else the path count becomes
+    /// `max`, and the result is false.
+    fn add_paths(&mut self, n: usize, max: usize) -> bool {
+        if n <= max.saturating_sub(self.paths) {
+            self.paths += n;
+            true
+        } else {
+            self.paths = max;
+            false
+        }
+    }
+}
+
+/// The number of paths of a reply.
+fn reply_paths(r: &ReplyResult) -> usize {
+    match r {
+        ReplyResult::Ran(a) => a
+            .runs
+            .iter()
+            .fold(0usize, |n, run| n.saturating_add(run.branch_count())),
+        ReplyResult::NotRun(_) => 0,
+    }
 }
 
 /// The index of a resolved part and the spans of its attachment records.
@@ -301,13 +334,12 @@ impl<'t> Executor<'t> {
             }
             match &ingress {
                 Ingress::Found { function, .. }
-                    if count.branches < self.opts.max_branches
-                        && count.runs < self.opts.max_runs =>
+                    if count.below(self.opts.max_branches) && count.runs < self.opts.max_runs =>
                 {
                     let start = function.clone();
                     self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count)?;
                 }
-                Ingress::Found { .. } if count.branches >= self.opts.max_branches => {
+                Ingress::Found { .. } if !count.below(self.opts.max_branches) => {
                     let v = Verdict::Unknown(self.branch_limit());
                     outs.push(ended(&set, ingress.clone(), v));
                 }
@@ -429,15 +461,16 @@ impl<'t> Executor<'t> {
         count: &mut Count,
     ) -> Result<(), ExecError> {
         count.runs += 1;
-        let branches = count.branches;
+        let (branches, paths) = (count.branches, count.paths);
         let s = input.copy_to(&self.run_arena(self.opts.node_budget));
-        let (state, n) = (FlowState::new(), &mut count.branches);
-        let r = fault_of(&s).and_then(|()| self.try_run(&s, ingress, start, q, state, n));
+        let state = FlowState::new();
+        let r = fault_of(&s).and_then(|()| self.try_run(&s, ingress, start, q, state, count));
         match r {
             Ok(out) => outs.push(out),
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
                 drop(s);
                 count.branches = branches;
+                count.paths = paths;
                 let safe_input = input.copy_to(&self.arena(None));
                 let can_split = count.runs + pending + 1 < self.opts.max_runs;
                 let split = if can_split {
@@ -474,7 +507,9 @@ impl<'t> Executor<'t> {
     }
 
     /// Walks the packets of one run from the start function, and runs the
-    /// replies in separate arenas.
+    /// replies in separate arenas. A run whose paths pass the path count of
+    /// [`ExecOptions::max_branches`] ends before its first function with the
+    /// reason of the branch limit.
     fn try_run(
         &self,
         s: &PacketSet,
@@ -482,7 +517,7 @@ impl<'t> Executor<'t> {
         start: &FunctionId,
         q: &Query,
         state: FlowState,
-        branches: &mut usize,
+        count: &mut Count,
     ) -> Result<RunOut, Stop> {
         let f = self
             .twin
@@ -499,18 +534,25 @@ impl<'t> Executor<'t> {
                 Verdict::Unknown(Reason::new(ReasonCode::StepBudget, "step limit 0 reached")),
             ));
         }
-        let nodes = self.walk(start, s.clone(), state, branches)?;
-        let parts = aggregate(&nodes);
-        fault_of(s)?;
-        let parts = parts.map_err(ExecError::Aggregation)?;
-        check_run_parts(&parts, s)?;
+        let nodes = self.walk(start, s.clone(), state, &mut count.branches)?;
         let run = Run {
             ingress: ingress.clone(),
             input: s.clone(),
             body: RunBody::Walked(nodes),
         };
+        if !count.add_paths(run.branch_count(), self.opts.max_branches) {
+            let v = Verdict::Unknown(self.branch_limit());
+            return Ok(ended(s, ingress.clone(), v));
+        }
+        let RunBody::Walked(nodes) = &run.body else {
+            unreachable!("the run is walked")
+        };
+        let parts = aggregate(nodes);
+        fault_of(s)?;
+        let parts = parts.map_err(ExecError::Aggregation)?;
+        check_run_parts(&parts, s)?;
         let replies = if q.reply {
-            self.replies(&run, q.mode, branches)?
+            self.replies(&run, q.mode, count)?
         } else {
             Vec::new()
         };
@@ -525,7 +567,8 @@ impl<'t> Executor<'t> {
     /// the interface that delivered the forward packets, with the flow state
     /// of that branch. Delivered branches with the same destination,
     /// delivering interface, last function kind, packets and flow state
-    /// share 1 reply.
+    /// share 1 reply, and each of them adds the paths of the reply to the
+    /// path count.
     #[allow(
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
@@ -534,7 +577,7 @@ impl<'t> Executor<'t> {
         &self,
         run: &Run,
         mode: Mode,
-        branches: &mut usize,
+        count: &mut Count,
     ) -> Result<Vec<(usize, ReplyResult)>, Stop> {
         type Key<'a> = (
             &'a Destination,
@@ -564,10 +607,12 @@ impl<'t> Executor<'t> {
                 b.packets,
                 b.state,
             );
+            let max = self.opts.max_branches;
             let result = match done.get(&key) {
-                Some(r) => r.clone(),
+                Some(r) if count.add_paths(reply_paths(r), max) => r.clone(),
+                Some(_) => self.reply(&b, d, routed, mode, count)?,
                 None => {
-                    let r = self.reply(&b, d, routed, mode, branches)?;
+                    let r = self.reply(&b, d, routed, mode, count)?;
                     done.insert(key, r.clone());
                     r
                 }
@@ -584,7 +629,7 @@ impl<'t> Executor<'t> {
         d: &Destination,
         routed: bool,
         mode: Mode,
-        branches: &mut usize,
+        count: &mut Count,
     ) -> Result<ReplyResult, Stop> {
         let e = match d {
             Destination::Endpoint(e) => e,
@@ -619,7 +664,7 @@ impl<'t> Executor<'t> {
                 "reply over the node budget {budget}"
             )));
         }
-        if *branches >= self.opts.max_branches {
+        if !count.below(self.opts.max_branches) {
             let sa = self.reply_summary_arena();
             let rs_summary = rs.copy_to(&sa);
             drop(rs);
@@ -634,7 +679,7 @@ impl<'t> Executor<'t> {
                 vec![o],
             ))));
         }
-        let saved_branches = *branches;
+        let saved = (count.branches, count.paths);
         let reply_state = b.state.copy_to(&reply_arena);
         let r = fault_of(&rs).and_then(|()| {
             let q = Query {
@@ -643,7 +688,7 @@ impl<'t> Executor<'t> {
                 reply: false,
                 mode,
             };
-            self.try_run(&rs, &ing, f, &q, reply_state, branches)
+            self.try_run(&rs, &ing, f, &q, reply_state, count)
         });
         match r {
             Ok(mut o) => {
@@ -656,7 +701,7 @@ impl<'t> Executor<'t> {
                 Ok(ReplyResult::Ran(Arc::new(a)))
             }
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
-                *branches = saved_branches;
+                (count.branches, count.paths) = saved;
                 Ok(ReplyResult::NotRun(format!(
                     "reply over the node budget {budget}"
                 )))
