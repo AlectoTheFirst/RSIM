@@ -1,18 +1,27 @@
 //! The twin of 1 NX-OS switch with `RSIM_MAC_ROWS` collected MAC rows
 //! (default 50,000) in VLAN 300 on the 48 access ports Ethernet3/1 to
 //! Ethernet3/48, on the config and the sections of the NX-OS test fixture
-//! with the SVI Vlan300 203.0.113.129/25 and 3 ARP rows: 203.0.113.140 with
-//! the MAC of the first row on Ethernet3/1, 203.0.113.150 with the MAC of
-//! the last row, and 203.0.113.160 with a MAC that the table does not hold.
+//! with the SVI Vlan300 203.0.113.129/25, the collected MAC of the SVI, 3 ARP
+//! rows of the SVI and 1 IPv6 neighbour row of the SVI in 2001:db8:300::/64
+//! for the MAC of each MAC row. The ARP rows are 203.0.113.140 with the MAC
+//! of the first row on Ethernet3/1, 203.0.113.150 with the MAC of the last
+//! row, and 203.0.113.160 with a MAC that the table does not hold. Each MAC
+//! row is a placed host.
 //!
 //! The benchmark prints the time and the peak heap of the assembly of the
-//! estate and of the twin build, the live heap of the twin, and the time,
-//! the peak heap and the size of the answer of each query: a path query
-//! from 203.0.113.140 at Ethernet3/1 to 203.0.113.150 and to 203.0.113.160
-//! with no reply, and the untagged TCP frames to each destination MAC from
-//! the function `leaf1/port/Ethernet3/1/in` through each function that they
-//! reach. The time of a query is the median of `RSIM_MAC_RUNS` runs
-//! (default 11). A counting global allocator measures the heap.
+//! estate and of the twin build, the live heap of the twin and of the
+//! process, the count of the entries of the MAC lookup `leaf1/mac` in VLAN
+//! 300 and of the endpoints, and the time, the peak heap and the size of
+//! the answer of each query: a path query with no reply from 203.0.113.140
+//! at Ethernet3/1 to 203.0.113.150, a path query with no reply from
+//! 203.0.113.140 at Vlan300 to 203.0.113.160, and the untagged TCP frames to
+//! each destination MAC from the function `leaf1/port/Ethernet3/1/in`
+//! through each function that they reach, with the heap that the ends of
+//! the walk keep. The time of a query is the median of `RSIM_MAC_RUNS` runs
+//! (default 11). A counting global allocator measures the heap. The
+//! benchmark stops with an error when the MAC lookup or the ingress of
+//! Ethernet3/1 is missing, when a path query does not run, and when the
+//! path query to 203.0.113.150 has a verdict other than `Deliver`.
 
 // The global allocator needs `unsafe`. It is only in this benchmark binary.
 #![allow(unsafe_code)]
@@ -26,10 +35,12 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rsim_core::{
-    Branch, Context, FlowState, FunctionId, Header, Mac, Outcome, PROTO_TCP, PacketSet, SetSpec,
+    Branch, BridgeDomainId, Context, FlowState, FunctionId, Header, Mac, Outcome, PROTO_TCP,
+    PacketSet, SetSpec, VerdictKind,
 };
 use rsim_engine::{Answer, Executor, Query, Twin};
-use rsim_ingest::collected::{Collected, MacRow, NeighbourRow, row_span};
+use rsim_functions::MacLookup;
+use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, row_span};
 use rsim_ingest::estate::{Input, assemble};
 
 struct Counting;
@@ -64,11 +75,14 @@ const PORTS: usize = 48;
 const VLAN: u16 = 300;
 const DEVICE: &str = "leaf1";
 const INGRESS: &str = "Ethernet3/1";
+const SVI: &str = "Vlan300";
 const SOURCE: &str = "203.0.113.140";
 const TO_LAST: &str = "203.0.113.150";
 const TO_ABSENT: &str = "203.0.113.160";
 /// The MAC of [`TO_ABSENT`].
 const ABSENT: Mac = Mac([0x02, 0xfe, 0x00, 0x00, 0x00, 0x01]);
+/// The collected MAC of the SVI.
+const SVI_MAC: &str = "00:00:5e:00:53:01";
 /// The most functions of one way of the walk.
 const DEPTH: usize = 12;
 
@@ -183,8 +197,15 @@ fn sections() -> BTreeMap<String, (Vec<u8>, String)> {
         .collect()
 }
 
-/// The MAC rows, the row `r` on the port Ethernet3/(r % 48 + 1), and the
-/// ARP rows of the SVI.
+/// The IPv6 address of the host of the row `r` in 2001:db8:300::/64.
+fn v6_of(r: usize) -> String {
+    let base = u128::from("2001:db8:300::".parse::<std::net::Ipv6Addr>().unwrap());
+    std::net::Ipv6Addr::from(base | (1 << 32) | r as u128).to_string()
+}
+
+/// The MAC rows, the row `r` on the port Ethernet3/(r % 48 + 1), the MAC of
+/// the SVI, the ARP rows of the SVI and a neighbour row of the SVI for the
+/// MAC of each row.
 fn collected(rows: usize) -> Collected {
     let ports: Vec<Arc<str>> = (1..=PORTS)
         .map(|p| Arc::from(format!("Eth3/{p}")))
@@ -205,30 +226,43 @@ fn collected(rows: usize) -> Collected {
         (TO_LAST, mac_of(rows.saturating_sub(1))),
         (TO_ABSENT, ABSENT),
     ];
+    let v6: Vec<(String, Mac)> = (0..rows).map(|r| (v6_of(r), mac_of(r))).collect();
     let neighbours = arp
         .iter()
+        .map(|(a, m)| (a.to_string(), *m))
+        .chain(v6)
         .enumerate()
         .map(|(i, (a, m))| NeighbourRow {
             interface: svi.clone(),
-            ip: (*a).into(),
-            mac: Some(mac_text(*m).as_str().into()),
+            ip: a.as_str().into(),
+            mac: Some(mac_text(m).as_str().into()),
             state: None,
             span: row_span(DEVICE, "neighbours", "b2", i as u64),
         })
         .collect();
+    let links = vec![LinkRow {
+        interface: svi,
+        mac: Some(SVI_MAC.into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span(DEVICE, "links", "b4", 0),
+    }];
     Collected {
         macs,
         neighbours,
+        links,
         ..Collected::default()
     }
 }
 
-fn path(t: &Twin, dst: &str) -> Query {
+fn path(t: &Twin, ingress: &str, dst: &str) -> Query {
     let h = Header::request(ip(SOURCE), ip(dst), PROTO_TCP)
         .with_src_port(40000)
         .with_dst_port(443);
     Query::path(t, &h)
-        .with_ingress(DEVICE, INGRESS)
+        .with_ingress(DEVICE, ingress)
         .without_reply()
 }
 
@@ -244,11 +278,36 @@ fn counts(words: impl IntoIterator<Item = String>) -> String {
         .join(", ")
 }
 
-fn run_path(t: &Twin, name: &str, runs: usize, dst: &str) {
+/// The count of the entries of the MAC lookup `mac` in the VLAN.
+fn mac_entries(t: &Twin) -> usize {
+    let id = FunctionId::new(format!("{DEVICE}/mac"));
+    let f = t
+        .function(&id)
+        .unwrap_or_else(|| panic!("no function {id}"));
+    let f: &dyn std::any::Any = &**f;
+    let f = f
+        .downcast_ref::<MacLookup>()
+        .unwrap_or_else(|| panic!("{id} is no MAC lookup"));
+    f.tables
+        .entries(&BridgeDomainId::new(format!("{DEVICE}/vlan{VLAN}")))
+        .len()
+}
+
+/// The answer of the path query from `ingress` to `dst`. The benchmark
+/// stops when the query does not run or when a verdict is not `want`.
+fn run_path(
+    t: &Twin,
+    name: &str,
+    runs: usize,
+    (ingress, dst): (&str, &str),
+    want: Option<VerdictKind>,
+) {
     let ex = Executor::new(t);
     let (a, first, peak): (Answer, _, _) =
-        measure(|| ex.run(&path(t, dst)).expect("the query runs"));
-    let later = median(runs, || ex.run(&path(t, dst)).expect("the query runs"));
+        measure(|| ex.run(&path(t, ingress, dst)).expect("the query runs"));
+    let later = median(runs, || {
+        ex.run(&path(t, ingress, dst)).expect("the query runs")
+    });
     out(format!(
         "{name}: first {}, median {}, peak heap {}, {} branches, verdicts {}",
         ms(first),
@@ -257,6 +316,19 @@ fn run_path(t: &Twin, name: &str, runs: usize, dst: &str) {
         a.branch_count(),
         counts(a.branches().map(|b| format!("{:?}", b.verdict.kind())))
     ));
+    if let Some(want) = want {
+        for b in a.branches() {
+            assert!(
+                b.verdict.kind() == want,
+                "{name}: verdict {:?}, steps {:#?}",
+                b.verdict.kind(),
+                b.steps
+                    .iter()
+                    .map(|s| format!("{} {}", s.function, s.reason.detail))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
 
 /// The branches at the ends of the ways from the function `start`: a
@@ -304,22 +376,25 @@ fn each_mac(t: &Twin) -> PacketSet {
 
 fn run_walk(t: &Twin, name: &str, runs: usize) {
     let start = format!("{DEVICE}/port/{INGRESS}/in");
+    let before = LIVE.load(Ordering::Relaxed);
     let (ends, first, peak) = measure(|| walk(t, &start, each_mac(t)));
-    let later = median(runs, || walk(t, &start, each_mac(t)));
-    let kinds = ends.iter().map(|b| {
+    let kept = LIVE.load(Ordering::Relaxed) - before;
+    let kinds = counts(ends.iter().map(|b| {
         let text = format!("{:?}", b.outcome);
         text.split(['(', ' ', '{'])
             .next()
             .unwrap_or_default()
             .to_string()
-    });
+    }));
+    let count = ends.len();
+    drop(ends);
+    let later = median(runs, || walk(t, &start, each_mac(t)));
     out(format!(
-        "{name}: first {}, median {}, peak heap {}, {} ends, outcomes {}",
+        "{name}: first {}, median {}, peak heap {}, kept heap {}, {count} ends, outcomes {kinds}",
         ms(first),
         ms(later),
         mib(peak),
-        ends.len(),
-        counts(kinds)
+        mib(kept),
     ));
 }
 
@@ -363,13 +438,33 @@ fn main() {
         mib(LIVE.load(Ordering::Relaxed) - before)
     ));
 
-    if twin.ingress(&DEVICE.into(), &INGRESS.into()).is_some() {
-        run_path(&twin, "path to the MAC of the last row", runs, TO_LAST);
-        run_path(&twin, "path to a MAC not in the table", runs, TO_ABSENT);
-    } else {
-        out(format!(
-            "no path query: {DEVICE} {INGRESS} has no ingress function"
-        ));
-    }
+    out(format!(
+        "live heap after the build: {}",
+        mib(LIVE.load(Ordering::Relaxed))
+    ));
+    out(format!(
+        "MAC entries of {DEVICE}/mac in VLAN {VLAN}: {}, endpoints {}",
+        mac_entries(&twin),
+        twin.endpoints().count()
+    ));
+
+    assert!(
+        twin.ingress(&DEVICE.into(), &INGRESS.into()).is_some(),
+        "{DEVICE} {INGRESS} has no ingress function"
+    );
+    run_path(
+        &twin,
+        "path to the MAC of the last row",
+        runs,
+        (INGRESS, TO_LAST),
+        Some(VerdictKind::Deliver),
+    );
+    run_path(
+        &twin,
+        "path from Vlan300 to a MAC not in the table",
+        runs,
+        (SVI, TO_ABSENT),
+        None,
+    );
     run_walk(&twin, "frames to each destination MAC", runs);
 }
