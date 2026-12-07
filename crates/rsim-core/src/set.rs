@@ -174,12 +174,51 @@ fn workers_for(matches: usize) -> usize {
 
 impl SetBase {
     /// Builds the base with the predicates of a twin. The validator checks
-    /// the frozen arena.
+    /// the frozen arena. A predicate whose definite match set is not in its
+    /// upper match bound is the fault `DdError::InvariantBroken`.
     pub fn build<'a>(
         predicates: impl IntoIterator<Item = &'a crate::predicate::RulePredicate>,
     ) -> Result<Arc<SetBase>, DdError> {
-        let uses = uses(predicates);
-        Self::build_with(&uses, workers_for(uses.len()))
+        let predicates: Vec<&crate::predicate::RulePredicate> = predicates.into_iter().collect();
+        let uses = uses(predicates.iter().copied());
+        let base = Self::build_with(&uses, workers_for(uses.len()))?;
+        base.check_bounds(&predicates)?;
+        Ok(base)
+    }
+
+    /// Checks that the definite match set of each predicate is in its upper
+    /// match bound, in a scratch arena on the frozen arena.
+    fn check_bounds(&self, predicates: &[&crate::predicate::RulePredicate]) -> Result<(), DdError> {
+        let pairs: std::collections::BTreeSet<(&Match, &Match)> = predicates
+            .iter()
+            .map(|p| (p.definite(), p.upper()))
+            .filter(|(d, u)| d != u)
+            .collect();
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let mut dd = Dd::scratch(Arc::clone(&self.frozen), None);
+        dd.set_shadow(false);
+        for (d, u) in pairs {
+            let missing =
+                || DdError::InvariantBroken("a match of a predicate is not compiled".into());
+            let de = self
+                .compiled
+                .get(d)
+                .and_then(|c| c.definite)
+                .ok_or_else(missing)?;
+            let ue = self
+                .compiled
+                .get(u)
+                .and_then(|c| c.upper)
+                .ok_or_else(missing)?;
+            if dd.diff(de, ue)? != Edge::FALSE {
+                return Err(DdError::InvariantBroken(
+                    "the definite match set of a predicate is not in its upper match bound".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Builds the base with the used sides of each match, compiled by
@@ -1035,13 +1074,13 @@ mod tests {
         .into();
         let a = RulePredicate::exact(m.clone());
         let b = RulePredicate::exact(m.clone());
-        let c = RulePredicate::bounded(Match::any().with_protocol(ValueCond::one(17)), m.clone());
+        let c = RulePredicate::bounded(m.clone(), Match::any().with_protocol(ValueCond::one(17)));
         let base = SetBase::build([&a, &b, &c]).unwrap();
         assert_eq!(base.compiled.len(), 2);
         let both = base.compiled[&m];
         assert!(both.definite.is_some() && both.upper.is_some());
-        let definite_only = base.compiled[c.definite()];
-        assert!(definite_only.definite.is_some() && definite_only.upper.is_none());
+        let upper_only = base.compiled[c.upper()];
+        assert!(upper_only.definite.is_none() && upper_only.upper.is_some());
         let arena = SetArena::new(&base, None);
         let found = arena.run(|ops| Ok((ops.predicate(&m, false)?, ops.predicate(&m, true)?)));
         assert_eq!(found, Some((both.definite.unwrap(), both.upper.unwrap())));

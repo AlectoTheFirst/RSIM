@@ -219,6 +219,8 @@ impl Rewrite {
 
     /// The rewrite of one header. A rewrite does not create a header that
     /// is absent, and `FieldValue::Absent` leaves a present field unchanged.
+    /// The outer tag fields change only on a header with a present outer
+    /// tag.
     /// An IP rewrite whose address family differs from the header sets that
     /// field to unknown unless both IP fields are rewritten to the same family.
     pub fn apply_to(&self, h: &mut Header) {
@@ -259,7 +261,7 @@ impl Rewrite {
             _ => v,
         };
         let (outer_presence, inner_presence) = h.tag_presence();
-        let outer_absent = outer_presence == Some(false);
+        let outer_present = outer_presence == Some(true);
         let inner_absent = inner_presence == Some(false);
         set(&mut h.src_ip, ip_val(self.src_ip));
         set(&mut h.dst_ip, ip_val(self.dst_ip));
@@ -269,7 +271,7 @@ impl Rewrite {
         set(&mut h.ecn, self.ecn);
         set(&mut h.src_mac, self.src_mac);
         set(&mut h.dst_mac, self.dst_mac);
-        if !outer_absent {
+        if outer_present {
             set(&mut h.vlan, self.vlan);
             set(&mut h.l2_priority, self.l2_priority);
         }
@@ -428,9 +430,15 @@ impl PacketSet {
     }
 
     /// The set of one request from the fields and the encapsulation of `h`.
-    /// The inner level is free.
+    /// The inner level is free. A header whose addresses have 2 address
+    /// families gives the empty set.
     fn single_fields(arena: &Arc<SetArena>, h: &Header) -> PacketSet {
-        let enc = bits::encode(h);
+        let Some(enc) = bits::encode(h) else {
+            return PacketSet {
+                arena: Arc::clone(arena),
+                edge: Edge::FALSE,
+            };
+        };
         let e = arena
             .run(|ops| {
                 let mut b = ops.builder();
@@ -511,7 +519,12 @@ impl PacketSet {
                 && p.current.has_valid_encap(),
             "the original request has no encapsulation, and a header has an inner header exactly with one encapsulation"
         );
-        let (o, c, i) = pair_bits(p);
+        let Some((o, c, i)) = pair_bits(p) else {
+            return PacketSet {
+                arena: Arc::clone(arena),
+                edge: Edge::FALSE,
+            };
+        };
         let e = arena
             .run(|ops| {
                 let mut lits = Vec::new();
@@ -564,7 +577,9 @@ impl PacketSet {
             p.current.has_valid_encap(),
             "a header has an inner header exactly with one encapsulation"
         );
-        let (o, c, i) = pair_bits(p);
+        let Some((o, c, i)) = pair_bits(p) else {
+            return false;
+        };
         let bit = |l: u32| -> bool {
             let (x, bank) = (l / 4, l % 4);
             let v = match bank {
@@ -638,36 +653,33 @@ impl PacketSet {
     }
 
     /// The projection to fields of the current header. The other fields,
-    /// the inner header and the original request have all values.
+    /// the inner header and the original request have all values. A
+    /// projection to an address keeps the address family.
     pub fn project(&self, fields: &[HeaderField]) -> PacketSet {
         self.op(&[], |ops| {
-            let keep: Vec<u32> = fields
-                .iter()
-                .flat_map(|f| bits::field_bits(*f).all_bits())
-                .collect();
+            let keep = kept_bits(fields);
             let drop: Vec<u32> = (0..bits::BITS).filter(|b| !keep.contains(b)).collect();
             let c1 = ops.cube(&drop, Bank::Current)?;
             let all: Vec<u32> = (0..bits::BITS).collect();
             let c2 = ops.cube(&all, Bank::Original)?;
             let cube = ops.dd.and(c1, c2)?;
             let cube = ops.dd.and(cube, ops.base.inner_cube)?;
-            ops.dd.exists(self.edge, cube)
+            let e = ops.dd.exists(self.edge, cube)?;
+            zero_dropped_padding(ops, e, fields)
         })
     }
 
     /// The relation of the original request to fields of the current
     /// header. The other current fields and the inner header have all
-    /// values.
+    /// values. A projection to an address keeps the address family.
     pub fn project_with_original(&self, fields: &[HeaderField]) -> PacketSet {
         self.op(&[], |ops| {
-            let keep: Vec<u32> = fields
-                .iter()
-                .flat_map(|f| bits::field_bits(*f).all_bits())
-                .collect();
+            let keep = kept_bits(fields);
             let drop: Vec<u32> = (0..bits::BITS).filter(|b| !keep.contains(b)).collect();
             let c = ops.cube(&drop, Bank::Current)?;
             let cube = ops.dd.and(c, ops.base.inner_cube)?;
-            ops.dd.exists(self.edge, cube)
+            let e = ops.dd.exists(self.edge, cube)?;
+            zero_dropped_padding(ops, e, fields)
         })
     }
 
@@ -688,7 +700,8 @@ impl PacketSet {
             .collect()
     }
 
-    /// Splits the set by a predicate on the current header.
+    /// Splits the set by a predicate on the current header. A packet of the
+    /// definite match set outside the upper match bound is uncertain.
     pub fn split(&self, pred: &RulePredicate) -> Split {
         let r = self.run(&[], |ops| {
             let d = ops.predicate(pred.definite(), false)?;
@@ -698,6 +711,11 @@ impl PacketSet {
                 let unmatched = ops.dd.diff(self.edge, d)?;
                 return Ok((matched, Edge::FALSE, unmatched));
             }
+            let (d, u) = if ops.dd.diff(d, u)? == Edge::FALSE {
+                (d, u)
+            } else {
+                (ops.dd.and(d, u)?, ops.dd.or(d, u)?)
+            };
             let matched = ops.dd.and(self.edge, d)?;
             let rest = ops.dd.diff(self.edge, d)?;
             let unmatched = ops.dd.diff(rest, u)?;
@@ -733,7 +751,9 @@ impl PacketSet {
             .then_some(mac)
     }
 
-    /// Splits the set by one prefix on `field` of the current header.
+    /// Splits the set by one prefix on `field` of the current header. A
+    /// packet with an unknown address is uncertain for each address family
+    /// and each prefix length, as in `partition_by_prefix`.
     pub fn split_prefix(&self, field: AddrField, prefix: Prefix) -> Split {
         let f = match field {
             AddrField::Src => bits::SRC_IP,
@@ -1096,7 +1116,7 @@ impl PacketSet {
     /// tags: the VLAN, the layer 2 priority, the TPID and the inner tag
     /// become absent. `Some(t)` sets the VLAN and the TPID of `t` on each
     /// frame and keeps the inner tag. A frame that had no tag gets an unknown
-    /// layer 2 priority.
+    /// layer 2 priority. A VLAN above 4095 is unknown.
     pub fn set_vlan(&self, tag: Option<VlanTag>) -> PacketSet {
         self.op(&[], |ops| match tag {
             None => {
@@ -1120,7 +1140,12 @@ impl PacketSet {
                 let pv = b.var(p, Bank::Current)?;
                 let had = ops.dd.and(self.edge, pv)?;
                 let none = ops.dd.diff(self.edge, pv)?;
-                let tag = FieldValue::Known(u128::from(t.vlan));
+                let vlan = u128::from(t.vlan);
+                let tag = if bits::fits(bits::VLAN, vlan) {
+                    FieldValue::Known(vlan)
+                } else {
+                    FieldValue::Unknown
+                };
                 let tpid = FieldValue::Known(u128::from(t.tpid));
                 let had = force_field(ops, had, bits::VLAN, tag)?;
                 let had = force_field(ops, had, bits::VLAN_TPID, tpid)?;
@@ -1146,7 +1171,8 @@ impl PacketSet {
 
     /// Pushes a new outer VLAN tag with the VLAN `vlan`, the TPID `tpid` and
     /// an unknown layer 2 priority. The outer tag of a tagged frame becomes
-    /// its inner tag. A frame that has 2 tags already is in `full`.
+    /// its inner tag. A frame that has 2 tags already is in `full`. A VLAN
+    /// above 4095 is unknown.
     pub fn push_vlan(&self, vlan: u16, tpid: u16) -> Pushed {
         let r = self.run(&[], |ops| {
             let c = Bank::Current;
@@ -1165,12 +1191,15 @@ impl PacketSet {
             let outer_cube = ops.cube(&bits::tag_bits(&bits::OUTER_TAG), c)?;
             let none = ops.dd.exists(none, outer_cube)?;
             let moved = ops.dd.or(one, none)?;
-            let mut lits = crate::set::value_lits(bits::VLAN, c, u128::from(vlan));
+            let vlan = u128::from(vlan);
+            let known = bits::fits(bits::VLAN, vlan);
+            let value = if known { vlan } else { 0 };
+            let mut lits = crate::set::value_lits(bits::VLAN, c, value);
             lits.extend(crate::set::value_lits(bits::VLAN_TPID, c, u128::from(tpid)));
             lits.extend(crate::set::value_lits(bits::L2_PRIORITY, c, 0));
             lits.extend([
                 (level(bits::P_VLAN, c), true),
-                (level(bits::U_VLAN, c), false),
+                (level(bits::U_VLAN, c), !known),
                 (level(bits::U_L2_PRIORITY, c), true),
             ]);
             let tag = ops.dd.literals(&lits)?;
@@ -1658,6 +1687,21 @@ impl PacketSet {
         (self.with(e), self.with(c))
     }
 
+    /// The original requests, without the reply-varied fields, of the
+    /// members whose current `field` is unknown. `field` is a flow field: an
+    /// address or a port. The other banks of the result have all values.
+    pub fn unknown_flow_key(&self, field: HeaderField) -> PacketSet {
+        let Some(u) = bits::field_bits(field).unknown else {
+            return self.empty();
+        };
+        self.op(&[], |ops| {
+            let uv = ops.builder().var(u, Bank::Current)?;
+            let m = ops.dd.and(self.edge, uv)?;
+            let key = ops.dd.exists(m, ops.base.cur_inner_cube)?;
+            ops.dd.exists(key, ops.base.orig_reply_varied_cube)
+        })
+    }
+
     /// Looks up a correlated session binding `(entry_flow, commit_flow)` for
     /// the current header, matching each packet against the binding of its own
     /// original request.
@@ -1667,7 +1711,24 @@ impl PacketSet {
         commit_flow: &PacketSet,
         dir: SessionDirection,
     ) -> SessionSplit {
-        let r = self.run(&[entry_flow, commit_flow], |ops| {
+        self.session_lookup_rebound(entry_flow, commit_flow, None, dir)
+    }
+
+    /// Looks up a correlated session binding as `session_lookup_binding`.
+    /// `rebound` holds the original requests, without the reply-varied
+    /// fields, whose unknown flow field a later translation set to a new
+    /// unknown value (`FlowState::rebound`). A packet of such a request with
+    /// an unknown current flow field is uncertain.
+    pub fn session_lookup_rebound(
+        &self,
+        entry_flow: &PacketSet,
+        commit_flow: &PacketSet,
+        rebound: Option<&PacketSet>,
+        dir: SessionDirection,
+    ) -> SessionSplit {
+        let mut sets = vec![entry_flow, commit_flow];
+        sets.extend(rebound);
+        let r = self.run(&sets, |ops| {
             let (lookup_side, target_side) = match dir {
                 SessionDirection::Forward => (entry_flow.edge, commit_flow.edge),
                 SessionDirection::Reply => {
@@ -1686,10 +1747,36 @@ impl PacketSet {
             let many = ops.dd.exists(two, ops.base.cur_work_flow_cube)?;
             let in_dom = ops.dd.and(self.edge, lookup_side)?;
             let ambiguous = ops.dd.and(in_dom, many)?;
-            let matched = ops.dd.diff(in_dom, many)?;
+            let mut matched = ops.dd.diff(in_dom, many)?;
             let rest = ops.dd.diff(self.edge, lookup_side)?;
-            let uncertain = ops.dd.and(rest, up)?;
+            let mut uncertain = ops.dd.and(rest, up)?;
             let unmatched = ops.dd.diff(rest, up)?;
+            if let Some(rb) = rebound
+                && matched != Edge::FALSE
+            {
+                let key = match dir {
+                    SessionDirection::Forward => rb.edge,
+                    SessionDirection::Reply => {
+                        let m = ops.map(MapKind::ReplySwapBoth)?;
+                        ops.dd.rename(rb.edge, m)?
+                    }
+                };
+                let mut b = ops.builder();
+                let unknown: Vec<_> = [
+                    bits::U_SRC_IP,
+                    bits::U_DST_IP,
+                    bits::U_SRC_PORT,
+                    bits::U_DST_PORT,
+                ]
+                .into_iter()
+                .map(|u| b.var(u, Bank::Current))
+                .collect();
+                let unknown = b.any_of(unknown)?;
+                let stale = ops.dd.and(matched, key)?;
+                let stale = ops.dd.and(stale, unknown)?;
+                matched = ops.dd.diff(matched, stale)?;
+                uncertain = ops.dd.or(uncertain, stale)?;
+            }
             let m_non_flow = ops.dd.exists(matched, ops.base.cur_flow_cube)?;
             let image = ops.dd.and(m_non_flow, target_side)?;
             Ok((image, uncertain, ambiguous, unmatched))
@@ -1814,20 +1901,72 @@ fn widen_unknown_flow(ops: &mut Ops<'_>, mut w: Edge) -> Result<Edge, DdError> {
     Ok(w)
 }
 
+/// The bits of the fields of a projection, with the address family for an
+/// address field.
+fn kept_bits(fields: &[HeaderField]) -> Vec<u32> {
+    let mut keep: Vec<u32> = fields
+        .iter()
+        .flat_map(|f| bits::field_bits(*f).all_bits())
+        .collect();
+    if fields
+        .iter()
+        .any(|f| matches!(f, HeaderField::SrcIp | HeaderField::DstIp))
+    {
+        keep.push(bits::AF);
+    }
+    keep
+}
+
+/// The members of the projection `e` to `fields` whose IPv4 address of each
+/// address field that `fields` does not hold has 0 padding bits. A
+/// projection with no address field has no address family, and `e` stays.
+fn zero_dropped_padding(
+    ops: &mut Ops<'_>,
+    e: Edge,
+    fields: &[HeaderField],
+) -> Result<Edge, DdError> {
+    let addrs = [
+        (HeaderField::SrcIp, bits::SRC_IP),
+        (HeaderField::DstIp, bits::DST_IP),
+    ];
+    if !addrs.iter().any(|(hf, _)| fields.contains(hf)) {
+        return Ok(e);
+    }
+    let padding: Vec<u32> = addrs
+        .iter()
+        .filter(|(hf, _)| !fields.contains(hf))
+        .flat_map(|(_, f)| bits::v4_padding(*f))
+        .collect();
+    if padding.is_empty() {
+        return Ok(e);
+    }
+    let mut b = ops.builder();
+    let af = b.var(bits::AF, Bank::Current)?;
+    let z = b.zeros(&padding, Bank::Current)?;
+    let ok = b.dd.or(af, z)?;
+    ops.dd.and(e, ok)
+}
+
 /// The bits of the original request, the current header and the inner
-/// header of a pair. A header with no known address has the address family
-/// of the other header, and an inner header with no known address has the
-/// address family of the original request.
-fn pair_bits(
-    p: &PacketPair,
-) -> (
+/// header.
+type PairBits = (
     Vec<bits::BitValue>,
     Vec<bits::BitValue>,
     Option<Vec<bits::BitValue>>,
-) {
-    let mut o = bits::encode(&p.original);
-    let mut c = bits::encode(&p.current);
-    let mut i = p.current.inner.as_deref().map(bits::encode);
+);
+
+/// The bits of the original request, the current header and the inner
+/// header of a pair. A header with no known address has the address family
+/// of the other header, and an inner header with no known address has the
+/// address family of the original request. `None` if a header has
+/// addresses of 2 address families.
+fn pair_bits(p: &PacketPair) -> Option<PairBits> {
+    let mut o = bits::encode(&p.original)?;
+    let mut c = bits::encode(&p.current)?;
+    let mut i = match p.current.inner.as_deref() {
+        Some(h) => Some(bits::encode(h)?),
+        None => None,
+    };
     let af = bits::AF as usize;
     if c[af].is_none() {
         c[af] = o[af];
@@ -1840,7 +1979,7 @@ fn pair_bits(
     {
         i[af] = o[af];
     }
-    (o, c, i)
+    Some((o, c, i))
 }
 
 /// Rewrites one field of the current header of the set `s`.

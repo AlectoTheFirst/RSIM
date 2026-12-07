@@ -99,7 +99,12 @@ impl NetFunction for SessionLookup {
                 if rest.is_empty() {
                     break;
                 }
-                let split = rest.session_lookup_binding(&s.entry_flow, &s.commit_flow, dir);
+                let split = rest.session_lookup_rebound(
+                    &s.entry_flow,
+                    &s.commit_flow,
+                    state.rebound(dev, index),
+                    dir,
+                );
                 let (name, m) = match dir {
                     SessionDirection::Reply => (
                         "reply",

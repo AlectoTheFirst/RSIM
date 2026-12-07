@@ -389,8 +389,14 @@ impl Dd {
         }
     }
 
-    /// A root arena with `levels` variable levels.
+    /// A root arena with `levels` variable levels. `levels` is below
+    /// `FREE_LEVEL - 4`.
     pub fn new(levels: u32) -> Dd {
+        assert!(
+            levels < FREE_LEVEL - 4,
+            "the levels of an arena are below {}",
+            FREE_LEVEL - 4
+        );
         Dd::with(levels, None, None, false)
     }
 
@@ -2169,5 +2175,11 @@ mod tests {
             Err(DdError::InvariantBroken(d)) => assert!(d.contains("duplicate"), "{d}"),
             other => panic!("the validator gave {other:?}"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "levels of an arena")]
+    fn an_arena_with_a_level_at_the_free_level_is_refused() {
+        let _ = Dd::new(u32::MAX);
     }
 }

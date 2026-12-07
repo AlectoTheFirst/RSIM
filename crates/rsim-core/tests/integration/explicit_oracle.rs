@@ -282,10 +282,14 @@ proptest! {
 
     #[test]
     fn a_split_agrees_with_the_concrete_classification(a in headers(), pred in predicate(), base in any::<bool>()) {
-        let ar = if base {
-            SetArena::new(&SetBase::build([&pred]).unwrap(), None)
-        } else {
-            arena()
+        // A bounded predicate of `predicate()` whose upper match has a DSCP
+        // has a definite match outside its upper match.
+        let inverted = pred.definite() != pred.upper() && pred.upper().fields().dscp != ValueCond::Any;
+        let built = SetBase::build([&pred]);
+        prop_assert_eq!(built.is_err(), inverted);
+        let ar = match built {
+            Ok(b) if base => SetArena::new(&b, None),
+            _ => arena(),
         };
         let ea = explicit(&a);
         let s = set(&ar, &ea).split(&pred);
@@ -621,6 +625,151 @@ fn apply_defaults_preserves_stated_inner_vlan_and_l2_priority() {
     h2.apply_defaults();
     assert_eq!(h2.tag_presence(), (Some(true), Some(false)));
     assert_eq!(h2.l2_priority, FieldValue::Known(5));
+}
+
+/// A UDP request with each field stated and no VLAN tag.
+fn stated(src: IpAddr, dst: IpAddr, dst_port: u16) -> Header {
+    let mut h = Header::request(src, dst, PROTO_UDP)
+        .with_src_port(40000)
+        .with_dst_port(dst_port)
+        .untagged();
+    h.dscp = FieldValue::Known(0);
+    h.ecn = FieldValue::Known(0);
+    h.src_mac = FieldValue::Known(Mac([0, 0, 0x5e, 0, 0x53, 1]));
+    h.dst_mac = FieldValue::Known(Mac([0, 0, 0x5e, 0, 0x53, 2]));
+    h
+}
+
+/// The pair of a request with itself as the current header.
+fn request_pair(h: &Header) -> PacketPair {
+    PacketPair {
+        original: h.clone(),
+        current: h.clone(),
+    }
+}
+
+/// The IPv6 address whose first 32 bits are the bits of the IPv4 address `a`.
+fn v6_with_bits_of(a: &str) -> IpAddr {
+    let IpAddr::V4(a) = ip(a) else {
+        panic!("{a} is not an IPv4 address")
+    };
+    IpAddr::V6(std::net::Ipv6Addr::from(u128::from(u32::from(a)) << 96))
+}
+
+/// The IPv4 address with the first 32 bits of the IPv6 address `a`.
+fn v4_with_bits_of(a: &str) -> IpAddr {
+    let IpAddr::V6(a) = ip(a) else {
+        panic!("{a} is not an IPv6 address")
+    };
+    let high = u32::try_from(u128::from(a) >> 96).unwrap();
+    IpAddr::V4(std::net::Ipv4Addr::from(high))
+}
+
+#[test]
+fn a_projection_to_an_address_keeps_the_address_family() {
+    let ar = arena();
+    let v4 = stated(ip("192.0.2.1"), ip("192.0.2.2"), 53);
+    let v6 = stated(ip("2001:db8::1"), ip("2001:db8::"), 53);
+    let dst = [rsim_core::HeaderField::DstIp];
+    let to_v4 = PacketSet::single(&ar, &v4).project(&dst);
+    assert!(to_v4.contains(&request_pair(&v4)));
+    let alias = stated(ip("2001:db8::1"), v6_with_bits_of("192.0.2.2"), 53);
+    assert!(!to_v4.contains(&request_pair(&alias)));
+    let to_v6 = PacketSet::single(&ar, &v6).project(&dst);
+    assert!(to_v6.contains(&request_pair(&v6)));
+    let alias = stated(ip("192.0.2.1"), v4_with_bits_of("2001:db8::"), 53);
+    assert!(!to_v6.contains(&request_pair(&alias)));
+    let related =
+        PacketSet::single(&ar, &v4).project_with_original(&[rsim_core::HeaderField::SrcIp]);
+    assert!(related.contains(&request_pair(&v4)));
+    let alias = PacketPair {
+        original: v4.clone(),
+        current: stated(v6_with_bits_of("192.0.2.1"), ip("2001:db8::2"), 53),
+    };
+    assert!(!related.contains(&alias));
+}
+
+#[test]
+fn a_definite_match_outside_the_upper_bound_is_uncertain() {
+    let udp: Match = MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        ..MatchFields::any()
+    }
+    .into();
+    let dns: Match = MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        dst_port: PortCond::one(53),
+        ..MatchFields::any()
+    }
+    .into();
+    let pred = RulePredicate::bounded(udp, dns);
+    let web = stated(ip("192.0.2.1"), ip("198.51.100.1"), 80);
+    assert_eq!(pred.classify(&web), MatchClass::Uncertain);
+    let s = PacketSet::single(&arena(), &web).split(&pred);
+    assert!(s.matched.is_empty() && s.unmatched.is_empty());
+    assert!(!s.uncertain.is_empty());
+    let dns_request = stated(ip("192.0.2.1"), ip("198.51.100.1"), 53);
+    assert_eq!(pred.classify(&dns_request), MatchClass::Match);
+    let s = PacketSet::single(&arena(), &dns_request).split(&pred);
+    assert!(!s.matched.is_empty() && s.uncertain.is_empty() && s.unmatched.is_empty());
+    assert!(SetBase::build([&pred]).is_err());
+}
+
+#[test]
+fn a_header_with_2_address_families_gives_the_empty_set() {
+    let ar = arena();
+    for (src, dst) in [("192.0.2.1", "2001:db8::1"), ("2001:db8::1", "192.0.2.1")] {
+        let h = stated(ip(src), ip(dst), 53);
+        assert!(PacketSet::single(&ar, &h).is_empty(), "{src} {dst}");
+        assert!(!PacketSet::single(&ar, &dummy()).contains(&request_pair(&h)));
+    }
+    let inner = stated(ip("198.51.100.1"), ip("198.51.100.2"), 53);
+    let mut outer = Header::request(ip("192.0.2.1"), ip("192.0.2.2"), 47).untagged();
+    outer.dscp = FieldValue::Known(0);
+    outer.ecn = FieldValue::Known(0);
+    outer.src_mac = FieldValue::Known(Mac([0, 0, 0x5e, 0, 0x53, 3]));
+    outer.dst_mac = FieldValue::Known(Mac([0, 0, 0x5e, 0, 0x53, 4]));
+    outer.encap = vec![Encap::Gre {
+        src: ip("2001:db8::1"),
+        dst: ip("2001:db8::2"),
+    }];
+    let s = PacketSet::single(&ar, &inner).encapsulate(&outer);
+    assert!(s.done.is_empty() && s.nested.is_empty());
+}
+
+#[test]
+fn a_vlan_above_4095_is_unknown() {
+    let ar = arena();
+    let h = stated(ip("192.0.2.1"), ip("198.51.100.1"), 53);
+    let s = PacketSet::single(&ar, &h);
+    let set = s.set_vlan(Some(VlanTag::dot1q(4096)));
+    assert!(!set.is_empty());
+    assert_eq!(set.witness().unwrap().current.vlan, FieldValue::Unknown);
+    let pushed = s.push_vlan(4096, 0x8100).done;
+    assert_eq!(pushed.witness().unwrap().current.vlan, FieldValue::Unknown);
+    let mut tagged = h.clone();
+    tagged.vlan = FieldValue::Known(4096);
+    tagged.l2_priority = FieldValue::Known(0);
+    tagged.vlan_tpid = FieldValue::Known(0x8100);
+    let one = PacketSet::single(&ar, &tagged);
+    assert_eq!(one.witness().unwrap().current.vlan, FieldValue::Unknown);
+}
+
+#[test]
+fn a_rewrite_of_an_unstated_tag_keeps_the_untagged_frames() {
+    let ar = arena();
+    let h = Header::request(ip("192.0.2.1"), ip("198.51.100.1"), PROTO_UDP);
+    let rw = Rewrite {
+        vlan: Some(FieldValue::Known(10)),
+        l2_priority: Some(FieldValue::Known(5)),
+        ..Rewrite::default()
+    };
+    let mut after = h.clone();
+    rw.apply_to(&mut after);
+    assert_eq!(after.tag_presence().0, None);
+    let rewritten = PacketSet::single(&ar, &h).rewrite(&rw);
+    let after = PacketSet::single(&ar, &after).forget_original();
+    assert!(rewritten.forget_original().is_subset(&after));
 }
 
 #[test]
@@ -1036,8 +1185,28 @@ proptest! {
         prop_assert_eq!(&po, &set(&ar, &originals));
         let projected = sa.project(&[rsim_core::HeaderField::DstIp]);
         let related = sa.project_with_original(&[rsim_core::HeaderField::Dscp]);
-        for x in [&sa, &po, &projected, &related] {
+        let related_src = sa.project_with_original(&[rsim_core::HeaderField::SrcIp]);
+        for x in [&sa, &po, &projected, &related, &related_src] {
             prop_assert!(x.has_free_levels());
+        }
+        for p in ea.iter().chain(&eb) {
+            let family = current_families(p).0;
+            let kept = ea
+                .iter()
+                .any(|q| q.current.dst_ip == p.current.dst_ip && current_families(q).0 == family);
+            prop_assert_eq!(projected.contains(p), kept, "{:?}", p);
+        }
+        for p in ea.iter().chain(&eb) {
+            for q in ea.iter().chain(&eb) {
+                let probe = PacketPair { original: q.original.clone(), current: p.current.clone() };
+                let family = current_families(&probe).0;
+                let kept = ea.iter().any(|r| {
+                    r.original == probe.original
+                        && r.current.src_ip == probe.current.src_ip
+                        && current_families(r).0 == family
+                });
+                prop_assert_eq!(related_src.contains(&probe), kept, "{:?}", probe);
+            }
         }
         // A projection leaves the tags of the other banks free.
         prop_assert!(sa.has_valid_tags() && po.has_valid_tags());

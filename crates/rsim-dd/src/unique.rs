@@ -86,7 +86,7 @@ impl Unique {
 
     /// True if the table has the slots for `entries` more entries.
     pub(crate) fn has_room(&self, entries: usize) -> bool {
-        (self.len + entries) * 2 <= self.slots.len()
+        self.len.saturating_add(entries).saturating_mul(2) <= self.slots.len()
     }
 
     /// True if the next insert needs more slots.
@@ -120,7 +120,7 @@ impl Unique {
     /// for `extra` more entries. A free slot of a sweep is not an entry.
     pub(crate) fn build(nodes: &[Node], first: u32, extra: usize) -> Unique {
         let live = nodes.iter().filter(|n| n.level != FREE_LEVEL).count();
-        let mut u = Unique::with_room(live + extra);
+        let mut u = Unique::with_room(live.saturating_add(extra));
         for (i, n) in nodes.iter().enumerate() {
             if n.level != FREE_LEVEL {
                 u.insert_new(n, first + i as u32);
@@ -148,6 +148,13 @@ mod tests {
             lo: Edge::new(lo, false),
             hi: Edge::new(hi, false),
         }
+    }
+
+    #[test]
+    fn the_room_of_a_table_saturates() {
+        let table = Unique::default();
+        assert!(!table.has_room(usize::MAX));
+        assert!(Unique::build(&[node(0, 0, 0)], 1, 0).has_room(1));
     }
 
     proptest! {
