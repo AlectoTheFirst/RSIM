@@ -50,8 +50,8 @@ use rsim_routing::bgp::NetworkRoute;
 use rsim_routing::bgp::{
     AsPath, Asn, BgpInput, BgpPath, BgpProcess, BgpResult, Convergence,
     DEFAULT_VRF as ROUTING_DEFAULT, Event, Family, IgpRoute, IgpSource, IgpView, LocalAs,
-    LocalOrigin, Observed, OverlayCandidate, Peer, Resolution, RouteKey, RouteState, Seed, Session,
-    SessionEnd, SessionKind, install_candidates, overlay_candidates,
+    LocalOrigin, Observed, Offer, OverlayCandidate, Peer, Resolution, RouteKey, RouteState, Seed,
+    Session, SessionEnd, SessionKind, install_candidates, overlay_candidates, redistribute_offer,
 };
 use rsim_routing::{Candidate, Origin, Platform};
 
@@ -131,10 +131,21 @@ impl IgpTable {
     /// Installs the candidates with an unknown BGP candidate of each prefix
     /// of `bgp` into `routes`, and the candidates alone into `plain`.
     pub fn install(&mut self, bgp: &BTreeSet<Prefix>) {
+        self.install_plain();
+        self.install_bgp(bgp);
+    }
+
+    /// Installs the candidates alone into `plain`.
+    pub fn install_plain(&mut self) {
         self.plain = rsim_routing::install(self.cands.clone(), self.through_default)
             .entries()
             .into_iter()
             .collect();
+    }
+
+    /// Installs the candidates with an unknown BGP candidate of each prefix
+    /// of `bgp` into `routes`.
+    pub fn install_bgp(&mut self, bgp: &BTreeSet<Prefix>) {
         let mut all = self.cands.clone();
         all.extend(bgp.iter().map(|q| {
             Candidate::new(
@@ -1530,9 +1541,77 @@ pub fn build(
         }
     }
     let mut comps = Components::new(index.keys().cloned(), &edges, &gaps);
+    for t in igp.values_mut() {
+        t.install_plain();
+    }
+    // The installed routes of the processes with a `redistribute`
+    // statement, other than the prefixes of the BGP routes that the round
+    // before installs.
+    let mut igp_routes = Vec::new();
+    for p in processes.iter().filter(|p| !p.redistributions.is_empty()) {
+        let key = (p.device.clone(), p.vrf.clone());
+        let Some(t) = igp.get(&key) else {
+            continue;
+        };
+        let held = before.get(&key);
+        for (prefix, r) in &t.plain {
+            if held.is_some_and(|h| h.routes.contains_key(prefix)) {
+                continue;
+            }
+            if let Some(mut route) = igp_route(&p.device, &p.vrf, t, *prefix, r) {
+                if held.is_some_and(|h| h.unknown.contains(prefix)) {
+                    route.unknown.get_or_insert_with(|| {
+                        "the bgp route of the round before is unknown".to_string()
+                    });
+                }
+                // An OSPF route that the view does not hold can replace a
+                // static route of the prefix.
+                if r.kind == RouteKind::Static
+                    && let Some(why) = t.gap_prefixes.get(prefix)
+                {
+                    route.unknown.get_or_insert_with(|| why.clone());
+                }
+                igp_routes.push(route);
+            }
+        }
+        // A prefix that an OSPF gap reaches alone and that has no installed
+        // route can have an OSPF route that the view does not hold.
+        for (prefix, why) in &t.gap_prefixes {
+            if t.plain.contains_key(prefix) || held.is_some_and(|h| h.routes.contains_key(prefix)) {
+                continue;
+            }
+            igp_routes.push(IgpRoute {
+                device: p.device.clone(),
+                vrf: p.vrf.clone(),
+                prefix: *prefix,
+                source: IgpSource::OspfNotKnown,
+                metric: 0,
+                tag: None,
+                next_hop: None,
+                unknown: Some(why.clone()),
+                spans: Vec::new(),
+            });
+        }
+    }
     // The keys of the BGP calculation of each component, and the BGP
-    // prefixes of each process for the IGP view.
+    // prefixes of each process for the IGP view: the `network`, aggregate
+    // and seed keys, and the prefixes of the installed routes that a
+    // `redistribute` statement offers.
     let mut comp_keys: BTreeMap<usize, BTreeSet<Prefix>> = BTreeMap::new();
+    for route in &igp_routes {
+        let Some(&i) = index.get(&(route.device.clone(), route.vrf.clone())) else {
+            continue;
+        };
+        let p = &processes[i];
+        let key = RouteKey::unicast(route.prefix);
+        let offered = p
+            .redistributions
+            .iter()
+            .any(|r| !matches!(redistribute_offer(p, r, &key, route), Offer::None));
+        if offered && let Some(c) = comps.of(&p.device, &p.vrf) {
+            comp_keys.entry(c).or_default().insert(route.prefix);
+        }
+    }
     for p in &processes {
         if let Some(r) = comps.of(&p.device, &p.vrf) {
             let keys = comp_keys.entry(r).or_default();
@@ -1563,7 +1642,7 @@ pub fn build(
         }
         set.insert(Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));
-        t.install(&set);
+        t.install_bgp(&set);
     }
     // The ends whose session the filters of the scenario take down.
     let mut filtered: Vec<SessionEnd> = Vec::new();
@@ -1838,55 +1917,6 @@ pub fn build(
                 .any(|x| x.device == s.device && x.vrf == s.vrf && x.neighbor == s.neighbor)
         });
         comps = Components::new(index.keys().cloned(), &edges, &gaps);
-    }
-    // The installed routes of the processes with a `redistribute`
-    // statement, other than the prefixes of the BGP routes that the round
-    // before installs.
-    let mut igp_routes = Vec::new();
-    for p in processes.iter().filter(|p| !p.redistributions.is_empty()) {
-        let key = (p.device.clone(), p.vrf.clone());
-        let Some(t) = igp.get(&key) else {
-            continue;
-        };
-        let held = before.get(&key);
-        for (prefix, r) in &t.plain {
-            if held.is_some_and(|h| h.routes.contains_key(prefix)) {
-                continue;
-            }
-            if let Some(mut route) = igp_route(&p.device, &p.vrf, t, *prefix, r) {
-                if held.is_some_and(|h| h.unknown.contains(prefix)) {
-                    route.unknown.get_or_insert_with(|| {
-                        "the bgp route of the round before is unknown".to_string()
-                    });
-                }
-                // An OSPF route that the view does not hold can replace a
-                // static route of the prefix.
-                if r.kind == RouteKind::Static
-                    && let Some(why) = t.gap_prefixes.get(prefix)
-                {
-                    route.unknown.get_or_insert_with(|| why.clone());
-                }
-                igp_routes.push(route);
-            }
-        }
-        // A prefix that an OSPF gap reaches alone and that has no installed
-        // route can have an OSPF route that the view does not hold.
-        for (prefix, why) in &t.gap_prefixes {
-            if t.plain.contains_key(prefix) || held.is_some_and(|h| h.routes.contains_key(prefix)) {
-                continue;
-            }
-            igp_routes.push(IgpRoute {
-                device: p.device.clone(),
-                vrf: p.vrf.clone(),
-                prefix: *prefix,
-                source: IgpSource::OspfNotKnown,
-                metric: 0,
-                tag: None,
-                next_hop: None,
-                unknown: Some(why.clone()),
-                spans: Vec::new(),
-            });
-        }
     }
     // The collected selection of each key: the neighbours of the read
     // received and accepted tables that mark a path best, and the next hops
@@ -2638,6 +2668,66 @@ mod tests {
         );
         t.ospf.insert(p, Ok(30));
         assert!(unknown(t.resolve(ip("10.4.0.1"))));
+    }
+
+    #[test]
+    fn a_prefix_that_a_redistribution_offers_is_a_bgp_prefix_of_the_igp_view_in_the_first_round() {
+        use rsim_routing::bgp::{OspfRouteType, RedistSource, Redistribution};
+        let internal = pfx("198.51.100.0/24");
+        let external = pfx("203.0.113.0/24");
+        let mut t = IgpTable::new(
+            vec![
+                connected("192.0.2.0/30", "eth1"),
+                ospf("198.51.100.0/24", "192.0.2.2"),
+                ospf("203.0.113.0/24", "192.0.2.2"),
+            ],
+            false,
+            bgp_distance(Platform::Iosxr),
+        );
+        for (p, kind) in [
+            (internal, OspfRouteType::Internal),
+            (external, OspfRouteType::External2),
+        ] {
+            t.ospf.insert(p, Ok(20));
+            t.ospf_types.insert(p, Ok(("1".to_string(), kind)));
+        }
+        let mut p = BgpProcess::new(
+            "r1",
+            "default",
+            Some(Platform::Iosxr),
+            Asn(64500),
+            "192.0.2.1".parse::<Ipv4Addr>().unwrap(),
+        );
+        p.redistributions.push(Redistribution {
+            family: Family::Ipv4Unicast,
+            source: RedistSource::Ospf(None),
+            ospf_match: Some(BTreeSet::from([OspfRouteType::Internal])),
+            policy: None,
+            metric: None,
+            spans: Vec::new(),
+        });
+        let devices = BTreeMap::from([(
+            "r1".to_string(),
+            DeviceInput {
+                platform: Platform::Iosxr,
+                bgp: DeviceBgp {
+                    processes: vec![p],
+                    gaps: Vec::new(),
+                },
+                igp: BTreeMap::from([("default".to_string(), t)]),
+                collected: Vec::new(),
+                evpn_next_hop: None,
+                tables: Vec::new(),
+                router_ids: BTreeMap::new(),
+            },
+        )]);
+        let b = build(&devices, &BTreeMap::new(), &Rounds::new(), None, None);
+        let view = &b.igp[&("r1".to_string(), "default".to_string())];
+        assert!(unknown(view.resolve(ip("198.51.100.1"))));
+        assert_eq!(
+            view.resolve(ip("203.0.113.1")),
+            Resolution::Resolved { cost: 20 }
+        );
     }
 
     #[test]
