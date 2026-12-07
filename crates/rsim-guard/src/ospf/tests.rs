@@ -1024,3 +1024,66 @@ fn an_own_gap_of_the_built_database_makes_an_lsa_of_its_router_not_computed() {
         vec![("203.0.113.0/24 from 198.51.100.1", Category::NotComputed)]
     );
 }
+
+#[test]
+fn a_stub_gap_of_a_router_leaves_its_differing_point_to_point_link_compared() {
+    let mut built = db(
+        Version::V2,
+        vec![router(
+            A0,
+            R1,
+            vec![link(LinkKind::PointToPoint, R2, Some("192.0.2.1"), 10)],
+            1,
+        )],
+    );
+    built.gaps.push(gap(
+        LsaType::Router,
+        Some(A0),
+        R1,
+        GapReach::Prefixes(vec![p("203.0.113.0/30")]),
+    ));
+    let collected = db(
+        Version::V2,
+        vec![router(
+            A0,
+            R1,
+            vec![link(LinkKind::PointToPoint, R2, Some("192.0.2.1"), 20)],
+            1,
+        )],
+    );
+    let rows = compare_databases(&built, &collected);
+    assert_eq!(categories(&rows), vec![(R1, Category::Differ)]);
+    assert_eq!(rows[0].reason, None);
+    assert_eq!(rows[0].fields, vec!["links"]);
+}
+
+#[test]
+fn a_prefix_gap_of_a_router_lsa_does_not_reach_a_summary_lsa_of_its_prefix() {
+    let summary = |metric: u32| {
+        lsa(
+            LsaType::Summary,
+            Some(A0),
+            "192.0.2.0",
+            R1,
+            Body::Summary {
+                prefix: p("192.0.2.0/24"),
+                metric,
+            },
+            40,
+        )
+    };
+    let mut built = db(Version::V2, vec![summary(20)]);
+    built.gaps.push(gap(
+        LsaType::Router,
+        Some(A0),
+        R1,
+        GapReach::Prefixes(vec![p("192.0.2.0/24")]),
+    ));
+    let collected = db(Version::V2, vec![summary(10)]);
+    let rows = compare_databases(&built, &collected);
+    assert_eq!(
+        categories(&rows),
+        vec![("192.0.2.0/24 from 198.51.100.1", Category::Differ)]
+    );
+    assert_eq!(rows[0].fields, vec!["metric"]);
+}

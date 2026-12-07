@@ -324,4 +324,161 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_route_that_is_not_computed_hides_a_computed_static_route_of_distance_1() {
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("eth0"),
+            gateway: Some("198.51.100.1".parse().unwrap()),
+            next: FunctionId::new("r1/next"),
+        };
+        let span = vec![SourceSpan::new("r1/routes", 1, 1)];
+        let collected: Fib = [
+            (
+                p("192.0.2.0/24"),
+                Route::new(
+                    RouteKind::Learned(RouteProtocol::Bgp),
+                    vec![hop.clone()],
+                    span.clone(),
+                ),
+            ),
+            (
+                p("198.51.100.0/24"),
+                Route::new(
+                    RouteKind::Learned(RouteProtocol::Bgp),
+                    vec![hop.clone()],
+                    span.clone(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let routes = BTreeMap::from([
+            (
+                p("192.0.2.0/24"),
+                CollectedRoute {
+                    protocol: "bgp".into(),
+                    class: Class::NotComputed("bgp not computed".into()),
+                },
+            ),
+            (
+                p("198.51.100.0/24"),
+                CollectedRoute {
+                    protocol: "bgp".into(),
+                    class: Class::NotComputed("bgp not computed".into()),
+                },
+            ),
+        ]);
+        for platform in [
+            Platform::Iosxe,
+            Platform::Iosxr,
+            Platform::Nxos,
+            Platform::FrrTraditional,
+            Platform::FrrDatacenter,
+        ] {
+            let base = || {
+                vec![
+                    Candidate::new(
+                        p("198.51.100.0/24"),
+                        platform.distance(Origin::Connected),
+                        Route::new(RouteKind::Connected, vec![hop.clone()], span.clone()),
+                    ),
+                    Candidate::via(
+                        p("192.0.2.0/24"),
+                        platform.distance(Origin::Static),
+                        RouteKind::Static,
+                        vec!["198.51.100.7".parse().unwrap()],
+                        span.clone(),
+                    ),
+                ]
+            };
+            let mut cands = base();
+            cands.extend(outside(&routes, &collected, platform));
+            let fib = install(cands, false);
+            let r = fib.get(&p("192.0.2.0/24")).unwrap();
+            assert!(r.next_hops().is_empty(), "{platform:?}: {r:?}");
+            assert!(
+                r.unknown_reason().unwrap().contains("bgp not computed"),
+                "{platform:?}: {r:?}"
+            );
+            let connected = fib.get(&p("198.51.100.0/24")).unwrap();
+            assert_eq!(connected.kind, RouteKind::Connected, "{platform:?}");
+            assert_eq!(connected.next_hops().len(), 1, "{platform:?}");
+
+            let ospf = RouteKind::Learned(RouteProtocol::Ospf);
+            let collected_ospf: Fib = collected
+                .entries()
+                .into_iter()
+                .map(|(q, r)| (q, Route::new(ospf, r.next_hops().to_vec(), r.spans.clone())))
+                .collect();
+            let igp_routes = igp(base(), &routes, &collected_ospf, platform, false);
+            let fib = install(igp_routes.cands, false);
+            let r = fib.get(&p("192.0.2.0/24")).unwrap();
+            assert!(r.next_hops().is_empty(), "{platform:?}: {r:?}");
+            assert!(
+                r.unknown_reason().unwrap().contains("bgp not computed"),
+                "{platform:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_collected_prefix_with_mixed_metrics_or_distances_differs_from_one_computed_value() {
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("eth0"),
+            gateway: Some("198.51.100.1".parse().unwrap()),
+            next: FunctionId::new("r1/next"),
+        };
+        let span = vec![SourceSpan::new("r1/routes", 1, 1)];
+        let ospf = RouteKind::Learned(RouteProtocol::Ospf);
+        let route = Route::new(ospf, vec![hop], span);
+        let cands = vec![
+            Candidate::new(p("192.0.2.0/24"), 110, route.clone()).with_metric(20),
+            Candidate::new(p("203.0.113.0/24"), 110, route.clone()).with_metric(20),
+        ];
+        let computed = install(cands.clone(), false);
+        let rows = [
+            (p("192.0.2.0/24"), Some(110), Some(20)),
+            (p("192.0.2.0/24"), Some(110), Some(30)),
+            (p("203.0.113.0/24"), Some(110), Some(20)),
+            (p("203.0.113.0/24"), Some(120), Some(20)),
+        ];
+        let sides = sides(&cands, &computed, rows);
+        let routes = BTreeMap::from([
+            (
+                p("192.0.2.0/24"),
+                CollectedRoute {
+                    protocol: "ospf".into(),
+                    class: Class::Compared,
+                },
+            ),
+            (
+                p("203.0.113.0/24"),
+                CollectedRoute {
+                    protocol: "ospf".into(),
+                    class: Class::Compared,
+                },
+            ),
+        ]);
+        let got = rsim_guard::compare_with("default", &computed, &computed, &routes, &sides);
+        let got: Vec<(String, rsim_guard::Category, Vec<&str>)> = got
+            .iter()
+            .map(|r| (r.prefix.to_string(), r.category, r.fields.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "192.0.2.0/24".to_string(),
+                    rsim_guard::Category::Differ,
+                    vec!["metric"]
+                ),
+                (
+                    "203.0.113.0/24".to_string(),
+                    rsim_guard::Category::Differ,
+                    vec!["distance"]
+                ),
+            ]
+        );
+    }
 }

@@ -25,6 +25,17 @@ fn via(kind: RouteKind, iface: &str, gw: &str, file: &str) -> Route {
     Route::new(kind, vec![hop(iface, gw)], span(file))
 }
 
+fn connected(iface: &str, file: &str) -> Route {
+    Route::new(
+        RouteKind::Connected,
+        vec![RouteNextHop {
+            gateway: None,
+            ..hop(iface, "198.51.100.1")
+        }],
+        span(file),
+    )
+}
+
 fn fib(routes: &[(&str, Route)]) -> Fib {
     let mut t = Fib::new();
     for (prefix, r) in routes {
@@ -315,6 +326,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 "0.0.0.0/0",
                 via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
             ),
+            ("198.51.100.8/29", connected("eth2", "collected")),
         ],
         &[
             (
@@ -322,6 +334,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 class("bgp", Class::NotComputed("bgp not computed".into())),
             ),
             ("0.0.0.0/0", class("static", Class::Seeded)),
+            ("198.51.100.8/29", class("direct", Class::Compared)),
         ],
         &[
             (
@@ -332,6 +345,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 "0.0.0.0/0",
                 via(RouteKind::Static, "eth2", "198.51.100.9", "base"),
             ),
+            ("198.51.100.8/29", connected("eth2", "base")),
         ],
         &[
             (
@@ -342,6 +356,7 @@ fn a_collected_route_that_is_not_computed_is_unknown_and_a_seeded_route_stays() 
                 "0.0.0.0/0",
                 via(RouteKind::Static, "eth2", "198.51.100.9", "scenario"),
             ),
+            ("198.51.100.8/29", connected("eth2", "scenario")),
         ],
     );
     let bgp = t.get(&p("203.0.113.0/24")).unwrap();
@@ -601,19 +616,25 @@ fn a_seeded_bgp_route_follows_the_computed_routes_and_a_seeded_static_route_stay
             "0.0.0.0/0",
             via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
         ),
+        ("198.51.100.8/29", connected("eth2", "collected")),
     ];
     let routes = [
         ("203.0.113.0/24", class("bgp", Class::Seeded)),
         ("192.0.2.0/24", class("bgp", Class::Seeded)),
         ("0.0.0.0/0", class("static", Class::Seeded)),
+        ("198.51.100.8/29", class("direct", Class::Compared)),
     ];
     let was = [
         ("203.0.113.0/24", via(BGP, "eth2", "198.51.100.2", "base")),
         ("192.0.2.0/24", via(BGP, "eth2", "198.51.100.2", "base")),
+        ("198.51.100.8/29", connected("eth2", "base")),
     ];
     // The scenario has no route of 203.0.113.0/24 and another next hop of
     // 192.0.2.0/24.
-    let now = [("192.0.2.0/24", via(BGP, "eth3", "198.51.100.6", "scenario"))];
+    let now = [
+        ("192.0.2.0/24", via(BGP, "eth3", "198.51.100.6", "scenario")),
+        ("198.51.100.8/29", connected("eth2", "scenario")),
+    ];
     let t = run(&col, &routes, &was, &now);
     assert!(t.get(&p("203.0.113.0/24")).is_none());
     let r = t.get(&p("192.0.2.0/24")).unwrap();
@@ -678,4 +699,129 @@ fn a_collected_route_of_a_protocol_with_no_calculation_is_not_recomputed() {
     );
     let r = t.get(&p("203.0.113.0/24")).unwrap();
     assert_eq!(r.unknown_reason(), Some(NOT_RECOMPUTED));
+}
+
+#[test]
+fn a_seeded_static_route_whose_computed_route_the_scenario_changes_is_unknown() {
+    let t = run(
+        &[
+            (
+                "0.0.0.0/0",
+                via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
+            ),
+            ("198.51.100.8/29", connected("eth2", "collected")),
+        ],
+        &[
+            ("0.0.0.0/0", class("static", Class::Seeded)),
+            ("198.51.100.8/29", class("direct", Class::Compared)),
+        ],
+        &[
+            (
+                "0.0.0.0/0",
+                via(RouteKind::Static, "eth2", "198.51.100.9", "base"),
+            ),
+            ("198.51.100.8/29", connected("eth2", "base")),
+        ],
+        &[
+            (
+                "0.0.0.0/0",
+                Route::new(RouteKind::Null, Vec::new(), span("scenario")),
+            ),
+            ("198.51.100.8/29", connected("eth2", "scenario")),
+        ],
+    );
+    let r = t.get(&p("0.0.0.0/0")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(GUARD_MISMATCH));
+}
+
+#[test]
+fn a_seeded_route_through_a_gateway_with_no_connected_route_is_unknown_when_the_layers_change_routes()
+ {
+    let col = [
+        (
+            "0.0.0.0/0",
+            via(RouteKind::Static, "eth2", "203.0.113.1", "collected"),
+        ),
+        (
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth2", "198.51.100.9", "collected"),
+        ),
+        ("198.51.100.8/29", connected("eth2", "collected")),
+    ];
+    let routes = [
+        ("0.0.0.0/0", class("static", Class::Seeded)),
+        ("192.0.2.0/24", class("static", Class::Seeded)),
+        ("198.51.100.8/29", class("direct", Class::Compared)),
+    ];
+    let computed = |file: &str| {
+        [
+            (
+                "0.0.0.0/0",
+                via(RouteKind::Static, "eth2", "203.0.113.1", file),
+            ),
+            (
+                "192.0.2.0/24",
+                via(RouteKind::Static, "eth2", "198.51.100.9", file),
+            ),
+            ("198.51.100.8/29", connected("eth2", file)),
+        ]
+    };
+    let t = run(&col, &routes, &computed("base"), &computed("scenario"));
+    let r = t.get(&p("0.0.0.0/0")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert!(r.unknown_reason().is_some(), "{r:?}");
+    assert_eq!(files(&r), ["collected", "layer 1: link-down r1:eth1"]);
+    let on_link = t.get(&p("192.0.2.0/24")).unwrap();
+    assert_eq!(on_link.next_hops(), [hop("eth2", "198.51.100.9")]);
+    assert_eq!(files(&on_link), ["collected"]);
+
+    let t = run_with(
+        &col,
+        &routes,
+        &computed("base"),
+        &computed("scenario"),
+        false,
+    );
+    let r = t.get(&p("0.0.0.0/0")).unwrap();
+    assert_eq!(r.next_hops(), [hop("eth2", "203.0.113.1")]);
+}
+
+#[test]
+fn an_ospf_prefix_in_doubt_that_the_scenario_withdraws_is_unknown() {
+    let t = run_doubt(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth1", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[("192.0.2.0/24", via(OSPF, "eth1", "198.51.100.1", "base"))],
+        &[],
+        true,
+        &BTreeSet::from([p("192.0.2.0/24")]),
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
+
+#[test]
+fn an_ospf_prefix_in_doubt_that_falls_back_to_a_floating_static_route_is_unknown() {
+    let t = run_doubt(
+        &[(
+            "192.0.2.0/24",
+            via(OSPF, "eth1", "198.51.100.1", "collected"),
+        )],
+        &[("192.0.2.0/24", class("ospf", Class::Compared))],
+        &[("192.0.2.0/24", via(OSPF, "eth1", "198.51.100.1", "base"))],
+        &[(
+            "192.0.2.0/24",
+            via(RouteKind::Static, "eth2", "198.51.100.9", "scenario"),
+        )],
+        true,
+        &BTreeSet::from([p("192.0.2.0/24")]),
+    );
+    let r = t.get(&p("192.0.2.0/24")).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
 }

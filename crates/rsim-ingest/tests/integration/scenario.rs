@@ -1514,6 +1514,28 @@ fn a_collected_ospf_database_that_differs_from_the_base_makes_a_changed_ospf_rou
 }
 
 #[test]
+fn an_ospf_route_of_a_differing_area_that_the_scenario_withdraws_is_unknown() {
+    let all = [1, 2, 3];
+    let down = [
+        Layer::parse("link-down r1:Ethernet1/1").unwrap(),
+        Layer::parse("link-down r1:Ethernet1/2").unwrap(),
+    ];
+    let t = ospf_scenario(ospf_inputs(true, Lsdb::Differ, &all), &down);
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string()], VerdictKind::Unknown),
+        "{:#?}",
+        text(&a)
+    );
+    assert!(
+        last_reason(&a).contains(OSPF_DATABASE_DIFFERS),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+#[test]
 fn the_collected_router_id_of_a_process_with_none_in_its_config_holds_in_a_scenario_with_no_source_layer_on_the_device()
  {
     let all = [1, 2, 3];

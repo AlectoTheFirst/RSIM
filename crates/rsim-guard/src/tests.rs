@@ -323,3 +323,68 @@ fn a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_b
     assert_eq!(rows[0].fields, ["distance", "metric"]);
     assert_eq!(rows[1].category, Category::Match);
 }
+
+#[test]
+fn a_computed_static_route_differs_in_the_kind_from_a_collected_ospf_route_with_the_same_next_hop()
+{
+    let hops = vec![hop("eth0", Some("192.0.2.9"))];
+    let computed: Fib = [(
+        p("198.51.100.0/24"),
+        route(RouteKind::Static, hops.clone(), 1),
+    )]
+    .into_iter()
+    .collect();
+    let collected: Fib = [(
+        p("198.51.100.0/24"),
+        route(
+            RouteKind::Learned(rsim_functions::RouteProtocol::Ospf),
+            hops,
+            2,
+        ),
+    )]
+    .into_iter()
+    .collect();
+    let routes = BTreeMap::from([(p("198.51.100.0/24"), compared("O"))]);
+    let rows = compare("default", &computed, &collected, &routes);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].category, Category::Differ);
+    assert_eq!(rows[0].fields, ["kind"]);
+}
+
+#[test]
+fn a_transit_subnet_in_the_link_local_range_is_compared() {
+    let computed: Fib = [
+        (
+            p("169.254.10.0/30"),
+            route(RouteKind::Connected, vec![hop("eth0", None)], 1),
+        ),
+        (
+            p("169.254.0.0/16"),
+            route(RouteKind::Connected, vec![hop("eth2", None)], 2),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let collected: Fib = [
+        (
+            p("169.254.10.0/30"),
+            route(RouteKind::Connected, vec![hop("eth1", None)], 10),
+        ),
+        (
+            p("169.254.0.0/16"),
+            route(RouteKind::Connected, vec![hop("eth3", None)], 11),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let routes = BTreeMap::from([
+        (p("169.254.10.0/30"), compared("direct")),
+        (p("169.254.0.0/16"), compared("direct")),
+    ]);
+    let rows = compare("default", &computed, &collected, &routes);
+    let got: Vec<(String, Category)> = rows
+        .iter()
+        .map(|r| (r.prefix.to_string(), r.category))
+        .collect();
+    assert_eq!(got, [("169.254.10.0/30".to_string(), Category::Differ)]);
+}
