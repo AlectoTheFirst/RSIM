@@ -18,7 +18,8 @@
 //!
 //! Under `GshutReceive::LowestPreference`, a path with the
 //! GRACEFUL_SHUTDOWN community that ranks above a path with none by the
-//! weight, or by the local preference at the same weight, gives `Unknown`.
+//! weight, or by the local preference at the same weight, gives `Unknown`
+//! in `decide` and in `order_winners`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -518,7 +519,8 @@ pub const ORDER_WINNERS_LIMIT: usize = 16;
 /// that needs a router ID that is not known gives `Unknown` with the reason
 /// "router id not known". A Smith set with a tie and more than
 /// [`ORDER_WINNERS_LIMIT`] candidates gives `Unknown` with the reason
-/// "selection not known".
+/// "selection not known". The candidates that [`decide`] refuses for the
+/// order of the GRACEFUL_SHUTDOWN step give the same `Unknown`.
 pub fn order_winners(
     candidates: &[BgpPath],
     options: &BgpOptions,
@@ -528,6 +530,9 @@ pub fn order_winners(
         return Ok(None);
     };
     let cmp = comparator(profile, options);
+    if let Some(u) = gshut_order(&cmp, candidates) {
+        return Err(u);
+    }
     if cmp.always_med || profile.deterministic_med(options) {
         return Ok(None);
     }
