@@ -1742,7 +1742,7 @@ fn an_egress_consumer_after_the_unicast_branch_of_a_multicast_lookup_does_not_bu
 /// 2 routers that route 203.0.113.0/24 to each other on the link eth1. Each
 /// egress sets the source MAC of its interface, and each next-hop
 /// resolution sets the MAC of the peer.
-fn mac_loop() -> TwinBuilder {
+pub(crate) fn mac_loop() -> TwinBuilder {
     let mut b = TwinBuilder::new();
     let routers = [
         ("r1", "r2", "198.51.100.2", 0x01u8, 0x02u8),
@@ -2052,7 +2052,7 @@ fn a_flood_copy_that_rewrites_to_the_header_of_another_request_delivers_as_in_a_
 /// A firewall that commits the session of the packets from eth0 and sends
 /// them to eth1. On eth1, the packets of a session go through a source NAT
 /// to 192.0.2.1 and back to eth1, and the other packets are delivered.
-fn session_snat_loop() -> rsim_engine::Twin {
+pub(crate) fn session_snat_loop() -> rsim_engine::Twin {
     let profile = generic_router();
     let r1 = Dev::new("r1", profile.clone());
     let vrf = |id: &str, next: &str| Pass {
