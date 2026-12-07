@@ -2043,6 +2043,7 @@ impl L<'_> {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
                         class: ospf.class(p),
+                        distance: None,
                     }
                 } else if no_statics
                     && super::profile::protocol_word(r.protocol.as_str()) == "static"
@@ -2050,6 +2051,7 @@ impl L<'_> {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
                         class: rsim_guard::Class::Seeded,
+                        distance: None,
                     }
                 } else if super::profile::protocol_word(r.protocol.as_str()) == "bgp"
                     && let Some(b) = &bgp
@@ -2057,12 +2059,33 @@ impl L<'_> {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
                         class: b.class(p),
+                        distance: None,
                     }
                 } else {
                     guard_route(r.protocol.as_str())
                 }
             });
         }
+        crate::guard::set_distances(
+            &mut routes,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *vrf)
+                .filter_map(|r| Some((r.prefix.value()?, r.distance))),
+        );
+        let recursive_seeded = crate::guard::recursive_seeded(
+            &routes,
+            col.routes
+                .iter()
+                .filter(|r| r.selected && *r.vrf == *vrf)
+                .filter_map(|r| {
+                    Some((
+                        r.prefix.value()?,
+                        r.interface.is_some(),
+                        r.next_hop.is_some(),
+                    ))
+                }),
+        );
         if record {
             self.out.igp.push((
                 vrf.to_string(),
@@ -2075,7 +2098,8 @@ impl L<'_> {
                 ),
             ));
         }
-        cands.extend(crate::guard::outside(&routes, t, PLATFORM));
+        let outside = crate::guard::outside(&routes, t, PLATFORM, &cands);
+        cands.extend(outside);
         let computed = install(cands.clone(), super::profile::COMPUTED_THROUGH_DEFAULT);
         let sides = crate::guard::sides(
             &cands,
@@ -2097,6 +2121,7 @@ impl L<'_> {
                 computed,
                 &sides,
                 &ospf,
+                &recursive_seeded,
                 &mut self.out.guard,
                 &mut self.out.base,
                 &mut self.out.steady,
@@ -2112,6 +2137,7 @@ impl L<'_> {
                 computed,
                 &sides,
                 &ospf,
+                &recursive_seeded,
                 &mut rows,
                 &mut tables,
                 &mut crate::scenario::Steady::default(),
@@ -2140,6 +2166,7 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
     rsim_guard::CollectedRoute {
         protocol: word.to_string(),
         class,
+        distance: None,
     }
 }
 

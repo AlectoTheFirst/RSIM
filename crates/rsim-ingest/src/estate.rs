@@ -6130,7 +6130,9 @@ fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::
 
 /// The database guard rows of a device: each built database against the
 /// collected database of the same VRF, version and process, else the one
-/// collected database of the same VRF and version, else an empty database.
+/// collected database of the same VRF and version when it is the one built
+/// database of that VRF and version and no other built database takes it,
+/// else an empty database.
 /// Then each collected database that no built database takes, against an
 /// empty database. A version whose collected sections are not read in full
 /// is not compared.
@@ -6159,12 +6161,16 @@ fn ospf_guard(
             .filter(|(_, c)| c.version == b.version && c.vrf == b.vrf)
             .map(|(i, _)| i)
             .collect();
+        let built_same = built
+            .iter()
+            .filter(|x| x.version == b.version && x.vrf == b.vrf)
+            .count();
         let pick = same
             .iter()
             .copied()
             .find(|i| collected.databases[*i].process == b.process)
             .or(match same.as_slice() {
-                [one] => Some(*one),
+                [one] if !taken.contains(one) && built_same == 1 => Some(*one),
                 _ => None,
             });
         match pick {

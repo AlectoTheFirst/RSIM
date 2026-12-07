@@ -381,7 +381,9 @@ pub const PASSES: usize = 64;
 /// selection over the routes of `fib` gives that route, with
 /// `COMPUTED_THROUGH_DEFAULT` true or false. If neither selection gives
 /// the route, they are the candidates of its kind at each distance. A
-/// candidate with no metric adds `None` to the metrics.
+/// candidate with no next hop that resolves in that selection, or in
+/// neither selection, is not installed. A candidate with no metric adds
+/// `None` to the metrics.
 pub fn installed_attributes(
     candidates: &[Candidate],
     fib: &Fib,
@@ -408,20 +410,28 @@ pub fn installed_attributes(
             continue;
         }
         let list = by_prefix.get(&p).map(Vec::as_slice).unwrap_or(&[]);
+        let table = |through_default| Table {
+            routes: &routes,
+            trie: &trie,
+            through_default,
+        };
         let selected = [false, true].into_iter().find_map(|through_default| {
-            let table = Table {
-                routes: &routes,
-                trie: &trie,
-                through_default,
-            };
-            select(list, &table)
+            select(list, &table(through_default))
                 .filter(|((route, _), _)| *route == r)
-                .map(|(_, (distance, _))| distance)
+                .map(|(_, (distance, _))| (distance, through_default))
         });
         let same: Vec<&Candidate> = list
             .iter()
             .filter(|c| c.route.kind == r.kind)
-            .filter(|c| selected.is_none_or(|d| c.distance == d))
+            .filter(|c| selected.is_none_or(|(d, _)| c.distance == d))
+            .filter(|c| {
+                let absent =
+                    |through_default| matches!(state(c, &table(through_default)), State::Absent);
+                match selected {
+                    Some((_, through_default)) => !absent(through_default),
+                    None => !(absent(false) && absent(true)),
+                }
+            })
             .collect();
         let distances = same.iter().map(|c| c.distance).collect();
         let metrics = same.iter().map(|c| c.metric).collect();
