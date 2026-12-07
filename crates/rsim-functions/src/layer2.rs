@@ -614,7 +614,29 @@ impl NetFunction for PortIngress {
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
-    meta_methods!(FunctionKind::PortIngress);
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::PortIngress
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[rsim_core::SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    /// A frame of VLAN 0 or with the tag of the native VLAN loses its tag
+    /// and its priority.
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        vec![
+            rsim_core::HeaderField::L2Priority,
+            rsim_core::HeaderField::InnerL2Priority,
+        ]
+    }
 
     fn enters_device(&self) -> bool {
         true
@@ -927,7 +949,7 @@ impl NetFunction for MacLookup {
     }
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::BridgeDomain]
+        vec![ContextAttr::BridgeDomain, ContextAttr::IngressPort]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         Vec::new()
@@ -986,7 +1008,7 @@ impl NetFunction for MacLookup {
                         .iter()
                         .flat_map(|&i| self.tables.spans[i as usize].iter().cloned())
                         .collect();
-                    let b = if matches!(ctx.ingress_port, Attr::Unknown)
+                    let b = if !matches!(ctx.ingress_port, Attr::Known(_))
                         && (!self.blocked.is_empty() || !self.hairpin.contains(port))
                     {
                         self.meta.unknown(
@@ -1084,7 +1106,7 @@ impl NetFunction for Flood {
     meta_methods!(FunctionKind::Flood);
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::BridgeDomain]
+        vec![ContextAttr::BridgeDomain, ContextAttr::IngressPort]
     }
     fn provides(&self) -> Vec<ContextAttr> {
         Vec::new()
@@ -1113,7 +1135,7 @@ impl NetFunction for Flood {
                     state,
                 )];
             };
-            if matches!(ctx.ingress_port, Attr::Unknown)
+            if !matches!(ctx.ingress_port, Attr::Known(_))
                 && self.ports.get(bd).is_some_and(|v| !v.is_empty())
             {
                 return vec![self.meta.unknown(
@@ -1494,6 +1516,16 @@ impl NetFunction for Layer3HandOff {
     }
     fn provenance(&self) -> &[rsim_core::SourceSpan] {
         &self.meta.provenance
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
+        for s in self
+            .meta
+            .provenance
+            .iter()
+            .chain(self.unknown_mac_reason.iter().flat_map(|(_, spans)| spans))
+        {
+            f(s);
+        }
     }
     fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
         Vec::new()

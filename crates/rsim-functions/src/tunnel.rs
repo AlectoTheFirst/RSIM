@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::{
-    AddrField, Attr, Branch, BridgeDomainId, Context, ContextAttr, Dependency, Destination, Encap,
-    FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header, HeaderField, InterfaceId,
-    Mac, MtuCondition, NetFunction, NextHop, Outcome, PROTO_UDP, PacketSet, PortId, Prefix,
-    PrefixTable, Reason, ReasonCode, Rewrite, SessionMatch, SourceSpan, TriePrefixTable, VrfId,
-    ZoneId,
+    AddrCond, AddrField, Attr, Branch, BridgeDomainId, Context, ContextAttr, Dependency,
+    Destination, Encap, FieldValue, FlowState, Fragment, FunctionId, FunctionKind, Header,
+    HeaderField, InterfaceId, Mac, MatchFields, MtuCondition, NetFunction, NextHop, Outcome,
+    PROTO_UDP, PacketSet, PortId, Prefix, PrefixTable, Reason, ReasonCode, Rewrite, RulePredicate,
+    SessionMatch, SourceSpan, TriePrefixTable, VrfId, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -554,13 +554,18 @@ impl NetFunction for VxlanDecap {
         }
         let mut out = Vec::new();
         let all_vxlan = input.vxlan();
+        let mut unclear = PacketSet::empty(input);
         let vxlan = match &ctx.vrf {
             Attr::Known(v) if *v == self.underlay => match &self.local_ends {
                 None => all_vxlan.clone(),
-                Some(ends) => ends
-                    .iter()
-                    .map(|a| all_vxlan.in_prefix(AddrField::Dst, &Prefix::host(*a)))
-                    .fold(PacketSet::empty(input), |acc, p| acc.union(&p)),
+                Some(ends) => {
+                    let s = all_vxlan.split(&RulePredicate::exact(MatchFields {
+                        dst_ip: AddrCond::In(ends.iter().map(|a| Prefix::host(*a)).collect()),
+                        ..MatchFields::any()
+                    }));
+                    unclear = s.uncertain;
+                    s.matched
+                }
             },
             Attr::Known(_) => PacketSet::empty(input),
             _ => {
@@ -578,9 +583,19 @@ impl NetFunction for VxlanDecap {
             }
         };
         let non_vxlan = match &ctx.vrf {
-            Attr::Known(_) => input.difference(&vxlan),
+            Attr::Known(_) => input.difference(&vxlan).difference(&unclear),
             _ => input.difference(&all_vxlan),
         };
+        push_nonempty(
+            &mut out,
+            self.meta.unknown(
+                unclear,
+                ReasonCode::UnknownAttribute,
+                "outer destination address not known",
+                ctx,
+                state,
+            ),
+        );
         // The VNIs with the same segment and the same next function form one
         // group, in the order of the first VNI of each group.
         let vnis: Vec<u32> = self.vnis.keys().copied().collect();
@@ -601,6 +616,21 @@ impl NetFunction for VxlanDecap {
         for g in parts.groups {
             let (segment, next) = targets[g.key as usize];
             let part = g.packets;
+            if self.passes_to(next) {
+                push_nonempty(
+                    &mut out,
+                    self.meta.unknown(
+                        part,
+                        ReasonCode::UnhandledStanza,
+                        format!(
+                            "VXLAN VNI of {segment} with the next function {next} of the packets with no decapsulation"
+                        ),
+                        ctx,
+                        state,
+                    ),
+                );
+                continue;
+            }
             let shown = match g.values.as_slice() {
                 [i] => format!("VXLAN VNI {}", vnis[*i]),
                 v => format!(
@@ -949,16 +979,17 @@ impl NetFunction for WireguardEncap {
     fn requires(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
+    /// The source zone is provided when `src_zone` is set, and cleared
+    /// otherwise.
     fn provides(&self) -> Vec<ContextAttr> {
-        vec![
-            ContextAttr::Device,
-            ContextAttr::Vrf,
-            ContextAttr::SrcZone,
-            ContextAttr::Session,
-        ]
+        let mut v = vec![ContextAttr::Device, ContextAttr::Vrf, ContextAttr::Session];
+        if self.src_zone.is_set() {
+            v.push(ContextAttr::SrcZone);
+        }
+        v
     }
     fn clears(&self) -> Vec<ContextAttr> {
-        vec![
+        let mut v = vec![
             ContextAttr::IngressInterface,
             ContextAttr::DstZone,
             ContextAttr::EgressInterface,
@@ -966,7 +997,11 @@ impl NetFunction for WireguardEncap {
             ContextAttr::NeighbourTarget,
             ContextAttr::IngressPort,
             ContextAttr::BridgeDomain,
-        ]
+        ];
+        if !self.src_zone.is_set() {
+            v.push(ContextAttr::SrcZone);
+        }
+        v
     }
     fn reads(&self) -> Vec<Dependency> {
         let dev = &self.meta.device;

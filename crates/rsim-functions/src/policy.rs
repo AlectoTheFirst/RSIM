@@ -402,7 +402,7 @@ impl NetFunction for FirewallPolicy {
         }
         if matches!(
             &ctx.session,
-            Attr::Known(SessionMatch::Untracked { .. }) | Attr::Unknown
+            Attr::Known(SessionMatch::Untracked { .. }) | Attr::Unknown | Attr::Unset
         ) {
             return self.untracked(input, ctx, state);
         }

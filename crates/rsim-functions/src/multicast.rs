@@ -217,7 +217,7 @@ impl NetFunction for MulticastLookup {
             ));
             return out;
         };
-        if self.rpf_interface.is_none() && matches!(ctx.ingress_interface, Attr::Unknown) {
+        if self.rpf_interface.is_none() && !matches!(ctx.ingress_interface, Attr::Known(_)) {
             out.push(self.meta.unknown(
                 rest,
                 ReasonCode::UnknownAttribute,

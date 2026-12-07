@@ -528,11 +528,21 @@ impl NetFunction for Egress {
         Vec::new()
     }
     fn qos_writes(&self) -> Vec<HeaderField> {
-        if self.tag != Tag::Keep {
-            vec![HeaderField::L2Priority, HeaderField::InnerL2Priority]
-        } else {
-            Vec::new()
-        }
+        let r = &self.rewrite;
+        let tag = self.tag != Tag::Keep;
+        [
+            (HeaderField::Dscp, r.dscp.is_some()),
+            (HeaderField::Ecn, r.ecn.is_some()),
+            (HeaderField::L2Priority, tag || r.l2_priority.is_some()),
+            (
+                HeaderField::InnerL2Priority,
+                tag || r.inner_l2_priority.is_some(),
+            ),
+            (HeaderField::MplsTrafficClass, r.mpls_tc.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(h, written)| written.then_some(h))
+        .collect()
     }
 
     fn each_span(&self, f: &mut dyn FnMut(&rsim_core::SourceSpan)) {
