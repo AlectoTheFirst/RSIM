@@ -34,5 +34,5 @@ The file of a `SourceSpan` is an `Arc<str>`. Inside `share_span_files`, the span
 
 | Task | Command |
 |---|---|
-| Forwarding table benchmark at internet scale | `cargo bench -p rsim-functions --bench fib`. `RSIM_FIB_SKIP_ALL=1` leaves out the split of all destinations, which does not scale yet. |
+| Forwarding table benchmark at internet scale | `cargo bench -p rsim-functions --bench fib`. `RSIM_FIB_SKIP_ALL=1` leaves out the split of all destinations. |
 | Engine tests with the contract check in a release build | `cargo test -p rsim-engine --release --features contract-check` |
