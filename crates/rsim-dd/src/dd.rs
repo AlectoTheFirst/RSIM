@@ -447,6 +447,13 @@ impl Dd {
         self.cache.reserve(cache);
     }
 
+    /// The number of slots of the local nodes, live or free. With the reuse
+    /// of the swept slots, it is the most local nodes that the arena held at
+    /// one time.
+    pub fn node_slots(&self) -> usize {
+        self.nodes.len() - self.first_local()
+    }
+
     /// The number of nodes that the node list holds with no new allocation.
     pub fn node_capacity(&self) -> usize {
         self.nodes.capacity()
