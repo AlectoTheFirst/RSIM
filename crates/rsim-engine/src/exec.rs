@@ -208,7 +208,15 @@ impl<'t> Executor<'t> {
 
     /// A new arena of the query.
     fn arena(&self, budget: Option<usize>) -> Arc<SetArena> {
-        let a = self.twin.arena(budget);
+        self.made(self.twin.arena(budget))
+    }
+
+    /// A new arena for one run of the query.
+    fn run_arena(&self, budget: Option<usize>) -> Arc<SetArena> {
+        self.made(self.twin.run_arena(budget))
+    }
+
+    fn made(&self, a: Arc<SetArena>) -> Arc<SetArena> {
         self.arenas().made.push(Arc::downgrade(&a));
         a
     }
@@ -218,7 +226,7 @@ impl<'t> Executor<'t> {
         if let Some(a) = &self.arenas().replies {
             return Arc::clone(a);
         }
-        let a = self.arena(None);
+        let a = self.made(self.twin.summary_arena());
         self.arenas().replies = Some(Arc::clone(&a));
         a
     }
@@ -242,9 +250,10 @@ impl<'t> Executor<'t> {
         let mut count = Count::default();
         let summary_arena =
             if q.packets.arena().budget().is_none() && q.packets.arena().fault().is_none() {
+                q.packets.arena().use_summary_room();
                 Arc::clone(q.packets.arena())
             } else {
-                self.arena(None)
+                self.made(self.twin.summary_arena())
             };
         for (set, ingress) in self.resolve(q)? {
             if set.is_empty() {
@@ -381,7 +390,7 @@ impl<'t> Executor<'t> {
     ) -> Result<(), ExecError> {
         count.runs += 1;
         let branches = count.branches;
-        let s = input.copy_to(&self.arena(self.opts.node_budget));
+        let s = input.copy_to(&self.run_arena(self.opts.node_budget));
         let (state, n) = (FlowState::new(), &mut count.branches);
         let r = fault_of(&s).and_then(|()| self.try_run(&s, ingress, start, q, state, n));
         match r {
@@ -503,7 +512,7 @@ impl<'t> Executor<'t> {
                                     function: f.clone(),
                                     basis: IngressBasis::Reply,
                                 };
-                                let reply_arena = self.arena(self.opts.node_budget);
+                                let reply_arena = self.run_arena(self.opts.node_budget);
                                 let rs_fwd = b.packets.copy_to(&reply_arena);
                                 let rs = rs_fwd.reply();
                                 if let Err(Stop::Fault(DdError::NodeBudget { budget })) =

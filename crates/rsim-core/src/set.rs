@@ -2,6 +2,7 @@
 //! arena of one query.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rsim_dd::{Dd, DdError, Edge, Frozen, MapId};
@@ -56,9 +57,53 @@ pub struct SetBase {
     pub(crate) desc_encap: DescCubes,
     pub(crate) definite: BTreeMap<Match, Edge>,
     pub(crate) upper: BTreeMap<Match, Edge>,
+    /// The table sizes of the run arenas on this base so far.
+    run_room: Room,
+    /// The table sizes of the summary arenas on this base so far.
+    summary_room: Room,
+}
+
+/// The most table room that an arena takes from the arenas before it.
+const MAX_ROOM: usize = 1 << 18;
+
+/// The largest number of local nodes and of cache entries of the arenas of
+/// one kind when they freed their tables.
+#[derive(Debug, Default)]
+struct Room {
+    nodes: AtomicUsize,
+    cache: AtomicUsize,
+}
+
+impl Room {
+    /// The room of a new arena: the largest sizes so far, at most
+    /// [`MAX_ROOM`] each.
+    fn get(&self) -> (usize, usize) {
+        let room = |seen: &AtomicUsize| seen.load(Ordering::Relaxed).min(MAX_ROOM);
+        (room(&self.nodes), room(&self.cache))
+    }
+
+    fn record(&self, nodes: usize, cache: usize) {
+        self.nodes.fetch_max(nodes, Ordering::Relaxed);
+        self.cache.fetch_max(cache, Ordering::Relaxed);
+    }
+}
+
+/// The kind of an arena whose tables start with the sizes of the arenas of
+/// the same kind before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Run,
+    Summary,
 }
 
 impl SetBase {
+    fn room(&self, kind: Kind) -> &Room {
+        match kind {
+            Kind::Run => &self.run_room,
+            Kind::Summary => &self.summary_room,
+        }
+    }
+
     /// Builds the base with the predicates of a twin. The validator checks
     /// the frozen arena.
     pub fn build<'a>(
@@ -217,6 +262,8 @@ impl SetBase {
             desc_encap,
             definite,
             upper,
+            run_room: Room::default(),
+            summary_room: Room::default(),
         }))
     }
 
@@ -257,6 +304,9 @@ pub(crate) struct Inner {
     pub(crate) memo: BTreeMap<(u8, Edge), Edge>,
     /// The QoS field values of sets by field and edge.
     pub(crate) qos: BTreeMap<(u8, Edge), Uniform<FieldValue<u8>>>,
+    /// The kind of the arena, if its tables start with the sizes of the
+    /// arenas of the same kind before it.
+    kind: Option<Kind>,
 }
 
 /// The arena of the packet sets of one query: a scratch arena on the base
@@ -283,8 +333,31 @@ impl SetArena {
     /// An arena whose tables start empty and grow with the nodes that its
     /// operations make.
     pub fn new(base: &Arc<SetBase>, budget: Option<usize>) -> Arc<SetArena> {
+        SetArena::with_kind(base, budget, None)
+    }
+
+    /// An arena for one run of a query. Its tables start with room for the
+    /// largest number of nodes and of cache entries of the run arenas on the
+    /// base when they freed their tables (`SetArena::release_tables`), at
+    /// most 262,144 each and at most the budget. The room changes no result.
+    pub fn for_run(base: &Arc<SetBase>, budget: Option<usize>) -> Arc<SetArena> {
+        SetArena::with_kind(base, budget, Some(Kind::Run))
+    }
+
+    /// An arena for the input and the summaries of a query. Its tables start
+    /// with room for the largest number of nodes and of cache entries of the
+    /// summary arenas on the base when they freed their tables, at most
+    /// 262,144 each and at most the budget.
+    pub fn for_summary(base: &Arc<SetBase>, budget: Option<usize>) -> Arc<SetArena> {
+        SetArena::with_kind(base, budget, Some(Kind::Summary))
+    }
+
+    fn with_kind(base: &Arc<SetBase>, budget: Option<usize>, kind: Option<Kind>) -> Arc<SetArena> {
         let mut dd = Dd::scratch(Arc::clone(&base.frozen), budget);
         dd.set_shadow(false);
+        if let Some(k) = kind {
+            reserve_room(&mut dd, base.room(k), budget);
+        }
         Arc::new(SetArena {
             base: Arc::clone(base),
             budget,
@@ -297,6 +370,7 @@ impl SetArena {
                 cubes: BTreeMap::new(),
                 memo: BTreeMap::new(),
                 qos: BTreeMap::new(),
+                kind,
             }),
         })
     }
@@ -345,6 +419,17 @@ impl SetArena {
         g.dd.cache_entries() + g.dd.unique_entries() + g.memo.len() + g.qos.len()
     }
 
+    /// Makes this arena a summary arena (`SetArena::for_summary`): its
+    /// tables grow to the room of the summary arenas on the base before it,
+    /// and they record their sizes when they are freed.
+    pub fn use_summary_room(&self) {
+        let mut g = self.lock();
+        if g.kind.is_none() {
+            g.kind = Some(Kind::Summary);
+            reserve_room(&mut g.dd, &self.base.summary_room, self.budget);
+        }
+    }
+
     /// Frees the operation cache, the unique table, the scratch stacks and
     /// the results of the unary operations and of the QoS field reads. The
     /// nodes and each set of the arena stay. A later operation builds the
@@ -352,6 +437,11 @@ impl SetArena {
     /// edge.
     pub fn release_tables(&self) {
         let mut g = self.lock();
+        if let Some(k) = g.kind {
+            self.base
+                .room(k)
+                .record(g.dd.unique_entries(), g.dd.cache_entries());
+        }
         g.dd.release_tables();
         g.memo = BTreeMap::new();
         g.qos = BTreeMap::new();
@@ -391,6 +481,14 @@ impl SetArena {
             g.fault = Some(e);
         }
     }
+}
+
+/// Reserves the room of `room` in `dd`, at most `budget` nodes and cache
+/// entries.
+fn reserve_room(dd: &mut Dd, room: &Room, budget: Option<usize>) {
+    let (nodes, cache) = room.get();
+    let cap = budget.unwrap_or(usize::MAX);
+    dd.reserve_tables(nodes.min(cap), cache.min(cap));
 }
 
 /// The operations on one locked arena.
