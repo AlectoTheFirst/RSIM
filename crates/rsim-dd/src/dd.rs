@@ -628,6 +628,17 @@ impl Dd {
         self.post(ShadowOp::Var(level), r)
     }
 
+    /// The node of the variable at `level` with the 0 child `lo` and the 1
+    /// child `hi`: the function `if x then hi else lo`. Each child is a
+    /// constant or has its top level below `level`. A walk that builds a
+    /// function from its leaves up makes only the nodes of the result.
+    pub fn mk_node(&mut self, level: u32, lo: Edge, hi: Edge) -> Result<Edge, DdError> {
+        self.check_level(level)?;
+        self.check_edges(&[lo, hi])?;
+        let r = self.mk(level, lo, hi)?;
+        self.post(ShadowOp::Node(level, lo, hi), r)
+    }
+
     /// The conjunction of the variables at `levels`, for [`Dd::exists`] and
     /// [`Dd::and_exists`].
     pub fn cube(&mut self, levels: &[u32]) -> Result<Edge, DdError> {
@@ -1813,6 +1824,7 @@ fn pop(vals: &mut Vec<Edge>) -> Result<Edge, DdError> {
 #[allow(dead_code)]
 pub(crate) enum ShadowOp {
     Var(u32),
+    Node(u32, Edge, Edge),
     Cube(Vec<u32>),
     And(Edge, Edge),
     Or(Edge, Edge),
