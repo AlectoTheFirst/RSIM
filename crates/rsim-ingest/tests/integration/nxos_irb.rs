@@ -1128,9 +1128,9 @@ fn underlay_evpn(in_underlay: bool, leaf2_context: bool) -> rsim_ingest::bgp_bui
             };
             let mut text = config(n, &o)
                 .replace(
-                    "interface loopback1\n",
+                    "\ninterface loopback1\n",
                     &format!(
-                        "{vrf_context}{in_vrf}{top}ip route 192.0.2.1{peer}/32 172.16.0.{peer_link}\ninterface loopback0\n  ip address 192.0.2.1{n}/32\ninterface Ethernet1/50\n  no switchport\n  vrf member UNDERLAY\n  ip address 172.16.1.{link}/31\n  no shutdown\ninterface loopback1\n  vrf member UNDERLAY\n",
+                        "\n{vrf_context}{in_vrf}{top}ip route 192.0.2.1{peer}/32 172.16.0.{peer_link}\ninterface loopback0\n  ip address 192.0.2.1{n}/32\ninterface Ethernet1/50\n  no switchport\n  vrf member UNDERLAY\n  ip address 172.16.1.{link}/31\n  no shutdown\ninterface loopback1\n  vrf member UNDERLAY\n",
                         vrf_context = if context { "vrf context UNDERLAY\n" } else { "" },
                     ),
                 )
@@ -1147,15 +1147,66 @@ fn underlay_evpn(in_underlay: bool, leaf2_context: bool) -> rsim_ingest::bgp_bui
                         "interface Ethernet1/3\n  no switchport\n  vrf member RED\n  ip address 192.0.2.65/26\n  no shutdown\ninterface Ethernet1/5\n",
                     );
             }
+            let d = format!("leaf{n}");
+            let mut rows = vec![
+                ("default", format!("192.0.2.1{n}/32"), "local", None, "loopback0"),
+                (
+                    "default",
+                    format!("192.0.2.1{peer}/32"),
+                    "static",
+                    Some(format!("172.16.0.{peer_link}")),
+                    "Ethernet1/49",
+                ),
+                ("default", "172.16.0.0/31".to_string(), "direct", None, "Ethernet1/49"),
+                ("default", format!("172.16.0.{link}/32"), "local", None, "Ethernet1/49"),
+                ("RED", "198.51.100.0/24".to_string(), "direct", None, "Vlan10"),
+                ("RED", "203.0.113.0/24".to_string(), "direct", None, "Vlan20"),
+            ];
+            if in_underlay && context {
+                rows.push((
+                    "UNDERLAY",
+                    format!("192.0.2.{peer}/32"),
+                    "static",
+                    Some(format!("172.16.1.{peer_link}")),
+                    "Ethernet1/50",
+                ));
+            } else {
+                rows.push((
+                    "default",
+                    format!("192.0.2.{peer}/32"),
+                    "static",
+                    Some(format!("172.16.0.{peer_link}")),
+                    "Ethernet1/49",
+                ));
+            }
+            if context {
+                rows.extend([
+                    ("UNDERLAY", format!("192.0.2.{n}/32"), "local", None, "loopback1"),
+                    ("UNDERLAY", "172.16.1.0/31".to_string(), "direct", None, "Ethernet1/50"),
+                    ("UNDERLAY", format!("172.16.1.{link}/32"), "local", None, "Ethernet1/50"),
+                ]);
+            }
+            if n == 1 {
+                rows.extend([
+                    ("RED", "192.0.2.64/26".to_string(), "direct", None, "Ethernet1/3"),
+                    ("RED", "192.0.2.65/32".to_string(), "local", None, "Ethernet1/3"),
+                ]);
+            }
             let mut collected = collected(n, &o);
-            collected.routes.clear();
+            collected.routes = rows
+                .iter()
+                .zip(0u64..)
+                .map(|((vrf, prefix, protocol, gw, iface), i)| {
+                    route(&d, i, vrf, prefix, protocol, gw.as_deref(), Some(*iface))
+                })
+                .collect();
             let mut sections = sections(n, &o);
-            if let Some((rows, _)) = sections.get_mut("interfaces") {
+            if let Some((bytes, _)) = sections.get_mut("interfaces") {
                 let added: String = ["loopback0", "Ethernet1/50", "Ethernet1/3"]
                     .iter()
                     .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up"}},"#))
                     .collect();
-                *rows = String::from_utf8(rows.clone())
+                *bytes = String::from_utf8(bytes.clone())
                     .unwrap()
                     .replace(r#""ROW_interface":["#, &format!(r#""ROW_interface":[{added}"#))
                     .into_bytes();
@@ -1256,16 +1307,23 @@ fn an_evpn_route_whose_tunnel_end_is_reachable_only_in_the_default_vrf_is_not_im
         .map(|r| r.overlay.clone())
         .unwrap_or_default();
     assert!(overlay.iter().all(|o| o.prefix != lan), "{overlay:#?}");
-    let unknown = b
-        .installed
-        .get(&("leaf2".to_string(), "RED".to_string()))
-        .is_some_and(|i| i.unknown.contains(&lan));
-    assert!(!unknown, "{:#?}\n{}", b.installed, red_states(&b));
+    let key = rsim_routing::bgp::RouteKey::unicast(lan);
+    let state = match b.result.as_deref() {
+        Some(Ok(r)) => r.routes.route("leaf2", "RED", &key).map(|s| match &*s {
+            rsim_routing::bgp::RouteState::Unknown(u) => u.to_string(),
+            rsim_routing::bgp::RouteState::Selected(_) => "selected".to_string(),
+        }),
+        _ => None,
+    };
     assert!(
-        b.gaps
-            .values()
-            .flatten()
-            .all(|g| !g.contains("EVPN next hops")),
+        state
+            .as_deref()
+            .is_some_and(|s| s.contains("192.0.2.1 at leaf2 UNDERLAY")),
+        "{state:?}\n{}",
+        red_states(&b)
+    );
+    assert!(
+        b.gaps.values().flatten().all(|g| !g.contains("UNDERLAY")),
         "{:#?}",
         b.gaps
     );
