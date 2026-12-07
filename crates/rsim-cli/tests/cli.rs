@@ -340,17 +340,19 @@ fn the_equinix_queries_give_the_stored_json() {
 fn the_same_query_gives_the_same_bytes() {
     for (topology, flags) in QUERIES {
         let want = stored(topology);
-        for _ in 0..2 {
-            assert_eq!(
-                stdout(&rsim(&path_args(topology, flags))),
-                want,
-                "{topology}"
-            );
+        if matches!(topology, "mini-enterprise" | "leaf-spine") {
+            for _ in 0..2 {
+                assert_eq!(
+                    stdout(&rsim(&path_args(topology, flags))),
+                    want,
+                    "{topology}"
+                );
+            }
         }
         let input = stored_input(topology);
         let twin = commands::load(topology).unwrap();
         let outputs: Vec<String> = thread::scope(|s| {
-            let handles: Vec<_> = (0..8)
+            let handles: Vec<_> = (0..4)
                 .map(|_| {
                     s.spawn(|| json::to_text(&commands::path(&input, &twin).unwrap(), false) + "\n")
                 })

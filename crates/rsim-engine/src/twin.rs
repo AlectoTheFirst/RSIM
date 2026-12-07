@@ -177,7 +177,7 @@ impl std::error::Error for BuildError {}
 /// The functions of a twin by their identifier.
 pub type Functions = BTreeMap<FunctionId, Arc<dyn NetFunction>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TwinBuilder {
     functions: Vec<Arc<dyn NetFunction>>,
     endpoints: Vec<Endpoint>,

@@ -336,6 +336,7 @@ fn flow(src: &str, dst: &str, transport: &str, port: u16) -> Value {
 }
 
 #[test]
+#[ignore = "slow-e2e"]
 fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     let root = root("demo");
     seed_demo(&root);

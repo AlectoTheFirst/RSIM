@@ -926,9 +926,16 @@ fn a_real_server_closes_a_connection_with_an_incomplete_request_head() {
         public_origins: Vec::new(),
         trusted_proxies: Vec::new(),
     }));
-    rt.spawn(rsim_api::server::serve(listener, s));
+    assert_eq!(
+        rsim_api::server::HEADER_READ_TIMEOUT,
+        std::time::Duration::from_secs(10)
+    );
+    let timeout = std::time::Duration::from_millis(100);
+    rt.spawn(rsim_api::server::serve_with_header_timeout(
+        listener, s, timeout,
+    ));
     let mut c = std::net::TcpStream::connect(addr).unwrap();
-    let wait = rsim_api::server::HEADER_READ_TIMEOUT + std::time::Duration::from_secs(10);
+    let wait = timeout + std::time::Duration::from_secs(5);
     c.set_read_timeout(Some(wait)).unwrap();
     c.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
     let mut out = Vec::new();

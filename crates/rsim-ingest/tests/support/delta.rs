@@ -33,8 +33,8 @@ pub fn assemble_scenario(
             assert_eq!(a.reused, Reused::default(), "the reuse of the full build");
             assert_eq!(b.reused.parsed, held_parse(&inputs, layers, &a));
             assert!(b.reused.summaries.is_subset(&b.reused.parsed));
-            same(a, b, &twin);
-            estate::assemble_scenario(inputs, sessions, hashes, layers)
+            same(&a, &b, &twin);
+            Ok(a)
         }
         (a, b) => panic!(
             "the full build gives {:?} and the build on a held base gives {:?}",
@@ -79,9 +79,10 @@ fn text(x: &impl Debug) -> String {
 }
 
 /// Panics if the estate `on` of a build on a held base is not the estate
-/// `full` of the full build. `base` is the twin of the base.
+/// `full` of the full build. `base` is the twin of the base. Returns the
+/// built twin of `on` when both builders succeed.
 #[allow(dead_code)]
-pub fn same(full: Estate, on: Estate, base: &Twin) {
+pub fn same(full: &Estate, on: &Estate, base: &Twin) -> Option<Twin> {
     macro_rules! field {
         ($($f:ident),*) => {
             $(assert_eq!(text(&full.$f), text(&on.$f), "the field {}", stringify!($f));)*
@@ -110,11 +111,11 @@ pub fn same(full: Estate, on: Estate, base: &Twin) {
         bgp_routing,
         control
     );
-    let (full, on) = match (full.builder.build(), on.builder.build()) {
+    let (full, on) = match (full.builder.clone().build(), on.builder.clone().build()) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(a), Err(b)) => {
             assert_eq!(text(&a), text(&b), "the build errors");
-            return;
+            return None;
         }
         (a, b) => panic!(
             "the twin of the full build: {:?}, on a held base: {:?}",
@@ -140,4 +141,5 @@ pub fn same(full: Estate, on: Estate, base: &Twin) {
         };
         assert!(!held.same(new.as_ref()), "{id} is not shared");
     }
+    Some(on)
 }
