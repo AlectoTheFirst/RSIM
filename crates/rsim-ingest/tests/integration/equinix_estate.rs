@@ -284,8 +284,8 @@ fn the_bound_ports_are_not_edge_ports_and_the_twin_is_the_same_from_2_runs() {
     assert_eq!(fabric[0].verdict, rsim_ingest::equinix::Verdict::Lowered);
 }
 
-/// sw-b with the routed port Ethernet1/49 and the address 192.0.2.2/24 on
-/// its sub-interface of VLAN 200.
+/// sw-b with the routed port Ethernet1/49, the address 192.0.2.2/24 on its
+/// sub-interface of VLAN 200 and the address 198.51.100.1/32 on loopback0.
 fn routed_sw_b() -> Input {
     let config = "hostname sw-b
 interface Ethernet1/49
@@ -295,6 +295,8 @@ interface Ethernet1/49.200
   encapsulation dot1q 200
   ip address 192.0.2.2/24
   no shutdown
+interface loopback0
+  ip address 198.51.100.1/32
 ";
     let link = |i: &str, n: u64| LinkRow {
         interface: i.into(),
@@ -305,7 +307,7 @@ interface Ethernet1/49.200
         vlan: None,
         span: row_span("sw-b", "links", "b4", n),
     };
-    let ifs: Vec<String> = ["Ethernet1/49", "Ethernet1/49.200"]
+    let ifs: Vec<String> = ["Ethernet1/49", "Ethernet1/49.200", "loopback0"]
         .iter()
         .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up"}}"#))
         .collect();
@@ -331,18 +333,32 @@ interface Ethernet1/49.200
         config: config.as_bytes().to_vec(),
         file: "sw-b/config".into(),
         collected: Collected {
-            routes: vec![RouteRow {
-                vrf: "default".into(),
-                prefix: "192.0.2.0/24".into(),
-                protocol: "direct".into(),
-                selected: true,
-                next_hop: None,
-                interface: Some("Ethernet1/49.200".into()),
-                kind: None,
-                span: row_span("sw-b", "routes", "b1", 0),
-                distance: None,
-                metric: None,
-            }],
+            routes: vec![
+                RouteRow {
+                    vrf: "default".into(),
+                    prefix: "192.0.2.0/24".into(),
+                    protocol: "direct".into(),
+                    selected: true,
+                    next_hop: None,
+                    interface: Some("Ethernet1/49.200".into()),
+                    kind: None,
+                    span: row_span("sw-b", "routes", "b1", 0),
+                    distance: None,
+                    metric: None,
+                },
+                RouteRow {
+                    vrf: "default".into(),
+                    prefix: "198.51.100.1/32".into(),
+                    protocol: "local".into(),
+                    selected: true,
+                    next_hop: None,
+                    interface: Some("loopback0".into()),
+                    kind: None,
+                    span: row_span("sw-b", "routes", "b1", 1),
+                    distance: None,
+                    metric: None,
+                },
+            ],
             links: vec![link("Ethernet1/49", 0), link("Ethernet1/49.200", 1)],
             ..Collected::default()
         },
@@ -352,12 +368,34 @@ interface Ethernet1/49.200
 
 #[test]
 fn a_fabric_port_with_a_tpid_that_the_device_port_does_not_read_is_unknown() {
-    let sw_a = |far: (&str, &str)| Input::Nxos {
-        name: "sw-a".into(),
-        config: switch("sw-a", 100, "192.0.2.1").into_bytes(),
-        file: "sw-a/config".into(),
-        collected: collected("sw-a", 100, ("192.0.2.10", H1), far),
-        sections: sections("sw-a", 100),
+    // The route of sw-a to 198.51.100.0/24 has the routed sub-interface of
+    // sw-b as its next hop.
+    let sw_a = || {
+        let mut col = collected(
+            "sw-a",
+            100,
+            ("192.0.2.10", H1),
+            ("192.0.2.2", "00:00:5e:00:53:02"),
+        );
+        col.routes.push(RouteRow {
+            vrf: "default".into(),
+            prefix: "198.51.100.0/24".into(),
+            protocol: "static".into(),
+            selected: true,
+            next_hop: Some("192.0.2.2".into()),
+            interface: Some("Vlan100".into()),
+            kind: None,
+            span: row_span("sw-a", "routes", "b1", 1),
+            distance: None,
+            metric: None,
+        });
+        Input::Nxos {
+            name: "sw-a".into(),
+            config: switch("sw-a", 100, "192.0.2.1").into_bytes(),
+            file: "sw-a/config".into(),
+            collected: col,
+            sections: sections("sw-a", 100),
+        }
     };
     let switched = |tpid: Option<&str>| {
         let mut v = inputs();
@@ -369,7 +407,7 @@ fn a_fabric_port_with_a_tpid_that_the_device_port_does_not_read_is_unknown() {
     };
     let routed = |tpid: Option<&str>| {
         vec![
-            sw_a(("192.0.2.2", "00:00:5e:00:53:02")),
+            sw_a(),
             routed_sw_b(),
             Input::Equinix {
                 name: ACCT.into(),
@@ -387,7 +425,7 @@ fn a_fabric_port_with_a_tpid_that_the_device_port_does_not_read_is_unknown() {
         (
             "routed port",
             &routed,
-            "192.0.2.2",
+            "198.51.100.1",
             "sw-b/handoff/Ethernet1/49",
         ),
     ] {
