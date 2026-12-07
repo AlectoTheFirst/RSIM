@@ -460,6 +460,12 @@ impl SetArena {
         self.lock().dd.local_nodes()
     }
 
+    /// The number of slots of the local nodes, live or free
+    /// (`rsim_dd::Dd::node_slots`).
+    pub fn node_slots(&self) -> usize {
+        self.lock().dd.node_slots()
+    }
+
     /// The number of local nodes that the arena holds with no new
     /// allocation.
     pub fn node_capacity(&self) -> usize {

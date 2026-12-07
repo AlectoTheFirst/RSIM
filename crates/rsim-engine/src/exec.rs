@@ -117,20 +117,20 @@ pub enum Sweep {
 }
 
 impl Sweep {
-    /// A threshold of live local nodes for `Grown`.
+    /// The threshold of live local nodes of the default `Grown`.
     pub const THRESHOLD: usize = 1 << 18;
 }
 
 impl Default for Sweep {
     /// `EachStep` with the feature `sweep-check` (no reuse) or
-    /// `sweep-each-step` (reuse), else `Off`.
+    /// `sweep-each-step` (reuse), else `Grown` with [`Sweep::THRESHOLD`].
     fn default() -> Self {
         if cfg!(feature = "sweep-check") {
             Sweep::EachStep { reuse: false }
         } else if cfg!(feature = "sweep-each-step") {
             Sweep::EachStep { reuse: true }
         } else {
-            Sweep::Off
+            Sweep::Grown(Sweep::THRESHOLD)
         }
     }
 }

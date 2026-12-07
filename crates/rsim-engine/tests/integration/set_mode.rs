@@ -611,3 +611,44 @@ fn a_large_query_does_not_change_the_start_capacity_of_a_later_arena() {
     assert!(most > Some(4096), "{most:?}");
     assert_eq!(capacity(), before);
 }
+
+#[test]
+fn a_run_past_the_sweep_threshold_frees_nodes_and_gives_the_answer_with_no_sweep() {
+    let twin = wide_flood(16).build().unwrap();
+    let spec = rsim_core::SetSpec {
+        src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+        dst_ip: Some(vec!["192.0.2.0/27".parse().unwrap()]),
+        protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+        ..rsim_core::SetSpec::default()
+    };
+    let run = |opts: ExecOptions| {
+        let q = Query::set(PacketSet::from_spec(&twin.arena(None), &spec)).without_reply();
+        Executor::with_options(&twin, opts).run(&q).unwrap()
+    };
+    // The features `sweep-check` and `sweep-each-step` set another default.
+    let sweep = if cfg!(any(feature = "sweep-check", feature = "sweep-each-step")) {
+        Sweep::Grown(Sweep::THRESHOLD)
+    } else {
+        ExecOptions::default().sweep
+    };
+    let swept = run(ExecOptions {
+        sweep,
+        ..ExecOptions::default()
+    });
+    let [r] = swept.runs.as_slice() else {
+        panic!("{} runs", swept.runs.len())
+    };
+    let arena = r.input.arena();
+    assert!(
+        arena.local_nodes() > Sweep::THRESHOLD,
+        "{}",
+        arena.local_nodes()
+    );
+    assert!(arena.freed_nodes() > 0);
+    let off = run(ExecOptions {
+        sweep: Sweep::Off,
+        ..ExecOptions::default()
+    });
+    assert_eq!(off.runs[0].input.arena().freed_nodes(), 0);
+    assert_eq!(render(&swept), render(&off));
+}
