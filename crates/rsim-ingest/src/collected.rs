@@ -954,9 +954,6 @@ mod tests {
         ));
     }
 
-    /// The size of a route row on main was 176 bytes: 2 `Option<u64>` of 16
-    /// bytes, 4 `Arc<str>` texts of 16 bytes, 2 typed cells of 24 bytes, a
-    /// span of 24 bytes and a bool, with the padding.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_route_row_takes_128_bytes() {
