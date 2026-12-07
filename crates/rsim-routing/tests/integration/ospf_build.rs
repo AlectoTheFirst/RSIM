@@ -632,7 +632,7 @@ fn the_subnet_of_a_loopback_under_a_redistribution_of_connected_routes_follows_t
 
 #[test]
 fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_is_a_gap() {
-    let make = |configured: Option<u32>| {
+    let make = |configured: Option<u32>, collected: u32| {
         let mut l = lo(BACKBONE, "2001:db8:ffff::1/128");
         l.cost = configured;
         let mut r1 = router(
@@ -645,6 +645,11 @@ fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_
         );
         r1.link_local
             .insert("eth0".to_string(), "fe80::1".parse().unwrap());
+        r1.collected
+            .entry(("default".to_string(), Version::V3, "1".to_string()))
+            .or_default()
+            .costs
+            .insert("lo0".to_string(), collected);
         let mut r2 = router(
             Platform::FrrTraditional,
             vec![process(
@@ -660,21 +665,23 @@ fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_
     let lo_prefix = pfx("2001:db8:ffff::1/128");
     let profile = OspfProfile::of(Platform::FrrTraditional);
     for configured in [None, Some(0)] {
-        let built = make(configured);
+        let built = make(configured, 0);
         let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
         let r = c.route(lo_prefix).expect("the route of the loopback");
         assert_eq!((r.metric, r.unknown.clone()), (10, None), "{configured:?}");
     }
-    let built = make(Some(5));
-    let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
-    assert!(
-        c.route(lo_prefix).map_or_else(
-            || c.absent_gap(lo_prefix).is_some(),
-            |r| r.unknown.is_some()
-        ),
-        "{:#?}",
-        c.routes
-    );
+    for (configured, collected) in [(Some(5), 0), (None, 5)] {
+        let built = make(configured, collected);
+        let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
+        assert!(
+            c.route(lo_prefix).map_or_else(
+                || c.absent_gap(lo_prefix).is_some(),
+                |r| r.unknown.is_some()
+            ),
+            "{configured:?} {collected}: {:#?}",
+            c.routes
+        );
+    }
 }
 
 #[test]
@@ -2475,6 +2482,15 @@ fn a_route_behind_a_router_with_an_interface_of_no_known_cost_is_unknown() {
 /// loopback on each router. `edit` changes an interface by device before
 /// the build.
 fn v3_delta_twin(edit: impl Fn(&str, &mut OspfInterface)) -> Built {
+    v3_delta_twin_with(edit, |_, _| {})
+}
+
+/// The routers of `v3_delta_twin` with `process` applied to the process of
+/// each device after `edit`.
+fn v3_delta_twin_with(
+    edit: impl Fn(&str, &mut OspfInterface),
+    process: impl Fn(&str, &mut Process),
+) -> Built {
     let routers: Vec<(&str, &str, Vec<OspfInterface>)> = vec![
         (
             "r1",
@@ -2538,7 +2554,9 @@ fn v3_delta_twin(edit: impl Fn(&str, &mut OspfInterface)) -> Built {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            (device, v3_router(rid, interfaces, &pairs))
+            let mut r = v3_router(rid, interfaces, &pairs);
+            process(device, &mut r.config.processes[0]);
+            (device, r)
         })
         .collect();
     twin(inputs)
@@ -2690,13 +2708,13 @@ fn sound(delta: &Calculation, full: &Calculation) -> Result<(), String> {
 }
 
 #[test]
-fn an_ospfv3_change_of_a_secondary_prefix_or_a_move_is_the_build_or_a_gap() {
+fn an_ospfv3_change_of_a_prefix_an_area_or_an_adjacency_is_the_build_or_a_gap() {
     let secondary = |d: &str, f: &mut OspfInterface| {
         if d == "r3" && f.name == "eth1" {
             f.secondaries.push(("2001:db8:3a::3".parse().unwrap(), 64));
         }
     };
-    let cases: Vec<(&str, Built, Built, V3Change)> = vec![
+    let mut cases: Vec<(&str, Built, Built, V3Change)> = vec![
         (
             "transit cost with a secondary prefix",
             v3_delta_twin(secondary),
@@ -2730,6 +2748,67 @@ fn an_ospfv3_change_of_a_secondary_prefix_or_a_move_is_the_build_or_a_gap() {
             Box::new(|d| d.with_v3_interface_in_area(ip("203.0.113.3"), 2, None, BACKBONE)),
         ),
     ];
+    let area1 = |kind: AreaType| {
+        move |d: &str, p: &mut Process| {
+            if d == "r1" {
+                p.areas.insert(
+                    AREA1,
+                    Area {
+                        kind,
+                        no_summary: false,
+                        default_cost: None,
+                        span: SourceSpan::line("area", 1),
+                    },
+                );
+            }
+        }
+    };
+    let r1_lo_in_area1 = |d: &str, f: &mut OspfInterface| {
+        if d == "r1" && f.name == "lo0" {
+            f.area = AREA1;
+        }
+    };
+    let r1_lo = [pfx("2001:db8:ffff::1/128")];
+    for (name, kind) in [
+        ("loopback into a normal area", AreaType::Normal),
+        ("loopback into a stub area", AreaType::Stub),
+        ("loopback into an NSSA", AreaType::Nssa),
+    ] {
+        cases.push((
+            name,
+            v3_delta_twin_with(|_, _| {}, area1(kind)),
+            v3_delta_twin_with(r1_lo_in_area1, area1(kind)),
+            Box::new(move |d: &Database| {
+                d.with_v3_interface_in_area(ip("203.0.113.1"), 3, Some(&r1_lo), AREA1)
+            }),
+        ));
+    }
+    let shared = |d: &str, f: &mut OspfInterface| {
+        if d == "r2" && f.name == "eth1" {
+            f.secondaries.push(("2001:db8:12::9".parse().unwrap(), 64));
+        }
+    };
+    cases.push((
+        "cost of an interface whose prefix is on a second interface",
+        v3_delta_twin(shared),
+        v3_delta_twin(|d, f| {
+            shared(d, f);
+            if d == "r2" && f.name == "eth0" {
+                f.cost = Some(50);
+            }
+        }),
+        Box::new(|d: &Database| d.with_v3_interface_cost(ip("203.0.113.2"), 1, None, 50)),
+    ));
+    cases.push((
+        "point-to-point adjacency down",
+        v3_delta_twin(|_, _| {}),
+        v3_delta_twin(|d, f| {
+            if (d == "r2" && f.name == "eth1") || (d == "r3" && f.name == "eth0") {
+                f.passive = true;
+            }
+        }),
+        Box::new(|d: &Database| d.without_adjacency(ip("203.0.113.2"), ip("203.0.113.3"))),
+    ));
     let profile = OspfProfile::of(Platform::Iosxe);
     for (name, base, edited, change) in &cases {
         let mut checked = 0;
