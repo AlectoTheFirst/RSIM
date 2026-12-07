@@ -117,7 +117,7 @@ fn check_iosxe(device: &str, config: &[u8], sections: &Sections) -> usize {
 fn check_nxos(device: &str, config: &[u8], col: &Collected, sections: &Sections) -> usize {
     let doc = nxos::read_text(config);
     let tables = RouteTables::new(
-        col.routes.iter().map(|r| r.vrf.clone()),
+        col.routes.iter().map(|r| r.vrf.to_string()),
         nxos::dynamic_vrfs(&doc),
     );
     let cfg = nxos::read(&doc, &nxos::table(&tables));
@@ -216,11 +216,11 @@ fn the_igp_tables_of_nx_os_are_the_igp_tables_of_the_lowering() {
         .enumerate()
         .map(|(i, (prefix, protocol, hop, iface))| RouteRow {
             vrf: "default".into(),
-            prefix: (*prefix).to_string(),
-            protocol: (*protocol).to_string(),
+            prefix: (*prefix).into(),
+            protocol: (*protocol).into(),
             selected: true,
-            next_hop: hop.map(str::to_string),
-            interface: iface.map(str::to_string),
+            next_hop: hop.map(Into::into),
+            interface: iface.map(Into::into),
             kind: None,
             span: row_span("n1", "routes", "b1", i as u64),
             distance: None,
