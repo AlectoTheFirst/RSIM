@@ -4091,13 +4091,18 @@ fn assemble_pass(
         }
     }
 
+    // The raw sections of the sites, enterprises, accounts and clusters are
+    // not read after this point.
+    drop((sites, enterprises, accounts, clusters));
+
     // The routers, with the layer 2 links and the addresses of the devices
     // of the twin.
     let profile = vyos::profile();
     let twin_addresses = device_addresses(&summaries);
-    for (device, r) in &routers {
+    for (device, r) in routers {
+        let device = &device;
         let links = l2.get(device).cloned().unwrap_or_default();
-        let mut col = r.col.clone();
+        let mut col = r.col;
         // A client row replaces an ARP entry with no MAC or a failed
         // state, and does not replace a usable ARP entry.
         for row in extra.remove(device).unwrap_or_default() {
@@ -4151,7 +4156,8 @@ fn assemble_pass(
     }
 
     // The NX-OS switches, with their links and endpoints.
-    for (device, (cfg, col, file, sections)) in &switches {
+    for (device, (cfg, col, file, sections)) in switches {
+        let (device, cfg, col, file, sections) = (&device, &cfg, &col, &file, &sections);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
@@ -4187,7 +4193,8 @@ fn assemble_pass(
     }
 
     // The IOS-XR routers, with their links.
-    for (device, (cfg, file, sections)) in &xr {
+    for (device, (cfg, file, sections)) in xr {
+        let (device, cfg, file, sections) = (&device, &cfg, &file, &sections);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
@@ -4217,7 +4224,8 @@ fn assemble_pass(
     }
 
     // The IOS-XE routers and switches, with their links and endpoints.
-    for (device, (cfg, file, sections)) in &xe {
+    for (device, (cfg, file, sections)) in xe {
+        let (device, cfg, file, sections) = (&device, &cfg, &file, &sections);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
