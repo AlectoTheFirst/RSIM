@@ -1073,7 +1073,7 @@ mod tests {
     fn a_vcmp_tunnel_to_an_address_of_no_device_of_the_twin_ends_at_a_peer_node() {
         let t = sdwan(rsim_topologies::SdwanOpts::default());
         let a = web(&t);
-        let branches = a.branches();
+        let branches: Vec<_> = a.branches().collect();
         let step = branches
             .iter()
             .flat_map(|b| b.steps.iter().copied())

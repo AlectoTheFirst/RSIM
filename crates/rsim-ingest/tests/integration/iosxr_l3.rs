@@ -69,7 +69,6 @@ fn run(t: &Twin, ingress: &str, src: &str, dst: &str, port: u16) -> Answer {
 /// The verdict of each branch, and the functions and reasons of its steps.
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -104,8 +103,7 @@ fn rib_line(text: &str) -> u32 {
 /// The provenance of the step of a function, as `file:first-last`.
 fn spans_of(a: &Answer, function: &str) -> Vec<String> {
     a.branches()
-        .iter()
-        .flat_map(|b| b.steps.iter())
+        .flat_map(|b| b.steps.into_iter())
         .filter(|s| s.function.to_string() == function)
         .flat_map(|s| s.provenance.iter())
         .map(|s| format!("{}:{}-{}", s.file, s.first_line, s.last_line))
@@ -237,8 +235,7 @@ fn equal_cost_paths_are_a_forwarding_choice() {
     assert!(has(&v[1].1, "via 203.0.113.254 on GigabitEthernet0/0/0/3"));
     let counts: Vec<u32> = a
         .branches()
-        .iter()
-        .flat_map(|b| b.steps.iter())
+        .flat_map(|b| b.steps.into_iter())
         .filter_map(|s| s.alternative.as_ref().map(|x| x.count))
         .collect();
     assert_eq!(counts, [2, 2]);

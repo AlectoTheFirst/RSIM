@@ -216,10 +216,9 @@ fn run(t: &Twin, src: &str, dst: &str) -> Answer {
 
 fn steps(a: &Answer) -> Vec<String> {
     a.branches()
-        .iter()
         .flat_map(|b| {
             b.steps
-                .iter()
+                .into_iter()
                 .map(|s| format!("{} {}", s.function, s.reason.detail))
         })
         .collect()
@@ -245,10 +244,7 @@ fn a_path_crosses_the_circuit_with_the_tag_of_each_site_in_both_directions() {
             "{s:#?}"
         );
         assert_eq!(
-            a.branches()
-                .iter()
-                .map(|b| b.verdict.kind())
-                .collect::<Vec<_>>(),
+            a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>(),
             [VerdictKind::Deliver]
         );
     }
@@ -551,10 +547,7 @@ fn a_path_through_a_network_edge_device_with_no_binding_crosses_the_circuit_and_
     let a = run(&t, "192.0.2.10", "198.51.100.5");
     let s = steps(&a);
     assert_eq!(
-        a.branches()
-            .iter()
-            .map(|b| b.verdict.kind())
-            .collect::<Vec<_>>(),
+        a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>(),
         [VerdictKind::Unknown],
         "{s:#?}"
     );
@@ -680,7 +673,7 @@ fn a_link_down_and_device_down_on_equinix_fabric_drop_circuit_traffic() {
             "{text}: {:?}",
             b.verdict()
         );
-        let branches = b.branches();
+        let branches: Vec<_> = b.branches().collect();
         let last = branches[0].steps.last().expect("a step");
         assert_eq!(last.function.as_str(), format!("{ACCT}/port/p1/down"));
         let want = format!("layer 1: {text}");

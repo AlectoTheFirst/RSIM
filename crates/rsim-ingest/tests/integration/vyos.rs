@@ -401,7 +401,7 @@ mod twin {
 
     /// The functions of the first branch and its verdict.
     fn first(a: &Answer) -> (Vec<String>, Verdict) {
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         let path = b.steps.iter().map(|s| s.function.to_string()).collect();
         (path, b.verdict.clone())
     }
@@ -433,7 +433,7 @@ mod twin {
         assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
         assert_eq!(path.last().map(String::as_str), Some("r1/out/pppoe0"));
         assert_eq!(v, exit("pppoe0"));
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         let step = |f: &str, n: usize| {
             b.steps
                 .iter()
@@ -513,7 +513,7 @@ mod twin {
         assert!(at("r1/session-lookup") < at("r1/pbr"));
         assert!(at("r1/pbr") < at("r1/dnat/route-table-100"));
         assert!(at("r1/dnat/route-table-100") < at("r1/route-table-100"));
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         let dnat = b
             .steps
             .iter()
@@ -708,7 +708,7 @@ mod twin {
         );
         assert!(path.contains(&"r1/qos/pppoe0".to_string()), "{path:?}");
         assert!(path.ends_with(&["r1/out/pppoe0".to_string()]), "{path:?}");
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         let snat = b
             .steps
             .iter()
@@ -765,7 +765,7 @@ mod twin {
         });
         let (t, _) = build_with(CONFIG, &col);
         let a = run(&t, "eth0", tcp("192.0.2.200", "198.18.0.1", 443));
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         assert_eq!(*b.verdict, exit("eth1"), "{:?}", b.steps.last());
         assert_eq!(
             b.steps.last().unwrap().reason.detail,
@@ -1037,7 +1037,7 @@ mod twin {
     }
 
     fn policy_step(a: &Answer) -> (String, ReasonCode) {
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         let s = b
             .steps
             .iter()
@@ -1150,7 +1150,7 @@ mod twin {
     /// The reason of the step of `f` on the first branch, and true if the
     /// step is unknown.
     fn step(a: &Answer, f: &str) -> (String, ReasonCode, bool) {
-        let b = &a.branches()[0];
+        let b = &a.branches().next().unwrap();
         let s = b
             .steps
             .iter()
@@ -1625,8 +1625,7 @@ mod twin {
         let a = run(&t, "eth0", tcp("192.0.2.200", "127.0.0.5", 443));
         let steps: Vec<String> = a
             .branches()
-            .iter()
-            .flat_map(|b| b.steps.iter().map(|s| format!("{:?}", s.reason)))
+            .flat_map(|b| b.steps.into_iter().map(|s| format!("{:?}", s.reason)))
             .collect();
         assert!(
             !steps.iter().any(|s| s.contains("127.0.0.0/8")),

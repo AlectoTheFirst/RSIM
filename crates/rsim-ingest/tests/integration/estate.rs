@@ -175,7 +175,7 @@ fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router
             "h1-005351"
         ))))
     );
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
     for want in [
         "ap1/host/wlan/guest",
@@ -216,7 +216,7 @@ fn a_lan_host_reaches_the_internet_through_the_switch_and_leaves_the_twin_on_ppp
             interface: "pppoe0".into(),
         }))
     );
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
     for want in [
         "sw1/port/2/in",
@@ -352,7 +352,7 @@ fn the_reply_starts_at_the_attachment_point_of_the_destination() {
 fn each_link_step_shows_the_speed_duplex_and_media_of_both_ends() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let detail = |name: &str| {
         b.steps
             .iter()
@@ -395,7 +395,7 @@ fn a_client_that_is_a_next_hop_is_not_an_endpoint() {
     // A packet to h1 reaches the port of h1 and is not delivered there,
     // because it can go on beyond h1.
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
     assert!(f.contains(&"sw1/port/2/out"), "{f:?}");
     assert!(
@@ -494,7 +494,7 @@ fn a_wired_client_of_another_network_than_its_port_is_not_placed() {
         let a = run(&t, ip, "192.0.2.70", 443);
         let r = unknown_reason(&a);
         assert!(r.detail.contains("client h1 not placed"), "{r:?}");
-        let first = a.branches()[0].steps[0].function.to_string();
+        let first = a.branches().next().unwrap().steps[0].function.to_string();
         assert_eq!(first, "sw1/unplaced/h1-005351");
     }
 }
@@ -606,7 +606,7 @@ fn reply_with(
     );
     match &a.replies[0].result {
         rsim_engine::ReplyResult::Ran(r) => {
-            let b = &r.branches()[0];
+            let b = &r.branches().next().unwrap();
             let path = b.steps.iter().map(|s| s.function.to_string()).collect();
             (path, b.verdict.clone())
         }
@@ -1029,7 +1029,7 @@ fn the_rib_guard_compares_the_connected_routes_and_leaves_the_kernel_route_out()
     assert_eq!(category("203.0.113.128/25").0, Category::OnlyComputed);
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     let step = branches[0]
         .steps
         .iter()
@@ -1163,7 +1163,7 @@ fn a_pve_cluster_gives_its_node_device_and_each_other_device_keeps_its_functions
 /// The functions, reasons and provenance of the steps of r1 in the one
 /// branch.
 fn router_steps(a: &Answer) -> Vec<String> {
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     assert_eq!(branches.len(), 1);
     branches[0]
         .steps
@@ -1461,7 +1461,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     let t = build(&["link-down sw1:port/2"]);
     let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
     assert!(is_drop(&a), "{:?}", a.verdict());
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     let last = branches[0].steps.last().expect("a step");
     assert_eq!(last.function.as_str(), "sw1/port/2/down");
     assert!(
@@ -1532,8 +1532,8 @@ fn twin_edited(f: impl FnOnce(&mut serde_json::Value)) -> Twin {
 }
 
 fn kind_and_steps(a: &Answer) -> (rsim_core::VerdictKind, Vec<String>) {
-    assert_eq!(a.branches().len(), 1);
-    let b = &a.branches()[0];
+    assert_eq!(a.branches().count(), 1);
+    let b = &a.branches().next().unwrap();
     (
         b.verdict.kind(),
         b.steps

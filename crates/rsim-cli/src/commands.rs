@@ -694,16 +694,15 @@ fn step_of(
         Some(n) => forward.reply_of(n).ok_or_else(|| {
             no_such(format!(
                 "forward branch {n} has no reply that ran; the answer has {} forward branches",
-                forward.branches().len()
+                forward.branch_count()
             ))
         })?,
     };
-    let branches = answer.branches();
-    let branch = branches.get(at.branch).ok_or_else(|| {
+    let branch = answer.branches().nth(at.branch).ok_or_else(|| {
         no_such(format!(
             "branch {} is not in the answer; the answer has {} branches",
             at.branch,
-            branches.len()
+            answer.branch_count()
         ))
     })?;
     let step = branch.steps.get(at.step).ok_or_else(|| {

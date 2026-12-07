@@ -63,7 +63,7 @@ fn an_explicit_ingress_is_always_accepted() {
             ..
         }
     ));
-    assert!(!a.branches()[0].steps.is_empty());
+    assert!(!a.branches().next().unwrap().steps.is_empty());
 }
 
 #[test]

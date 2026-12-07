@@ -413,7 +413,6 @@ fn run(t: &Twin) -> Answer {
 
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -709,7 +708,9 @@ fn from_added_leaf2(e: Estate) -> Vec<(VerdictKind, Vec<String>)> {
 /// The assumption of the step of the function `function` of the first
 /// branch.
 fn assumption_of(a: &Answer, function: &str) -> Option<String> {
-    a.branches()[0]
+    a.branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .find(|s| s.function.as_str() == function)
@@ -741,7 +742,10 @@ fn an_added_tunnel_end_with_a_new_link_takes_the_evpn_routes_and_forwards_over_v
         Some("peer 192.0.2.1 advertises router MAC 00:00:5e:00:53:71"),
         "{branches:#?}"
     );
-    let encap = a.branches()[0]
+    let encap = a
+        .branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .find(|s| s.function.as_str() == "leaf2/vxlan/encap-l3")

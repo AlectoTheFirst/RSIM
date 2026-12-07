@@ -346,6 +346,9 @@ fn answer(s: &mut String, a: &AnswerJson, ind: &str) {
     for b in &a.branches {
         branch(s, b, ind);
     }
+    if let Some(c) = &a.branches_cut {
+        let _ = writeln!(s, "{ind}branches listed {} of {}", c.listed, c.total);
+    }
 }
 
 fn branch(s: &mut String, b: &BranchJson, ind: &str) {
@@ -492,5 +495,26 @@ fn header(h: &HeaderJson, o: &HeaderJson) -> String {
     match &h.inner {
         Some(i) => format!("{line} [inner {}]", header(i, o)),
         None => line,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::FromEngine;
+
+    #[test]
+    fn a_cut_branch_list_prints_the_listed_and_the_total_count() {
+        let twin = rsim_topologies::fan_stages(12, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let q = rsim_engine::Query::path(&twin, &h).with_ingress("r1", "eth0");
+        let a = rsim_engine::Executor::new(&twin).run(&q).unwrap();
+        let mut s = String::new();
+        answer(&mut s, &AnswerJson::new(&a), "");
+        assert!(
+            s.ends_with("branches listed 1024 of 4096\n"),
+            "{}",
+            &s[s.len() - 200..]
+        );
     }
 }

@@ -23,7 +23,9 @@ fn tcp_to(src: &str, dst: &str) -> Header {
 }
 
 fn functions(a: &Answer, i: usize) -> Vec<String> {
-    a.branches()[i]
+    a.branches()
+        .nth(i)
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.function.to_string())
@@ -57,7 +59,7 @@ fn a_wired_host_reaches_a_host_of_another_vlan_through_the_router() {
             "sw1/port/4/out",
         ]
     );
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let tag = |f: &str| {
         let s = b
             .steps
@@ -86,7 +88,7 @@ fn a_wireless_host_reaches_a_wired_host_of_its_vlan_without_the_router() {
         ["ap1/host/wlan/office", "ap1/wlan/office/in", "ap1/mac"]
     );
     assert!(!f.iter().any(|x| x.starts_with("r1/")), "{f:?}");
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let trunk = b
         .steps
         .iter()
@@ -121,7 +123,6 @@ fn an_unknown_mac_floods_to_the_other_forwarding_ports_only() {
     let a = run(&t, tcp_to("192.0.2.10", "192.0.2.13"));
     let copies: Vec<String> = a
         .branches()
-        .iter()
         .filter_map(|b| b.steps.iter().find_map(|s| s.flood_copy.as_ref()))
         .map(|c| c.port.to_string())
         .collect();
@@ -132,7 +133,6 @@ fn an_unknown_mac_floods_to_the_other_forwarding_ports_only() {
     assert_eq!(a.verdict(), Some(&deliver("h3")));
     let to_router = a
         .branches()
-        .into_iter()
         .find(|b| b.steps.iter().any(|s| s.function.as_str() == "r1/handoff"))
         .unwrap();
     match to_router.verdict {
@@ -160,11 +160,7 @@ fn reply_assumptions(a: &Answer) -> Vec<Option<String>> {
             rsim_engine::ReplyResult::Ran(x) => Some(x),
             rsim_engine::ReplyResult::NotRun(_) => None,
         })
-        .flat_map(|x| {
-            x.branches()
-                .into_iter()
-                .map(|b| b.steps[0].assumption.clone())
-        })
+        .flat_map(|x| x.branches().map(|b| b.steps[0].assumption.clone()))
         .collect()
 }
 

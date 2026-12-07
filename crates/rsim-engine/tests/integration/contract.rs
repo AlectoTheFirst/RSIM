@@ -829,7 +829,7 @@ fn executor_max_steps_zero_returns_step_budget() {
         ans.verdict(),
         Some(Verdict::Unknown(r)) if r.code == ReasonCode::StepBudget
     ));
-    assert!(ans.branches()[0].steps.is_empty());
+    assert!(ans.branches().next().unwrap().steps.is_empty());
 }
 
 #[test]
@@ -1791,7 +1791,7 @@ fn a_routing_loop_that_rewrites_unstated_macs_is_one_branch() {
     let q =
         Query::path(&twin, &tcp("192.0.2.10", 40000, "203.0.113.1", 80)).with_ingress("r1", "eth1");
     let a = Executor::new(&twin).run(&q).unwrap();
-    assert_eq!(a.branches().len(), 1);
+    assert_eq!(a.branches().count(), 1);
     assert!(matches!(
         a.verdict(),
         Some(Verdict::Drop(r)) if r.code == ReasonCode::Loop

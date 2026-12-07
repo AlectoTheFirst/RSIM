@@ -287,7 +287,9 @@ fn run(t: &Twin, src: &str, dst: &str, reply: bool) -> Answer {
 }
 
 fn path(a: &Answer, i: usize) -> Vec<String> {
-    a.branches()[i]
+    a.branches()
+        .nth(i)
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.function.to_string())
@@ -296,7 +298,6 @@ fn path(a: &Answer, i: usize) -> Vec<String> {
 
 fn delivered(a: &Answer) -> BTreeSet<String> {
     a.branches()
-        .iter()
         .filter_map(|b| match b.verdict {
             Verdict::Deliver(Destination::Endpoint(e)) => Some(e.to_string()),
             _ => None,
@@ -305,7 +306,7 @@ fn delivered(a: &Answer) -> BTreeSet<String> {
 }
 
 fn last(a: &Answer) -> (String, VerdictKind, String) {
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let s = b.steps.last().unwrap();
     (
         s.function.to_string(),
@@ -356,7 +357,7 @@ fn a_host_behind_the_switch_reaches_a_guest_and_the_reply_comes_back() {
         assert!(p.iter().any(|f| f == want), "{want} not in {p:?}");
     }
     let reply = a.reply_of(0).expect("a reply");
-    let r = reply.branches();
+    let r: Vec<_> = reply.branches().collect();
     assert_eq!(
         r[0].steps.first().map(|s| s.function.to_string()),
         Some(format!("{N}/host/tap202i0"))
@@ -414,10 +415,7 @@ fn a_bgp_host_route_through_2_guests_delivers_at_both() {
         delivered(&a),
         BTreeSet::from(["vm-a-201-net0".to_string(), "vm-b-202-net0".to_string()]),
         "{:?}",
-        a.branches()
-            .iter()
-            .map(|b| b.verdict.clone())
-            .collect::<Vec<_>>()
+        a.branches().map(|b| b.verdict.clone()).collect::<Vec<_>>()
     );
 }
 
@@ -549,7 +547,7 @@ fn a_link_down_and_device_down_on_a_pve_node_affect_guest_reachability() {
     let a = run(&t, "192.0.2.31", "192.0.2.30", false);
     assert_eq!(last(&a).0, format!("{N}/tap202i0/check"));
     assert_eq!(last(&a).1, VerdictKind::Drop);
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     let step = branches[0].steps.last().expect("a step");
     let want = format!("layer 1: link-down {N}:tap202i0");
     assert!(
