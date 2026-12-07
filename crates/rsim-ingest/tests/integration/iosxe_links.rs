@@ -1046,6 +1046,35 @@ fn a_frame_from_the_router_reaches_the_svi_of_the_switch_over_the_trunk() {
 }
 
 #[test]
+fn a_frame_with_the_tag_of_the_native_vlan_of_a_trunk_is_unknown() {
+    let trunk = " description uplink to dist1\n switchport trunk allowed vlan 10,20,99\n";
+    let text = String::from_utf8(acc1_clean()).unwrap();
+    assert!(text.contains(trunk));
+    let native = text.replacen(
+        trunk,
+        &format!("{trunk} switchport trunk native vlan 99\n"),
+        1,
+    );
+    let t = twin_of(campus_with(native.as_bytes()));
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "192.0.2.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "tagged frame of the native VLAN, device behaviour not known"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "acc1/mac"), "{steps:#?}");
+}
+
+#[test]
 fn a_host_on_an_access_port_reaches_the_router_through_the_svi() {
     let t = with_host(campus());
     let (verdict, steps) = only(&query(
