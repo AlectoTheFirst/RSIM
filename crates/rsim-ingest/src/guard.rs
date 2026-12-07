@@ -510,4 +510,47 @@ mod tests {
         assert_eq!(rows[0].category, rsim_guard::Category::Differ);
         assert_eq!(rows[0].fields, ["distance"]);
     }
+
+    #[test]
+    fn an_unresolved_static_candidate_of_the_installed_distance_does_not_change_the_metric() {
+        let hop = RouteNextHop {
+            interface: InterfaceId::new("eth0"),
+            gateway: Some("198.51.100.1".parse().unwrap()),
+            next: FunctionId::new("r1/next"),
+        };
+        let span = vec![SourceSpan::new("r1/routes", 1, 1)];
+        let cands = vec![
+            Candidate::new(
+                p("192.0.2.0/24"),
+                1,
+                Route::new(RouteKind::Static, vec![hop], span.clone()),
+            )
+            .with_metric(0),
+            Candidate::via(
+                p("192.0.2.0/24"),
+                1,
+                RouteKind::Static,
+                vec!["203.0.113.1".parse().unwrap()],
+                span,
+            )
+            .with_metric(5),
+        ];
+        let computed = install(cands.clone(), false);
+        let sides = sides(&cands, &computed, [(p("192.0.2.0/24"), Some(1), Some(0))]);
+        let routes = BTreeMap::from([(
+            p("192.0.2.0/24"),
+            CollectedRoute {
+                protocol: "static".into(),
+                class: Class::Compared,
+            },
+        )]);
+        let rows = rsim_guard::compare_with("default", &computed, &computed, &routes, &sides);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].category,
+            rsim_guard::Category::Match,
+            "{:?}",
+            rows[0]
+        );
+    }
 }

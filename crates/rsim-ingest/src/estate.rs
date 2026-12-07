@@ -6840,6 +6840,23 @@ mod layer_tests {
             ]
         );
     }
+
+    #[test]
+    fn a_collected_database_of_another_process_is_not_compared_with_2_built_databases_of_its_vrf() {
+        use rsim_guard::ospf::Category;
+        let collected = crate::ospf::DeviceOspf::built(vec![ospf_database("default", "7")]);
+        let built = [ospf_database("default", "1"), ospf_database("default", "2")];
+        let rows = ospf_guard(&built, &collected);
+        let got: Vec<Category> = rows.iter().map(|r| r.category).collect();
+        assert_eq!(
+            got,
+            [
+                Category::OnlyBuilt,
+                Category::OnlyBuilt,
+                Category::OnlyCollected
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
