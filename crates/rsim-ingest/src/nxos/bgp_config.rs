@@ -772,6 +772,33 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
         .collect()
 }
 
+/// The VRF of the source interface of the NVE interface, with the spans of
+/// the 2 interfaces, or `None` for the default VRF.
+fn underlay(doc: &Document, file: SourceFile<'_>) -> Option<(String, Vec<SourceSpan>)> {
+    let top = doc.root.children();
+    let nve = top.iter().find(|s| {
+        matches!(words(s).as_slice(), ["interface", n] if n.to_ascii_lowercase().starts_with("nve"))
+    })?;
+    let src = nve
+        .children()
+        .iter()
+        .find_map(|c| match words(c).as_slice() {
+            ["source-interface", i] => Some((*i).to_string()),
+            _ => None,
+        })?;
+    let i = top.iter().find(
+        |s| matches!(words(s).as_slice(), ["interface", n] if n.eq_ignore_ascii_case(&src)),
+    )?;
+    let vrf = i
+        .children()
+        .iter()
+        .find_map(|c| match words(c).as_slice() {
+            ["vrf", "member", v] => Some((*v).to_string()),
+            _ => None,
+        })?;
+    (vrf != DEFAULT_VRF).then(|| (vrf, vec![span(file, lines(nve)), span(file, lines(i))]))
+}
+
 /// Reads the BGP processes of the config with the policies and the gaps.
 /// `bgp` is the BGP config after the inheritance. Each line that the reader
 /// lowers goes into `read`.
@@ -876,6 +903,14 @@ pub fn read(
     }
     for (vrf, text, spans) in gaps {
         out.gap(&vrf, &UNICAST, text, spans);
+    }
+    if let Some((vrf, spans)) = underlay(doc, file) {
+        out.gap(
+            DEFAULT_VRF,
+            &[Family::EvpnIpPrefix],
+            format!("EVPN next hops in the underlay VRF {vrf} not resolved"),
+            spans,
+        );
     }
     out
 }

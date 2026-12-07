@@ -560,8 +560,9 @@ pub fn lower_state(
         .iter()
         .any(|f| f.successors().contains(&entry));
     if encapsulates {
+        let underlay = tunnel.underlay().to_string();
         let fib = l.fib(
-            DEFAULT_VRF,
+            &underlay,
             &active,
             col,
             &names,
@@ -573,7 +574,7 @@ pub fn lower_state(
         let meta = l.meta(super::profile::VXLAN_ENTRY, tunnel_spans(&tunnel));
         l.add(RouteLookup {
             meta,
-            tables: [(VrfId::new(DEFAULT_VRF), fib)].into_iter().collect(),
+            tables: [(VrfId::new(&underlay), fib)].into_iter().collect(),
             fallback: None,
             local: Some(local),
         });

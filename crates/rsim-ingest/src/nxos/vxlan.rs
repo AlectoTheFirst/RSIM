@@ -52,6 +52,8 @@ pub(super) struct Tunnel {
     pub nve: String,
     /// The source interface of the tunnel end.
     pub source_if: String,
+    /// The VRF of the source interface, the VRF of the underlay.
+    pub underlay: String,
     pub source: IpAddr,
     /// The source of a routed packet to a layer 3 VNI: the primary address
     /// with `advertise-pip` on a vPC switch, else `source`.
@@ -106,13 +108,25 @@ pub(super) enum Plan {
     None,
     Exact(Box<Tunnel>),
     /// The tunnel end exists, and the lowering cannot make it exact.
-    /// `underlay` is the VRF of the source interface, or the default VRF.
+    /// `underlay` is the VRF of the source interface.
     Unknown {
         nve: String,
         why: String,
         lines: Lines,
         underlay: String,
     },
+}
+
+impl Plan {
+    /// The VRF of the underlay: the VRF of the source interface, or the
+    /// default VRF with no tunnel end.
+    pub(super) fn underlay(&self) -> &str {
+        match self {
+            Plan::None => super::lower::DEFAULT_VRF,
+            Plan::Exact(t) => &t.underlay,
+            Plan::Unknown { underlay, .. } => underlay,
+        }
+    }
 }
 
 /// The plan of the tunnel end from the config, the collected state and the
@@ -162,6 +176,11 @@ pub(super) fn plan(
     let Some((src, src_lines)) = &n.source else {
         return unknown("NVE interface with no source interface".into());
     };
+    if underlay != super::lower::DEFAULT_VRF && !cfg.vrfs.contains_key(&underlay) {
+        return unknown(format!(
+            "VRF {underlay} of the source interface {src} not configured"
+        ));
+    }
     let vpc = super::layer2::vpc_ok(cfg, st);
     let source = match source_address(active, src, vpc) {
         Ok(a) => a,
@@ -385,6 +404,7 @@ pub(super) fn plan(
     Plan::Exact(Box::new(Tunnel {
         nve: n.name.clone(),
         source_if: src.clone(),
+        underlay: underlay.clone(),
         source,
         routed_source,
         spans,
@@ -420,16 +440,12 @@ fn group(g: &str) -> Option<IpAddr> {
 
 /// The tunnel end address of the source interface `src`. On a switch of a
 /// lowered vPC domain, it is the secondary address, which both switches of
-/// the pair share; else it is the primary address. A source interface in a
-/// VRF other than the default VRF gives an error.
+/// the pair share; else it is the primary address.
 fn source_address(active: &[Interface], src: &str, vpc: bool) -> Result<IpAddr, String> {
     let i = active
         .iter()
         .find(|i| i.name.eq_ignore_ascii_case(src))
         .ok_or_else(|| format!("source interface {src} not active"))?;
-    if let Some(v) = i.vrf.as_deref().filter(|v| *v != super::lower::DEFAULT_VRF) {
-        return Err(format!("source interface {src} in VRF {v}"));
-    }
     let first = |secondary: bool| {
         i.addresses
             .iter()
@@ -641,7 +657,7 @@ impl L<'_> {
                         vnis: vnis.clone(),
                         outer: outer(),
                         overhead: super::profile::VXLAN_OVERHEAD,
-                        underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                        underlay: VrfId::new(&t.underlay),
                         next,
                         router_macs: None,
                     });
@@ -668,7 +684,7 @@ impl L<'_> {
                                 vnis: vnis.clone(),
                                 outer: outer(),
                                 overhead: super::profile::VXLAN_OVERHEAD,
-                                underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                                underlay: VrfId::new(&t.underlay),
                                 next,
                                 router_macs: None,
                             });
@@ -903,7 +919,7 @@ impl L<'_> {
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
             meta,
-            underlay: VrfId::new(super::lower::DEFAULT_VRF),
+            underlay: VrfId::new(&t.underlay),
             local_ends: Some(ends.clone()),
             vnis: first,
             plain: plain.clone(),
@@ -919,7 +935,7 @@ impl L<'_> {
             let meta = self.meta("vxlan-decap-l3", spans);
             self.add(VxlanDecap {
                 meta,
-                underlay: VrfId::new(super::lower::DEFAULT_VRF),
+                underlay: VrfId::new(&t.underlay),
                 local_ends: Some(routed_ends),
                 vnis: l3,
                 plain,
@@ -961,7 +977,7 @@ impl L<'_> {
                 .collect(),
             outer: outer(),
             overhead: super::profile::VXLAN_OVERHEAD,
-            underlay: VrfId::new(super::lower::DEFAULT_VRF),
+            underlay: VrfId::new(&t.underlay),
             next,
             router_macs: Some(RouterMacs {
                 local: t

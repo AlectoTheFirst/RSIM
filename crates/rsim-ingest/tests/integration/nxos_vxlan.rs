@@ -55,8 +55,11 @@ struct Opts {
     /// The bytes of the ingress replication section of leaf1 in place of
     /// the fixture, or `Some("")` for no section.
     leaf1_ir: Option<&'static str>,
-    /// The VRF of loopback1 of leaf1, with its `vrf context` stanza.
-    leaf1_underlay: Option<&'static str>,
+    /// The VRF of loopback1 and Ethernet1/49 of both leaves and of their
+    /// collected routes.
+    underlay: Option<&'static str>,
+    /// True if the config has no `vrf context` stanza of `underlay`.
+    no_underlay_context: bool,
 }
 
 impl Default for Opts {
@@ -75,7 +78,8 @@ impl Default for Opts {
             leaf1_no_vnis: false,
             r3: false,
             leaf1_ir: None,
-            leaf1_underlay: None,
+            underlay: None,
+            no_underlay_context: false,
         }
     }
 }
@@ -97,7 +101,7 @@ interface nve1
 {lo_member}  ip address 192.0.2.{n}/32
 interface Ethernet1/49
   no switchport
-  ip address {link}/31
+{lo_member}  ip address {link}/31
 {uplink}  no shutdown
 interface Vlan10
   no shutdown
@@ -116,13 +120,13 @@ router bgp 65000
         extra = o.nve_extra,
         uplink = if n == 1 { o.uplink_extra } else { "" },
         member = o.member,
-        lo_vrf = match (n, o.leaf1_underlay) {
-            (1, Some(v)) => format!("vrf context {v}\n"),
+        lo_vrf = match o.underlay {
+            Some(v) if !o.no_underlay_context => format!("vrf context {v}\n"),
             _ => String::new(),
         },
-        lo_member = match (n, o.leaf1_underlay) {
-            (1, Some(v)) => format!("  vrf member {v}\n"),
-            _ => String::new(),
+        lo_member = match o.underlay {
+            Some(v) => format!("  vrf member {v}\n"),
+            None => String::new(),
         },
         peer = if n == 1 { 1 } else { 0 },
     )
@@ -196,7 +200,7 @@ fn collected(n: u8, o: &Opts) -> Collected {
     } else {
         (HOST2, HOST1)
     };
-    Collected {
+    let mut c = Collected {
         routes: vec![
             route(
                 d,
@@ -244,7 +248,17 @@ fn collected(n: u8, o: &Opts) -> Collected {
         .filter(|_| n == 1 || !o.leaf2_no_macs)
         .collect(),
         ..Collected::default()
+    };
+    if let Some(v) = o.underlay {
+        for r in c
+            .routes
+            .iter_mut()
+            .filter(|r| r.interface.as_deref() != Some("Vlan10"))
+        {
+            r.vrf = v.into();
+        }
     }
+    c
 }
 
 fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
@@ -862,9 +876,49 @@ fn an_empty_mac_table_section_is_an_empty_table() {
 }
 
 #[test]
-fn a_source_interface_in_another_vrf_makes_the_tunnel_end_unknown() {
+fn a_tunnel_end_with_its_source_interface_in_another_vrf_uses_that_vrf_as_the_underlay() {
     let o = Opts {
-        leaf1_underlay: Some("UNDERLAY"),
+        underlay: Some("UNDERLAY"),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t, "198.51.100.11", "198.51.100.12"));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+    for text in [
+        "leaf1/vxlan/encap/192.0.2.2 VXLAN VNI 10010 from 192.0.2.1 to 192.0.2.2",
+        "leaf1/vxlan/route 192.0.2.2/32 (ospf) in VRF UNDERLAY via 172.16.0.1 on Ethernet1/49",
+        "leaf2/vxlan-decap VXLAN VNI 10010, bridge domain leaf2/vlan10",
+        "leaf2/mac-tunnel 00:00:5e:00:53:12 on port Ethernet1/5",
+    ] {
+        assert!(has(steps, text), "{text}: {steps:#?}");
+    }
+    // A VXLAN packet in the default VRF is not for the tunnel end.
+    let ctx = |v: &str| Context {
+        vrf: Attr::Known(VrfId::new(v)),
+        ..Context::default()
+    };
+    let b = decap_in(&t, "192.0.2.2", 10010, &ctx("UNDERLAY"));
+    assert_eq!(b.len(), 1, "{b:#?}");
+    assert_eq!(
+        b[0].outcome,
+        Outcome::Forward(FunctionId::new("leaf2/mac-tunnel")),
+        "{b:#?}"
+    );
+    let b = decap_in(&t, "192.0.2.2", 10010, &ctx("default"));
+    assert!(
+        b.iter()
+            .all(|x| x.outcome != Outcome::Forward(FunctionId::new("leaf2/mac-tunnel"))),
+        "{b:#?}"
+    );
+}
+
+#[test]
+fn a_source_interface_in_a_vrf_with_no_vrf_context_makes_the_tunnel_end_unknown() {
+    let o = Opts {
+        underlay: Some("UNDERLAY"),
+        no_underlay_context: true,
         ..Opts::default()
     };
     let t = estate(&o).builder.build().expect("the twin builds");
@@ -873,7 +927,10 @@ fn a_source_interface_in_another_vrf_makes_the_tunnel_end_unknown() {
     for (verdict, steps) in &branches {
         assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
         assert!(
-            has(steps, "source interface loopback1 in VRF UNDERLAY"),
+            has(
+                steps,
+                "VRF UNDERLAY of the source interface loopback1 not configured"
+            ),
             "{steps:#?}"
         );
     }
@@ -882,6 +939,16 @@ fn a_source_interface_in_another_vrf_makes_the_tunnel_end_unknown() {
 /// The branches of the decapsulation of leaf2 on a VXLAN packet of the VNI
 /// `vni` from leaf1 to `dst` in the default VRF.
 fn decap_of(t: &Twin, dst: &str, vni: u32) -> Vec<Branch> {
+    let ctx = Context {
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    decap_in(t, dst, vni, &ctx)
+}
+
+/// The branches of the decapsulation of leaf2 on a VXLAN packet of the VNI
+/// `vni` from leaf1 to `dst` with the context `ctx`.
+fn decap_in(t: &Twin, dst: &str, vni: u32, ctx: &Context) -> Vec<Branch> {
     let arena = t.arena(None);
     let outer = rsim_functions::OuterFields {
         udp_port: 4789,
@@ -894,14 +961,10 @@ fn decap_of(t: &Twin, dst: &str, vni: u32) -> Vec<Branch> {
     h.src_mac = FieldValue::Known(HOST1.parse().unwrap());
     h.dst_mac = FieldValue::Known(HOST2.parse().unwrap());
     let input = PacketSet::single(&arena, &h).encapsulate(&outer).done;
-    let ctx = Context {
-        vrf: Attr::Known(VrfId::new("default")),
-        ..Context::default()
-    };
     let f = t
         .function(&FunctionId::new("leaf2/vxlan-decap"))
         .expect("the decapsulation is in the twin");
-    let out = f.apply(&input, &ctx, &FlowState::default());
+    let out = f.apply(&input, ctx, &FlowState::default());
     check_partition(&input, &out).unwrap();
     out
 }
