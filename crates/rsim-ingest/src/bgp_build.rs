@@ -2597,6 +2597,7 @@ mod tests {
             rsim_guard::CollectedRoute {
                 protocol: "ospf".to_string(),
                 class: Class::NotComputed("ospfv2 database not read in full".to_string()),
+                distance: None,
             },
         )]);
         let cands = || vec![connected("10.0.0.0/16", "eth1")];
@@ -2626,6 +2627,7 @@ mod tests {
             rsim_guard::CollectedRoute {
                 protocol: "isis".to_string(),
                 class: Class::NotComputed("isis not computed".to_string()),
+                distance: None,
             },
         )]);
         let mut t = with_collected(

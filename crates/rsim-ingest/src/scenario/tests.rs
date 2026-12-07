@@ -48,6 +48,7 @@ fn class(protocol: &str, class: Class) -> CollectedRoute {
     CollectedRoute {
         protocol: protocol.into(),
         class,
+        distance: None,
     }
 }
 
@@ -99,6 +100,7 @@ fn run_doubt(
         rows,
         routes,
         ospf: crate::ospf::routes::OspfRoutes::of(None, "default", rsim_routing::Platform::Nxos),
+        recursive_seeded: BTreeSet::new(),
     };
     let down = BTreeSet::from(["eth1".to_string()]);
     forward(
@@ -914,6 +916,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         rows,
         routes: routes.clone(),
         ospf: base_ospf,
+        recursive_seeded: BTreeSet::new(),
     };
     let scenario = DeviceScenario {
         base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
@@ -934,6 +937,7 @@ fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
         )]),
         &rsim_guard::Sides::default(),
         &scenario_ospf,
+        &BTreeSet::new(),
         &mut Vec::new(),
         &mut Vec::new(),
         &mut Steady::default(),
