@@ -254,12 +254,8 @@ fn run_path(t: &Twin, name: &str, runs: usize, dst: &str) {
         ms(first),
         ms(later),
         mib(peak),
-        a.branches().len(),
-        counts(
-            a.branches()
-                .iter()
-                .map(|b| format!("{:?}", b.verdict.kind()))
-        )
+        a.branch_count(),
+        counts(a.branches().map(|b| format!("{:?}", b.verdict.kind())))
     ));
 }
 
