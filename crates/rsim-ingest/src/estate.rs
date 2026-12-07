@@ -4214,25 +4214,13 @@ fn assemble_pass(
     // of the twin.
     let profile = vyos::profile();
     let twin_addresses = device_addresses(&summaries);
-    // The final lowerings of the base for a scenario pass, and the final
-    // lowerings that a base pass keeps.
-    let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
-    let keep_lowerings = reuse.keep && matches!(plan, Plan::Base(_));
-    // A device takes the final lowering of the base when it takes the
-    // parsed input of the base and a layer takes no interface of it down.
-    let held_for = |device: &String, reused: &Reused| {
-        held_lowerings
-            .and_then(|h| h.get(device))
-            .filter(|_| reused.parsed.contains(device) && !off.contains(device))
-    };
     for (device, r) in routers {
         let device = &device;
         let links = l2.get(device).cloned().unwrap_or_default();
         let mut col = r.col;
-        let rows = extra.remove(device).unwrap_or_default();
         // A client row replaces an ARP entry with no MAC or a failed
         // state, and does not replace a usable ARP entry.
-        for row in rows.iter().cloned() {
+        for row in extra.remove(device).unwrap_or_default() {
             let usable = |n: &collected::NeighbourRow| {
                 n.mac.is_some()
                     && !n
@@ -4254,21 +4242,6 @@ fn assemble_pass(
             .get(device)
             .map(|e| e.added_neighbours.as_slice())
             .unwrap_or(&[]);
-        let held = held_for(device, &e.reused).filter(|h| {
-            h.steady_in(&pass, false)
-                && h.bgp == bgp_routes
-                && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Vyos { links: l, extra: x, added: a, exits }
-                    if *l == links
-                        && *x == rows
-                        && a.as_slice() == added_neighbours
-                        && exits.iter().all(|(g, inside)| twin_addresses.contains(g) == *inside))
-        });
-        if let Some(h) = held {
-            e.reused.lowered.insert(device.clone());
-            h.added.clone().put(&mut e, device);
-            continue;
-        }
         let low = vyos::lower_in(
             device,
             source(patches, device, &r.file),
@@ -4281,6 +4254,7 @@ fn assemble_pass(
             &bgp_routes,
             added_neighbours,
         );
+        e.notes.entry(device.clone()).or_default().extend(low.notes);
         if !low.guard.is_empty() {
             e.guard.insert(device.clone(), low.guard);
         }
@@ -4288,37 +4262,25 @@ fn assemble_pass(
             let tables: BTreeMap<String, BaseVrf> = low.base.into_iter().collect();
             e.base.insert(device.clone(), std::sync::Arc::new(tables));
         }
-        let added = Added {
-            functions: low.functions,
-            edges: low.edges,
-            notes: low.notes,
-            ..Added::default()
+        for f in low.functions {
+            e.builder.add_arc(f);
         }
-        .put(&mut e, device);
-        if keep_lowerings {
-            let exits = low
-                .exit_gateways
-                .iter()
-                .map(|g| (*g, twin_addresses.contains(g)))
-                .collect();
-            let joins = Joins::Vyos {
-                links,
-                extra: rows,
-                added: added_neighbours.to_vec(),
-                exits,
-            };
-            e.lowerings.insert(
-                device.clone(),
-                Lowering {
-                    joins,
-                    bgp: bgp_routes,
-                    ospf: col.ospf.clone(),
-                    steady: low.steady,
-                    added,
-                },
-            );
+        for x in low.edges {
+            e.builder.edge_interface(x);
         }
     }
+
+    // The final lowerings of the base for a scenario pass, and the final
+    // lowerings that a base pass keeps.
+    let held_lowerings = reuse.lowerings.as_deref().filter(|_| scenario_pass);
+    let keep_lowerings = reuse.keep && matches!(plan, Plan::Base(_));
+    // A device takes the final lowering of the base when it takes the
+    // parsed input of the base and a layer takes no interface of it down.
+    let held_for = |device: &String, reused: &Reused| {
+        held_lowerings
+            .and_then(|h| h.get(device))
+            .filter(|_| reused.parsed.contains(device) && !off.contains(device))
+    };
 
     // The NX-OS switches, with their links and endpoints.
     for (device, (cfg, col, file, _)) in switches {
@@ -4331,7 +4293,7 @@ fn assemble_pass(
             h.steady_in(&ext.pass, true)
                 && h.bgp == ext.bgp
                 && same_ospf(col.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Other(x) if x.same_joins(&ext))
+                && h.joins.same_joins(&ext)
         });
         if let Some(h) = held {
             e.reused.lowered.insert(device.clone());
@@ -4363,7 +4325,7 @@ fn assemble_pass(
             h.steady_in(&ext.pass, false)
                 && h.bgp == ext.bgp
                 && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Other(x) if x.same_joins(&ext))
+                && h.joins.same_joins(&ext)
         });
         if let Some(h) = held {
             e.reused.lowered.insert(device.clone());
@@ -4397,7 +4359,7 @@ fn assemble_pass(
             h.steady_in(&ext.pass, true)
                 && h.bgp == ext.bgp
                 && same_ospf(ext.ospf.as_ref(), h.ospf.as_ref())
-                && matches!(&h.joins, Joins::Other(x) if x.same_joins(&ext))
+                && h.joins.same_joins(&ext)
         });
         if let Some(h) = held {
             e.reused.lowered.insert(device.clone());
@@ -5172,22 +5134,6 @@ pub struct Reused {
     pub ospf: usize,
 }
 
-/// The facts of the link join that the final lowering of a device reads.
-enum Joins {
-    Vyos {
-        links: vyos::Layer2Links,
-        /// The client rows that the UniFi sites add to the ARP table.
-        extra: Vec<collected::NeighbourRow>,
-        added: Vec<crate::links::AddedNeighbour>,
-        /// Each gateway that the edge marks look up in the addresses of the
-        /// twin, with true for an address of the twin.
-        exits: BTreeMap<IpAddr, bool>,
-    },
-    /// The facts of an NX-OS, IOS-XR or IOS-XE device, with no OSPF, no
-    /// BGP and the snapshot pass.
-    Other(Box<crate::links::External>),
-}
-
 /// What the final lowering of a device adds to the estate.
 #[derive(Clone, Default)]
 struct Added {
@@ -5225,18 +5171,19 @@ impl Added {
     }
 }
 
-/// The final lowering of a device in a base pass, with its inputs that are
-/// not in the parsed input of the device.
+/// The final lowering of an NX-OS, IOS-XR or IOS-XE device in a base pass,
+/// with its inputs that are not in the parsed input of the device.
 pub(crate) struct Lowering {
-    joins: Joins,
+    /// The facts of the link join, with no OSPF, no BGP and the snapshot pass.
+    joins: Box<crate::links::External>,
     bgp: BTreeMap<String, crate::bgp_build::VrfBgp>,
     ospf: Option<crate::ospf::DeviceOspf>,
     steady: crate::scenario::Steady,
     added: Added,
 }
 
-/// The final lowering of each VyOS, NX-OS, IOS-XR and IOS-XE device of a
-/// base pass, by device.
+/// The final lowering of each NX-OS, IOS-XR and IOS-XE device of a base
+/// pass, by device.
 pub(crate) type HeldLowerings = BTreeMap<String, Lowering>;
 
 impl Lowering {
@@ -5291,7 +5238,7 @@ fn lowered(
         e.lowerings.insert(
             device.to_string(),
             Lowering {
-                joins: Joins::Other(Box::new(ext)),
+                joins: Box::new(ext),
                 bgp,
                 ospf,
                 steady: low.steady,
