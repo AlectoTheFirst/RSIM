@@ -291,13 +291,12 @@ pub(crate) fn encode(h: &Header) -> Vec<BitValue> {
     };
     bits[AF as usize] = v6;
     put(&mut bits, PROTOCOL, h.protocol.map(u128::from));
-    put(&mut bits, DST_IP, h.dst_ip.map(ip_bits));
-    put(&mut bits, SRC_IP, h.src_ip.map(ip_bits));
+    put(&mut bits, DST_IP, h.dst_ip.map(addr_value));
+    put(&mut bits, SRC_IP, h.src_ip.map(addr_value));
     if v6 == Some(false) {
-        // An IPv4 address uses the low 32 bits.
         for f in [DST_IP, SRC_IP] {
-            for i in 0..96 {
-                bits[f.bit(i) as usize] = Some(false);
+            for b in v4_padding(f) {
+                bits[b as usize] = Some(false);
             }
         }
     }
@@ -405,7 +404,37 @@ fn put(bits: &mut [BitValue], f: FieldBits, v: FieldValue<u128>) {
     }
 }
 
-/// The 128 value bits of an address. An IPv4 address uses the low 32 bits.
+/// The number of value bits of an IPv4 address in [`SRC_IP`] and
+/// [`DST_IP`].
+pub const V4_BITS: u32 = 32;
+
+/// The value bits of an address field below the 32 bits of an IPv4
+/// address. They are 0 for an IPv4 address.
+pub fn v4_padding(f: FieldBits) -> impl Iterator<Item = u32> {
+    (V4_BITS..f.width).map(move |i| f.bit(i))
+}
+
+/// The value of an address in the value bits of [`SRC_IP`] and [`DST_IP`]:
+/// an IPv4 address uses the high 32 bits, and the low 96 bits are 0.
+pub fn addr_value(a: IpAddr) -> u128 {
+    match a {
+        IpAddr::V4(a) => u128::from(u32::from(a)) << 96,
+        IpAddr::V6(a) => u128::from(a),
+    }
+}
+
+/// The address of a value of the value bits of [`SRC_IP`] and [`DST_IP`].
+pub fn value_addr(v6: bool, x: u128) -> IpAddr {
+    if v6 {
+        IpAddr::V6(Ipv6Addr::from(x))
+    } else {
+        IpAddr::V4(Ipv4Addr::from((x >> 96) as u32))
+    }
+}
+
+/// The 128 bits of an address as a number. An IPv4 address uses the low 32
+/// bits. The encapsulation addresses [`ENCAP_SRC`] and [`ENCAP_DST`] hold
+/// this form.
 pub fn ip_bits(a: IpAddr) -> u128 {
     match a {
         IpAddr::V4(a) => u128::from(u32::from(a)),
@@ -529,8 +558,8 @@ pub(crate) fn decode(bit: &dyn Fn(u32) -> bool) -> Header {
         inner_vlan: n16(INNER_VLAN),
         inner_l2_priority: n8(INNER_L2_PRIORITY),
         inner_vlan_tpid: n16(INNER_VLAN_TPID),
-        src_ip: state(SRC_IP, bit).map(|x| bits_ip(v6, x)),
-        dst_ip: state(DST_IP, bit).map(|x| bits_ip(v6, x)),
+        src_ip: state(SRC_IP, bit).map(|x| value_addr(v6, x)),
+        dst_ip: state(DST_IP, bit).map(|x| value_addr(v6, x)),
         protocol: n8(PROTOCOL),
         dscp: n8(DSCP),
         ecn: n8(ECN),
@@ -603,6 +632,28 @@ mod tests {
         }
         let flow = flow_bits();
         assert!(reply_varied_bits().iter().all(|b| !flow.contains(b)));
+    }
+
+    #[test]
+    fn an_ipv4_address_takes_the_first_32_value_bits_and_0_padding_below() {
+        let h = Header::request(
+            "192.0.2.1".parse().unwrap(),
+            "198.51.100.7".parse().unwrap(),
+            crate::header::PROTO_TCP,
+        );
+        let bits = encode(&h);
+        for (f, a) in [(SRC_IP, 0xc000_0201u32), (DST_IP, 0xc633_6407u32)] {
+            for i in 0..V4_BITS {
+                assert_eq!(bits[f.bit(i) as usize], Some(a >> (31 - i) & 1 == 1));
+            }
+            assert!(v4_padding(f).all(|b| bits[b as usize] == Some(false)));
+            assert_eq!(v4_padding(f).count(), 96);
+            assert!(v4_padding(f).all(|b| b > f.bit(V4_BITS - 1)));
+        }
+        assert_eq!(
+            value_addr(false, addr_value("198.51.100.7".parse().unwrap())),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]

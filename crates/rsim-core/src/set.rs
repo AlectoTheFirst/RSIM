@@ -884,12 +884,12 @@ pub(crate) fn value_lits(f: FieldBits, bank: Bank, x: u128) -> Vec<(u32, bool)> 
 }
 
 /// The literals of the prefix `p` of the address field `f` in `bank`, with
-/// the address family.
+/// the address family. The bit `i` of a prefix of each family is the value
+/// bit `i` of the field.
 pub(crate) fn prefix_lits(f: FieldBits, bank: Bank, p: &Prefix) -> Vec<(u32, bool)> {
-    let off = if p.is_ipv4() { 96 } else { 0 };
     let mut lits = vec![(level(bits::AF, bank), !p.is_ipv4())];
     for i in 0..p.len() {
-        lits.push((level(f.bit(off + u32::from(i)), bank), p.bit(i)));
+        lits.push((level(f.bit(u32::from(i)), bank), p.bit(i)));
     }
     lits
 }
