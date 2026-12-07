@@ -8,8 +8,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MacCond, Match, ObjectId, PortId,
-    Prefix, PrefixTable, RulePredicate, SourceSpan,
+    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MacCond, Match, MatchFields,
+    ObjectId, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
@@ -1484,9 +1484,9 @@ impl L<'_> {
         let span = self.first_line();
         let broadcast = FRule::new(
             "broadcast flood",
-            RulePredicate::exact(Match {
+            RulePredicate::exact(MatchFields {
                 dst_mac: MacCond::In(BTreeSet::from([rsim_functions::layer2::BROADCAST])),
-                ..Match::any()
+                ..MatchFields::any()
             }),
             RuleAction::Permit,
         );

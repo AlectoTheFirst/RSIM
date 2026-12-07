@@ -1,6 +1,6 @@
 //! The edge router with destination NAT.
 
-use rsim_core::{Match, ObjectId, PROTO_TCP, PortCond, RulePredicate, ValueCond};
+use rsim_core::{MatchFields, ObjectId, PROTO_TCP, PortCond, RulePredicate, ValueCond};
 use rsim_engine::TwinBuilder;
 use rsim_functions::{
     DestinationNat, EgressMode, NatAction, PortTranslation, RouteKind, Rule, RuleAction,
@@ -70,7 +70,7 @@ pub fn edge_dnat(opts: EdgeOpts) -> TwinBuilder {
             ),
             rule(
                 "allow-web-replies",
-                Match {
+                MatchFields {
                     protocol: ValueCond::one(PROTO_TCP),
                     src_port: PortCond::one(443),
                     ..m_src_dst(&["203.0.113.10/32"], &[])

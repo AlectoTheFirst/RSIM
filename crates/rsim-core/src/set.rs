@@ -226,13 +226,13 @@ impl SetBase {
         let mut definite = BTreeMap::new();
         let mut upper = BTreeMap::new();
         for p in predicates {
-            if !definite.contains_key(&p.definite) {
-                let e = b.compile(&p.definite, false)?;
-                definite.insert(p.definite.clone(), e);
+            if !definite.contains_key(p.definite()) {
+                let e = b.compile(p.definite(), false)?;
+                definite.insert(p.definite().clone(), e);
             }
-            if !upper.contains_key(&p.upper) {
-                let e = b.compile(&p.upper, true)?;
-                upper.insert(p.upper.clone(), e);
+            if !upper.contains_key(p.upper()) {
+                let e = b.compile(p.upper(), true)?;
+                upper.insert(p.upper().clone(), e);
             }
         }
         let frozen = dd.freeze()?;
@@ -703,32 +703,32 @@ impl Builder<'_> {
         let bank = Bank::Current;
         let mut acc = Edge::TRUE;
         let conds: Vec<(FieldBits, Option<Edge>)> = vec![
-            (SRC_IP, self.addr_cond(SRC_IP, &m.src_ip)?),
-            (DST_IP, self.addr_cond(DST_IP, &m.dst_ip)?),
-            (PROTOCOL, self.value_cond(PROTOCOL, &m.protocol)?),
-            (SRC_PORT, self.port_cond(SRC_PORT, &m.src_port)?),
-            (DST_PORT, self.port_cond(DST_PORT, &m.dst_port)?),
-            (DSCP, self.value_cond(DSCP, &m.dscp)?),
-            (ECN, self.value_cond(ECN, &m.ecn)?),
-            (FRAGMENT, self.fragment_cond(&m.fragment)?),
-            (TCP_FLAGS, self.flags_cond(&m.tcp_flags)?),
-            (ICMP_TYPE, self.value_cond(ICMP_TYPE, &m.icmp_type)?),
-            (ICMP_CODE, self.value_cond(ICMP_CODE, &m.icmp_code)?),
-            (SRC_MAC, self.mac_cond(SRC_MAC, &m.src_mac)?),
-            (DST_MAC, self.mac_cond(DST_MAC, &m.dst_mac)?),
-            (VLAN, self.port_cond(VLAN, &m.vlan)?),
-            (L2_PRIORITY, self.value_cond(L2_PRIORITY, &m.l2_priority)?),
-            (VLAN_TPID, self.port_cond(VLAN_TPID, &m.vlan_tpid)?),
-            (INNER_VLAN, self.port_cond(INNER_VLAN, &m.inner_vlan)?),
+            (SRC_IP, self.addr_cond(SRC_IP, m.src_ip())?),
+            (DST_IP, self.addr_cond(DST_IP, m.dst_ip())?),
+            (PROTOCOL, self.value_cond(PROTOCOL, m.protocol())?),
+            (SRC_PORT, self.port_cond(SRC_PORT, m.src_port())?),
+            (DST_PORT, self.port_cond(DST_PORT, m.dst_port())?),
+            (DSCP, self.value_cond(DSCP, m.dscp())?),
+            (ECN, self.value_cond(ECN, m.ecn())?),
+            (FRAGMENT, self.fragment_cond(m.fragment())?),
+            (TCP_FLAGS, self.flags_cond(m.tcp_flags())?),
+            (ICMP_TYPE, self.value_cond(ICMP_TYPE, m.icmp_type())?),
+            (ICMP_CODE, self.value_cond(ICMP_CODE, m.icmp_code())?),
+            (SRC_MAC, self.mac_cond(SRC_MAC, m.src_mac())?),
+            (DST_MAC, self.mac_cond(DST_MAC, m.dst_mac())?),
+            (VLAN, self.port_cond(VLAN, m.vlan())?),
+            (L2_PRIORITY, self.value_cond(L2_PRIORITY, m.l2_priority())?),
+            (VLAN_TPID, self.port_cond(VLAN_TPID, m.vlan_tpid())?),
+            (INNER_VLAN, self.port_cond(INNER_VLAN, m.inner_vlan())?),
             (
                 INNER_L2_PRIORITY,
-                self.value_cond(INNER_L2_PRIORITY, &m.inner_l2_priority)?,
+                self.value_cond(INNER_L2_PRIORITY, m.inner_l2_priority())?,
             ),
             (
                 INNER_VLAN_TPID,
-                self.port_cond(INNER_VLAN_TPID, &m.inner_vlan_tpid)?,
+                self.port_cond(INNER_VLAN_TPID, m.inner_vlan_tpid())?,
             ),
-            (MPLS_TC, self.value_cond(MPLS_TC, &m.mpls_tc)?),
+            (MPLS_TC, self.value_cond(MPLS_TC, m.mpls_tc())?),
         ];
         for (f, c) in conds {
             let Some(c) = c else { continue };

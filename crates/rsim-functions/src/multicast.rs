@@ -5,8 +5,8 @@ use std::net::IpAddr;
 
 use rsim_core::{
     AddrCond, Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FloodCopy, FlowState,
-    FunctionId, FunctionKind, InterfaceId, Mac, Match, NetFunction, PacketSet, PortId, Prefix,
-    ReasonCode, Rewrite, RulePredicate, SourceSpan, VrfId,
+    FunctionId, FunctionKind, InterfaceId, Mac, MatchFields, NetFunction, PacketSet, PortId,
+    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, VrfId,
 };
 
 use crate::common::{Derived, Meta, push_nonempty};
@@ -66,9 +66,9 @@ static MULTICAST: std::sync::LazyLock<RulePredicate> = std::sync::LazyLock::new(
 
 /// The multicast destination ranges of IPv4 and IPv6.
 fn multicast() -> RulePredicate {
-    RulePredicate::exact(Match {
+    RulePredicate::exact(MatchFields {
         dst_ip: AddrCond::prefixes(&["224.0.0.0/4", "ff00::/8"]),
-        ..Match::any()
+        ..MatchFields::any()
     })
 }
 
@@ -90,13 +90,13 @@ pub fn group_mac(group: IpAddr) -> Option<Mac> {
 
 impl McastRoute {
     fn predicate(&self) -> RulePredicate {
-        RulePredicate::exact(Match {
+        RulePredicate::exact(MatchFields {
             src_ip: match self.source {
                 Some(s) => AddrCond::In(vec![Prefix::host(s)]),
                 None => AddrCond::Any,
             },
             dst_ip: AddrCond::In(vec![self.group]),
-            ..Match::any()
+            ..MatchFields::any()
         })
     }
 

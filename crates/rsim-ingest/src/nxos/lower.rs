@@ -7,8 +7,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, FieldValue, FunctionId, InterfaceId, Match, NeighbourTarget, NetFunction, ObjectId,
-    PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
+    AddrCond, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NeighbourTarget,
+    NetFunction, ObjectId, PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -1041,18 +1041,18 @@ fn port(p: &str) -> Result<u16, String> {
 }
 
 /// A match of all IPv4 packets.
-fn ipv4() -> Match {
-    Match {
+fn ipv4() -> MatchFields {
+    MatchFields {
         src_ip: AddrCond::In(vec!["0.0.0.0/0".parse().expect("a valid prefix")]),
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
 /// A match of all IPv6 packets.
-fn ipv6() -> Match {
-    Match {
+fn ipv6() -> MatchFields {
+    MatchFields {
         src_ip: AddrCond::In(vec!["::/0".parse().expect("a valid prefix")]),
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
@@ -1203,9 +1203,9 @@ impl L<'_> {
             RulePredicate::exact(upper)
         } else {
             self.note(format!("{name}: match bounds for {}", problems.join(", ")));
-            let nothing = Match {
+            let nothing = MatchFields {
                 src_ip: AddrCond::In(Vec::new()),
-                ..Match::any()
+                ..MatchFields::any()
             };
             RulePredicate::bounded(nothing, upper)
         }
@@ -1378,7 +1378,7 @@ impl L<'_> {
                             self.static_predicate(
                                 &name,
                                 uncertain,
-                                Match {
+                                MatchFields {
                                     dst_ip: m.0,
                                     dst_port: m.1,
                                     ..m.2
@@ -1419,7 +1419,7 @@ impl L<'_> {
         from_port: &Option<String>,
         to: &str,
         to_port: &Option<String>,
-    ) -> Result<((AddrCond, PortCond, Match), IpAddr, PortTranslation), String> {
+    ) -> Result<((AddrCond, PortCond, MatchFields), IpAddr, PortTranslation), String> {
         let from_ip: IpAddr = from.parse().map_err(|_| format!("address {from}"))?;
         let to_ip: IpAddr = to.parse().map_err(|_| format!("address {to}"))?;
         let mut base = ipv4();
@@ -1447,7 +1447,7 @@ impl L<'_> {
         &mut self,
         name: &str,
         uncertain: &Option<String>,
-        m: Match,
+        m: impl Into<Match>,
     ) -> RulePredicate {
         match uncertain {
             None => RulePredicate::exact(m),
@@ -1455,11 +1455,11 @@ impl L<'_> {
                 self.note(format!(
                     "{name}: {word} not lowered, packets the rule can translate unknown"
                 ));
-                let nothing = Match {
+                let nothing = MatchFields {
                     src_ip: AddrCond::In(Vec::new()),
-                    ..Match::any()
+                    ..MatchFields::any()
                 };
-                RulePredicate::bounded(nothing, m)
+                RulePredicate::bounded(nothing, m.into())
             }
         }
     }
@@ -1509,7 +1509,7 @@ impl L<'_> {
                                 self.static_predicate(
                                     &name,
                                     uncertain,
-                                    Match {
+                                    MatchFields {
                                         src_ip: m.0,
                                         src_port: m.1,
                                         ..m.2

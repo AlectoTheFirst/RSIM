@@ -25,8 +25,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, EndpointId, FunctionId, InterfaceId, Match, NeighbourTarget, ObjectId, PROTO_TCP,
-    PROTO_UDP, PortCond, Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
+    AddrCond, EndpointId, FunctionId, InterfaceId, MatchFields, NeighbourTarget, ObjectId,
+    PROTO_TCP, PROTO_UDP, PortCond, Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint, TwinBuilder};
 use rsim_functions::{
@@ -522,31 +522,31 @@ fn rules(site: usize, g: &mut Lcg, fw: &mut Node) -> Vec<(ZoneScope, Rule<RuleAc
             48 => (
                 ZoneScope::between("inside", "outside"),
                 "site-to-sites-https".to_string(),
-                Match {
+                MatchFields {
                     src_ip: AddrCond::In(vec![site_network(site)]),
                     dst_ip: AddrCond::In(vec![sites]),
                     protocol: ValueCond::one(PROTO_TCP),
                     dst_port: PortCond::one(443),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
                 RuleAction::Permit,
             ),
             54 => (
                 ZoneScope::between("outside", "dmz"),
                 "sites-to-dmz-https".to_string(),
-                Match {
+                MatchFields {
                     src_ip: AddrCond::In(vec![sites]),
                     dst_ip: AddrCond::In(vec![dmz_network(site)]),
                     protocol: ValueCond::one(PROTO_TCP),
                     dst_port: PortCond::one(443),
-                    ..Match::any()
+                    ..MatchFields::any()
                 },
                 RuleAction::Permit,
             ),
             k if k == RULES - 1 => (
                 ZoneScope::default(),
                 "deny-all".to_string(),
-                Match::any(),
+                MatchFields::any(),
                 RuleAction::Deny,
             ),
             k => {
@@ -570,12 +570,12 @@ fn rules(site: usize, g: &mut Lcg, fw: &mut Node) -> Vec<(ZoneScope, Rule<RuleAc
                 (
                     ZoneScope::between(from, to),
                     format!("rule-{k}"),
-                    Match {
+                    MatchFields {
                         src_ip: rand_addr(g, site),
                         dst_ip: rand_addr(g, site),
                         protocol: ValueCond::one(protocol),
                         dst_port,
-                        ..Match::any()
+                        ..MatchFields::any()
                     },
                     action,
                 )

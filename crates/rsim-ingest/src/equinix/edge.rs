@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, FunctionId, Mac, MacCond, Match, NetFunction, ObjectId, PortCond, PortId,
-    RulePredicate, SourceSpan,
+    BridgeDomainId, FunctionId, Mac, MacCond, Match, MatchFields, NetFunction, ObjectId, PortCond,
+    PortId, RulePredicate, SourceSpan,
 };
 use rsim_functions::{
     AclMatch, BROADCAST, Flood, MacEntry, MacLookup, Meta, PortEgress, PortIngress, PortPeer, Rule,
@@ -294,13 +294,13 @@ pub fn peer_of(
 /// match: a rule with it gives `Unknown` for a tagged frame.
 fn tagged_bound() -> RulePredicate {
     RulePredicate::bounded(
-        Match {
+        MatchFields {
             vlan: PortCond::In(Vec::new()),
-            ..Match::any()
+            ..MatchFields::any()
         },
-        Match {
+        MatchFields {
             vlan: PortCond::In(vec![(0, 4095)]),
-            ..Match::any()
+            ..MatchFields::any()
         },
     )
 }
@@ -616,9 +616,9 @@ pub fn groups(
             vec![
                 Rule::new(
                     "broadcast",
-                    RulePredicate::exact(Match {
+                    RulePredicate::exact(MatchFields {
                         dst_mac: MacCond::In(BTreeSet::from([BROADCAST])),
-                        ..Match::any()
+                        ..MatchFields::any()
                     }),
                     RuleAction::Permit,
                 )

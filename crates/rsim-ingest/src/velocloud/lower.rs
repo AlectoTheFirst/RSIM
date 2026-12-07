@@ -18,8 +18,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrCond, FieldValue, FunctionId, InterfaceId, Match, NetFunction, NextHop, ObjectId, PortCond,
-    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
+    AddrCond, FieldValue, FunctionId, InterfaceId, Match, MatchFields, NetFunction, NextHop,
+    ObjectId, PortCond, Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -273,10 +273,10 @@ fn qos_text(r: &Rule<BusinessAction>, a: Option<&RouteAction>) -> Option<String>
 }
 
 /// A match that no packet meets.
-fn nothing() -> Match {
-    Match {
+fn nothing() -> MatchFields {
+    MatchFields {
         src_ip: AddrCond::In(Vec::new()),
-        ..Match::any()
+        ..MatchFields::any()
     }
 }
 
@@ -366,19 +366,19 @@ pub fn predicate(m: &RuleMatch) -> RulePredicate {
             }
         },
     };
-    let upper = Match {
+    let upper = MatchFields {
         src_ip: src.1,
         dst_ip: dst.1,
         protocol,
         src_port,
         dst_port,
         dscp: m.dscp.map_or(ValueCond::Any, ValueCond::one),
-        ..Match::any()
+        ..MatchFields::any()
     };
     let definite = if bounded {
         nothing()
     } else {
-        Match {
+        MatchFields {
             src_ip: src.0,
             dst_ip: dst.0,
             ..upper.clone()

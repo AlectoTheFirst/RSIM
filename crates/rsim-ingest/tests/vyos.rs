@@ -1582,7 +1582,7 @@ mod twin {
                 match &d.rules[0].body {
                     rsim_functions::RuleBody::Handled { predicate, .. } => {
                         assert_eq!(
-                            predicate.upper.src_ip,
+                            *predicate.upper().src_ip(),
                             rsim_core::AddrCond::In(vec!["0.0.0.0/0".parse::<Prefix>().unwrap()])
                         );
                     }

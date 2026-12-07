@@ -8,9 +8,10 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 use rsim_core::{
-    AddrCond, AddrField, Encap, FieldValue, Header, Mac, Match, MatchClass, PROTO_ICMP, PROTO_TCP,
-    PROTO_UDP, PacketPair, PacketSet, PortCond, Prefix, PrefixTable, Rewrite, RulePredicate,
-    SessionDirection, SetArena, SetBase, TriePrefixTable, ValueCond, VlanTag,
+    AddrCond, AddrField, Encap, FieldValue, Header, Mac, Match, MatchClass, MatchFields,
+    PROTO_ICMP, PROTO_TCP, PROTO_UDP, PacketPair, PacketSet, PortCond, Prefix, PrefixTable,
+    Rewrite, RulePredicate, SessionDirection, SetArena, SetBase, TriePrefixTable, ValueCond,
+    VlanTag,
 };
 
 const ADDRS: [&str; 4] = ["10.0.0.1", "10.0.0.2", "10.0.1.7", "192.0.2.9"];
@@ -184,18 +185,19 @@ prop_compose! {
         ),
     ) -> Match {
         let (vlan, l2_priority, vlan_tpid, inner_vlan, inner_l2_priority, inner_vlan_tpid) = tags;
-        Match {
+        MatchFields {
             src_ip: src, dst_ip: dst, protocol: proto, src_port: sport, dst_port: dport, dscp, icmp_type: icmp,
             vlan, l2_priority, vlan_tpid, inner_vlan, inner_l2_priority, inner_vlan_tpid,
-            ..Match::any()
+            ..MatchFields::any()
         }
+        .into()
     }
 }
 
 fn predicate() -> impl Strategy<Value = RulePredicate> {
     prop_oneof![
         3 => a_match().prop_map(RulePredicate::exact),
-        1 => a_match().prop_map(|m| RulePredicate::bounded(Match { dscp: ValueCond::one(0), ..m.clone() }, m)),
+        1 => a_match().prop_map(|m| RulePredicate::bounded(m.clone().with_dscp(ValueCond::one(0)), m)),
     ]
 }
 
@@ -671,9 +673,9 @@ fn a_copy_to_another_arena_has_the_same_members() {
 #[test]
 fn a_copy_to_an_arena_of_another_base_has_the_same_members() {
     let port = |p: u16| {
-        RulePredicate::exact(Match {
+        RulePredicate::exact(MatchFields {
             dst_port: PortCond::one(p),
-            ..Match::any()
+            ..MatchFields::any()
         })
     };
     let (dns, ssh) = (port(53), port(22));

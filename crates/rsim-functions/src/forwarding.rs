@@ -6,8 +6,9 @@ use std::net::IpAddr;
 use rsim_core::{
     AddrCond, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Delay, DelayGap,
     Dependency, Destination, ExitPoint, FlowState, FunctionId, FunctionKind, HeaderField,
-    InterfaceId, Match, MtuCondition, NeighbourTarget, NetFunction, NextHop, Outcome, PacketSet,
-    Prefix, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId, ZoneId,
+    InterfaceId, MatchFields, MtuCondition, NeighbourTarget, NetFunction, NextHop, Outcome,
+    PacketSet, Prefix, Reason, ReasonCode, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId,
+    ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -463,9 +464,9 @@ impl Egress {
                 let prefix: Prefix = if v6 { "::/0" } else { "0.0.0.0/0" }
                     .parse()
                     .expect("valid default prefix");
-                let pred = RulePredicate::exact(Match {
+                let pred = RulePredicate::exact(MatchFields {
                     dst_ip: AddrCond::In(vec![prefix]),
-                    ..Match::any()
+                    ..MatchFields::any()
                 });
                 let s = input.split(&pred);
                 let at = ExitPoint {
