@@ -60,6 +60,8 @@ struct Opts {
     underlay: Option<&'static str>,
     /// True if the config has no `vrf context` stanza of `underlay`.
     no_underlay_context: bool,
+    /// True if loopback1 of leaf2 is shut down.
+    leaf2_loopback_shutdown: bool,
 }
 
 impl Default for Opts {
@@ -80,6 +82,7 @@ impl Default for Opts {
             leaf1_ir: None,
             underlay: None,
             no_underlay_context: false,
+            leaf2_loopback_shutdown: false,
         }
     }
 }
@@ -98,7 +101,7 @@ interface nve1
   host-reachability protocol bgp
   source-interface loopback1
 {extra}{member}{lo_vrf}interface loopback1
-{lo_member}  ip address 192.0.2.{n}/32
+{lo_member}{lo_shut}  ip address 192.0.2.{n}/32
 interface Ethernet1/49
   no switchport
 {lo_member}  ip address {link}/31
@@ -123,6 +126,11 @@ router bgp 65000
         lo_vrf = match o.underlay {
             Some(v) if !o.no_underlay_context => format!("vrf context {v}\n"),
             _ => String::new(),
+        },
+        lo_shut = if n == 2 && o.leaf2_loopback_shutdown {
+            "  shutdown\n"
+        } else {
+            ""
         },
         lo_member = match o.underlay {
             Some(v) => format!("  vrf member {v}\n"),
@@ -912,6 +920,31 @@ fn a_tunnel_end_with_its_source_interface_in_another_vrf_uses_that_vrf_as_the_un
             .all(|x| x.outcome != Outcome::Forward(FunctionId::new("leaf2/mac-tunnel"))),
         "{b:#?}"
     );
+}
+
+#[test]
+fn a_source_interface_that_is_shut_down_keeps_its_vrf_as_the_underlay_of_the_unknown_tunnel_end() {
+    let o = Opts {
+        underlay: Some("UNDERLAY"),
+        leaf2_loopback_shutdown: true,
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let ctx = Context {
+        vrf: Attr::Known(VrfId::new("UNDERLAY")),
+        ..Context::default()
+    };
+    let b = decap_in(&t, "192.0.2.2", 10010, &ctx);
+    assert!(!b.is_empty());
+    for x in &b {
+        assert_eq!(x.outcome, Outcome::Unknown, "{b:#?}");
+        assert!(
+            x.reason
+                .detail
+                .contains("source interface loopback1 not active"),
+            "{b:#?}"
+        );
+    }
 }
 
 #[test]
