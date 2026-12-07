@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BooleanArray, PrimitiveArray, RecordBatch, StringArray};
-use rsim_core::{Mac, Prefix, SourceSpan, provenance::ROW_MARK};
+use rsim_core::{Mac, Prefix, SourceSpan};
 use rsim_store::{
     ADDRESSES, LINK_SPEEDS, LINKS, MAC_TABLE, NEIGHBOURS, ROUTES, Snapshot, Store, StoreError,
     TableSchema,
@@ -322,14 +322,15 @@ impl<'a> Cols<'a> {
         Flag(self.batch.column_by_name(name).map(|c| c.as_boolean()))
     }
 
-    /// The row span of the row `row`, with one file `Arc` for each blob.
+    /// The row span of the row `row`, with one file `Arc` for each blob. The
+    /// `Arc` is the one of [`rsim_core::share_span_files`] in such a call.
     fn span(&mut self, row: usize) -> SourceSpan {
         let blob = self.blob.get(row).unwrap_or_default();
         let (device, table) = (self.device, self.table);
         let file = self
             .files
             .entry(blob)
-            .or_insert_with(|| Arc::from(format!("{device}/{table}@{blob}{ROW_MARK}")))
+            .or_insert_with(|| row_span(device, table, blob, 0).file)
             .clone();
         let n = row_number(self.index.get(row).unwrap_or(0));
         SourceSpan::with_file(file, n, n)

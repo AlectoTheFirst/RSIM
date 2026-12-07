@@ -890,6 +890,30 @@ mod twin {
     }
 
     #[test]
+    fn a_collected_route_with_host_bits_in_its_prefix_gives_a_note_with_its_text() {
+        let mut col = collected();
+        col.routes.push(route("198.51.100.9/24", "static", "eth1"));
+        col.routes.push(RouteRow {
+            next_hop: Some("not an address".into()),
+            ..route("198.51.100.0/24", "static", "eth1")
+        });
+        let (t, notes) = build_with(CONFIG, &col);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "route 198.51.100.9/24: prefix not valid"),
+            "{notes:?}"
+        );
+        // A next hop that is not an address gives a path with no gateway.
+        let (path, _) = first(&run(&t, "eth0", tcp("192.0.2.200", "198.51.100.9", 443)));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/nexthop"),
+            "{path:?}"
+        );
+    }
+
+    #[test]
     fn a_main_default_route_over_wireguard_is_not_an_edge() {
         let mut col = collected();
         col.routes[0] = RouteRow {
