@@ -61,6 +61,7 @@ pub fn layer2_site() -> TwinBuilder {
 
     // Router.
     add!(Layer3HandOff {
+        compiled: Default::default(),
         tags: rsim_functions::TagRules::not_known(None),
         meta: r.meta("handoff", 1, 1),
         macs: BTreeSet::from([R1_MAC]),
@@ -98,7 +99,7 @@ pub fn layer2_site() -> TwinBuilder {
         ("198.51.100.30", "eth0.20", W1_MAC, "w1"),
     ] {
         nh.neighbours.insert(
-            Prefix::host(ip(addr)),
+            ip(addr),
             vec![Neighbour {
                 interface: InterfaceId::new(iface),
                 target: rsim_core::NeighbourTarget::Link,

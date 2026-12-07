@@ -4,8 +4,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use proptest::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use rsim_core::{
-    AddrField, Header, PROTO_TCP, PacketSet, Prefix, PrefixTable, SetArena, TriePrefixTable,
+    AddrField, Encap, FieldValue, Header, PROTO_TCP, PROTO_UDP, PacketSet, Prefix, PrefixTable,
+    SetArena, TriePrefixTable, ValuePartition,
 };
 
 /// The longest prefix of the list that contains `a`, with its index.
@@ -378,5 +382,124 @@ proptest! {
             .fold(part.unmatched.clone(), |acc, g| acc.union(&g.packets));
         prop_assert_eq!(known.union(&part.uncertain), all.clone());
         prop_assert!(known.intersect(&part.uncertain).is_empty());
+    }
+}
+
+/// The groups of the parts of each value of a list, in key order, each with
+/// the indexes of its values that have packets, and the packets of no value.
+fn reference_values(
+    known: &PacketSet,
+    count: usize,
+    part: &dyn Fn(usize) -> PacketSet,
+    key: &dyn Fn(usize) -> u32,
+) -> (Vec<(u32, Vec<usize>, PacketSet)>, PacketSet) {
+    let mut want: BTreeMap<u32, (Vec<usize>, PacketSet)> = BTreeMap::new();
+    let mut rest = known.clone();
+    for i in 0..count {
+        let p = part(i);
+        if p.is_empty() {
+            continue;
+        }
+        rest = rest.difference(&p);
+        let e = want
+            .entry(key(i))
+            .or_insert_with(|| (Vec::new(), known.empty()));
+        e.0.push(i);
+        e.1 = e.1.union(&p);
+    }
+    let want = want.into_iter().map(|(k, (v, p))| (k, v, p)).collect();
+    (want, rest)
+}
+
+fn groups_of(part: &ValuePartition) -> Vec<(u32, Vec<usize>, PacketSet)> {
+    part.groups
+        .iter()
+        .map(|g| (g.key, g.values.clone(), g.packets.clone()))
+        .collect()
+}
+
+/// A VXLAN packet with the network identifier `vni`.
+fn vxlan(arena: &Arc<SetArena>, vni: u32) -> PacketSet {
+    let mut h = Header::request(
+        "192.0.2.1".parse().unwrap(),
+        "192.0.2.2".parse().unwrap(),
+        PROTO_UDP,
+    )
+    .with_src_port(49152)
+    .with_dst_port(4789)
+    .untagged();
+    h.dscp = FieldValue::Known(0);
+    h.ecn = FieldValue::Known(0);
+    h.src_mac = FieldValue::Unknown;
+    h.dst_mac = FieldValue::Unknown;
+    h.encap = vec![Encap::Vxlan {
+        src: "192.0.2.1".parse().unwrap(),
+        dst: "192.0.2.2".parse().unwrap(),
+        vni,
+    }];
+    let inner = Header::request(
+        "198.51.100.21".parse().unwrap(),
+        "203.0.113.22".parse().unwrap(),
+        PROTO_TCP,
+    );
+    PacketSet::single(arena, &inner).encapsulate(&h).done
+}
+
+fn vni() -> impl Strategy<Value = u32> {
+    prop_oneof![0u32..64, 0u32..(1 << 24)]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn the_address_partition_agrees_with_the_host_prefixes(
+        addrs in prop::collection::vec(address(), 0..30),
+        dsts in prop::collection::vec((prefix(), 1u8..200), 1..6),
+        groups in 1u32..4,
+        unknown in any::<bool>(),
+    ) {
+        let mut addrs = addrs;
+        addrs.sort();
+        addrs.dedup();
+        let arena = SetArena::standalone();
+        let all = spec_set(&arena, &dsts, unknown);
+        let key = |i: usize| u32::try_from(i).unwrap() % groups;
+        let part = all.partition_by_address(AddrField::Dst, &addrs, &key);
+        prop_assert!(arena.fault().is_none());
+        prop_assert!(part.uncertain.difference(&all).is_empty());
+        prop_assert!(unknown || part.uncertain.is_empty());
+        let known = all.difference(&part.uncertain);
+        let host = |i: usize| known.in_prefix(AddrField::Dst, &Prefix::host(addrs[i]));
+        let (want, rest) = reference_values(&known, addrs.len(), &host, &key);
+        prop_assert_eq!(groups_of(&part), want);
+        prop_assert_eq!(&part.unmatched, &rest);
+    }
+
+    #[test]
+    fn the_vni_partition_agrees_with_the_vni_split(
+        sent in prop::collection::vec(vni(), 1..8),
+        vnis in prop::collection::vec(vni(), 0..12),
+        groups in 1u32..4,
+    ) {
+        let mut vnis = vnis;
+        vnis.sort();
+        vnis.dedup();
+        let arena = SetArena::standalone();
+        let all = sent
+            .iter()
+            .map(|v| vxlan(&arena, *v))
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        let key = |i: usize| u32::try_from(i).unwrap() % groups;
+        prop_assert!(!all.is_empty());
+        prop_assert_eq!(all.vxlan(), all.clone());
+        let part = all.partition_by_vxlan_vni(&vnis, &key);
+        prop_assert!(arena.fault().is_none());
+        prop_assert!(part.uncertain.is_empty());
+        let one = |i: usize| all.vxlan_vni(vnis[i]);
+        let (want, rest) = reference_values(&all, vnis.len(), &one, &key);
+        prop_assert_eq!(groups_of(&part), want);
+        prop_assert_eq!(&part.unmatched, &rest);
     }
 }

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::{
-    EndpointId, FunctionId, Header, InterfaceId, NeighbourTarget, PROTO_TCP, Prefix, PrefixTable,
-    Rewrite, SourceSpan, TriePrefixTable, VerdictKind, VrfId,
+    EndpointId, FunctionId, Header, InterfaceId, NeighbourTarget, PROTO_TCP, Rewrite, SourceSpan,
+    VerdictKind, VrfId,
 };
 use rsim_engine::{Answer, Endpoint, Executor, Query, ReplyResult, Twin, TwinBuilder};
 use rsim_functions::{
@@ -243,7 +243,7 @@ fn add_isp(b: &mut TwinBuilder) {
         fallback: None,
         local: None,
     });
-    let mut neighbours: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+    let mut neighbours = rsim_functions::NeighbourTable::new();
     for (addr, iface, target, mac) in [
         (
             "198.51.100.77",
@@ -259,7 +259,7 @@ fn add_isp(b: &mut TwinBuilder) {
         ),
     ] {
         neighbours.insert(
-            Prefix::host(ip(addr)),
+            ip(addr),
             vec![Neighbour {
                 interface: eth(iface),
                 target,

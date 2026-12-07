@@ -1071,6 +1071,7 @@ impl L<'_> {
                         )
                     });
                     self.add(Layer3HandOff {
+                        compiled: Default::default(),
                         tags: rsim_functions::TagRules::not_known(None),
                         meta,
                         unknown_mac_reason,

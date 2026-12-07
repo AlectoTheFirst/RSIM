@@ -332,6 +332,7 @@ proptest! {
             h.inner_vlan = FieldValue::Known(20);
         }
         let f = HostPort {
+table: Default::default(),
             meta: Meta::new("n1/tap101i0/check", "n1", &tippingpoint()),
             port: "tap101i0".into(),
             state,

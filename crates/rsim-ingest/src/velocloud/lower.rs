@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use rsim_core::{
     AddrCond, FieldValue, FunctionId, InterfaceId, Match, NetFunction, NextHop, ObjectId, PortCond,
-    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, ValueCond, VrfId,
+    Prefix, ReasonCode, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -667,7 +667,7 @@ impl<'a> L<'a> {
                 .collect();
             self.add(NextHopResolution {
                 meta,
-                neighbours: TriePrefixTable::new(),
+                neighbours: Default::default(),
                 complete: false,
                 egress,
                 point_to_point: BTreeMap::new(),
@@ -1791,7 +1791,7 @@ impl<'a> L<'a> {
         }
         self.add(NextHopResolution {
             meta,
-            neighbours: TriePrefixTable::new(),
+            neighbours: Default::default(),
             complete: false,
             egress,
             point_to_point: p2p,
@@ -1932,7 +1932,7 @@ impl<'a> L<'a> {
         let meta = self.meta("nexthop/wan", self.span());
         self.add(NextHopResolution {
             meta,
-            neighbours: TriePrefixTable::new(),
+            neighbours: Default::default(),
             complete: false,
             egress,
             point_to_point: p2p,
@@ -2344,7 +2344,7 @@ fn transport(
     functions.push(Arc::new(transport));
     functions.push(Arc::new(NextHopResolution {
         meta: meta("nexthop", all.clone()),
-        neighbours: TriePrefixTable::new(),
+        neighbours: Default::default(),
         complete: false,
         egress,
         point_to_point: p2p,

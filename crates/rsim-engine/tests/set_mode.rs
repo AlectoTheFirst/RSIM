@@ -324,6 +324,7 @@ fn mcast_twin() -> Twin {
         spans: Vec::new(),
     };
     b.add(MulticastLookup {
+        compiled: Default::default(),
         meta: Meta::new("sw/mroute", "sw", &nxos()),
         routes: [(
             VrfId::new("default"),

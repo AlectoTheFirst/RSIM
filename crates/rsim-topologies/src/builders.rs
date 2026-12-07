@@ -2,13 +2,13 @@
 
 use rsim_core::{
     AddrCond, EndpointId, FunctionId, InterfaceId, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable, ValueCond, VrfId, ZoneId,
+    Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint, TwinBuilder};
 use rsim_functions::{
-    AclMatch, Egress, EgressMode, Ingress, Link, Meta, Neighbour, NextHopResolution, Route,
-    RouteKind, RouteLookup, RouteNextHop, Rule, RuleAction, SessionCommit, SessionLookup,
-    StateActions, VendorProfile, VrfSelection, ZoneLookup, ZoneRole,
+    AclMatch, Egress, EgressMode, Ingress, Link, Meta, Neighbour, NeighbourTable,
+    NextHopResolution, Route, RouteKind, RouteLookup, RouteNextHop, Rule, RuleAction,
+    SessionCommit, SessionLookup, StateActions, VendorProfile, VrfSelection, ZoneLookup, ZoneRole,
 };
 
 use crate::helpers::*;
@@ -145,9 +145,8 @@ impl Dev {
         egress: &[&str],
         line: u32,
     ) -> NextHopResolution {
-        let mut table: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+        let mut table = NeighbourTable::new();
         for (i, (addr, iface, target)) in entries.iter().enumerate() {
-            let p = Prefix::host(ip(addr));
             let n = Neighbour {
                 interface: InterfaceId::new(*iface),
                 target: match target {
@@ -161,9 +160,7 @@ impl Dev {
                 spans: vec![SourceSpan::line(format!("{}.arp", self.name), i as u32 + 1)],
                 assumption: None,
             };
-            let mut v = table.get(&p).cloned().unwrap_or_default();
-            v.push(n);
-            table.insert(p, v);
+            table.push(ip(addr), n);
         }
         NextHopResolution {
             meta: self.meta("nexthop", line, line),

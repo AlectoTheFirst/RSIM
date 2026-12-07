@@ -902,6 +902,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         let check = l.id(&format!("{}/check", b.name));
         let meta = l.meta(&format!("{}/check", b.name), vec![b.span.clone()]);
         l.push(HostPort {
+            table: Default::default(),
             meta,
             port: PortId::new(&b.name),
             state: PortState::NotLowered(layer3.clone()),
@@ -973,6 +974,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         }
         let meta = l.meta(&format!("{}/check", p.port), spans);
         l.push(HostPort {
+            table: Default::default(),
             meta,
             port: pid.clone(),
             state: p.state.clone(),
