@@ -325,9 +325,11 @@ impl TwinBuilder {
             let mut attachments = self.attachments;
             attachments.sort();
             attachments.dedup();
+            attachments.shrink_to_fit();
             let mut edges = self.edges;
             edges.sort();
             edges.dedup();
+            edges.shrink_to_fit();
             let ingress_table = ingress_table(&attachments, &edges, &ingress);
             Ok(Twin {
                 ingress_table,
@@ -567,6 +569,13 @@ fn ingress_table(
             t.insert(*p, merged);
         }
     }
+    for cs in t.values_mut() {
+        for c in cs.iter_mut() {
+            c.spans.shrink_to_fit();
+        }
+        cs.shrink_to_fit();
+    }
+    t.shrink_to_fit();
     t
 }
 
