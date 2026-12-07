@@ -470,6 +470,28 @@ fn equal_cost_paths_are_shown_one_by_one() {
 }
 
 #[test]
+fn the_ecmp_paths_with_the_same_delivered_packets_share_1_reply() {
+    let twin = ecmp().build().unwrap();
+    let a = run(&twin, "client", tcp("10.1.0.10", 40000, "10.4.0.10", 80));
+    let ran: Vec<&std::sync::Arc<Answer>> = a
+        .replies
+        .iter()
+        .map(|r| match &r.result {
+            rsim_engine::ReplyResult::Ran(x) => x,
+            rsim_engine::ReplyResult::NotRun(why) => panic!("{why}"),
+        })
+        .collect();
+    assert_eq!(
+        a.replies
+            .iter()
+            .map(|r| r.forward_branch)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(std::sync::Arc::ptr_eq(ran[0], ran[1]));
+}
+
+#[test]
 fn a_query_past_the_branch_limit_ends_as_unknown_with_the_reason_step_budget() {
     let twin = ecmp().build().unwrap();
     let q = Query::path(&twin, &tcp("10.1.0.10", 40000, "10.4.0.10", 80));
