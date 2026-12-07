@@ -401,6 +401,10 @@ pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
 /// section "Change the EtherType for Q-in-Q" of the chapter of
 /// [`TUNNEL_TPID`]. The line `switchport dot1q ethertype` is unhandled. A
 /// frame with another TPID is `Unknown`.
+///
+/// A routed sub-interface reads 1 tag, from `encapsulation dot1q
+/// <vlan-id>`. The Cisco Nexus 9000 Series NX-OS Interfaces Configuration
+/// Guide gives no form with a second tag for a routed sub-interface.
 pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
 
 /// The VLANs that a VLAN mapping cannot use. The chapter of
