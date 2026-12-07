@@ -135,6 +135,22 @@ fn flood_unknown_and_deliver_capable_ecmp_outrank_exit() {
 }
 
 #[test]
+fn a_flood_with_a_delivered_copy_and_an_unknown_copy_has_the_kind_deliver() {
+    let unk = Summary::Same(Verdict::Unknown(Reason::new(
+        ReasonCode::NotCollected,
+        "mac table not collected",
+    )));
+    assert_eq!(
+        combine_flood(&[deliver("hub1"), unk.clone()]),
+        Summary::SameKind(VerdictKind::Deliver)
+    );
+    assert_eq!(
+        combine_flood(&[unk, deliver("hub1")]),
+        Summary::SameKind(VerdictKind::Deliver)
+    );
+}
+
+#[test]
 fn combine_candidates_single_is_idempotent_and_two_depends_on_path_are_unknown() {
     let dep_unk =
         Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Unknown]));

@@ -541,7 +541,8 @@ fn flood_rank(k: VerdictKind) -> u8 {
 }
 
 /// Combines the results of the copies of a flood under the precedence order
-/// `Drop < Exit < Unknown < Deliver`.
+/// `Drop < Exit < Unknown < Deliver`. A delivered flood with a copy whose
+/// result can be `Unknown` has the kind `Deliver` and no single verdict.
 pub fn combine_flood(copies: &[Summary]) -> Summary {
     if copies.is_empty() {
         unreachable!("a flood has at least one copy");
@@ -561,6 +562,13 @@ pub fn combine_flood(copies: &[Summary]) -> Summary {
         .collect();
     if reachable.len() == 1 {
         let k = *reachable.iter().next().expect("non-empty reachable kinds");
+        if k == VerdictKind::Deliver
+            && copies
+                .iter()
+                .any(|c| c.kinds().contains(&VerdictKind::Unknown))
+        {
+            return Summary::SameKind(k);
+        }
         let mut single_verdict: Option<&Verdict> = None;
         let mut same_verdict = true;
         for c in copies {

@@ -1786,16 +1786,32 @@ fn mac_loop() -> TwinBuilder {
 }
 
 #[test]
-fn a_routing_loop_that_rewrites_unstated_macs_is_one_branch() {
+fn a_routing_loop_that_rewrites_unstated_macs_ends_in_a_loop_on_each_branch() {
     let twin = mac_loop().build().unwrap();
     let q =
         Query::path(&twin, &tcp("192.0.2.10", 40000, "203.0.113.1", 80)).with_ingress("r1", "eth1");
     let a = Executor::new(&twin).run(&q).unwrap();
-    assert_eq!(a.branches().count(), 1);
-    assert!(matches!(
-        a.verdict(),
-        Some(Verdict::Drop(r)) if r.code == ReasonCode::Loop
-    ));
+    // Each request loops at the first function whose earlier visit held the
+    // request with the same current header.
+    let ends: Vec<String> = a
+        .branches()
+        .map(|br| match br.verdict {
+            Verdict::Drop(r) if r.code == ReasonCode::Loop => r.detail.clone(),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            "loop at r1/vrf",
+            "loop at r1/out/eth1",
+            "loop at r2/in/eth1"
+        ]
+    );
+    assert_eq!(
+        a.single_summary(),
+        Some(&Summary::SameKind(rsim_core::VerdictKind::Drop))
+    );
 }
 
 #[test]
@@ -1890,4 +1906,265 @@ fn host_resolution_with_2_gateways_partitions_each_candidate() {
     );
     // The packet to the local host is one plain branch.
     assert_eq!(out.iter().filter(|b| b.alternative.is_none()).count(), 1);
+}
+
+/// The summaries of the parts of `a` that hold an original request of `o`.
+fn summaries_of(a: &rsim_engine::Answer, o: &PacketSet) -> Vec<Summary> {
+    let o = o.project_original();
+    a.summary
+        .iter()
+        .filter(|p| !p.packets.intersect(&o).is_empty())
+        .map(|p| p.summary.clone())
+        .collect()
+}
+
+fn delivered_to_r1() -> Verdict {
+    Verdict::Deliver(rsim_core::Destination::Device(DeviceId::new("r1")))
+}
+
+/// A flood with 2 copies. Copy 0 sends all packets to `loop_next`. Copy 1
+/// delivers the packets with the source 192.0.2.1 and drops the others.
+#[derive(Clone, Debug, PartialEq)]
+struct LoopFlood {
+    meta: Meta,
+    loop_next: FunctionId,
+}
+
+impl NetFunction for LoopFlood {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> rsim_core::FunctionKind {
+        rsim_core::FunctionKind::Flood
+    }
+    fn device(&self) -> Option<&DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        &self.meta.provenance
+    }
+    fn qos_reads(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<rsim_core::HeaderField> {
+        Vec::new()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<rsim_core::Dependency> {
+        Vec::new()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.loop_next.clone()]
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let copy = |index: u32| rsim_core::FloodCopy {
+            flood: self.meta.id.clone(),
+            key: String::new(),
+            port: PortId::new(format!("p{index}")),
+            index,
+            count: 2,
+        };
+        let split = input.split(&RulePredicate::exact(MatchFields {
+            src_ip: rsim_core::AddrCond::prefixes(&["192.0.2.1/32"]),
+            ..MatchFields::any()
+        }));
+        let mut out = Vec::new();
+        let mut push = |set: PacketSet, outcome: Outcome, index: u32| {
+            if set.is_empty() {
+                return;
+            }
+            let mut b = self.meta.branch(
+                set,
+                outcome,
+                Reason::new(ReasonCode::Passed, "flood copy"),
+                ctx.clone(),
+                state,
+            );
+            b.flood_copy = Some(copy(index));
+            out.push(b);
+        };
+        push(input.clone(), Outcome::Forward(self.loop_next.clone()), 0);
+        push(
+            split.matched.clone(),
+            Outcome::Deliver(rsim_core::Destination::Device(DeviceId::new("r1"))),
+            1,
+        );
+        push(split.unmatched.union(&split.uncertain), Outcome::Drop, 1);
+        out
+    }
+}
+
+/// A source NAT to 192.0.2.1 after copy 0 of a flood, back to the flood.
+fn flood_snat_loop() -> rsim_engine::Twin {
+    let r1 = Dev::new("r1", generic_router());
+    let mut b = TwinBuilder::new();
+    b.add(r1.ingress("eth0", "flood", 1));
+    b.add(LoopFlood {
+        meta: Meta::new("r1/flood", "r1", &generic_router()),
+        loop_next: fid("r1/snat"),
+    });
+    b.add(Pass {
+        rewrite: Rewrite {
+            src_ip: Some(FieldValue::Known(ip("192.0.2.1"))),
+            ..Rewrite::default()
+        },
+        ..Pass::new("r1/snat", "r1/flood")
+    });
+    b.build().unwrap()
+}
+
+#[test]
+fn a_flood_copy_that_rewrites_to_the_header_of_another_request_delivers_as_in_a_path_query() {
+    let twin = flood_snat_loop();
+    let o1 = tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+    let o2 = tcp("192.0.2.2", 40000, "198.51.100.1", 80);
+    let path = Executor::new(&twin)
+        .run(&Query::path(&twin, &o2).with_ingress("r1", "eth0"))
+        .unwrap();
+    assert_eq!(
+        path.verdict(),
+        Some(&delivered_to_r1()),
+        "{:?}",
+        path.summary
+    );
+    let arena = twin.arena(None);
+    let o2_set = single(&arena, o2);
+    let set = single(&arena, o1).union(&o2_set);
+    let a = Executor::new(&twin)
+        .run(&Query::set(set).with_ingress("r1", "eth0").without_reply())
+        .unwrap();
+    assert_eq!(
+        summaries_of(&a, &o2_set),
+        [Summary::Same(delivered_to_r1())],
+        "{:?}",
+        a.summary
+    );
+}
+
+/// A firewall that commits the session of the packets from eth0 and sends
+/// them to eth1. On eth1, the packets of a session go through a source NAT
+/// to 192.0.2.1 and back to eth1, and the other packets are delivered.
+fn session_snat_loop() -> rsim_engine::Twin {
+    let profile = generic_router();
+    let r1 = Dev::new("r1", profile.clone());
+    let vrf = |id: &str, next: &str| Pass {
+        vrf: Some(rsim_core::VrfId::new("default")),
+        provides: vec![ContextAttr::Vrf],
+        ..Pass::new(id, next)
+    };
+    let mut b = TwinBuilder::new();
+    b.add(r1.ingress("eth0", "vrf0", 1));
+    b.add(vrf("r1/vrf0", "r1/lookup0"));
+    b.add(rsim_functions::SessionLookup {
+        meta: Meta::new("r1/lookup0", "r1", &profile),
+        next: fid("r1/commit"),
+        states: rsim_functions::StateActions::default(),
+    });
+    b.add(rsim_functions::SessionCommit {
+        meta: Meta::new("r1/commit", "r1", &profile),
+        next: fid("r1/out"),
+        keep_untranslated: true,
+    });
+    b.add(Pass::new("r1/out", "r1/in/eth1"));
+    b.add(r1.ingress("eth1", "vrf1", 2));
+    b.add(vrf("r1/vrf1", "r1/lookup1"));
+    b.add(rsim_functions::SessionLookup {
+        meta: Meta::new("r1/lookup1", "r1", &profile),
+        next: fid("r1/bypass"),
+        states: rsim_functions::StateActions::default(),
+    });
+    b.add(rsim_functions::SessionBypass {
+        meta: Meta::new("r1/bypass", "r1", &profile),
+        established: fid("r1/snat"),
+        next: fid("r1/deliver"),
+    });
+    b.add(Pass {
+        rewrite: Rewrite {
+            src_ip: Some(FieldValue::Known(ip("192.0.2.1"))),
+            ..Rewrite::default()
+        },
+        ..Pass::new("r1/snat", "r1/in/eth1")
+    });
+    b.add(rsim_functions::DeviceDelivery {
+        meta: Meta::new("r1/deliver", "r1", &profile),
+    });
+    b.build().unwrap()
+}
+
+#[test]
+fn a_session_of_another_request_with_the_same_current_header_is_not_a_loop() {
+    let twin = session_snat_loop();
+    let o1 = tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+    let o2 = tcp("192.0.2.2", 40000, "198.51.100.1", 80);
+    let path = Executor::new(&twin)
+        .run(
+            &Query::path(&twin, &o2)
+                .with_ingress("r1", "eth0")
+                .without_reply(),
+        )
+        .unwrap();
+    assert_eq!(
+        path.verdict(),
+        Some(&delivered_to_r1()),
+        "{:?}",
+        path.summary
+    );
+    let arena = twin.arena(None);
+    let o2_set = single(&arena, o2);
+    let set = single(&arena, o1).union(&o2_set);
+    let a = Executor::new(&twin)
+        .run(&Query::set(set).with_ingress("r1", "eth0").without_reply())
+        .unwrap();
+    assert_eq!(
+        summaries_of(&a, &o2_set),
+        [Summary::Same(delivered_to_r1())],
+        "{:?}",
+        a.summary
+    );
+}
+
+#[test]
+fn a_branch_that_clears_a_provided_attribute_kept_by_its_edge_is_a_violation() {
+    let profile = generic_router();
+    let decap = rsim_functions::VcmpDecap {
+        meta: Meta::new("r1/decap", "r1", &profile),
+        segments: [(1, (rsim_core::VrfId::new("blue"), fid("r1/segment")))].into(),
+        plain: Some(fid("r1/plain")),
+    };
+    assert!(decap.provides().contains(&ContextAttr::Vrf));
+    assert!(decap.provides_to(&fid("r1/plain")).is_empty());
+    assert!(decap.clears_to(&fid("r1/plain")).is_empty());
+    let twin = TwinBuilder::new().build().unwrap();
+    let input = single(
+        &twin.arena(None),
+        tcp("192.0.2.1", 40000, "198.51.100.1", 80),
+    );
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("red")),
+        ..Context::default()
+    };
+    let to_plain = |c: Context| {
+        Branch::new(
+            input.clone(),
+            Outcome::Forward(fid("r1/plain")),
+            Reason::new(ReasonCode::Passed, "test"),
+            c,
+            FlowState::new(),
+            Delay::zero(),
+        )
+    };
+    assert!(check_structure(&decap, &ctx, &[to_plain(ctx.clone())]).is_ok());
+    let err = check_structure(&decap, &ctx, &[to_plain(Context::default())]).unwrap_err();
+    assert!(
+        matches!(&err, rsim_engine::ExecError::ContractViolation { function, .. } if *function == fid("r1/decap")),
+        "{err:?}"
+    );
 }
