@@ -607,9 +607,22 @@ impl Twin {
         &self.base
     }
 
-    /// A new arena for the packet sets of one query.
+    /// A new arena for the packet sets of one query, with the table room of
+    /// the earlier summary arenas on this twin (`SetArena::for_summary`).
     pub fn arena(&self, budget: Option<usize>) -> Arc<SetArena> {
-        SetArena::new(&self.base, budget)
+        SetArena::for_summary(&self.base, budget)
+    }
+
+    /// A new arena for one run of a query, with the table room of the
+    /// earlier runs on this twin (`SetArena::for_run`).
+    pub fn run_arena(&self, budget: Option<usize>) -> Arc<SetArena> {
+        SetArena::for_run(&self.base, budget)
+    }
+
+    /// A new arena for the summaries of a query, with the table room of the
+    /// earlier summary arenas on this twin (`SetArena::for_summary`).
+    pub fn summary_arena(&self) -> Arc<SetArena> {
+        SetArena::for_summary(&self.base, None)
     }
 
     /// The fault of the frozen base, if its validation fails.

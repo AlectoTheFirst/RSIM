@@ -415,10 +415,15 @@ impl Dd {
     }
 
     /// Builds the unique table again after [`Dd::release_tables`].
+    #[inline]
     fn restore_unique(&mut self) {
-        if !self.unique_released {
-            return;
+        if self.unique_released {
+            self.rebuild_unique();
         }
+    }
+
+    #[cold]
+    fn rebuild_unique(&mut self) {
         self.unique_released = false;
         let first = usize::from(self.base.is_none());
         let mut unique = Map::default();
