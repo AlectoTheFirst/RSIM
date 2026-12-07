@@ -4540,13 +4540,13 @@ fn pve_host_routes(
             r.col
                 .routes
                 .iter()
-                .filter(|x| *x.protocol == *"bgp")
+                .filter(|x| x.protocol == collected::RouteProtocol::Bgp)
                 .map(move |x| (d, x))
         })
         .chain(switches.iter().flat_map(|(d, (_, col, _, _))| {
             col.routes
                 .iter()
-                .filter(|x| x.protocol.split('-').next() == Some("bgp"))
+                .filter(|x| x.protocol.as_str().split('-').next() == Some("bgp"))
                 .map(move |x| (d, x))
         }));
     let mut groups: BTreeMap<(&String, String, String), Vec<&collected::RouteRow>> =
@@ -6107,7 +6107,7 @@ fn known(b: BTreeMap<String, u64>) -> BTreeMap<String, Option<u64>> {
 fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
     col.routes
         .iter()
-        .filter(|r| r.selected && !r.protocol.starts_with("ospf"))
+        .filter(|r| r.selected && !r.protocol.as_str().starts_with("ospf"))
         .filter_map(|r| match r.prefix.text().as_str() {
             "0.0.0.0/0" => Some((r.vrf.to_string(), rsim_routing::ospf::Version::V2)),
             "::/0" => Some((r.vrf.to_string(), rsim_routing::ospf::Version::V3)),

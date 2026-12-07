@@ -605,7 +605,7 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
     for r in col
         .routes
         .iter()
-        .filter(|r| r.selected && *r.protocol == *"bgp")
+        .filter(|r| r.selected && r.protocol == crate::collected::RouteProtocol::Bgp)
     {
         let Some(prefix) = r.prefix.value() else {
             continue;

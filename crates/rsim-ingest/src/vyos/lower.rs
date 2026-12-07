@@ -25,7 +25,7 @@ use rsim_routing::{Candidate, Platform, install};
 
 use crate::ospf::routes::OspfRoutes;
 
-use crate::collected::{Collected, Typed};
+use crate::collected::{Collected, RouteProtocol, Typed};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
 use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
 use crate::vyos::config::{Action, Config, Family, Interface, Kind, Lines, RuleMatch, Side};
@@ -1373,14 +1373,14 @@ impl L<'_> {
             };
             let seeded = r.interface.as_deref().is_some_and(|i| access.contains(i))
                 && !given.contains(&p)
-                && *r.protocol != *"kernel";
+                && r.protocol != RouteProtocol::Kernel;
             routes.entry(p).or_insert_with(|| {
-                if matches!(&*r.protocol, "ospf" | "ospf6") {
+                if matches!(r.protocol, RouteProtocol::Ospf | RouteProtocol::Ospf6) {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
                         class: ospf.class(p),
                     }
-                } else if *r.protocol == *"bgp"
+                } else if r.protocol == RouteProtocol::Bgp
                     && let Some(b) = &bgp
                 {
                     rsim_guard::CollectedRoute {
@@ -1393,7 +1393,7 @@ impl L<'_> {
                         class: rsim_guard::Class::Seeded,
                     }
                 } else {
-                    guard_route(&r.protocol)
+                    guard_route(r.protocol.as_str())
                 }
             });
         }
@@ -1415,7 +1415,10 @@ impl L<'_> {
             col.routes
                 .iter()
                 .filter(|r| r.selected && *r.vrf == *VRF)
-                .filter_map(|r| Some((r.prefix.value()?, r.distance, r.metric))),
+                .filter_map(|r| {
+                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                    Some((r.prefix.value()?, d, m))
+                }),
         );
         crate::scenario::finish(
             self.pass,
@@ -1512,11 +1515,11 @@ impl L<'_> {
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let kind = match &*rows[0].protocol {
-                    "connected" => RouteKind::Connected,
-                    "local" => RouteKind::Local,
+                let kind = match &rows[0].protocol {
+                    RouteProtocol::Connected => RouteKind::Connected,
+                    RouteProtocol::Local => RouteKind::Local,
                     word => route_kind(
-                        word,
+                        word.as_str(),
                         super::profile::LEARNED_WORDS,
                         super::profile::STATIC_WORDS,
                     ),
@@ -2284,7 +2287,7 @@ fn resolver(
             continue;
         };
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-        let target = if *rows[0].protocol == *"local" {
+        let target = if rows[0].protocol == RouteProtocol::Local {
             Target::Local
         } else if null_route(rows, v1) {
             Target::Null

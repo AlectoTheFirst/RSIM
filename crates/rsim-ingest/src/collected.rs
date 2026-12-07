@@ -1,9 +1,11 @@
 //! The collected state of a device: the rows of the tables of the snapshot
 //! store.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -46,7 +48,7 @@ impl Canonical for Mac {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Typed<T> {
     Value(T),
-    Text(Box<str>),
+    Text(Arc<str>),
 }
 
 impl<T: Canonical> Typed<T> {
@@ -124,6 +126,203 @@ impl<T: Canonical> PartialEq<&str> for Typed<T> {
     }
 }
 
+impl<T: Canonical> Typed<T> {
+    /// The cell of the text `text`, with the text of a [`Typed::Text`] from
+    /// `w`.
+    fn read(text: &str, w: &mut Words) -> Self {
+        match text.parse::<T>() {
+            Ok(v) if v.canonical() == text => Typed::Value(v),
+            _ => Typed::Text(w.get(text)),
+        }
+    }
+}
+
+/// A text of a text column. The handle is 1 pointer, and the rows of a read
+/// share 1 handle for each text.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Word(Arc<Box<str>>);
+
+impl Word {
+    /// True if `a` and `b` are 1 handle.
+    pub fn ptr_eq(a: &Word, b: &Word) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
+    }
+}
+
+impl Deref for Word {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Word {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Word {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Word {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for Word {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self.0, f)
+    }
+}
+
+impl From<&str> for Word {
+    fn from(text: &str) -> Self {
+        Word(Arc::new(text.into()))
+    }
+}
+
+impl From<String> for Word {
+    fn from(text: String) -> Self {
+        Word(Arc::new(text.into_boxed_str()))
+    }
+}
+
+impl From<&String> for Word {
+    fn from(text: &String) -> Self {
+        Word::from(text.as_str())
+    }
+}
+
+impl PartialEq<str> for Word {
+    fn eq(&self, other: &str) -> bool {
+        **self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for Word {
+    fn eq(&self, other: &&str) -> bool {
+        **self.0 == **other
+    }
+}
+
+/// The protocol of a route of the collected RIB. A variant is a protocol
+/// word of FRR or an NX-OS client name. [`RouteProtocol::Other`] holds each
+/// other text, for example the NX-OS client `ospf-1` or `bgp-65000`. The
+/// text of a value is the text of the cell.
+#[derive(Clone)]
+pub enum RouteProtocol {
+    Kernel,
+    Connected,
+    Direct,
+    Local,
+    Static,
+    Rip,
+    Ripng,
+    Ospf,
+    Ospf6,
+    Isis,
+    Eigrp,
+    Bgp,
+    Hsrp,
+    Vrrp,
+    Other(Word),
+}
+
+impl RouteProtocol {
+    /// The variant of the text `text`, `None` for a text of no variant.
+    fn known(text: &str) -> Option<Self> {
+        Some(match text {
+            "kernel" => RouteProtocol::Kernel,
+            "connected" => RouteProtocol::Connected,
+            "direct" => RouteProtocol::Direct,
+            "local" => RouteProtocol::Local,
+            "static" => RouteProtocol::Static,
+            "rip" => RouteProtocol::Rip,
+            "ripng" => RouteProtocol::Ripng,
+            "ospf" => RouteProtocol::Ospf,
+            "ospf6" => RouteProtocol::Ospf6,
+            "isis" => RouteProtocol::Isis,
+            "eigrp" => RouteProtocol::Eigrp,
+            "bgp" => RouteProtocol::Bgp,
+            "hsrp" => RouteProtocol::Hsrp,
+            "vrrp" => RouteProtocol::Vrrp,
+            _ => return None,
+        })
+    }
+
+    /// The protocol of the text `text`, with the text of a
+    /// [`RouteProtocol::Other`] from `w`.
+    fn read(text: &str, w: &mut Words) -> Self {
+        Self::known(text).unwrap_or_else(|| RouteProtocol::Other(w.word(text)))
+    }
+
+    /// The text of the cell.
+    pub fn as_str(&self) -> &str {
+        match self {
+            RouteProtocol::Kernel => "kernel",
+            RouteProtocol::Connected => "connected",
+            RouteProtocol::Direct => "direct",
+            RouteProtocol::Local => "local",
+            RouteProtocol::Static => "static",
+            RouteProtocol::Rip => "rip",
+            RouteProtocol::Ripng => "ripng",
+            RouteProtocol::Ospf => "ospf",
+            RouteProtocol::Ospf6 => "ospf6",
+            RouteProtocol::Isis => "isis",
+            RouteProtocol::Eigrp => "eigrp",
+            RouteProtocol::Bgp => "bgp",
+            RouteProtocol::Hsrp => "hsrp",
+            RouteProtocol::Vrrp => "vrrp",
+            RouteProtocol::Other(w) => w,
+        }
+    }
+}
+
+/// 2 protocols are equal when their texts are equal.
+impl PartialEq for RouteProtocol {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for RouteProtocol {}
+
+impl fmt::Display for RouteProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for RouteProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&str> for RouteProtocol {
+    fn from(text: &str) -> Self {
+        Self::known(text).unwrap_or_else(|| RouteProtocol::Other(text.into()))
+    }
+}
+
+impl From<String> for RouteProtocol {
+    fn from(text: String) -> Self {
+        Self::known(&text).unwrap_or_else(|| RouteProtocol::Other(text.into()))
+    }
+}
+
+impl From<&String> for RouteProtocol {
+    fn from(text: &String) -> Self {
+        RouteProtocol::from(text.as_str())
+    }
+}
+
 /// An address of an interface, for example `192.0.2.1/24`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddressRow {
@@ -135,21 +334,23 @@ pub struct AddressRow {
 /// A route of the collected RIB.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteRow {
-    pub vrf: Arc<str>,
+    pub vrf: Word,
     pub prefix: Typed<Prefix>,
-    pub protocol: Arc<str>,
+    pub protocol: RouteProtocol,
     pub selected: bool,
     /// The next hop. An NX-OS next hop with a `%vrf` suffix is a text.
     pub next_hop: Option<Typed<IpAddr>>,
-    pub interface: Option<Arc<str>>,
+    pub interface: Option<Word>,
     /// The kind of the next hop of the column `kind`: `forward`,
     /// `blackhole`, `reject` or `unreachable`. `None` in a row whose source
     /// does not give it and in a row of a routes table of version 1.
-    pub kind: Option<Arc<str>>,
-    /// The administrative distance, `None` in a row that does not hold it.
-    pub distance: Option<u64>,
-    /// The metric, `None` in a row that does not hold it.
-    pub metric: Option<u64>,
+    pub kind: Option<Word>,
+    /// The administrative distance, `None` in a row that does not hold it
+    /// and in a row whose value is above 255.
+    pub distance: Option<u8>,
+    /// The metric, `None` in a row that does not hold it and in a row whose
+    /// value is above `u32::MAX`.
+    pub metric: Option<u32>,
     pub span: SourceSpan,
 }
 
@@ -229,17 +430,29 @@ fn row_number(index: u64) -> u32 {
     u32::try_from(index + 1).unwrap_or(u32::MAX)
 }
 
-/// One `Arc` for each text of the text columns of a read.
+/// One `Arc` and one [`Word`] for each text of the text columns of a read.
 #[derive(Default)]
-struct Words(BTreeSet<Arc<str>>);
+struct Words {
+    arcs: BTreeSet<Arc<str>>,
+    words: BTreeSet<Word>,
+}
 
 impl Words {
     fn get(&mut self, s: &str) -> Arc<str> {
-        if let Some(a) = self.0.get(s) {
+        if let Some(a) = self.arcs.get(s) {
             return a.clone();
         }
         let a: Arc<str> = Arc::from(s);
-        self.0.insert(a.clone());
+        self.arcs.insert(a.clone());
+        a
+    }
+
+    fn word(&mut self, s: &str) -> Word {
+        if let Some(a) = self.words.get(s) {
+            return a.clone();
+        }
+        let a = Word::from(s);
+        self.words.insert(a.clone());
         a
     }
 }
@@ -377,15 +590,15 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Vec<RouteRow> {
     (0..c.batch.num_rows())
         .filter_map(|i| {
             Some(RouteRow {
-                vrf: w.get(vrf.get(i)?),
-                prefix: Typed::new(prefix.get(i)?),
-                protocol: w.get(protocol.get(i)?),
+                vrf: w.word(vrf.get(i)?),
+                prefix: Typed::read(prefix.get(i)?, w),
+                protocol: RouteProtocol::read(protocol.get(i)?, w),
                 selected: selected.get(i).unwrap_or(false),
-                next_hop: next_hop.get(i).map(Typed::new),
-                interface: interface.get(i).map(|s| w.get(s)),
-                kind: kind.get(i).map(|s| w.get(s)),
-                distance: distance.get(i),
-                metric: metric.get(i),
+                next_hop: next_hop.get(i).map(|s| Typed::read(s, w)),
+                interface: interface.get(i).map(|s| w.word(s)),
+                kind: kind.get(i).map(|s| w.word(s)),
+                distance: distance.get(i).and_then(|d| u8::try_from(d).ok()),
+                metric: metric.get(i).and_then(|m| u32::try_from(m).ok()),
                 span: c.span(i),
             })
         })
@@ -399,8 +612,8 @@ fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Vec<NeighbourRow> {
         .filter_map(|i| {
             Some(NeighbourRow {
                 interface: w.get(interface.get(i)?),
-                ip: Typed::new(ip.get(i)?),
-                mac: mac.get(i).map(Typed::new),
+                ip: Typed::read(ip.get(i)?, w),
+                mac: mac.get(i).map(|s| Typed::read(s, w)),
                 state: state.get(i).map(|s| w.get(s)),
                 span: c.span(i),
             })
@@ -416,7 +629,7 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Vec<(LinkRow, Option<u64>)> {
         .filter_map(|i| {
             let row = LinkRow {
                 interface: w.get(interface.get(i)?),
-                mac: mac.get(i).map(Typed::new),
+                mac: mac.get(i).map(|s| Typed::read(s, w)),
                 admin_up: admin_up.get(i),
                 oper_state: oper_state.get(i).map(|s| w.get(s)),
                 parent: parent.get(i).map(|s| w.get(s)),
@@ -449,7 +662,7 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Vec<MacRow> {
         .filter_map(|i| {
             Some(MacRow {
                 vlan: vlan.get(i)?,
-                mac: Typed::new(mac.get(i)?),
+                mac: Typed::read(mac.get(i)?, w),
                 port: port.get(i).map(|s| w.get(s)),
                 kind: kind.get(i).map(|s| w.get(s)),
                 span: c.span(i),
@@ -589,7 +802,7 @@ mod tests {
             assert_eq!(r.kind, None);
             assert_eq!(r.span, row_span("r1", "routes", "b1", i as u64));
             assert!(Arc::ptr_eq(&r.span.file, &rows[0].span.file));
-            assert!(Arc::ptr_eq(&r.vrf, &rows[0].vrf));
+            assert!(Word::ptr_eq(&r.vrf, &rows[0].vrf));
         }
         assert!(matches!(rows[0].prefix, Typed::Value(_)));
         assert!(matches!(rows[2].prefix, Typed::Text(_)));
@@ -636,5 +849,122 @@ mod tests {
         assert_eq!(rows[2].ip.to_string(), "x");
         // The state column is absent.
         assert!(rows.iter().all(|r| r.state.is_none()));
+    }
+
+    #[test]
+    fn a_route_protocol_keeps_the_text_of_the_cell() {
+        let texts = [
+            "kernel",
+            "connected",
+            "direct",
+            "local",
+            "static",
+            "rip",
+            "ripng",
+            "ospf",
+            "ospf6",
+            "isis",
+            "eigrp",
+            "bgp",
+            "hsrp",
+            "vrrp",
+            "ospf-1",
+            "bgp-65000",
+            "BGP",
+            "am",
+            "unknown",
+            "",
+        ];
+        let n = texts.len();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("vrf", text(&vec![Some("default"); n])),
+            ("prefix", text(&vec![Some("192.0.2.0/24"); n])),
+            (
+                "protocol",
+                text(&texts.iter().copied().map(Some).collect::<Vec<_>>()),
+            ),
+            (
+                "distance",
+                Arc::new(UInt64Array::from(
+                    (0..n as u64).map(|i| 250 + i).collect::<Vec<u64>>(),
+                )) as ArrayRef,
+            ),
+            (
+                "metric",
+                Arc::new(UInt64Array::from(
+                    (0..n as u64)
+                        .map(|i| u64::from(u32::MAX) - 1 + i)
+                        .collect::<Vec<u64>>(),
+                )) as ArrayRef,
+            ),
+            ("blob", text(&vec![Some("b3"); n])),
+            ("index", index(n as u64)),
+        ])
+        .unwrap();
+        let mut w = Words::default();
+        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        assert_eq!(rows.len(), n);
+        for (i, (r, t)) in rows.iter().zip(texts).enumerate() {
+            assert_eq!(r.protocol.as_str(), t);
+            assert_eq!(r.protocol.to_string(), t);
+            assert_eq!(r.protocol, RouteProtocol::from(t));
+            let other = matches!(r.protocol, RouteProtocol::Other(_));
+            assert_eq!(other, i >= 14, "{t}");
+            // A distance above 255 and a metric above `u32::MAX` are not
+            // held.
+            assert_eq!(r.distance, u8::try_from(250 + i).ok(), "{i}");
+            assert_eq!(
+                r.metric,
+                u32::try_from(u64::from(u32::MAX) - 1 + i as u64).ok(),
+                "{i}"
+            );
+        }
+        assert_eq!(rows[11].protocol, RouteProtocol::Bgp);
+        assert_ne!(rows[11].protocol, rows[16].protocol);
+    }
+
+    #[test]
+    fn the_rows_of_a_read_share_the_text_of_a_protocol_and_of_a_next_hop() {
+        let batch = RecordBatch::try_from_iter(vec![
+            ("vrf", text(&[Some("default"); 2])),
+            ("prefix", text(&[Some("192.0.2.0/24"); 2])),
+            ("protocol", text(&[Some("ospf-1"); 2])),
+            ("next_hop", text(&[Some("198.51.100.1%RED"); 2])),
+            ("interface", text(&[Some("Eth1/1"); 2])),
+            ("blob", text(&[Some("b4"); 2])),
+            ("index", index(2)),
+        ])
+        .unwrap();
+        let mut w = Words::default();
+        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (RouteProtocol::Other(a), RouteProtocol::Other(b)) =
+            (&rows[0].protocol, &rows[1].protocol)
+        else {
+            panic!("ospf-1 is not a variant");
+        };
+        assert!(Word::ptr_eq(a, b));
+        let (Some(Typed::Text(a)), Some(Typed::Text(b))) = (&rows[0].next_hop, &rows[1].next_hop)
+        else {
+            panic!("198.51.100.1%RED is not an address");
+        };
+        assert!(Arc::ptr_eq(a, b));
+        assert!(Word::ptr_eq(
+            rows[0].interface.as_ref().unwrap(),
+            rows[1].interface.as_ref().unwrap()
+        ));
+    }
+
+    /// The size of a route row on main was 176 bytes: 2 `Option<u64>` of 16
+    /// bytes, 4 `Arc<str>` texts of 16 bytes, 2 typed cells of 24 bytes, a
+    /// span of 24 bytes and a bool, with the padding.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_route_row_takes_128_bytes() {
+        assert_eq!(std::mem::size_of::<RouteRow>(), 128);
+        assert_eq!(std::mem::size_of::<RouteProtocol>(), 16);
+        assert_eq!(std::mem::size_of::<Option<Word>>(), 8);
+        assert_eq!(std::mem::size_of::<Typed<Prefix>>(), 24);
+        assert_eq!(std::mem::size_of::<Option<Typed<IpAddr>>>(), 24);
+        assert_eq!(std::mem::size_of::<Typed<Mac>>(), 16);
     }
 }
