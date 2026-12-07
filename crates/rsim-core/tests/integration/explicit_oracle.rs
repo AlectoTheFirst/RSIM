@@ -282,10 +282,14 @@ proptest! {
 
     #[test]
     fn a_split_agrees_with_the_concrete_classification(a in headers(), pred in predicate(), base in any::<bool>()) {
-        let ar = if base {
-            SetArena::new(&SetBase::build([&pred]).unwrap(), None)
-        } else {
-            arena()
+        // A bounded predicate of `predicate()` whose upper match has a DSCP
+        // has a definite match outside its upper match.
+        let inverted = pred.definite() != pred.upper() && pred.upper().fields().dscp != ValueCond::Any;
+        let built = SetBase::build([&pred]);
+        prop_assert_eq!(built.is_err(), inverted);
+        let ar = match built {
+            Ok(b) if base => SetArena::new(&b, None),
+            _ => arena(),
         };
         let ea = explicit(&a);
         let s = set(&ar, &ea).split(&pred);
@@ -764,7 +768,8 @@ fn a_rewrite_of_an_unstated_tag_keeps_the_untagged_frames() {
     rw.apply_to(&mut after);
     assert_eq!(after.tag_presence().0, None);
     let rewritten = PacketSet::single(&ar, &h).rewrite(&rw);
-    assert!(rewritten.is_subset(&PacketSet::single(&ar, &after)));
+    let after = PacketSet::single(&ar, &after).forget_original();
+    assert!(rewritten.forget_original().is_subset(&after));
 }
 
 #[test]
