@@ -55,12 +55,126 @@ pub struct SetBase {
     pub(crate) encap_flag_cube: Edge,
     pub(crate) desc_plain: DescCubes,
     pub(crate) desc_encap: DescCubes,
-    pub(crate) definite: BTreeMap<Match, Edge>,
-    pub(crate) upper: BTreeMap<Match, Edge>,
+    /// The compiled matches of the predicates of the twin.
+    pub(crate) compiled: BTreeMap<Match, Compiled>,
     /// The table sizes of the run arenas on this base so far.
     run_room: Room,
     /// The table sizes of the summary arenas on this base so far.
     summary_room: Room,
+}
+
+/// The match sets of 1 [`Match`]: the definite match set and the upper
+/// match bound, each when a predicate uses it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Compiled {
+    pub(crate) definite: Option<Edge>,
+    pub(crate) upper: Option<Edge>,
+}
+
+impl Compiled {
+    fn get(&self, upper: bool) -> Option<Edge> {
+        if upper { self.upper } else { self.definite }
+    }
+
+    fn set(&mut self, upper: bool, e: Edge) {
+        if upper {
+            self.upper = Some(e);
+        } else {
+            self.definite = Some(e);
+        }
+    }
+}
+
+/// The number of matches that a worker of [`compile_all`] compiles at
+/// least.
+const MATCHES_PER_WORKER: usize = 64;
+/// The most workers of [`compile_all`].
+const MAX_WORKERS: usize = 8;
+
+/// The sides of each match that the predicates use: the definite side and
+/// the upper side.
+fn uses<'a>(
+    predicates: impl IntoIterator<Item = &'a crate::predicate::RulePredicate>,
+) -> BTreeMap<&'a Match, (bool, bool)> {
+    let mut uses: BTreeMap<&Match, (bool, bool)> = BTreeMap::new();
+    for p in predicates {
+        uses.entry(p.definite()).or_default().0 = true;
+        uses.entry(p.upper()).or_default().1 = true;
+    }
+    uses
+}
+
+/// Compiles the used sides of each match into `dd`. `workers` threads
+/// compile the matches, each into its own arena, and `dd` imports the
+/// results in the order of the matches. The nodes and the edges of `dd`
+/// are the same for each number of workers. An error is the error of the
+/// first match that fails.
+fn compile_all(
+    dd: &mut Dd,
+    uses: &BTreeMap<&Match, (bool, bool)>,
+    workers: usize,
+) -> Result<BTreeMap<Match, Compiled>, DdError> {
+    let jobs: Vec<(&Match, (bool, bool))> = uses.iter().map(|(m, u)| (*m, *u)).collect();
+    if jobs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let size = jobs.len().div_ceil(workers.max(1));
+    let parts: Vec<Result<(Dd, Vec<Compiled>), DdError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = jobs
+            .chunks(size)
+            .map(|chunk| s.spawn(move || compile_chunk(chunk)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(DdError::InvariantBroken("a compile worker panicked".into()))
+                })
+            })
+            .collect()
+    });
+    let mut table = BTreeMap::new();
+    let mut matches = jobs.iter().map(|(m, _)| *m);
+    for part in parts {
+        let (from, compiled) = part?;
+        for c in compiled {
+            let m = matches.next().expect("1 match for each result");
+            let mut import = |e: Option<Edge>| e.map(|e| dd.import(&from, e)).transpose();
+            let c = Compiled {
+                definite: import(c.definite)?,
+                upper: import(c.upper)?,
+            };
+            table.insert(m.clone(), c);
+        }
+    }
+    Ok(table)
+}
+
+/// Compiles the used sides of the matches of `chunk` into a new root arena.
+fn compile_chunk(chunk: &[(&Match, (bool, bool))]) -> Result<(Dd, Vec<Compiled>), DdError> {
+    let mut dd = Dd::new(bits::LEVELS);
+    dd.set_shadow(false);
+    let mut b = Builder { dd: &mut dd };
+    let mut out = Vec::with_capacity(chunk.len());
+    for (m, (definite, upper)) in chunk {
+        let mut c = Compiled::default();
+        if *definite {
+            c.definite = Some(b.compile(m, false)?);
+        }
+        if *upper {
+            c.upper = Some(b.compile(m, true)?);
+        }
+        out.push(c);
+    }
+    Ok((dd, out))
+}
+
+/// The number of workers of [`compile_all`] for `matches` matches.
+fn workers_for(matches: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    matches
+        .div_ceil(MATCHES_PER_WORKER)
+        .clamp(1, cores.clamp(1, MAX_WORKERS))
 }
 
 /// The most table room that an arena takes from the arenas before it.
@@ -108,6 +222,16 @@ impl SetBase {
     /// the frozen arena.
     pub fn build<'a>(
         predicates: impl IntoIterator<Item = &'a crate::predicate::RulePredicate>,
+    ) -> Result<Arc<SetBase>, DdError> {
+        let uses = uses(predicates);
+        Self::build_with(&uses, workers_for(uses.len()))
+    }
+
+    /// Builds the base with the used sides of each match, compiled by
+    /// `workers` threads.
+    fn build_with(
+        uses: &BTreeMap<&Match, (bool, bool)>,
+        workers: usize,
     ) -> Result<Arc<SetBase>, DdError> {
         let mut dd = Dd::new(bits::LEVELS);
         dd.set_shadow(false);
@@ -223,18 +347,7 @@ impl SetBase {
             desc_plain,
             desc_encap,
         ) = build_desc_base(b.dd)?;
-        let mut definite = BTreeMap::new();
-        let mut upper = BTreeMap::new();
-        for p in predicates {
-            if !definite.contains_key(p.definite()) {
-                let e = b.compile(p.definite(), false)?;
-                definite.insert(p.definite().clone(), e);
-            }
-            if !upper.contains_key(p.upper()) {
-                let e = b.compile(p.upper(), true)?;
-                upper.insert(p.upper().clone(), e);
-            }
-        }
+        let compiled = compile_all(&mut dd, uses, workers)?;
         let frozen = dd.freeze()?;
         Ok(Arc::new(SetBase {
             frozen,
@@ -260,8 +373,7 @@ impl SetBase {
             encap_flag_cube,
             desc_plain,
             desc_encap,
-            definite,
-            upper,
+            compiled,
             run_room: Room::default(),
             summary_room: Room::default(),
         }))
@@ -296,8 +408,8 @@ pub(crate) enum MapKind {
 pub(crate) struct Inner {
     pub(crate) dd: Dd,
     pub(crate) fault: Option<DdError>,
-    pub(crate) definite: BTreeMap<Match, Edge>,
-    pub(crate) upper: BTreeMap<Match, Edge>,
+    /// The matches that the arena compiled, which the base does not hold.
+    pub(crate) compiled: BTreeMap<Match, Compiled>,
     maps: BTreeMap<MapKind, MapId>,
     cubes: BTreeMap<(Vec<u32>, Bank), Edge>,
     /// Results of unary operations by kind and edge.
@@ -364,8 +476,7 @@ impl SetArena {
             inner: Mutex::new(Inner {
                 dd,
                 fault: None,
-                definite: BTreeMap::new(),
-                upper: BTreeMap::new(),
+                compiled: BTreeMap::new(),
                 maps: BTreeMap::new(),
                 cubes: BTreeMap::new(),
                 memo: BTreeMap::new(),
@@ -458,8 +569,7 @@ impl SetArena {
         let mut ops = Ops {
             dd: &mut inner.dd,
             base: &self.base,
-            definite: &mut inner.definite,
-            upper: &mut inner.upper,
+            compiled: &mut inner.compiled,
             maps: &mut inner.maps,
             cubes: &mut inner.cubes,
             memo: &mut inner.memo,
@@ -495,8 +605,7 @@ fn reserve_room(dd: &mut Dd, room: &Room, budget: Option<usize>) {
 pub(crate) struct Ops<'a> {
     pub(crate) dd: &'a mut Dd,
     pub(crate) base: &'a SetBase,
-    definite: &'a mut BTreeMap<Match, Edge>,
-    upper: &'a mut BTreeMap<Match, Edge>,
+    compiled: &'a mut BTreeMap<Match, Compiled>,
     maps: &'a mut BTreeMap<MapKind, MapId>,
     cubes: &'a mut BTreeMap<(Vec<u32>, Bank), Edge>,
     pub(crate) memo: &'a mut BTreeMap<(u8, Edge), Edge>,
@@ -511,20 +620,13 @@ impl Ops<'_> {
     /// The match set of a predicate on the current header: the definite
     /// match set, or the upper match bound.
     pub(crate) fn predicate(&mut self, m: &Match, upper: bool) -> Result<Edge, DdError> {
-        let found = if upper {
-            self.base.upper.get(m).or_else(|| self.upper.get(m))
-        } else {
-            self.base.definite.get(m).or_else(|| self.definite.get(m))
-        };
-        if let Some(&e) = found {
+        let found = (self.base.compiled.get(m).and_then(|c| c.get(upper)))
+            .or_else(|| self.compiled.get(m).and_then(|c| c.get(upper)));
+        if let Some(e) = found {
             return Ok(e);
         }
         let e = Builder { dd: self.dd }.compile(m, upper)?;
-        if upper {
-            self.upper.insert(m.clone(), e);
-        } else {
-            self.definite.insert(m.clone(), e);
-        }
+        self.compiled.entry(m.clone()).or_default().set(upper, e);
         Ok(e)
     }
 
@@ -892,4 +994,68 @@ pub(crate) fn prefix_lits(f: FieldBits, bank: Bank, p: &Prefix) -> Vec<(u32, boo
         lits.push((level(f.bit(u32::from(i)), bank), p.bit(i)));
     }
     lits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::predicate::{AddrCond, MatchFields, PortCond, RulePredicate, ValueCond};
+
+    fn predicates() -> Vec<RulePredicate> {
+        let mut v = Vec::new();
+        for i in 0..300u16 {
+            let m: Match = MatchFields {
+                protocol: ValueCond::one(6),
+                dst_port: PortCond::In(vec![(i, i * 2 + 7)]),
+                src_ip: AddrCond::prefixes(&[&format!("198.51.100.{}/32", i % 250)]),
+                ..MatchFields::any()
+            }
+            .into();
+            if i % 3 == 0 {
+                v.push(RulePredicate::bounded(
+                    m.clone().with_dscp(ValueCond::one(1)),
+                    m,
+                ));
+            } else {
+                v.push(RulePredicate::exact(m));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn each_number_of_workers_gives_the_same_base() {
+        let ps = predicates();
+        let uses = uses(&ps);
+        let one = SetBase::build_with(&uses, 1).unwrap();
+        for workers in [2, 3, 8] {
+            let many = SetBase::build_with(&uses, workers).unwrap();
+            assert_eq!(many.frozen.node_count(), one.frozen.node_count());
+            assert_eq!(many.compiled, one.compiled);
+            many.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn equal_predicates_share_1_compiled_match() {
+        let m: Match = MatchFields {
+            protocol: ValueCond::one(17),
+            dst_port: PortCond::one(53),
+            ..MatchFields::any()
+        }
+        .into();
+        let a = RulePredicate::exact(m.clone());
+        let b = RulePredicate::exact(m.clone());
+        let c = RulePredicate::bounded(Match::any().with_protocol(ValueCond::one(17)), m.clone());
+        let base = SetBase::build([&a, &b, &c]).unwrap();
+        assert_eq!(base.compiled.len(), 2);
+        let both = base.compiled[&m];
+        assert!(both.definite.is_some() && both.upper.is_some());
+        let definite_only = base.compiled[c.definite()];
+        assert!(definite_only.definite.is_some() && definite_only.upper.is_none());
+        let arena = SetArena::new(&base, None);
+        let found = arena.run(|ops| Ok((ops.predicate(&m, false)?, ops.predicate(&m, true)?)));
+        assert_eq!(found, Some((both.definite.unwrap(), both.upper.unwrap())));
+        assert!(arena.lock().compiled.is_empty());
+    }
 }
