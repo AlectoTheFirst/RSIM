@@ -59,17 +59,17 @@ The fixtures use only documentation addresses and documentation MAC addresses. T
 | Task | Command |
 |---|---|
 | Collection tests | `cargo test -p rsim-collect` |
-| NX-OS collection tests | `cargo test -p rsim-collect --test nxos` |
-| IOS XR collection tests | `cargo test -p rsim-collect --test iosxr` |
-| IOS XE collection tests | `cargo test -p rsim-collect --test iosxe` |
-| VeloCloud collection tests | `cargo test -p rsim-collect --test velocloud` |
-| Equinix collection tests | `cargo test -p rsim-collect --test equinix` |
-| Proxmox VE collection tests | `cargo test -p rsim-collect --test pve` |
-| OSPF collection tests | `cargo test -p rsim-collect --test ospf` |
-| BGP collection tests | `cargo test -p rsim-collect --test bgp` |
+| NX-OS collection tests | `cargo test -p rsim-collect --test integration nxos::` |
+| IOS XR collection tests | `cargo test -p rsim-collect --test integration iosxr::` |
+| IOS XE collection tests | `cargo test -p rsim-collect --test integration iosxe::` |
+| VeloCloud collection tests | `cargo test -p rsim-collect --test integration velocloud::` |
+| Equinix collection tests | `cargo test -p rsim-collect --test integration equinix::` |
+| Proxmox VE collection tests | `cargo test -p rsim-collect --test integration pve::` |
+| OSPF collection tests | `cargo test -p rsim-collect --test integration ospf::` |
+| BGP collection tests | `cargo test -p rsim-collect --test integration bgp::` |
 | One collection cycle of real devices | `cargo run -p rsim-collect --bin rsim-collect -- --env <env file> --data <data folder> run`. Add `--inventory <postgres URL>`, or set `RSIM_INVENTORY_URL` in the environment or in the env file, to read the devices from the inventory database at the start of each cycle; the env file is then optional and gives the secrets of the credentials of the source `env` or `env-url`, and the env key `RSIM_SECRET_KEY`, in the environment or in the env file, gives the key that opens the secrets of the managed credentials. Add `--repeat` for a cycle at each due time of a device, at least each 60 s. The `status` command shows the sections of the newest snapshot, and `show <device> <section>` writes the raw bytes of a section. The env file and the data folder stay outside the repository. The time limits are 45 s for a device and 20 s for a section; the env keys `<P>_TIMEOUT` and `<P>_SECTION_TIMEOUT` set them for a vendor, and `<P>_<NAME>_TIMEOUT` and `<P>_<NAME>_SECTION_TIMEOUT` for a device, in whole seconds. The env keys `<P>_CAPTURE_BGP` for a vendor and `<P>_<NAME>_CAPTURE_BGP` for a router set the BGP sections: `sessions` (the default), `all` or `off`. |
-| SSH transport tests | `cargo test -p rsim-collect --test ssh` |
-| HTTPS transport tests | `cargo test -p rsim-collect --test https` |
+| SSH transport tests | `cargo test -p rsim-collect --test integration ssh::` |
+| HTTPS transport tests | `cargo test -p rsim-collect --test integration https::` |
 | Collection benchmark | `cargo bench -p rsim-collect --bench cycle` |
 | Scenario build benchmark | `cargo bench -p rsim-collect --bench delta`: the full build of a scenario twin on the demo store and the build on a held base, each with the median time of 5 runs, the peak heap and the held heap |
 | Store of the demo estate | `cargo run -p rsim-collect --bin rsim-collect -- --data <data folder> seed --demo demo` writes the cycles of `demo/` into a new store through the fake transport, with no network; a store with a snapshot is an error, and with `--if-empty` the seed writes nothing and succeeds, as an init container needs. The image `rsim-collect` holds the folder in `/usr/share/rsim/demo`. |

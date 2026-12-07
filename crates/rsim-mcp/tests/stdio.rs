@@ -632,8 +632,7 @@ fn protocol_faults_give_json_rpc_errors() {
     remove_dir(&dir);
 }
 
-#[path = "../../rsim-cli/tests/support/fixture_store.rs"]
-mod fixture_store;
+use rsim_test_support::fixture_store;
 
 #[test]
 fn the_store_topology_answers_a_path_query_and_writes_nothing() {

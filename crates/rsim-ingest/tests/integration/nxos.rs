@@ -1,0 +1,2773 @@
+//! The NX-OS coverage and the layer 3 lowering on a synthetic running config
+//! with fake secrets.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use rsim_core::{
+    Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP, PROTO_UDP,
+    PacketSet, SetSpec, VerdictKind, VrfId,
+};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
+use rsim_functions::RouteLookup;
+use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
+use rsim_ingest::estate::{Estate, Input, assemble};
+use rsim_ingest::route_tables::RouteTables;
+use rsim_ingest::{State, classify, nxos};
+
+const CONFIG: &[u8] = include_bytes!("../fixtures/nxos/leaf1-running-config.txt");
+
+/// The fake secrets of the fixture.
+const SECRETS: &[&str] = &[
+    "FAKESALT",
+    "FAKEHASH",
+    "FAKETACACSKEY",
+    "FAKETACACSHOSTKEY",
+    "FAKECOMMUNITY",
+    "FAKECOMMUNITYHOST",
+    "0xFAKE",
+    "FAKEKEYSTRING",
+    "FAKEHSRPKEY",
+    "FAKEOSPFKEY",
+    "FAKEBGPPASSWORD",
+    "FAKEUNLISTEDKEY",
+];
+
+fn no_secret(text: &str) {
+    for s in SECRETS {
+        assert!(!text.contains(s), "{s} is in {text}");
+    }
+}
+
+fn route(vrf: &str, prefix: &str, protocol: &str, iface: &str, hop: Option<&str>) -> RouteRow {
+    RouteRow {
+        vrf: vrf.into(),
+        prefix: prefix.into(),
+        protocol: protocol.into(),
+        selected: true,
+        next_hop: hop.map(Into::into),
+        interface: Some(iface.into()),
+        kind: None,
+        span: row_span("leaf1", "routes", "b1", 0),
+        distance: None,
+        metric: None,
+    }
+}
+
+fn arp(iface: &str, ip: &str, mac: &str, i: u64) -> NeighbourRow {
+    NeighbourRow {
+        interface: iface.into(),
+        ip: ip.into(),
+        mac: Some(mac.into()),
+        state: None,
+        span: row_span("leaf1", "neighbours", "b2", i),
+    }
+}
+
+fn mac_row(vlan: u64, mac: &str, port: &str, i: u64) -> MacRow {
+    MacRow {
+        vlan,
+        mac: mac.into(),
+        port: Some(port.into()),
+        kind: Some("dynamic".into()),
+        span: row_span("leaf1", "mac_table", "b3", i),
+    }
+}
+
+fn link(iface: &str, mac: &str) -> LinkRow {
+    LinkRow {
+        interface: iface.into(),
+        mac: Some(mac.into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("leaf1", "links", "b4", 0),
+    }
+}
+
+/// The collected state, with the short interface names of the NX-OS route,
+/// ARP and MAC tables.
+fn collected() -> Collected {
+    Collected {
+        routes: vec![
+            route(
+                "default",
+                "0.0.0.0/0",
+                "static",
+                "Eth1/2",
+                Some("198.51.100.2"),
+            ),
+            route("default", "192.0.2.0/26", "direct", "Vlan10", None),
+            route("default", "192.0.2.128/26", "direct", "Vlan30", None),
+            route("default", "198.51.100.0/30", "direct", "Eth1/2", None),
+            route("default", "203.0.113.0/25", "direct", "Vlan50", None),
+            route("default", "192.0.2.1/32", "hsrp", "Vlan10", None),
+            route("RED", "192.0.2.64/26", "direct", "Vlan20", None),
+            route("RED", "192.0.2.0/26", "direct", "Vlan60", None),
+            route(
+                "default",
+                "10.0.0.0/8",
+                "static",
+                "Vlan10",
+                Some("192.0.2.20"),
+            ),
+            route(
+                "RED",
+                "0.0.0.0/0",
+                "static",
+                "Eth1/2",
+                Some("198.51.100.2%default"),
+            ),
+        ],
+        neighbours: vec![
+            arp("Ethernet1/2", "198.51.100.2", "00:00:5e:00:53:02", 0),
+            arp("Vlan30", "192.0.2.130", "00:00:5e:00:53:a1", 1),
+            arp("Vlan10", "192.0.2.10", "00:00:5e:00:53:a2", 2),
+            arp("Vlan10", "192.0.2.5", "00:00:5e:00:53:a3", 3),
+            arp("Vlan50", "203.0.113.50", "00:00:5e:00:53:a4", 4),
+            arp("Vlan10", "192.0.2.11", "00:00:5e:00:53:b1", 5),
+            arp("Vlan10", "192.0.2.12", "00:00:5e:00:53:c1", 6),
+            arp("Vlan10", "192.0.2.20", "00:00:5e:00:53:e1", 7),
+            arp("Vlan60", "192.0.2.10", "00:00:5e:00:53:d1", 8),
+            arp("Vlan10", "192.0.2.30", "00:00:5e:00:53:f1", 9),
+            arp("Vlan20", "192.0.2.70", "00:00:5e:00:53:a5", 10),
+            arp("Vlan50", "203.0.113.60", "00:00:5e:00:53:a6", 11),
+            arp("Vlan10", "192.0.2.13", "00:00:5e:00:53:b2", 12),
+            arp("Vlan10", "192.0.2.14", "00:00:5e:00:53:b3", 13),
+        ],
+        macs: vec![
+            mac_row(30, "00:00:5e:00:53:a1", "Eth1/5", 0),
+            mac_row(10, "00:00:5e:00:53:a2", "Eth1/6", 1),
+            mac_row(10, "00:00:5e:00:53:a3", "Eth1/6", 2),
+            mac_row(50, "00:00:5e:00:53:a4", "Eth1/7", 3),
+            mac_row(10, "00:00:0c:9f:f0:0a", "sup-eth1(R)", 4),
+            mac_row(10, "00:00:5e:00:53:b1", "Po10", 5),
+            mac_row(10, "00:00:5e:00:53:e1", "Eth1/6", 6),
+            mac_row(60, "00:00:5e:00:53:d1", "Eth1/8", 7),
+            mac_row(10, "00:00:5e:00:53:f1", "Eth1/9", 8),
+            mac_row(20, "00:00:5e:00:53:a5", "Eth1/10", 9),
+            mac_row(20, "00:00:0c:9f:f0:14", "Po10", 10),
+            mac_row(10, "00:00:5e:00:53:b2", "Eth1/1", 11),
+            mac_row(10, "00:00:5e:00:53:b3", "Eth1/11", 12),
+        ],
+        links: vec![
+            link("Vlan10", "00:00:5e:00:53:10"),
+            link("Vlan20", "00:00:5e:00:53:20"),
+            link("Vlan30", "00:00:5e:00:53:30"),
+            link("Vlan50", "00:00:5e:00:53:50"),
+            link("Vlan60", "00:00:5e:00:53:60"),
+        ],
+        ..Collected::default()
+    }
+}
+
+/// The synthetic JSON sections of the switch.
+fn sections() -> BTreeMap<String, (Vec<u8>, String)> {
+    ["interfaces", "hsrp", "vrrp", "lldp", "version"]
+        .into_iter()
+        .map(|n| {
+            let path = format!(
+                "{}/tests/fixtures/nxos/{n}.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            (
+                n.to_string(),
+                (std::fs::read(path).unwrap(), format!("leaf1/{n}")),
+            )
+        })
+        .collect()
+}
+
+fn estate() -> Estate {
+    assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections: sections(),
+    }])
+}
+
+fn twin() -> Twin {
+    estate().builder.build().expect("the twin builds")
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn run(t: &Twin, ingress: &str, src: &str, dst: &str, proto: u8, port: u16) -> Answer {
+    let h = Header::request(ip(src), ip(dst), proto)
+        .with_src_port(40000)
+        .with_dst_port(port);
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("leaf1", ingress)
+                .without_reply(),
+        )
+        .expect("the query runs")
+}
+
+/// The verdict of each branch, and the functions and reasons of its steps.
+fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
+    a.branches()
+        .iter()
+        .map(|b| {
+            (
+                b.verdict.kind(),
+                b.steps
+                    .iter()
+                    .map(|s| format!("{} {}", s.function, s.reason.detail))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn each_handled_line_is_read() {
+    let e = estate();
+    assert_eq!(e.unread["leaf1"], Vec::<String>::new());
+}
+
+#[test]
+fn the_coverage_lists_the_unhandled_lines() {
+    let doc = nxos::read_text(CONFIG);
+    let cov = classify(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let mut paths: Vec<&str> = cov.ranked().iter().map(|r| r.0).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["ip ospf authentication-key <secret>"]);
+    assert!(cov.lines[&State::Handled] > 0);
+}
+
+#[test]
+fn no_secret_reaches_the_coverage_or_the_notes() {
+    let doc = nxos::read_text(CONFIG);
+    for rib in [true, false] {
+        let cov = classify(
+            &doc,
+            &nxos::table(&RouteTables::uniform(rib, nxos::dynamic_vrfs(&doc))),
+        );
+        for (path, _, _) in cov.ranked() {
+            no_secret(path);
+        }
+    }
+    let e = estate();
+    for (path, _, _) in e.coverage["leaf1"].ranked() {
+        no_secret(path);
+    }
+    for list in e.unread.values().chain(e.notes.values()) {
+        for line in list {
+            no_secret(line);
+        }
+    }
+}
+
+#[test]
+fn without_a_route_table_the_routing_protocols_are_unhandled() {
+    let doc = nxos::read_text(CONFIG);
+    let cov = classify(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    let paths: Vec<&str> = cov.ranked().iter().map(|r| r.0).collect();
+    // The process lines that the OSPF reader reads are handled, and the
+    // other lines of the process are unhandled.
+    assert!(!paths.contains(&"router ospf .."), "{paths:?}");
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.starts_with("router ospf */area 0.0.0.0 authentication")),
+        "{paths:?}"
+    );
+    // The neighbour lines are handled, and the routing lines below them
+    // are unhandled.
+    assert!(!paths.contains(&"router bgp .."), "{paths:?}");
+    assert!(
+        paths.iter().any(|p| p.starts_with("router bgp */")),
+        "{paths:?}"
+    );
+}
+
+/// The functions of the steps of the only branch, and its verdict.
+fn only(a: &Answer) -> (VerdictKind, Vec<String>) {
+    let mut v = show(a);
+    assert_eq!(v.len(), 1, "{v:#?}");
+    v.remove(0)
+}
+
+fn has(steps: &[String], text: &str) -> bool {
+    steps.iter().any(|s| s.contains(text))
+}
+
+#[test]
+fn the_acl_permits_and_the_interface_nat_translates_the_source() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(
+        &steps,
+        "acl-in/Vlan30 permitted, ACL leaf1:acl:FROM30 rule FROM30/20"
+    ));
+    assert!(has(
+        &steps,
+        "route 0.0.0.0/0 in VRF default via 198.51.100.2 on Ethernet1/2"
+    ));
+    assert!(has(&steps, "snat translated to 198.51.100.1"));
+    assert!(has(
+        &steps,
+        "nexthop 198.51.100.2, 00:00:5e:00:53:02 on Ethernet1/2"
+    ));
+    // The switch has no layer 2 link yet, so the egress is unknown.
+    assert!(has(&steps, "out/Ethernet1/2 no link"));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    // An address group of the ACL.
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.53",
+        PROTO_UDP,
+        53,
+    ));
+    assert!(has(&steps, "rule FROM30/30"));
+}
+
+#[test]
+fn the_acl_denies_the_other_packets() {
+    let t = twin();
+    for dst in ["203.0.113.50", "192.0.2.129"] {
+        let (verdict, steps) = only(&run(&t, "Vlan30", "192.0.2.140", dst, PROTO_TCP, 80));
+        assert_eq!(verdict, VerdictKind::Drop);
+        assert!(has(&steps, "denied, ACL leaf1:acl:FROM30 rule FROM30/40"));
+    }
+}
+
+#[test]
+fn the_static_nat_translates_the_outside_destination_before_the_route_lookup() {
+    let t = twin();
+    let (_, steps) = only(&run(
+        &t,
+        "Ethernet1/2",
+        "203.0.113.50",
+        "198.51.100.5",
+        PROTO_TCP,
+        443,
+    ));
+    let dnat = steps
+        .iter()
+        .position(|s| s.contains("dnat translated to 192.0.2.5"));
+    let route = steps
+        .iter()
+        .position(|s| s.contains("route 192.0.2.0/26 in VRF default"));
+    assert!(
+        dnat.is_some() && route.is_some() && dnat < route,
+        "{steps:#?}"
+    );
+    // The rule applies only on an outside interface.
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "198.51.100.5",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(&steps, "dnat not translated"), "{steps:#?}");
+}
+
+#[test]
+fn what_is_not_lowered_gives_unknown() {
+    let t = twin();
+    // IPv6.
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "2001:db8::1",
+        "2001:db8:1::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "IPv6 not filtered"));
+    assert!(has(&steps, "route ::/0 in VRF default, no next hop"));
+    let e = estate();
+    let notes: Vec<&str> = e.notes["leaf1"]
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !n.starts_with("ospf-") && !n.starts_with("bgp "))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "leaf1/vlan10/00:00:5e:00:53:e1: a next hop of a route, not an endpoint",
+            "Ethernet1/9: vPC domain not known",
+            "IPv6 not lowered",
+        ]
+    );
+}
+
+#[test]
+fn without_a_route_table_the_config_routes_decide() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let start = text.find("router ospf 1\n").unwrap();
+    let end = text.find("ip nat inside source static").unwrap();
+    let without_protocols = format!("{}{}", &text[..start], &text[end..]);
+    for (config, route) in [
+        (
+            text.as_str(),
+            "route 0.0.0.0/0 in VRF default, vrf route table not collected",
+        ),
+        (
+            without_protocols.as_str(),
+            "route 0.0.0.0/0 in VRF default via 198.51.100.2 on Ethernet1/2",
+        ),
+    ] {
+        let t = estate_of(config.as_bytes(), Collected::default())
+            .builder
+            .build()
+            .expect("the twin builds");
+        let (_, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ));
+        assert!(has(&steps, route), "{steps:#?}");
+    }
+}
+
+#[test]
+fn two_builds_give_the_same_answers() {
+    let (a, b) = (twin(), twin());
+    let q = |t: &Twin| {
+        show(&run(
+            t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.50",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    assert_eq!(q(&a), q(&b));
+}
+
+/// A small config with the NAT list rules of `lists`. `vlan30` comes at the
+/// end of the stanza of `Vlan30`, and `extra` at the end of the config.
+fn small_with(lists: &[&str], vlan30: &str, extra: &str) -> Twin {
+    let mut cfg = String::from(
+        "interface Vlan30
+  no shutdown
+  ip address 192.0.2.129/26
+  ip nat inside
+interface Vlan40
+  ip address 192.0.2.193/26
+interface Ethernet1/2
+  no switchport
+  no shutdown
+  ip address 198.51.100.1/30
+  ip nat outside
+  service-policy type qos output Q1
+ip access-list A
+  10 deny ip host 192.0.2.131 any
+  20 permit ip 192.0.2.128/26 any
+ip access-list B
+  10 permit ip any any
+",
+    );
+    for l in lists {
+        cfg.push_str(&format!(
+            "ip nat inside source list {l} interface Ethernet1/2 overload\n"
+        ));
+    }
+    cfg.push_str(extra);
+    let cfg = cfg.replacen(
+        "  ip nat inside\n",
+        &format!("  ip nat inside\n{vlan30}"),
+        1,
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: cfg.into_bytes(),
+        file: "leaf1/config".into(),
+        collected: collected(),
+        sections: sections(),
+    }]);
+    e.builder.build().expect("the twin builds")
+}
+
+fn small(lists: &[&str], extra: &str) -> Twin {
+    small_with(lists, "", extra)
+}
+
+#[test]
+fn a_deny_of_a_nat_acl_is_exact_only_in_the_last_list_rule() {
+    let t = small(&["A"], "");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.131",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "snat not translated, source NAT leaf1:nat:inside rule A/10"
+        ),
+        "{steps:#?}"
+    );
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(has(&steps, "snat translated to 198.51.100.1"), "{steps:#?}");
+    // With another list rule after it, the deny is not lowered.
+    let t = small(&["A", "B"], "");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.131",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(&steps, "a deny of a NAT ACL before another NAT rule"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn another_nat_form_gives_unknown() {
+    let t = small(
+        &["B"],
+        "ip nat outside source static 203.0.113.9 192.0.2.140\n",
+    );
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "ip nat outside source static"), "{steps:#?}");
+}
+
+#[test]
+fn a_qos_policy_forwards_and_a_missing_admin_state_gives_unknown() {
+    let t = small(&["B"], "");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    let qos = steps
+        .iter()
+        .position(|s| s.starts_with("leaf1/qos-out/Ethernet1/2"));
+    let out = steps
+        .iter()
+        .position(|s| s.starts_with("leaf1/out/Ethernet1/2"));
+    assert!(qos.is_some() && out.is_some() && qos < out, "{steps:#?}");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan40",
+        "192.0.2.200",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "admin state not known"), "{steps:#?}");
+}
+
+#[test]
+fn an_empty_acl_gives_unknown() {
+    let t = small_with(
+        &[],
+        "  ip access-group EMPTY in\n",
+        "ip access-list EMPTY\n",
+    );
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "ACL EMPTY has no entry"), "{steps:#?}");
+}
+
+fn run_reply(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(port);
+    Executor::new(t)
+        .run(&Query::path(t, &h))
+        .expect("the query runs")
+}
+
+/// The verdict and the steps of the only reply.
+fn only_reply(a: &Answer) -> (VerdictKind, Vec<String>) {
+    assert_eq!(a.replies.len(), 1);
+    match &a.replies[0].result {
+        rsim_engine::ReplyResult::Ran(r) => only(r),
+        rsim_engine::ReplyResult::NotRun(w) => panic!("the reply did not run: {w}"),
+    }
+}
+
+#[test]
+fn a_host_reaches_a_host_of_another_vlan_through_the_svis() {
+    let t = twin();
+    let a = run_reply(&t, "192.0.2.130", "192.0.2.10", 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    for text in [
+        "host/Ethernet1/5 from 00:00:5e:00:53:a1 to the gateway 00:00:5e:00:53:30",
+        "mac 00:00:5e:00:53:30 on port svi/Vlan30",
+        "handoff/Vlan30 untagged to leaf1/in/Vlan30",
+        "out/Vlan10 leave on Vlan10 to leaf1/svi/Vlan10/in",
+        "mac 00:00:5e:00:53:a2 on port Ethernet1/6",
+        "deliver to leaf1/vlan10/00:00:5e:00:53:a2 on port Ethernet1/6",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+    // The reply goes to the active HSRP virtual MAC, and the stateless
+    // input ACL of Vlan10 denies it.
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Drop);
+    assert!(has(&steps, "to the gateway 00:00:0c:9f:f0:0a"));
+    assert!(has(
+        &steps,
+        "acl-in/Vlan10 denied, ACL leaf1:acl:WEB rule WEB/20"
+    ));
+}
+
+#[test]
+fn the_reply_of_a_static_nat_comes_back_through_the_session() {
+    let t = twin();
+    let a = run_reply(&t, "192.0.2.5", "203.0.113.50", 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "snat translated to 198.51.100.5"));
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "session-lookup session 0, reply, translated"));
+    assert!(has(
+        &steps,
+        "deliver to leaf1/vlan10/00:00:5e:00:53:a3 on port Ethernet1/6"
+    ));
+}
+
+#[test]
+fn a_mac_behind_the_trunk_and_a_flood_copy_to_the_trunk_give_unknown() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.11",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(&steps, "mac 00:00:5e:00:53:b1 on port port-channel10"),
+        "{steps:#?}"
+    );
+    // A MAC that the table does not have floods. The copy to the trunk is
+    // unknown, because the spanning tree state is not collected.
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(has(&all, "spanning tree state not collected"), "{all:#?}");
+    assert!(show(&a).iter().all(|b| b.0 != VerdictKind::Deliver));
+}
+
+/// The steps of the flood of VLAN 30 with the section `spanning_tree`.
+fn flood_with_stp(text: &str) -> Vec<String> {
+    let mut sections = sections();
+    sections.insert(
+        "spanning_tree".into(),
+        (text.as_bytes().to_vec(), "leaf1/spanning_tree".into()),
+    );
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
+    show(&a).into_iter().flat_map(|b| b.1).collect()
+}
+
+/// The text of `show spanning-tree` with the trees of the VLANs of
+/// port-channel10, where the port has `vlan10` in VLAN 10 and forwards in the
+/// other VLANs.
+fn stp_text(vlan10: &str) -> String {
+    let mut out = String::new();
+    for v in [10, 20, 30, 50] {
+        let row = if v == 10 { vlan10 } else { "Desg FWD" };
+        out.push_str(&format!(
+            "
+VLAN{v:04}
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    {}
+             Address     0000.5e00.5301
+             This bridge is the root
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po10             {row} 1         128.4105 (vPC peer-link) Network P2p
+",
+            32768 + v
+        ));
+    }
+    out
+}
+
+#[test]
+fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlan_of_the_downed_port() {
+    let mut sections = sections();
+    sections.insert(
+        "spanning_tree".into(),
+        (
+            stp_text("Altn BLK").into_bytes(),
+            "leaf1/spanning_tree".into(),
+        ),
+    );
+    let input = Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    };
+    let layers = [rsim_ingest::scenario::Layer::parse("link-down leaf1:Ethernet1/9").unwrap()];
+    let t = rsim_ingest::estate::assemble_scenario(
+        vec![input],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .expect("the scenario builds")
+    .builder
+    .build()
+    .expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.12", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(
+        has(&all, "leaf1/port/port-channel10/stp-link-down"),
+        "{all:#?}"
+    );
+}
+
+#[test]
+fn the_spanning_tree_state_decides_the_flood_copy_to_the_trunk() {
+    let fwd = flood_with_stp(&stp_text("Desg FWD"));
+    assert!(!has(&fwd, "port/port-channel10/stp"), "{fwd:#?}");
+    assert!(has(&fwd, "flood copy to port port-channel10"), "{fwd:#?}");
+    let blk = flood_with_stp(&stp_text("Altn BLK"));
+    assert!(!has(&blk, "port/port-channel10/stp"), "{blk:#?}");
+    assert!(!has(&blk, "flood copy to port port-channel10"), "{blk:#?}");
+    let other = flood_with_stp(&stp_text("Desg BKN*"));
+    assert!(
+        has(
+            &other,
+            "port-channel10: spanning tree state not known in VLAN 10"
+        ),
+        "{other:#?}"
+    );
+    let mst = flood_with_stp(
+        "
+MST0000
+  Spanning tree enabled protocol mstp
+",
+    );
+    assert!(
+        has(&mst, "port-channel10: spanning tree state not read"),
+        "{mst:#?}"
+    );
+}
+
+#[test]
+fn an_hsrp_state_that_is_not_known_gives_unknown() {
+    let mut sections = sections();
+    sections.insert(
+        "hsrp".into(),
+        (
+            br#"{"TABLE_grp_detail":{"ROW_grp_detail":[{"sh_if_index":"Vlan10","sh_group_num":10,"sh_group_state":"Changing","sh_vip":"192.0.2.1","sh_vmac":"0000.0c9f.f00a"}]}}"#.to_vec(),
+            "leaf1/hsrp".into(),
+        ),
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }]);
+    let notes = e.notes["leaf1"].clone();
+    let t = e.builder.build().expect("the twin builds");
+    let a = run_reply(&t, "192.0.2.130", "192.0.2.10", 443);
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Unknown);
+    // The virtual MAC is not active, so its MAC table row stays. The row
+    // names the supervisor of the switch, which is not a lowered port.
+    assert!(
+        has(&steps, "no egress function of port sup-eth1(R)"),
+        "{steps:#?}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("Vlan10: HSRP group 10")),
+        "{notes:#?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("route 192.0.2.1/32 in VRF default, route of a gateway group")),
+        "{notes:#?}"
+    );
+}
+
+#[test]
+fn a_packet_to_a_router_behind_a_port_is_not_delivered() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "10.1.1.1",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(
+        &steps,
+        "nexthop 192.0.2.20, 00:00:5e:00:53:e1 on Vlan10"
+    ));
+    assert!(has(&steps, "mac 00:00:5e:00:53:e1 on port Ethernet1/6"));
+    let notes = &estate().notes["leaf1"];
+    assert!(notes.contains(
+        &"leaf1/vlan10/00:00:5e:00:53:e1: a next hop of a route, not an endpoint".to_string()
+    ));
+}
+
+#[test]
+fn the_same_address_in_two_vrfs_gives_two_endpoints() {
+    let e = estate();
+    let t = e.builder.build().expect("the twin builds");
+    let ids: Vec<String> = t
+        .attachments()
+        .iter()
+        .filter(|a| a.address == ip("192.0.2.10"))
+        .map(|a| a.host.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "leaf1/vlan10/00:00:5e:00:53:a2",
+            "leaf1/vlan60/00:00:5e:00:53:d1"
+        ]
+    );
+    // The host table of VLAN 60 gives the MAC of Vlan60, not of Vlan10.
+    let (verdict, steps) = only(&run(
+        &t,
+        "Ethernet1/8",
+        "192.0.2.10",
+        "192.0.2.2",
+        PROTO_TCP,
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "00:00:5e:00:53:60"), "{steps:#?}");
+    assert!(has(&steps, "in/Vlan60"));
+}
+
+#[test]
+fn a_port_with_an_unhandled_line_gives_unknown() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.30",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "port/Ethernet1/9/out"), "{steps:#?}");
+    assert!(has(&steps, "vPC domain not known"), "{steps:#?}");
+}
+
+#[test]
+fn the_virtual_mac_of_a_standby_group_stays_on_its_port() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Ethernet1/10",
+        "192.0.2.70",
+        "192.0.2.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(&steps, "to the gateway 00:00:0c:9f:f0:14"),
+        "{steps:#?}"
+    );
+    assert!(
+        has(&steps, "mac 00:00:0c:9f:f0:14 on port port-channel10"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn an_added_trunk_vlan_and_a_member_port_map_to_the_port_channel() {
+    let t = twin();
+    // VLAN 50 is added to the trunk, so the flood of VLAN 50 has a copy to it.
+    let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.60", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(has(&all, "port/port-channel10/stp"), "{all:#?}");
+    // A MAC on the member port Ethernet1/1 is on the port channel.
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.13",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(&steps, "mac 00:00:5e:00:53:b2 on port port-channel10"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_vrrp_master_owns_its_virtual_address_and_mac() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Ethernet1/7",
+        "203.0.113.50",
+        "203.0.113.2",
+        PROTO_TCP,
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "00:00:5e:00:01:32"), "{steps:#?}");
+}
+
+#[test]
+fn the_collected_mode_decides_a_port_with_no_switchport_line() {
+    let t = twin();
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.14",
+        PROTO_TCP,
+        443,
+    ));
+    let last = steps.last().unwrap();
+    assert!(
+        last.starts_with("leaf1/port/Ethernet1/11/out"),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "port mode not known"));
+    // Without the collected mode, the port gives Unknown.
+    let mut sections = sections();
+    let text = String::from_utf8(sections["interfaces"].0.clone()).unwrap();
+    let text = text.replace(", \"eth_mode\": \"trunk\"", "");
+    sections.insert(
+        "interfaces".into(),
+        (text.into_bytes(), "leaf1/interfaces".into()),
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }]);
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.14",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(&steps, "port mode not known"), "{steps:#?}");
+}
+
+const LEAF2: &str = "hostname leaf2
+vlan 1,10,20
+interface port-channel20
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10,20
+  no shutdown
+interface Ethernet1/49
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10,20
+  channel-group 20 mode active
+  no shutdown
+interface Ethernet1/3
+  switchport
+  switchport access vlan 10
+  no shutdown
+interface Ethernet1/50
+  no switchport
+  ip address 198.51.100.2/30
+  no shutdown
+";
+
+/// The sections of leaf2, with the LLDP rows of `lldp`.
+fn leaf2_sections(lldp: &str) -> BTreeMap<String, (Vec<u8>, String)> {
+    let interfaces = r#"{"TABLE_interface":{"ROW_interface":[
+        {"interface":"Ethernet1/49","admin_state":"up","state":"up"},
+        {"interface":"Ethernet1/3","admin_state":"up","state":"up"},
+        {"interface":"Ethernet1/50","admin_state":"up","state":"up"},
+        {"interface":"port-channel20","admin_state":"up","state":"up"}]}}"#;
+    BTreeMap::from([
+        (
+            "interfaces".to_string(),
+            (
+                interfaces.as_bytes().to_vec(),
+                "leaf2/interfaces".to_string(),
+            ),
+        ),
+        (
+            "lldp".to_string(),
+            (lldp.as_bytes().to_vec(), "leaf2/lldp".to_string()),
+        ),
+        (
+            "version".to_string(),
+            (
+                br#"{"host_name":"leaf2"}"#.to_vec(),
+                "leaf2/version".to_string(),
+            ),
+        ),
+    ])
+}
+
+const LEAF2_LLDP: &str = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+    {"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/1"},
+    {"l_port_id":"Eth1/50","sys_name":"leaf1","port_id":"Ethernet1/2"}]}}"#;
+
+/// leaf1 and leaf2. `extra` adds rows to the MAC tables of both switches.
+fn two_switches(lldp: &str, extra: &[(u64, &str)]) -> Estate {
+    let mut c1 = collected();
+    c1.links.push(link("Ethernet1/2", "00:00:5e:00:53:e2"));
+    c1.neighbours
+        .push(arp("Vlan10", "192.0.2.40", "00:00:5e:00:53:c4", 20));
+    c1.macs.push(mac_row(10, "00:00:5e:00:53:c4", "Eth1/1", 20));
+    let mut c2 = Collected {
+        routes: vec![RouteRow {
+            span: row_span("leaf2", "routes", "b1", 0),
+            ..route("default", "198.51.100.0/30", "direct", "Eth1/50", None)
+        }],
+        macs: vec![
+            mac_row(10, "00:00:5e:00:53:c4", "Eth1/3", 0),
+            mac_row(10, "00:00:0c:9f:f0:0a", "Eth1/49", 1),
+            mac_row(10, "00:00:5e:00:53:10", "Eth1/49", 2),
+        ],
+        links: vec![link("Ethernet1/50", "00:00:5e:00:53:02")],
+        ..Collected::default()
+    };
+    c2.macs.push(mac_row(10, "00:00:5e:00:53:a2", "Eth1/49", 3));
+    c2.macs.push(mac_row(10, "00:00:5e:00:53:a3", "Eth1/49", 4));
+    for (i, (vlan, mac)) in extra.iter().enumerate() {
+        let i = u64::try_from(i).unwrap();
+        c1.neighbours
+            .push(arp("Vlan10", &format!("192.0.2.{}", 41 + i), mac, 30 + i));
+        c1.macs.push(mac_row(*vlan, mac, "Eth1/1", 30 + i));
+        c2.macs.push(mac_row(*vlan, mac, "Eth1/49", 30 + i));
+    }
+    assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: c1,
+            sections: sections(),
+        },
+        Input::Nxos {
+            name: "leaf2".into(),
+            config: LEAF2.as_bytes().to_vec(),
+            file: "leaf2/config".into(),
+            collected: c2,
+            sections: leaf2_sections(lldp),
+        },
+    ])
+}
+
+#[test]
+fn a_host_on_an_access_switch_reaches_a_host_behind_the_svi_of_the_other_switch() {
+    let e = two_switches(LEAF2_LLDP, &[]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run_reply(&t, "192.0.2.40", "192.0.2.130", 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    for text in [
+        "leaf2/host/Ethernet1/3 from 00:00:5e:00:53:c4 to the gateway 00:00:0c:9f:f0:0a",
+        "leaf2/mac 00:00:0c:9f:f0:0a on port port-channel20",
+        "leaf2/port/port-channel20/out leave port port-channel20 VLAN 10 to leaf1/port/port-channel10/in",
+        "leaf1/handoff/Vlan10 untagged to leaf1/in/Vlan10",
+        "deliver to leaf1/vlan30/00:00:5e:00:53:a1 on port Ethernet1/5",
+    ] {
+        assert!(has(&steps, text), "{text}: {steps:#?}");
+    }
+    // The reply goes back across the trunk, and the stateless input ACL
+    // of Vlan30 denies it.
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "acl-in/Vlan30 denied, ACL leaf1:acl:FROM30 rule FROM30/40"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_routed_link_joins_two_switches() {
+    let e = two_switches(LEAF2_LLDP, &[]);
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "198.51.100.2",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/out/Ethernet1/2 leave on Ethernet1/2 to leaf2/handoff/Ethernet1/50"
+        ),
+        "{steps:#?}"
+    );
+    assert!(has(&steps, "leaf2/in/Ethernet1/50"), "{steps:#?}");
+}
+
+#[test]
+fn rows_that_disagree_give_no_link() {
+    let lldp = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Eth1/49","sys_name":"leaf9","port_id":"Ethernet1/1"}]}}"#;
+    let e = two_switches(lldp, &[]);
+    let notes = &e.notes["leaf1"];
+    assert!(
+        notes.contains(
+            &"port-channel10: link not reported back by the neighbour, no link".to_string()
+        ),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, _) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "198.51.100.2",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+}
+
+#[test]
+fn two_mac_tables_that_point_at_each_other_end_the_path() {
+    let e = two_switches(LEAF2_LLDP, &[(10, "00:00:5e:00:53:c9")]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.41", PROTO_TCP, 443);
+    let all = show(&a);
+    assert!(!all.is_empty());
+    for b in &all {
+        assert_ne!(b.0, VerdictKind::Deliver, "{b:#?}");
+    }
+    // leaf2 has the MAC on the port of the frame, so it filters the frame.
+    let steps: Vec<String> = all.into_iter().flat_map(|b| b.1).collect();
+    assert!(
+        has(
+            &steps,
+            "leaf2/mac 00:00:5e:00:53:c9 on ingress port port-channel20"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_host_behind_the_svi_reaches_a_host_on_the_access_switch() {
+    let e = two_switches(LEAF2_LLDP, &[]);
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.40",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/port/port-channel10/out leave port port-channel10 VLAN 10 to leaf2/port/port-channel20/in"
+        ),
+        "{steps:#?}"
+    );
+    assert!(has(
+        &steps,
+        "deliver to leaf2/vlan10/00:00:5e:00:53:c4 on port Ethernet1/3"
+    ));
+}
+
+#[test]
+fn one_end_is_enough_for_a_router_with_no_neighbour_section() {
+    let mut c1 = collected();
+    c1.links.push(link("Ethernet1/2", "00:00:5e:00:53:e2"));
+    // The next hop of the default route is the router.
+    for n in &mut c1.neighbours {
+        if n.ip == "198.51.100.2" {
+            n.mac = Some("00:00:5e:00:53:77".into());
+        }
+    }
+    let mut s1 = sections();
+    s1.insert(
+        "lldp".into(),
+        (
+            br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+                {"l_port_id":"Eth1/2","sys_name":"r1","chassis_id":"0000.5e00.5377","port_id":"eth1"}]}}"#
+                .to_vec(),
+            "leaf1/lldp".into(),
+        ),
+    );
+    let router = Collected {
+        links: vec![LinkRow {
+            span: row_span("r1", "links", "b4", 0),
+            ..link("eth1", "00:00:5e:00:53:77")
+        }],
+        ..Collected::default()
+    };
+    let e = assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: c1,
+            sections: s1,
+        },
+        Input::Vyos {
+            name: "r1".into(),
+            config: include_bytes!("../fixtures/vyos/r1-config.json").to_vec(),
+            file: "r1/config".into(),
+            collected: router,
+        },
+    ]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "203.0.113.200", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(
+        has(
+            &all,
+            "leaf1/out/Ethernet1/2 leave on Ethernet1/2 to r1/handoff/eth1"
+        ),
+        "{all:#?}"
+    );
+    assert!(has(&all, "r1/handoff/eth1"), "{all:#?}");
+}
+
+#[test]
+fn two_hosts_of_one_vlan_reach_each_other_across_the_trunk() {
+    let e = two_switches(LEAF2_LLDP, &[]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run_reply(&t, "192.0.2.5", "192.0.2.40", 8080);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(
+        &steps,
+        "deliver to leaf2/vlan10/00:00:5e:00:53:c4 on port Ethernet1/3"
+    ));
+    let (verdict, steps) = only_reply(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "leaf2/port/port-channel20/out"), "{steps:#?}");
+    assert!(has(
+        &steps,
+        "deliver to leaf1/vlan10/00:00:5e:00:53:a3 on port Ethernet1/6"
+    ));
+}
+
+#[test]
+fn members_that_name_different_peers_give_no_link() {
+    let leaf1_lldp = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Eth1/1","sys_name":"leaf2","port_id":"Ethernet1/49"},
+        {"l_port_id":"Eth1/1","sys_name":"leaf2","port_id":"Ethernet1/3"}]}}"#;
+    let mut e = two_switches(LEAF2_LLDP, &[]);
+    let _ = &mut e;
+    let mut s1 = sections();
+    s1.insert(
+        "lldp".into(),
+        (leaf1_lldp.as_bytes().to_vec(), "leaf1/lldp".into()),
+    );
+    let e = assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections: s1,
+        },
+        Input::Nxos {
+            name: "leaf2".into(),
+            config: LEAF2.as_bytes().to_vec(),
+            file: "leaf2/config".into(),
+            collected: Collected::default(),
+            sections: leaf2_sections(LEAF2_LLDP),
+        },
+    ]);
+    assert!(
+        e.notes["leaf1"].contains(
+            &"port-channel10: more than one neighbour in the LLDP and CDP rows, no link"
+                .to_string()
+        ),
+        "{:#?}",
+        e.notes
+    );
+    e.builder.build().expect("the twin builds");
+}
+
+#[test]
+fn a_cdp_row_proves_a_link_and_two_claims_give_no_link() {
+    // leaf2 reports its link by CDP, with the serial in the device id.
+    let cdp = r#"{"TABLE_cdp_neighbor_brief_info":{"ROW_cdp_neighbor_brief_info":[
+        {"intf_id":"Ethernet1/49","device_id":"leaf1.example.test(FDO0001)","port_id":"Ethernet1/1"},
+        {"intf_id":"Ethernet1/50","device_id":"leaf1(FDO0001)","port_id":"Ethernet1/2"}]}}"#;
+    let mut s2 = leaf2_sections(r#"{}"#);
+    s2.remove("lldp");
+    s2.insert("cdp".into(), (cdp.as_bytes().to_vec(), "leaf2/cdp".into()));
+    let e = assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections: sections(),
+        },
+        Input::Nxos {
+            name: "leaf2".into(),
+            config: LEAF2.as_bytes().to_vec(),
+            file: "leaf2/config".into(),
+            collected: Collected::default(),
+            sections: s2,
+        },
+    ]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.13", PROTO_TCP, 443);
+    let steps: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(has(&steps, "to leaf2/port/port-channel20/in"), "{steps:#?}");
+
+    // With no neighbour section on leaf1, one end is enough, and leaf2 and
+    // leaf3 both claim port-channel10 of leaf1: it gets no link.
+    let mut s1 = sections();
+    s1.remove("lldp");
+    let leaf3_lldp = br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+        {"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/1"}]}}"#;
+    let e = assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config".into(),
+            collected: collected(),
+            sections: s1,
+        },
+        Input::Nxos {
+            name: "leaf2".into(),
+            config: LEAF2.as_bytes().to_vec(),
+            file: "leaf2/config".into(),
+            collected: Collected::default(),
+            sections: leaf2_sections(LEAF2_LLDP),
+        },
+        Input::Nxos {
+            name: "leaf3".into(),
+            config: LEAF2
+                .replace("hostname leaf2", "hostname leaf3")
+                .into_bytes(),
+            file: "leaf3/config".into(),
+            collected: Collected::default(),
+            sections: BTreeMap::from([(
+                "lldp".to_string(),
+                (leaf3_lldp.to_vec(), "leaf3/lldp".to_string()),
+            )]),
+        },
+    ]);
+    assert!(
+        e.notes["leaf1"].contains(&"port-channel10: 2 links claim the port, no link".to_string()),
+        "{:#?}",
+        e.notes
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.13", PROTO_TCP, 443);
+    let steps: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(!has(&steps, "port-channel20/in"), "{steps:#?}");
+}
+
+#[test]
+fn a_trunk_vlan_with_no_vlan_line_floods_to_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+        "switchport trunk allowed vlan add 50",
+        "switchport trunk allowed vlan add 50,70",
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config".into(),
+        collected: collected(),
+        sections: sections(),
+    }]);
+    assert!(e.notes["leaf1"].contains(&"VLAN 70: allowed on a trunk, no vlan line".to_string()));
+    let t = e.builder.build().expect("the twin builds");
+    // The rest of the trunk stays exact.
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.11",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(&steps, "mac 00:00:5e:00:53:b1 on port port-channel10"),
+        "{steps:#?}"
+    );
+}
+
+fn estate_of(config: &[u8], collected: Collected) -> Estate {
+    assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected,
+        sections: sections(),
+    }])
+}
+
+/// The kind name of each route of the route lookups of a twin in a VRF.
+fn kinds(t: &Twin, vrf: &str) -> BTreeMap<String, &'static str> {
+    let mut out = BTreeMap::new();
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        let Some(rl) = any.downcast_ref::<RouteLookup>() else {
+            continue;
+        };
+        if let Some(fib) = rl.tables.get(&VrfId::new(vrf)) {
+            for (p, r) in fib.entries() {
+                out.insert(p.to_string(), r.kind.name());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_learned_route_keeps_its_protocol() {
+    let mut col = collected();
+    col.routes.push(route(
+        "default",
+        "198.51.100.64/26",
+        "bgp-65000",
+        "Eth1/2",
+        Some("198.51.100.2"),
+    ));
+    col.routes.push(route(
+        "default",
+        "198.51.100.128/26",
+        "ospf-1",
+        "Eth1/2",
+        Some("198.51.100.2"),
+    ));
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let k = kinds(&t, "default");
+    assert_eq!(k["198.51.100.64/26"], "bgp");
+    assert_eq!(k["198.51.100.128/26"], "ospf");
+    assert_eq!(k["0.0.0.0/0"], "static");
+    assert_eq!(k["192.0.2.0/26"], "connected");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "198.51.100.70",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "route 198.51.100.64/26 (bgp) in VRF default via 198.51.100.2 on Ethernet1/2"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_vrf_with_bgp_and_no_rows_is_unknown_outside_its_connected_routes() {
+    let config = String::from_utf8(CONFIG.to_vec())
+        .unwrap()
+        .replace(
+            "router bgp 65000\n",
+            "router bgp 65000\n  vrf RED\n    address-family ipv4 unicast\n      redistribute direct route-map RM\n",
+        )
+        .replace(
+            "vrf context RED\n",
+            "vrf context RED\n  ip route 0.0.0.0/0 192.0.2.9\n",
+        );
+    let mut col = collected();
+    col.routes.retain(|r| *r.vrf != *"RED");
+    let e = estate_of(config.as_bytes(), col);
+    let unhandled = &e.coverage["leaf1"].unhandled;
+    assert!(
+        unhandled.contains_key(
+            "router bgp */vrf */address-family ipv4 unicast/redistribute direct route-map RM"
+        ),
+        "{unhandled:?}"
+    );
+    assert!(!unhandled.contains_key("router bgp .."), "{unhandled:?}");
+    let t = e.builder.build().expect("the twin builds");
+    for (dst, route) in [("203.0.113.200", "0.0.0.0/0"), ("10.1.1.1", "10.0.0.0/8")] {
+        let a = run(&t, "Vlan20", "192.0.2.70", dst, PROTO_TCP, 443);
+        let (verdict, steps) = only(&a);
+        assert_eq!(verdict, VerdictKind::Unknown);
+        assert!(
+            has(
+                &steps,
+                &format!("route {route} in VRF RED, vrf route table not collected")
+            ),
+            "{steps:#?}"
+        );
+        let Some(rsim_core::Verdict::Unknown(r)) = a.verdict() else {
+            panic!("{steps:#?}");
+        };
+        assert_eq!(r.code, rsim_core::ReasonCode::NotCollected);
+    }
+    let k = kinds(&t, "RED");
+    assert_eq!(k["0.0.0.0/0"], "static");
+    assert_eq!(k["192.0.2.64/26"], "connected");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "192.0.2.70",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(&steps, "route 192.0.2.0/26 in VRF RED connected on Vlan60"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_next_hop_in_another_vrf_resolves_in_that_vrf() {
+    let (_, steps) = only(&run(
+        &twin(),
+        "Vlan20",
+        "192.0.2.70",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "route 0.0.0.0/0 in VRF RED via 198.51.100.2 on Ethernet1/2"
+        ),
+        "{steps:#?}"
+    );
+    let mut col = collected();
+    col.routes.push(RouteRow {
+        interface: None,
+        ..route(
+            "RED",
+            "198.51.100.64/26",
+            "bgp-65000",
+            "Eth1/2",
+            Some("198.51.100.2%default"),
+        )
+    });
+    col.routes.push(RouteRow {
+        interface: None,
+        ..route(
+            "RED",
+            "198.51.100.128/26",
+            "bgp-65000",
+            "Eth1/2",
+            Some("198.51.100.2"),
+        )
+    });
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "192.0.2.70",
+        "198.51.100.70",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "route 198.51.100.64/26 (bgp) in VRF RED via 198.51.100.2 on Ethernet1/2"
+        ),
+        "{steps:#?}"
+    );
+    // With no suffix, the next hop resolves in VRF RED, which has no route
+    // to it other than the default route through the other VRF.
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "192.0.2.70",
+        "198.51.100.130",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "route 198.51.100.128/26 (bgp) in VRF RED via 198.51.100.2 on Ethernet1/2"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_next_hop_that_resolves_through_a_gateway_group_route_is_unknown() {
+    let mut col = collected();
+    col.routes.push(RouteRow {
+        interface: None,
+        ..route(
+            "default",
+            "198.51.100.64/26",
+            "bgp-65000",
+            "Vlan10",
+            Some("192.0.2.1"),
+        )
+    });
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "198.51.100.70",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(
+            &steps,
+            "route 198.51.100.64/26 (bgp) in VRF default, next hop not resolved: 192.0.2.1"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_direct_route_with_an_address_of_the_switch_as_next_hop_is_connected() {
+    let mut col = collected();
+    for r in &mut col.routes {
+        if *r.vrf == *"default" && r.prefix == "192.0.2.0/26" {
+            r.next_hop = Some("192.0.2.2".into());
+        }
+    }
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "route 192.0.2.0/26 in VRF default connected on Vlan10"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_vlan_filter_makes_the_ports_and_the_svi_of_its_vlans_unknown() {
+    let config = format!(
+        "{}\nvlan access-map BLOCK 10\n  match ip address WEB\n  action drop\nvlan filter BLOCK vlan-list 10\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let e = estate_of(config.as_bytes(), collected());
+    let notes = &e.notes["leaf1"];
+    assert!(
+        has(notes, "Ethernet1/6: VLAN 10 with a line not lowered"),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "vlan filter"), "{steps:#?}");
+}
+
+#[test]
+fn a_tagged_native_vlan_makes_a_trunk_unknown() {
+    let config = format!(
+        "{}\nvlan dot1Q tag native\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let e = estate_of(config.as_bytes(), collected());
+    let notes = &e.notes["leaf1"];
+    assert!(
+        has(notes, "Ethernet1/11: vlan dot1Q tag native not lowered"),
+        "{notes:#?}"
+    );
+}
+
+/// The gateways of the route of `prefix` in the route lookups of a twin in
+/// a VRF.
+fn gateways(t: &Twin, vrf: &str, prefix: &str) -> std::collections::BTreeSet<Option<IpAddr>> {
+    let p: rsim_core::Prefix = prefix.parse().unwrap();
+    let mut out = std::collections::BTreeSet::new();
+    for f in t.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        let Some(rl) = any.downcast_ref::<RouteLookup>() else {
+            continue;
+        };
+        if let Some(r) = rl.tables.get(&VrfId::new(vrf)).and_then(|fib| fib.get(&p)) {
+            out.extend(r.next_hops().iter().map(|h| h.gateway));
+        }
+    }
+    out
+}
+
+#[test]
+fn config_static_routes_of_one_prefix_keep_the_lowest_preference_and_each_equal_next_hop() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let start = text.find("router ospf 1\n").unwrap();
+    let end = text.find("ip nat inside source static").unwrap();
+    let config = format!(
+        "{}{}\nip route 0.0.0.0/0 192.0.2.9 250\nip route 203.0.113.64/26 192.0.2.9\nip route 203.0.113.64/26 192.0.2.140\nip route 198.51.100.0/30 192.0.2.9\n",
+        &text[..start],
+        &text[end..]
+    );
+    let t = estate_of(config.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(
+        gateways(&t, "default", "0.0.0.0/0"),
+        [Some(ip("198.51.100.2"))].into_iter().collect()
+    );
+    assert_eq!(
+        gateways(&t, "default", "203.0.113.64/26"),
+        [Some(ip("192.0.2.9")), Some(ip("192.0.2.140"))]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(kinds(&t, "default")["198.51.100.0/30"], "connected");
+}
+
+#[test]
+fn a_config_static_route_whose_gateway_does_not_resolve_gives_way_to_a_floating_static_route() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let start = text.find("router ospf 1\n").unwrap();
+    let end = text.find("ip nat inside source static").unwrap();
+    let config = format!(
+        "{}{}\nip route 198.51.100.64/26 203.0.113.250\nip route 198.51.100.64/26 192.0.2.9 200\n",
+        &text[..start],
+        &text[end..]
+    );
+    let t = estate_of(config.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(
+        gateways(&t, "default", "198.51.100.64/26"),
+        [Some(ip("192.0.2.9"))].into_iter().collect()
+    );
+}
+
+#[test]
+fn a_config_static_route_on_a_down_interface_gives_way_to_a_floating_static_route() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let start = text.find("router ospf 1\n").unwrap();
+    let end = text.find("ip nat inside source static").unwrap();
+    let port = text.find("interface Ethernet1/2\n").unwrap();
+    let shut = port + text[port..].find("  no shutdown").unwrap();
+    let text = format!(
+        "{}  shutdown{}",
+        &text[..shut],
+        &text[shut + "  no shutdown".len()..]
+    );
+    let config = format!(
+        "{}{}\nip route 198.51.100.64/26 Ethernet1/2\nip route 198.51.100.64/26 192.0.2.9 200\n",
+        &text[..start],
+        &text[end..]
+    );
+    let t = estate_of(config.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    assert_eq!(
+        gateways(&t, "default", "198.51.100.64/26"),
+        [Some(ip("192.0.2.9"))].into_iter().collect()
+    );
+}
+
+#[test]
+fn the_guard_keeps_no_static_route_note_and_an_unknown_static_route_is_not_computed() {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "ip route 0.0.0.0/0 198.51.100.2\n",
+        "ip route 0.0.0.0/0 198.51.100.2\nip route 198.51.100.128/25 192.0.2.9 track 5\n",
+        1,
+    );
+    let e = estate_of(text.as_bytes(), collected());
+    assert!(
+        e.notes["leaf1"]
+            .iter()
+            .all(|n| !n.contains("198.51.100.128/25")),
+        "{:?}",
+        e.notes["leaf1"]
+    );
+    let r = e.guard["leaf1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "198.51.100.128/25")
+        .unwrap();
+    assert_eq!(r.category, rsim_guard::Category::NotComputed);
+    assert_eq!(
+        r.reason,
+        "computed route unknown: static route 198.51.100.128/25 in VRF default, next hop not known"
+    );
+}
+
+#[test]
+fn a_pbr_service_policy_makes_the_packets_of_its_interface_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+        "  ip access-group FROM30 in\n",
+        "  ip access-group FROM30 in\n  service-policy type pbr input PBR30\n",
+    );
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections: sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(
+            &steps,
+            "Vlan30: options not lowered: service-policy type pbr input PBR30"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_port_whose_collected_vlans_differ_from_the_config_is_unknown() {
+    let mut sections = sections();
+    let row = |id: &str, state: &str, ports: &str| {
+        serde_json::json!({
+            "vlanshowbr-vlanid": id,
+            "vlanshowbr-vlanstate": state,
+            "vlanshowplist-ifidx": ports,
+        })
+    };
+    let vlans = serde_json::json!({"TABLE_vlanbrief": {"ROW_vlanbrief": [
+        row("1", "active", ""),
+        row("10", "active", "Ethernet1/6,Ethernet1/9"),
+        row("20", "active", "Ethernet1/10"),
+        row("30", "active", "Ethernet1/5"),
+        row("50", "active", "Ethernet1/5,Ethernet1/7"),
+        row("60", "suspend", "Ethernet1/8"),
+    ]}});
+    sections.insert(
+        "vlans".into(),
+        (serde_json::to_vec(&vlans).unwrap(), "leaf1/vlans".into()),
+    );
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CONFIG.to_vec(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }]);
+    let notes: Vec<&str> = e.notes["leaf1"]
+        .iter()
+        .map(String::as_str)
+        .filter(|n| n.contains("section vlans") || n.contains("of the collected state"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "Ethernet1/5: the VLANs 30,50 of the collected state differ from the VLANs 30 of the config",
+            "Ethernet1/8: VLAN 60 not active in the section vlans",
+            "Ethernet1/11: VLAN 60 not active in the section vlans",
+        ]
+    );
+}
+
+#[test]
+fn a_vlans_section_that_is_not_read_makes_the_switch_ports_unknown() {
+    for (bytes, why) in [
+        (
+            &b"% Invalid command at '^' marker."[..],
+            "the section vlans is not JSON",
+        ),
+        (
+            &br#"{"TABLE_vlan": {"ROW_vlan": []}}"#[..],
+            "the expected JSON table key TABLE_vlanbrief is missing in the section vlans",
+        ),
+    ] {
+        let mut sections = sections();
+        sections.insert("vlans".into(), (bytes.to_vec(), "leaf1/vlans".into()));
+        let e = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config@000000000000".into(),
+            collected: collected(),
+            sections,
+        }]);
+        let notes: Vec<&String> = e.notes["leaf1"]
+            .iter()
+            .filter(|n| n.ends_with(why))
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.starts_with("Ethernet1/5: ")),
+            "{why}: {:#?}",
+            e.notes["leaf1"]
+        );
+    }
+}
+
+#[test]
+fn a_secondary_address_with_a_dotted_mask_is_secondary() {
+    let text: &[u8] = b"interface Vlan99\n  ip address 192.0.2.1 255.255.255.0\n  ip address 198.51.100.1 255.255.255.0 secondary\n";
+    let doc = nxos::read_text(text);
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let i = cfg.interfaces.iter().find(|i| i.name == "Vlan99").unwrap();
+    let flags: Vec<(&str, bool)> = i
+        .addresses
+        .iter()
+        .map(|a| (a.prefix.as_str(), a.secondary))
+        .collect();
+    assert_eq!(flags, [("192.0.2.1/24", false), ("198.51.100.1/24", true)]);
+}
+
+#[test]
+fn a_sub_interface_with_no_address_is_no_switch_port() {
+    let text = format!(
+        "system default switchport\n{}interface Ethernet1/5.20\n  no shutdown\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let t = estate_of(text.as_bytes(), Collected::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let port = |p: &str| t.function(&FunctionId::new(format!("leaf1/port/{p}/in")));
+    assert!(port("Ethernet1/5").is_some());
+    assert!(port("Ethernet1/5.20").is_none());
+}
+
+#[test]
+fn a_switchname_line_gives_the_host_name() {
+    let doc = nxos::read_text(b"switchname Leaf9\n");
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    assert_eq!(cfg.hostname.as_deref(), Some("Leaf9"));
+}
+
+#[test]
+fn an_allowed_vlan_add_line_with_no_list_before_it_keeps_each_vlan() {
+    let doc = nxos::read_text(
+        b"interface Ethernet1/7\n  switchport mode trunk\n  switchport trunk allowed vlan add 10\n",
+    );
+    let cfg = nxos::config::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let i = cfg
+        .interfaces
+        .iter()
+        .find(|i| i.name == "Ethernet1/7")
+        .unwrap();
+    assert!(
+        i.allowed.as_ref().is_some_and(|l| l.contains(&(1, 4094))),
+        "{:?}",
+        i.allowed
+    );
+}
+
+#[test]
+fn the_bandwidth_of_an_interface_is_the_key_eth_bw_in_kbit() {
+    let json = r#"{"TABLE_interface": {"ROW_interface": [
+        {"interface": "Ethernet1/1", "eth_bw": 10000000},
+        {"interface": "Ethernet1/2", "eth_bw": "1000000"},
+        {"interface": "Vlan10", "svi_bw": 1000000},
+        {"interface": "Ethernet1/3"}
+    ]}}"#;
+    let sections = BTreeMap::from([(
+        "interfaces".to_string(),
+        (json.as_bytes().to_vec(), "n1/interfaces".to_string()),
+    )]);
+    let b = nxos::interface_bandwidths(&sections);
+    assert_eq!(
+        b.into_iter().collect::<Vec<_>>(),
+        vec![
+            ("Ethernet1/1".to_string(), 10_000_000),
+            ("Ethernet1/2".to_string(), 1_000_000),
+            ("Vlan10".to_string(), 1_000_000),
+        ]
+    );
+}
+
+/// The summary of the NX-OS config `text` with the interface rows `links`.
+fn nxos_summary(text: &str, links: Vec<LinkRow>) -> rsim_ingest::links::Summary {
+    let doc = nxos::read_text(text.as_bytes());
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    let col = Collected {
+        links,
+        ..Collected::default()
+    };
+    let (_, sum) = nxos::lower(
+        "sw9",
+        "sw9/config".into(),
+        &nxos::profile(),
+        &cfg,
+        &col,
+        &BTreeMap::new(),
+        &Default::default(),
+    );
+    sum
+}
+
+const CHANNELS: &str = "hostname sw9
+feature lacp
+interface port-channel1
+  switchport mode trunk
+interface port-channel2
+  no switchport
+  ip address 192.0.2.9/30
+  ipv6 address 2001:db8::9/64
+  no shutdown
+interface Ethernet1/1
+  description to EQX-S1
+  switchport mode trunk
+  channel-group 1 mode active
+interface Ethernet1/2
+  description to EQX-S1
+  switchport mode trunk
+  channel-group 1 mode active
+interface Ethernet1/3
+  description to EQX-R3
+  no switchport
+  channel-group 2 mode active
+interface Ethernet1/4
+  description to EQX-R3
+  no switchport
+  channel-group 2 mode active
+";
+
+#[test]
+fn the_lowering_gives_the_port_channel_and_the_description_of_each_member() {
+    let sum = nxos_summary(CHANNELS, vec![link("port-channel2", "00:00:5e:00:53:92")]);
+    for (members, pc) in [
+        (["Ethernet1/1", "Ethernet1/2"], "port-channel1"),
+        (["Ethernet1/3", "Ethernet1/4"], "port-channel2"),
+    ] {
+        for m in members {
+            assert_eq!(sum.channel.get(m).map(String::as_str), Some(pc), "{m}");
+            assert!(sum.descriptions.contains_key(m), "{m}");
+        }
+    }
+}
+
+#[test]
+fn a_routed_port_has_its_layer_3_addresses_in_the_summary() {
+    let sum = nxos_summary(CHANNELS, vec![link("port-channel2", "00:00:5e:00:53:92")]);
+    assert!(sum.routed.contains("port-channel2"), "{:?}", sum.routed);
+    assert_eq!(
+        sum.l3["port-channel2"][&None],
+        [(ip("192.0.2.9"), 30), (ip("2001:db8::9"), 64)]
+    );
+}
+
+#[test]
+fn a_routed_sub_interface_has_its_layer_3_addresses_under_its_vlan_in_the_summary() {
+    let text = format!(
+        "{CHANNELS}interface port-channel2.20
+  encapsulation dot1q 20
+  ip address 192.0.2.13/30
+  no shutdown
+interface port-channel2.30
+  ip address 192.0.2.17/30
+  no shutdown
+"
+    );
+    let sum = nxos_summary(&text, vec![link("port-channel2", "00:00:5e:00:53:92")]);
+    assert_eq!(
+        sum.l3["port-channel2"][&None],
+        [(ip("192.0.2.9"), 30), (ip("2001:db8::9"), 64)]
+    );
+    assert_eq!(sum.l3["port-channel2"][&Some(20)], [(ip("192.0.2.13"), 30)]);
+    assert_eq!(sum.l3["port-channel2"].len(), 2, "{:?}", sum.l3);
+}
+
+#[test]
+fn two_routed_nx_os_ports_of_one_subnet_with_an_arp_row_link() {
+    let router = |name: &str, own: &str, own_mac: &str, peer: &str, peer_mac: &str| {
+        let text = format!(
+            "hostname {name}
+interface Ethernet1/1
+  no switchport
+  ip address {own}/30
+  no shutdown
+"
+        );
+        let doc = nxos::read_text(text.as_bytes());
+        let cfg = nxos::read(
+            &doc,
+            &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+        );
+        let col = Collected {
+            links: vec![link("Ethernet1/1", own_mac)],
+            neighbours: vec![arp("Ethernet1/1", peer, peer_mac, 0)],
+            ..Collected::default()
+        };
+        nxos::lower(
+            name,
+            format!("{name}/config").as_str().into(),
+            &nxos::profile(),
+            &cfg,
+            &col,
+            &BTreeMap::new(),
+            &Default::default(),
+        )
+        .1
+    };
+    let devices = BTreeMap::from([
+        (
+            "r1".to_string(),
+            router(
+                "r1",
+                "192.0.2.9",
+                "00:00:5e:00:53:91",
+                "192.0.2.10",
+                "00:00:5e:00:53:92",
+            ),
+        ),
+        (
+            "r2".to_string(),
+            router(
+                "r2",
+                "192.0.2.10",
+                "00:00:5e:00:53:92",
+                "192.0.2.9",
+                "00:00:5e:00:53:91",
+            ),
+        ),
+    ]);
+    let j = rsim_ingest::links::join(
+        &devices,
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeSet::new(),
+    );
+    let targets: Vec<String> = j.devices["r1"].peers["Ethernet1/1"]
+        .iter()
+        .map(|p| p.target.to_string())
+        .collect();
+    assert_eq!(targets, ["r2/handoff/Ethernet1/1"], "{:?}", j.notes);
+}
+
+/// The lines of the spans of the step of `function` in the config.
+fn config_lines(a: &Answer, function: &str) -> Vec<(u32, u32)> {
+    a.branches()
+        .iter()
+        .flat_map(|b| b.steps.iter())
+        .filter(|s| s.function.to_string() == function)
+        .flat_map(|s| s.provenance.iter())
+        .filter(|s| s.file.starts_with("leaf1/config"))
+        .map(|s| (s.first_line, s.last_line))
+        .collect()
+}
+
+/// The number of the line `text` of a config, from 1.
+fn line_of(config: &str, text: &str) -> u32 {
+    u32::try_from(config.lines().position(|l| l == text).unwrap() + 1).unwrap()
+}
+
+#[test]
+fn an_unhandled_line_of_a_vrf_context_makes_only_the_packets_of_its_vrf_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "vrf context RED\n",
+        "vrf context RED\n  ip multicast multipath none\n",
+        1,
+    );
+    let line = line_of(&config, "  ip multicast multipath none");
+    let t = estate_of(config.as_bytes(), collected())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let base = twin();
+    let reason = "vrf context RED/ip multicast multipath none not lowered";
+    let red = |t: &Twin| run(t, "Vlan20", "192.0.2.70", "198.51.100.2", PROTO_TCP, 443);
+    let (verdict, steps) = only(&red(&t));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, reason), "{steps:#?}");
+    assert!(config_lines(&red(&t), "leaf1/acl-in/Vlan20").contains(&(line, line)));
+    assert!(show(&red(&base)).iter().all(|(_, s)| !has(s, reason)));
+    // The default VRF keeps its answers.
+    let default = |t: &Twin| {
+        show(&run(
+            t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    assert_eq!(default(&t), default(&base));
+}
+
+#[test]
+fn an_unhandled_global_line_makes_each_packet_of_the_switch_unknown() {
+    let text = "ip load-sharing address source-destination";
+    let config = format!("{}{text}\n", String::from_utf8(CONFIG.to_vec()).unwrap());
+    let line = line_of(&config, text);
+    let e = estate_of(config.as_bytes(), collected());
+    let notes = &e.notes["leaf1"];
+    // A switch port.
+    assert!(
+        has(notes, &format!("Ethernet1/6: {text} not lowered")),
+        "{notes:#?}"
+    );
+    let t = e.builder.build().expect("the twin builds");
+    // A routed interface.
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.10", PROTO_TCP, 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, &format!("{text} not lowered")), "{steps:#?}");
+    assert!(config_lines(&a, "leaf1/acl-in/Vlan30").contains(&(line, line)));
+}
+
+#[test]
+fn a_vlan_configuration_stanza_makes_only_its_vlans_unknown() {
+    let config = format!(
+        "{}vlan configuration 10\n  ip igmp snooping fast-leave\n",
+        String::from_utf8(CONFIG.to_vec()).unwrap()
+    );
+    let line = line_of(&config, "vlan configuration 10");
+    let e = estate_of(config.as_bytes(), collected());
+    let notes = &e.notes["leaf1"];
+    let reason = "vlan configuration 10 not lowered";
+    assert!(has(notes, &format!("Ethernet1/6: {reason}")), "{notes:#?}");
+    let t = e.builder.build().expect("the twin builds");
+    // The SVI of VLAN 10.
+    let a = run(&t, "Vlan10", "192.0.2.10", "192.0.2.130", PROTO_TCP, 443);
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, reason), "{steps:#?}");
+    assert!(config_lines(&a, "leaf1/acl-in/Vlan10").contains(&(line, line + 1)));
+    // The SVI of VLAN 30.
+    let other = |t: &Twin| {
+        show(&run(
+            t,
+            "Vlan30",
+            "192.0.2.130",
+            "203.0.113.200",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    assert_eq!(other(&t), other(&twin()));
+}
+
+#[test]
+fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "interface mgmt0\n",
+        "interface Ethernet1/2.100\n  encapsulation dot1q 100\n  ip address 192.0.2.245/30\n  no shutdown\n\ninterface mgmt0\n",
+        1,
+    );
+    let mut c1 = collected();
+    c1.links.push(link("Ethernet1/2", "00:00:5e:00:53:e2"));
+    c1.links.push(link("Ethernet1/2.100", "00:00:5e:00:53:e2"));
+    c1.routes.push(route(
+        "default",
+        "192.0.2.244/30",
+        "direct",
+        "Eth1/2.100",
+        None,
+    ));
+    c1.neighbours.push(arp(
+        "Ethernet1/2.100",
+        "192.0.2.246",
+        "00:00:5e:00:53:77",
+        14,
+    ));
+    let mut s1 = sections();
+    s1.insert(
+        "lldp".into(),
+        (
+            br#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
+                {"l_port_id":"Eth1/2","sys_name":"r1","chassis_id":"0000.5e00.5377","port_id":"eth1"}]}}"#
+                .to_vec(),
+            "leaf1/lldp".into(),
+        ),
+    );
+    let text =
+        String::from_utf8(include_bytes!("../fixtures/vyos/r1-config.json").to_vec()).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    json["interfaces"]["ethernet"]["eth1"]["vif"] =
+        serde_json::json!({"100": {"address": "192.0.2.246/30"}});
+    let router = Collected {
+        links: vec![LinkRow {
+            span: row_span("r1", "links", "b4", 0),
+            ..link("eth1", "00:00:5e:00:53:77")
+        }],
+        neighbours: vec![NeighbourRow {
+            span: row_span("r1", "neighbours", "b5", 0),
+            ..arp("eth1.100", "192.0.2.245", "00:00:5e:00:53:e2", 0)
+        }],
+        ..Collected::default()
+    };
+    let e = assemble(vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: config.into_bytes(),
+            file: "leaf1/config@000000000000".into(),
+            collected: c1,
+            sections: s1,
+        },
+        Input::Vyos {
+            name: "r1".into(),
+            config: serde_json::to_vec(&json).unwrap(),
+            file: "r1/config".into(),
+            collected: router,
+        },
+    ]);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "Vlan30", "192.0.2.130", "192.0.2.246", PROTO_TCP, 443);
+    let all: Vec<String> = show(&a).into_iter().flat_map(|b| b.1).collect();
+    assert!(
+        has(
+            &all,
+            "leaf1/out/Ethernet1/2.100 leave on Ethernet1/2.100 to r1/handoff/eth1"
+        ),
+        "{all:#?}"
+    );
+    assert!(
+        has(&all, "r1/handoff/eth1 VLAN 100 to r1/in/eth1.100"),
+        "{all:#?}"
+    );
+    let h = Header::request(ip("192.0.2.246"), ip("192.0.2.245"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("r1", "eth1.100")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(
+        has(
+            &steps,
+            "leaf1/handoff/Ethernet1/2 VLAN 100 to leaf1/in/Ethernet1/2.100"
+        ),
+        "{steps:#?}"
+    );
+}
+
+/// The leaf with the VLANs 300 and 310, the `dot1q-tunnel` port
+/// Ethernet1/20 of VLAN 300, the trunk Ethernet1/21 of VLAN 300, the trunk
+/// Ethernet1/22 with the lines `mapping` and the access port Ethernet1/23
+/// of VLAN 310, and a MAC on each of these ports, with the unread lines.
+fn qinq_twin(mapping: &str) -> (Twin, Vec<String>) {
+    qinq_twin_with(mapping, "")
+}
+
+/// The twin of [`qinq_twin`] with the lines `vlan300` in the stanza of
+/// VLAN 300.
+fn qinq_twin_with(mapping: &str, vlan300: &str) -> (Twin, Vec<String>) {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "interface mgmt0\n",
+        &format!(
+            "vlan 300\n{vlan300}\nvlan 310\n\n\
+             interface Ethernet1/20\n  switchport\n  switchport mode dot1q-tunnel\n  switchport access vlan 300\n  l2protocol tunnel stp\n  no shutdown\n\n\
+             interface Ethernet1/21\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 300\n  no shutdown\n\n\
+             interface Ethernet1/22\n  switchport\n  switchport mode trunk\n{mapping}  switchport trunk allowed vlan 310\n  no shutdown\n\n\
+             interface Ethernet1/23\n  switchport\n  switchport access vlan 310\n  no shutdown\n\n\
+             interface mgmt0\n"
+        ),
+        1,
+    );
+    let mut c = collected();
+    c.macs.extend([
+        mac_row(300, "00:00:5e:00:53:31", "Eth1/20", 20),
+        mac_row(300, "00:00:5e:00:53:32", "Eth1/21", 21),
+        mac_row(310, "00:00:5e:00:53:34", "Eth1/22", 22),
+        mac_row(310, "00:00:5e:00:53:33", "Eth1/23", 23),
+    ]);
+    let e = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: c,
+        sections: sections(),
+    }]);
+    let unread = e.unread["leaf1"].clone();
+    (e.builder.build().expect("the twin builds"), unread)
+}
+
+/// The frames to `mac` with the outer VLAN `outer` and the inner VLAN
+/// `inner`, or untagged with no `outer`.
+fn frames(t: &Twin, mac: &str, outer: Option<u16>, inner: Option<u16>) -> PacketSet {
+    let spec = SetSpec {
+        dst_mac: Some(vec![mac.parse().unwrap()]),
+        vlan: outer.map(|v| vec![(v, v)]),
+        inner_vlan: inner.map(|v| vec![(v, v)]),
+        ..SetSpec::default()
+    };
+    let set = PacketSet::from_spec(&t.arena(None), &spec);
+    if outer.is_some() {
+        set
+    } else {
+        set.set_vlan(None)
+    }
+}
+
+/// The branches at the ends of the forwarded branches from the function
+/// `start`, each with the functions of its way. Each step partitions its
+/// input.
+fn walk(t: &Twin, start: &str, input: PacketSet) -> Vec<(Vec<String>, Branch)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(
+        vec![start.to_string()],
+        input,
+        Context::default(),
+        FlowState::default(),
+    )];
+    while let Some((way, set, ctx, state)) = todo.pop() {
+        let f = t
+            .function(&FunctionId::new(way.last().unwrap()))
+            .unwrap_or_else(|| panic!("no function {way:?}"));
+        let branches = f.apply(&set, &ctx, &state);
+        check_partition(&set, &branches).unwrap();
+        for b in branches {
+            match &b.outcome {
+                Outcome::Forward(next) if way.len() < 12 => {
+                    let mut w = way.clone();
+                    w.push(next.to_string());
+                    todo.push((w, b.packets.clone(), b.ctx.clone(), b.state.clone()));
+                }
+                _ => out.push((way.clone(), b)),
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The outer VLAN, its TPID and the inner VLAN of a frame of a set.
+type TagFields = (FieldValue<u16>, FieldValue<u16>, FieldValue<u16>);
+
+fn tags(set: &PacketSet) -> TagFields {
+    let w = set.witness().unwrap().current;
+    (w.vlan, w.vlan_tpid, w.inner_vlan)
+}
+
+/// The one end of the frames from `start`: its last function, its reason
+/// and its tags.
+fn one_end(t: &Twin, start: &str, input: PacketSet) -> (String, String, TagFields) {
+    let ends = walk(t, start, input);
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    let (way, b) = &ends[0];
+    (
+        way.last().unwrap().clone(),
+        b.reason.detail.clone(),
+        tags(&b.packets),
+    )
+}
+
+const UNTAGGED: TagFields = (FieldValue::Absent, FieldValue::Absent, FieldValue::Absent);
+
+#[test]
+fn a_tunnel_port_pushes_the_tag_of_its_vlan_and_a_trunk_keeps_the_customer_tag() {
+    let (t, unread) = qinq_twin("");
+    assert_eq!(unread, Vec::<String>::new());
+    let to_trunk = "00:00:5e:00:53:32";
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, to_trunk, None, None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/21/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/21");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(300),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    let (end, _, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, to_trunk, Some(20), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/21/out");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(300),
+            FieldValue::Known(0x8100),
+            FieldValue::Known(20)
+        )
+    );
+    // A frame with 2 tags gets no third tag.
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, to_trunk, Some(20), Some(5)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/20/in");
+    assert_eq!(why, "2 VLAN tags before the push on port Ethernet1/20");
+}
+
+#[test]
+fn a_tunnel_port_removes_the_tag_of_its_vlan_from_a_frame_of_the_trunk() {
+    let (t, _) = qinq_twin("");
+    let to_tunnel = "00:00:5e:00:53:31";
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/21/in",
+        frames(&t, to_tunnel, Some(300), Some(20)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/20/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/20");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(20),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    let (_, _, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/21/in",
+        frames(&t, to_tunnel, Some(300), None),
+    );
+    assert_eq!(got, UNTAGGED);
+}
+
+#[test]
+fn a_frame_with_2_tags_of_a_vlan_with_no_tunnel_port_is_unknown() {
+    let (t, _) = qinq_twin("");
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/23/in",
+        frames(&t, "00:00:5e:00:53:34", Some(310), Some(20)),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/23/in");
+    assert_eq!(why, "2 VLAN tags, device behaviour not known");
+}
+
+#[test]
+fn a_vlan_mapping_translates_the_tag_in_both_directions() {
+    let (t, unread) =
+        qinq_twin("  switchport vlan mapping enable\n  switchport vlan mapping 110 310\n");
+    assert_eq!(unread, Vec::<String>::new());
+    let (end, _, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(110), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/23/out");
+    assert_eq!(got, UNTAGGED);
+    let (end, why, got) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/23/in",
+        frames(&t, "00:00:5e:00:53:34", None, None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/22");
+    assert_eq!(
+        got,
+        (
+            FieldValue::Known(110),
+            FieldValue::Known(0x8100),
+            FieldValue::Absent
+        )
+    );
+    // A frame with the tag of the translated VLAN.
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(310), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/in");
+    assert_eq!(why, "frame with the translated VLAN 310 of a VLAN mapping");
+}
+
+#[test]
+fn a_vlan_mapping_with_no_enable_line_gives_unknown() {
+    let (t, _) = qinq_twin("  switchport vlan mapping 110 310\n");
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(110), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/in");
+    assert!(
+        why.contains("Ethernet1/22: VLAN mapping not enabled"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_selective_qinq_mapping_stays_an_unhandled_line_of_its_port() {
+    let (t, _) = qinq_twin(
+        "  switchport vlan mapping enable\n  switchport vlan mapping 20-30 dot1q-tunnel 310\n",
+    );
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/22/in",
+        frames(&t, "00:00:5e:00:53:33", Some(20), None),
+    );
+    assert_eq!(end, "leaf1/port/Ethernet1/22/in");
+    assert!(
+        why.contains("options not lowered: switchport vlan mapping 20-30 dot1q-tunnel 310"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_frame_with_2_tags_of_a_tunnel_vlan_with_a_vni_is_unknown_at_the_mac_lookup() {
+    let (t, _) = qinq_twin_with("", "  vn-segment 10300\n");
+    let (end, why, _) = one_end(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, "00:00:5e:00:53:32", Some(20), None),
+    );
+    assert_eq!(end, "leaf1/mac");
+    assert_eq!(why, "2 VLAN tags, device behaviour not known");
+}
+
+use rsim_test_support::spans;
+
+#[test]
+fn each_function_of_the_nxos_switch_has_a_source_span() {
+    spans::assert_spans(&twin());
+}
+
+#[test]
+fn the_vrf_mac_and_flood_functions_have_the_spans_of_their_stanzas() {
+    let t = twin();
+    let lines = |f: &str| -> Vec<(u32, u32)> {
+        let f = t.function(&FunctionId::new(f)).expect("the function");
+        f.provenance()
+            .iter()
+            .map(|s| (s.first_line, s.last_line))
+            .collect()
+    };
+    // The 2 `vrf context` stanzas, each with its route line.
+    let vrf = lines("leaf1/vrf");
+    assert_eq!(vrf.len(), 2, "{vrf:?}");
+    assert!(vrf.iter().all(|(a, b)| b > a), "{vrf:?}");
+    // The 3 `vlan` stanzas.
+    for f in ["leaf1/mac", "leaf1/flood"] {
+        let v = lines(f);
+        assert_eq!(v.len(), 3, "{f}: {v:?}");
+        assert!(!v.contains(&(1, 1)), "{f}: {v:?}");
+    }
+    // The 2 `ip nat` rules.
+    let nat = [lines("leaf1/dnat"), lines("leaf1/snat")].concat();
+    assert!(!nat.is_empty() && !nat.contains(&(1, 1)), "{nat:?}");
+}

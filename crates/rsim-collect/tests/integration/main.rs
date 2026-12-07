@@ -1,0 +1,26 @@
+mod bgp;
+mod collect;
+#[cfg(all(feature = "nxos", feature = "iosxe", feature = "iosxr"))]
+mod demo;
+#[cfg(feature = "equinix")]
+mod equinix;
+#[cfg(feature = "https")]
+mod https;
+#[cfg(feature = "iosxe")]
+mod iosxe;
+#[cfg(feature = "iosxr")]
+mod iosxr;
+#[allow(dead_code)]
+mod keys;
+#[cfg(feature = "nxos")]
+mod nxos;
+#[cfg(all(feature = "nxos", feature = "iosxe", feature = "vyos"))]
+mod ospf;
+#[cfg(feature = "pve")]
+mod pve;
+#[cfg(any(feature = "https", feature = "ssh"))]
+mod route;
+#[cfg(feature = "ssh")]
+mod ssh;
+#[cfg(feature = "velocloud")]
+mod velocloud;

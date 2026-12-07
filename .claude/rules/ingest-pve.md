@@ -23,5 +23,5 @@ Each function of a Proxmox VE node has a source span. `mac` and `flood` have the
 
 | Task | Command |
 |---|---|
-| Proxmox VE ingestion tests | `cargo test -p rsim-ingest --test pve` |
-| Proxmox VE estate tests | `cargo test -p rsim-ingest --test pve_estate` |
+| Proxmox VE ingestion tests | `cargo test -p rsim-ingest --test integration pve::` |
+| Proxmox VE estate tests | `cargo test -p rsim-ingest --test integration pve_estate::` |

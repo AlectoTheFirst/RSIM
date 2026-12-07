@@ -22,7 +22,7 @@ Each function of an IOS-XE device has a source span. `vrf` has the spans of the 
 
 | Task | Command |
 |---|---|
-| IOS-XE ingestion tests | `cargo test -p rsim-ingest --test iosxe` |
-| IOS-XE layer 3 tests | `cargo test -p rsim-ingest --test iosxe_l3` |
-| IOS-XE link, HSRP, VRRP and Catalyst layer 2 tests | `cargo test -p rsim-ingest --test iosxe_links` |
+| IOS-XE ingestion tests | `cargo test -p rsim-ingest --test integration iosxe::` |
+| IOS-XE layer 3 tests | `cargo test -p rsim-ingest --test integration iosxe_l3::` |
+| IOS-XE link, HSRP, VRRP and Catalyst layer 2 tests | `cargo test -p rsim-ingest --test integration iosxe_links::` |
 | Coverage of an IOS-XE running config | `cargo run -p rsim-ingest --example iosxe_coverage < running-config.txt`. Each printed line goes through the mask of the secrets. |

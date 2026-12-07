@@ -20,7 +20,7 @@ Each function of an IOS-XR router has a source span. `vrf` has the spans of the 
 
 | Task | Command |
 |---|---|
-| IOS-XR ingestion tests | `cargo test -p rsim-ingest --test iosxr` |
-| IOS-XR layer 3 tests | `cargo test -p rsim-ingest --test iosxr_l3` |
-| IOS-XR link, HSRP and VRRP tests | `cargo test -p rsim-ingest --test iosxr_links` |
+| IOS-XR ingestion tests | `cargo test -p rsim-ingest --test integration iosxr::` |
+| IOS-XR layer 3 tests | `cargo test -p rsim-ingest --test integration iosxr_l3::` |
+| IOS-XR link, HSRP and VRRP tests | `cargo test -p rsim-ingest --test integration iosxr_links::` |
 | Coverage of an IOS-XR running config | `cargo run -p rsim-ingest --example iosxr_coverage < running-config.txt`. Each printed line goes through the mask of the secrets. |

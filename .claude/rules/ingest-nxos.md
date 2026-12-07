@@ -29,9 +29,9 @@ Each function of an NX-OS switch has a source span. `vrf` has the spans of the `
 | Task | Command |
 |---|---|
 | Coverage of an NX-OS running config | `cargo run -p rsim-ingest --example nxos_coverage < running-config.txt`. Each printed line goes through the mask of the secrets. |
-| NX-OS ingestion tests | `cargo test -p rsim-ingest --test nxos` |
-| NX-OS vPC tests | `cargo test -p rsim-ingest --test nxos_vpc` |
-| NX-OS VXLAN tests | `cargo test -p rsim-ingest --test nxos_vxlan` |
-| NX-OS symmetric routing and anycast gateway tests | `cargo test -p rsim-ingest --test nxos_irb` |
-| NX-OS vPC tunnel end tests | `cargo test -p rsim-ingest --test nxos_vpc_vtep` |
-| NX-OS multicast underlay tests | `cargo test -p rsim-ingest --test nxos_mcast` |
+| NX-OS ingestion tests | `cargo test -p rsim-ingest --test integration nxos::` |
+| NX-OS vPC tests | `cargo test -p rsim-ingest --test integration nxos_vpc::` |
+| NX-OS VXLAN tests | `cargo test -p rsim-ingest --test integration nxos_vxlan::` |
+| NX-OS symmetric routing and anycast gateway tests | `cargo test -p rsim-ingest --test integration nxos_irb::` |
+| NX-OS vPC tunnel end tests | `cargo test -p rsim-ingest --test integration nxos_vpc_vtep::` |
+| NX-OS multicast underlay tests | `cargo test -p rsim-ingest --test integration nxos_mcast::` |

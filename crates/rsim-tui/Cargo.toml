@@ -18,6 +18,7 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls", "jso
 webpki-root-certs = "1.0.12"
 
 [dev-dependencies]
+rsim-test-support.workspace = true
 getrandom = "0.4.3"
 rsim-api.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }

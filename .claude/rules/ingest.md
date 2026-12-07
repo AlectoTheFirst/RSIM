@@ -163,16 +163,16 @@ A device with addresses or MACs behind an uplink port (`Summary::behind`, each M
 
 | Task | Command |
 |---|---|
-| Source line mask tests | `cargo test -p rsim-ingest --lib mask` and `cargo test -p rsim-api --test sources` |
+| Source line mask tests | `cargo test -p rsim-ingest --lib mask` and `cargo test -p rsim-api --test integration sources::` |
 | Ingestion tests | `cargo test -p rsim-ingest` |
-| BGP session reader tests | `cargo test -p rsim-ingest --test bgp` |
-| OSPF reader tests | `cargo test -p rsim-ingest --test ospf` |
-| Scenario tests | `cargo test -p rsim-ingest --test scenario` and `cargo test -p rsim-ingest --lib scenario` |
-| BGP neighbour and peer fact tests | `cargo test -p rsim-ingest --test bgp_peers` |
-| Device fact tests | `cargo test -p rsim-ingest --test facts` |
+| BGP session reader tests | `cargo test -p rsim-ingest --test integration bgp::` |
+| OSPF reader tests | `cargo test -p rsim-ingest --test integration ospf::` |
+| Scenario tests | `cargo test -p rsim-ingest --test integration scenario::` and `cargo test -p rsim-ingest --lib scenario` |
+| BGP neighbour and peer fact tests | `cargo test -p rsim-ingest --test integration bgp_peers::` |
+| Device fact tests | `cargo test -p rsim-ingest --test integration facts::` |
 | Twin of the newest snapshot of a store | `cargo run -p rsim-ingest --example estate -- <data folder>`. Add `<source> <destination> tcp\|udp <port>` for a path query; the ingress comes from the attachment of the source. |
-| Link join tests | `cargo test -p rsim-ingest --test links` |
-| BGP calculation tests | `cargo test -p rsim-ingest --test bgp_routing` |
-| BGP neighbour table tests | `cargo test -p rsim-ingest --test bgp_routes` and `cargo test -p rsim-ingest --lib bgp_table` |
+| Link join tests | `cargo test -p rsim-ingest --test integration links::` |
+| BGP calculation tests | `cargo test -p rsim-ingest --test integration bgp_routing::` |
+| BGP neighbour table tests | `cargo test -p rsim-ingest --test integration bgp_routes::` and `cargo test -p rsim-ingest --lib bgp_table` |
 | BGP router ID reader tests | `cargo test -p rsim-ingest --lib bgp_neighbors` |
 | Routing calculation of a store | `cargo run --release -p rsim-ingest --example bgp_time -- <data folder>`: the time and the peak heap of the estate build, the routing rounds, the AS-external rows of the database guard, the processes, the sessions, the seeds, the gaps, the prefix groups, the largest group, the groups with a search, the groups of each convergence result, the time of one BGP calculation in milliseconds and the BGP rows of the route guard |

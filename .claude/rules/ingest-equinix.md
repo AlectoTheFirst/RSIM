@@ -19,6 +19,6 @@ The section `bindings` also holds the bindings of the Network Edge devices from 
 
 | Task | Command |
 |---|---|
-| Equinix ingestion tests | `cargo test -p rsim-ingest --test equinix` |
-| Equinix estate tests | `cargo test -p rsim-ingest --test equinix_estate` |
-| Network Edge tests | `cargo test -p rsim-ingest --test equinix_edge` |
+| Equinix ingestion tests | `cargo test -p rsim-ingest --test integration equinix::` |
+| Equinix estate tests | `cargo test -p rsim-ingest --test integration equinix_estate::` |
+| Network Edge tests | `cargo test -p rsim-ingest --test integration equinix_edge::` |

@@ -109,10 +109,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
-      - name: No test topology in the product
+      - name: No test helper crates in the product
         run: |
-          if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp --locked | grep -q rsim-topologies; then
-            echo "rsim-topologies is a normal dependency of rsim-api, rsim-cli or rsim-mcp"
+          if cargo tree -e normal -p rsim-api -p rsim-cli -p rsim-mcp -p rsim-collect -p rsim-inventory --locked | grep -Eq 'rsim-topologies|rsim-test-support'; then
+            echo "rsim-topologies or rsim-test-support is a normal dependency of a product crate"
             exit 1
           fi
 

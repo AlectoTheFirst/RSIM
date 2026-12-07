@@ -99,28 +99,28 @@ The stored JSON answers of the CLI tests are in `crates/rsim-cli/tests/golden/`.
 
 | Task | Command |
 |---|---|
-| CLI tests | `cargo test -p rsim-cli --test cli` |
-| Schema tests of the stored answers | `cargo test -p rsim-cli --test schema` |
-| Scenario tests | `cargo test -p rsim-cli --test scenario` |
+| CLI tests | `cargo test -p rsim-cli --test integration cli::` |
+| Schema tests of the stored answers | `cargo test -p rsim-cli --test integration schema::` |
+| Scenario tests | `cargo test -p rsim-cli --test integration scenario::` |
 | Path query with a link down | `cargo run -p rsim-cli -- path store:<data folder> --source.ip <a> --destination.ip <b> --down <device>:<interface>` |
 | A table of a twin | `cargo run -p rsim-cli --features test-fixtures -- leaf-spine fib show --device leaf1`. The verbs are `show`, `summarize`, `unique --columns a,b`, `top --column c`, `lpm <address>`, `export --as csv|parquet` (the file bytes on stdout) and `describe`; `--<column> v1,v2` and `--<column>.<op> v` filter, `--columns`, `--sort`, `--limit` and `--cursor` select. `rsim tables` lists the tables. |
 | Search of the tables of a twin | `cargo run -p rsim-cli --features test-fixtures -- leaf-spine search leaf1`. Add `--down <device>:<interface>` on a store twin. |
-| Search tests | `cargo test -p rsim-cli --test search` |
-| Span index tests of the source lines | `cargo test -p rsim-cli --test span_index` |
+| Search tests | `cargo test -p rsim-cli --test integration search::` |
+| Span index tests of the source lines | `cargo test -p rsim-cli --test integration span_index::` |
 | Topology of a twin | `cargo run -p rsim-cli --features test-fixtures -- leaf-spine topology`. Add `--level function`, `--layer physical,overlay`, `--device a,b`, `--around <device> --hops n`, `--claims link-speed-duplex`, or `--as mermaid`, `d2` or `graphml`. |
 | A claim | `cargo run -p rsim-cli --features test-fixtures -- leaf-spine claim run no-unknown --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp`. `--device a,b` gives the scope of devices; with no query and no device, the scope is the twin. The exit code is 0 for confirmed, 1 for refuted and 3 for unknown. `claim list` lists the claims. |
 | A guardrail suite | `cargo run -p rsim-cli -- suite store:<data folder> <suite file>`. Add `--down <device>:<interface>` or `--scenario <name> --scenarios <folder>`. The exit code is 0 for pass, 1 for fail and 3 for unknown. |
 | Impact report | `cargo run -p rsim-cli -- impact store:<data folder> --scenario <name> --scenarios <folder> --suite <suite file>`. `--down <device>:<interface>` gives the layers of an unnamed scenario, `--suite` can repeat, and `--limit <n>` sets the most rows of each route list. The report compares the twin with its base. The exit code is the result of `impact::gate`: 0 for pass, 1 for fail and 3 for unknown. With no layer, the command is a usage error. |
-| Suite and impact tests | `cargo test -p rsim-cli --test impact` |
+| Suite and impact tests | `cargo test -p rsim-cli --test integration impact::` |
 | Blast radius of a scenario for a set query | `cargo run -p rsim-cli -- blast-radius store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --network.transport tcp --destination.port 443 --scenario <name> --scenarios <folder>`. `--down <device>:<interface>` gives the layers of an unnamed scenario, and `--limit <n>` sets the most rows of each list. The command takes the flags of `rsim set`. |
 | Sweep of the link failures of a twin | `cargo run -p rsim-cli -- sweep store:<data folder> --source.ip <prefixes> --destination.ip <prefixes> --device <device>`. `--device` and `--link <device>:<interface>` select the links and can repeat, `--members <n>` sets the most links, and `--scenario` or `--down` gives the layers of the twin. |
-| Blast radius and sweep tests | `cargo test -p rsim-cli --test blast`. `RSIM_BLESS=1` writes the stored answers `blast-radius-triangle.json` and `sweep-triangle.json`. |
-| Tests of the scenario build on a held twin | `cargo test -p rsim-cli --test delta` |
-| BGP claim tests on hand-built summaries | `cargo test -p rsim-cli --test bgp_claims`. `RSIM_BLESS=1` writes the stored answers `claim-bgp-*.json`. |
-| Tables of the collected state | `cargo test -p rsim-cli --test collected_tables` |
-| Table difference tests | `cargo test -p rsim-cli --test table_diff` |
-| Query and claim difference tests | `cargo test -p rsim-cli --test answer_diff` |
-| Equinix table tests | `cargo test -p rsim-cli --test equinix` |
-| VeloCloud topology, table and fact tests | `cargo test -p rsim-cli --test velocloud` |
+| Blast radius and sweep tests | `cargo test -p rsim-cli --test integration blast::`. `RSIM_BLESS=1` writes the stored answers `blast-radius-triangle.json` and `sweep-triangle.json`. |
+| Tests of the scenario build on a held twin | `cargo test -p rsim-cli --test integration delta::` |
+| BGP claim tests on hand-built summaries | `cargo test -p rsim-cli --test integration bgp_claims::`. `RSIM_BLESS=1` writes the stored answers `claim-bgp-*.json`. |
+| Tables of the collected state | `cargo test -p rsim-cli --test integration collected_tables::` |
+| Table difference tests | `cargo test -p rsim-cli --test integration table_diff::` |
+| Query and claim difference tests | `cargo test -p rsim-cli --test integration answer_diff::` |
+| Equinix table tests | `cargo test -p rsim-cli --test integration equinix::` |
+| VeloCloud topology, table and fact tests | `cargo test -p rsim-cli --test integration velocloud::` |
 | Frame benchmark | `cargo bench -p rsim-cli --bench frame`: generated tables `mac` and `arp` of `RSIM_FRAME_DEVICES` devices (default 1,000) with `RSIM_FRAME_ROWS` rows each (default 1,000). It prints the build time, the time of the first lookup with the build of its index and of a later lookup by device, MAC address, prefix and a column with no index, and the time and size of the CSV and Parquet export. |
 | Scale benchmark | `RSIM_SCALE_PERCENT=1 cargo bench -p rsim-cli --bench scale`: a generated estate at 1 % of 10,000 routers, 1,000 firewalls with 60,000 rules and 60,000 endpoints. It prints the heap and the build time of the twin, the time of a path query and of a set query, and the time and peak heap of the `fib` table request. `RSIM_SCALE_PHASES` selects the parts (`twin`, `path`, `set`, `table`, `fulltable`), `RSIM_SCALE_FILL=0` keeps only the routes of the estate, and `RSIM_SCALE_CAP_GIB` (default 12) stops the run at that live heap. `RSIM_SCALE_PERCENT=100` with `RSIM_SCALE_PHASES=twin,path,set` needs about 3 GB; the `table` part needs a peak of about 14.9 GiB on top of the 2.6 GiB twin at 100 %, so it runs only up to 50 % on a 16 GB machine. |

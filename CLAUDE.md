@@ -132,8 +132,8 @@ Before a change is done, read each new or changed text of the change against thi
 |---|---|
 | Build | `cargo build --workspace` |
 | All tests | `cargo test --workspace` |
-| One test file | `cargo test -p rsim-engine --test forwarding` |
-| One test | `cargo test -p rsim-engine --test forwarding guest_to_dns_through_firewall_snat_ips_and_acl_and_back` |
+| One test module | `cargo test -p rsim-engine --test integration forwarding::` |
+| One test | `cargo test -p rsim-engine --test integration forwarding::guest_to_dns_through_firewall_snat_ips_and_acl_and_back` |
 | Lint | `cargo clippy --workspace --all-targets` |
 | Format check | `cargo fmt --all --check` |
 | Path query benchmark | `cargo bench -p rsim-engine --bench single_path` |
@@ -169,9 +169,9 @@ Before a change is done, read each new or changed text of the change against thi
 | Decision diagram tests, release build with the validator | `cargo test -p rsim-dd --release --features dd-check` |
 | Decision diagram benchmark | `cargo bench -p rsim-dd --bench ops` |
 | TextFSM tests, with the conformance to Python textfsm | `cargo test -p rsim-textfsm` |
-| Layer 2 tests | `cargo test -p rsim-engine --test layer2` |
-| VXLAN fabric tests | `cargo test -p rsim-engine --test tunnel` |
-| Equinix Fabric circuit tests | `cargo test -p rsim-engine --test equinix` |
+| Layer 2 tests | `cargo test -p rsim-engine --test integration layer2::` |
+| VXLAN fabric tests | `cargo test -p rsim-engine --test integration tunnel::` |
+| Equinix Fabric circuit tests | `cargo test -p rsim-engine --test integration equinix::` |
 
 ## Rules for code
 
@@ -264,7 +264,7 @@ Section 18 of the brief defines layer 2.
 ### CLI, MCP and JSON
 
 - The product has no built-in topology. A twin comes only from collected data, the newest snapshot of a store.
-- `rsim-topologies` holds the hand-built topologies, which are test fixtures. The tests, the benchmarks, `rsim-cli` and `rsim-mcp` use it. `rsim-cli` loads them by name only with its feature `test-fixtures`, which only the dev-dependencies of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` turn on: a test build has them and no binary of the product has them. CI fails when `rsim-topologies` is a normal dependency of `rsim-api`, `rsim-cli` or `rsim-mcp`.
+- `rsim-topologies` holds the hand-built topologies, which are test fixtures. The tests, the benchmarks, `rsim-cli` and `rsim-mcp` use it. `rsim-cli` loads them by name only with its feature `test-fixtures`, which only the dev-dependencies of `rsim-cli`, `rsim-mcp`, `rsim-api` and `rsim-tui` turn on: a test build has them and no binary of the product has them. CI fails when `rsim-topologies` or `rsim-test-support` is a normal dependency of `rsim-api`, `rsim-cli`, `rsim-mcp`, `rsim-collect` or `rsim-inventory`.
 - The JSON output is versioned and deterministic: the same query gives the same bytes.
 - The JSON output is version 2. The summary is a list of parts, and each packet value is a set of members with field values. The field names are the names of the Elastic Common Schema where it has one, for example `source.ip`.
 - If an intended change alters the JSON output, make the stored answers in `crates/rsim-cli/tests/golden/` again (section "Commands"). The CLI test and the MCP stdio test compare their outputs with these files.
@@ -275,9 +275,9 @@ Section 18 of the brief defines layer 2.
 
 ### Tests
 
-- Add new integration tests to an existing topic test file of the crate instead of creating a new top-level `crates/*/tests/<topic>.rs` binary.
+- Add new integration tests as modules under `crates/*/tests/integration/main.rs` (or into an existing topic module) instead of creating a new top-level `crates/*/tests/<topic>.rs` binary. Put shared cross-crate test helpers in `crates/rsim-test-support`.
 - Build immutable twins, topologies and fixture stores once per test binary in `OnceLock`. Do not construct twins inside a `proptest!` body or rebuild the same fixture in each test.
-- Do not add new `rsim_collect::demo::seed` calls outside `crates/rsim-collect/tests/demo.rs`. Functional and API tests use small fixtures such as `triangle`, `leaf-spine` and `mini-enterprise`.
+- Do not add new `rsim_collect::demo::seed` calls outside `crates/rsim-collect/tests/integration/demo.rs`. Functional and API tests use small fixtures such as `triangle`, `leaf-spine` and `mini-enterprise`.
 - Do not sleep on real wall-clock timers longer than 100 ms in a test. Use `#[tokio::test(start_paused = true)]` with `tokio::time::advance`, or pass a short timeout to the component under test.
 - Keep each Tier 1 test under 5 s. Mark multi-second end-to-end tests with `#[ignore = "slow-e2e"]`.
 
@@ -301,7 +301,7 @@ The scale target is 10,000+ routers and 50,000+ endpoints.
 
 Section 3 of the brief shows the data flow and the crate layout. The project name is `rsim`, and each crate has the `rsim-` prefix.
 
-The tests of `rsim-dd` turn on the feature `dd-shadow` through a development dependency of the crate on itself. Each public operation then also runs in a plain BDD, and the 2 results must be the same set. A benchmark turns the shadow check off with `Dd::set_shadow(false)`. The OxiDD oracle in `crates/rsim-dd/tests/oracle.rs` compares the results with OxiDD on 3,256 levels. OxiDD is a development dependency only.
+The tests of `rsim-dd` turn on the feature `dd-shadow` through a development dependency of the crate on itself. Each public operation then also runs in a plain BDD, and the 2 results must be the same set. A benchmark turns the shadow check off with `Dd::set_shadow(false)`. The OxiDD oracle in `crates/rsim-dd/tests/integration/oracle.rs` compares the results with OxiDD on 3,256 levels. OxiDD is a development dependency only.
 
 CI is in `.github/workflows/ci.yml`. For each pull request, it runs the format check, clippy and the tests through `cargo-nextest` (with `.config/nextest.toml`, `mold` and `cache-workspace-crates: true`) on Linux `amd64`, `cargo audit` on the lockfile in a separate job, the job `image`, which builds the images `rsim` and `rsim-collect` for `amd64` with BuildKit local caching and no push, and the job `chart`, which runs `helm lint --strict` and `helm template` for the 3 value sets with the Helm of the runner. `.github/workflows/nightly.yml` runs release-mode invariants (`dd-check` and `rsim-engine` release tests) and deep property-test sweeps on pushes to `main`, daily at 02:17 UTC, on pull requests with the label `full-checks`, and on a run by hand. `.github/workflows/image.yml` pushes the 2 images to `ghcr.io/<owner>/<image>:<commit>` only for a run by hand, with BuildKit local caching, and writes the digests in the summary of the run. `.github/workflows/release.yml` runs on a tag `v*`, checks that the tag matches `Cargo.toml` and `deploy/helm/rsim/Chart.yaml`, lints the chart, pushes the 2 images tagged with `<commit>` and `<tag>`, packages the chart with `SHA256SUMS`, and publishes the GitHub Release. The workflows use the Docker CLI, Helm and `gh` of the runner and no Docker or release action. Each action is pinned by its commit SHA, with the release tag as a comment, and each checkout sets `persist-credentials: false`. The job `secrets` of `ci.yml` runs gitleaks with `.gitleaks.toml` on the commits of the pull request. The CI workflow runs for each pull request, and for a push to `main` that changes a file outside `docs/**` and Markdown files. On a pull request that changes only Markdown files or files under `docs/`, the job `changes` skips `check`, `audit`, `image` and `chart`, while `secrets` still runs. `.github/workflows/codeql.yml` runs the CodeQL analysis with the query suite `security-extended` of Actions, JavaScript and TypeScript, and Rust for each pull request that changes a file outside `docs/**` and Markdown files (skipping the 3 `Analyze` jobs on a Markdown-only or `docs/`-only pull request, and excluding `crates/*/tests/**`, `crates/*/benches/**` and `demo/**` for Rust on pull requests through `.github/codeql/codeql-config.yml`), and runs full-repository analysis on pushes to `main`, daily at 03:17 UTC, and on a run by hand. The ruleset `protect-main` requires a pull request, a linear history, and the checks `check`, `audit`, `image`, `chart`, `secrets` and the 3 CodeQL `Analyze` jobs on a branch that is up to date with `main`. The ruleset `protect-release-tags` blocks the deletion, the update and the force push of a tag `v*`. `.github/workflows/docs.yml` builds the Astro Starlight site in `docs/` on pull requests that touch `docs/**` or `crates/rsim-api/openapi.json`, and deploys `docs/dist` to GitHub Pages on pushes to `main`. `.github/dependabot.yml` opens the weekly updates of the crates, the UI packages, the docs packages, the base images, the compose images and the actions. A new push cancels the run of the older push of the same branch. The tests compile with `opt-level = 1` and `debug = "line-tables-only"`, and the dependencies with `opt-level = 2`.
 
