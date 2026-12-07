@@ -1223,6 +1223,16 @@ fn underlay_evpn(in_underlay: bool, leaf2_context: bool) -> rsim_ingest::bgp_bui
     assemble(inputs).bgp_routing.expect("a BGP calculation")
 }
 
+/// The overlay candidates of VRF RED of leaf2 in the BGP calculation `b`.
+fn leaf2_red_overlay(b: &rsim_ingest::bgp_build::BgpBuild) -> Vec<OverlayCandidate> {
+    match b.result.as_deref() {
+        Some(Ok(r)) => rsim_routing::bgp::overlay_candidates(r, &b.input.processes)
+            .remove(&("leaf2".to_string(), "RED".to_string()))
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// The sessions, the refused sessions, the session changes, the notes and
 /// the state of each route of VRF RED of the BGP calculation `b`.
 fn red_states(b: &rsim_ingest::bgp_build::BgpBuild) -> String {
@@ -1259,12 +1269,7 @@ fn red_states(b: &rsim_ingest::bgp_build::BgpBuild) -> String {
 fn an_evpn_route_whose_tunnel_end_is_reachable_in_the_underlay_vrf_is_imported() {
     let b = underlay_evpn(true, true);
     let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
-    let overlay = b
-        .vrfs
-        .get("leaf2")
-        .and_then(|v| v.get("RED"))
-        .map(|r| r.overlay.clone())
-        .unwrap_or_default();
+    let overlay = leaf2_red_overlay(&b);
     assert!(
         overlay
             .iter()
@@ -1279,20 +1284,22 @@ fn an_evpn_route_whose_tunnel_end_is_reachable_in_the_underlay_vrf_is_imported()
 fn an_evpn_route_on_a_tunnel_end_whose_underlay_vrf_has_no_vrf_context_is_unknown() {
     let b = underlay_evpn(false, false);
     let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
-    let red = b.vrfs.get("leaf2").and_then(|v| v.get("RED"));
+    let unknown = b
+        .installed
+        .get(&("leaf2".to_string(), "RED".to_string()))
+        .is_some_and(|i| i.unknown.contains(&lan));
+    assert!(unknown, "{:#?}\n{}", b.installed, red_states(&b));
     assert!(
-        red.is_some_and(|r| r
-            .candidates
-            .iter()
-            .any(|c| c.prefix == lan && c.route.unknown_reason().is_some())),
-        "{:#?}\n{:#?}\n{}",
-        red.map(|r| &r.candidates),
-        b.gaps,
+        leaf2_red_overlay(&b).iter().all(|o| o.prefix != lan),
+        "{}",
         red_states(&b)
     );
     assert!(
-        red.is_none_or(|r| r.overlay.iter().all(|o| o.prefix != lan)),
-        "{red:#?}"
+        b.gaps.get("leaf2").is_some_and(|g| g.iter().any(
+            |t| t.contains("underlay VRF UNDERLAY of the NVE source interface with no vrf context")
+        )),
+        "{:#?}",
+        b.gaps
     );
 }
 
@@ -1300,12 +1307,7 @@ fn an_evpn_route_on_a_tunnel_end_whose_underlay_vrf_has_no_vrf_context_is_unknow
 fn an_evpn_route_whose_tunnel_end_is_reachable_only_in_the_default_vrf_is_not_imported() {
     let b = underlay_evpn(false, true);
     let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
-    let overlay = b
-        .vrfs
-        .get("leaf2")
-        .and_then(|v| v.get("RED"))
-        .map(|r| r.overlay.clone())
-        .unwrap_or_default();
+    let overlay = leaf2_red_overlay(&b);
     assert!(overlay.iter().all(|o| o.prefix != lan), "{overlay:#?}");
     let key = rsim_routing::bgp::RouteKey::unicast(lan);
     let state = match b.result.as_deref() {
