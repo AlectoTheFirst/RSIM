@@ -1,0 +1,156 @@
+//! The walk of a query as a DAG: shared subtrees, the branch limit and the
+//! branch count.
+
+use rsim_core::{
+    Alternative, AlternativeKind, Branch, Context, ContextAttr, Dependency, Destination, DeviceId,
+    FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet,
+    Reason, ReasonCode, SourceSpan, Verdict,
+};
+use rsim_engine::{Answer, ExecOptions, Executor, Query, RunBody, Summary, Twin, TwinBuilder};
+use rsim_functions::Meta;
+use rsim_topologies::*;
+
+/// Sends its input with no change of the context to each successor as the
+/// alternatives of 1 choice, to its 1 successor, or, with no successor, to
+/// its device.
+#[derive(Debug, PartialEq)]
+struct Fan {
+    meta: Meta,
+    next: Vec<FunctionId>,
+    ingress: Option<InterfaceId>,
+}
+
+impl NetFunction for Fan {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::VrfSelection
+    }
+    fn device(&self) -> Option<&DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn ingress_interface(&self) -> Option<&InterfaceId> {
+        self.ingress.as_ref()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        Vec::new()
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        &self.meta.provenance
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        self.next.clone()
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let forward = |next: &FunctionId| {
+            self.meta.forward(
+                input.clone(),
+                next,
+                ReasonCode::Passed,
+                "",
+                ctx.clone(),
+                state,
+            )
+        };
+        match self.next.as_slice() {
+            [] => vec![self.meta.branch(
+                input.clone(),
+                Outcome::Deliver(Destination::Device(self.meta.device.clone())),
+                Reason::new(ReasonCode::Passed, "delivered"),
+                ctx.clone(),
+                state,
+            )],
+            [one] => vec![forward(one)],
+            many => many
+                .iter()
+                .enumerate()
+                .map(|(i, next)| {
+                    forward(next).with_alternative(Alternative {
+                        kind: AlternativeKind::Choice,
+                        choice: self.meta.id.clone(),
+                        key: String::new(),
+                        index: u32::try_from(i).unwrap(),
+                        count: u32::try_from(many.len()).unwrap(),
+                        label: format!("via {next}"),
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A chain of `n` diamonds on the device r1: `s{i}` sends its input to
+/// `a{i}` and `b{i}`, both send it to `s{i+1}`, and `s{n}` delivers it. The
+/// walk has `2^n` paths.
+fn diamonds(n: usize) -> Twin {
+    let profile = generic_router();
+    let f = |id: String, next: Vec<String>| Fan {
+        meta: Meta::new(id.as_str(), "r1", &profile),
+        next: next
+            .into_iter()
+            .map(|s| FunctionId::new(s.as_str()))
+            .collect(),
+        ingress: None,
+    };
+    let mut b = TwinBuilder::new();
+    for i in 0..n {
+        let mut s = f(format!("s{i}"), vec![format!("a{i}"), format!("b{i}")]);
+        if i == 0 {
+            s.ingress = Some(InterfaceId::new("eth0"));
+        }
+        b.add(s);
+        b.add(f(format!("a{i}"), vec![format!("s{}", i + 1)]));
+        b.add(f(format!("b{i}"), vec![format!("s{}", i + 1)]));
+    }
+    b.add(f(format!("s{n}"), Vec::new()));
+    b.build().unwrap()
+}
+
+fn run(twin: &Twin, opts: ExecOptions) -> Answer {
+    let q = Query::path(twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
+        .with_ingress("r1", "eth0")
+        .without_reply();
+    Executor::with_options(twin, opts).run(&q).unwrap()
+}
+
+/// The number of function applications of the walk with the id `f`.
+fn applications(a: &Answer, f: &str) -> usize {
+    let RunBody::Walked(nodes) = &a.runs[0].body else {
+        panic!("the run has no walk")
+    };
+    nodes.iter().filter(|n| n.function.as_str() == f).count()
+}
+
+fn delivered() -> Summary {
+    Summary::Same(Verdict::Deliver(Destination::Device(DeviceId::new("r1"))))
+}
+
+#[test]
+fn the_second_branch_of_a_2_way_choice_shares_the_subtree_of_the_first() {
+    let twin = diamonds(1);
+    let a = run(&twin, ExecOptions::default());
+    assert_eq!(a.single_summary(), Some(&delivered()));
+    assert_eq!(applications(&a, "s1"), 1);
+    let RunBody::Walked(nodes) = &a.runs[0].body else {
+        panic!("the run has no walk")
+    };
+    assert_eq!(nodes.len(), 4);
+    assert_eq!(a.runs[0].branch_count(), 2);
+    assert_eq!(a.branches().len(), 2);
+}
