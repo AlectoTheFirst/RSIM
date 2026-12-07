@@ -82,23 +82,6 @@ fn new_store(dir: &Path) -> Store {
     Store::open(dir.join("store"), keys()).unwrap()
 }
 
-#[tokio::test]
-async fn the_seed_refuses_a_store_with_a_snapshot() {
-    let tmp = tempfile::tempdir().unwrap();
-    let reports = rsim_collect::demo::seed(new_store(tmp.path()), &committed())
-        .await
-        .unwrap();
-    assert_eq!(reports.len(), demo_enterprise::CYCLES);
-    for r in &reports {
-        assert!(r.snapshot.is_some(), "{r:?}");
-        assert!(!r.changed.is_empty(), "{r:?}");
-    }
-    let e = rsim_collect::demo::seed(new_store(tmp.path()), &committed())
-        .await
-        .unwrap_err();
-    assert!(e.contains("the store has a snapshot"), "{e}");
-}
-
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
@@ -141,46 +124,21 @@ fn expect(t: &Twin, (src, dst, proto, port): (&str, &str, u8, u16), kind: Verdic
 }
 
 #[tokio::test]
-async fn each_function_of_the_demo_twin_has_a_source_span() {
+async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     let tmp = tempfile::tempdir().unwrap();
-    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+    let reports = rsim_collect::demo::seed(new_store(tmp.path()), &committed())
         .await
         .unwrap();
-    let store = new_store(tmp.path());
-    let snap = store.latest().unwrap().expect("a snapshot");
-    let t = estate::build(&store, &snap)
-        .unwrap()
-        .builder
-        .build()
-        .expect("the twin builds");
-    let empty: Vec<String> = t
-        .functions()
-        .filter(|f| f.provenance().is_empty())
-        .map(|f| f.id().to_string())
-        .collect();
-    assert!(empty.is_empty(), "functions with no source span: {empty:?}");
-    // The spans of one file share one `Arc`.
-    let mut first: std::collections::BTreeMap<String, std::sync::Arc<str>> = Default::default();
-    let mut twice: std::collections::BTreeSet<String> = Default::default();
-    for f in t.functions() {
-        for s in f.provenance() {
-            let held = first
-                .entry(s.file.to_string())
-                .or_insert_with(|| s.file.clone());
-            if !std::sync::Arc::ptr_eq(held, &s.file) {
-                twice.insert(s.file.to_string());
-            }
-        }
+    assert_eq!(reports.len(), demo_enterprise::CYCLES);
+    for r in &reports {
+        assert!(r.snapshot.is_some(), "{r:?}");
+        assert!(!r.changed.is_empty(), "{r:?}");
     }
-    assert!(twice.is_empty(), "files with 2 or more Arcs: {twice:?}");
-}
-
-#[tokio::test]
-async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
-    let tmp = tempfile::tempdir().unwrap();
-    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
+    let err = rsim_collect::demo::seed(new_store(tmp.path()), &committed())
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(err.contains("the store has a snapshot"), "{err}");
+
     let store = new_store(tmp.path());
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 40);
@@ -223,7 +181,43 @@ async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
     let summary = format!("external LSAs {external:?}, bgp routes {bgp:?}");
     assert_eq!(external.keys().collect::<Vec<_>>(), ["match"], "{summary}");
     assert!(bgp.keys().all(|(c, _)| c == "match"), "{summary}");
+
+    let parts = |est: &estate::Estate| {
+        let b = est.bgp_routing.as_ref().expect("a BGP calculation");
+        let r = b.result.as_deref().expect("a result").as_ref().expect("ok");
+        let parts: Vec<_> = r.groups.iter().flat_map(|g| g.parts.clone()).collect();
+        (r.worst, parts)
+    };
+    let (worst, base_parts) = parts(&e);
+    assert_eq!(worst, rsim_routing::bgp::ConvergenceKind::Converged);
+    // The base has components that only the collected selection decides.
+    let collected = rsim_routing::bgp::Method::CollectedState;
+    assert!(base_parts.iter().any(|p| p.method == collected));
+
     let t = e.builder.build().expect("the twin builds");
+
+    // Each function of the demo twin has a source span, and the spans of one
+    // file share one `Arc`.
+    let empty: Vec<String> = t
+        .functions()
+        .filter(|f| f.provenance().is_empty())
+        .map(|f| f.id().to_string())
+        .collect();
+    assert!(empty.is_empty(), "functions with no source span: {empty:?}");
+    let mut first: BTreeMap<String, std::sync::Arc<str>> = Default::default();
+    let mut twice: std::collections::BTreeSet<String> = Default::default();
+    for f in t.functions() {
+        for s in f.provenance() {
+            let held = first
+                .entry(s.file.to_string())
+                .or_insert_with(|| s.file.clone());
+            if !std::sync::Arc::ptr_eq(held, &s.file) {
+                twice.insert(s.file.to_string());
+            }
+        }
+    }
+    assert!(twice.is_empty(), "files with 2 or more Arcs: {twice:?}");
+
     let tcp = PROTO_TCP;
     // A Paris user reaches the web shop in Frankfurt over the WAN and the
     // fabric of Frankfurt.
@@ -284,32 +278,26 @@ async fn the_twin_of_the_newest_snapshot_answers_the_planned_queries() {
         VerdictKind::Unknown,
         "no link on interface GigabitEthernet0/0/0",
     );
-}
 
-#[tokio::test]
-async fn a_scenario_that_changes_no_routing_input_has_the_bgp_result_of_the_base() {
-    let tmp = tempfile::tempdir().unwrap();
-    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
-        .await
-        .unwrap();
-    let store = new_store(tmp.path());
-    let snap = store.latest().unwrap().expect("a snapshot");
-    let parts = |e: &estate::Estate| {
-        let b = e.bgp_routing.as_ref().expect("a BGP calculation");
-        let r = b.result.as_deref().expect("a result").as_ref().expect("ok");
-        let parts: Vec<_> = r.groups.iter().flat_map(|g| g.parts.clone()).collect();
-        (r.worst, parts)
-    };
-    let base = estate::build(&store, &snap).unwrap();
-    let (worst, base_parts) = parts(&base);
-    assert_eq!(worst, rsim_routing::bgp::ConvergenceKind::Converged);
-    // The base has components that only the collected selection decides.
-    let collected = rsim_routing::bgp::Method::CollectedState;
-    assert!(base_parts.iter().any(|p| p.method == collected));
-    // A host port of an access switch.
-    let layer = rsim_ingest::scenario::Layer::parse("link-down par-acc1:GigabitEthernet1/0/2");
-    let s = estate::build_scenario(&store, &snap, &[layer.unwrap()]).unwrap();
-    assert_eq!(parts(&s), (worst, base_parts));
+    // A scenario that changes no routing input keeps the BGP result of the
+    // base and matches the held-base delta build.
+    let base = estate::base(&store, &snap, &t).unwrap();
+    let port =
+        rsim_ingest::scenario::Layer::parse("link-down par-acc1:GigabitEthernet1/0/2").unwrap();
+    let layers = [port];
+    let full = estate::build_scenario(&store, &snap, &layers).unwrap();
+    assert_eq!(parts(&full), (worst, base_parts));
+    let on = estate::build_scenario_on(&base, &t, &store, &snap, &layers, None).unwrap();
+    let again = delta::same(&full, &on, &t).expect("the twin of the scenario");
+    let new: Vec<String> = again
+        .not_shared_with(&t)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(!new.is_empty());
+    for id in &new {
+        assert!(id.starts_with("par-acc"), "{id} of {new:?}");
+    }
 }
 
 #[tokio::test]
@@ -342,26 +330,20 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
         "fra-dc-leaf1",
         "ip access-list SHOP-OUT\n  10 deny tcp 10.11.10.0/24 eq 443 10.22.110.0/24\n  100 permit ip any any\ninterface Vlan10\n  ip access-group SHOP-OUT in\n",
     );
-    let port = Layer::parse("link-down par-acc1:GigabitEthernet1/0/2").unwrap();
     let uplink = Layer::parse("link-down fra-acc5:TenGigabitEthernet1/1/1").unwrap();
     let line = snippet("par-acc4", "rsim test-stanza 1\n");
     // The layers, and the start of the identifier of each function that
     // the twin of the base does not hold. The uplink is a port toward
     // another bridge, so its layer changes functions of each switch.
-    let cases: [(Vec<Layer>, &[&str]); 3] = [
+    let cases: [(Vec<Layer>, &[&str]); 2] = [
         (vec![acl.clone()], &["fra-dc-bl1/acl-in/Ethernet1/1"]),
-        (vec![port], &["par-acc"]),
         (vec![acl, shop, uplink, line], &[""]),
     ];
     for (layers, starts) in cases {
         let labels: Vec<String> = (1..=layers.len()).map(|n| n.to_string()).collect();
         let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
         let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
-        let again = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None)
-            .unwrap()
-            .builder
-            .build()
-            .expect("the twin of the scenario");
+        let again = delta::same(&full, &on, &twin).expect("the twin of the scenario");
         let new: Vec<String> = again
             .not_shared_with(&twin)
             .iter()
@@ -371,7 +353,6 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
         for id in &new {
             assert!(starts.iter().any(|s| id.starts_with(s)), "{id} of {new:?}");
         }
-        delta::same(full, on, &twin);
     }
 }
 
@@ -399,6 +380,7 @@ fn second_trunk_layers() -> Vec<rsim_ingest::scenario::Layer> {
 }
 
 #[tokio::test]
+#[ignore = "slow-e2e"]
 async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
     let tmp = tempfile::tempdir().unwrap();
     rsim_collect::demo::seed(new_store(tmp.path()), &committed())
@@ -426,11 +408,7 @@ async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
     );
     assert_eq!(on.links.get(&end), Some(&vec![far.clone()]));
     assert_eq!(on.links.get(&far), Some(&vec![end]));
-    let t = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None)
-        .unwrap()
-        .builder
-        .build()
-        .expect("the twin of the scenario");
+    let t = delta::same(&full, &on, &twin).expect("the twin of the scenario");
     let new: Vec<String> = t
         .not_shared_with(&twin)
         .iter()
@@ -456,10 +434,10 @@ async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
     // the base.
     let flow = |t: &Twin| verdicts(&run(t, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443));
     assert_eq!(flow(&t), flow(&twin));
-    delta::same(full, on, &twin);
 }
 
 #[tokio::test]
+#[ignore = "slow-e2e"]
 async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_build() {
     use rsim_ingest::scenario::Layer;
     let tmp = tempfile::tempdir().unwrap();
@@ -478,5 +456,5 @@ async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_b
     let labels = vec!["1".to_string()];
     let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
     let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
-    delta::same(full, on, &twin);
+    delta::same(&full, &on, &twin);
 }

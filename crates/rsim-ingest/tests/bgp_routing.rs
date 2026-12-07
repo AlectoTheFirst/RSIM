@@ -1831,16 +1831,13 @@ fn on_held_base(layers: &[Layer], hashes: &BTreeMap<(String, String), String>) -
     let none = BTreeMap::new();
     let twin = assemble(inputs()).builder.build().expect("the twin builds");
     let base = estate::assemble_base(inputs(), &none, &twin);
-    let build_on = || {
-        estate::assemble_scenario_on(&base, &twin, inputs(), &none, hashes, layers)
-            .expect("the scenario builds")
-    };
-    let build_full =
-        || estate::assemble_scenario(inputs(), &none, hashes, layers).expect("the scenario builds");
-    delta::same(build_full(), build_on(), &twin);
-    let full = build_full();
+    let full =
+        estate::assemble_scenario(inputs(), &none, hashes, layers).expect("the scenario builds");
+    let on = estate::assemble_scenario_on(&base, &twin, inputs(), &none, hashes, layers)
+        .expect("the scenario builds");
+    delta::same(&full, &on, &twin);
     assert_eq!(full.reused, Reused::default());
-    (full, build_on())
+    (full, on)
 }
 
 fn names(xs: &[&str]) -> BTreeSet<String> {

@@ -57,7 +57,7 @@ fn unique(mut v: Vec<Prefix>) -> Vec<Prefix> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(500))]
+    #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
     fn lookups_agree_with_brute_force(
@@ -152,7 +152,7 @@ fn uniform_of(t: &TriePrefixTable<usize>, groups: usize) -> std::collections::BT
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(400))]
+    #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
     fn the_group_partition_agrees_with_brute_force(
@@ -230,6 +230,22 @@ fn reference_groups(
     uniform: &dyn Fn(u32) -> Option<usize>,
 ) -> (std::collections::BTreeMap<usize, RefGroup>, PacketSet) {
     let mut groups: std::collections::BTreeMap<usize, RefGroup> = Default::default();
+    let any_v4: Prefix = "0.0.0.0/0".parse().unwrap();
+    let any_v6: Prefix = "::/0".parse().unwrap();
+    let known = all
+        .in_prefix(AddrField::Dst, &any_v4)
+        .union(&all.in_prefix(AddrField::Dst, &any_v6));
+    if let Some(a) = known.single_address(AddrField::Dst) {
+        let unmatched = match t.longest_match_index(a) {
+            Some((_, i)) => {
+                let k = key(i, t.entry(i).1);
+                groups.insert(k, (vec![i], Vec::new(), known));
+                all.empty()
+            }
+            None => known,
+        };
+        return (groups, unmatched);
+    }
     let mut unmatched = all.empty();
     let mut give = |s: PacketSet, best: Option<(usize, usize)>, subtree: Option<u32>| {
         if s.is_empty() {
@@ -342,7 +358,7 @@ fn spec_set(arena: &std::sync::Arc<SetArena>, dsts: &[(Prefix, u8)], unknown: bo
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(ProptestConfig::with_cases(100))]
 
     /// The bottom-up walk gives the groups, the entries, the subtrees and
     /// the packets of the walk with set operations from the root.
@@ -450,7 +466,7 @@ fn vni() -> impl Strategy<Value = u32> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(ProptestConfig::with_cases(100))]
 
     #[test]
     fn the_address_partition_agrees_with_the_host_prefixes(

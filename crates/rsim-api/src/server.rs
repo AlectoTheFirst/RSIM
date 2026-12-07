@@ -233,6 +233,16 @@ fn connection_error(e: &std::io::Error) -> bool {
 /// error is logged, and the server goes on. The runtime needs the time
 /// driver.
 pub async fn serve(listener: TcpListener, state: Arc<State>) -> std::io::Result<()> {
+    serve_with_header_timeout(listener, state, HEADER_READ_TIMEOUT).await
+}
+
+/// Like [`serve`], with an explicit timeout for reading the head of a
+/// request.
+pub async fn serve_with_header_timeout(
+    listener: TcpListener,
+    state: Arc<State>,
+    header_read_timeout: Duration,
+) -> std::io::Result<()> {
     let limits = Arc::new(Limits {
         queries: Arc::new(Semaphore::new(MAX_PARALLEL)),
         probes: Arc::new(Semaphore::new(MAX_PROBES)),
@@ -264,7 +274,7 @@ pub async fn serve(listener: TcpListener, state: Arc<State>) -> std::io::Result<
             });
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .header_read_timeout(header_read_timeout)
                 .serve_connection(io, svc)
                 .await;
             drop(conn);

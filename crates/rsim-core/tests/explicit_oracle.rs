@@ -246,8 +246,15 @@ fn with_flow(h: &Header, f: Flow) -> Header {
     h
 }
 
+fn oracle_config(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        max_global_rejects: 16_384,
+        ..ProptestConfig::with_cases(cases)
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(oracle_config(48))]
 
     #[test]
     fn set_algebra_agrees_with_the_explicit_lists(a in headers(), b in headers()) {
@@ -830,7 +837,7 @@ fn encap_holds(d: &Option<rsim_core::EncapDesc>, h: &Header) -> bool {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(oracle_config(48))]
 
     /// Each pair of the set is in exactly 1 member of its description, and
     /// the description has no member outside the set.
@@ -997,7 +1004,7 @@ fn sorted(mut e: Explicit) -> Explicit {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(oracle_config(48))]
 
     #[test]
     fn the_set_algebra_agrees_with_lists_of_encapsulated_pairs(ea in pairs(), eb in pairs()) {

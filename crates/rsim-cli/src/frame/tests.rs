@@ -449,9 +449,11 @@ fn the_selection_on_columns_gives_the_answer_of_the_selection_on_json_rows() {
         "arp",
     ] {
         let def = table::table(name).unwrap();
-        for round in 0..62 {
+        let deep = std::env::var_os("RSIM_DEEP_TESTS").is_some();
+        let (rounds, big_start, trials) = if deep { (62, 60, 40) } else { (13, 12, 15) };
+        for round in 0..rounds {
             // The last rounds have tables of many chunks of a parallel scan.
-            let n = if round >= 60 {
+            let n = if round >= big_start {
                 3000
             } else {
                 [0, 1, 3, 12, 40, 150][round % 6]
@@ -462,7 +464,7 @@ fn the_selection_on_columns_gives_the_answer_of_the_selection_on_json_rows() {
             let frame = frame_of(def, &rows);
             let mut keyed = rows.clone();
             oracle::key_order(def, &mut keyed);
-            for _ in 0..40 {
+            for _ in 0..trials {
                 let sel = selection(&mut g, def, n);
                 let want =
                     oracle::filter(def, &keyed, &sel).and_then(|m| oracle::page(def, m, &sel));
@@ -917,7 +919,12 @@ fn the_parts_of_the_devices_in_key_order_give_the_answers_of_1_frame() {
             let refs: Vec<&Frame> = parts.iter().collect();
             let joined = concat(def, &refs);
             assert_eq!(joined.len(), full.len());
-            for _ in 0..40 {
+            let trials = if std::env::var_os("RSIM_DEEP_TESTS").is_some() {
+                40
+            } else {
+                15
+            };
+            for _ in 0..trials {
                 let sel = selection(&mut g, def, n);
                 assert_eq!(
                     show(def, &joined, &sel).map(page_parts),

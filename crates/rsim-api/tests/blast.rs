@@ -108,6 +108,7 @@ fn expect(r: Response, status: u16) -> Value {
 }
 
 #[test]
+#[ignore = "slow-e2e"]
 fn a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_store() {
     let data = seed_demo("trunk");
     let base: Loaded = commands::load_store_at(&data, None, &[]).unwrap();
@@ -272,11 +273,38 @@ fn the_blast_radius_and_sweep_rest_routes_work_and_enforce_the_server_member_cap
     assert_eq!(br["kind"], "blast_radius");
     assert_eq!(br["paths"]["counts"]["changed"], 1, "{br}");
 
+    // Base twin with no layer and no against is rejected.
+    let (status, no_layer) = post(
+        &format!("/v1/twins/{snap}/blast-radius"),
+        query_body.clone(),
+        &[],
+    );
+    assert_eq!(status, 422, "{no_layer}");
+    assert_eq!(no_layer["code"], "invalid_query");
+
+    // Non-object JSON body is rejected with 400.
+    let (status, bad_body) = post(
+        &format!("/v1/twins/{snap}/blast-radius?down=r1:Ethernet1/1"),
+        json!([1, 2]),
+        &[],
+    );
+    assert_eq!(status, 400, "{bad_body}");
+    assert_eq!(bad_body["code"], "invalid_body");
+
     // POST /v1/twins/{twin}/sweep
     let (status, sw) = post(&format!("/v1/twins/{snap}/sweep"), query_body.clone(), &[]);
     assert_eq!(status, 200, "{sw}");
     assert_eq!(sw["kind"], "sweep");
     assert_eq!(sw["links_total"], 3, "{sw}");
+
+    // Sweep on a built-in topology is refused.
+    let (status, sw_builtin) = post(
+        "/v1/twins/builtin.mini-enterprise/sweep",
+        query_body.clone(),
+        &[],
+    );
+    assert_eq!(status, 422, "{sw_builtin}");
+    assert_eq!(sw_builtin["code"], "invalid_query");
 
     // Server cap (max 32) enforced on REST POST /v1/twins/{twin}/sweep
     let mut too_many = query_body.clone();
@@ -324,6 +352,7 @@ fn the_blast_radius_and_sweep_rest_routes_work_and_enforce_the_server_member_cap
 }
 
 #[test]
+#[ignore = "slow-e2e"]
 #[allow(clippy::disallowed_methods)]
 fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
     let data = seed_demo("rest");

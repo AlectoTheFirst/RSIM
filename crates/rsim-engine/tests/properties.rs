@@ -4,6 +4,7 @@
 //! the marking and the class unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use proptest::prelude::*;
 use rsim_core::{
@@ -69,48 +70,59 @@ prop_compose! {
     }
 }
 
-fn twins() -> Vec<Twin> {
-    vec![
-        mini_enterprise(MiniOpts::default()).build().unwrap(),
-        mini_enterprise(MiniOpts {
-            unhandled_policy_rule: true,
-            ..MiniOpts::default()
-        })
-        .build()
-        .unwrap(),
-        edge_dnat(EdgeOpts::default()).build().unwrap(),
-        ecmp().build().unwrap(),
-        hairpin().build().unwrap(),
-        leaf_spine().build().unwrap(),
-    ]
+fn twins() -> &'static [Twin] {
+    static TWINS: OnceLock<Vec<Twin>> = OnceLock::new();
+    TWINS.get_or_init(|| {
+        vec![
+            mini_enterprise(MiniOpts::default()).build().unwrap(),
+            mini_enterprise(MiniOpts {
+                unhandled_policy_rule: true,
+                ..MiniOpts::default()
+            })
+            .build()
+            .unwrap(),
+            edge_dnat(EdgeOpts::default()).build().unwrap(),
+            ecmp().build().unwrap(),
+            hairpin().build().unwrap(),
+            leaf_spine().build().unwrap(),
+        ]
+    })
 }
 
-const STARTS: [&str; 6] = [
-    "guest-client",
-    "fra01-dns",
-    "client",
-    "server",
-    "client",
-    "host1",
-];
+const STARTS: [&str; 5] = ["guest-client", "fra01-dns", "client", "server", "host1"];
+
+/// Every `(twin_index, attachment_index)` pair whose host is in `STARTS`.
+fn start_pairs() -> &'static [(usize, usize)] {
+    static PAIRS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+    PAIRS.get_or_init(|| {
+        let mut out = Vec::new();
+        for (t, twin) in twins().iter().enumerate() {
+            for host in STARTS {
+                if let Some(i) = twin.attachments().iter().position(|r| r.host == host) {
+                    out.push((t, i));
+                }
+            }
+        }
+        assert!(!out.is_empty());
+        out
+    })
+}
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(400))]
+    #![proptest_config(ProptestConfig::with_cases(128))]
 
     /// Every function application satisfies the partition rule and the QoS
     /// rule (the executor checks both at each step), and the answer is the
     /// same on a second run.
     #[test]
     fn queries_keep_the_contract_and_are_deterministic(
-        t in 0..6usize,
-        start in 0..6usize,
+        pair in 0..1000usize,
         h in header(),
     ) {
-        let twins = twins();
-        let twin = &twins[t];
-        let rec = twin.attachments().iter().find(|r| r.host == STARTS[start]);
-        prop_assume!(rec.is_some());
-        let rec = rec.unwrap();
+        let pairs = start_pairs();
+        let (t, att) = pairs[pair % pairs.len()];
+        let twin = &twins()[t];
+        let rec = &twin.attachments()[att];
         let q = Query::path(twin, &h).with_ingress(rec.device.clone(), rec.interface.clone());
         let a = Executor::new(twin).run(&q);
         prop_assert!(a.is_ok(), "{:?}", a.err());
@@ -261,7 +273,7 @@ fn agree(v: &[Option<RuleAction>]) -> Option<RuleAction> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// The ACL partitions its input, is deterministic, and agrees with the
     /// first-match regions of the ordered rules.

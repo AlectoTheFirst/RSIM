@@ -102,7 +102,12 @@ impl Transport for Local {
 }
 
 pub fn local() -> Api {
-    Api::new(Arc::new(Local::new()))
+    static LOCAL: std::sync::OnceLock<Arc<dyn Transport>> = std::sync::OnceLock::new();
+    let transport = LOCAL.get_or_init(|| {
+        let local: Arc<dyn Transport> = Arc::new(Local::new());
+        local
+    });
+    Api::new(Arc::clone(transport))
 }
 
 /// The empty folder `rsim-tui-<name>` in the temporary folder of the
