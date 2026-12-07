@@ -78,7 +78,7 @@ use super::policy::{
     policy_reads,
 };
 use super::process::{BgpProcess, Neighbor, NextHopSelf, PolicySet, RemovePrivateAs};
-use super::profile::{GshutReceive, GshutSend, LeakedIbgp, PrivateRule};
+use super::profile::{BgpProfile, GshutReceive, GshutSend, LeakedIbgp, PrivateRule};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
     AsPath, Asn, BgpPath, Community, Family, Peer, Reason, RouteKey, SegmentKind, SessionKind,
@@ -153,6 +153,18 @@ pub fn export(
     let Some(profile) = sender.profile() else {
         return Offer::Unknown(Unknown::new(Reason::NoBgpProfile, sender.device.clone()));
     };
+    export_with(sender, profile, neighbor, local_address, key, best)
+}
+
+/// [`export`] under the BGP defaults `profile`.
+fn export_with(
+    sender: &BgpProcess,
+    profile: BgpProfile,
+    neighbor: &Neighbor,
+    local_address: IpAddr,
+    key: &RouteKey,
+    best: &BgpPath,
+) -> Offer {
     if neighbor.shutdown || best.peer.address == Some(neighbor.address) {
         return Offer::None;
     }
@@ -755,5 +767,104 @@ impl RoutingStage for SessionStage<'_> {
             other => other.clone(),
         };
         (sent, accepted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bgp::policy::{Clause, RoutePolicy};
+    use crate::bgp::profile::RemovePrivate;
+    use crate::platform::Platform;
+
+    /// r1 of AS 64496 with an eBGP neighbour 192.0.2.2 of AS 64511, the
+    /// plain `remove-private-as` and an export policy with the set action
+    /// `set`.
+    fn sender(set: SetAction) -> (BgpProcess, Neighbor) {
+        let mut p = BgpProcess::new(
+            "r1",
+            "default",
+            Some(Platform::Iosxe),
+            Asn(64496),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        let mut c = Clause::new(10, true);
+        c.sets.push(set);
+        p.policy.policies.insert(
+            "OUT".to_string(),
+            RoutePolicy {
+                name: "OUT".to_string(),
+                body: PolicyBody::RouteMap(vec![c]),
+                spans: Vec::new(),
+            },
+        );
+        let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let mut n = Neighbor::new(address, Asn(64511));
+        n.activated = [Family::Ipv4Unicast].into();
+        n.export_policy = Some("OUT".to_string());
+        n.remove_private_as = RemovePrivateAs::Plain;
+        p.neighbors.insert(address, n.clone());
+        (p, n)
+    }
+
+    fn sent(set: SetAction, asns: &[u32]) -> Offer {
+        let profile = BgpProfile {
+            remove_private: RemovePrivate {
+                rule: PrivateRule::AllPrivatePeerAbsent,
+                before_policy: Some(true),
+                as_path_match_order_known: false,
+            },
+            ..BgpProfile::of(Platform::Iosxe)
+        };
+        let (p, n) = sender(set);
+        let hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let best = BgpPath::new(
+            Peer {
+                address: Some(hop),
+                router_id: Some(Ipv4Addr::new(192, 0, 2, 9)),
+                asn: Asn(64496),
+                kind: SessionKind::Ibgp,
+            },
+            Some(hop),
+            AsPath::sequence(asns),
+        );
+        let key = RouteKey::unicast("203.0.113.0/24".parse().unwrap());
+        export_with(
+            &p,
+            profile,
+            &n,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            &key,
+            &best,
+        )
+    }
+
+    fn as_path(o: &Offer) -> AsPath {
+        match o {
+            Offer::Path(p) => p.as_path.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_removal_before_the_policy_with_an_unknown_order_runs_both_orders_for_prepend_last_as() {
+        // Before the policy, the removal empties the path, and prepend
+        // last-as has no AS. After the policy, the removal empties the
+        // prepended path. The 2 results differ.
+        match sent(SetAction::AsPathPrependLastAs(1), &[65010]) {
+            Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u:?}"),
+            other => panic!("{other:?}"),
+        }
+        // The removal does not change a path with a public AS, so the 2
+        // orders give the same path.
+        assert_eq!(
+            as_path(&sent(SetAction::AsPathPrependLastAs(1), &[65010, 64500])),
+            AsPath::sequence(&[64496, 65010, 65010, 64500])
+        );
+        // A plain prepend runs the removal before the policy only.
+        assert_eq!(
+            as_path(&sent(SetAction::AsPathPrepend(vec![Asn(65020)]), &[65010])),
+            AsPath::sequence(&[64496, 65020])
+        );
     }
 }

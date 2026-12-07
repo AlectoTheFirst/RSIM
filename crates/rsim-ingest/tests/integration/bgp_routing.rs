@@ -20,6 +20,7 @@ use std::net::IpAddr;
 
 use rsim_core::{Header, PROTO_TCP};
 use rsim_engine::{Answer, Executor, Query};
+use rsim_functions::{RouteKind, RouteProtocol};
 use rsim_guard::Category;
 use rsim_ingest::bgp::Collected as Section;
 use rsim_ingest::collected::{Collected, RouteRow, row_span};
@@ -447,12 +448,10 @@ fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_vie
     assert!(resolve("n1").contains("Resolved"), "{}", resolve("n1"));
 }
 
-#[test]
-fn a_redistributed_ebgp_route_of_an_ospf_loopback_is_a_bgp_prefix_of_the_igp_view_after_the_rounds()
-{
-    // n1 redistributes a static route of 192.0.2.2/32, the loopback of x2
-    // that x1 has from OSPF, to x1 over eBGP. No collected BGP route of x1
-    // holds the prefix.
+/// The inputs where n1 redistributes a static route of 192.0.2.2/32, the
+/// loopback of x2 that x1 has from OSPF, to x1 over eBGP. No collected BGP
+/// route of x1 holds the prefix.
+fn loopback_inputs() -> Vec<Input> {
     let n1 = fixture("n1-config.txt")
         .replace(
             "ip route 203.0.113.128/26 Null0\n",
@@ -466,24 +465,88 @@ fn a_redistributed_ebgp_route_of_an_ospf_loopback_is_a_bgp_prefix_of_the_igp_vie
             "route-map FROM-ISP permit 10\n",
             "route-map ALL permit 10\nroute-map FROM-ISP permit 10\n",
         );
-    let e = assemble(inputs_with(&n1, &fixture("x1-config.txt")));
-    let b = e.bgp_routing.as_ref().unwrap();
+    inputs_with(&n1, &fixture("x1-config.txt"))
+}
+
+/// The count of rounds of the note "routing rounds: N rounds" of `e`.
+fn converged_rounds(e: &Estate) -> Option<usize> {
+    e.notes.get("estate")?.iter().find_map(|n| {
+        n.strip_prefix("routing rounds: ")?
+            .strip_suffix(" rounds")?
+            .parse()
+            .ok()
+    })
+}
+
+#[test]
+fn a_redistributed_ebgp_route_of_an_ospf_loopback_enters_the_igp_view_in_round_2_and_the_rounds_converge()
+ {
     let x1 = ("x1".to_string(), "default".to_string());
     let p: rsim_core::Prefix = "192.0.2.2/32".parse().unwrap();
+    let loopback = ip("192.0.2.2");
+    // The IGP view of the first calculation holds no BGP route of the
+    // loopback.
+    let none = BTreeMap::new();
+    let twin = assemble(loopback_inputs())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let base = estate::assemble_base(loopback_inputs(), &none, &twin);
+    let first = &base.bgp_reads().first().expect("a first calculation").igp[&x1];
+    let (found, route) = first.lookup(loopback).expect("a route of the loopback");
+    assert_eq!(
+        (found, route.kind),
+        (p, RouteKind::Learned(RouteProtocol::Ospf))
+    );
+    // The last calculation holds the eBGP route and resolves the loopback
+    // to unknown.
+    let e = assemble(loopback_inputs());
+    let b = e.bgp_routing.as_ref().unwrap();
     let held = b.installed.get(&x1).expect("the BGP routes of x1");
-    assert!(
-        held.routes.contains_key(&p) || held.unknown.contains(&p),
-        "{held:?}"
-    );
-    let r = format!("{:?}", b.igp[&x1].resolve(ip("192.0.2.2")));
+    assert!(held.routes.contains_key(&p), "{held:?}");
+    let r = format!("{:?}", b.igp[&x1].resolve(loopback));
     assert!(r.contains("Unknown"), "{r}");
-    let notes = e.notes.get("estate").cloned().unwrap_or_default();
-    assert!(
-        notes
-            .iter()
-            .any(|n| n.starts_with("routing rounds:") && !n.contains("did not settle")),
-        "{notes:?}"
+    let rounds = converged_rounds(&e).unwrap_or_else(|| panic!("{:?}", e.notes.get("estate")));
+    assert!(rounds >= 2, "{rounds}");
+}
+
+#[test]
+fn a_mutual_redistribution_of_bgp_and_ospf_that_withdraws_its_own_source_is_a_cycle_of_the_rounds()
+{
+    // x1 redistributes its eBGP routes into OSPF, and x2 redistributes its
+    // external OSPF routes into BGP. The local path of x2 has an empty AS
+    // path, so x1 prefers it over the eBGP path of n1 for 203.0.113.64/26
+    // and stops its redistribution, which withdraws the OSPF route of x2.
+    let x1 = fixture("x1-config.txt").replace(
+        " area 0\n  interface Loopback0\n",
+        " redistribute bgp 64502\n area 0\n  interface Loopback0\n",
     );
+    let mut inputs = inputs_with(&fixture("n1-config.txt"), &x1);
+    for i in &mut inputs {
+        if let Input::Iosxr { name, config, .. } = i
+            && name == "x2"
+        {
+            let text = String::from_utf8(config.clone()).unwrap().replace(
+                "  network 203.0.113.128/26\n",
+                "  network 203.0.113.128/26\n  redistribute ospf CORE match external\n",
+            );
+            *config = text.into_bytes();
+        }
+    }
+    let e = assemble(inputs);
+    let notes = e.notes.get("estate").cloned().unwrap_or_default();
+    let why = notes
+        .iter()
+        .find(|n| n.starts_with("routing rounds: a cycle of"))
+        .unwrap_or_else(|| panic!("{notes:?}"));
+    let b = e.bgp_routing.as_ref().unwrap();
+    let p: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
+    let c = b.vrfs["x1"]["default"]
+        .candidates
+        .iter()
+        .find(|c| c.prefix == p)
+        .unwrap_or_else(|| panic!("{:?}", b.vrfs["x1"]["default"].candidates));
+    assert_eq!(c.route.unknown_reason(), Some(why.as_str()));
 }
 
 #[test]

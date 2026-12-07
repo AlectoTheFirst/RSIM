@@ -1053,6 +1053,18 @@ pub struct Base {
     read: Option<Read>,
 }
 
+impl Base {
+    /// What each BGP calculation of the base pass reads, in the order of
+    /// the calculations. The first calculation reads no BGP route of a
+    /// round before.
+    pub fn bgp_reads(&self) -> &[crate::bgp_build::Read] {
+        self.parts
+            .bgp
+            .as_deref()
+            .map_or(&[], |b| b.reads.as_slice())
+    }
+}
+
 /// The inputs of the devices of a snapshot, the notes of the skipped
 /// devices and the BGP session sections of each device.
 type Read = (Vec<Input>, Vec<String>, BTreeMap<String, SessionSections>);
