@@ -1589,18 +1589,31 @@ fn a_seeded_floating_static_route_does_not_hide_an_ospf_route_that_a_layer_adds(
             Some("Ethernet1/2"),
             250,
         ));
+        for i in &mut inputs {
+            if let Input::Nxos {
+                name, collected, ..
+            } = i
+                && name == "r2"
+            {
+                collected.links.push(LinkRow {
+                    interface: "Ethernet1/4".into(),
+                    mac: Some(triangle::mac(2, 4).into()),
+                    admin_up: None,
+                    oper_state: None,
+                    parent: None,
+                    vlan: None,
+                    span: row_span(name, "links", "b2", 9),
+                });
+            }
+        }
         inputs
     };
     let base = twin(assemble(inputs()));
-    assert_eq!(
-        path(&run(&base, "198.51.100.65")).0,
-        ["r1", "r3"],
-        "{:#?}",
-        text(&run(&base, "198.51.100.65"))
-    );
+    let a = run(&base, "198.51.100.65");
+    assert_eq!(path(&a).0, ["r1", "r3"], "{:#?}", text(&a));
     let layers = [merge(
         "r2",
-        "interface loopback1\n  ip address 198.51.100.65/26\n  ip router ospf 1 area 0.0.0.0\n",
+        "interface Ethernet1/4\n  no switchport\n  ip address 198.51.100.65/26\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n",
     )];
     let t = ospf_scenario(inputs(), &layers);
     let a = run(&t, "198.51.100.65");
