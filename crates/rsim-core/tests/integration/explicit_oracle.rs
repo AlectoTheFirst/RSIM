@@ -292,13 +292,19 @@ proptest! {
             _ => arena(),
         };
         let ea = explicit(&a);
-        let s = set(&ar, &ea).split(&pred);
         let class = |c: MatchClass| -> Explicit {
             ea.iter().filter(|p| pred.classify(&p.current) == c).cloned().collect()
         };
-        prop_assert_eq!(s.matched, set(&ar, &class(MatchClass::Match)));
-        prop_assert_eq!(s.uncertain, set(&ar, &class(MatchClass::Uncertain)));
-        prop_assert_eq!(s.unmatched, set(&ar, &class(MatchClass::NoMatch)));
+        // A split by an inverted predicate leaves a fault on the arena, and
+        // an arena with a fault builds no set.
+        let want = [
+            set(&ar, &class(MatchClass::Match)),
+            set(&ar, &class(MatchClass::Uncertain)),
+            set(&ar, &class(MatchClass::NoMatch)),
+        ];
+        let s = set(&ar, &ea).split(&pred);
+        prop_assert_eq!([s.matched, s.uncertain, s.unmatched], want);
+        prop_assert_eq!(ar.fault().is_some(), inverted, "{:?}", ar.fault());
     }
 
     #[test]
@@ -716,6 +722,30 @@ fn a_definite_match_outside_the_upper_bound_is_uncertain() {
 }
 
 #[test]
+fn a_split_by_a_definite_match_outside_the_upper_bound_leaves_a_fault_on_the_arena() {
+    let udp: Match = MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        ..MatchFields::any()
+    }
+    .into();
+    let dns: Match = MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        dst_port: PortCond::one(53),
+        ..MatchFields::any()
+    }
+    .into();
+    let ar = arena();
+    let web = stated(ip("192.0.2.1"), ip("198.51.100.1"), 80);
+    let s = PacketSet::single(&ar, &web).split(&RulePredicate::bounded(udp, dns));
+    assert!(s.matched.is_empty() && s.unmatched.is_empty() && !s.uncertain.is_empty());
+    assert!(
+        matches!(ar.fault(), Some(rsim_core::DdError::InvariantBroken(_))),
+        "{:?}",
+        ar.fault()
+    );
+}
+
+#[test]
 fn a_header_with_2_address_families_gives_the_empty_set() {
     let ar = arena();
     for (src, dst) in [("192.0.2.1", "2001:db8::1"), ("2001:db8::1", "192.0.2.1")] {
@@ -1097,6 +1127,29 @@ fn pairs() -> impl Strategy<Value = Explicit> {
     })
 }
 
+/// True if the current header of a pair is IPv6. The family is the family
+/// of a known current address, else the family of the original request.
+fn current_family(p: &PacketPair) -> bool {
+    [
+        p.current.src_ip,
+        p.current.dst_ip,
+        p.original.src_ip,
+        p.original.dst_ip,
+    ]
+    .into_iter()
+    .find_map(FieldValue::known)
+    .expect("the original request has known addresses")
+    .is_ipv6()
+}
+
+/// Adds a pair to the group of a prefix.
+fn add_to(want: &mut Vec<(Prefix, Explicit)>, pfx: Prefix, p: &PacketPair) {
+    match want.iter_mut().find(|(q, _)| *q == pfx) {
+        Some((_, v)) => v.push(p.clone()),
+        None => want.push((pfx, vec![p.clone()])),
+    }
+}
+
 fn is_encapsulated(p: &PacketPair) -> bool {
     !p.current.encap.is_empty()
 }
@@ -1337,13 +1390,20 @@ proptest! {
     #[test]
     fn a_split_of_an_encapsulated_pair_reads_the_outer_header(ea in pairs(), pred in predicate()) {
         let ar = arena();
-        let s = set(&ar, &ea).split(&pred);
+        let inverted = SetBase::build([&pred]).is_err();
         let class = |c: MatchClass| -> Explicit {
             ea.iter().filter(|p| pred.classify(&p.current) == c).cloned().collect()
         };
-        prop_assert_eq!(s.matched, set(&ar, &class(MatchClass::Match)));
-        prop_assert_eq!(s.uncertain, set(&ar, &class(MatchClass::Uncertain)));
-        prop_assert_eq!(s.unmatched, set(&ar, &class(MatchClass::NoMatch)));
+        // A split by an inverted predicate leaves a fault on the arena, and
+        // an arena with a fault builds no set.
+        let want = [
+            set(&ar, &class(MatchClass::Match)),
+            set(&ar, &class(MatchClass::Uncertain)),
+            set(&ar, &class(MatchClass::NoMatch)),
+        ];
+        let s = set(&ar, &ea).split(&pred);
+        prop_assert_eq!([s.matched, s.uncertain, s.unmatched], want);
+        prop_assert_eq!(ar.fault().is_some(), inverted, "{:?}", ar.fault());
     }
 
     #[test]
@@ -1365,14 +1425,25 @@ proptest! {
         let mut uncertain = Vec::new();
         for p in &ea {
             let FieldValue::Known(a) = p.current.dst_ip else {
-                uncertain.push(p.clone());
+                // An unknown address is unmatched with no entry of its
+                // family, in the group of the only entry of its family if
+                // that entry has length 0, and uncertain otherwise.
+                let v6 = current_family(p);
+                let family: Vec<Prefix> = t
+                    .entries()
+                    .into_iter()
+                    .map(|(q, _)| q)
+                    .filter(|q| q.is_ipv4() != v6)
+                    .collect();
+                match family.as_slice() {
+                    [] => unmatched.push(p.clone()),
+                    [q] if q.len() == 0 => add_to(&mut want, *q, p),
+                    _ => uncertain.push(p.clone()),
+                }
                 continue;
             };
             match t.longest_match(a) {
-                Some((pfx, _)) => match want.iter_mut().find(|(q, _)| *q == pfx) {
-                    Some((_, v)) => v.push(p.clone()),
-                    None => want.push((pfx, vec![p.clone()])),
-                },
+                Some((pfx, _)) => add_to(&mut want, pfx, p),
                 None => unmatched.push(p.clone()),
             }
         }
@@ -1594,9 +1665,11 @@ proptest! {
         reuse in any::<bool>(),
     ) {
         prop_assume!(same_family(&rw, &a));
-        let ar = match SetBase::build([&pred]) {
-            Ok(base) => SetArena::new(&base, None),
-            Err(_) => arena(),
+        // A split by an inverted predicate leaves a fault on the arena.
+        let built = SetBase::build([&pred]);
+        let (pred, ar) = match built {
+            Ok(base) => (pred, SetArena::new(&base, None)),
+            Err(_) => (RulePredicate::exact(pred.upper().clone()), arena()),
         };
         ar.set_slot_reuse(reuse);
         let (ea, eb) = (explicit(&a), explicit(&b));

@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rsim_core::{
-    AddrField, Encap, FieldValue, Header, PROTO_TCP, PROTO_UDP, PacketSet, Prefix, PrefixTable,
-    SetArena, TriePrefixTable, ValuePartition,
+    AddrCond, AddrField, Encap, FieldValue, Header, MatchFields, PROTO_TCP, PROTO_UDP, PacketSet,
+    Prefix, PrefixTable, RulePredicate, SetArena, TriePrefixTable, ValuePartition,
 };
 
 /// The longest prefix of the list that contains `a`, with its index.
@@ -520,34 +520,120 @@ proptest! {
     }
 }
 
+/// The set of the header with an unknown destination address.
+fn unknown_destination(arena: &Arc<SetArena>, h: &Header) -> PacketSet {
+    PacketSet::single(arena, h).rewrite(&rsim_core::Rewrite {
+        dst_ip: Some(FieldValue::Unknown),
+        ..rsim_core::Rewrite::default()
+    })
+}
+
 #[test]
-fn a_split_by_1_prefix_and_a_partition_by_1_prefix_agree_on_an_unknown_address() {
+fn a_split_by_1_prefix_puts_an_unknown_address_by_its_family_and_the_prefix_length() {
     let arena = SetArena::standalone();
+    // The index of the part of the unknown address: 0 matched, 1 uncertain
+    // and 2 unmatched.
     let cases = [
-        ("198.51.100.2", "198.51.100.1", "0.0.0.0/0"),
-        ("198.51.100.2", "198.51.100.1", "198.51.100.0/24"),
-        ("198.51.100.2", "198.51.100.1", "::/0"),
-        ("2001:db8::2", "2001:db8::1", "198.51.100.0/24"),
-        ("2001:db8::2", "2001:db8::1", "::/0"),
+        ("192.0.2.2", "192.0.2.1", "0.0.0.0/0", 0usize),
+        ("192.0.2.2", "192.0.2.1", "192.0.2.0/24", 1),
+        ("192.0.2.2", "192.0.2.1", "::/0", 2),
+        ("2001:db8::2", "2001:db8::1", "::/0", 0),
+        ("2001:db8::2", "2001:db8::1", "2001:db8::/32", 1),
+        ("2001:db8::2", "2001:db8::1", "192.0.2.0/24", 2),
     ];
-    for (src, dst, prefix) in cases {
+    for (src, dst, prefix, at) in cases {
         let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_UDP);
-        let unknown = PacketSet::single(&arena, &h).rewrite(&rsim_core::Rewrite {
-            dst_ip: Some(FieldValue::Unknown),
-            ..rsim_core::Rewrite::default()
-        });
+        let unknown = unknown_destination(&arena, &h);
+        let mut want = [unknown.empty(), unknown.empty(), unknown.empty()];
+        want[at] = unknown.clone();
         let p: Prefix = prefix.parse().unwrap();
         let split = unknown.split_prefix(AddrField::Dst, p);
+        assert_eq!(
+            [split.matched, split.uncertain, split.unmatched],
+            want,
+            "{prefix}"
+        );
+        let pred = RulePredicate::exact(MatchFields {
+            dst_ip: AddrCond::prefixes(&[prefix]),
+            ..MatchFields::any()
+        });
+        let by_pred = unknown.split(&pred);
+        assert_eq!(
+            [by_pred.matched, by_pred.uncertain, by_pred.unmatched],
+            want,
+            "{prefix}"
+        );
         let mut t: TriePrefixTable<()> = TriePrefixTable::new();
         t.insert(p, ());
         let part = unknown.partition_by_prefix(AddrField::Dst, &t);
-        assert!(
-            split.matched.is_empty() && part.matched.is_empty(),
-            "{prefix}"
-        );
-        assert_eq!(split.unmatched, part.unmatched, "{prefix}");
-        assert_eq!(split.uncertain, part.uncertain, "{prefix}");
-        assert_eq!(split.uncertain, unknown, "{prefix}");
+        let mut matched = unknown.empty();
+        for (q, _, s) in &part.matched {
+            assert_eq!(*q, p, "{prefix}");
+            matched = matched.union(s);
+        }
+        assert_eq!([matched, part.uncertain, part.unmatched], want, "{prefix}");
+        assert!(arena.fault().is_none(), "{prefix}");
+    }
+}
+
+#[test]
+fn a_partition_puts_an_unknown_address_by_the_entries_of_its_family() {
+    let arena = SetArena::standalone();
+    // The part of the unknown address: 0 the group of the first prefix,
+    // 1 uncertain and 2 unmatched.
+    let cases: [(&str, &[&str], usize); 6] = [
+        ("192.0.2.1", &["0.0.0.0/0", "2001:db8::/32"], 0),
+        ("192.0.2.1", &["0.0.0.0/0", "192.0.2.0/24"], 1),
+        ("192.0.2.1", &["2001:db8::/32", "::/0"], 2),
+        (
+            "2001:db8::1",
+            &["::/0", "192.0.2.0/24", "198.51.100.0/24"],
+            0,
+        ),
+        ("2001:db8::1", &["2001:db8::/32", "0.0.0.0/0"], 1),
+        ("2001:db8::1", &["198.51.100.0/24", "0.0.0.0/0"], 2),
+    ];
+    for (addr, prefixes, at) in cases {
+        let a: IpAddr = addr.parse().unwrap();
+        let h = Header::request(a, a, PROTO_TCP);
+        let known = PacketSet::single(&arena, &h);
+        let unknown = unknown_destination(&arena, &h);
+        let t: TriePrefixTable<usize> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.parse::<Prefix>().unwrap(), i))
+            .collect();
+        let part = known
+            .union(&unknown)
+            .partition_by_prefix(AddrField::Dst, &t);
+        let mut groups: BTreeMap<Prefix, PacketSet> = BTreeMap::new();
+        let mut uncertain = known.empty();
+        let mut unmatched = known.empty();
+        match t.longest_match(a) {
+            Some((p, _)) => {
+                groups.insert(p, known.clone());
+            }
+            None => unmatched = unmatched.union(&known),
+        }
+        match at {
+            0 => {
+                let p: Prefix = prefixes[0].parse().unwrap();
+                let g = groups.remove(&p).unwrap_or_else(|| known.empty());
+                groups.insert(p, g.union(&unknown));
+            }
+            1 => uncertain = unknown.clone(),
+            _ => unmatched = unmatched.union(&unknown),
+        }
+        let got: Vec<(Prefix, PacketSet)> = part
+            .matched
+            .iter()
+            .map(|(p, _, s)| (*p, s.clone()))
+            .collect();
+        let want: Vec<(Prefix, PacketSet)> = groups.into_iter().collect();
+        assert_eq!(got, want, "{addr} {prefixes:?}");
+        assert_eq!(part.uncertain, uncertain, "{addr} {prefixes:?}");
+        assert_eq!(part.unmatched, unmatched, "{addr} {prefixes:?}");
+        assert!(arena.fault().is_none(), "{addr} {prefixes:?}");
     }
 }
 
