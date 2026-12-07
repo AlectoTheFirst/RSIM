@@ -17,7 +17,8 @@
 //! 203.0.113.140 at Vlan300 to 203.0.113.160, and the untagged TCP frames to
 //! each destination MAC from the function `leaf1/port/Ethernet3/1/in`
 //! through each function that they reach, with the heap that the ends of
-//! the walk keep. The time of a query is the median of `RSIM_MAC_RUNS` runs
+//! the walk keep. The walk runs with at most [`WALK_ROWS`] rows or with
+//! `RSIM_MAC_WALK=1`. The time of a query is the median of `RSIM_MAC_RUNS` runs
 //! (default 11). A counting global allocator measures the heap. The
 //! benchmark stops with an error when the MAC lookup or the ingress of
 //! Ethernet3/1 is missing, when a path query does not run, and when the
@@ -85,6 +86,8 @@ const ABSENT: Mac = Mac([0x02, 0xfe, 0x00, 0x00, 0x00, 0x01]);
 const SVI_MAC: &str = "00:00:5e:00:53:01";
 /// The most functions of one way of the walk.
 const DEPTH: usize = 12;
+/// The most rows of a walk with no `RSIM_MAC_WALK=1`.
+const WALK_ROWS: usize = 10_000;
 
 const CONFIG: &[u8] = include_bytes!("../tests/fixtures/nxos/leaf1-running-config.txt");
 const SECTIONS: [(&str, &[u8]); 5] = [
@@ -466,5 +469,11 @@ fn main() {
         (SVI, TO_ABSENT),
         None,
     );
-    run_walk(&twin, "frames to each destination MAC", runs);
+    if rows <= WALK_ROWS || env("RSIM_MAC_WALK", 0) == 1 {
+        run_walk(&twin, "frames to each destination MAC", runs);
+    } else {
+        out(format!(
+            "walk of each destination MAC: not run above {WALK_ROWS} rows, set RSIM_MAC_WALK=1"
+        ));
+    }
 }
