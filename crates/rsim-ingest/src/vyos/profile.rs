@@ -10,9 +10,9 @@ use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterfac
 /// `Unknown` for, with the segments of [`crate::coverage::Entry`]. An entry
 /// covers the stanza at its path and each stanza below it.
 ///
-/// - The global `forward` and `input` filters make the packets of their
-///   family unknown at `policy` and `policy-local`, and the global `output`
-///   filters and `policy local-route` the packets of the router.
+/// - The global `forward filter` and `input filter` make the packets of
+///   their family unknown at `policy` and `policy-local`, and the global
+///   `output` filters the packets of the router.
 /// - An option of a firewall, NAT or policy route rule makes the rule
 ///   unhandled (`Rule::unhandled`), and `policy route6` gives `Unknown` for
 ///   the IPv6 packets of its interfaces.
@@ -31,11 +31,16 @@ use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterfac
 ///
 /// Each other unhandled stanza outside the lines of an interface makes each
 /// packet that enters the router `Unknown` (`Config::device_unhandled`).
+/// `policy local-route` and `local-route6` are such stanzas: `vyos-1x`
+/// (`src/conf_mode/policy_local-route.py`) installs each rule as an `ip rule`
+/// or `ip -6 rule` with the priority of its number and the selectors `from`,
+/// `to`, `ipproto`, `sport`, `dport`, `fwmark` and `iif`, so it matches
+/// forwarded packets too.
 pub const SCOPED: &[&str] = &[
-    "firewall/ipv4/forward",
-    "firewall/ipv6/forward",
-    "firewall/ipv4/input",
-    "firewall/ipv6/input",
+    "firewall/ipv4/forward/filter",
+    "firewall/ipv6/forward/filter",
+    "firewall/ipv4/input/filter",
+    "firewall/ipv6/input/filter",
     "firewall/ipv4/output",
     "firewall/ipv6/output",
     "firewall/ipv4/name/*/rule/*",
@@ -45,8 +50,6 @@ pub const SCOPED: &[&str] = &[
     "nat/destination/rule/*",
     "policy/route/*/rule/*",
     "policy/route6",
-    "policy/local-route",
-    "policy/local-route6",
     "policy/access-list",
     "policy/access-list6",
     "policy/large-community-list",
