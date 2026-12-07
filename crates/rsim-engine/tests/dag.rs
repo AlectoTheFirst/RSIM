@@ -4,7 +4,7 @@
 use rsim_core::{
     Alternative, AlternativeKind, Branch, Context, ContextAttr, Dependency, Destination, DeviceId,
     FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet,
-    Reason, ReasonCode, SourceSpan, Verdict, VerdictKind,
+    Reason, ReasonCode, SourceSpan, Verdict,
 };
 use rsim_engine::{
     Answer, AttachmentKind, AttachmentRecord, ExecOptions, Executor, Query, RunBody, Summary, Twin,
@@ -163,34 +163,61 @@ fn the_second_branch_of_a_2_way_choice_shares_the_subtree_of_the_first() {
 }
 
 #[test]
-fn a_chain_of_diamonds_follows_a_number_of_branches_linear_in_its_length() {
-    let n = 30;
-    let twin = diamonds(n);
-    // The walk follows 1 branch from the start and 1 more at each diamond.
-    let limit = |max_branches| ExecOptions {
-        max_branches,
-        ..ExecOptions::default()
-    };
-    let a = run(&twin, limit(n + 1));
+fn a_chain_of_10_diamonds_delivers_each_of_its_1024_paths() {
+    let twin = diamonds(10);
+    let a = run(&twin, ExecOptions::default());
     assert_eq!(a.single_summary(), Some(&delivered()));
     let RunBody::Walked(nodes) = &a.runs[0].body else {
         panic!("the run has no walk")
     };
-    assert_eq!(nodes.len(), 3 * n + 1);
-    assert_eq!(a.runs[0].branch_count(), 1 << n);
-
-    let a = run(&twin, limit(n));
-    let kinds = [VerdictKind::Deliver, VerdictKind::Unknown];
-    assert_eq!(
-        a.single_summary(),
-        Some(&Summary::DependsOnPath(kinds.into_iter().collect()))
+    assert_eq!(nodes.len(), 31);
+    assert_eq!(a.runs[0].branch_count(), 1024);
+    let branches = a.branches();
+    assert_eq!(branches.len(), 1024);
+    assert!(
+        branches
+            .iter()
+            .all(|b| b.verdict == &Verdict::Deliver(Destination::Device(DeviceId::new("r1"))))
     );
+}
+
+#[test]
+fn a_run_with_more_paths_than_the_branch_limit_ends_with_the_reason_of_the_limit() {
+    let twin = diamonds(20);
+    let q =
+        Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80)).with_ingress("r1", "eth0");
+    let started = std::time::Instant::now();
+    let a = Executor::new(&twin).run(&q).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let Some(Verdict::Unknown(r)) = a.verdict() else {
+        panic!("{:?}", a.summary)
+    };
+    assert_eq!(r.code, ReasonCode::StepBudget);
+    assert_eq!(r.detail, "branch limit 100000 reached");
+    assert!(matches!(a.runs[0].body, RunBody::Ended(_)));
+    assert_eq!(a.branches().len(), 1);
+    assert!(a.replies.is_empty());
+
+    let limit = |max_branches| ExecOptions {
+        max_branches,
+        ..ExecOptions::default()
+    };
+    let a = run(&diamonds(10), limit(1023));
+    assert!(matches!(a.runs[0].body, RunBody::Ended(_)));
+    let a = run(&diamonds(10), limit(1024));
+    assert_eq!(a.single_summary(), Some(&delivered()));
 }
 
 #[test]
 fn the_branch_count_of_a_run_saturates() {
     let twin = diamonds(70);
-    let a = run(&twin, ExecOptions::default());
+    let a = run(
+        &twin,
+        ExecOptions {
+            max_branches: usize::MAX,
+            ..ExecOptions::default()
+        },
+    );
     assert_eq!(a.single_summary(), Some(&delivered()));
     assert_eq!(a.runs[0].branch_count(), usize::MAX);
 }
@@ -243,7 +270,11 @@ fn the_branch_index_of_a_run_after_a_saturated_run_saturates() {
         ..rsim_core::SetSpec::default()
     };
     let q = Query::set(PacketSet::from_spec(&twin.arena(None), &spec)).without_reply();
-    let a = Executor::new(&twin).run(&q).unwrap();
+    let opts = ExecOptions {
+        max_branches: usize::MAX,
+        ..ExecOptions::default()
+    };
+    let a = Executor::with_options(&twin, opts).run(&q).unwrap();
     let counts: Vec<usize> = a.runs.iter().map(rsim_engine::Run::branch_count).collect();
     assert_eq!(counts, [usize::MAX, 1]);
 }
