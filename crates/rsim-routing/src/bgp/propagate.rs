@@ -21,6 +21,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
@@ -184,20 +185,21 @@ pub enum BestPath {
 }
 
 /// The selection of a route: the best path and the other paths that the
-/// multipath installs with it.
+/// multipath installs with it. The routes of a [`super::BgpResult`] share
+/// 1 `BgpPath` of each value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Selection {
-    pub best: BgpPath,
+    pub best: Arc<BgpPath>,
     /// The paths of the multipath other than `best`, in the order of the
     /// multipath.
-    pub others: Vec<BgpPath>,
+    pub others: Vec<Arc<BgpPath>>,
 }
 
 impl Selection {
     /// The paths that the multipath installs, the best path first.
     pub fn multipath(&self) -> Multipath<'_> {
         Multipath {
-            best: Some(&self.best),
+            best: Some(&*self.best),
             others: self.others.iter(),
         }
     }
@@ -207,14 +209,16 @@ impl Selection {
 #[derive(Clone, Debug)]
 pub struct Multipath<'s> {
     best: Option<&'s BgpPath>,
-    others: std::slice::Iter<'s, BgpPath>,
+    others: std::slice::Iter<'s, Arc<BgpPath>>,
 }
 
 impl<'s> Iterator for Multipath<'s> {
     type Item = &'s BgpPath;
 
     fn next(&mut self) -> Option<&'s BgpPath> {
-        self.best.take().or_else(|| self.others.next())
+        self.best
+            .take()
+            .or_else(|| self.others.next().map(|p| &**p))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1102,8 +1106,8 @@ impl Choice {
     pub fn pick(&self) -> BestPath {
         match self {
             Choice::None => BestPath::None,
-            Choice::Best(_, s) => BestPath::Path(s.best.clone()),
-            Choice::Tie(t) => BestPath::Path(t[0].1.best.clone()),
+            Choice::Best(_, s) => BestPath::Path((*s.best).clone()),
+            Choice::Tie(t) => BestPath::Path((*t[0].1.best).clone()),
             Choice::Unknown(u) => BestPath::Unknown(u.clone()),
         }
     }
@@ -1111,8 +1115,8 @@ impl Choice {
     /// The selection whose best path is `best`.
     pub fn selection_of(&self, best: &BgpPath) -> Option<&Selection> {
         match self {
-            Choice::Best(_, s) if &s.best == best => Some(&**s),
-            Choice::Tie(t) => t.iter().map(|(_, s)| s).find(|s| &s.best == best),
+            Choice::Best(_, s) if *s.best == *best => Some(&**s),
+            Choice::Tie(t) => t.iter().map(|(_, s)| s).find(|s| *s.best == *best),
             _ => None,
         }
     }
@@ -1621,11 +1625,11 @@ impl<'n, 'a> Group<'n, 'a> {
             .collect();
         let profile = p.profile();
         let sel = |base: usize, mp: &[usize]| Selection {
-            best: paths[base].clone(),
+            best: Arc::new(paths[base].clone()),
             others: mp
                 .iter()
                 .filter(|&&j| j != base)
-                .map(|&j| paths[j].clone())
+                .map(|&j| Arc::new(paths[j].clone()))
                 .collect(),
         };
         let tie = |tied: &[usize], profile: &BgpProfile| {
