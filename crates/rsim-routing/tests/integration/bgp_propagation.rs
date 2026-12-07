@@ -1522,27 +1522,29 @@ fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform()
         sent_path(&nxos, &[65010, 65002]),
         seq(&[65001, 65010, 65002])
     );
-    let xr = lab_of(Platform::Iosxr, false);
-    assert_eq!(sent_path(&xr, &[65010, 64500]), seq(&[65001, 64500]));
-    assert_eq!(
-        sent_path(&xr, &[65010, 65002]),
-        Err(Reason::VendorRuleNotKnown)
-    );
-    let xe = lab_of(Platform::Iosxe, false);
-    assert_eq!(sent_path(&xe, &[65010, 65011]), seq(&[65001]));
-    assert_eq!(sent_path(&xe, &[65010, 64500]), seq(&[65001, 65010, 64500]));
-    assert_eq!(sent_path(&xe, &[65010, 65002]), seq(&[65001, 65010, 65002]));
-    // An export policy that prepends a private AS: NX-OS, IOS-XR and IOS-XE
-    // remove before the policy, and FRR after it.
+    // IOS-XR and IOS-XE remove the AS numbers of a path where each AS is
+    // private and the AS of the peer is not in the path. Each other path
+    // with a private AS is not known.
+    let unknown: Result<AsPath, Reason> = Err(Reason::VendorRuleNotKnown);
+    for platform in [Platform::Iosxr, Platform::Iosxe] {
+        let lab = lab_of(platform, false);
+        assert_eq!(sent_path(&lab, &[65010, 65011]), seq(&[65001]));
+        assert_eq!(sent_path(&lab, &[65010, 64500]), unknown);
+        assert_eq!(sent_path(&lab, &[65010, 65002]), unknown);
+        assert_eq!(sent_path(&lab, &[64500]), seq(&[65001, 64500]));
+    }
+    // An export policy that prepends a private AS: NX-OS removes before
+    // the policy, and FRR after it. The order of IOS-XR and IOS-XE is not
+    // known.
     let nxos = lab_of(Platform::Nxos, true);
     assert_eq!(sent_path(&nxos, &[65010]), seq(&[65001, 65020]));
     let frr = lab_of(Platform::FrrDatacenter, true);
     assert_eq!(sent_path(&frr, &[65010]), seq(&[65001]));
     let xr = lab_of(Platform::Iosxr, true);
-    assert_eq!(sent_path(&xr, &[65010]), seq(&[65001, 65020]));
-    assert_eq!(sent_path(&xr, &[64500]), seq(&[65001, 65020, 64500]));
+    assert_eq!(sent_path(&xr, &[65010]), unknown);
+    assert_eq!(sent_path(&xr, &[64500]), unknown);
     let xe = lab_of(Platform::Iosxe, true);
-    assert_eq!(sent_path(&xe, &[65010]), seq(&[65001, 65020]));
+    assert_eq!(sent_path(&xe, &[65010]), unknown);
 }
 
 #[test]
@@ -1582,12 +1584,8 @@ fn an_iosxe_export_policy_that_matches_the_as_path_runs_remove_private_as_in_bot
     // The removal before the match denies the path, and after it permits
     // the path.
     assert_eq!(sent(&xe, &[65010, 65011]), Err(Reason::VendorRuleNotKnown));
-    // The removal does not change a path with a public AS, so the 2 orders
-    // agree.
-    assert_eq!(
-        sent(&xe, &[65010, 64500]),
-        Ok(Some(AsPath::sequence(&[65001, 65010, 64500])))
-    );
+    // A path with a public and a private AS is not known.
+    assert_eq!(sent(&xe, &[65010, 64500]), Err(Reason::VendorRuleNotKnown));
     assert_eq!(sent(&xe, &[65011]), Ok(None));
     // NX-OS removes before the policy.
     let nxos = lab_of(Platform::Nxos);
@@ -1702,7 +1700,6 @@ fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform
     assert!(tagged(Platform::Nxos, 65002, true));
     assert!(!tagged(Platform::Iosxr, 65002, true));
     assert!(tagged(Platform::Iosxr, 65001, true));
-    assert!(!tagged(Platform::Iosxe, 65002, false));
     assert!(tagged(Platform::Iosxe, 65002, true));
 }
 
@@ -1771,9 +1768,9 @@ fn ebgp_export_policy_sees_lp_and_med_removes_private_as_and_confed_rules_hold()
     mixed.local_pref = Some(250);
     mixed.med = Some(40);
     let offer = transfer(&lab, &mixed).0;
-    assert_eq!(
-        sent(&offer).as_path,
-        AsPath::sequence(&[65001, 65010, 64500])
+    assert!(
+        matches!(&offer, Offer::Unknown(u) if u.reason == Reason::VendorRuleNotKnown),
+        "{offer:?}"
     );
 
     let mut confed = confederation_pair();

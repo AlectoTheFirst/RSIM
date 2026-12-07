@@ -41,36 +41,66 @@
 //!   community to an iBGP or an eBGP neighbour with no such line.
 //! - The plain `remove-private-as`: FRR `bgpd/bgp_route.c`
 //!   `bgp_peer_remove_private_as` acts when each AS is private and keeps
-//!   the AS of the peer, after the outbound route map. The NX-OS 10.2(x)
-//!   configuration guide states the rule of NX-OS and the removal before
-//!   the outbound route map. The Cisco Nexus 9000 Series NX-OS Unicast
-//!   Routing Configuration Guide and command reference give `remove-private-as
-//!   all`, which removes each private AS also from a path with a public AS,
-//!   and `remove-private-as replace-as`, which replaces each private AS with
-//!   the local AS. Both act on an eBGP session with a public local AS,
-//!   before the outbound route map. The IOS-XR BGP command reference removes each
-//!   private AS, and the outbound order of IOS-XR runs the removal of the
-//!   neighbour before the `route-policy out`, an owner decision. The Cisco
-//!   IOS and IOS-XE BGP command reference of `neighbor remove-private-as`
-//!   removes the private AS numbers when each AS of the path is private and
-//!   the AS of the peer is not in the path. The removal on IOS-XE runs
-//!   before the `set as-path prepend` of the outbound route map, a lab
-//!   result of the owner. The order against a `match as-path` term of the
-//!   outbound route map is not known.
-//! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` gives the
-//!   local preference 0 to an eBGP path with the community after the
-//!   import policy, and sends the community with `send-community`. The
-//!   Cisco Nexus 9000 Series NX-OS Unicast Routing Configuration Guide
-//!   states that `graceful-shutdown aware` is on by default from NX-OS
-//!   9.3(1), and that a path with the community then has the lowest
-//!   preference in the best-path selection with no change of its local
-//!   preference. The sender needs `send-community`. The IOS-XR configuration guide states that a
-//!   receiver acts only through a policy, and that the community goes to
-//!   an eBGP peer only with `send-community-gshut-ebgp`. The IOS-XE
-//!   configuration guide gives only a receiver policy. IOS-XE sends no
-//!   standard community with no `send-community` line, and the community
-//!   is a standard community (RFC 8326), so IOS-XE sends it only with
-//!   `send-community`, an owner decision.
+//!   the AS of the peer, after the outbound route map. The Cisco Nexus 9000
+//!   Series NX-OS Unicast Routing Configuration Guide, Release 10.2(x),
+//!   "Configuring Advanced BGP", "Guidelines and Limitations for Advanced
+//!   BGP", removes the private AS numbers only when each AS of the path is
+//!   private and the AS of the eBGP neighbour is not in the path, and gives
+//!   `remove-private-as all`, which removes each private AS, and
+//!   `remove-private-as replace-as`, which replaces each private AS
+//!   (https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/102x/configuration/Unicast-routing/cisco-nexus-9000-series-nx-os-unicast-routing-configuration-guide-release-102x/m-n9k-configuring-advanced-bgp-102x.html).
+//!   The Release 10.5(x) guide, "Configuring Route Policy Manager",
+//!   "Guidelines for replacing the BGP AS-path attribute", states that
+//!   `remove-private-as` is applied before the outbound route map
+//!   (https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/105x/unicast-routing-configuration/cisco-nexus-9000-series-nx-os-unicast-routing-configuration-guide/m_configuring_route_policy_manager.html).
+//!   The IOS-XR rule differs by release: the IOS XR Routing Command
+//!   Reference 4.3.x, "BGP Commands", `remove-private-as`, drops a leading
+//!   sequence of private AS numbers without the AS of the neighbour
+//!   (https://www.cisco.com/c/en/us/td/docs/routers/xr12000/software/xr12k_r4-3/routing/command/reference/b_routing_cr43xxr12k/b_routing_cr43xxr12k_chapter_01.html),
+//!   and the BGP Configuration Guide for NCS 5500, Release 24.x,
+//!   "Implementing BGP", "Remove and Replace Private AS Numbers from AS
+//!   Path in BGP", removes the private AS numbers also from a path with
+//!   public AS numbers
+//!   (https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/bgp/24xx/configuration/guide/b-bgp-cg-ncs5500-24xx/implementing-bgp.html).
+//!   The Cisco IOS IP Routing: BGP Command Reference, `neighbor
+//!   remove-private-as`, gives the same 2 rules before and from 15.1(2)T
+//!   (https://www.cisco.com/c/en/us/td/docs/ios/iproute_bgp/command/reference/irg_book/irg_bgp3.html).
+//!   So IOS-XR and IOS-XE remove the AS numbers of a path where each AS is
+//!   private and the AS of the peer is not in the path, and each other
+//!   path with a private AS is not known. No IOS-XR or IOS-XE document
+//!   states the order of the removal against the outbound policy, so the
+//!   order is not known.
+//! - The GRACEFUL_SHUTDOWN community: FRR `bgpd/bgp_route.c` `bgp_update`
+//!   (tag frr-10.7.1) gives the local preference 0 to an eBGP path with the
+//!   community after `bgp_input_modifier`, the inbound route map, and
+//!   `subgroup_announce_check` sends the community with `send-community`
+//!   (https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c).
+//!   The Cisco Nexus 9000 Series NX-OS Unicast Routing Configuration
+//!   Guide, Release 10.2(x), "Configuring Advanced BGP", "Graceful Shutdown
+//!   Aware and Activate", states that a path with the community has the
+//!   lowest priority in the best-path calculation, and "Graceful Shutdown
+//!   with Route Maps" states that `graceful-shutdown aware` is on from
+//!   NX-OS 9.3(1). No NX-OS document places the step against the weight
+//!   and the local preference, so a decision where the order changes the
+//!   best path is not known. The sender needs `send-community`. The BGP
+//!   Configuration Guide for Cisco 8000, "BGP graceful maintenance",
+//!   states that a receiver acts only through a route policy, and that the
+//!   community goes to an eBGP peer only with `send-community-gshut-ebgp`
+//!   (https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/bgp/bgp-config-cisco8000/r-wrapper-for-graceful-maintenance/c-bgp-graceful-maintenance.html).
+//!   The IP Routing Configuration Guide, Cisco IOS XE 17.x, "BGP Graceful
+//!   Shutdown", gives only a receiver policy and states that the sender
+//!   sends the community, with no rule for a neighbour with no
+//!   `send-community` line
+//!   (https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/ip-routing/b-ip-routing/m_irg-grace-shut.html).
+//! - A path that is leaked from another VRF or imported from EVPN: FRR
+//!   `bgpd/bgp_route.c` `subgroup_announce_check` (tag frr-10.7.1) sends an
+//!   imported path to an iBGP peer with no reflection check, and sets the
+//!   local address as its next hop (`BGP_PATH_ANNC_NH_SELF`) unless the
+//!   outbound route map sets the next hop. A plain `next-hop-self` to an
+//!   iBGP peer takes another branch of the same code, so that case is not
+//!   known. No IOS-XE, NX-OS or IOS-XR document states the rule, so the
+//!   advertisement of such a path to an iBGP or a confederation eBGP peer
+//!   is not known on these platforms.
 //! - The MED of a `network` path: FRR `bgpd/bgp_route.c`
 //!   `bgp_static_update` gives the MED 0. IOS-XE, IOS-XR and NX-OS copy the
 //!   IGP metric of the route of the prefix into the MED, an owner decision
@@ -191,6 +221,21 @@ pub enum GshutSend {
     WithSendCommunity,
     /// Each session other than an eBGP session.
     NotEbgp,
+    /// Each session with `send-community`. A session with no
+    /// `send-community` line is not known.
+    NotKnown,
+}
+
+/// The advertisement of a path that is leaked from another VRF or imported
+/// from EVPN to an iBGP or a confederation eBGP peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LeakedIbgp {
+    /// The path is sent with no reflection check, with the local address
+    /// as its next hop. A plain `next-hop-self` to an iBGP peer is not
+    /// known.
+    NextHopSelf,
+    /// The rule is not known.
+    NotKnown,
 }
 
 /// The MED of the path of a `network` statement.
@@ -262,6 +307,7 @@ pub struct BgpProfile {
     pub remove_private: RemovePrivate,
     pub gshut_receive: GshutReceive,
     pub gshut_send: GshutSend,
+    pub leaked_ibgp: LeakedIbgp,
     pub network_med: NetworkMed,
 }
 
@@ -304,17 +350,19 @@ impl BgpProfile {
             send_community_ibgp: (false, false),
             send_community_ebgp: (false, false),
             remove_private: RemovePrivate {
-                rule: PrivateRule::AllPrivatePeerAbsent,
-                before_policy: Some(true),
+                rule: PrivateRule::AllPrivateElseNotKnown,
+                before_policy: None,
                 as_path_match_order_known: false,
             },
             gshut_receive: GshutReceive::Ignore,
             gshut_send: GshutSend::WithSendCommunity,
+            leaked_ibgp: LeakedIbgp::NotKnown,
             network_med: NetworkMed::FromIgp,
         };
         match platform {
             Platform::Iosxe => BgpProfile {
                 default_ipv4_unicast: Some(true),
+                gshut_send: GshutSend::NotKnown,
                 redistribute: RedistributeDefaults {
                     ospf_internal_only: true,
                     ..base.redistribute
@@ -346,11 +394,6 @@ impl BgpProfile {
                 undefined_policy: UndefinedPolicy::NoPolicy,
                 match_reads: MatchReads::Output,
                 send_community_ibgp: (true, true),
-                remove_private: RemovePrivate {
-                    rule: PrivateRule::EachPrivate,
-                    before_policy: Some(true),
-                    as_path_match_order_known: true,
-                },
                 gshut_send: GshutSend::NotEbgp,
                 redistribute: RedistributeDefaults {
                     undefined_permits: true,
@@ -385,6 +428,7 @@ impl BgpProfile {
                     },
                     gshut_receive: GshutReceive::EbgpLowest,
                     gshut_send: GshutSend::WithSendCommunity,
+                    leaked_ibgp: LeakedIbgp::NextHopSelf,
                     network_med: NetworkMed::Fixed(0),
                     ..base
                 }

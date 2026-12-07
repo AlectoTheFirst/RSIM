@@ -317,8 +317,8 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
     assert_eq!(s.best.peer.address, Some(ip("10.0.0.1")));
     assert_eq!(s.best.cluster_list, vec![v4("10.0.0.1")]);
     assert_eq!(s.best.peer.router_id, Some(v4("10.0.0.11")));
-    // An iBGP neighbour of the VRF gets the imported path with the address
-    // of the session as its next hop.
+    // The advertisement of the imported path to an iBGP neighbour of the
+    // VRF is not known on NX-OS.
     let l2 = input
         .processes
         .iter()
@@ -326,7 +326,9 @@ fn a_vrf_imports_the_evpn_routes_of_its_target_with_the_tunnel_end_of_the_far_le
         .unwrap();
     let ce = neighbor("198.51.100.2", 65100, "198.51.100.1");
     match rsim_routing::bgp::export(l2, &ce, ip("198.51.100.1"), &key("10.1.1.0/24"), &s.best) {
-        rsim_routing::bgp::Offer::Path(p) => assert_eq!(p.next_hop, Some(ip("198.51.100.1"))),
+        rsim_routing::bgp::Offer::Unknown(u) => {
+            assert_eq!(u.reason, rsim_routing::bgp::Reason::VendorRuleNotKnown)
+        }
         o => panic!("{o:?}"),
     }
     assert!(

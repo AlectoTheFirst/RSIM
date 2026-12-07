@@ -34,18 +34,23 @@
 //!   gets the local address.
 //! - To a confederation eBGP peer, the member AS of the sender is prepended
 //!   in an AS_CONFED_SEQUENCE (RFC 5065). The next hop becomes the local
-//!   address of the session for a local path, a path with no next hop, and
-//!   with `next-hop-self` or `next-hop-self all`.
+//!   address of the session for a local path, a path with no next hop, a
+//!   path that is leaked from another VRF, and with `next-hop-self` or
+//!   `next-hop-self all`.
 //! - To an iBGP peer, the next hop becomes the local address of the session
 //!   for a local path, a path with no next hop, a path that is leaked from
 //!   another VRF, with `next-hop-self all`, and with `next-hop-self` for a
 //!   path that is not reflected.
+//! - A path that is leaked from another VRF goes to an iBGP or a
+//!   confederation eBGP peer by the rule of the profile. With no known
+//!   rule, the path is unknown.
 //! - A next hop that a set action of the export policy sets is kept.
 //! - Without `send_community` the standard and the large communities are
 //!   removed. Without `send_community_extended` the extended communities
 //!   are removed. The fields hold the effective settings of the platform.
 //! - With `graceful_shutdown`, the path gets the GRACEFUL_SHUTDOWN community
-//!   on the sessions of the send rule of the profile, and the local
+//!   on the sessions of the send rule of the profile, a send rule that is
+//!   not known gives `Unknown`, and the path gets the local
 //!   preference 0 to an iBGP or a confederation peer.
 //! - The sent path has the sender as its peer, the IGP cost 0, no tag and no
 //!   leak.
@@ -68,9 +73,12 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
-use super::policy::{Direction, PolicyResult, neighbor_policy_next_hop, policy_reads};
-use super::process::{BgpProcess, Neighbor, NextHopSelf, RemovePrivateAs};
-use super::profile::{GshutReceive, GshutSend, PrivateRule};
+use super::policy::{
+    Direction, PolicyBody, PolicyResult, SetAction, Statement, neighbor_policy_next_hop,
+    policy_reads,
+};
+use super::process::{BgpProcess, Neighbor, NextHopSelf, PolicySet, RemovePrivateAs};
+use super::profile::{GshutReceive, GshutSend, LeakedIbgp, PrivateRule};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
     AsPath, Asn, BgpPath, Community, Family, Peer, Reason, RouteKey, SegmentKind, SessionKind,
@@ -161,6 +169,23 @@ pub fn export(
             && matches!(out, SessionKind::Ebgp | SessionKind::ConfedEbgp))
     {
         return Offer::None;
+    }
+    if best.leaked.is_some() && matches!(out, SessionKind::Ibgp | SessionKind::ConfedEbgp) {
+        let known = match profile.leaked_ibgp {
+            LeakedIbgp::NextHopSelf => {
+                out != SessionKind::Ibgp || neighbor.next_hop_self != NextHopSelf::On
+            }
+            LeakedIbgp::NotKnown => false,
+        };
+        if !known {
+            return Offer::Unknown(Unknown::new(
+                Reason::VendorRuleNotKnown,
+                format!(
+                    "advertisement of a leaked path to neighbor {} at {}",
+                    neighbor.address, sender.device
+                ),
+            ));
+        }
     }
     let reflect =
         out == SessionKind::Ibgp && best.peer.kind == SessionKind::Ibgp && best.leaked.is_none();
@@ -285,10 +310,10 @@ pub fn export(
             )),
         };
         let matches_as_path = || {
-            neighbor
-                .export_policy
-                .as_deref()
-                .is_some_and(|n| super::policy::matches_as_path(&sender.policy, n))
+            neighbor.export_policy.as_deref().is_some_and(|n| {
+                super::policy::matches_as_path(&sender.policy, n)
+                    || prepends_last_as(&sender.policy, n)
+            })
         };
         match profile.remove_private.before_policy {
             Some(true)
@@ -336,6 +361,7 @@ pub fn export(
         SessionKind::ConfedEbgp => {
             q.as_path = q.as_path.prepend_confed(sender.asn);
             let self_hop = (local && key.family != Family::EvpnIpPrefix)
+                || best.leaked.is_some()
                 || q.next_hop.is_none()
                 || neighbor.next_hop_self != NextHopSelf::Off;
             if self_hop && !effects.next_hop_set {
@@ -364,6 +390,16 @@ pub fn export(
         let send = match profile.gshut_send {
             GshutSend::WithSendCommunity => neighbor.send_community,
             GshutSend::NotEbgp => out != SessionKind::Ebgp,
+            GshutSend::NotKnown if neighbor.send_community => true,
+            GshutSend::NotKnown => {
+                return Offer::Unknown(Unknown::new(
+                    Reason::VendorRuleNotKnown,
+                    format!(
+                        "graceful shutdown community to neighbor {} at {} with no send-community",
+                        neighbor.address, sender.device
+                    ),
+                ));
+            }
         };
         if send {
             q.communities.insert(Community::GRACEFUL_SHUTDOWN);
@@ -384,6 +420,56 @@ pub fn export(
     Offer::Path(q)
 }
 
+/// True if the policy `name` of `set`, or a policy that it applies, has a
+/// `set as-path prepend last-as` action.
+fn prepends_last_as(set: &PolicySet, name: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut names = vec![name];
+    while let Some(n) = names.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(policy) = set.policies.get(n) else {
+            continue;
+        };
+        match &policy.body {
+            PolicyBody::RouteMap(clauses) => {
+                if clauses
+                    .iter()
+                    .flat_map(|c| &c.sets)
+                    .any(|a| matches!(a, SetAction::AsPathPrependLastAs(_)))
+                {
+                    return true;
+                }
+            }
+            PolicyBody::Rpl(stmts) => {
+                let mut stack: Vec<&Statement> = stmts.iter().collect();
+                while let Some(st) = stack.pop() {
+                    match st {
+                        Statement::If {
+                            branches,
+                            otherwise,
+                        } => {
+                            for (_, body) in branches {
+                                stack.extend(body);
+                            }
+                            stack.extend(otherwise);
+                        }
+                        Statement::Set(SetAction::AsPathPrependLastAs(_)) => return true,
+                        Statement::Apply(callee) => names.push(callee),
+                        Statement::Set(_)
+                        | Statement::Pass
+                        | Statement::Drop
+                        | Statement::Done
+                        | Statement::Unhandled(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The AS path `path` after the plain `remove-private-as` of the rule
 /// `rule` toward the peer AS `peer`, on the AS numbers outside the
 /// confederation segments. An empty segment is removed. Err with the reason
@@ -397,7 +483,8 @@ fn has_private(path: &AsPath) -> bool {
 }
 
 /// `path` with each private AS outside the confederation segments
-/// replaced with `with`, or removed with `None`.
+/// replaced with `with`, or removed with `None`. An AS_SET holds each AS
+/// once (RFC 4271 4.3).
 fn replace_private(path: &AsPath, with: Option<Asn>) -> AsPath {
     let mut out = path.clone();
     for s in &mut out.segments {
@@ -407,6 +494,10 @@ fn replace_private(path: &AsPath, with: Option<Asn>) -> AsPath {
                 .iter()
                 .filter_map(|&a| if a.is_private() { with } else { Some(a) })
                 .collect();
+        }
+        if s.kind == SegmentKind::Set {
+            let mut seen = BTreeSet::new();
+            s.asns.retain(|a| seen.insert(*a));
         }
     }
     out.segments.retain(|s| !s.asns.is_empty());

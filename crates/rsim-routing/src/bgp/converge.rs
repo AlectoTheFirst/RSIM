@@ -296,7 +296,7 @@ pub struct BgpResult {
 
 /// The routes of one prefix group: rows that the groups of a prefix
 /// equivalence class share, with the keys of the group.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct Table {
     /// The routes in the order of [`RouteAt`], with the key indices of the
     /// group that computes them.
@@ -342,8 +342,10 @@ impl Table {
     }
 }
 
-/// The state of each route of a [`BgpResult`] by process and key.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The state of each route of a [`BgpResult`] by process and key. 2
+/// `Routes` are equal when they hold the same processes, the same keys and
+/// the same state of each route, with the rows of a class shared or not.
+#[derive(Clone, Debug, Default)]
 pub struct Routes {
     /// The device and the VRF of each process, in this order.
     processes: Vec<(String, String)>,
@@ -354,6 +356,14 @@ pub struct Routes {
     /// The table of each group, by the index of the group.
     tables: Vec<Table>,
 }
+
+impl PartialEq for Routes {
+    fn eq(&self, other: &Routes) -> bool {
+        self.processes == other.processes && self.keys == other.keys && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Routes {}
 
 impl Routes {
     /// The device and the VRF of each process, in their order.
@@ -3180,8 +3190,9 @@ fn key_map(net: &Net<'_>, from: &BTreeSet<RouteKey>, to: Prefix) -> Vec<(u32, u3
 /// EVPN route-target metadata, participating processes, links, leaks,
 /// originations, seeds, redistributed routes and aggregate dependencies in
 /// `net` as in `base_net`, and the collected selection decides nothing in
-/// `base`, the result of the group in `base_net`. The collected selections
-/// of `net` and `base_net` are not compared.
+/// `base`, the result of the group in `base_net`. A collected selection of a
+/// variable in `net` that differs from the one in `base_net` needs a `base`
+/// that the uniqueness check decides in each component with no note.
 fn same_group_inputs(
     net: &Net<'_>,
     keys: &BTreeSet<RouteKey>,
@@ -3303,7 +3314,18 @@ fn same_group_inputs(
             .collect()
     }
 
+    let unique = matches!(base.convergence, Convergence::Converged { note: None })
+        && base
+            .parts
+            .iter()
+            .all(|p| p.method == Method::UniquenessCheck && p.observed.is_empty());
     for v in 0..g.vars.len() {
+        if !unique
+            && let Some(o) = net.observed.get(&g.vars[v])
+            && base_net.observed.get(&bg.vars[v]) != Some(o)
+        {
+            return false;
+        }
         if var_id(net, &g, v) != var_id(base_net, &bg, v)
             || dom[v] != base_dom[v]
             || inlinks(net, &g, v) != inlinks(base_net, &bg, v)

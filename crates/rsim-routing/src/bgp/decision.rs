@@ -15,6 +15,10 @@
 //! through the IGP cost give a tie, unless compare-routerid is set. A
 //! comparison that reaches the router-ID step with a router ID that is not
 //! known gives `Unknown`.
+//!
+//! Under `GshutReceive::LowestPreference`, a path with the
+//! GRACEFUL_SHUTDOWN community that ranks above a path with none by the
+//! weight, or by the local preference at the same weight, gives `Unknown`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,6 +359,28 @@ pub fn med_group(profile: &BgpProfile, med_confed: bool, p: &BgpPath) -> Neighbo
     }
 }
 
+/// `Unknown` when the step `GracefulShutdown` compares and a path with the
+/// GRACEFUL_SHUTDOWN community ranks above a path with none by the weight,
+/// or by the local preference at the same weight. The place of the step
+/// against these 2 steps is not known.
+fn gshut_order(cmp: &Comparator<'_>, c: &[BgpPath]) -> Option<Unknown> {
+    if !cmp.gshut_lowest {
+        return None;
+    }
+    let gshut = |p: &BgpPath| p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN);
+    let rank = |p: &BgpPath| (p.weight, p.local_pref.unwrap_or(cmp.default_lp));
+    let above = c
+        .iter()
+        .filter(|&g| gshut(g))
+        .any(|g| c.iter().filter(|&n| !gshut(n)).any(|n| rank(g) > rank(n)));
+    above.then(|| {
+        Unknown::new(
+            Reason::VendorRuleNotKnown,
+            "order of the graceful shutdown step, the weight and the local preference",
+        )
+    })
+}
+
 fn comparator<'a>(profile: &'a BgpProfile, options: &BgpOptions) -> Comparator<'a> {
     Comparator {
         profile,
@@ -628,6 +654,9 @@ pub fn decide(
         }
     }
     let cmp = comparator(profile, options);
+    if let Some(u) = gshut_order(&cmp, candidates) {
+        return Decision::Unknown(u);
+    }
     let top = cmp.pre_med_maxima(candidates);
     let win = if top.len() == 1 {
         Some((top, None))

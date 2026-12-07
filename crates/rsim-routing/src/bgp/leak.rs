@@ -11,10 +11,11 @@
 //!   whose route distinguisher equals the VRF's own route distinguisher and a
 //!   path whose next hop is the tunnel end of the VRF, as a local path of
 //!   another VRF or a path from the other switch of a vPC pair with a shared
-//!   tunnel end, are not imported (RFC 4271 section 5.1.3). The imported path
-//!   clears the weight and the ORIGINATOR_ID, keeps the CLUSTER_LIST and the
-//!   address of the peer, rewrites `peer.kind` when local, and resolves its
-//!   next hop in the default VRF.
+//!   tunnel end, are not imported (RFC 4271 section 5.1.3). The import of a
+//!   path with a next hop into a VRF with no tunnel end is unknown. The
+//!   imported path clears the weight and the ORIGINATOR_ID, keeps the
+//!   CLUSTER_LIST and the address of the peer, rewrites `peer.kind` when
+//!   local, and resolves its next hop in the default VRF.
 //! - A VRF imports the unicast selection of another VRF of the device when
 //!   an export route target of that VRF is an import route target of the
 //!   importing VRF. The leaked path has the weight 0 and the export route
@@ -87,6 +88,12 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguish
         .any(|t| vrf.targets.evpn_import.contains(&t))
     {
         return Offer::None;
+    }
+    if best.next_hop.is_some() && vrf.targets.evpn_next_hop.is_none() {
+        return Offer::Unknown(Unknown::new(
+            Reason::TunnelEndNotKnown,
+            format!("vrf {} at {}", vrf.vrf, vrf.device),
+        ));
     }
     let mut p = best.clone();
     p.weight = 0;
