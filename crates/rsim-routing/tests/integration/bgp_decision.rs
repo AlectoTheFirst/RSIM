@@ -777,6 +777,27 @@ fn oldest_path_tie_with_non_transitive_med_gives_true_arrival_winners() {
 }
 
 #[test]
+fn the_order_winners_of_a_graceful_shutdown_path_above_another_path_by_weight_are_unknown_on_nxos()
+{
+    use rsim_routing::bgp::order_winners;
+    let mut g = ebgp("192.0.2.1", &[64500]);
+    g.communities
+        .insert(rsim_routing::bgp::Community::GRACEFUL_SHUTDOWN);
+    g.weight = 100;
+    let n = ebgp("192.0.2.2", &[64501]);
+    let profile = BgpProfile::of(Platform::Nxos);
+    let options = BgpOptions {
+        always_compare_med: false,
+        deterministic_med: Some(false),
+        ..BgpOptions::default()
+    };
+    match order_winners(&[g, n], &options, Some(&profile)) {
+        Err(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn the_order_winners_of_more_candidates_than_the_limit_are_unknown() {
     use rsim_routing::bgp::{ORDER_WINNERS_LIMIT, Reason, order_winners};
     let profile = BgpProfile::of(Platform::Iosxe);

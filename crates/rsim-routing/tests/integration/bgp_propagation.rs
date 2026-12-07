@@ -38,9 +38,20 @@ fn pair(r2_as: u32) -> Lab {
 }
 
 fn transfer(lab: &Lab, path: &rsim_routing::bgp::BgpPath) -> (Offer, Offer) {
+    transfer_between(lab, path, "10.0.0.2", "10.0.0.1")
+}
+
+/// The run of the session of r1 with the neighbour `r2_address` and r2 with
+/// the neighbour `r1_address` on `path`.
+fn transfer_between(
+    lab: &Lab,
+    path: &rsim_routing::bgp::BgpPath,
+    r2_address: &str,
+    r1_address: &str,
+) -> (Offer, Offer) {
     let s = Session {
-        a: end("r1", "10.0.0.2"),
-        b: end("r2", "10.0.0.1"),
+        a: end("r1", r2_address),
+        b: end("r2", r1_address),
     };
     SessionStage {
         sender: lab.get("r1"),
@@ -377,9 +388,9 @@ fn a_leaked_path_to_an_ibgp_peer_is_not_known_on_cisco_and_gets_the_local_addres
 /// and the plain `remove-private-as`.
 fn private_lab(platform: Platform, prepend: &[u32]) -> Lab {
     let mut lab = Lab::default();
-    lab.router("r1", platform, 65001, "10.255.0.1");
-    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
-    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    lab.router("r1", platform, 65001, "192.0.2.1");
+    lab.router("r2", Platform::Iosxe, 65002, "192.0.2.2");
+    lab.peer("r1", "198.51.100.1", "r2", "198.51.100.2");
     let mut c = Clause::new(10, true);
     if !prepend.is_empty() {
         c.sets.push(SetAction::AsPathPrepend(
@@ -394,7 +405,7 @@ fn private_lab(platform: Platform, prepend: &[u32]) -> Lab {
             spans: Vec::new(),
         },
     );
-    let n = lab.neighbor_mut("r1", "10.0.0.2");
+    let n = lab.neighbor_mut("r1", "198.51.100.2");
     n.export_policy = Some("OUT".into());
     n.remove_private_as = RemovePrivateAs::Plain;
     lab
@@ -404,7 +415,14 @@ fn private_lab(platform: Platform, prepend: &[u32]) -> Lab {
 fn the_order_of_remove_private_as_and_the_export_policy_is_not_known_on_iosxr_and_iosxe() {
     for platform in [Platform::Iosxr, Platform::Iosxe] {
         let lab = private_lab(platform, &[65020]);
-        match transfer(&lab, &ibgp("192.0.2.9", &[65010])).0 {
+        match transfer_between(
+            &lab,
+            &ibgp("192.0.2.9", &[65010]),
+            "198.51.100.2",
+            "198.51.100.1",
+        )
+        .0
+        {
             Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
             o => panic!("{platform:?}: {o:?}"),
         }
@@ -416,7 +434,14 @@ fn remove_private_as_on_a_path_with_public_and_private_as_numbers_is_not_known_o
 {
     for platform in [Platform::Iosxr, Platform::Iosxe] {
         let lab = private_lab(platform, &[]);
-        match transfer(&lab, &ibgp("192.0.2.9", &[65010, 64500])).0 {
+        match transfer_between(
+            &lab,
+            &ibgp("192.0.2.9", &[65010, 64500]),
+            "198.51.100.2",
+            "198.51.100.1",
+        )
+        .0
+        {
             Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
             o => panic!("{platform:?}: {o:?}"),
         }
@@ -439,10 +464,10 @@ fn an_iosxe_sender_in_graceful_shutdown_with_no_send_community_is_not_known() {
 fn replace_as_of_nxos_puts_the_local_as_once_into_an_as_set() {
     use rsim_routing::bgp::{AsSegment, SegmentKind};
     let mut lab = Lab::default();
-    lab.router("r1", Platform::Nxos, 64496, "10.255.0.1");
-    lab.router("r2", Platform::Iosxe, 64511, "10.255.0.2");
-    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
-    lab.neighbor_mut("r1", "10.0.0.2").remove_private_as = RemovePrivateAs::ReplaceAs;
+    lab.router("r1", Platform::Nxos, 64496, "192.0.2.1");
+    lab.router("r2", Platform::Iosxe, 64511, "192.0.2.2");
+    lab.peer("r1", "198.51.100.1", "r2", "198.51.100.2");
+    lab.neighbor_mut("r1", "198.51.100.2").remove_private_as = RemovePrivateAs::ReplaceAs;
     let mut p = ibgp("192.0.2.9", &[64500]);
     p.as_path = AsPath {
         segments: vec![
@@ -456,7 +481,7 @@ fn replace_as_of_nxos_puts_the_local_as_once_into_an_as_set() {
             },
         ],
     };
-    let out = transfer(&lab, &p).0;
+    let out = transfer_between(&lab, &p, "198.51.100.2", "198.51.100.1").0;
     let set = sent(&out)
         .as_path
         .segments
