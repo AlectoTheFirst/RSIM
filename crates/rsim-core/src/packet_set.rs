@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::addr::addr_bit;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -173,6 +172,26 @@ pub struct MacPartition<'t, V> {
     pub unmatched: PacketSet,
     /// Packets where the destination MAC is unknown.
     pub uncertain: PacketSet,
+}
+
+/// The result of a partition by the group of an exact value.
+#[derive(Debug)]
+pub struct ValuePartition {
+    /// The groups with packets, in key order.
+    pub groups: Vec<ValueGroup>,
+    /// Packets with a known value that the list does not hold.
+    pub unmatched: PacketSet,
+    /// Packets where the value is unknown.
+    pub uncertain: PacketSet,
+}
+
+/// The packets of one group of a [`ValuePartition`].
+#[derive(Clone, Debug)]
+pub struct ValueGroup {
+    pub key: u32,
+    /// The indexes of the values of the group that the packets have, sorted.
+    pub values: Vec<usize>,
+    pub packets: PacketSet,
 }
 
 /// A rewrite of the current header. `None` leaves a field as it is.
@@ -737,115 +756,145 @@ impl PacketSet {
         }
     }
 
+    /// The packets with an unknown value of the field of the unknown bit
+    /// `u`, and the other packets.
+    fn by_unknown(&self, u: u32) -> (PacketSet, PacketSet) {
+        let split = self.run(&[], |ops| {
+            let uv = ops.builder().var(u, Bank::Current)?;
+            Ok((ops.dd.and(self.edge, uv)?, ops.dd.diff(self.edge, uv)?))
+        });
+        let (unc, known) = split.unwrap_or((Edge::FALSE, Edge::FALSE));
+        (self.with(unc), self.with(known))
+    }
+
     /// Partitions the set by destination MAC address against `table`.
     pub fn partition_by_dst_mac<'t, V>(&self, table: &'t BTreeMap<Mac, V>) -> MacPartition<'t, V> {
-        if self.is_empty() {
-            return MacPartition {
-                matched: Vec::new(),
-                unmatched: self.empty(),
-                uncertain: self.empty(),
-            };
-        }
-        if let Some(mac) = self.single_dst_mac() {
-            return match table.get(&mac) {
-                Some(v) => MacPartition {
-                    matched: vec![(mac, v, self.clone())],
-                    unmatched: self.empty(),
-                    uncertain: self.empty(),
-                },
-                None => MacPartition {
-                    matched: Vec::new(),
-                    unmatched: self.clone(),
-                    uncertain: self.empty(),
-                },
-            };
-        }
-        let entries: Vec<(u64, Mac, &'t V)> = table
-            .iter()
-            .map(|(&m, v)| {
-                let raw =
-                    u64::from_be_bytes([0, 0, m.0[0], m.0[1], m.0[2], m.0[3], m.0[4], m.0[5]]);
-                (raw, m, v)
-            })
-            .collect();
-        let res = self.run(&[], |ops| {
-            let uv = ops.builder().var(bits::U_DST_MAC, Bank::Current)?;
-            let unc = ops.dd.and(self.edge, uv)?;
-            let known = ops.dd.diff(self.edge, uv)?;
-            if known == Edge::FALSE || entries.is_empty() {
-                return Ok((Vec::new(), known, unc));
-            }
-            let mut matched: Vec<(Mac, &'t V, Edge)> = Vec::new();
-            let mut unmatched = Edge::FALSE;
-            let mut lits = Vec::with_capacity(48);
-            // (edge, start_idx, end_idx, bit_depth)
-            let mut stack: Vec<(Edge, usize, usize, u8)> = vec![(known, 0, entries.len(), 0)];
-            while let Some((edge, start, end, depth)) = stack.pop() {
-                if edge == Edge::FALSE {
-                    continue;
-                }
-                if start >= end {
-                    unmatched = ops.dd.or(unmatched, edge)?;
-                    continue;
-                }
-                let first_raw = entries[start].0;
-                let last_raw = entries[end - 1].0;
-                let common_end: u8 = if first_raw == last_raw {
-                    48
-                } else {
-                    let xor = (first_raw ^ last_raw) << (16 + depth);
-                    (depth + xor.leading_zeros() as u8).min(48)
-                };
-                let keep = if common_end > depth {
-                    lits.clear();
-                    for i in depth..common_end {
-                        let bit = (first_raw >> (47 - i)) & 1 != 0;
-                        lits.push((level(bits::DST_MAC.bit(u32::from(i)), Bank::Current), bit));
-                    }
-                    let cube = ops.dd.literals(&lits)?;
-                    let k = ops.dd.and(edge, cube)?;
-                    let other = ops.dd.diff(edge, cube)?;
-                    if other != Edge::FALSE {
-                        unmatched = ops.dd.or(unmatched, other)?;
-                    }
-                    k
-                } else {
-                    edge
-                };
-                if keep == Edge::FALSE {
-                    continue;
-                }
-                if common_end == 48 {
-                    matched.push((entries[start].1, entries[start].2, keep));
-                    continue;
-                }
-                let split_bit = 47 - common_end;
-                let mid = start
-                    + entries[start..end]
-                        .partition_point(|(raw, _, _)| (raw >> split_bit) & 1 == 0);
-                let v = ops.dd.var(level(
-                    bits::DST_MAC.bit(u32::from(common_end)),
-                    Bank::Current,
-                ))?;
-                let hi = ops.dd.and(keep, v)?;
-                let lo = ops.dd.diff(keep, v)?;
-                if hi != Edge::FALSE {
-                    stack.push((hi, mid, end, common_end + 1));
-                }
-                if lo != Edge::FALSE {
-                    stack.push((lo, start, mid, common_end + 1));
-                }
-            }
-            Ok((matched, unmatched, unc))
-        });
-        let (matched, unmatched, unc) = res.unwrap_or((Vec::new(), Edge::FALSE, Edge::FALSE));
+        let entries: Vec<(&'t Mac, &'t V)> = table.iter().collect();
+        let macs: Vec<Mac> = entries.iter().map(|(m, _)| **m).collect();
+        let key = |i: usize| u32::try_from(i).expect("fewer MACs than u32::MAX");
+        let part = self.partition_by_dst_mac_groups(&macs, &key);
         MacPartition {
-            matched: matched
+            matched: part
+                .groups
                 .into_iter()
-                .map(|(m, v, e)| (m, v, self.with(e)))
+                .map(|g| {
+                    let (m, v) = entries[g.key as usize];
+                    (*m, v, g.packets)
+                })
+                .collect(),
+            unmatched: part.unmatched,
+            uncertain: part.uncertain,
+        }
+    }
+
+    /// Partitions the set by the group of its destination MAC address.
+    /// `macs` is sorted with no duplicate, and `key` gives the group of the
+    /// MAC of an index, below `u32::MAX`. The groups are in key order.
+    pub fn partition_by_dst_mac_groups(
+        &self,
+        macs: &[Mac],
+        key: &dyn Fn(usize) -> u32,
+    ) -> ValuePartition {
+        debug_assert!(macs.windows(2).all(|w| w[0] < w[1]));
+        let (uncertain, known) = self.by_unknown(bits::U_DST_MAC);
+        if known.is_empty() || macs.is_empty() {
+            return ValuePartition {
+                groups: Vec::new(),
+                unmatched: known,
+                uncertain,
+            };
+        }
+        // One MAC: one lookup.
+        if let Some(mac) = known.single_dst_mac() {
+            return match macs.binary_search(&mac) {
+                Ok(i) => ValuePartition {
+                    groups: vec![ValueGroup {
+                        key: key(i),
+                        values: vec![i],
+                        packets: known,
+                    }],
+                    unmatched: self.empty(),
+                    uncertain,
+                },
+                Err(_) => ValuePartition {
+                    groups: Vec::new(),
+                    unmatched: known,
+                    uncertain,
+                },
+            };
+        }
+        let values: Vec<u128> = macs.iter().map(|m| bits::mac_bits(*m)).collect();
+        let walked = known.run(&[], |ops| {
+            crate::partition::by_field(ops.dd, known.edge, bits::DST_MAC, &values, key)
+        });
+        known.value_partition(walked, uncertain)
+    }
+
+    /// Partitions the set by the group of the exact address of `field`.
+    /// `addrs` is sorted with no duplicate, and `key` gives the group of the
+    /// address of an index, below `u32::MAX`. The groups are in key order.
+    pub fn partition_by_address(
+        &self,
+        field: AddrField,
+        addrs: &[std::net::IpAddr],
+        key: &dyn Fn(usize) -> u32,
+    ) -> ValuePartition {
+        debug_assert!(addrs.windows(2).all(|w| w[0] < w[1]));
+        let f = match field {
+            AddrField::Src => bits::SRC_IP,
+            AddrField::Dst => bits::DST_IP,
+        };
+        let (uncertain, known) =
+            self.by_unknown(f.unknown.expect("an address field has an unknown bit"));
+        if known.is_empty() || addrs.is_empty() {
+            return ValuePartition {
+                groups: Vec::new(),
+                unmatched: known,
+                uncertain,
+            };
+        }
+        // One address: one lookup.
+        if let Some(a) = known.single_address(field) {
+            return match addrs.binary_search(&a) {
+                Ok(i) => ValuePartition {
+                    groups: vec![ValueGroup {
+                        key: key(i),
+                        values: vec![i],
+                        packets: known,
+                    }],
+                    unmatched: self.empty(),
+                    uncertain,
+                },
+                Err(_) => ValuePartition {
+                    groups: Vec::new(),
+                    unmatched: known,
+                    uncertain,
+                },
+            };
+        }
+        let walked = known.run(&[], |ops| {
+            crate::partition::by_address(ops.dd, known.edge, f, addrs, key)
+        });
+        known.value_partition(walked, uncertain)
+    }
+
+    fn value_partition(
+        &self,
+        walked: Option<crate::partition::ValueGroups>,
+        uncertain: PacketSet,
+    ) -> ValuePartition {
+        let (groups, unmatched) = walked.unwrap_or((BTreeMap::new(), Edge::FALSE));
+        ValuePartition {
+            groups: groups
+                .into_iter()
+                .map(|(key, (values, e))| ValueGroup {
+                    key,
+                    values,
+                    packets: self.with(e),
+                })
                 .collect(),
             unmatched: self.with(unmatched),
-            uncertain: self.with(unc),
+            uncertain,
         }
     }
 
@@ -858,139 +907,22 @@ impl PacketSet {
     where
         T: PrefixTable<V> + ?Sized,
     {
-        let f = match field {
-            AddrField::Src => bits::SRC_IP,
-            AddrField::Dst => bits::DST_IP,
-        };
-        let Some(u) = f.unknown else {
-            unreachable!("an address field has an unknown bit")
-        };
-        let split = self.run(&[], |ops| {
-            let uv = ops.builder().var(u, Bank::Current)?;
-            Ok((ops.dd.and(self.edge, uv)?, ops.dd.diff(self.edge, uv)?))
-        });
-        let (unc, known) = split.unwrap_or((Edge::FALSE, Edge::FALSE));
-        let uncertain = self.with(unc);
-        let known = self.with(known);
-        let mut matched: Vec<(Prefix, &'t V, PacketSet)> = Vec::new();
-        // One address: one lookup in the table.
-        if let Some(w) = known.witness() {
-            let addr = match field {
-                AddrField::Src => w.current.src_ip,
-                AddrField::Dst => w.current.dst_ip,
-            };
-            if let FieldValue::Known(a) = addr {
-                let lits = prefix_lits(f, Bank::Current, &Prefix::host(a));
-                if known
-                    .run(&[], |ops| ops.dd.all_satisfy_lits(known.edge, &lits))
-                    .unwrap_or(false)
-                {
-                    return match table.longest_match(a) {
-                        Some((p, v)) => PrefixPartition {
-                            matched: vec![(p, v, known.clone())],
-                            unmatched: self.empty(),
-                            uncertain,
-                        },
-                        None => PrefixPartition {
-                            matched: Vec::new(),
-                            unmatched: known,
-                            uncertain,
-                        },
-                    };
-                }
-            }
-        }
-        // A walk along the trie of the table inside one arena lock. Compressed
-        // edges are intersected as one `literals` cube.
-        let walked = known.run(&[], |ops| {
-            let mut parts: BTreeMap<usize, Edge> = BTreeMap::new();
-            let mut unmatched = Edge::FALSE;
-            let mut lits = Vec::with_capacity(128);
-            for v6 in [false, true] {
-                let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
-                let fam = ops.dd.and(known.edge, af)?;
-                if fam == Edge::FALSE {
-                    continue;
-                }
-                let Some(root) = table.walk_root(v6) else {
-                    unmatched = ops.dd.or(unmatched, fam)?;
-                    continue;
-                };
-                let width: u8 = if v6 { 128 } else { 32 };
-                let bit_lvl = |i: u8| level(f.bit(u32::from(i)), Bank::Current);
-                // (trie node, edge, best entry above)
-                let mut stack = vec![(root, fam, None::<usize>)];
-                while let Some((n, edge, best)) = stack.pop() {
-                    let node = table.walk_node(n);
-                    let best = node.entry.map(|e| e.0).or(best);
-                    let mut give = |ops: &mut crate::set::Ops<'_>,
-                                    e_add: Edge,
-                                    b: Option<usize>|
-                     -> Result<(), DdError> {
-                        if e_add == Edge::FALSE {
-                            return Ok(());
-                        }
-                        match b {
-                            Some(idx) => {
-                                let merged = match parts.remove(&idx) {
-                                    Some(prev) => ops.dd.or(prev, e_add)?,
-                                    None => e_add,
-                                };
-                                parts.insert(idx, merged);
-                            }
-                            None => unmatched = ops.dd.or(unmatched, e_add)?,
-                        }
-                        Ok(())
-                    };
-                    if node.depth == width || node.children == [None, None] {
-                        give(ops, edge, best)?;
-                        continue;
-                    }
-                    let v = ops.dd.var(bit_lvl(node.depth))?;
-                    let one = ops.dd.and(edge, v)?;
-                    let zero = ops.dd.diff(edge, v)?;
-                    for (b, part) in [(1usize, one), (0usize, zero)] {
-                        if part == Edge::FALSE {
-                            continue;
-                        }
-                        let Some(c) = node.children[b] else {
-                            give(ops, part, best)?;
-                            continue;
-                        };
-                        let child = table.walk_node(c);
-                        let keep = if child.depth > node.depth + 1 {
-                            lits.clear();
-                            for i in node.depth + 1..child.depth {
-                                lits.push((bit_lvl(i), addr_bit(child.key, i)));
-                            }
-                            let cube = ops.dd.literals(&lits)?;
-                            let k = ops.dd.and(part, cube)?;
-                            let other = ops.dd.diff(part, cube)?;
-                            if other != Edge::FALSE {
-                                give(ops, other, best)?;
-                            }
-                            k
-                        } else {
-                            part
-                        };
-                        if keep != Edge::FALSE {
-                            stack.push((c, keep, best));
-                        }
-                    }
-                }
-            }
-            Ok((parts, unmatched))
-        });
-        let (parts, unmatched_e) = walked.unwrap_or((BTreeMap::new(), Edge::FALSE));
-        for (i, edge) in parts {
-            let (p, v) = table.entry(i);
-            matched.push((p, v, self.with(edge)));
-        }
+        let key = |i: usize, _: &V| i;
+        let none = |_: u32| None;
+        let part = self.partition_by_group(field, table, &key, &none);
+        let mut matched: Vec<(Prefix, &'t V, PacketSet)> = part
+            .groups
+            .into_iter()
+            .map(|g| {
+                let (p, v) = table.entry(g.key);
+                (p, v, g.packets)
+            })
+            .collect();
         matched.sort_by_key(|(p, _, _)| *p);
         PrefixPartition {
             matched,
-            unmatched: self.with(unmatched_e),
-            uncertain,
+            unmatched: part.unmatched,
+            uncertain: part.uncertain,
         }
     }
 
@@ -999,8 +931,10 @@ impl PacketSet {
     /// its value. `uniform` gives the group of a trie node if each entry of
     /// its subtree has that group; the walk then gives the packets of the
     /// subtree to the group without a descent, if no packet of the subtree
-    /// can fall back to another group.
-    /// A set with one address keeps the exact entry.
+    /// can fall back to another group. A set with one address keeps the
+    /// exact entry. The walk follows the projection of the set to the
+    /// address, and the set is intersected once with the addresses of each
+    /// group.
     pub fn partition_by_group<V, T, K>(
         &self,
         field: AddrField,
@@ -1016,175 +950,53 @@ impl PacketSet {
             AddrField::Src => bits::SRC_IP,
             AddrField::Dst => bits::DST_IP,
         };
-        let Some(u) = f.unknown else {
-            unreachable!("an address field has an unknown bit")
-        };
-        let split = self.run(&[], |ops| {
-            let uv = ops.builder().var(u, Bank::Current)?;
-            Ok((ops.dd.and(self.edge, uv)?, ops.dd.diff(self.edge, uv)?))
-        });
-        let (unc, known) = split.unwrap_or((Edge::FALSE, Edge::FALSE));
-        let uncertain = self.with(unc);
-        let known = self.with(known);
-        // One address: one lookup in the table.
-        if let Some(w) = known.witness() {
-            let addr = match field {
-                AddrField::Src => w.current.src_ip,
-                AddrField::Dst => w.current.dst_ip,
+        let (uncertain, known) =
+            self.by_unknown(f.unknown.expect("an address field has an unknown bit"));
+        if known.is_empty() {
+            return GroupPartition {
+                groups: Vec::new(),
+                unmatched: known,
+                uncertain,
             };
-            if let FieldValue::Known(a) = addr {
-                let lits = prefix_lits(f, Bank::Current, &Prefix::host(a));
-                if known
-                    .run(&[], |ops| ops.dd.all_satisfy_lits(known.edge, &lits))
-                    .unwrap_or(false)
-                {
-                    let found = table
-                        .longest_match_index(a)
-                        .map(|(_, i)| (key(i, table.entry(i).1), i));
-                    return match found {
-                        Some((k, i)) => GroupPartition {
-                            groups: vec![GroupPart {
-                                key: k,
-                                entries: vec![i],
-                                subtrees: Vec::new(),
-                                packets: known,
-                            }],
-                            unmatched: self.empty(),
-                            uncertain,
-                        },
-                        None => GroupPartition {
-                            groups: Vec::new(),
-                            unmatched: known,
-                            uncertain,
-                        },
-                    };
-                }
-            }
         }
-        type Best<K> = Option<(usize, K)>;
-        struct RawGroup<K> {
-            key: K,
-            entries: Vec<usize>,
-            subtrees: Vec<u32>,
-            edge: Edge,
+        // One address: one lookup in the table.
+        if let Some(a) = known.single_address(field) {
+            let found = table
+                .longest_match_index(a)
+                .map(|(_, i)| (key(i, table.entry(i).1), i));
+            return match found {
+                Some((k, i)) => GroupPartition {
+                    groups: vec![GroupPart {
+                        key: k,
+                        entries: vec![i],
+                        subtrees: Vec::new(),
+                        packets: known,
+                    }],
+                    unmatched: self.empty(),
+                    uncertain,
+                },
+                None => GroupPartition {
+                    groups: Vec::new(),
+                    unmatched: known,
+                    uncertain,
+                },
+            };
         }
         let walked = known.run(&[], |ops| {
-            let mut groups: BTreeMap<K, RawGroup<K>> = BTreeMap::new();
-            let mut unmatched = Edge::FALSE;
-            let mut lits = Vec::with_capacity(128);
-            for v6 in [false, true] {
-                let af = ops.dd.literals(&[(level(bits::AF, Bank::Current), v6)])?;
-                let fam = ops.dd.and(known.edge, af)?;
-                if fam == Edge::FALSE {
-                    continue;
-                }
-                let Some(root) = table.walk_root(v6) else {
-                    unmatched = ops.dd.or(unmatched, fam)?;
-                    continue;
-                };
-                let width: u8 = if v6 { 128 } else { 32 };
-                let bit_lvl = |i: u8| level(f.bit(u32::from(i)), Bank::Current);
-                let mut stack: Vec<(u32, Edge, Best<K>)> = vec![(root, fam, None)];
-                while let Some((n, edge, best)) = stack.pop() {
-                    let node = table.walk_node(n);
-                    let best = match node.entry {
-                        Some((i, _, v)) => Some((i, key(i, v))),
-                        None => best,
-                    };
-                    let mut give = |ops: &mut crate::set::Ops<'_>,
-                                    e_add: Edge,
-                                    b: &Best<K>,
-                                    subtree: Option<u32>|
-                     -> Result<(), DdError> {
-                        match b {
-                            Some((e_idx, k)) => {
-                                let g = groups.entry(k.clone()).or_insert_with(|| RawGroup {
-                                    key: k.clone(),
-                                    entries: Vec::new(),
-                                    subtrees: Vec::new(),
-                                    edge: Edge::FALSE,
-                                });
-                                if e_add != Edge::FALSE {
-                                    g.edge = ops.dd.or(g.edge, e_add)?;
-                                }
-                                match subtree {
-                                    Some(sn) => g.subtrees.push(sn),
-                                    None => g.entries.push(*e_idx),
-                                }
-                            }
-                            None => {
-                                if e_add != Edge::FALSE {
-                                    unmatched = ops.dd.or(unmatched, e_add)?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    };
-                    if node.depth == width || node.children == [None, None] {
-                        give(ops, edge, &best, None)?;
-                        continue;
-                    }
-                    if let Some(k) = uniform(n)
-                        && (node.entry.is_some() || best.as_ref().is_some_and(|b| b.1 == k))
-                    {
-                        let e = best.as_ref().map_or(0, |b| b.0);
-                        give(ops, edge, &Some((e, k)), Some(n))?;
-                        continue;
-                    }
-                    let v = ops.dd.var(bit_lvl(node.depth))?;
-                    let one = ops.dd.and(edge, v)?;
-                    let zero = ops.dd.diff(edge, v)?;
-                    for (b, part) in [(1usize, one), (0usize, zero)] {
-                        if part == Edge::FALSE {
-                            continue;
-                        }
-                        let Some(c) = node.children[b] else {
-                            give(ops, part, &best, None)?;
-                            continue;
-                        };
-                        let child = table.walk_node(c);
-                        let keep = if child.depth > node.depth + 1 {
-                            lits.clear();
-                            for i in node.depth + 1..child.depth {
-                                lits.push((bit_lvl(i), addr_bit(child.key, i)));
-                            }
-                            let cube = ops.dd.literals(&lits)?;
-                            let k = ops.dd.and(part, cube)?;
-                            let other = ops.dd.diff(part, cube)?;
-                            if other != Edge::FALSE {
-                                give(ops, other, &best, None)?;
-                            }
-                            k
-                        } else {
-                            part
-                        };
-                        if keep != Edge::FALSE {
-                            stack.push((c, keep, best.clone()));
-                        }
-                    }
-                }
-            }
-            Ok((groups, unmatched))
+            crate::partition::by_prefix(ops.dd, known.edge, f, table, key, uniform)
         });
-        let (raw_groups, unmatched_e) = walked.unwrap_or((BTreeMap::new(), Edge::FALSE));
-        let groups = raw_groups
-            .into_values()
-            .map(|mut g| {
-                g.entries.sort_unstable();
-                g.entries.dedup();
-                g.subtrees.sort_unstable();
-                g.subtrees.dedup();
-                GroupPart {
+        let (groups, unmatched) = walked.unwrap_or((Vec::new(), Edge::FALSE));
+        GroupPartition {
+            groups: groups
+                .into_iter()
+                .map(|g| GroupPart {
                     key: g.key,
                     entries: g.entries,
                     subtrees: g.subtrees,
                     packets: self.with(g.edge),
-                }
-            })
-            .collect();
-        GroupPartition {
-            groups,
-            unmatched: self.with(unmatched_e),
+                })
+                .collect(),
+            unmatched: self.with(unmatched),
             uncertain,
         }
     }
@@ -2245,7 +2057,7 @@ mod tests {
         let uniform = |n: u32| {
             let node = t.walk_node(n);
             if node.depth >= 9 {
-                if !addr_bit(node.key, 8) {
+                if !crate::addr::addr_bit(node.key, 8) {
                     Some(1u32)
                 } else {
                     Some(2u32)

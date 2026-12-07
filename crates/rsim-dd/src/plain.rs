@@ -165,6 +165,14 @@ impl Shadow {
                 dd.shadow_mut().init();
                 dd.shadow_mut().mk(*l, FALSE, TRUE)
             }
+            ShadowOp::Node(l, lo, hi) => {
+                let (lo, hi) = (t(dd, *lo), t(dd, *hi));
+                let s = dd.shadow_mut();
+                let v = s.mk(*l, FALSE, TRUE);
+                let a = s.bin(v, hi, |x, y| x && y);
+                let b = s.bin(v, lo, |x, y| !x && y);
+                s.bin(a, b, |x, y| x || y)
+            }
             ShadowOp::Cube(ls) => {
                 dd.shadow_mut().init();
                 let mut acc = TRUE;
