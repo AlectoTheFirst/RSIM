@@ -1181,7 +1181,7 @@ pub fn lower(
             l.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
-                tables: mac_tables.clone(),
+                tables: (&mac_tables).into(),
                 egress: egress.clone(),
                 flood: l.id(d, "flood/isolated"),
                 hairpin: hairpin.clone(),
@@ -1205,7 +1205,7 @@ pub fn lower(
         l.out.functions.push(Arc::new(MacLookup {
             stacked: Default::default(),
             meta,
-            tables: mac_tables,
+            tables: mac_tables.into(),
             egress,
             flood: l.id(d, "flood"),
             hairpin,

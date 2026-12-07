@@ -102,7 +102,7 @@ fn wide_flood(ports: u8) -> Twin {
     fns.push(Arc::new(MacLookup {
         stacked: Default::default(),
         meta: sw.meta("mac", 300, 300),
-        tables: BTreeMap::from([(lan.clone(), mac_table)]),
+        tables: BTreeMap::from([(lan.clone(), mac_table)]).into(),
         egress,
         flood: sw.id("flood"),
         hairpin: BTreeSet::new(),

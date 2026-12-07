@@ -782,6 +782,110 @@ pub struct MacEntry {
     pub spans: Vec<SourceSpan>,
 }
 
+/// The MACs of one bridge domain of a [`MacTables`] in MAC order, each with
+/// the index of its port and the index of its spans.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MacDomain {
+    macs: Vec<Mac>,
+    /// The index of the port and of the spans of each MAC.
+    rows: Vec<(u32, u32)>,
+}
+
+/// The MAC tables of a [`MacLookup`]. The ports and the span lists are
+/// interned in sorted order, so 2 tables with the same entries are equal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacTables {
+    domains: BTreeMap<BridgeDomainId, MacDomain>,
+    ports: Vec<PortId>,
+    spans: Vec<Vec<SourceSpan>>,
+}
+
+impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
+    fn from(tables: &BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>) -> Self {
+        let entries = || tables.values().flat_map(BTreeMap::values);
+        let ports: BTreeSet<&PortId> = entries().map(|e| &e.port).collect();
+        let ports: Vec<PortId> = ports.into_iter().cloned().collect();
+        let spans: BTreeSet<&Vec<SourceSpan>> = entries().map(|e| &e.spans).collect();
+        let spans: Vec<Vec<SourceSpan>> = spans.into_iter().cloned().collect();
+        let index = |i: usize| u32::try_from(i).expect("fewer entries than u32::MAX");
+        let domains = tables
+            .iter()
+            .map(|(bd, t)| {
+                let rows = t
+                    .values()
+                    .map(|e| {
+                        let port = ports.binary_search(&e.port).expect("an interned port");
+                        let sp = spans
+                            .binary_search(&e.spans)
+                            .expect("an interned span list");
+                        (index(port), index(sp))
+                    })
+                    .collect();
+                let domain = MacDomain {
+                    macs: t.keys().copied().collect(),
+                    rows,
+                };
+                (bd.clone(), domain)
+            })
+            .collect();
+        MacTables {
+            domains,
+            ports,
+            spans,
+        }
+    }
+}
+
+impl From<BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
+    fn from(tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>) -> Self {
+        MacTables::from(&tables)
+    }
+}
+
+impl MacTables {
+    /// The entry of a MAC in a bridge domain.
+    pub fn get(&self, bd: &BridgeDomainId, mac: &Mac) -> Option<MacEntry> {
+        let d = self.domains.get(bd)?;
+        let i = d.macs.binary_search(mac).ok()?;
+        Some(self.entry(d.rows[i]))
+    }
+
+    /// The entries of a bridge domain, in MAC order.
+    pub fn entries(&self, bd: &BridgeDomainId) -> Vec<(Mac, MacEntry)> {
+        self.domains
+            .get(bd)
+            .into_iter()
+            .flat_map(|d| d.macs.iter().zip(&d.rows))
+            .map(|(m, r)| (*m, self.entry(*r)))
+            .collect()
+    }
+
+    fn entry(&self, (port, spans): (u32, u32)) -> MacEntry {
+        MacEntry {
+            port: self.ports[port as usize].clone(),
+            spans: self.spans[spans as usize].clone(),
+        }
+    }
+
+    /// True if no bridge domain has a MAC.
+    pub fn is_empty(&self) -> bool {
+        self.domains.values().all(|d| d.macs.is_empty())
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        for d in self.domains.values_mut() {
+            d.macs.shrink_to_fit();
+            d.rows.shrink_to_fit();
+        }
+        self.ports.shrink_to_fit();
+        self.spans.shrink_to_fit();
+    }
+}
+
+/// The number of MACs of a branch of a [`MacLookup`] whose spans the branch
+/// holds.
+const MAC_SAMPLE: usize = 8;
+
 /// Looks up the destination MAC in the bridge domain. A broadcast or an
 /// unknown MAC goes to the flood. A frame to its own ingress port is
 /// dropped, except on a hairpin port such as an SSID, where the clients
@@ -789,7 +893,7 @@ pub struct MacEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MacLookup {
     pub meta: Meta,
-    pub tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>,
+    pub tables: MacTables,
     /// The egress function of each port.
     pub egress: BTreeMap<PortId, FunctionId>,
     pub flood: FunctionId,
@@ -812,14 +916,13 @@ impl NetFunction for MacLookup {
         for s in &self.meta.provenance {
             f(s);
         }
-        for s in self
-            .tables
-            .values()
-            .flat_map(|t| t.values())
-            .flat_map(|e| &e.spans)
-        {
+        for s in self.tables.spans.iter().flatten() {
             f(s);
         }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.tables.shrink_to_fit();
     }
 
     fn requires(&self) -> Vec<ContextAttr> {
@@ -850,19 +953,40 @@ impl NetFunction for MacLookup {
                 )];
             };
             let mut out = Vec::new();
-            let (rest, unclear) = if let Some(table) = self.tables.get(bd).filter(|t| !t.is_empty())
-            {
-                let mp = input.partition_by_dst_mac(table);
-                for (mac, e, matched) in mp.matched {
+            let domain = self.tables.domains.get(bd).filter(|d| !d.macs.is_empty());
+            let (rest, unclear) = if let Some(domain) = domain {
+                let inport = ctx.ingress_port.known();
+                let blocked = inport.and_then(|p| self.blocked.get(p));
+                // The group of a MAC: its port, and whether the ingress port
+                // cannot reach it.
+                let key = |i: usize| {
+                    let isolated = blocked.is_some_and(|m| m.contains(&domain.macs[i]));
+                    domain.rows[i].0 * 2 + u32::from(isolated)
+                };
+                let mp = input.partition_by_dst_mac_groups(&domain.macs, &key);
+                for g in mp.groups {
+                    let matched = g.packets;
                     if matched.is_empty() {
                         continue;
                     }
-                    let inport = ctx.ingress_port.known();
-                    let isolated = inport
-                        .and_then(|p| self.blocked.get(p))
-                        .is_some_and(|m| m.contains(&mac));
+                    let port = &self.tables.ports[(g.key / 2) as usize];
+                    let isolated = g.key % 2 == 1;
+                    let named = match g.values.as_slice() {
+                        [i] => format!("{:?}", domain.macs[*i]),
+                        v => format!("{} MACs", v.len()),
+                    };
+                    let mut span_ids: Vec<u32> = Vec::new();
+                    for &i in g.values.iter().take(MAC_SAMPLE) {
+                        if !span_ids.contains(&domain.rows[i].1) {
+                            span_ids.push(domain.rows[i].1);
+                        }
+                    }
+                    let spans: Vec<SourceSpan> = span_ids
+                        .iter()
+                        .flat_map(|&i| self.tables.spans[i as usize].iter().cloned())
+                        .collect();
                     let b = if matches!(ctx.ingress_port, Attr::Unknown)
-                        && (!self.blocked.is_empty() || !self.hairpin.contains(&e.port))
+                        && (!self.blocked.is_empty() || !self.hairpin.contains(port))
                     {
                         self.meta.unknown(
                             matched,
@@ -876,26 +1000,26 @@ impl NetFunction for MacLookup {
                             matched,
                             ReasonCode::Denied,
                             format!(
-                                "{mac:?} isolated from port {}",
+                                "{named} isolated from port {}",
                                 inport.expect("an isolated port is known")
                             ),
                             ctx,
                             state,
                         )
-                    } else if inport == Some(&e.port) && !self.hairpin.contains(&e.port) {
+                    } else if inport == Some(port) && !self.hairpin.contains(port) {
                         self.meta.drop(
                             matched,
                             ReasonCode::Denied,
-                            format!("{mac:?} on ingress port {}", e.port),
+                            format!("{named} on ingress port {port}"),
                             ctx,
                             state,
                         )
-                    } else if let Some(next) = self.egress.get(&e.port) {
+                    } else if let Some(next) = self.egress.get(port) {
                         self.meta.forward(
                             matched,
                             next,
                             ReasonCode::Resolved,
-                            format!("{mac:?} on port {}, bridge domain {bd}", e.port),
+                            format!("{named} on port {port}, bridge domain {bd}"),
                             ctx.clone(),
                             state,
                         )
@@ -903,12 +1027,12 @@ impl NetFunction for MacLookup {
                         self.meta.unknown(
                             matched,
                             ReasonCode::IncompleteTable,
-                            format!("no egress function of port {}", e.port),
+                            format!("no egress function of port {port}"),
                             ctx,
                             state,
                         )
                     };
-                    push_nonempty(&mut out, b.with_spans(e.spans.clone()));
+                    push_nonempty(&mut out, b.with_spans(spans));
                 }
                 (mp.unmatched, mp.uncertain)
             } else {
@@ -1219,8 +1343,19 @@ impl NetFunction for PortEgress {
             let rest = if self.hosts.is_empty() {
                 set
             } else {
-                let mp = set.partition_by_dst_mac(&self.hosts);
-                for (_, e, matched) in mp.matched {
+                let mut ends: Vec<&EndpointId> = self.hosts.values().collect();
+                ends.sort();
+                ends.dedup();
+                let index = |e: &EndpointId| {
+                    let i = ends.binary_search(&e).expect("an endpoint of a host");
+                    u32::try_from(i).expect("fewer endpoints than u32::MAX")
+                };
+                let macs: Vec<Mac> = self.hosts.keys().copied().collect();
+                let keys: Vec<u32> = self.hosts.values().map(index).collect();
+                let mp = set.partition_by_dst_mac_groups(&macs, &|i| keys[i]);
+                for g in mp.groups {
+                    let e = ends[g.key as usize];
+                    let matched = g.packets;
                     push_nonempty(
                         &mut out,
                         self.meta
@@ -1922,6 +2057,119 @@ mod tests {
         );
     }
 
+    fn doc_mac(b: u8) -> Mac {
+        Mac([0x00, 0x00, 0x5e, 0x00, 0x53, b])
+    }
+
+    fn mac_frames(a: &std::sync::Arc<SetArena>, macs: &[u8]) -> PacketSet {
+        PacketSet::from_spec(
+            a,
+            &SetSpec {
+                dst_mac: Some(macs.iter().map(|b| doc_mac(*b)).collect()),
+                ..SetSpec::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_mac_lookup_gives_1_branch_for_each_port_and_each_isolation() {
+        let bd = BridgeDomainId::new("sw1/vlan/20");
+        let entry = |port: &str, line: u32| MacEntry {
+            port: PortId::new(port),
+            spans: vec![SourceSpan::line("sw1/mac", line)],
+        };
+        let table = BTreeMap::from([
+            (doc_mac(0x10), entry("port/2", 1)),
+            (doc_mac(0x11), entry("port/2", 2)),
+            (doc_mac(0x12), entry("port/2", 3)),
+            (doc_mac(0x20), entry("port/3", 4)),
+            (doc_mac(0x21), entry("port/3", 5)),
+        ]);
+        let lookup = MacLookup {
+            meta: test_meta("sw1/mac"),
+            tables: BTreeMap::from([(bd.clone(), table)]).into(),
+            egress: BTreeMap::from([
+                (PortId::new("port/2"), FunctionId::new("sw1/port/2/out")),
+                (PortId::new("port/3"), FunctionId::new("sw1/port/3/out")),
+            ]),
+            flood: FunctionId::new("sw1/flood"),
+            hairpin: BTreeSet::new(),
+            blocked: BTreeMap::from([(PortId::new("port/1"), BTreeSet::from([doc_mac(0x21)]))]),
+            stacked: BTreeSet::new(),
+        };
+        let a = SetArena::standalone();
+        let input = mac_frames(&a, &[0x10, 0x11, 0x12, 0x20, 0x21, 0x30]);
+        let out = lookup.apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(
+            outcomes(&out)[..3],
+            [
+                (
+                    Outcome::Forward(FunctionId::new("sw1/port/2/out")),
+                    "3 MACs on port port/2, bridge domain sw1/vlan/20".to_string()
+                ),
+                (
+                    Outcome::Forward(FunctionId::new("sw1/port/3/out")),
+                    format!(
+                        "{:?} on port port/3, bridge domain sw1/vlan/20",
+                        doc_mac(0x20)
+                    )
+                ),
+                (
+                    Outcome::Drop,
+                    format!("{:?} isolated from port port/1", doc_mac(0x21))
+                ),
+            ]
+        );
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].packets, mac_frames(&a, &[0x10, 0x11, 0x12]));
+        assert_eq!(out[0].spans.len(), 3);
+        assert_eq!(
+            out[3].outcome,
+            Outcome::Forward(FunctionId::new("sw1/flood"))
+        );
+        assert_eq!(out[3].packets, mac_frames(&a, &[0x30]));
+    }
+
+    #[test]
+    fn a_port_egress_gives_1_branch_for_each_endpoint() {
+        let bd = BridgeDomainId::new("sw1/vlan/20");
+        let egress = PortEgress {
+            meta: test_meta("sw1/port/2/out"),
+            port: PortId::new("port/2"),
+            tagged: BTreeMap::new(),
+            native: Some(bd),
+            peers: Vec::new(),
+            hosts: BTreeMap::from([
+                (doc_mac(0x10), EndpointId::new("host-a")),
+                (doc_mac(0x11), EndpointId::new("host-a")),
+                (doc_mac(0x12), EndpointId::new("host-b")),
+            ]),
+            stacked: BTreeSet::new(),
+            mtu: None,
+        };
+        let a = SetArena::standalone();
+        let input = mac_frames(&a, &[0x10, 0x11, 0x12, 0x30]);
+        let out = egress.apply(&input, &in_bd(20), &FlowState::default());
+        let delivered: Vec<(Outcome, PacketSet)> = out
+            .iter()
+            .filter(|b| matches!(b.outcome, Outcome::Deliver(_)))
+            .map(|b| (b.outcome.clone(), b.packets.clone()))
+            .collect();
+        let to = |e: &str| Outcome::Deliver(Destination::Endpoint(EndpointId::new(e)));
+        let alone = |macs: &[u8]| {
+            let out = egress.apply(&mac_frames(&a, macs), &in_bd(20), &FlowState::default());
+            assert_eq!(out.len(), 1);
+            out[0].packets.clone()
+        };
+        assert_eq!(
+            delivered,
+            [
+                (to("host-a"), alone(&[0x10, 0x11])),
+                (to("host-b"), alone(&[0x12])),
+            ]
+        );
+    }
+
     #[test]
     fn a_stacked_bridge_domain_keeps_the_inner_tag_through_the_lookup_and_the_egress() {
         let bd = BridgeDomainId::new("sw1/vlan/20");
@@ -1946,7 +2194,8 @@ mod tests {
                         spans: Vec::new(),
                     },
                 )]),
-            )]),
+            )])
+            .into(),
             egress: BTreeMap::from([(PortId::new("port/2"), FunctionId::new("sw1/port/2/out"))]),
             flood: FunctionId::new("sw1/flood"),
             hairpin: BTreeSet::new(),

@@ -30,7 +30,7 @@ pub use forwarding::{
 pub use host_port::{HostPort, PortState};
 pub use layer2::{
     BROADCAST, Flood, HostMac, HostResolution, Layer3HandOff, LinkEnd, LinkFacts, MacEntry,
-    MacLookup, PortEgress, PortIngress, PortPeer, TagAction, TagRules, Unplaced,
+    MacLookup, MacTables, PortEgress, PortIngress, PortPeer, TagAction, TagRules, Unplaced,
     WirelessAttachment,
 };
 pub use multicast::{McastRoute, MulticastLookup, group_mac};

@@ -522,7 +522,7 @@ proptest! {
         };
         let lookup = MacLookup {
             meta: Meta::new("sw1/mac", "sw1", &p),
-            tables: BTreeMap::new(),
+            tables: BTreeMap::new().into(),
             egress: BTreeMap::new(),
             flood: fid("sw1/flood"),
             hairpin: BTreeSet::new(),
