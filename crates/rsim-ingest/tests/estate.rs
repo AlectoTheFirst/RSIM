@@ -1689,5 +1689,7 @@ mod spans;
 
 #[test]
 fn each_function_of_the_vyos_router_and_unifi_site_has_a_source_span() {
-    spans::assert_spans(&twin());
+    let t = twin();
+    spans::assert_spans(&t);
+    spans::assert_shared_files(&t);
 }

@@ -49,7 +49,7 @@ pub use predicate::{
     RulePredicate, ValueCond,
 };
 pub use prefix_table::{PrefixTable, TriePrefixTable, WalkNode};
-pub use provenance::SourceSpan;
+pub use provenance::{SourceSpan, share_span_files};
 pub use rsim_dd::DdError;
 pub use set::{SetArena, SetBase};
 pub use spec::SetSpec;

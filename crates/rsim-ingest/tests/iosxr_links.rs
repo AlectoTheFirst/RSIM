@@ -1125,5 +1125,7 @@ mod spans;
 
 #[test]
 fn each_function_of_the_iosxr_routers_has_a_source_span() {
-    spans::assert_spans(&twin());
+    let t = twin();
+    spans::assert_spans(&t);
+    spans::assert_shared_files(&t);
 }

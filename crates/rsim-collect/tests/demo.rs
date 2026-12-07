@@ -159,6 +159,20 @@ async fn each_function_of_the_demo_twin_has_a_source_span() {
         .map(|f| f.id().to_string())
         .collect();
     assert!(empty.is_empty(), "functions with no source span: {empty:?}");
+    // The spans of one file share one `Arc`.
+    let mut first: std::collections::BTreeMap<String, std::sync::Arc<str>> = Default::default();
+    let mut twice: std::collections::BTreeSet<String> = Default::default();
+    for f in t.functions() {
+        for s in f.provenance() {
+            let held = first
+                .entry(s.file.to_string())
+                .or_insert_with(|| s.file.clone());
+            if !std::sync::Arc::ptr_eq(held, &s.file) {
+                twice.insert(s.file.to_string());
+            }
+        }
+    }
+    assert!(twice.is_empty(), "files with 2 or more Arcs: {twice:?}");
 }
 
 #[tokio::test]

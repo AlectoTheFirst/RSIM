@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use rsim_core::{Prefix, PrefixTable, SourceSpan};
+use rsim_core::{Prefix, PrefixTable, SourceSpan, share_span_files};
 use rsim_engine::{Functions, Twin, TwinBuilder};
 use rsim_store::{Format, Hash, Snapshot, Store, StoreError};
 use serde_json::Value;
@@ -842,13 +842,15 @@ pub fn session_inputs(
 
 /// Builds the twin of the devices of a snapshot.
 pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
-    let (inputs, skipped, sessions) = read(store, snap)?;
-    let mut e = assemble_with(inputs, &sessions);
-    e.facts = facts::of_snapshot(store, snap)?;
-    for s in skipped {
-        e.notes.entry("estate".into()).or_default().push(s);
-    }
-    Ok(e)
+    share_span_files(|| {
+        let (inputs, skipped, sessions) = read(store, snap)?;
+        let mut e = assemble_with(inputs, &sessions);
+        e.facts = facts::of_snapshot(store, snap)?;
+        for s in skipped {
+            e.notes.entry("estate".into()).or_default().push(s);
+        }
+        Ok(e)
+    })
 }
 
 /// Builds the twin of a scenario on a snapshot: the snapshot with the
@@ -875,15 +877,17 @@ pub fn build_scenario_as(
     layers: &[Layer],
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
-    let (inputs, skipped, sessions) = read(store, snap)?;
-    let hashes = section_hashes(snap);
-    let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
-        .map_err(ScenarioError::Layer)?;
-    e.facts = facts::of_snapshot(store, snap)?;
-    for s in skipped {
-        e.notes.entry("estate".into()).or_default().push(s);
-    }
-    Ok(e)
+    share_span_files(|| {
+        let (inputs, skipped, sessions) = read(store, snap)?;
+        let hashes = section_hashes(snap);
+        let mut e = assemble_scenario_as(inputs, &sessions, &hashes, layers, labels)
+            .map_err(ScenarioError::Layer)?;
+        e.facts = facts::of_snapshot(store, snap)?;
+        for s in skipped {
+            e.notes.entry("estate".into()).or_default().push(s);
+        }
+        Ok(e)
+    })
 }
 
 /// The inputs of the devices of a snapshot with their OSPF databases, the
@@ -931,14 +935,16 @@ pub fn assemble(inputs: Vec<Input>) -> Estate {
 /// NX-OS switch, each IOS-XR router, each IOS-XE device and each VeloCloud
 /// edge is lowered with its links.
 pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSections>) -> Estate {
-    assemble_pass(
-        inputs,
-        sessions,
-        Plan::Snapshot,
-        &Patches::new(),
-        Reuse::default(),
-    )
-    .0
+    share_span_files(|| {
+        assemble_pass(
+            inputs,
+            sessions,
+            Plan::Snapshot,
+            &Patches::new(),
+            Reuse::default(),
+        )
+        .0
+    })
 }
 
 /// Builds the twin of a scenario on the inputs with the BGP session
@@ -1003,10 +1009,11 @@ fn assemble_on(
         });
     }
     let at = std::cell::Cell::new(None);
-    assemble_layers(inputs, sessions, hashes, layers, labels, &at, held).map_err(|text| Refused {
-        layer: at.get(),
-        text,
-    })
+    share_span_files(|| assemble_layers(inputs, sessions, hashes, layers, labels, &at, held))
+        .map_err(|text| Refused {
+            layer: at.get(),
+            text,
+        })
 }
 
 /// The base of the scenarios of a snapshot: the base pass with no
@@ -1069,11 +1076,13 @@ impl BaseParts {
 /// Builds the base of the scenarios of a snapshot. `twin` is the twin of
 /// [`build`] on the snapshot.
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
-    let (inputs, _, sessions) = read(store, snap)?;
-    let mut base = assemble_base(inputs, &sessions, twin);
-    base.cycle = Some(snap.manifest.cycle);
-    base.facts = facts::of_snapshot(store, snap)?;
-    Ok(base)
+    share_span_files(|| {
+        let (inputs, _, sessions) = read(store, snap)?;
+        let mut base = assemble_base(inputs, &sessions, twin);
+        base.cycle = Some(snap.manifest.cycle);
+        base.facts = facts::of_snapshot(store, snap)?;
+        Ok(base)
+    })
 }
 
 /// Builds the base of the scenarios of the inputs. `twin` is the twin of
@@ -1089,13 +1098,15 @@ pub fn assemble_base(
         covered: None,
         keep: true,
     };
-    let (estate, _) = assemble_pass(
-        inputs,
-        sessions,
-        Plan::Base(BTreeSet::new()),
-        &Patches::new(),
-        reuse,
-    );
+    let (estate, _) = share_span_files(|| {
+        assemble_pass(
+            inputs,
+            sessions,
+            Plan::Base(BTreeSet::new()),
+            &Patches::new(),
+            reuse,
+        )
+    });
     let (parts, builder) = BaseParts::of(estate);
     // The filter check of a build on the base takes `twin` as the twin of
     // the base pass.
@@ -1131,16 +1142,18 @@ pub fn build_scenario_on(
             text: "the base is of another snapshot".into(),
         }));
     }
-    let (inputs, skipped, sessions) = read(store, snap)?;
-    let hashes = section_hashes(snap);
-    let held = Some((base, twin));
-    let mut e = assemble_on(inputs, &sessions, &hashes, layers, labels, held)
-        .map_err(ScenarioError::Layer)?;
-    e.facts = base.facts.clone();
-    for s in skipped {
-        e.notes.entry("estate".into()).or_default().push(s);
-    }
-    Ok(e)
+    share_span_files(|| {
+        let (inputs, skipped, sessions) = read(store, snap)?;
+        let hashes = section_hashes(snap);
+        let held = Some((base, twin));
+        let mut e = assemble_on(inputs, &sessions, &hashes, layers, labels, held)
+            .map_err(ScenarioError::Layer)?;
+        e.facts = base.facts.clone();
+        for s in skipped {
+            e.notes.entry("estate".into()).or_default().push(s);
+        }
+        Ok(e)
+    })
 }
 
 /// [`assemble_scenario`] on the base `base` of the inputs, which

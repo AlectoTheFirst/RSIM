@@ -571,5 +571,7 @@ mod spans;
 
 #[test]
 fn each_function_of_the_proxmox_cluster_has_a_source_span() {
-    spans::assert_spans(&estate().builder.build().expect("the twin builds"));
+    let t = estate().builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
+    spans::assert_shared_files(&t);
 }
