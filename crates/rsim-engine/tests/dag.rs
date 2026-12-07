@@ -4,7 +4,7 @@
 use rsim_core::{
     Alternative, AlternativeKind, Branch, Context, ContextAttr, Dependency, Destination, DeviceId,
     FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet,
-    Reason, ReasonCode, SourceSpan, Verdict,
+    Reason, ReasonCode, SourceSpan, Verdict, VerdictKind,
 };
 use rsim_engine::{Answer, ExecOptions, Executor, Query, RunBody, Summary, Twin, TwinBuilder};
 use rsim_functions::Meta;
@@ -153,4 +153,37 @@ fn the_second_branch_of_a_2_way_choice_shares_the_subtree_of_the_first() {
     assert_eq!(nodes.len(), 4);
     assert_eq!(a.runs[0].branch_count(), 2);
     assert_eq!(a.branches().len(), 2);
+}
+
+#[test]
+fn a_chain_of_diamonds_follows_a_number_of_branches_linear_in_its_length() {
+    let n = 30;
+    let twin = diamonds(n);
+    // The walk follows 1 branch from the start and 1 more at each diamond.
+    let limit = |max_branches| ExecOptions {
+        max_branches,
+        ..ExecOptions::default()
+    };
+    let a = run(&twin, limit(n + 1));
+    assert_eq!(a.single_summary(), Some(&delivered()));
+    let RunBody::Walked(nodes) = &a.runs[0].body else {
+        panic!("the run has no walk")
+    };
+    assert_eq!(nodes.len(), 3 * n + 1);
+    assert_eq!(a.runs[0].branch_count(), 1 << n);
+
+    let a = run(&twin, limit(n));
+    let kinds = [VerdictKind::Deliver, VerdictKind::Unknown];
+    assert_eq!(
+        a.single_summary(),
+        Some(&Summary::DependsOnPath(kinds.into_iter().collect()))
+    );
+}
+
+#[test]
+fn the_branch_count_of_a_run_saturates() {
+    let twin = diamonds(70);
+    let a = run(&twin, ExecOptions::default());
+    assert_eq!(a.single_summary(), Some(&delivered()));
+    assert_eq!(a.runs[0].branch_count(), usize::MAX);
 }
