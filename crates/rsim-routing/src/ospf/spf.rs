@@ -1495,8 +1495,9 @@ impl Resolver {
 /// reach makes the LSA not usable. A gap of `prefix_gaps` with a prefix that
 /// can give the route of the forwarding address also reaches `prefix`. On
 /// a platform with `ignores_unresolved_forwarding_address` false, a
-/// forwarding address in no intra-area and no inter-area route is a gap of
-/// `prefix`.
+/// forwarding address in no intra-area and no inter-area route, and the
+/// forwarding address of an NSSA LSA in no intra-area route of its area,
+/// are a gap of `prefix`.
 #[allow(clippy::too_many_arguments)]
 fn external_path(
     cx: &Cx<'_>,
@@ -1575,7 +1576,7 @@ fn external_path(
             }
         }
     }
-    let Some((net, entry)) = found else {
+    let unresolved = |out: &mut Out, why: &str| {
         if !cx.profile.ignores_unresolved_forwarding_address {
             out.gap(
                 db.version,
@@ -1583,11 +1584,14 @@ fn external_path(
                 lsa.lsid,
                 lsa.area,
                 &format!(
-                    "the forwarding address {fa} is in no intra-area and no inter-area route, and the platform routes through the AS boundary router when another route reaches the address"
+                    "the forwarding address {fa} is in {why}, and the platform routes through the AS boundary router when another route reaches the address"
                 ),
                 Reach::Prefixes(vec![prefix]),
             );
         }
+    };
+    let Some((net, entry)) = found else {
+        unresolved(out, "no intra-area and no inter-area route");
         return None;
     };
     if entry.path_type == PathType::IntraArea {
@@ -1610,12 +1614,14 @@ fn external_path(
             })
             .collect();
         if paths.is_empty() {
+            unresolved(out, "no intra-area route of the area of the NSSA LSA");
             return None;
         }
         return Some(pick(&paths, cx.rfc1583()));
     }
     let area = entry.area?;
     if nssa {
+        unresolved(out, "an inter-area route, which an NSSA LSA does not use");
         return None;
     }
     Some(pick(

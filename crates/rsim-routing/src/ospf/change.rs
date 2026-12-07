@@ -11,8 +11,8 @@ use rsim_core::{Prefix, SourceSpan};
 
 use super::spf::v2_prefix;
 use super::{
-    AreaId, BACKBONE, Body, Database, Gap, GapReach, LinkKind, Lsa, LsaKey, LsaType, Reference,
-    RouterId, RouterLink, Version,
+    AreaId, AreaType, BACKBONE, Body, Database, Gap, GapReach, LinkKind, Lsa, LsaKey, LsaType,
+    Neighbor, Reference, RouterId, RouterLink, Version,
 };
 
 /// True when the interface of a router at `address` with subnet `prefix` gives
@@ -168,7 +168,7 @@ impl Database {
         });
     }
 
-    fn invalidate_derived(&mut self, force_summary_gap: bool) {
+    fn invalidate_derived(&mut self, force_summary_gap: bool, force_external_gap: bool) {
         let mut had_summary = false;
         let mut had_external = false;
         self.lsas.retain(|_, l| match l.lsa_type {
@@ -191,7 +191,7 @@ impl Database {
                 reach: GapReach::InterArea,
             });
         }
-        if had_external {
+        if had_external || force_external_gap {
             self.gaps.push(Gap {
                 lsa_type: LsaType::External,
                 lsid: Ipv4Addr::UNSPECIFIED,
@@ -248,7 +248,7 @@ impl Database {
                     }
                 }
             }
-            new.invalidate_derived(false);
+            new.invalidate_derived(false, false);
         }
         (new, changed)
     }
@@ -327,7 +327,7 @@ impl Database {
             } else if new.router_id == Some(b) {
                 new.neighbors.retain(|n| n.router_id != a);
             }
-            new.invalidate_derived(false);
+            new.invalidate_derived(false, false);
         }
         (new, changed)
     }
@@ -632,7 +632,7 @@ impl Database {
                 });
             }
         }
-        new.invalidate_derived(router_areas.len() > 1);
+        new.invalidate_derived(router_areas.len() > 1, false);
         (new, true)
     }
 }
@@ -942,8 +942,9 @@ impl Database {
     /// link of `leaving` is removed before this call. A network with 2 or
     /// more routers left keeps its LSA, and its intra-area-prefix LSA
     /// loses each prefix of `leaver_prefixes` that no router left on the
-    /// network has. A prefix whose routers left on the network the database
-    /// does not show is a gap of that prefix. A network with 1 router left
+    /// network has, and is removed with no prefix left. A prefix whose
+    /// routers left on the network the database does not show is a gap of
+    /// that prefix. A network with 1 router left
     /// loses its network LSA and its intra-area-prefix LSA, and the
     /// designated router advertises its prefixes on the segment with the
     /// metric of its removed transit link (RFC 5340 4.4.3.2 and 4.4.3.9).
@@ -1007,7 +1008,9 @@ impl Database {
                     .copied()
                     .filter(|(p, _)| !owned.contains(p))
                     .collect();
-                if kept.len() != prefix_entries(lsa).len() {
+                if kept.is_empty() {
+                    self.lsas.remove(&lsa.key());
+                } else if kept.len() != prefix_entries(lsa).len() {
                     self.lsas.insert(lsa.key(), with_prefix_entries(lsa, kept));
                 }
             }
@@ -1044,7 +1047,9 @@ impl Database {
     /// advertises its prefixes on the segment in its intra-area-prefix LSA
     /// with the metric of that link, and leaves the network
     /// (`v3_leave_network`). Its prefixes come from `v3_segment_prefixes`,
-    /// and with none the change is a gap of its prefixes.
+    /// and with none the change is a gap of its prefixes. The calculating
+    /// router drops the link LSAs of the other router on the interfaces of
+    /// their adjacency.
     fn v3_without_adjacency(&self, a: RouterId, b: RouterId) -> (Database, bool) {
         let mut new = self.clone();
         new.materialize_lsas();
@@ -1104,14 +1109,40 @@ impl Database {
             }
         }
         if changed {
-            if new.router_id == Some(a) {
-                new.neighbors.retain(|n| n.router_id != b);
+            let far = if new.router_id == Some(a) {
+                Some(b)
             } else if new.router_id == Some(b) {
-                new.neighbors.retain(|n| n.router_id != a);
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(far) = far {
+                let names: BTreeSet<String> = new
+                    .neighbors
+                    .iter()
+                    .filter(|n| n.router_id == far)
+                    .filter_map(|n| n.interface.clone())
+                    .collect();
+                new.lsas.retain(|_, l| {
+                    !(l.lsa_type == LsaType::Link
+                        && l.adv_router == far
+                        && matches!(&l.body, Body::Link { interface: Some(i), .. } if names.contains(i)))
+                });
+                new.neighbors.retain(|n| n.router_id != far);
             }
-            new.invalidate_derived(false);
+            new.invalidate_derived(false, false);
         }
         (new, changed)
+    }
+
+    /// Removes the link LSAs that each router of `severed` advertises on
+    /// the interface of the calculating router that `severed` names with it.
+    fn v3_drop_link_lsas(&mut self, severed: &[(RouterId, String)]) {
+        self.lsas.retain(|_, l| {
+            !(l.lsa_type == LsaType::Link
+                && matches!(&l.body, Body::Link { interface: Some(i), .. }
+                    if severed.iter().any(|(r, n)| *r == l.adv_router && n == i)))
+        });
     }
 
     /// The prefixes of the interface `interface_id` of `router`:
@@ -1128,6 +1159,62 @@ impl Database {
             .or_else(|| self.v3_own_prefixes(router, interface_id))
     }
 
+    /// The prefixes of `prefixes` that the database shows on another
+    /// interface of `router`: an interface of the calculating router, or a
+    /// link LSA of `router` with another interface ID.
+    fn v3_shared_prefixes(
+        &self,
+        router: RouterId,
+        interface_id: u32,
+        prefixes: &[Prefix],
+    ) -> Vec<Prefix> {
+        let mut other: BTreeSet<Prefix> = BTreeSet::new();
+        if self.router_id == Some(router) {
+            for iface in &self.interfaces {
+                if iface.interface_id.is_some_and(|id| id != interface_id) {
+                    other.extend(iface.prefixes.iter().copied());
+                }
+            }
+        }
+        for l in self.iter_lsas() {
+            if let Body::Link { prefixes: ps, .. } = &l.body
+                && l.lsa_type == LsaType::Link
+                && l.adv_router == router
+                && l.lsid != network_lsid(interface_id)
+                && !l.expired()
+            {
+                other.extend(ps.iter().copied());
+            }
+        }
+        prefixes
+            .iter()
+            .copied()
+            .filter(|p| other.contains(p))
+            .collect::<BTreeSet<Prefix>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// A gap of the prefixes of `router` that are also on another interface
+    /// of the router.
+    fn v3_shared_gap(
+        &mut self,
+        area: AreaId,
+        router: RouterId,
+        interface_id: u32,
+        shared: Vec<Prefix>,
+    ) {
+        self.gaps.push(Gap {
+            lsa_type: LsaType::IntraAreaPrefix,
+            lsid: Ipv4Addr::UNSPECIFIED,
+            area: Some(area),
+            detail: format!(
+                "the prefixes of interface {interface_id} of router {router} in area {area} are also on another interface, and their metrics are not known"
+            ),
+            reach: GapReach::Prefixes(shared),
+        });
+    }
+
     /// The OSPFv3 database in which the interface `interface_id` of
     /// `router` has the cost `cost`. Each link of the interface in the
     /// router LSAs of the router gets the metric. The prefixes of a
@@ -1137,8 +1224,10 @@ impl Database {
     /// metric 0 (RFC 5340 4.4.3.9). The prefixes of the interface are
     /// `prefixes`, else those of the interface of the calculating router,
     /// else those of the link LSA of the interface. With none of these, the
-    /// change is a gap of the prefixes in each area of the interface. An
-    /// OSPFv2 database stays the same.
+    /// change of a point-to-point, virtual or stub interface is a gap of the
+    /// prefixes in each area of the interface. A prefix that the database
+    /// shows on another interface of the router keeps its metric and is a
+    /// gap of that prefix. An OSPFv2 database stays the same.
     pub fn with_v3_interface_cost(
         &self,
         router: RouterId,
@@ -1177,40 +1266,56 @@ impl Database {
             link_areas.extend(lsa.area);
             new.lsas.insert(lsa.key(), with_links(&lsa, links));
         }
-        if !transit {
-            let prefix_lsas = new.v3_router_prefix_lsas(None, router);
-            match &resolved {
-                Some(ps) => {
-                    for lsa in prefix_lsas {
-                        let mut touched = false;
-                        let entries: Vec<(Prefix, u32)> = prefix_entries(&lsa)
-                            .iter()
-                            .map(|&(p, m)| {
-                                if ps.contains(&p) {
-                                    touched = true;
-                                    (p, cost)
-                                } else {
-                                    (p, m)
-                                }
-                            })
-                            .collect();
-                        if touched {
-                            changed = true;
-                            new.lsas
-                                .insert(lsa.key(), with_prefix_entries(&lsa, entries));
-                        }
+        let prefix_lsas = new.v3_router_prefix_lsas(None, router);
+        match &resolved {
+            Some(ps) => {
+                let shared = new.v3_shared_prefixes(router, interface_id, ps);
+                let own: Vec<Prefix> = ps
+                    .iter()
+                    .copied()
+                    .filter(|p| !transit && !shared.contains(p))
+                    .collect();
+                for lsa in &prefix_lsas {
+                    let mut touched = false;
+                    let entries: Vec<(Prefix, u32)> = prefix_entries(lsa)
+                        .iter()
+                        .map(|&(p, m)| {
+                            if own.contains(&p) {
+                                touched = true;
+                                (p, cost)
+                            } else {
+                                (p, m)
+                            }
+                        })
+                        .collect();
+                    if touched {
+                        changed = true;
+                        new.lsas
+                            .insert(lsa.key(), with_prefix_entries(lsa, entries));
                     }
                 }
-                None => {
+                if !shared.is_empty() {
                     let areas: BTreeSet<AreaId> = if link_areas.is_empty() {
                         prefix_lsas.iter().filter_map(|l| l.area).collect()
                     } else {
                         link_areas
                     };
                     for area in areas {
-                        new.v3_prefix_gap(area, router, Some(interface_id));
+                        new.v3_shared_gap(area, router, interface_id, shared.clone());
                         changed = true;
                     }
+                }
+            }
+            None if transit => {}
+            None => {
+                let areas: BTreeSet<AreaId> = if link_areas.is_empty() {
+                    prefix_lsas.iter().filter_map(|l| l.area).collect()
+                } else {
+                    link_areas
+                };
+                for area in areas {
+                    new.v3_prefix_gap(area, router, Some(interface_id));
+                    changed = true;
                 }
             }
         }
@@ -1222,7 +1327,7 @@ impl Database {
                     }
                 }
             }
-            new.invalidate_derived(false);
+            new.invalidate_derived(false, false);
         }
         (new, changed)
     }
@@ -1242,11 +1347,22 @@ impl Database {
     /// when the router has none there, and removes a router LSA with no
     /// link and no prefix left. The prefixes of the interface come from the
     /// sources of `with_v3_interface_cost`, and with none the change is a
-    /// gap of the prefixes in the old area and in `area`. A move of an
-    /// interface of the calculating router keeps the area types of the
-    /// areas of its router LSAs, and an area other than the backbone with
-    /// no known type is a gap of each route. An OSPFv2 database stays the
-    /// same.
+    /// gap of the prefixes in the old area and in `area`, and so is a move
+    /// of a router with no router LSA in the old area. A move of an
+    /// interface with no known prefixes that the database does not show,
+    /// such as a loopback of another router, is a gap of the prefixes in
+    /// each area of the router and in `area`. A prefix that the
+    /// database shows on another interface of the router stays in the old
+    /// area and is a gap of that prefix. The calculating router drops the
+    /// neighbours that the move separates from it and their link LSAs on
+    /// its interface. A move into an area with a router
+    /// LSA of another router is a gap of the shortest path tree from the
+    /// cost 0 (`GapReach::FromCost(0)`). A move of an interface of the
+    /// calculating router keeps the area types of the areas of its router
+    /// LSAs. An area other than the backbone with no known type is a gap of
+    /// each route. A move from or into an area other than the backbone
+    /// whose type is not known to be normal is a gap of the external routes.
+    /// An OSPFv2 database stays the same.
     pub fn with_v3_interface_in_area(
         &self,
         router: RouterId,
@@ -1273,12 +1389,27 @@ impl Database {
             .filter_map(|l| l.area)
             .collect();
         old_areas.remove(&area);
+        let crosses = old_areas
+            .iter()
+            .chain([&area])
+            .any(|a| *a != BACKBONE && new.area_types.get(a) != Some(&AreaType::Normal));
+        let populated = new.iter_lsas().any(|l| {
+            l.lsa_type == LsaType::Router
+                && l.area == Some(area)
+                && l.adv_router != router
+                && !l.expired()
+        });
+        let shared = resolved
+            .as_deref()
+            .map(|ps| new.v3_shared_prefixes(router, interface_id, ps))
+            .unwrap_or_default();
         let mut moved: Vec<(Vec<Prefix>, u32)> = Vec::new();
         let mut unknown = false;
         let mut any = false;
         let mut peers: BTreeSet<RouterId> = BTreeSet::new();
         let mut own_link_ifaces: Vec<u32> = Vec::new();
         let mut template: Option<Lsa> = None;
+        let searched: Vec<AreaId> = old_areas.iter().copied().collect();
         for old in old_areas {
             let mut taken: Vec<RouterLink> = Vec::new();
             for lsa in new.v3_router_lsas(old, router) {
@@ -1375,15 +1506,7 @@ impl Database {
             }
             let prefixes_here = match segment {
                 Some(ps) => ps,
-                None => {
-                    if let Some(ps) = &resolved
-                        && let Some(m) = new.v3_remove_router_prefixes(old, router, ps)
-                    {
-                        found = true;
-                        metric.get_or_insert(m);
-                    }
-                    resolved.clone()
-                }
+                None => resolved.clone(),
             };
             let link_key = LsaKey {
                 no_area: false,
@@ -1392,6 +1515,31 @@ impl Database {
                 lsid: network_lsid(interface_id),
                 adv_router: router,
             };
+            let has_link = new.lsas.contains_key(&link_key);
+            if let Some(ps) = &prefixes_here {
+                let removable: Vec<Prefix> =
+                    ps.iter().copied().filter(|p| !shared.contains(p)).collect();
+                if let Some(m) = new.v3_remove_router_prefixes(old, router, &removable) {
+                    found = true;
+                    metric.get_or_insert(m);
+                }
+                let kept: Vec<Prefix> = ps.iter().copied().filter(|p| shared.contains(p)).collect();
+                let existing = new
+                    .v3_router_prefix_lsas(Some(old), router)
+                    .iter()
+                    .flat_map(|l| prefix_entries(l).to_vec())
+                    .find(|(p, _)| kept.contains(p));
+                if let Some((_, m)) = existing {
+                    found = true;
+                    metric.get_or_insert(m);
+                }
+                if has_link {
+                    found = true;
+                }
+                if found && !kept.is_empty() {
+                    new.v3_shared_gap(old, router, interface_id, kept);
+                }
+            }
             if let Some(link) = new.lsas.remove(&link_key) {
                 found = true;
                 new.lsas.insert(
@@ -1439,6 +1587,13 @@ impl Database {
         {
             any = true;
         }
+        if !any && resolved.is_none() && !searched.is_empty() {
+            for old in &searched {
+                new.v3_prefix_gap(*old, router, Some(interface_id));
+            }
+            unknown = true;
+            any = true;
+        }
         if !any {
             return (new, false);
         }
@@ -1459,6 +1614,19 @@ impl Database {
             for (ps, m) in moved {
                 new.v3_add_router_prefixes(area, router, &ps, m, &template.span);
             }
+        } else if !moved.is_empty() {
+            unknown = true;
+        }
+        if populated {
+            new.gaps.push(Gap {
+                lsa_type: LsaType::Router,
+                lsid: router,
+                area: Some(area),
+                detail: format!(
+                    "interface {interface_id} of router {router} moved into area {area}, and its adjacencies in the area are not known"
+                ),
+                reach: GapReach::FromCost(0),
+            });
         }
         if unknown {
             new.v3_prefix_gap(area, router, Some(interface_id));
@@ -1471,11 +1639,18 @@ impl Database {
                     names.push(iface.name.clone());
                 }
             }
+            let severed: Vec<(RouterId, String)> = new
+                .neighbors
+                .iter()
+                .filter_map(|n| n.interface.clone().map(|i| (n.router_id, i)))
+                .filter(|(_, i)| names.contains(i))
+                .collect();
             new.neighbors.retain(|n| {
                 !n.interface
                     .as_ref()
                     .is_some_and(|name| names.iter().any(|m| m == name))
             });
+            new.v3_drop_link_lsas(&severed);
         } else if let Some(own) = new.router_id
             && peers.contains(&own)
         {
@@ -1488,13 +1663,21 @@ impl Database {
                 })
                 .map(|i| i.name.clone())
                 .collect();
-            new.neighbors.retain(|n| {
-                n.router_id != router
-                    || !(names.is_empty()
+            let severs = |n: &Neighbor| {
+                n.router_id == router
+                    && (names.is_empty()
                         || n.interface
                             .as_ref()
                             .is_none_or(|name| names.iter().any(|m| m == name)))
-            });
+            };
+            let severed: Vec<(RouterId, String)> = new
+                .neighbors
+                .iter()
+                .filter(|n| severs(n))
+                .filter_map(|n| n.interface.clone().map(|i| (n.router_id, i)))
+                .collect();
+            new.neighbors.retain(|n| !severs(n));
+            new.v3_drop_link_lsas(&severed);
         }
         if new.router_id == Some(router) {
             let router_areas: BTreeSet<AreaId> = new
@@ -1503,17 +1686,17 @@ impl Database {
                 .filter_map(|l| l.area)
                 .collect();
             new.area_types.retain(|a, _| router_areas.contains(a));
-            if area != BACKBONE && !new.area_types.contains_key(&area) {
-                new.gaps.push(Gap {
-                    lsa_type: LsaType::Router,
-                    lsid: Ipv4Addr::UNSPECIFIED,
-                    area: Some(area),
-                    detail: format!("the type of area {area} is not known"),
-                    reach: GapReach::All,
-                });
-            }
         }
-        new.invalidate_derived(true);
+        if area != BACKBONE && !new.area_types.contains_key(&area) {
+            new.gaps.push(Gap {
+                lsa_type: LsaType::Router,
+                lsid: Ipv4Addr::UNSPECIFIED,
+                area: Some(area),
+                detail: format!("the type of area {area} is not known"),
+                reach: GapReach::All,
+            });
+        }
+        new.invalidate_derived(true, crosses);
         (new, true)
     }
 }
@@ -2220,5 +2403,100 @@ mod tests {
             vec![(pfx("2001:db8:a::/64"), 5)]
         );
         assert!(new.neighbors.is_empty());
+    }
+
+    #[test]
+    fn an_ospfv3_cost_of_an_interface_whose_prefix_is_on_a_second_interface_is_a_gap() {
+        let shared = |g: &Gap| g.reach == GapReach::Prefixes(vec![pfx("2001:db8:12::/64")]);
+        let mut db = v3_p2p_pair(R1);
+        db.interfaces
+            .push(v3_iface("eth9", AREA0, 3, "2001:db8:12::/64", 5));
+        let (new, _) = db.with_v3_interface_cost(v4(R1), 1, None, 25);
+        assert!(new.gaps.iter().any(shared), "{:#?}", new.gaps);
+
+        let mut remote = v3_p2p_pair(R2);
+        remote.insert(v3_link_lsa(R1, AREA0, 1, "2001:db8:12::/64"));
+        remote.insert(v3_link_lsa(R1, AREA0, 3, "2001:db8:12::/64"));
+        let (new, _) = remote.with_v3_interface_cost(v4(R1), 1, None, 25);
+        assert!(new.gaps.iter().any(shared), "{:#?}", new.gaps);
+        let (new, _) = remote.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(new.gaps.iter().any(shared), "{:#?}", new.gaps);
+    }
+
+    #[test]
+    fn an_ospfv3_move_into_a_stub_area_is_a_gap_of_the_external_routes() {
+        let mut db = v3_p2p_pair(R1);
+        db.area_types
+            .insert(v4(AREA0), crate::ospf::AreaType::Normal);
+        db.area_types.insert(v4(AREA1), crate::ospf::AreaType::Stub);
+        let (moved, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert!(
+            moved.gaps.iter().any(|g| g.reach == GapReach::External),
+            "{:#?}",
+            moved.gaps
+        );
+    }
+
+    #[test]
+    fn an_ospfv3_move_of_another_router_into_an_area_of_no_known_type_is_a_gap_of_each_route() {
+        let mut remote = v3_p2p_pair(R2);
+        remote
+            .area_types
+            .insert(v4(AREA0), crate::ospf::AreaType::Normal);
+        remote.insert(v3_link_lsa(R1, AREA0, 1, "2001:db8:12::/64"));
+        let (moved, touched) = remote.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert!(
+            moved
+                .gaps
+                .iter()
+                .any(|g| g.reach == GapReach::All && g.area == Some(v4(AREA1))),
+            "{:#?}",
+            moved.gaps
+        );
+    }
+
+    #[test]
+    fn an_ospfv3_move_into_an_area_with_another_router_is_a_gap_of_the_area() {
+        let mut db = v3_p2p_pair(R1);
+        db.area_types
+            .insert(v4(AREA0), crate::ospf::AreaType::Normal);
+        db.area_types
+            .insert(v4(AREA1), crate::ospf::AreaType::Normal);
+        db.insert(v3_router_lsa(R4, AREA1, Vec::new()));
+        let (moved, _) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(
+            moved
+                .gaps
+                .iter()
+                .any(|g| g.reach == GapReach::FromCost(0) && g.area == Some(v4(AREA1))),
+            "{:#?}",
+            moved.gaps
+        );
+    }
+
+    #[test]
+    fn an_ospfv3_adjacency_down_drops_the_link_lsa_of_the_neighbour() {
+        let mut db = v3_p2p_pair(R1);
+        let mut far = v3_link_lsa(R2, AREA0, 1, "2001:db8:12::/64");
+        if let Body::Link { interface, .. } = &mut far.body {
+            *interface = Some("eth0".to_string());
+        }
+        db.insert(far);
+        let (new, touched) = db.without_adjacency(v4(R1), v4(R2));
+        assert!(touched);
+        assert_eq!(get(&new, AREA0, LsaType::Link, 1, R2), None);
+    }
+
+    #[test]
+    fn an_ospfv3_network_prefix_lsa_with_no_prefix_left_is_removed() {
+        let mut db = v3_lan(R1, &[R1, R3, R4], true);
+        db.interfaces[0].prefixes = vec![pfx("2001:db8:1a::/64")];
+        let net = v3_prefix_lsa(R3, AREA0, Reference::Network(1), &[("2001:db8:1a::/64", 0)]);
+        db.lsas.insert(net.key(), net);
+        let (new, touched) = db.without_adjacency(v4(R1), v4(R3));
+        assert!(touched);
+        assert_eq!(get(&new, AREA0, LsaType::IntraAreaPrefix, 1, R3), None);
     }
 }
