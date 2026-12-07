@@ -1752,3 +1752,25 @@ use rsim_test_support::spans;
 fn each_function_of_the_iosxe_router_has_a_source_span() {
     spans::assert_spans(&twin());
 }
+
+#[test]
+fn a_collected_default_route_that_is_not_an_ospf_route_gives_the_vrf_a_default() {
+    assert_eq!(
+        iosxe::rib_defaults(&sections()),
+        [
+            ("MGMT".to_string(), rsim_routing::ospf::Version::V2),
+            ("RED".to_string(), rsim_routing::ospf::Version::V2),
+            ("default".to_string(), rsim_routing::ospf::Version::V2),
+        ]
+        .into_iter()
+        .collect()
+    );
+    let rib = RIB.replace(
+        "S*    0.0.0.0/0 [1/0] via 198.51.100.1 (default)",
+        "O*E2  0.0.0.0/0 [110/1] via 198.51.100.1, 1d00h, GigabitEthernet0/0/0",
+    );
+    assert_ne!(rib, RIB);
+    let defaults = iosxe::rib_defaults(&with_section("rib", &rib));
+    assert!(!defaults.contains(&("RED".to_string(), rsim_routing::ospf::Version::V2)));
+    assert!(defaults.contains(&("default".to_string(), rsim_routing::ospf::Version::V2)));
+}
