@@ -6163,7 +6163,7 @@ fn ospf_guard(
             .iter()
             .copied()
             .find(|i| collected.databases[*i].process == b.process)
-            .or_else(|| match same.as_slice() {
+            .or(match same.as_slice() {
                 [one] => Some(*one),
                 _ => None,
             });
