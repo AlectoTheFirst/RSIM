@@ -2835,3 +2835,114 @@ fn an_ospfv3_change_of_a_prefix_an_area_or_an_adjacency_is_the_build_or_a_gap() 
         assert!(checked > 0, "{name} changes no database");
     }
 }
+
+/// The process edit that states `AREA1` as a normal area on `device`.
+fn normal_area1(device: &'static str) -> impl Fn(&str, &mut Process) {
+    move |d: &str, p: &mut Process| {
+        if d == device {
+            p.areas.insert(
+                AREA1,
+                Area {
+                    kind: AreaType::Normal,
+                    no_summary: false,
+                    default_cost: None,
+                    span: SourceSpan::line("area", 1),
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn an_ospfv3_move_of_an_interface_whose_prefixes_are_all_on_another_interface_is_the_build_or_a_gap()
+ {
+    let stub = |d: &str, f: &mut OspfInterface| {
+        if d == "r2" && f.name == "eth1" {
+            f.passive = true;
+            f.cost = Some(1);
+        }
+        if d == "r2" && f.name == "eth0" {
+            f.secondaries.push(("2001:db8:23::9".parse().unwrap(), 64));
+        }
+    };
+    let stub_prefixes = [pfx("2001:db8:23::/64")];
+    let loopback = |d: &str, f: &mut OspfInterface| {
+        if d == "r1" && f.name == "eth0" {
+            f.secondaries
+                .push(("2001:db8:ffff::1".parse().unwrap(), 128));
+        }
+    };
+    let loopback_prefixes = [pfx("2001:db8:ffff::1/128")];
+    let cases: Vec<(&str, Built, Built, V3Change)> = vec![
+        (
+            "stub interface",
+            v3_delta_twin_with(stub, normal_area1("r2")),
+            v3_delta_twin_with(
+                |d, f| {
+                    stub(d, f);
+                    if d == "r2" && f.name == "eth1" {
+                        f.area = AREA1;
+                    }
+                },
+                normal_area1("r2"),
+            ),
+            Box::new(move |d: &Database| {
+                d.with_v3_interface_in_area(ip("203.0.113.2"), 2, Some(&stub_prefixes), AREA1)
+            }),
+        ),
+        (
+            "loopback",
+            v3_delta_twin_with(loopback, normal_area1("r1")),
+            v3_delta_twin_with(
+                |d, f| {
+                    loopback(d, f);
+                    if d == "r1" && f.name == "lo0" {
+                        f.area = AREA1;
+                    }
+                },
+                normal_area1("r1"),
+            ),
+            Box::new(move |d: &Database| {
+                d.with_v3_interface_in_area(ip("203.0.113.1"), 3, Some(&loopback_prefixes), AREA1)
+            }),
+        ),
+    ];
+    let profile = OspfProfile::of(Platform::Iosxe);
+    for (name, base, edited, change) in &cases {
+        for (device, rid) in V3_DEVICES {
+            let (changed, touched) = change(db(base, device, Version::V3));
+            assert!(touched, "the move of the {name} alters nothing at {device}");
+            let delta = compute(&changed, ip(rid), &profile);
+            let full = compute(db(edited, device, Version::V3), ip(rid), &profile);
+            if let Err(e) = sound(&delta, &full) {
+                panic!("{name} at {device}: {e}\n{:#?}", delta.gaps);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_ospfv3_move_of_an_interface_drops_the_link_lsas_of_the_neighbours_that_it_leaves() {
+    let base = v3_delta_twin_with(|_, _| {}, normal_area1("r1"));
+    let r1 = ip("203.0.113.1");
+    let r2 = ip("203.0.113.2");
+    let link_on = |d: &Database, adv: Ipv4Addr, name: &str| {
+        d.iter_lsas().any(|l| {
+            l.lsa_type == LsaType::Link
+                && l.adv_router == adv
+                && matches!(&l.body, Body::Link { interface: Some(i), .. } if i == name)
+        })
+    };
+    for (device, far) in [("r1", r2), ("r2", r1)] {
+        let before = db(&base, device, Version::V3);
+        assert!(link_on(before, far, "eth0"), "at {device}");
+        let (after, touched) = before.with_v3_interface_in_area(r1, 1, None, AREA1);
+        assert!(touched, "at {device}");
+        assert!(
+            after.neighbors.iter().all(|n| n.router_id != far),
+            "at {device}: {:#?}",
+            after.neighbors
+        );
+        assert!(!link_on(&after, far, "eth0"), "at {device}");
+    }
+}
