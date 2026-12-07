@@ -1791,8 +1791,8 @@ fn a_routing_loop_that_rewrites_unstated_macs_ends_in_a_loop_on_each_branch() {
     let q =
         Query::path(&twin, &tcp("192.0.2.10", 40000, "203.0.113.1", 80)).with_ingress("r1", "eth1");
     let a = Executor::new(&twin).run(&q).unwrap();
-    // The requests whose MACs are those of the second arrival at r1 loop at
-    // r1. All other requests loop at r2 after 1 more round.
+    // Each request loops at the first function whose earlier visit held the
+    // request with the same current header.
     let ends: Vec<String> = a
         .branches()
         .map(|br| match br.verdict {
@@ -1800,7 +1800,14 @@ fn a_routing_loop_that_rewrites_unstated_macs_ends_in_a_loop_on_each_branch() {
             v => panic!("{v:?}"),
         })
         .collect();
-    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert_eq!(
+        ends,
+        [
+            "loop at r1/vrf",
+            "loop at r1/out/eth1",
+            "loop at r2/in/eth1"
+        ]
+    );
     assert_eq!(
         a.single_summary(),
         Some(&Summary::SameKind(rsim_core::VerdictKind::Drop))
