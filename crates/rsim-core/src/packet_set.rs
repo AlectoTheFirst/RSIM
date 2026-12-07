@@ -701,7 +701,9 @@ impl PacketSet {
     }
 
     /// Splits the set by a predicate on the current header. A packet of the
-    /// definite match set outside the upper match bound is uncertain.
+    /// definite match set outside the upper match bound is uncertain, and
+    /// the split then records the fault `DdError::InvariantBroken` on the
+    /// arena.
     pub fn split(&self, pred: &RulePredicate) -> Split {
         let r = self.run(&[], |ops| {
             let d = ops.predicate(pred.definite(), false)?;
@@ -709,20 +711,26 @@ impl PacketSet {
             if d == u {
                 let matched = ops.dd.and(self.edge, d)?;
                 let unmatched = ops.dd.diff(self.edge, d)?;
-                return Ok((matched, Edge::FALSE, unmatched));
+                return Ok((matched, Edge::FALSE, unmatched, false));
             }
-            let (d, u) = if ops.dd.diff(d, u)? == Edge::FALSE {
-                (d, u)
-            } else {
+            let inverted = ops.dd.diff(d, u)? != Edge::FALSE;
+            let (d, u) = if inverted {
                 (ops.dd.and(d, u)?, ops.dd.or(d, u)?)
+            } else {
+                (d, u)
             };
             let matched = ops.dd.and(self.edge, d)?;
             let rest = ops.dd.diff(self.edge, d)?;
             let unmatched = ops.dd.diff(rest, u)?;
             let uncertain = ops.dd.diff(rest, unmatched)?;
-            Ok((matched, uncertain, unmatched))
+            Ok((matched, uncertain, unmatched, inverted))
         });
-        let (m, u, n) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE));
+        let (m, u, n, inverted) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE, false));
+        if inverted {
+            self.arena.record(DdError::InvariantBroken(
+                "the definite match set of a predicate is not in its upper match bound".to_string(),
+            ));
+        }
         Split {
             matched: self.with(m),
             uncertain: self.with(u),
@@ -751,9 +759,11 @@ impl PacketSet {
             .then_some(mac)
     }
 
-    /// Splits the set by one prefix on `field` of the current header. A
-    /// packet with an unknown address is uncertain for each address family
-    /// and each prefix length, as in `partition_by_prefix`.
+    /// Splits the set by one prefix on `field` of the current header, as
+    /// `partition_by_prefix` with a table of the prefix. A packet with an
+    /// unknown address of the family of the prefix is matched by a prefix of
+    /// length 0 and uncertain for a longer prefix. A packet with an unknown
+    /// address of the other family is unmatched.
     pub fn split_prefix(&self, field: AddrField, prefix: Prefix) -> Split {
         let f = match field {
             AddrField::Src => bits::SRC_IP,
@@ -763,15 +773,28 @@ impl PacketSet {
         let lits = prefix_lits(f, Bank::Current, &prefix);
         let r = self.run(&[], |ops| {
             let uv = ops.builder().var(u, Bank::Current)?;
-            let unc = ops.dd.and(self.edge, uv)?;
+            let af = ops.builder().var(bits::AF, Bank::Current)?;
+            let family = if prefix.is_ipv4() { af.not() } else { af };
+            let unknown = ops.dd.and(self.edge, uv)?;
+            let same = ops.dd.and(unknown, family)?;
+            let other = ops.dd.diff(unknown, family)?;
+            let (in_prefix, unc) = if prefix.len() == 0 {
+                (same, Edge::FALSE)
+            } else {
+                (Edge::FALSE, same)
+            };
             let known = ops.dd.diff(self.edge, uv)?;
             if known == Edge::FALSE {
-                return Ok((Edge::FALSE, unc, Edge::FALSE));
+                return Ok((in_prefix, unc, other));
             }
             let cube = ops.dd.literals(&lits)?;
             let matched = ops.dd.and(known, cube)?;
             let unmatched = ops.dd.diff(known, cube)?;
-            Ok((matched, unc, unmatched))
+            Ok((
+                ops.dd.or(matched, in_prefix)?,
+                unc,
+                ops.dd.or(unmatched, other)?,
+            ))
         });
         let (m, u_e, n) = r.unwrap_or((Edge::FALSE, Edge::FALSE, Edge::FALSE));
         Split {
@@ -779,6 +802,61 @@ impl PacketSet {
             uncertain: self.with(u_e),
             unmatched: self.with(n),
         }
+    }
+
+    /// The members with an unknown current address in `field`, and the other
+    /// members.
+    pub fn by_unknown_address(&self, field: AddrField) -> (PacketSet, PacketSet) {
+        let f = match field {
+            AddrField::Src => bits::SRC_IP,
+            AddrField::Dst => bits::DST_IP,
+        };
+        self.by_unknown(f.unknown.expect("an address field has an unknown bit"))
+    }
+
+    /// The members of the address family of the current header, IPv6 if
+    /// `v6`.
+    fn family(&self, v6: bool) -> PacketSet {
+        self.op(&[], |ops| {
+            let af = ops.builder().var(bits::AF, Bank::Current)?;
+            ops.dd.and(self.edge, if v6 { af } else { af.not() })
+        })
+    }
+
+    /// Splits the members of the set, each with an unknown address, by the
+    /// entries of `table` of their address family: the members of a family
+    /// with no entry, the members of a family whose only entry has length 0
+    /// with the index of that entry, and the other members.
+    fn unknown_by_family<V, T>(&self, table: &T) -> (PacketSet, Vec<(usize, PacketSet)>, PacketSet)
+    where
+        T: PrefixTable<V> + ?Sized,
+    {
+        let mut none = self.empty();
+        let mut only = Vec::new();
+        let mut other = self.empty();
+        if self.is_empty() {
+            return (none, only, other);
+        }
+        for v6 in [false, true] {
+            let members = self.family(v6);
+            if members.is_empty() {
+                continue;
+            }
+            let Some(root) = table.walk_root(v6) else {
+                none = none.union(&members);
+                continue;
+            };
+            // The root of the walk of a family has depth 0. It holds the
+            // only entry of the family if it has an entry and no child.
+            let node = table.walk_node(root);
+            match node.entry {
+                Some((i, p, _)) if p.len() == 0 && node.children.iter().all(Option::is_none) => {
+                    only.push((i, members));
+                }
+                Some(_) | None => other = other.union(&members),
+            }
+        }
+        (none, only, other)
     }
 
     /// The packets with an unknown value of the field of the unknown bit
@@ -947,7 +1025,10 @@ impl PacketSet {
         }
     }
 
-    /// Partitions the set by longest-prefix match of an address field.
+    /// Partitions the set by longest-prefix match of an address field. A
+    /// packet with an unknown address is unmatched if the table has no entry
+    /// of its address family, in the group of the only entry of its family
+    /// if that entry has length 0, and uncertain otherwise.
     pub fn partition_by_prefix<'t, V, T>(
         &self,
         field: AddrField,
@@ -959,19 +1040,31 @@ impl PacketSet {
         let key = |i: usize, _: &V| i;
         let none = |_: u32| None;
         let part = self.partition_by_group(field, table, &key, &none);
-        let mut matched: Vec<(Prefix, &'t V, PacketSet)> = part
+        let (no_entry, only, uncertain) = part.uncertain.unknown_by_family::<V, T>(table);
+        let mut groups: BTreeMap<usize, PacketSet> = part
             .groups
             .into_iter()
-            .map(|g| {
-                let (p, v) = table.entry(g.key);
-                (p, v, g.packets)
+            .map(|g| (g.key, g.packets))
+            .collect();
+        for (i, s) in only {
+            let joined = match groups.remove(&i) {
+                Some(g) => g.union(&s),
+                None => s,
+            };
+            groups.insert(i, joined);
+        }
+        let mut matched: Vec<(Prefix, &'t V, PacketSet)> = groups
+            .into_iter()
+            .map(|(i, packets)| {
+                let (p, v) = table.entry(i);
+                (p, v, packets)
             })
             .collect();
         matched.sort_by_key(|(p, _, _)| *p);
         PrefixPartition {
             matched,
-            unmatched: part.unmatched,
-            uncertain: part.uncertain,
+            unmatched: part.unmatched.union(&no_entry),
+            uncertain,
         }
     }
 

@@ -1911,6 +1911,57 @@ fn host_resolution_with_2_gateways_partitions_each_candidate() {
     assert_eq!(out.iter().filter(|b| b.alternative.is_none()).count(), 1);
 }
 
+#[test]
+fn host_resolution_gives_unknown_for_an_unknown_destination_of_a_family_with_no_local_network() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let host = |m: u8| rsim_functions::HostMac {
+        mac: rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x53, m]),
+        spans: Vec::new(),
+    };
+    let input = single(
+        &arena,
+        udp("2001:db8::10", 40000, "2001:db8::20", 53).untagged(),
+    )
+    .rewrite(&Rewrite {
+        dst_ip: Some(FieldValue::Unknown),
+        ..Rewrite::default()
+    });
+    for local in [
+        vec!["192.0.2.0/24"],
+        vec!["192.0.2.0/24", "198.51.100.0/24"],
+    ] {
+        let mut hosts = TriePrefixTable::new();
+        hosts.insert("2001:db8::10/128".parse().unwrap(), host(0x10));
+        let f = rsim_functions::HostResolution {
+            meta: Meta::new("sw1/host/port/1", "sw1", &profile),
+            interface: InterfaceId::new("port/1"),
+            hosts,
+            local: local.iter().map(|p| p.parse().unwrap()).collect(),
+            gateway: vec![host(0xa1)],
+            next: fid("sw1/port/1/in"),
+        };
+        let out = f.apply(&input, &Context::default(), &FlowState::new());
+        assert!(
+            check_partition(&input, &out).is_ok(),
+            "{:?}",
+            check_partition(&input, &out)
+        );
+        let got: Vec<(Outcome, String)> = out
+            .iter()
+            .map(|b| (b.outcome.clone(), b.reason.detail.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                Outcome::Unknown,
+                "destination address not known".to_string()
+            )],
+            "{local:?}"
+        );
+    }
+}
+
 /// The summaries of the parts of `a` that hold an original request of `o`.
 fn summaries_of(a: &rsim_engine::Answer, o: &PacketSet) -> Vec<Summary> {
     let o = o.project_original();
