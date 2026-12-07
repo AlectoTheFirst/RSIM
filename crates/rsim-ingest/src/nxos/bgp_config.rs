@@ -748,11 +748,11 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
         .iter()
         .filter(|r| r.selected && super::profile::protocol_word(&r.protocol) == "bgp")
     {
-        let e = by.entry((r.vrf.clone(), r.prefix.clone())).or_default();
+        let e = by.entry((r.vrf.to_string(), r.prefix.text())).or_default();
         let hop = r
             .next_hop
-            .as_deref()
-            .and_then(|g| g.split('%').next()?.parse::<IpAddr>().ok());
+            .as_ref()
+            .and_then(|g| g.text().split('%').next()?.parse::<IpAddr>().ok());
         if let Some(nh) = hop
             && !e.0.contains(&nh)
         {

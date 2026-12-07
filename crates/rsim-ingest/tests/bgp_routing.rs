@@ -72,11 +72,11 @@ fn inputs_with(n1: &str, x1: &str) -> Vec<Input> {
         .enumerate()
         .map(|(i, (prefix, protocol, hop, iface))| RouteRow {
             vrf: "default".into(),
-            prefix: (*prefix).to_string(),
-            protocol: (*protocol).to_string(),
+            prefix: (*prefix).into(),
+            protocol: (*protocol).into(),
             selected: true,
-            next_hop: hop.map(str::to_string),
-            interface: iface.map(str::to_string),
+            next_hop: hop.map(Into::into),
+            interface: iface.map(Into::into),
             kind: None,
             span: row_span("n1", "routes", "b1", i as u64),
             distance: None,
@@ -1523,8 +1523,8 @@ fn n1_route_via(inputs: &mut [Input], prefix: &str, hop: &str, iface: &str) {
     if let Input::Nxos { collected, .. } = &mut inputs[0] {
         for r in &mut collected.routes {
             if r.prefix == prefix {
-                r.next_hop = Some(hop.to_string());
-                r.interface = Some(iface.to_string());
+                r.next_hop = Some(hop.into());
+                r.interface = Some(iface.into());
             }
         }
     }

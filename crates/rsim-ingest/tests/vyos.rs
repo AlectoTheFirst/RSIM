@@ -777,7 +777,7 @@ mod twin {
         NeighbourRow {
             interface: iface.into(),
             ip: ip.into(),
-            mac: Some(format!("00:00:5e:00:53:{:02x}", 0x40 + i)),
+            mac: Some(format!("00:00:5e:00:53:{:02x}", 0x40 + i).into()),
             state: Some("REACHABLE".into()),
             span: row_span("r1", "neighbours", "b3", i),
         }
@@ -1414,7 +1414,7 @@ mod twin {
         });
         let doc = read_json(&config).unwrap();
         let tables = rsim_ingest::route_tables::RouteTables::new(
-            collected().routes.iter().map(|r| r.vrf.clone()),
+            collected().routes.iter().map(|r| r.vrf.to_string()),
             vyos::dynamic_vrfs(&doc),
         );
         let table = vyos::table(&tables);

@@ -23,7 +23,7 @@ use super::config::{
     AclAction, AddrSpec, Config, Interface, Lines, NatKind, NatRole, NatTarget, PortSpec,
 };
 use super::names::Names;
-use crate::collected::Collected;
+use crate::collected::{Collected, Typed};
 use crate::links::{External, Summary};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
 use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
@@ -157,11 +157,11 @@ pub fn lower(
                 continue;
             }
             c.links.push(crate::collected::LinkRow {
-                interface: i.name.clone(),
-                mac: Some(format!(
+                interface: i.name.as_str().into(),
+                mac: Some(Typed::new(&format!(
                     "{:?}",
                     crate::scenario::synthetic_mac(device, &i.name)
-                )),
+                ))),
                 admin_up: None,
                 oper_state: None,
                 parent: None,
@@ -293,10 +293,10 @@ pub fn lower(
     }
     for n in &col.neighbours {
         let iface = names.resolve(&n.interface);
-        if let (true, Ok(ip), Some(m)) = (
+        if let (true, Some(ip), Some(m)) = (
             sum.routed.contains(&iface),
-            n.ip.parse::<IpAddr>(),
-            n.mac.as_deref().and_then(super::state::mac),
+            n.ip.value(),
+            n.mac.as_ref().and_then(|m| super::state::mac(&m.text())),
         ) {
             sum.arp.push((None, ip, m, n.span.clone()));
         }
@@ -304,7 +304,7 @@ pub fn lower(
     for r in &col.links {
         let p = names.resolve(&r.interface);
         if sum.entries.contains_key(&p)
-            && let Some(m) = r.mac.as_deref().and_then(super::state::mac)
+            && let Some(m) = r.mac.as_ref().and_then(|m| super::state::mac(&m.text()))
         {
             sum.port_macs.insert(p, m);
         }
@@ -520,10 +520,10 @@ pub fn lower(
     // Next hops, the output ACLs and egress.
     let mut neighbours: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
     for n in &col.neighbours {
-        let Ok(ip) = n.ip.parse::<IpAddr>() else {
+        let Some(ip) = n.ip.value() else {
             continue;
         };
-        let Some(mac) = n.mac.as_deref().and_then(|m| m.parse().ok()) else {
+        let Some(mac) = n.mac.as_ref().and_then(Typed::value) else {
             continue;
         };
         let p = Prefix::host(ip);
@@ -531,7 +531,7 @@ pub fn lower(
         v.push(Neighbour {
             interface: InterfaceId::new(names.resolve(&n.interface)),
             target: NeighbourTarget::Link,
-            owner: n.mac.clone().unwrap_or_default(),
+            owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
             mac: Some(mac),
             spans: vec![n.span.clone()],
             assumption: None,
@@ -1512,7 +1512,7 @@ impl L<'_> {
             gateway: gw,
             next: l.id(next),
         };
-        let collected = col.routes.iter().any(|r| r.vrf == vrf);
+        let collected = col.routes.iter().any(|r| *r.vrf == *vrf);
         let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
         if !collected {
             let mut cands = self.config_candidates(vrf, active, names, next);
@@ -1610,8 +1610,8 @@ impl L<'_> {
             }
         } else {
             let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
-            for r in col.routes.iter().filter(|r| r.selected && r.vrf == vrf) {
-                by_prefix.entry(r.prefix.clone()).or_default().push(r);
+            for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
+                by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
             for (prefix, rows) in by_prefix {
                 let Ok(p) = prefix.parse::<Prefix>() else {
@@ -1619,7 +1619,7 @@ impl L<'_> {
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let protocol = rows[0].protocol.as_str();
+                let protocol = &*rows[0].protocol;
                 let kind = match protocol {
                     "direct" => RouteKind::Connected,
                     "local" => RouteKind::Local,
@@ -1651,7 +1651,7 @@ impl L<'_> {
                     .map(|r| {
                         vx.st
                             .vxlan_paths
-                            .get(&(vrf.to_string(), prefix.clone(), r.next_hop.clone()?))
+                            .get(&(vrf.to_string(), prefix.clone(), r.next_hop.as_ref()?.text()))
                             .map(|x| x.0)
                     })
                     .collect();
@@ -1677,10 +1677,7 @@ impl L<'_> {
                 // not fall to a shorter prefix.
                 let problem = if let Some(why) = &vxlan_problem {
                     Some(why.as_str())
-                } else if rows
-                    .iter()
-                    .any(|r| matches!(r.protocol.as_str(), "hsrp" | "vrrp"))
-                {
+                } else if rows.iter().any(|r| matches!(&*r.protocol, "hsrp" | "vrrp")) {
                     Some("route of a gateway group not active on this switch")
                 } else {
                     None
@@ -1695,8 +1692,8 @@ impl L<'_> {
                 for (r, tun) in rows.iter().zip(&tunnelled) {
                     let gw = r
                         .next_hop
-                        .as_deref()
-                        .and_then(|g| g.split('%').next()?.parse().ok());
+                        .as_ref()
+                        .and_then(|g| g.text().split('%').next()?.parse().ok());
                     if tun.is_some()
                         && let super::vxlan::Plan::Exact(tunnel) = vx.tunnel
                     {
@@ -1920,26 +1917,26 @@ impl L<'_> {
         // routes as inputs.
         let no_statics = !self.cfg.static_routes.iter().any(|r| r.vrf == vrf);
         let mut routes = BTreeMap::new();
-        for r in col.routes.iter().filter(|r| r.selected && r.vrf == vrf) {
-            let Ok(p) = r.prefix.parse::<Prefix>() else {
+        for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
+            let Some(p) = r.prefix.value() else {
                 continue;
             };
             routes.entry(p).or_insert_with(|| {
                 if super::profile::protocol_word(&r.protocol).starts_with("ospf") {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: ospf.class(p),
                     }
                 } else if no_statics && super::profile::protocol_word(&r.protocol) == "static" {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: rsim_guard::Class::Seeded,
                     }
                 } else if super::profile::protocol_word(&r.protocol) == "bgp"
                     && let Some(b) = &bgp
                 {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: b.class(p),
                     }
                 } else {
@@ -1966,8 +1963,8 @@ impl L<'_> {
             &computed,
             col.routes
                 .iter()
-                .filter(|r| r.selected && r.vrf == vrf)
-                .filter_map(|r| Some((r.prefix.parse().ok()?, r.distance, r.metric))),
+                .filter(|r| r.selected && *r.vrf == *vrf)
+                .filter_map(|r| Some((r.prefix.value()?, r.distance, r.metric))),
         );
         if record {
             crate::scenario::finish(
@@ -2021,8 +2018,9 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
 /// the VRF of a `%vrf` suffix that names another VRF. A connected row has
 /// no next hop.
 fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
-    let (gateway, other) = match r.next_hop.as_deref() {
-        Some(g) if r.protocol != "direct" => {
+    let hop = r.next_hop.as_ref().map(Typed::text);
+    let (gateway, other) = match hop.as_deref() {
+        Some(g) if *r.protocol != *"direct" => {
             let (addr, suffix) = match g.split_once('%') {
                 Some((a, v)) => (a, Some(v)),
                 None => (g, None),
@@ -2045,9 +2043,9 @@ fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
 /// local route, a discard route, the route of a gateway group and a route
 /// with a VXLAN path give no next hop.
 fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolver {
-    let mut by: BTreeMap<(&str, &str), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
+    let mut by: BTreeMap<(&str, String), Vec<&crate::collected::RouteRow>> = BTreeMap::new();
     for r in col.routes.iter().filter(|r| r.selected) {
-        by.entry((&r.vrf, &r.prefix)).or_default().push(r);
+        by.entry((&r.vrf, r.prefix.text())).or_default().push(r);
     }
     let mut out = Resolver::new();
     for ((vrf, prefix), rows) in by {
@@ -2058,10 +2056,10 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         let tunnelled = rows.iter().any(|r| {
             r.next_hop.as_ref().is_some_and(|g| {
                 st.vxlan_paths
-                    .contains_key(&(vrf.to_string(), prefix.to_string(), g.clone()))
+                    .contains_key(&(vrf.to_string(), prefix.to_string(), g.text()))
             })
         });
-        let target = if rows[0].protocol == "local" {
+        let target = if *rows[0].protocol == *"local" {
             Target::Local
         } else if rows.iter().any(|r| {
             r.interface
@@ -2069,11 +2067,7 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
                 .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
         }) {
             Target::Null
-        } else if tunnelled
-            || rows
-                .iter()
-                .any(|r| matches!(r.protocol.as_str(), "hsrp" | "vrrp"))
-        {
+        } else if tunnelled || rows.iter().any(|r| matches!(&*r.protocol, "hsrp" | "vrrp")) {
             Target::Unknown
         } else {
             Target::Paths(rows.iter().map(|r| path_of(r, vrf, names)).collect())

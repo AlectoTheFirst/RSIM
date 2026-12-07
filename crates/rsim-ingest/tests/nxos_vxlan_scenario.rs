@@ -124,7 +124,7 @@ fn collected(n: u8) -> Collected {
     ];
     let mut links = vec![LinkRow {
         interface: "Vlan10".into(),
-        mac: Some(svi_mac(n)),
+        mac: Some(svi_mac(n).into()),
         admin_up: None,
         oper_state: None,
         parent: None,
@@ -154,8 +154,8 @@ fn collected(n: u8) -> Collected {
             &iface,
         ));
         links.push(LinkRow {
-            interface: iface.clone(),
-            mac: Some(port_mac(n, port)),
+            interface: iface.as_str().into(),
+            mac: Some(port_mac(n, port).into()),
             admin_up: None,
             oper_state: None,
             parent: None,
@@ -163,9 +163,9 @@ fn collected(n: u8) -> Collected {
             span: row_span(d, "links", "b4", u64::from(port)),
         });
         neighbours.push(NeighbourRow {
-            interface: iface,
-            ip: link_addr(peer, port),
-            mac: Some(port_mac(peer, port)),
+            interface: iface.into(),
+            ip: link_addr(peer, port).into(),
+            mac: Some(port_mac(peer, port).into()),
             state: None,
             span: row_span(d, "neighbours", "b2", u64::from(port)),
         });

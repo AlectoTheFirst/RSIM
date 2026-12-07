@@ -60,14 +60,14 @@ fn collected(dev: &str, vlan: u16, host: (&str, &str), far: (&str, &str)) -> Col
             protocol: "direct".into(),
             selected: true,
             next_hop: None,
-            interface: Some(svi.clone()),
+            interface: Some(svi.as_str().into()),
             kind: None,
             span: row_span(dev, "routes", "b1", 0),
             distance: None,
             metric: None,
         }],
         links: vec![LinkRow {
-            interface: svi.clone(),
+            interface: svi.as_str().into(),
             mac: Some(if vlan == 100 {
                 "00:00:5e:00:53:01".into()
             } else {
@@ -83,7 +83,7 @@ fn collected(dev: &str, vlan: u16, host: (&str, &str), far: (&str, &str)) -> Col
             .iter()
             .zip(0u64..)
             .map(|((ip, mac), i)| NeighbourRow {
-                interface: svi.clone(),
+                interface: svi.as_str().into(),
                 ip: (*ip).into(),
                 mac: Some((*mac).into()),
                 state: None,

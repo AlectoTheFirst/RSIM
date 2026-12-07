@@ -44,6 +44,7 @@ use crate::bgp_config::{
     AfSettings, DeviceBgp, UNICAST, lowered, neighbor, no_effect, span, unicast_of,
 };
 use crate::bgp_peers::{BgpConfig, DEFAULT_VRF};
+use crate::collected::Typed;
 use crate::coverage::{Reach, State, Table};
 use crate::links::BgpPeer;
 use crate::stanza::{Body, Stanza};
@@ -604,20 +605,20 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
     for r in col
         .routes
         .iter()
-        .filter(|r| r.selected && r.protocol == "bgp")
+        .filter(|r| r.selected && *r.protocol == *"bgp")
     {
-        let Ok(prefix) = r.prefix.parse::<Prefix>() else {
+        let Some(prefix) = r.prefix.value() else {
             continue;
         };
         let e = by
-            .entry((r.vrf.clone(), r.prefix.clone()))
+            .entry((r.vrf.to_string(), r.prefix.text()))
             .or_insert_with(|| CollectedBgp {
-                vrf: r.vrf.clone(),
+                vrf: r.vrf.to_string(),
                 prefix,
                 next_hops: Vec::new(),
                 spans: Vec::new(),
             });
-        if let Some(nh) = r.next_hop.as_deref().and_then(|g| g.parse().ok())
+        if let Some(nh) = r.next_hop.as_ref().and_then(Typed::value)
             && !e.next_hops.contains(&nh)
         {
             e.next_hops.push(nh);

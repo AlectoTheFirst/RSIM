@@ -214,12 +214,12 @@ fn mac_table(p: &Parsed) -> Vec<MacRow> {
             let ports = p.list(r, "DESTINATION_PORT");
             Some(MacRow {
                 vlan,
-                mac: p.text(r, "DESTINATION_ADDRESS").to_string(),
+                mac: p.text(r, "DESTINATION_ADDRESS").into(),
                 port: match ports.as_slice() {
-                    [one] => Some(one.clone()),
+                    [one] => Some(one.as_str().into()),
                     _ => None,
                 },
-                kind: Some(p.text(r, "TYPE").to_ascii_lowercase()),
+                kind: Some(p.text(r, "TYPE").to_ascii_lowercase().into()),
                 span,
             })
         })
