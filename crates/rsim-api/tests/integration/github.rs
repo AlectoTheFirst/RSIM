@@ -24,8 +24,7 @@ use rsim_inventory::GithubSource;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-#[path = "../../rsim-cli/tests/support/fixture_store.rs"]
-mod fixture_store;
+use rsim_test_support::fixture_store;
 
 const PORT: u16 = 8789;
 const HOST: &str = "127.0.0.1:8789";
