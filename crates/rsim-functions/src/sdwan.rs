@@ -600,6 +600,18 @@ impl NetFunction for VcmpDecap {
                 continue;
             }
             rest = rest.difference(&part);
+            if self.plain.as_ref() == Some(next) {
+                out.push(self.meta.unknown(
+                    part,
+                    ReasonCode::UnhandledStanza,
+                    format!(
+                        "VCMP segment {segment} with the next function {next} of the packets with no encapsulation"
+                    ),
+                    ctx,
+                    state,
+                ));
+                continue;
+            }
             let mut c = ctx.clone();
             c.vrf = Attr::Known(vrf.clone());
             c.egress_interface = Attr::Unset;

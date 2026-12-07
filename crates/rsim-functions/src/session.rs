@@ -239,7 +239,7 @@ impl NetFunction for SessionCommit {
         if input.is_empty() {
             return Vec::new();
         }
-        if matches!(ctx.session, Attr::Unknown) {
+        if !matches!(ctx.session, Attr::Known(_)) {
             return vec![self.meta.unknown(
                 input.clone(),
                 ReasonCode::UnknownAttribute,

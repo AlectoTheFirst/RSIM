@@ -242,6 +242,29 @@ impl NetFunction for Circuit {
                 leg.near.text()
             };
             let from = format!("circuit {} from port {} {near}", leg.circuit, self.port);
+            let matched = match &leg.far {
+                FarEnd::Port { port, tags, .. }
+                    if !leg.port_based && leg.near.keep_inner && !tags.keep_inner =>
+                {
+                    let (inner, plain) = matched.split_inner_vlan();
+                    let b = self.meta.unknown(
+                        inner,
+                        ReasonCode::UnknownAttribute,
+                        format!(
+                            "{from} to port {port} {}, the far end keeps no inner tag",
+                            tags.text()
+                        ),
+                        &c,
+                        state,
+                    );
+                    push_nonempty(&mut out, b.with_spans(leg.spans.clone()));
+                    plain
+                }
+                _ => matched,
+            };
+            if matched.is_empty() {
+                continue;
+            }
             let b = match &leg.far {
                 FarEnd::Port { port, tags, peer } => {
                     let (out, text) = if leg.port_based {
