@@ -167,7 +167,9 @@ fn run(t: &Twin, dst: &str) -> Answer {
 }
 
 fn functions(a: &Answer, branch: usize) -> Vec<String> {
-    a.branches()[branch]
+    a.branches()
+        .nth(branch)
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.function.to_string())
@@ -221,7 +223,7 @@ fn a_path_to_a_host_behind_the_hub_has_one_candidate_for_each_tunnel_that_is_up(
     no_lan_bgp(&mut m);
     let t = twin(&m);
     let a = run(&t, "10.20.20.10");
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2);
     for (i, transport) in ["public", "private/MPLS-A"].iter().enumerate() {
         let f = functions(&a, i);
@@ -287,7 +289,7 @@ fn candidates_with_the_same_result_give_that_result() {
     no_lan_bgp(&mut m);
     let t = twin(&m);
     let a = run(&t, "10.20.20.1");
-    assert_eq!(a.branches().len(), 2);
+    assert_eq!(a.branches().count(), 2);
     let v = a.verdict().expect("one result");
     assert!(matches!(v, Verdict::Deliver(_)), "{v:?}");
 }
@@ -316,7 +318,7 @@ fn candidates_with_different_results_are_unknown() {
     sync_state(&mut m);
     let t = twin(&m);
     let a = run(&t, "10.20.20.1");
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2);
     let kinds: Vec<VerdictKind> = b.iter().map(|x| x.verdict.kind()).collect();
     assert!(kinds.contains(&VerdictKind::Deliver), "{kinds:?}");
@@ -355,11 +357,14 @@ fn a_tunnel_that_is_down_is_no_candidate() {
     link_state(&mut m, 1, "DISCONNECTED", 1, 1);
     let t = twin(&m);
     let a = run(&t, "10.20.20.10");
-    assert_eq!(a.branches().len(), 1);
+    assert_eq!(a.branches().count(), 1);
     let f = functions(&a, 0);
     has(&f, &format!("{STORE}/transport/private/MPLS-A/route"));
     has(&f, &format!("{HUB}/vcmp/decap"));
-    let step = a.branches()[0]
+    let step = a
+        .branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .find(|s| s.function.as_str() == SELECT)
@@ -421,7 +426,7 @@ fn the_business_policy_sends_the_packets_of_a_backhaul_rule_to_the_hub() {
     );
     let t = twin(&m);
     let a = run(&t, "198.51.100.200");
-    assert_eq!(a.branches().len(), 2);
+    assert_eq!(a.branches().count(), 2);
     for i in 0..2 {
         let f = functions(&a, i);
         let at = |name: &str| {
@@ -470,7 +475,10 @@ fn a_direct_rule_leaves_the_twin_at_the_wan_interface() {
     for want in ["policy/1", "direct/1", "snat", "nexthop/direct", "exit/GE2"] {
         has(&f, &format!("{BR}/{want}"));
     }
-    let snat = a.branches()[0]
+    let snat = a
+        .branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .find(|s| s.function.as_str() == format!("{BR}/snat"))
@@ -577,7 +585,7 @@ fn the_hub_of_a_cluster_with_a_path_in_sdwan_peers_is_the_far_end() {
     backhaul_to_the_cluster(&mut m);
     let t = twin(&m);
     let a = run(&t, "198.51.100.200");
-    assert_eq!(a.branches().len(), 2);
+    assert_eq!(a.branches().count(), 2);
     for i in 0..2 {
         let f = functions(&a, i);
         has(&f, BACKHAUL);
@@ -598,7 +606,7 @@ fn the_edges_and_the_transports_of_2_enterprises_stay_apart() {
     let a = Executor::new(&t)
         .run(&Query::path(&t, &h).with_ingress("vco-orch1-ent-2/edge/e-br", "users"))
         .expect("the query runs");
-    assert_eq!(a.branches().len(), 2);
+    assert_eq!(a.branches().count(), 2);
     for b in a.branches() {
         for s in &b.steps {
             assert!(
@@ -627,8 +635,8 @@ fn each_edge_has_its_coverage_and_the_same_sections_give_the_same_twin() {
         let a = run(&t1, dst);
         let b = run(&t2, dst);
         assert_eq!(format!("{:?}", a.verdict()), format!("{:?}", b.verdict()));
-        assert_eq!(a.branches().len(), b.branches().len());
-        for i in 0..a.branches().len() {
+        assert_eq!(a.branches().count(), b.branches().count());
+        for i in 0..a.branches().count() {
             assert_eq!(functions(&a, i), functions(&b, i));
         }
     }
@@ -772,7 +780,7 @@ fn a_host_behind_an_estate_switch_reaches_a_host_behind_the_hub_through_the_bran
     let a = Executor::new(&t)
         .run(&Query::path(&t, &h).without_reply())
         .expect("the query runs");
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2, "{notes:#?}");
     for (i, branch) in b.iter().enumerate() {
         let f = functions(&a, i);
@@ -813,7 +821,7 @@ fn the_outer_packet_of_a_tunnel_goes_through_the_estate_router_of_the_wan_gatewa
     let notes = e.notes.clone();
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "10.20.20.10");
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2, "{notes:#?}");
     let wan = format!("{BR}/out/GE1");
     let i = (0..b.len())
@@ -849,7 +857,7 @@ fn the_outer_packet_of_a_tunnel_to_a_wan_gateway_on_an_svi_is_unknown() {
     );
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "10.20.20.10");
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     let unknown = format!("{BR}/wan/unknown/GE1");
     let i = (0..b.len())
         .find(|i| functions(&a, *i).contains(&unknown))
@@ -900,7 +908,7 @@ fn a_link_down_and_device_down_on_a_velocloud_edge_update_wan_and_lan_forwarding
     .build()
     .expect("the twin builds");
     let a = run(&t, "198.51.100.200");
-    assert_eq!(a.branches().len(), 1);
+    assert_eq!(a.branches().count(), 1);
     let f = functions(&a, 0);
     has(&f, BACKHAUL);
     has(&f, &format!("{STORE}/transport/private/MPLS-A/route"));

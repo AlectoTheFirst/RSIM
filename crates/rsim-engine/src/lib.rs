@@ -7,7 +7,7 @@ pub mod twin;
 
 pub use answer::{
     Answer, BranchView, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply,
-    ReplyResult, Run, RunBody, Summary,
+    ReplyResult, Run, RunBody, RunBranches, Summary,
 };
 pub use exec::{
     ExecError, ExecOptions, Executor, Query, Sweep, check_contract, check_partition, check_shape,

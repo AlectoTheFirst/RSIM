@@ -279,7 +279,7 @@ fn a_replace_section_layer_needs_the_hash_of_the_config_of_the_snapshot() {
             .with_ingress("r1", "Ethernet1/3")
             .without_reply();
         let a = rsim_engine::Executor::new(&loaded.twin).run(&q).unwrap();
-        for s in &a.branches()[0].steps {
+        for s in a.branches().next().unwrap().steps {
             let f = s.function.to_string();
             let d = f.split('/').next().unwrap().to_string();
             if out.last() != Some(&d) {

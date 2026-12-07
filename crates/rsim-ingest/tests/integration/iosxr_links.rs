@@ -300,7 +300,6 @@ fn run(t: &Twin, h: &Header, device: &str, ingress: &str, reply: bool) -> Answer
 /// The verdict of each branch, and the functions and reasons of its steps.
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -570,7 +569,7 @@ fn a_path_crosses_from_the_router_to_the_switch() {
     }
     // The link step names the speed of both ends, and the frame leaves
     // with the MAC of the bundle and no tag.
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let out = b
         .steps
         .iter()
@@ -615,7 +614,7 @@ fn a_sub_interface_sends_its_dot1q_vlan_to_the_active_router_of_the_group() {
     ] {
         assert!(has(&steps, f), "{f} not in {steps:#?}");
     }
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let out = b
         .steps
         .iter()
@@ -1068,7 +1067,7 @@ fn the_links_carry_their_provenance() {
         "203.0.113.1",
         false,
     );
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let files: BTreeSet<String> = b
         .steps
         .iter()

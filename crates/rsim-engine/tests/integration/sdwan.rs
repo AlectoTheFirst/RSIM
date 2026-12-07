@@ -42,7 +42,9 @@ fn code(v: &Verdict) -> Option<ReasonCode> {
 }
 
 fn functions(a: &Answer, branch: usize) -> Vec<String> {
-    a.branches()[branch]
+    a.branches()
+        .nth(branch)
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.function.to_string())
@@ -61,7 +63,7 @@ fn dns() -> Header {
 fn each_tunnel_is_a_candidate_and_both_deliver() {
     let twin = twin(SdwanOpts::default());
     let a = run(&twin, &web());
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2);
     for (i, transport) in ["internet", "mpls"].iter().enumerate() {
         assert_eq!(b[i].verdict, &deliver("host9"));
@@ -95,7 +97,7 @@ fn each_tunnel_is_a_candidate_and_both_deliver() {
 fn the_packets_on_a_transport_have_the_vcmp_header_and_the_inner_header() {
     let twin = twin(SdwanOpts::default());
     let a = run(&twin, &web());
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let step = b
         .steps
         .iter()
@@ -128,7 +130,7 @@ fn candidates_with_different_results_give_unknown() {
         ..SdwanOpts::default()
     });
     let a = run(&twin, &web());
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2);
     assert_eq!(code(b[0].verdict), Some(ReasonCode::Denied));
     assert_eq!(b[0].steps.last().unwrap().function.as_str(), "internet/acl");
@@ -151,7 +153,7 @@ fn a_tunnel_that_is_down_is_no_candidate() {
         ..SdwanOpts::default()
     });
     let a = run(&twin, &web());
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(b[0].verdict, &deliver("host9"));
     let f = functions(&a, 0);
@@ -173,7 +175,7 @@ fn a_tunnel_state_that_is_not_collected_gives_unknown() {
         ..SdwanOpts::default()
     });
     let a = run(&twin, &web());
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(code(b[0].verdict), Some(ReasonCode::NotCollected));
     assert_eq!(b[0].steps.last().unwrap().function.as_str(), SELECT);
@@ -186,14 +188,14 @@ fn a_steering_rule_keeps_only_the_tunnels_of_its_link() {
         ..SdwanOpts::default()
     });
     let a = run(&twin, &dns());
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(b[0].verdict, &deliver("host9"));
     let f = functions(&a, 0);
     assert!(f.contains(&"mpls/route".to_string()), "{f:?}");
     assert!(!f.contains(&"internet/route".to_string()), "{f:?}");
     // A packet that the rule does not match has both candidates.
-    assert_eq!(run(&twin, &web()).branches().len(), 2);
+    assert_eq!(run(&twin, &web()).branches().count(), 2);
 }
 
 #[test]
@@ -204,13 +206,13 @@ fn a_steering_rule_with_no_tunnel_up_on_its_link_drops() {
         ..SdwanOpts::default()
     });
     let a = run(&twin, &dns());
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(code(b[0].verdict), Some(ReasonCode::NoNeighbour));
     assert_eq!(b[0].steps.last().unwrap().function.as_str(), SELECT);
     // A packet that the rule does not match goes on the other tunnel.
     let web = run(&twin, &web());
-    assert_eq!(web.branches().len(), 1);
+    assert_eq!(web.branches().count(), 1);
     assert_eq!(web.verdict(), Some(&deliver("host9")));
 }
 
@@ -221,7 +223,7 @@ fn the_firewall_of_the_branch_drops_before_the_overlay() {
         ..SdwanOpts::default()
     });
     let a = run(&twin, &tcp("10.1.0.10", 40000, "10.9.0.10", 23));
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(code(b[0].verdict), Some(ReasonCode::Denied));
     assert_eq!(
@@ -230,7 +232,7 @@ fn the_firewall_of_the_branch_drops_before_the_overlay() {
     );
     // A packet that the firewall permits has both candidates.
     let web = run(&twin, &web());
-    assert_eq!(web.branches().len(), 2);
+    assert_eq!(web.branches().count(), 2);
     assert_eq!(web.verdict(), Some(&deliver("host9")));
 }
 
@@ -238,7 +240,7 @@ fn the_firewall_of_the_branch_drops_before_the_overlay() {
 fn the_business_policy_sends_internet_packets_direct() {
     let twin = twin(SdwanOpts::default());
     let a = run(&twin, &tcp("10.1.0.10", 40000, "192.0.2.80", 443));
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(b[0].verdict, &exit("internet", "eth0"));
     let f = functions(&a, 0);
@@ -258,7 +260,7 @@ fn the_business_policy_sends_internet_packets_direct() {
 fn the_business_policy_backhauls_dns_packets_to_the_hub() {
     let twin = twin(SdwanOpts::default());
     let a = run(&twin, &udp("10.1.0.10", 40000, "192.0.2.53", 53));
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2);
     for (i, transport) in ["internet", "mpls"].iter().enumerate() {
         assert_eq!(b[i].verdict, &exit("hub1", "eth8"));

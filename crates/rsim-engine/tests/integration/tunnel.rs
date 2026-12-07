@@ -31,7 +31,9 @@ fn code(v: &Verdict) -> Option<ReasonCode> {
 }
 
 fn functions(a: &Answer, branch: usize) -> Vec<String> {
-    a.branches()[branch]
+    a.branches()
+        .nth(branch)
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.function.to_string())
@@ -71,7 +73,7 @@ fn a_set_of_a_final_answer_keeps_its_canonical_edge_in_a_later_operation() {
     let twin = twin();
     let h = tcp("10.1.0.10", 40000, "10.2.0.10", 22);
     let a = run(&twin, &h);
-    let s = a.branches()[0].packets.clone();
+    let s = a.branches().next().unwrap().packets.clone();
     assert_eq!(s.arena().table_entries(), 0);
     let part = s.rewrite(&rsim_core::Rewrite {
         dst_port: Some(FieldValue::Known(23)),
@@ -100,7 +102,7 @@ fn a_set_of_a_final_answer_keeps_its_canonical_edge_in_a_later_operation() {
 fn the_tunnel_crosses_each_spine_and_the_reply_comes_back() {
     let twin = twin();
     let a = run(&twin, &tcp("10.1.0.10", 40000, "10.2.0.10", 22));
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 2);
     for (i, spine) in ["spine1", "spine2"].iter().enumerate() {
         assert_eq!(b[i].verdict, &deliver("host2"));
@@ -123,7 +125,7 @@ fn the_tunnel_crosses_each_spine_and_the_reply_comes_back() {
 fn the_packets_on_the_spine_have_the_outer_header_and_the_inner_header() {
     let twin = twin();
     let a = run(&twin, &tcp("10.1.0.10", 40000, "10.2.0.10", 22));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let spine = b
         .steps
         .iter()
@@ -145,7 +147,7 @@ fn the_packets_on_the_spine_have_the_outer_header_and_the_inner_header() {
 fn the_spine_acl_on_the_outer_header_drops_one_path() {
     let twin = twin();
     let a = run(&twin, &udp("10.1.0.10", 40000, "10.3.0.10", 53));
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b[0].verdict, &deliver("host3"));
     assert_eq!(code(b[1].verdict), Some(ReasonCode::Denied));
     assert_eq!(b[1].steps.last().unwrap().function.as_str(), "spine2/acl");
@@ -156,7 +158,7 @@ fn the_spine_acl_on_the_outer_header_drops_one_path() {
 fn a_spine_with_no_route_to_the_tunnel_end_drops_its_path() {
     let twin = twin();
     let a = run(&twin, &udp("10.1.0.10", 40000, "10.4.0.10", 53));
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(code(b[0].verdict), Some(ReasonCode::NoRoute));
     assert_eq!(b[0].steps.last().unwrap().function.as_str(), "spine1/route");
     assert_eq!(b[1].verdict, &deliver("host4"));
@@ -175,7 +177,7 @@ fn a_set_query_to_two_hosts_drops_only_the_tunnel_to_leaf3_on_spine2() {
     let set = PacketSet::from_spec(&arena, &spec);
     let q = Query::set(set).with_ingress(DeviceId::new("leaf1"), InterfaceId::new("eth9"));
     let a = Executor::new(&twin).run(&q).expect("query runs");
-    let kinds: Vec<VerdictKind> = a.branches().iter().map(|b| b.verdict.kind()).collect();
+    let kinds: Vec<VerdictKind> = a.branches().map(|b| b.verdict.kind()).collect();
     assert!(kinds.contains(&VerdictKind::Deliver));
     assert!(kinds.contains(&VerdictKind::Drop));
     for b in a.branches() {
@@ -211,7 +213,7 @@ fn a_packet_that_is_encapsulated_already_is_unknown_at_the_tunnel_end() {
         .with_ingress(DeviceId::new("leaf1"), InterfaceId::new("eth9"))
         .without_reply();
     let a = Executor::new(&twin).run(&q).expect("query runs");
-    let b = a.branches();
+    let b: Vec<_> = a.branches().collect();
     assert_eq!(b.len(), 1);
     assert_eq!(code(b[0].verdict), Some(ReasonCode::Nested));
     assert_eq!(
@@ -225,7 +227,7 @@ fn the_trace_holds_the_vxlan_overhead_and_the_path_mtu_is_an_upper_bound_with_no
     use rsim_core::{MtuCondition, MtuGap};
     let twin = twin();
     let a = run(&twin, &tcp("10.1.0.10", 40000, "10.2.0.10", 22));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let mtu = |f: &str| {
         b.steps
             .iter()

@@ -213,7 +213,6 @@ fn run(t: &Twin, ingress: &str, src: &str, dst: &str, proto: u8, port: u16) -> A
 /// The verdict of each branch, and the functions and reasons of its steps.
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -2263,8 +2262,7 @@ interface Ethernet1/1
 /// The lines of the spans of the step of `function` in the config.
 fn config_lines(a: &Answer, function: &str) -> Vec<(u32, u32)> {
     a.branches()
-        .iter()
-        .flat_map(|b| b.steps.iter())
+        .flat_map(|b| b.steps.into_iter())
         .filter(|s| s.function.to_string() == function)
         .flat_map(|s| s.provenance.iter())
         .filter(|s| s.file.starts_with("leaf1/config"))

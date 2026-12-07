@@ -42,7 +42,7 @@ fn a_reply_through_a_source_nat_that_selects_a_port_matches_its_session() {
         panic!("{:?}", a.summary)
     };
     assert!(r.detail.contains("source port unknown"), "{r:?}");
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let snat = b
         .steps
         .iter()
@@ -379,7 +379,7 @@ fn the_copies_of_2_multicast_routes_keep_the_partition_of_each_route() {
                     .without_reply(),
             )
             .unwrap();
-        a.branches().len()
+        a.branches().count()
     };
     assert_eq!(copies(&one), 2);
     assert_eq!(copies(&two), 3);
@@ -481,13 +481,13 @@ fn render(a: &Answer) -> String {
             );
         }
     }
-    for r in &a.replies {
-        match &r.result {
+    for (i, r) in a.forward_replies() {
+        match r {
             ReplyResult::Ran(x) => {
-                out += &format!("reply {}\n{}", r.forward_branch, render(x));
+                out += &format!("reply {i}\n{}", render(x));
             }
             ReplyResult::NotRun(d) => {
-                out += &format!("reply {} not run {d}\n", r.forward_branch);
+                out += &format!("reply {i} not run {d}\n");
             }
         }
     }

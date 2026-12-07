@@ -107,7 +107,6 @@ fn run_from(t: &Twin, ingress: &str, src: &str, sport: u16, dst: &str, port: u16
 /// The verdict of each branch, and the functions and reasons of its steps.
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -142,8 +141,7 @@ fn rib_line(text: &str) -> u32 {
 /// The provenance of the step of a function, as `file:first-last`.
 fn spans_of(a: &Answer, function: &str) -> Vec<String> {
     a.branches()
-        .iter()
-        .flat_map(|b| b.steps.iter())
+        .flat_map(|b| b.steps.into_iter())
         .filter(|s| s.function.to_string() == function)
         .flat_map(|s| s.provenance.iter())
         .map(|s| format!("{}:{}-{}", s.file, s.first_line, s.last_line))
@@ -648,8 +646,7 @@ fn equal_cost_paths_are_a_forwarding_choice() {
     assert!(has(&v[1].1, "via 198.51.100.5 on GigabitEthernet0/0/4"));
     let counts: Vec<u32> = a
         .branches()
-        .iter()
-        .flat_map(|b| b.steps.iter())
+        .flat_map(|b| b.steps.into_iter())
         .filter_map(|s| s.alternative.as_ref().map(|x| x.count))
         .collect();
     assert_eq!(counts, [2, 2]);
@@ -1178,7 +1175,9 @@ fn a_vrf_with_a_dynamic_protocol_and_no_printed_table_is_unknown_outside_its_rou
 
 /// The functions, reasons and provenance of the steps of the one branch.
 fn provenance(a: &Answer) -> Vec<String> {
-    a.branches()[0]
+    a.branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .map(|s| {

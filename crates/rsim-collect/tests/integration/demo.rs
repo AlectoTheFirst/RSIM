@@ -95,7 +95,6 @@ fn run(t: &Twin, src: &str, dst: &str, proto: u8, port: u16) -> Answer {
 /// The kind and the text of the verdict of each branch.
 fn verdicts(a: &Answer) -> Vec<(VerdictKind, String)> {
     a.branches()
-        .iter()
         .map(|b| (b.verdict.kind(), format!("{:?}", b.verdict)))
         .collect()
 }

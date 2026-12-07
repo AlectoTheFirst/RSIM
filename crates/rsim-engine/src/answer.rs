@@ -170,25 +170,27 @@ pub struct Run {
 }
 
 impl Run {
-    /// The branches of the run in a fixed depth-first order. The index of a
-    /// branch counts in the run, and `run` is the index of the run.
-    pub fn branches(&self, run: usize) -> Vec<BranchView<'_>> {
-        let mut out = Vec::new();
-        match &self.body {
-            RunBody::Ended(end) => out.push(BranchView {
-                index: 0,
-                run,
-                steps: Vec::new(),
-                verdict: &end.verdict,
-                ctx: &end.ctx,
-                state: &end.state,
-                packets: &self.input,
-                delay: Delay::zero(),
-                mtu: None,
-            }),
-            RunBody::Walked(nodes) => walk_branches(nodes, run, &mut out),
+    /// The branches of the run in a fixed depth-first order, made one at a
+    /// time from the DAG of its nodes. The index of a branch counts in the
+    /// run, and `run` is the index of the run.
+    pub fn branches(&self, run: usize) -> RunBranches<'_> {
+        let (ended, nodes) = match &self.body {
+            RunBody::Ended(end) => (Some(end.as_ref()), &[][..]),
+            RunBody::Walked(nodes) => (None, nodes.as_slice()),
+        };
+        RunBranches {
+            run,
+            input: &self.input,
+            ended,
+            nodes,
+            path: Vec::new(),
+            stack: if nodes.is_empty() {
+                Vec::new()
+            } else {
+                vec![(0, 0)]
+            },
+            index: 0,
         }
-        out
     }
 
     /// The number of branches of the run, as in [`Run::branches`], from the
@@ -227,13 +229,20 @@ pub struct BranchView<'a> {
     /// The MTU of the path. `None` if no step is a link and no step has a
     /// gap.
     pub mtu: Option<PathMtu>,
+    /// The index of the node and of the edge of the end of the branch in the
+    /// nodes of its run. `None` for a run that ended before a function.
+    pub end: Option<(usize, usize)>,
 }
 
-/// The answer to the reply of one delivered forward branch.
+/// The answer to the reply of the delivered forward branches that end at
+/// one edge of a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
-    /// The index of the forward branch in [`Answer::branches`].
-    pub forward_branch: usize,
+    /// The index of the run in [`Answer::runs`].
+    pub run: usize,
+    /// The index of the node and of the edge of the end in the nodes of the
+    /// run.
+    pub end: (usize, usize),
     pub result: ReplyResult,
 }
 
@@ -264,21 +273,49 @@ pub struct Answer {
     pub runs: Vec<Run>,
     /// The result over all paths, for each part of the input.
     pub summary: Vec<Part>,
-    /// The replies, one for each delivered forward branch, in branch order.
+    /// The replies, one for each edge of a run that ends a delivered
+    /// branch, run by run in the order of the first branch through each
+    /// edge.
     pub replies: Vec<Reply>,
 }
 
 impl Answer {
-    /// All branches in a fixed depth-first order, run by run.
-    pub fn branches(&self) -> Vec<BranchView<'_>> {
-        let mut out: Vec<BranchView<'_>> = Vec::new();
-        for (r, run) in self.runs.iter().enumerate() {
-            for mut b in run.branches(r) {
-                b.index = out.len();
-                out.push(b);
-            }
-        }
-        out
+    /// All branches in a fixed depth-first order, run by run, made one at a
+    /// time. The index of a branch counts over all runs.
+    pub fn branches(&self) -> impl Iterator<Item = BranchView<'_>> + '_ {
+        self.runs
+            .iter()
+            .enumerate()
+            .flat_map(|(r, run)| run.branches(r))
+            .enumerate()
+            .map(|(i, mut b)| {
+                b.index = i;
+                b
+            })
+    }
+
+    /// The number of branches of all runs, from [`Run::branch_count`]. The
+    /// count saturates at `usize::MAX`.
+    pub fn branch_count(&self) -> usize {
+        self.runs
+            .iter()
+            .fold(0usize, |n, r| n.saturating_add(r.branch_count()))
+    }
+
+    /// The reply of the delivered branch `b` of this answer.
+    pub fn reply_for(&self, b: &BranchView<'_>) -> Option<&ReplyResult> {
+        let end = b.end?;
+        self.replies
+            .iter()
+            .find(|r| r.run == b.run && r.end == end)
+            .map(|r| &r.result)
+    }
+
+    /// The index and the reply of each delivered branch with a reply, in
+    /// branch order, made one at a time.
+    pub fn forward_replies(&self) -> impl Iterator<Item = (usize, &ReplyResult)> + '_ {
+        self.branches()
+            .filter_map(|b| self.reply_for(&b).map(|r| (b.index, r)))
     }
 
     /// The verdict, if every part has the same verdict on every path.
@@ -298,11 +335,14 @@ impl Answer {
         }
     }
 
+    /// The answer of the reply of the branch with the index `branch`, if the
+    /// reply ran.
     pub fn reply_of(&self, branch: usize) -> Option<&Answer> {
-        self.replies.iter().find_map(|r| match &r.result {
-            ReplyResult::Ran(a) if r.forward_branch == branch => Some(a.as_ref()),
-            _ => None,
-        })
+        let b = self.branches().nth(branch)?;
+        match self.reply_for(&b)? {
+            ReplyResult::Ran(a) => Some(a.as_ref()),
+            ReplyResult::NotRun(_) => None,
+        }
     }
 }
 
@@ -342,43 +382,110 @@ fn path_count(nodes: &[ExecNode]) -> usize {
     count[0].unwrap_or(0)
 }
 
-fn walk_branches<'a>(nodes: &'a [ExecNode], run: usize, out: &mut Vec<BranchView<'a>>) {
-    let mut path: Vec<&TraceStep> = Vec::new();
-    // (node, next edge). The path holds the step into each open node
-    // after the root.
+/// The branches of one run in depth-first order ([`Run::branches`]). It
+/// holds the steps of one path at a time.
+#[derive(Clone, Debug)]
+pub struct RunBranches<'a> {
+    run: usize,
+    input: &'a PacketSet,
+    ended: Option<&'a End>,
+    nodes: &'a [ExecNode],
+    /// The step into each open node after the root.
+    path: Vec<&'a TraceStep>,
+    /// The open nodes, each with its next edge.
+    stack: Vec<(usize, usize)>,
+    index: usize,
+}
+
+impl<'a> Iterator for RunBranches<'a> {
+    type Item = BranchView<'a>;
+
+    fn next(&mut self) -> Option<BranchView<'a>> {
+        if let Some(end) = self.ended.take() {
+            return Some(BranchView {
+                index: 0,
+                run: self.run,
+                steps: Vec::new(),
+                verdict: &end.verdict,
+                ctx: &end.ctx,
+                state: &end.state,
+                packets: self.input,
+                delay: Delay::zero(),
+                mtu: None,
+                end: None,
+            });
+        }
+        let nodes = self.nodes;
+        while let Some(top) = self.stack.last_mut() {
+            let (n, e) = *top;
+            let Some(edge) = nodes[n].edges.get(e) else {
+                self.stack.pop();
+                if !self.stack.is_empty() {
+                    self.path.pop();
+                }
+                continue;
+            };
+            top.1 += 1;
+            self.path.push(&edge.step);
+            if let Some(child) = edge.next {
+                self.stack.push((child, 0));
+                continue;
+            }
+            let view = edge.end.as_ref().map(|end| {
+                let path = &self.path;
+                BranchView {
+                    index: self.index,
+                    run: self.run,
+                    steps: path.clone(),
+                    verdict: &end.verdict,
+                    ctx: &end.ctx,
+                    state: &end.state,
+                    packets: &edge.step.output,
+                    delay: path.iter().fold(Delay::zero(), |d, s| d.add(&s.delay)),
+                    mtu: PathMtu::of(path.iter().map(|s| (&s.function, s.mtu.as_ref()))),
+                    end: Some((n, e)),
+                }
+            });
+            self.path.pop();
+            if let Some(v) = view {
+                self.index += 1;
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+/// Each edge of `nodes` that ends a branch, with the index of its node and
+/// of the edge, in the order of the first branch through it in
+/// [`Run::branches`]. Each node is visited once.
+pub(crate) fn branch_ends(nodes: &[ExecNode]) -> Vec<((usize, usize), &ExecEdge, &End)> {
+    let mut out = Vec::new();
+    if nodes.is_empty() {
+        return out;
+    }
+    let mut seen = vec![false; nodes.len()];
+    seen[0] = true;
     let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
     while let Some(top) = stack.last_mut() {
         let (n, e) = *top;
         let Some(edge) = nodes[n].edges.get(e) else {
             stack.pop();
-            if !stack.is_empty() {
-                path.pop();
-            }
             continue;
         };
         top.1 += 1;
-        path.push(&edge.step);
-        if let Some(child) = edge.next {
-            stack.push((child, 0));
-            continue;
+        match (edge.next, &edge.end) {
+            (Some(child), _) => {
+                if !seen[child] {
+                    seen[child] = true;
+                    stack.push((child, 0));
+                }
+            }
+            (None, Some(end)) => out.push(((n, e), edge, end)),
+            (None, None) => {}
         }
-        if let Some(end) = &edge.end {
-            let delay = path.iter().fold(Delay::zero(), |d, s| d.add(&s.delay));
-            let mtu = PathMtu::of(path.iter().map(|s| (&s.function, s.mtu.as_ref())));
-            out.push(BranchView {
-                index: out.len(),
-                run,
-                steps: path.clone(),
-                verdict: &end.verdict,
-                ctx: &end.ctx,
-                state: &end.state,
-                packets: &edge.step.output,
-                delay,
-                mtu,
-            });
-        }
-        path.pop();
     }
+    out
 }
 
 /// Combines the results of the ECMP paths of one forwarding choice.
