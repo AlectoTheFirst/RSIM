@@ -666,9 +666,9 @@ impl OspfProfile {
     ///   14787), and the releases before it take 0. With no configured
     ///   cost, both take 0 (`ospf6_interface_get_cost` in
     ///   `ospf6d/ospf6_interface.c`). A configured cost that differs from the
-    ///   collected cost, and a collected cost other than 0 with no
-    ///   configured cost, are not known, because the release of FRR is not
-    ///   known.
+    ///   collected cost, a collected cost other than 0 with no configured
+    ///   cost, and a configured cost other than 0 with no collected cost
+    ///   are not known, because the release of FRR is not known.
     /// - IOS-XE, IOS-XR and NX-OS: the configured cost, else the collected
     ///   cost, else 1 for OSPFv2 (the loopback cost of the Cisco platforms,
     ///   an owner decision) and 0 for OSPFv3 (RFC 5340 section 4.4.3.9).
@@ -686,6 +686,7 @@ impl OspfProfile {
                 match (configured, collected) {
                     (Some(a), Some(b)) if a != b => None,
                     (None, Some(b)) if b != 0 => None,
+                    (Some(a), None) if a != 0 => None,
                     _ => Some(collected.or(configured).unwrap_or(0)),
                 }
             }
