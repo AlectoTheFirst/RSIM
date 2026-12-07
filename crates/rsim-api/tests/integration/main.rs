@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod blast;
 mod drafts;
+mod github;
 mod impact;
 mod inventory;
 mod scenarios;
