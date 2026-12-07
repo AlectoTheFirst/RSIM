@@ -1786,16 +1786,25 @@ fn mac_loop() -> TwinBuilder {
 }
 
 #[test]
-fn a_routing_loop_that_rewrites_unstated_macs_is_one_branch() {
+fn a_routing_loop_that_rewrites_unstated_macs_ends_in_a_loop_on_each_branch() {
     let twin = mac_loop().build().unwrap();
     let q =
         Query::path(&twin, &tcp("192.0.2.10", 40000, "203.0.113.1", 80)).with_ingress("r1", "eth1");
     let a = Executor::new(&twin).run(&q).unwrap();
-    assert_eq!(a.branches().count(), 1);
-    assert!(matches!(
-        a.verdict(),
-        Some(Verdict::Drop(r)) if r.code == ReasonCode::Loop
-    ));
+    // The requests whose MACs are those of the second arrival at r1 loop at
+    // r1. All other requests loop at r2 after 1 more round.
+    let ends: Vec<String> = a
+        .branches()
+        .map(|br| match br.verdict {
+            Verdict::Drop(r) if r.code == ReasonCode::Loop => r.detail.clone(),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert_eq!(
+        a.single_summary(),
+        Some(&Summary::SameKind(rsim_core::VerdictKind::Drop))
+    );
 }
 
 #[test]

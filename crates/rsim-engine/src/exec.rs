@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, DdError, Destination, DeviceId, FlowState, FunctionId,
@@ -259,7 +259,7 @@ struct RunOut {
     replies: RunReplies,
 }
 
-/// The arenas of the query that runs.
+/// The arenas of one query. Each call of [`Executor::run`] has its own.
 #[derive(Default)]
 struct Arenas {
     /// Each arena that the query made.
@@ -268,10 +268,18 @@ struct Arenas {
     replies: Option<Arc<SetArena>>,
 }
 
+impl Arenas {
+    fn made(&mut self, a: Arc<SetArena>) -> Arc<SetArena> {
+        self.made.push(Arc::downgrade(&a));
+        a
+    }
+}
+
+/// Runs queries on a twin. Queries on one executor can run at the same
+/// time from many threads.
 pub struct Executor<'t> {
     twin: &'t Twin,
     opts: ExecOptions,
-    arenas: Mutex<Arenas>,
 }
 
 impl<'t> Executor<'t> {
@@ -280,39 +288,26 @@ impl<'t> Executor<'t> {
     }
 
     pub fn with_options(twin: &'t Twin, opts: ExecOptions) -> Self {
-        Executor {
-            twin,
-            opts,
-            arenas: Mutex::new(Arenas::default()),
-        }
-    }
-
-    fn arenas(&self) -> std::sync::MutexGuard<'_, Arenas> {
-        self.arenas.lock().unwrap_or_else(|e| e.into_inner())
+        Executor { twin, opts }
     }
 
     /// A new arena of the query.
-    fn arena(&self, budget: Option<usize>) -> Arc<SetArena> {
-        self.made(self.twin.arena(budget))
+    fn arena(&self, arenas: &mut Arenas, budget: Option<usize>) -> Arc<SetArena> {
+        arenas.made(self.twin.arena(budget))
     }
 
     /// A new arena for one run of a query of the mode `mode`.
-    fn run_arena(&self, budget: Option<usize>, mode: Mode) -> Arc<SetArena> {
-        self.made(self.twin.run_arena(budget, mode))
-    }
-
-    fn made(&self, a: Arc<SetArena>) -> Arc<SetArena> {
-        self.arenas().made.push(Arc::downgrade(&a));
-        a
+    fn run_arena(&self, arenas: &mut Arenas, budget: Option<usize>, mode: Mode) -> Arc<SetArena> {
+        arenas.made(self.twin.run_arena(budget, mode))
     }
 
     /// The one arena of the summaries of the replies of the query.
-    fn reply_summary_arena(&self) -> Arc<SetArena> {
-        if let Some(a) = &self.arenas().replies {
+    fn reply_summary_arena(&self, arenas: &mut Arenas) -> Arc<SetArena> {
+        if let Some(a) = &arenas.replies {
             return Arc::clone(a);
         }
-        let a = self.arena(None);
-        self.arenas().replies = Some(Arc::clone(&a));
+        let a = self.arena(arenas, None);
+        arenas.replies = Some(Arc::clone(&a));
         a
     }
 
@@ -320,9 +315,8 @@ impl<'t> Executor<'t> {
     /// each arena that the query made free their operation tables
     /// (`SetArena::release_tables`).
     pub fn run(&self, q: &Query) -> Result<Answer, ExecError> {
-        *self.arenas() = Arenas::default();
-        let answer = self.run_query(q);
-        let arenas = std::mem::take(&mut *self.arenas());
+        let mut arenas = Arenas::default();
+        let answer = self.run_query(q, &mut arenas);
         for a in arenas.made.iter().filter_map(Weak::upgrade) {
             a.release_tables();
         }
@@ -330,14 +324,14 @@ impl<'t> Executor<'t> {
         answer
     }
 
-    fn run_query(&self, q: &Query) -> Result<Answer, ExecError> {
+    fn run_query(&self, q: &Query, arenas: &mut Arenas) -> Result<Answer, ExecError> {
         let mut outs = Vec::new();
         let mut count = Count::default();
         let summary_arena =
             if q.packets.arena().budget().is_none() && q.packets.arena().fault().is_none() {
                 Arc::clone(q.packets.arena())
             } else {
-                self.arena(None)
+                self.arena(arenas, None)
             };
         for (set, ingress) in self.resolve(q)? {
             if set.is_empty() {
@@ -349,7 +343,7 @@ impl<'t> Executor<'t> {
                         && count.runs < self.opts.max_runs =>
                 {
                     let start = function.clone();
-                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count)?;
+                    self.run_part(&set, &ingress, &start, q, 0, &mut outs, &mut count, arenas)?;
                 }
                 Ingress::Found { .. } if count.branches >= self.opts.max_branches => {
                     let v = Verdict::Unknown(self.branch_limit());
@@ -471,27 +465,28 @@ impl<'t> Executor<'t> {
         pending: usize,
         outs: &mut Vec<RunOut>,
         count: &mut Count,
+        arenas: &mut Arenas,
     ) -> Result<(), ExecError> {
         count.runs += 1;
         let branches = count.branches;
-        let run = |sweep, count: &mut Count| {
+        let run = |sweep, count: &mut Count, arenas: &mut Arenas| {
             count.branches = branches;
-            let s = input.copy_to(&self.run_arena(self.opts.node_budget, q.mode));
+            let s = input.copy_to(&self.run_arena(arenas, self.opts.node_budget, q.mode));
             let state = FlowState::new();
             let r = fault_of(&s)
-                .and_then(|()| self.try_run(&s, ingress, start, q, state, sweep, count));
+                .and_then(|()| self.try_run(&s, ingress, start, q, state, sweep, count, arenas));
             let again = budget_after_sweep(&r, &s);
             (r, again)
         };
-        let r = match run(self.opts.sweep, count) {
-            (_, true) => run(Sweep::Off, count).0,
+        let r = match run(self.opts.sweep, count, arenas) {
+            (_, true) => run(Sweep::Off, count, arenas).0,
             (r, false) => r,
         };
         match r {
             Ok(out) => outs.push(out),
             Err(Stop::Fault(DdError::NodeBudget { budget })) => {
                 count.branches = branches;
-                let safe_input = input.copy_to(&self.arena(None));
+                let safe_input = input.copy_to(&self.arena(arenas, None));
                 let can_split = count.runs + pending + 1 < self.opts.max_runs;
                 let split = if can_split {
                     safe_input.split_on_first_bit()
@@ -500,8 +495,8 @@ impl<'t> Executor<'t> {
                 };
                 match split {
                     Some((a, b)) => {
-                        self.run_part(&a, ingress, start, q, pending + 1, outs, count)?;
-                        self.run_part(&b, ingress, start, q, pending, outs, count)?;
+                        self.run_part(&a, ingress, start, q, pending + 1, outs, count, arenas)?;
+                        self.run_part(&b, ingress, start, q, pending, outs, count, arenas)?;
                     }
                     None => {
                         let detail = if can_split {
@@ -538,6 +533,7 @@ impl<'t> Executor<'t> {
         state: FlowState,
         sweep: Sweep,
         count: &mut Count,
+        arenas: &mut Arenas,
     ) -> Result<RunOut, Stop> {
         let f = self
             .twin
@@ -572,7 +568,7 @@ impl<'t> Executor<'t> {
             body: RunBody::Walked(nodes),
         };
         let replies = if q.reply {
-            self.replies(&run, q.mode, count)?
+            self.replies(&run, q.mode, count, arenas)?
         } else {
             Vec::new()
         };
@@ -593,7 +589,13 @@ impl<'t> Executor<'t> {
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
     )]
-    fn replies(&self, run: &Run, mode: Mode, count: &mut Count) -> Result<RunReplies, Stop> {
+    fn replies(
+        &self,
+        run: &Run,
+        mode: Mode,
+        count: &mut Count,
+        arenas: &mut Arenas,
+    ) -> Result<RunReplies, Stop> {
         type Key<'a> = (
             &'a Destination,
             Option<&'a DeviceId>,
@@ -626,7 +628,7 @@ impl<'t> Executor<'t> {
             let result = match done.get(&key) {
                 Some(r) => r.clone(),
                 None => {
-                    let r = self.reply(packets, end, d, routed, mode, count)?;
+                    let r = self.reply(packets, end, d, routed, mode, count, arenas)?;
                     done.insert(key, r.clone());
                     r
                 }
@@ -637,7 +639,9 @@ impl<'t> Executor<'t> {
     }
 
     /// Builds and runs the reply of the packets `packets` that a branch with
-    /// the end `end` delivered.
+    /// the end `end` delivered. A fault of the reply packets other than the
+    /// node budget is the error of the query.
+    #[allow(clippy::too_many_arguments)]
     fn reply(
         &self,
         packets: &PacketSet,
@@ -646,6 +650,7 @@ impl<'t> Executor<'t> {
         routed: bool,
         mode: Mode,
         count: &mut Count,
+        arenas: &mut Arenas,
     ) -> Result<ReplyResult, Stop> {
         let e = match d {
             Destination::Endpoint(e) => e,
@@ -672,16 +677,20 @@ impl<'t> Executor<'t> {
             function: f.clone(),
             basis: IngressBasis::Reply,
         };
-        let reply_arena = self.run_arena(self.opts.node_budget, mode);
+        let reply_arena = self.run_arena(arenas, self.opts.node_budget, mode);
         let rs_fwd = packets.copy_to(&reply_arena);
         let rs = rs_fwd.reply();
-        if let Err(Stop::Fault(DdError::NodeBudget { budget })) = fault_of(&rs) {
-            return Ok(ReplyResult::NotRun(format!(
-                "reply over the node budget {budget}"
-            )));
+        match fault_of(&rs) {
+            Ok(()) => {}
+            Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                return Ok(ReplyResult::NotRun(format!(
+                    "reply over the node budget {budget}"
+                )));
+            }
+            Err(e) => return Err(e),
         }
         if count.branches >= self.opts.max_branches {
-            let sa = self.reply_summary_arena();
+            let sa = self.reply_summary_arena(arenas);
             let rs_summary = rs.copy_to(&sa);
             drop(rs);
             drop(rs_fwd);
@@ -697,7 +706,11 @@ impl<'t> Executor<'t> {
         }
         drop(rs_fwd);
         let saved = count.branches;
-        let run = |arena: &Arc<SetArena>, rs: &PacketSet, sweep, count: &mut Count| {
+        let run = |arena: &Arc<SetArena>,
+                   rs: &PacketSet,
+                   sweep,
+                   count: &mut Count,
+                   arenas: &mut Arenas| {
             count.branches = saved;
             let reply_state = end.state.copy_to(arena);
             fault_of(rs).and_then(|()| {
@@ -707,16 +720,16 @@ impl<'t> Executor<'t> {
                     reply: false,
                     mode,
                 };
-                self.try_run(rs, &ing, f, &q, reply_state, sweep, count)
+                self.try_run(rs, &ing, f, &q, reply_state, sweep, count, arenas)
             })
         };
-        let mut r = run(&reply_arena, &rs, self.opts.sweep, count);
+        let mut r = run(&reply_arena, &rs, self.opts.sweep, count, arenas);
         let (reply_arena, rs) = if budget_after_sweep(&r, &rs) {
             drop(rs);
             drop(reply_arena);
-            let arena = self.run_arena(self.opts.node_budget, mode);
+            let arena = self.run_arena(arenas, self.opts.node_budget, mode);
             let rs = packets.copy_to(&arena).reply();
-            r = run(&arena, &rs, Sweep::Off, count);
+            r = run(&arena, &rs, Sweep::Off, count, arenas);
             (arena, rs)
         } else {
             (reply_arena, rs)
@@ -726,7 +739,7 @@ impl<'t> Executor<'t> {
                 if routed {
                     assume_reply_start(&mut o.run, e, dev, iface);
                 }
-                let sa = self.reply_summary_arena();
+                let sa = self.reply_summary_arena(arenas);
                 let a = assemble(mode, &rs, &sa, vec![o]);
                 reply_arena.release_tables();
                 Ok(ReplyResult::Ran(Arc::new(a)))
@@ -966,10 +979,9 @@ impl<'t> Executor<'t> {
                         .map(|list| list.iter().fold(b.packets.empty(), |acc, s| acc.union(s)));
                     let (looped, fresh) = match seen {
                         Some(s) => {
-                            // A member loops when it has the current header
-                            // of a member that an earlier visit held with the
-                            // same original request and current header.
-                            let s = b.packets.intersect(&s).forget_original();
+                            // A member loops when an earlier visit held the
+                            // same original request with the same current
+                            // header.
                             let l = b.packets.intersect(&s);
                             let r = b.packets.difference(&s);
                             (l, r)
@@ -1451,7 +1463,7 @@ pub fn check_structure(
     let clears = f.clears();
     let enters = f.enters_device();
     for b in branches {
-        let edge_clears = match &b.outcome {
+        let (edge_clears, forward_to) = match &b.outcome {
             Outcome::Forward(next) => {
                 let edge_provides = f.provides_to(next);
                 let edge_clears = f.clears_to(next);
@@ -1469,12 +1481,24 @@ pub fn check_structure(
                         )));
                     }
                 }
-                edge_clears
+                (edge_clears, Some(next))
             }
-            _ => clears.clone(),
+            _ => (clears.clone(), None),
         };
         for attr in ContextAttr::ALL {
             if provides.contains(&attr) {
+                // An attribute of `provides` that the edge neither provides
+                // nor clears keeps the value of the input.
+                if let Some(next) = forward_to
+                    && !edge_clears.contains(&attr)
+                    && (!enters || ContextAttr::CROSS_DEVICE.contains(&attr))
+                    && ctx.is_set(attr)
+                    && !b.ctx.is_set(attr)
+                {
+                    return Err(violation(format!(
+                        "attribute {attr:?} cleared on the branch to {next} without a declared clear"
+                    )));
+                }
                 continue;
             }
             if enters && !ContextAttr::CROSS_DEVICE.contains(&attr) {
@@ -1690,7 +1714,16 @@ mod tests {
             state: Arc::new(FlowState::new()),
         };
         let mut count = Count::default();
-        match exec.reply(&packets, &end, &d, false, Mode::Path, &mut count) {
+        let mut arenas = Arenas::default();
+        match exec.reply(
+            &packets,
+            &end,
+            &d,
+            false,
+            Mode::Path,
+            &mut count,
+            &mut arenas,
+        ) {
             Err(Stop::Fault(DdError::InvariantBroken(_))) => {}
             Err(Stop::Fault(e)) => panic!("{e:?}"),
             Err(Stop::Error(e)) => panic!("{e:?}"),
