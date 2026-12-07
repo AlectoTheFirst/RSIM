@@ -1070,6 +1070,106 @@ fn an_added_tunnel_end_installs_the_evpn_ip_prefix_routes_of_its_vrf() {
 
 use rsim_test_support::spans;
 
+/// The BGP calculation of the 2 leaves with an EVPN session between their
+/// loopback0 in the default VRF, the tunnel end loopback1 in VRF UNDERLAY
+/// and the LAN 192.0.2.64/26 of VRF RED on leaf1. With `in_underlay`, the
+/// static route to the tunnel end of the peer is in VRF UNDERLAY, else in
+/// the default VRF.
+fn underlay_evpn(in_underlay: bool) -> rsim_ingest::bgp_build::BgpBuild {
+    let o = Opts {
+        evpn: true,
+        ..Opts::default()
+    };
+    let inputs = [1u8, 2]
+        .iter()
+        .map(|&n| {
+            let peer = 3 - n;
+            let (link, peer_link) = if n == 1 { (0, 1) } else { (1, 0) };
+            let tunnel_route = format!("ip route 192.0.2.{peer}/32 172.16.1.{peer_link}\n");
+            let (in_vrf, top) = if in_underlay {
+                (format!("  {tunnel_route}"), String::new())
+            } else {
+                (String::new(), tunnel_route)
+            };
+            let mut text = config(n, &o)
+                .replace(
+                    "interface loopback1\n",
+                    &format!(
+                        "vrf context UNDERLAY\n{in_vrf}{top}ip route 192.0.2.1{peer}/32 172.16.0.{peer_link}\ninterface loopback0\n  ip address 192.0.2.1{n}/32\ninterface Ethernet1/50\n  no switchport\n  vrf member UNDERLAY\n  ip address 172.16.1.{link}/31\n  no shutdown\ninterface loopback1\n  vrf member UNDERLAY\n"
+                    ),
+                )
+                .replace(
+                    &format!("  neighbor 192.0.2.{peer}\n"),
+                    &format!("  neighbor 192.0.2.1{peer}\n"),
+                )
+                .replace("update-source loopback1", "update-source loopback0");
+            if n == 1 {
+                text = text
+                    .replace("network 198.51.100.0/24", "network 192.0.2.64/26")
+                    .replace(
+                        "interface Ethernet1/5\n",
+                        "interface Ethernet1/3\n  no switchport\n  vrf member RED\n  ip address 192.0.2.65/26\n  no shutdown\ninterface Ethernet1/5\n",
+                    );
+            }
+            let mut collected = collected(n, &o);
+            collected.routes.clear();
+            Input::Nxos {
+                name: format!("leaf{n}"),
+                config: text.into_bytes(),
+                file: format!("leaf{n}/config"),
+                collected,
+                sections: sections(n, &o),
+            }
+        })
+        .collect();
+    assemble(inputs).bgp_routing.expect("a BGP calculation")
+}
+
+#[test]
+fn an_evpn_route_whose_tunnel_end_is_reachable_in_the_underlay_vrf_is_imported() {
+    let b = underlay_evpn(true);
+    let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
+    let overlay = b
+        .vrfs
+        .get("leaf2")
+        .and_then(|v| v.get("RED"))
+        .map(|r| r.overlay.clone())
+        .unwrap_or_default();
+    assert!(
+        overlay
+            .iter()
+            .any(|o| o.prefix == lan && o.tunnel_ends == [ip("192.0.2.1")]),
+        "{overlay:#?}\n{:#?}",
+        b.gaps
+    );
+}
+
+#[test]
+fn an_evpn_route_whose_tunnel_end_is_reachable_only_in_the_default_vrf_is_not_imported() {
+    let b = underlay_evpn(false);
+    let lan: rsim_core::Prefix = "192.0.2.64/26".parse().unwrap();
+    let overlay = b
+        .vrfs
+        .get("leaf2")
+        .and_then(|v| v.get("RED"))
+        .map(|r| r.overlay.clone())
+        .unwrap_or_default();
+    assert!(overlay.iter().all(|o| o.prefix != lan), "{overlay:#?}");
+    let unknown = b
+        .installed
+        .get(&("leaf2".to_string(), "RED".to_string()))
+        .is_some_and(|i| i.unknown.contains(&lan));
+    assert!(!unknown, "{:#?}", b.installed);
+    assert!(
+        b.gaps
+            .values()
+            .flatten()
+            .all(|g| !g.contains("EVPN next hops")),
+        "{:#?}",
+        b.gaps
+    );
+}
+
 #[test]
 fn each_function_of_the_irb_leaves_has_a_source_span() {
     spans::assert_spans(
