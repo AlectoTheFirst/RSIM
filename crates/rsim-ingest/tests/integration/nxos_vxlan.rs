@@ -4,8 +4,11 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use rsim_core::{Header, PROTO_TCP, VerdictKind};
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_core::{
+    Attr, Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP,
+    PROTO_UDP, PacketSet, VerdictKind, VrfId,
+};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
 
@@ -52,6 +55,8 @@ struct Opts {
     /// The bytes of the ingress replication section of leaf1 in place of
     /// the fixture, or `Some("")` for no section.
     leaf1_ir: Option<&'static str>,
+    /// The VRF of loopback1 of leaf1, with its `vrf context` stanza.
+    leaf1_underlay: Option<&'static str>,
 }
 
 impl Default for Opts {
@@ -70,6 +75,7 @@ impl Default for Opts {
             leaf1_no_vnis: false,
             r3: false,
             leaf1_ir: None,
+            leaf1_underlay: None,
         }
     }
 }
@@ -87,8 +93,8 @@ interface nve1
   no shutdown
   host-reachability protocol bgp
   source-interface loopback1
-{extra}{member}interface loopback1
-  ip address 192.0.2.{n}/32
+{extra}{member}{lo_vrf}interface loopback1
+{lo_member}  ip address 192.0.2.{n}/32
 interface Ethernet1/49
   no switchport
   ip address {link}/31
@@ -110,6 +116,14 @@ router bgp 65000
         extra = o.nve_extra,
         uplink = if n == 1 { o.uplink_extra } else { "" },
         member = o.member,
+        lo_vrf = match (n, o.leaf1_underlay) {
+            (1, Some(v)) => format!("vrf context {v}\n"),
+            _ => String::new(),
+        },
+        lo_member = match (n, o.leaf1_underlay) {
+            (1, Some(v)) => format!("  vrf member {v}\n"),
+            _ => String::new(),
+        },
         peer = if n == 1 { 1 } else { 0 },
     )
 }
@@ -845,6 +859,119 @@ fn an_empty_mac_table_section_is_an_empty_table() {
         "{branches:#?}"
     );
     assert_eq!(miss_of(&t, "leaf2/mac-tunnel"), ["leaf2/flood-tunnel"]);
+}
+
+#[test]
+fn a_source_interface_in_another_vrf_makes_the_tunnel_end_unknown() {
+    let o = Opts {
+        leaf1_underlay: Some("UNDERLAY"),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t, "198.51.100.11", "198.51.100.12"));
+    assert!(!branches.is_empty());
+    for (verdict, steps) in &branches {
+        assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert!(
+            has(steps, "source interface loopback1 in VRF UNDERLAY"),
+            "{steps:#?}"
+        );
+    }
+}
+
+/// The branches of the decapsulation of leaf2 on a VXLAN packet of the VNI
+/// `vni` from leaf1 to `dst` in the default VRF.
+fn decap_of(t: &Twin, dst: &str, vni: u32) -> Vec<Branch> {
+    let arena = t.arena(None);
+    let outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("192.0.2.1"), ip(dst), vni);
+    let mut h = Header::request(ip("198.51.100.11"), ip("198.51.100.12"), PROTO_UDP).untagged();
+    h.src_mac = FieldValue::Known(HOST1.parse().unwrap());
+    h.dst_mac = FieldValue::Known(HOST2.parse().unwrap());
+    let input = PacketSet::single(&arena, &h).encapsulate(&outer).done;
+    let ctx = Context {
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let f = t
+        .function(&FunctionId::new("leaf2/vxlan-decap"))
+        .expect("the decapsulation is in the twin");
+    let out = f.apply(&input, &ctx, &FlowState::default());
+    check_partition(&input, &out).unwrap();
+    out
+}
+
+#[test]
+fn a_multicast_group_that_is_not_one_multicast_address_makes_the_tunnel_end_unknown() {
+    for (member, group, dst) in [
+        (
+            "  member vni 10010\n    mcast-group 233.252.0.0/24\n",
+            "233.252.0.0/24",
+            "233.252.0.0",
+        ),
+        (
+            "  member vni 10010\n    mcast-group 203.0.113.200\n",
+            "203.0.113.200",
+            "203.0.113.200",
+        ),
+    ] {
+        let o = Opts {
+            member,
+            ..Opts::default()
+        };
+        let t = estate(&o).builder.build().expect("the twin builds");
+        let why = format!("VNI 10010: multicast group {group} not read");
+        let branches = show(&run(&t, "198.51.100.11", "198.51.100.12"));
+        assert_eq!(branches.len(), 1, "{group}: {branches:#?}");
+        assert_eq!(
+            branches[0].0,
+            VerdictKind::Unknown,
+            "{group}: {branches:#?}"
+        );
+        assert!(has(&branches[0].1, &why), "{group}: {branches:#?}");
+        let b = decap_of(&t, dst, 10010);
+        assert!(!b.is_empty(), "{group}");
+        for x in &b {
+            assert_eq!(x.outcome, Outcome::Unknown, "{group}: {b:#?}");
+            assert!(x.reason.detail.contains(&why), "{group}: {b:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_unicast_frame_to_a_peer_tunnel_end_that_is_not_up_is_unknown() {
+    for (peers, raw, why) in [
+        (Some("Down"), None, "NVE peer 192.0.2.2 down"),
+        (None, None, "NVE peer 192.0.2.2: no NVE peer section"),
+        (
+            Some("Up"),
+            Some(
+                r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#,
+            ),
+            "NVE peer 192.0.2.2 not in the NVE peers",
+        ),
+    ] {
+        let o = Opts {
+            peers,
+            leaf1_peers: raw,
+            ..Opts::default()
+        };
+        let t = estate(&o).builder.build().expect("the twin builds");
+        let branches = show(&run(&t, "198.51.100.11", "198.51.100.12"));
+        assert_eq!(branches.len(), 1, "{why}: {branches:#?}");
+        let (verdict, steps) = &branches[0];
+        assert_eq!(*verdict, VerdictKind::Unknown, "{why}: {steps:#?}");
+        assert!(
+            has(steps, "leaf1/vxlan/encap/192.0.2.2"),
+            "{why}: {steps:#?}"
+        );
+        assert!(has(steps, why), "{why}: {steps:#?}");
+    }
 }
 
 use rsim_test_support::spans;

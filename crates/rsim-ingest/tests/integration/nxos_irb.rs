@@ -5,9 +5,12 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::SourceSpan;
-use rsim_core::{Header, PROTO_TCP, VerdictKind};
+use rsim_core::{
+    Attr, Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP,
+    PROTO_UDP, PacketSet, VerdictKind, VrfId,
+};
 use rsim_engine::TwinBuilder;
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_ingest::bgp_build::VrfBgp;
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble, assemble_scenario};
@@ -42,6 +45,10 @@ struct Opts {
     peer_rmac: Option<&'static str>,
     /// An extra line of the NVE interface.
     nve_line: &'static str,
+    /// An extra line of the NVE interface of leaf1 only.
+    leaf1_nve_line: &'static str,
+    /// The replication line of the layer 2 VNI 10010.
+    l2_replication: &'static str,
 }
 
 impl Default for Opts {
@@ -55,6 +62,8 @@ impl Default for Opts {
             underlay: "ospf-1",
             peer_rmac: None,
             nve_line: "",
+            leaf1_nve_line: "",
+            l2_replication: "    ingress-replication protocol bgp\n",
         }
     }
 }
@@ -88,8 +97,7 @@ interface nve1
   host-reachability protocol bgp
   source-interface loopback1
 {nve_line}  member vni 10010
-    ingress-replication protocol bgp
-  member vni 10020
+{l2_replication}  member vni 10020
     ingress-replication protocol bgp
   member vni 50001 associate-vrf
 interface loopback1
@@ -117,7 +125,12 @@ evpn
     rd auto
 {bgp}",
         anycast = o.anycast_line,
-        nve_line = o.nve_line,
+        nve_line = if n == 1 {
+            format!("{}{}", o.nve_line, o.leaf1_nve_line)
+        } else {
+            o.nve_line.to_string()
+        },
+        l2_replication = o.l2_replication,
         bgp = if o.evpn {
             evpn_bgp(n, "198.51.100.0/24")
         } else {
@@ -571,10 +584,72 @@ fn advertise_virtual_rmac_makes_the_local_router_mac_unknown() {
     assert!(
         has(
             &branches[0].1,
-            "leaf2/vxlan-decap-l3 advertise virtual-rmac not lowered"
+            "leaf1/vxlan/encap-l3 advertise virtual-rmac not lowered"
         ),
         "{branches:#?}"
     );
+}
+
+#[test]
+fn advertise_virtual_rmac_on_the_local_tunnel_end_makes_the_encapsulation_unknown() {
+    let o = Opts {
+        leaf1_nve_line: "  advertise virtual-rmac\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/encap-l3 advertise virtual-rmac not lowered"
+        ),
+        "{branches:#?}"
+    );
+}
+
+/// The branches of the layer 3 decapsulation of leaf2 on a VXLAN packet of
+/// VNI 50001 from leaf1 to `dst` in the default VRF, with the router MAC of
+/// leaf2 as the inner destination MAC.
+fn decap_l3_of(t: &Twin, dst: &str) -> Vec<Branch> {
+    let arena = t.arena(None);
+    let outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("192.0.2.1"), ip(dst), 50001);
+    let mut h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_UDP).untagged();
+    h.dst_mac = FieldValue::Known("00:00:5e:00:53:72".parse().unwrap());
+    let input = PacketSet::single(&arena, &h).encapsulate(&outer).done;
+    let ctx = Context {
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let f = t
+        .function(&FunctionId::new("leaf2/vxlan-decap-l3"))
+        .expect("the layer 3 decapsulation is in the twin");
+    let out = f.apply(&input, &ctx, &FlowState::default());
+    check_partition(&input, &out).unwrap();
+    out
+}
+
+#[test]
+fn a_layer_3_vni_packet_to_the_multicast_group_of_a_layer_2_vni_is_not_decapsulated() {
+    let o = Opts {
+        l2_replication: "    mcast-group 233.252.0.20\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let svi = Outcome::Forward(FunctionId::new("leaf2/in/Vlan3001"));
+    let b = decap_l3_of(&t, "192.0.2.2");
+    assert_eq!(b.len(), 1, "{b:#?}");
+    assert_eq!(b[0].outcome, svi, "{b:#?}");
+    let b = decap_l3_of(&t, "233.252.0.20");
+    assert!(!b.is_empty());
+    assert!(b.iter().all(|x| x.outcome != svi), "{b:#?}");
 }
 
 #[test]
