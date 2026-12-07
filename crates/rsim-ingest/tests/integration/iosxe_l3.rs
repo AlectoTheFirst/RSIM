@@ -1539,6 +1539,30 @@ fn the_global_table_stays_when_the_section_of_all_vrfs_is_not_collected() {
 }
 
 #[test]
+fn the_global_table_stays_when_the_section_of_all_vrfs_is_an_error() {
+    let doc = iosxe::read_text(CONFIG);
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    let global = "Gateway of last resort is 198.51.100.5 to network 0.0.0.0\n\nS*    0.0.0.0/0 [1/0] via 198.51.100.5\n";
+    let mut s = with_section("rib_global", global);
+    s.insert(
+        "rib".into(),
+        (
+            b"% Invalid input detected at '^' marker.\n".to_vec(),
+            "edge1/rib".into(),
+        ),
+    );
+    let st = iosxe::state::read(&s, &iosxe::names(&cfg));
+    let rib = st.l3.rib.unwrap().expect("the global table is read");
+    assert_eq!(rib.paths.len(), 1, "{:?}", rib.paths);
+    assert_eq!(rib.paths[0].vrf, "default");
+    assert_eq!(rib.paths[0].span.file.as_ref(), "edge1/rib_global");
+    assert!(rib.unread.is_empty(), "{:?}", rib.unread);
+}
+
+#[test]
 fn an_ip_nat_line_that_is_not_lowered_with_no_outside_interface_makes_the_nat_unknown() {
     let config = String::from_utf8(CONFIG.to_vec())
         .unwrap()
