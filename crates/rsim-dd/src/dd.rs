@@ -447,6 +447,11 @@ impl Dd {
         self.cache.reserve(cache);
     }
 
+    /// The number of nodes that the node list holds with no new allocation.
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
     /// The number of entries of the operation caches.
     pub fn cache_entries(&self) -> usize {
         self.cache.len()
