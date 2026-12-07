@@ -380,13 +380,13 @@ fn a_fabric_port_with_a_tpid_that_the_device_port_does_not_read_is_unknown() {
     for (what, inputs, dst, function) in [
         (
             "switch port",
-            switched as fn(Option<&str>) -> Vec<Input>,
+            &switched as &dyn Fn(Option<&str>) -> Vec<Input>,
             "192.0.2.20",
             "sw-b/port/Ethernet1/49/in",
         ),
         (
             "routed port",
-            routed,
+            &routed,
             "192.0.2.2",
             "sw-b/handoff/Ethernet1/49",
         ),
