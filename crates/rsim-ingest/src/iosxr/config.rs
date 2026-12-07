@@ -60,7 +60,8 @@ pub struct Interface {
     pub lines: Lines,
 }
 
-/// A sub-interface with `l2transport`. The handlers do not lower it.
+/// A sub-interface with `l2transport`, or a port with an `l2transport`
+/// line. The handlers do not lower it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct L2Transport {
     pub name: String,
@@ -107,7 +108,8 @@ pub struct Config {
     /// The name of the line `hostname`.
     pub hostname: Option<String>,
     pub interfaces: Vec<Interface>,
-    /// The `l2transport` sub-interfaces.
+    /// The `l2transport` sub-interfaces and the ports with an `l2transport`
+    /// line.
     pub l2transport: Vec<L2Transport>,
     /// The VRFs of the config, with the lines of their `vrf` stanza.
     pub vrfs: BTreeMap<String, Lines>,
@@ -117,6 +119,9 @@ pub struct Config {
     pub hsrp: Vec<FhrpGroup>,
     /// The IPv4 VRRP groups.
     pub vrrp: Vec<FhrpGroup>,
+    /// The interfaces of `router hsrp` with an IPv6 address family or with
+    /// no IPv4 group that the reader reads, with the lines of their stanza.
+    pub hsrp_other: Vec<(String, Lines)>,
     /// The interfaces of `router vrrp` with an IPv6 address family or with
     /// no IPv4 group that the reader reads, with the lines of their stanza.
     pub vrrp_other: Vec<(String, Lines)>,
@@ -181,6 +186,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             ["hostname", name] => cfg.hostname = Some((*name).to_string()),
             ["interface", name] => {
                 let i = interface(&mut r, s, name);
+                if s.children().iter().any(|c| c.key == "l2transport") {
+                    cfg.l2transport.push(port_l2transport(&r, s, name));
+                }
                 cfg.interfaces.push(i);
             }
             ["interface", name, "l2transport"] => {
@@ -197,7 +205,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["router", "hsrp"] => {
                 r.mark(s);
-                cfg.hsrp.extend(router_groups(&mut r, s, "hsrp").0);
+                let (groups, other) = router_groups(&mut r, s, "hsrp");
+                cfg.hsrp.extend(groups);
+                cfg.hsrp_other.extend(other);
             }
             ["router", "vrrp"] => {
                 r.mark(s);
@@ -353,6 +363,23 @@ fn l2transport(r: &R, s: &Stanza, name: &str) -> L2Transport {
         tagged,
         shutdown,
         key: r.table.report_key(&s.key),
+        lines: lines_of(s),
+    }
+}
+
+/// A port with an `l2transport` line: it takes the tagged and the untagged
+/// frames to each MAC.
+fn port_l2transport(r: &R, s: &Stanza, name: &str) -> L2Transport {
+    L2Transport {
+        name: name.to_string(),
+        dot1q: None,
+        untagged: true,
+        tagged: true,
+        shutdown: s
+            .children()
+            .iter()
+            .any(|c| words(&c.key).as_slice() == ["shutdown"]),
+        key: format!("{}/l2transport", r.table.report_key(&s.key)),
         lines: lines_of(s),
     }
 }

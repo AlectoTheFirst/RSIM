@@ -109,6 +109,47 @@ impl<'a> L<'a> {
     pub(crate) fn note(&mut self, s: String) {
         self.out.notes.push(s);
     }
+    /// The local input `local` and the delivery `deliver`. With a gate of
+    /// the scope `LocalInput` in `gates`, the function `local/gate` between
+    /// them gives `Unknown` for each packet, with the reasons and the spans
+    /// of those gates.
+    pub(crate) fn local_input(&mut self, gates: &[crate::gate::Gate]) {
+        let local: Vec<&crate::gate::Gate> = gates
+            .iter()
+            .filter(|g| g.scope == crate::gate::Scope::LocalInput)
+            .collect();
+        let next = if local.is_empty() {
+            "deliver"
+        } else {
+            "local/gate"
+        };
+        let meta = self.meta("local", vec![self.first_line()]);
+        self.add(LocalInput {
+            meta,
+            zone: None,
+            next: self.id(next),
+        });
+        if let Some(first) = local.first() {
+            let spans: Vec<SourceSpan> = local.iter().map(|g| self.span(g.lines)).collect();
+            let why = local
+                .iter()
+                .map(|g| g.reason())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut rule = FRule::unhandled(why, self.span(first.lines));
+            rule.spans = spans.clone();
+            let meta = self.meta("local/gate", spans);
+            self.add(AclMatch {
+                meta,
+                acl: ObjectId::new(format!("{}:local/gate", self.dev)),
+                rules: vec![rule],
+                default: RuleAction::Permit,
+                next: self.id("deliver"),
+            });
+        }
+        let meta = self.meta("deliver", vec![self.first_line()]);
+        self.add(DeviceDelivery { meta });
+    }
 }
 
 /// The spans of the tunnel end of an exact plan.
@@ -223,10 +264,17 @@ fn active_interfaces(
                 .push("ip access-group out on an interface with a NAT role".into());
         }
         if let Some(v) = super::layer2::svi_vlan(&i.name) {
+            let has = |ranges: &[(u16, u16)]| ranges.iter().any(|(a, b)| (*a..=*b).contains(&v));
+            let mut filtered = false;
             for (line, ranges) in &cfg.vlan_filters {
-                if ranges.iter().any(|(a, b)| (*a..=*b).contains(&v)) {
+                if has(ranges.as_slice()) {
                     i.unhandled.push(line.clone());
+                    filtered = true;
                 }
+            }
+            if !filtered && has(cfg.unknown_vlans.as_slice()) {
+                i.unhandled
+                    .push(format!("VLAN {v} with a line not lowered"));
             }
         }
         active.push(i);
@@ -605,14 +653,7 @@ pub fn lower_state(
             unknown,
         });
     }
-    let meta = l.meta("local", vec![l.first_line()]);
-    l.add(LocalInput {
-        meta,
-        zone: None,
-        next: l.id("deliver"),
-    });
-    let meta = l.meta("deliver", vec![l.first_line()]);
-    l.add(DeviceDelivery { meta });
+    l.local_input(&cfg.gates);
 
     // NAT in the inside to outside direction, after the route lookup.
     let snat = l.source_nat(&active, &inside, &outside);

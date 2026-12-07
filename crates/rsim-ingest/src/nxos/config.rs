@@ -487,7 +487,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 let i = interface(&mut r, s, name);
                 cfg.interfaces.push(i);
             }
-            ["ip", "access-list", name] => {
+            ["ip", "access-list", name] if table.state(&[s.key.as_str()]) == State::Handled => {
                 r.mark(s);
                 let acl = access_list(&mut r, s, name);
                 cfg.acls.insert((*name).to_string(), acl);

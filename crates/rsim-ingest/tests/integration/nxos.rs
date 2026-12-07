@@ -240,7 +240,10 @@ fn the_coverage_lists_the_unhandled_lines() {
     );
     let mut paths: Vec<&str> = cov.ranked().iter().map(|r| r.0).collect();
     paths.sort_unstable();
-    assert_eq!(paths, ["ip ospf authentication-key <secret>"]);
+    assert_eq!(
+        paths,
+        ["copp profile strict", "ip ospf authentication-key <secret>"]
+    );
     assert!(cov.lines[&State::Handled] > 0);
 }
 
@@ -908,7 +911,9 @@ fn the_same_address_in_two_vrfs_gives_two_endpoints() {
         PROTO_TCP,
         22,
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    // `copp profile strict` makes the packet to leaf1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "leaf1/local/gate"), "{steps:#?}");
     assert!(has(&steps, "00:00:5e:00:53:60"), "{steps:#?}");
     assert!(has(&steps, "in/Vlan60"));
 }

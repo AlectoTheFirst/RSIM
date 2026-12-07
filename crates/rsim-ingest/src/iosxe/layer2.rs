@@ -95,6 +95,24 @@ pub(super) fn inactive_vlans(cfg: &Config, st: &State) -> Vec<(u16, String)> {
     out
 }
 
+/// The reason that makes the SVI of the VLAN `v` `Unknown`: a `vlan filter`
+/// line of the VLAN, a status other than active in `show vlan brief`, or a
+/// line of its `vlan` stanza that the lowering does not read. These are the
+/// VLANs of the second list of [`vlans`].
+pub(super) fn svi_unknown(cfg: &Config, st: &State, v: u16) -> Option<String> {
+    let has = |r: &[(u16, u16)]| r.iter().any(|(a, b)| (*a..=*b).contains(&v));
+    if has(cfg.filtered_vlans.as_slice()) {
+        return Some(format!("vlan filter of VLAN {v}"));
+    }
+    if let Some((_, status)) = inactive_vlans(cfg, st).into_iter().find(|(x, _)| *x == v) {
+        return Some(format!("VLAN {v}: status {status} in show vlan brief"));
+    }
+    cfg.vlans
+        .iter()
+        .any(|x| !x.unhandled.is_empty() && has(x.ranges.as_slice()))
+        .then(|| format!("VLAN {v} with a line not lowered"))
+}
+
 /// False for a VLAN of `show vlan brief` with the status of a reserved
 /// VLAN that the switch does not support.
 fn supported(r: &super::state::VlanRow) -> bool {

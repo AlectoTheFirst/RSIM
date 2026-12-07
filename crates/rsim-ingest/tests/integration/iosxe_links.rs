@@ -1030,7 +1030,8 @@ fn a_frame_from_the_router_reaches_the_svi_of_the_switch_over_the_trunk() {
         "198.51.100.50",
         "192.0.2.1",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    // The control plane policy of acc1 makes the packet to acc1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     for f in [
         "dist1/out/Port-channel1.99",
         "acc1/port/Port-channel1/in",
@@ -1038,7 +1039,7 @@ fn a_frame_from_the_router_reaches_the_svi_of_the_switch_over_the_trunk() {
         "acc1/svi/Vlan99/out",
         "acc1/handoff/Vlan99",
         "acc1/in/Vlan99",
-        "acc1/deliver",
+        "acc1/local/gate",
     ] {
         assert!(has(&steps, f), "{f} not in {steps:#?}");
     }
@@ -1622,8 +1623,9 @@ fn the_active_group_of_an_svi_takes_its_virtual_mac_and_address() {
         "198.51.100.50",
         "192.0.2.126",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
-    assert!(has(&steps, "acc1/deliver"), "{steps:#?}");
+    // The control plane policy of acc1 makes the packet to acc1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
     // On the standby switch the virtual MAC is on another switch, which the
     // twin cannot place with no MAC table.
     let t = with_host_to(campus_with_group("Standby"), "00:00:5e:00:53:a9");
@@ -2183,8 +2185,9 @@ fn show_standby_gives_the_virtual_mac_of_the_active_group() {
         "198.51.100.50",
         "192.0.2.126",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
-    assert!(has(&steps, "acc1/deliver"), "{steps:#?}");
+    // The control plane policy of acc1 makes the packet to acc1 unknown.
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
     // With the brief form only, the virtual MAC is not known.
     let brief = "Interface   Grp  Pri P State   Active          Standby         Virtual IP
 Vl10        1    110 P Active  local           192.0.2.2       192.0.2.126

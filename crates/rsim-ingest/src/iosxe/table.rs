@@ -81,7 +81,7 @@ const MANAGEMENT: &[Entry] = &[
     e("clock ..", Irrelevant, Subtree),
     e("line ..", Irrelevant, Subtree),
     e("banner ..", Irrelevant, Subtree),
-    e("control-plane ..", Irrelevant, Subtree),
+    e("control-plane", Irrelevant, Node),
     e("platform ..", Irrelevant, Subtree),
     e("no platform ..", Irrelevant, Subtree),
     e("redundancy ..", Irrelevant, Subtree),

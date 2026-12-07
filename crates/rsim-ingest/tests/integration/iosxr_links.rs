@@ -898,7 +898,7 @@ fn a_vlan_of_a_sub_interface_that_is_not_lowered_gives_unknown() {
         assert_eq!(verdict, VerdictKind::Deliver, "{stanza}: {steps:#?}");
     }
     // A routed sub-interface whose VLAN is not read leaves a frame to a MAC
-    // of no router dropped.
+    // of no router to the IPv6 HSRP group of `Bundle-Ether20.100`.
     let t = twin_of(assemble(vec![
         core1(),
         pe1_with(routed),
@@ -912,14 +912,18 @@ fn a_vlan_of_a_sub_interface_that_is_not_lowered_gives_unknown() {
         "192.0.2.200",
         false,
     ));
-    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
-    // With no such sub-interface, the frames of VLAN 300 are dropped.
+    assert_hsrp_ipv6_unknown(verdict, &steps);
+    // With no such sub-interface, the frames of VLAN 300 to a MAC of pe1
+    // are dropped.
     let t = twin_of(assemble(vec![
         core1(),
         pe1(sections()),
         pe2_with_vlan_300(),
     ]));
-    for dst in ["192.0.2.200", "192.0.2.193"] {
+    for (dst, kind) in [
+        ("192.0.2.200", VerdictKind::Unknown),
+        ("192.0.2.193", VerdictKind::Drop),
+    ] {
         let (verdict, steps) = only(&query(
             &t,
             "pe2",
@@ -928,8 +932,13 @@ fn a_vlan_of_a_sub_interface_that_is_not_lowered_gives_unknown() {
             dst,
             false,
         ));
-        assert_eq!(verdict, VerdictKind::Drop, "{dst}: {steps:#?}");
-        assert!(has(&steps, "pe1/handoff/Bundle-Ether20"), "{steps:#?}");
+        assert_eq!(verdict, kind, "{dst}: {steps:#?}");
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20")),
+            "{steps:#?}"
+        );
     }
 }
 
@@ -1000,15 +1009,15 @@ fn an_untagged_frame_of_an_l2transport_sub_interface_with_no_tag_is_unknown() {
                 && s.contains("Bundle-Ether20.400 l2transport not lowered")),
         "{steps:#?}"
     );
-    // With no such sub-interface, the untagged frame is dropped.
+    // With no such sub-interface, the untagged frame to a MAC of no router
+    // meets the IPv6 HSRP group of `Bundle-Ether20.100`.
     let t = twin_of(assemble(vec![
         core1(),
         pe1(sections()),
         pe2_with_untagged_bundle(),
     ]));
     let (verdict, steps) = query_140(&t);
-    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
-    assert!(has(&steps, "pe1/handoff/Bundle-Ether20"), "{steps:#?}");
+    assert_hsrp_ipv6_unknown(verdict, &steps);
 }
 
 #[test]
@@ -1156,7 +1165,11 @@ fn a_frame_to_the_virtual_mac_of_a_master_vrrp_group_gives_a_route_lookup() {
         "{steps:#?}"
     );
     // A frame to a MAC of no router is not for pe1.
-    let (verdict, steps) = vrrp_run(pe1_with(&format!("{SUB_300}{VRRP_300}")), "192.0.2.200");
+    let config = String::from_utf8_lossy(CONFIG).replacen(HSRP_IPV6, "", 1);
+    let (verdict, steps) = vrrp_run(
+        pe1_config_with_sub_300(&format!("{VRRP_300}{config}")),
+        "192.0.2.200",
+    );
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
 }
 
@@ -1186,9 +1199,13 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_an_ipv6_vrrp_group() 
         "address-family ipv4\n   vrrp 1\n    address 192.0.2.250\n",
         "address-family ipv6\n   vrrp 1\n",
     );
-    let (verdict, steps) = vrrp_run(pe1_with(SUB_300), "192.0.2.200");
+    let config = String::from_utf8_lossy(CONFIG).replacen(HSRP_IPV6, "", 1);
+    let (verdict, steps) = vrrp_run(pe1_config_with_sub_300(&config), "192.0.2.200");
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
-    let (verdict, steps) = vrrp_run(pe1_with(&format!("{SUB_300}{ipv6}")), "192.0.2.200");
+    let (verdict, steps) = vrrp_run(
+        pe1_config_with_sub_300(&format!("{ipv6}{config}")),
+        "192.0.2.200",
+    );
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
         steps.iter().any(|s| s
@@ -1232,7 +1249,20 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_an_ipv6_hsrp_group() 
     assert!(
         steps
             .iter()
-            .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20/mac ")
+            .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20")
+                && s.contains("virtual MAC not known: HSRP group of Bundle-Ether20.100")),
+        "{steps:#?}"
+    );
+}
+
+/// The verdict `Unknown` at the hand-off of `Bundle-Ether20` of pe1 for the
+/// IPv6 HSRP group of `Bundle-Ether20.100`.
+fn assert_hsrp_ipv6_unknown(verdict: VerdictKind, steps: &[String]) {
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20")
                 && s.contains("virtual MAC not known: HSRP group of Bundle-Ether20.100")),
         "{steps:#?}"
     );

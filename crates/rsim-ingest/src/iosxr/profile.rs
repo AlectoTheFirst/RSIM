@@ -316,7 +316,13 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 ///   collected route table, and a path through a label switched path in
 ///   another VRF gives `Unknown` in the route lookup.
 /// - `ftp client`: the FTP client of the router sends no transit packet.
+///
+/// `lpts` has the scope `LocalInput`: its policers act on the packets to
+/// the router (IP Addresses and Services Command Reference for Cisco 8000
+/// Series Routers, `lpts pifib hardware police`,
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/ip-addresses/b-ip-addresses-cr-8k.pdf).
 pub const GATE: &[Entry] = &[
+    ("lpts ..", Scope::LocalInput),
     ("bfd ..", Scope::None),
     ("mpls ldp ..", Scope::None),
     ("ftp client ..", Scope::None),

@@ -15,9 +15,9 @@ use rsim_core::{
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
-    AclMatch, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Layer3HandOff, Link, LinkEnd,
-    LinkFacts, LocalInput, Neighbour, NextHopResolution, Route, RouteKind, RouteLookup,
-    RouteNextHop, RouteProtocol, Rule as FRule, RuleAction, Tag, VendorProfile, VrfSelection,
+    AclMatch, Egress, EgressMode, Fib, Ingress, Layer3HandOff, Link, LinkEnd, LinkFacts, Neighbour,
+    NextHopResolution, Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule as FRule,
+    RuleAction, Tag, VendorProfile, VrfSelection,
 };
 
 use super::config::{Config, Interface};
@@ -601,14 +601,7 @@ pub fn lower_state(
         fallback: None,
         local: Some(l.id("local")),
     });
-    let meta = l.meta("local", vec![l.first_line()]);
-    l.add(LocalInput {
-        meta,
-        zone: None,
-        next: l.id("deliver"),
-    });
-    let meta = l.meta("deliver", vec![l.first_line()]);
-    l.add(DeviceDelivery { meta });
+    l.local_input(&cfg.gates);
 
     if forwards {
         next_hops(&mut l, &active, &st, ext, &BTreeMap::new());
@@ -620,9 +613,10 @@ pub fn lower_state(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
-        &cfg.vrrp_other
+        &cfg.hsrp_other
             .iter()
-            .map(|(i, x)| (i.clone(), "VRRP", *x))
+            .map(|(i, x)| (i.clone(), "HSRP", *x))
+            .chain(cfg.vrrp_other.iter().map(|(i, x)| (i.clone(), "VRRP", *x)))
             .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
@@ -630,7 +624,7 @@ pub fn lower_state(
 }
 
 /// The interfaces whose frames the hand-off of their port does not lower:
-/// the `l2transport` sub-interfaces, the lowered sub-interfaces with no
+/// the `l2transport` sub-interfaces and ports, the lowered sub-interfaces with no
 /// dot1q VLAN that the handlers read, and the interfaces that are not shut,
 /// not down in `show interfaces` and not lowered, with an IPv6 address or
 /// an unhandled line.
@@ -670,7 +664,8 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
             continue;
         }
         let lowered = active.iter().any(|p| p.i.name == i.name);
-        if lowered || (i.ipv6.is_empty() && i.unhandled.is_empty()) {
+        let l2 = cfg.l2transport.iter().any(|t| t.name == i.name);
+        if lowered || l2 || (i.ipv6.is_empty() && i.unhandled.is_empty()) {
             continue;
         }
         let sub = i.name.contains('.');
