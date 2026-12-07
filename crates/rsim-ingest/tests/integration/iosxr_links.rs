@@ -1391,6 +1391,56 @@ fn an_lpts_policy_makes_only_the_packets_to_the_router_unknown() {
     assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
 }
 
+const MPP: &str = "control-plane\n management-plane\n  inband\n   interface all\n    allow SSH\n   !\n  !\n !\n!\n";
+
+#[test]
+fn a_management_plane_policy_makes_only_the_packets_to_the_router_unknown() {
+    let to_loopback = |pe1: Input| {
+        let t = twin_of(assemble(vec![core1(), pe1, pe2()]));
+        let local = only(&query(
+            &t,
+            "core1",
+            "Ethernet1/3",
+            "198.51.100.130",
+            "203.0.113.1",
+            false,
+        ));
+        let mut h = Header::request(ip("203.0.113.10"), ip("198.51.100.129"), PROTO_ICMP);
+        h.icmp_type = FieldValue::Known(8);
+        h.icmp_code = FieldValue::Known(0);
+        let transit = only(&run(&t, &h, "pe1", "GigabitEthernet0/0/0/3", false));
+        (local, transit)
+    };
+    let ((verdict, steps), (transit, transit_steps)) = to_loopback(pe1_with(MPP));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
+    assert!(!has(&steps, "pe1/deliver"), "{steps:#?}");
+    assert_eq!(transit, VerdictKind::Deliver, "{transit_steps:#?}");
+    let ((verdict, steps), (transit, transit_steps)) = to_loopback(pe1_with("control-plane\n!\n"));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(&steps, "pe1/deliver"), "{steps:#?}");
+    assert_eq!(transit, VerdictKind::Deliver, "{transit_steps:#?}");
+}
+
+#[test]
+fn an_unhandled_line_of_an_interface_of_router_hsrp_with_an_ipv4_group_gives_unknown() {
+    let config = String::from_utf8_lossy(CONFIG).replacen(HSRP_IPV6, "", 1);
+    let (verdict, steps) = vrrp_run(pe1_config_with_sub_300(&config), "192.0.2.200");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    let line = "router hsrp\n interface Bundle-Ether20.100\n";
+    assert!(config.contains(line));
+    let config = config.replacen(line, &format!("{line}  hsrp use-bia\n"), 1);
+    let (verdict, steps) = vrrp_run(pe1_config_with_sub_300(&config), "192.0.2.200");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20")
+                && s.contains("virtual MAC not known: HSRP group of Bundle-Ether20.100")),
+        "{steps:#?}"
+    );
+}
+
 use rsim_test_support::spans;
 
 #[test]
