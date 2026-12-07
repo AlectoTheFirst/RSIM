@@ -22,7 +22,6 @@ fn compared(word: &str) -> CollectedRoute {
     CollectedRoute {
         protocol: word.into(),
         class: Class::Compared,
-        distance: None,
     }
 }
 
@@ -77,7 +76,6 @@ fn each_route_gets_one_category_and_the_rate_leaves_out_the_routes_that_are_not_
             CollectedRoute {
                 protocol: "bgp".into(),
                 class: Class::NotComputed("bgp not computed".into()),
-                distance: None,
             },
         ),
     ]);
@@ -142,7 +140,6 @@ fn the_mark_flags_the_matching_and_the_differing_collected_routes() {
             CollectedRoute {
                 protocol: "kernel".into(),
                 class: Class::NotComputed("kernel route".into()),
-                distance: None,
             },
         ),
     ]);

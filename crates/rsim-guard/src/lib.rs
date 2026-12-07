@@ -76,9 +76,6 @@ pub struct Sides {
 pub struct CollectedRoute {
     pub protocol: String,
     pub class: Class,
-    /// The administrative distance of the selected rows of the prefix when
-    /// each row has the same distance, else `None`.
-    pub distance: Option<u8>,
 }
 
 /// The category of one route of the guard.

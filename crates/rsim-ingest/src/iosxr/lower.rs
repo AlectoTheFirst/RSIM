@@ -1915,25 +1915,9 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             rsim_guard::CollectedRoute {
                 protocol: head.protocol.clone(),
                 class,
-                distance: None,
             },
         );
     }
-    crate::guard::set_distances(
-        &mut routes,
-        by_prefix
-            .iter()
-            .flat_map(|(p, paths)| primary(paths).into_iter().map(|x| (*p, x.distance))),
-    );
-    let recursive_seeded = crate::guard::recursive_seeded(
-        &routes,
-        by_prefix.iter().flat_map(|(p, paths)| {
-            primary(paths).into_iter().map(|x| {
-                let gateway = x.gateway.is_some() || x.other_vrf.is_some();
-                (*p, x.interface.is_some(), gateway)
-            })
-        }),
-    );
     l.out.igp.push((
         vrf.to_string(),
         crate::guard::igp(
@@ -1944,8 +1928,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             hops.computed_through_default,
         ),
     ));
-    let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
-    cands.extend(outside);
+    cands.extend(crate::guard::outside(&routes, t, hops.platform));
     let computed = install(cands.clone(), hops.computed_through_default);
     let sides = crate::guard::sides(
         &cands,
@@ -1964,7 +1947,6 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         computed,
         &sides,
         &ospf,
-        &recursive_seeded,
         &mut l.out.guard,
         &mut l.out.base,
         &mut l.out.steady,
