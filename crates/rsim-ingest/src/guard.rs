@@ -480,4 +480,39 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn an_installed_static_route_next_to_a_floating_static_route_compares_its_distance() {
+        let hop = |gw: &str| RouteNextHop {
+            interface: InterfaceId::new("eth0"),
+            gateway: Some(gw.parse().unwrap()),
+            next: FunctionId::new("r1/next"),
+        };
+        let span = vec![SourceSpan::new("r1/routes", 1, 1)];
+        let cands = vec![
+            Candidate::new(
+                p("192.0.2.0/24"),
+                1,
+                Route::new(RouteKind::Static, vec![hop("198.51.100.1")], span.clone()),
+            ),
+            Candidate::new(
+                p("192.0.2.0/24"),
+                200,
+                Route::new(RouteKind::Static, vec![hop("198.51.100.9")], span),
+            ),
+        ];
+        let computed = install(cands.clone(), false);
+        let sides = sides(&cands, &computed, [(p("192.0.2.0/24"), Some(5), None)]);
+        let routes = BTreeMap::from([(
+            p("192.0.2.0/24"),
+            CollectedRoute {
+                protocol: "static".into(),
+                class: Class::Compared,
+            },
+        )]);
+        let rows = rsim_guard::compare_with("default", &computed, &computed, &routes, &sides);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, rsim_guard::Category::Differ);
+        assert_eq!(rows[0].fields, ["distance"]);
+    }
 }

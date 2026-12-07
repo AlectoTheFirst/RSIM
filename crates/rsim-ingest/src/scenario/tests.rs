@@ -826,3 +826,117 @@ fn an_ospf_prefix_in_doubt_that_falls_back_to_a_floating_static_route_is_unknown
     assert!(r.next_hops().is_empty(), "{r:?}");
     assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
 }
+
+/// The OSPF calculations of the VRF `default` of router 192.0.2.1 with a
+/// point-to-point link to router 192.0.2.2 in the area `area`, where
+/// 192.0.2.2 has the stub network 203.0.113.0/24.
+fn ospf_in_area(area: &str) -> crate::ospf::routes::OspfRoutes {
+    use rsim_routing::ospf::{
+        Body, Database, Interface, LinkKind, Lsa, LsaType, RouterLink, Version,
+    };
+    let ip = |s: &str| -> std::net::Ipv4Addr { s.parse().unwrap() };
+    let area = ip(area);
+    let link = |kind, id: &str, data: &str| RouterLink {
+        kind,
+        id: ip(id),
+        data: Some(ip(data)),
+        metric: 10,
+        interface_id: None,
+        neighbor_interface_id: None,
+    };
+    let router = |adv: &str, links: Vec<RouterLink>| Lsa {
+        lsa_type: LsaType::Router,
+        area: Some(area),
+        lsid: ip(adv),
+        adv_router: ip(adv),
+        seq: Some(0x8000_0001),
+        age: Some(1),
+        body: Body::Router { links },
+        span: SourceSpan::line("r1/ospf", 1),
+    };
+    let mut db = Database::new(Version::V2, "default", "1");
+    db.router_id = Some(ip("192.0.2.1"));
+    db.interfaces.push(Interface {
+        name: "eth2".into(),
+        area: Some(area),
+        address: Some(("198.51.100.1".parse().unwrap(), Some(30))),
+        prefixes: Vec::new(),
+        extra_addresses: Vec::new(),
+        interface_id: None,
+        cost: Some(10),
+        span: SourceSpan::line("r1/ospf", 2),
+    });
+    db.insert(router(
+        "192.0.2.1",
+        vec![
+            link(LinkKind::PointToPoint, "192.0.2.2", "198.51.100.1"),
+            link(LinkKind::Stub, "198.51.100.0", "255.255.255.252"),
+        ],
+    ));
+    db.insert(router(
+        "192.0.2.2",
+        vec![
+            link(LinkKind::PointToPoint, "192.0.2.1", "198.51.100.2"),
+            link(LinkKind::Stub, "198.51.100.0", "255.255.255.252"),
+            link(LinkKind::Stub, "203.0.113.0", "255.255.255.0"),
+        ],
+    ));
+    let device = crate::ospf::DeviceOspf::built(vec![db]);
+    crate::ospf::routes::OspfRoutes::of(Some(&device), "default", rsim_routing::Platform::Nxos)
+}
+
+#[test]
+fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
+    let prefix = p("203.0.113.0/24");
+    let differs: OspfDiffers = BTreeSet::from([(
+        "default".to_string(),
+        Some("0.0.0.1".parse().unwrap()),
+    )]);
+    let base_ospf = ospf_in_area("0.0.0.1");
+    let scenario_ospf = ospf_in_area("0.0.0.2");
+    assert!(base_ospf.in_areas(&differs, "default").contains(&prefix));
+    assert!(!scenario_ospf.in_areas(&differs, "default").contains(&prefix));
+
+    let routes: BTreeMap<Prefix, CollectedRoute> =
+        BTreeMap::from([(prefix, class("ospf", Class::Compared))]);
+    let mut collected = fib(&[(
+        "203.0.113.0/24",
+        via(OSPF, "eth1", "198.51.100.5", "collected"),
+    )]);
+    let computed = fib(&[("203.0.113.0/24", via(OSPF, "eth1", "198.51.100.5", "base"))]);
+    let rows = rsim_guard::compare("default", &computed, &collected, &routes);
+    rsim_guard::mark(&mut collected, &rows);
+    let base = BaseVrf {
+        computed,
+        collected: collected.clone(),
+        rows,
+        routes: routes.clone(),
+        ospf: base_ospf,
+    };
+    let scenario = DeviceScenario {
+        base: Arc::new(BTreeMap::from([("default".to_string(), base)])),
+        spans: layers(),
+        routing: true,
+        ospf_differs: Arc::new(differs),
+        ..DeviceScenario::default()
+    };
+    let mut t = collected;
+    finish(
+        &Pass::Scenario(scenario),
+        "default",
+        &mut t,
+        &routes,
+        fib(&[(
+            "203.0.113.0/24",
+            via(OSPF, "eth2", "198.51.100.2", "scenario"),
+        )]),
+        &rsim_guard::Sides::default(),
+        &scenario_ospf,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut Steady::default(),
+    );
+    let r = t.get(&prefix).unwrap();
+    assert!(r.next_hops().is_empty(), "{r:?}");
+    assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
+}
