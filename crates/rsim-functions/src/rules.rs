@@ -91,7 +91,9 @@ pub enum RuleRef {
 pub enum Decision<A> {
     /// All continuations give this action. `decided_by` lists the rules that
     /// can give it, in rule order. It has more than one entry if an uncertain
-    /// rule and a later rule agree.
+    /// rule and a later rule agree. When the rules after an uncertain rule
+    /// give more than [`MAX_SUFFIX_GROUPS`] groups, the groups of one action
+    /// merge, and `decided_by` lists the rules of the merged group.
     Action {
         action: A,
         decided_by: Vec<RuleRef>,
@@ -107,6 +109,31 @@ pub enum UnknownCause {
     Unhandled { rule: usize },
     /// Rule `rule` may match, and the continuations give different actions.
     Uncertain { rule: usize },
+}
+
+/// The most groups of packets with one action and one list of deciding
+/// rules that the evaluation keeps for the rules after an uncertain rule.
+/// Above it, the groups of one action merge into 1 group with the union of
+/// their packets and of their rules, so the number of groups stays at most
+/// this bound or the number of actions.
+pub const MAX_SUFFIX_GROUPS: usize = 64;
+
+/// Merges the groups of each action into 1 group, in the order of the first
+/// group of each action, when there are more than [`MAX_SUFFIX_GROUPS`].
+fn bound_groups<A: Clone + Eq>(list: &mut Vec<(A, PacketSet, BTreeSet<RuleRef>)>) {
+    if list.len() <= MAX_SUFFIX_GROUPS {
+        return;
+    }
+    let mut merged: Vec<(A, PacketSet, BTreeSet<RuleRef>)> = Vec::new();
+    for (a, set, by) in list.drain(..) {
+        if let Some((_, s, rules)) = merged.iter_mut().find(|(x, _, _)| *x == a) {
+            *s = s.union(&set);
+            rules.extend(by);
+        } else {
+            merged.push((a, set, by));
+        }
+    }
+    *list = merged;
 }
 
 /// Evaluates ordered rules on a packet set. `scope` gives the result of the
@@ -275,6 +302,7 @@ pub fn evaluate<A: Clone + Eq>(
                     merge_action(&mut next_actions, a, s.intersect(&outside), by);
                 }
                 by_action = next_actions;
+                bound_groups(&mut by_action);
             }
             Step::Handled {
                 rule,
@@ -339,6 +367,7 @@ pub fn evaluate<A: Clone + Eq>(
                     merge_action(&mut next_actions, action, u_matched, &by);
                 }
                 by_action = next_actions;
+                bound_groups(&mut by_action);
             }
         }
     }
@@ -435,8 +464,8 @@ pub fn explain<A>(
 mod tests {
     use super::*;
     use rsim_core::{
-        AddrCond, FieldValue, Header, Match, PROTO_TCP, PROTO_UDP, RulePredicate, SetArena,
-        ValueCond,
+        AddrCond, FieldValue, Header, Match, PROTO_TCP, PROTO_UDP, PortCond, RulePredicate,
+        SetArena, SetSpec, ValueCond,
     };
 
     #[test]
@@ -517,6 +546,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The ranges of the 16-bit values with the bit `d` from the top set.
+    fn port_bit(d: u32) -> Vec<(u16, u16)> {
+        let shift = 15 - d;
+        (0u32..1 << (d + 1))
+            .filter(|j| j % 2 == 1)
+            .map(|j| ((j << shift) as u16, (((j + 1) << shift) - 1) as u16))
+            .collect()
+    }
+
+    /// The IPv4 prefixes of the addresses with the bit `d` from the top set.
+    fn addr_bit(d: u32) -> Vec<rsim_core::Prefix> {
+        (0u32..1 << (d + 1))
+            .filter(|j| j % 2 == 1)
+            .map(|j| {
+                let a = std::net::Ipv4Addr::from(j << (31 - d));
+                format!("{a}/{}", d + 1).parse().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn twenty_uncertain_rules_of_one_action_give_the_outcome_of_each_packet() {
+        let arena = SetArena::standalone();
+        let input = PacketSet::from_spec(
+            &arena,
+            &SetSpec {
+                src_ip: Some(vec!["0.0.0.0/0".parse().unwrap()]),
+                dst_ip: Some(vec!["0.0.0.0/0".parse().unwrap()]),
+                protocol: Some(vec![(PROTO_TCP, PROTO_TCP)]),
+                fragment: Some(vec![rsim_core::Fragment::Unfragmented]),
+                ..SetSpec::default()
+            },
+        );
+        let nothing = Match {
+            protocol: ValueCond::In(std::collections::BTreeSet::new()),
+            ..Match::any()
+        };
+        let mut rules = Vec::new();
+        for d in 0..5 {
+            for upper in [
+                Match {
+                    dst_port: PortCond::In(port_bit(d)),
+                    ..Match::any()
+                },
+                Match {
+                    src_port: PortCond::In(port_bit(d)),
+                    ..Match::any()
+                },
+                Match {
+                    src_ip: AddrCond::In(addr_bit(d)),
+                    ..Match::any()
+                },
+                Match {
+                    dst_ip: AddrCond::In(addr_bit(d)),
+                    ..Match::any()
+                },
+            ] {
+                let name = format!("r{}", rules.len());
+                rules.push(Rule::new(
+                    name,
+                    RulePredicate::bounded(nothing.clone(), upper),
+                    true,
+                ));
+            }
+        }
+        assert_eq!(rules.len(), 20);
+        rules.push(Rule::new(
+            "low ports",
+            RulePredicate::exact(Match {
+                dst_port: PortCond::In(vec![(0, 0x7fff)]),
+                ..Match::any()
+            }),
+            true,
+        ));
+        let parts = evaluate(&rules, &false, &input, &|_| Tri::True);
+        let low = input.split(&RulePredicate::exact(Match {
+            dst_port: PortCond::In(vec![(0, 0x7fff)]),
+            ..Match::any()
+        }));
+        let mut all = input.empty();
+        for (set, decision) in &parts {
+            assert!(all.intersect(set).is_empty());
+            all = all.union(set);
+            match decision {
+                Decision::Action { action, .. } => {
+                    assert!(*action);
+                    assert!(set.is_subset(&low.matched));
+                }
+                Decision::Unknown { .. } => {
+                    assert!(set.is_subset(&low.unmatched));
+                }
+            }
+            let w = PacketSet::pair(&arena, &set.witness().unwrap());
+            let one = evaluate(&rules, &false, &w, &|_| Tri::True);
+            assert_eq!(one.len(), 1);
+            assert_eq!(
+                matches!(one[0].1, Decision::Action { .. }),
+                matches!(decision, Decision::Action { .. })
+            );
+        }
+        assert_eq!(all, input);
+        assert!(parts.len() <= 20 * (MAX_SUFFIX_GROUPS + 1) + 2);
     }
 
     #[test]
