@@ -1413,7 +1413,8 @@ fn the_frr_loopback_cost_is_the_collected_cost_else_0_and_ospfv3_takes_the_confi
     assert_eq!(frr.loopback_cost(Version::V2, Some(5), None), Some(0));
     assert_eq!(frr.loopback_cost(Version::V2, Some(5), Some(7)), Some(7));
     assert_eq!(frr.loopback_cost(Version::V2, None, None), Some(0));
-    assert_eq!(frr.loopback_cost(Version::V3, Some(5), None), Some(5));
+    assert_eq!(frr.loopback_cost(Version::V3, Some(5), None), None);
+    assert_eq!(frr.loopback_cost(Version::V3, Some(0), None), Some(0));
     assert_eq!(frr.loopback_cost(Version::V3, None, Some(0)), Some(0));
     assert_eq!(frr.loopback_cost(Version::V3, None, Some(7)), None);
     assert_eq!(frr.loopback_cost(Version::V3, Some(7), Some(7)), Some(7));

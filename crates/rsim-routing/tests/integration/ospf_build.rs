@@ -632,7 +632,7 @@ fn the_subnet_of_a_loopback_under_a_redistribution_of_connected_routes_follows_t
 
 #[test]
 fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_is_a_gap() {
-    let make = |configured: Option<u32>, collected: u32| {
+    let make = |configured: Option<u32>, collected: Option<u32>| {
         let mut l = lo(BACKBONE, "2001:db8:ffff::1/128");
         l.cost = configured;
         let mut r1 = router(
@@ -645,11 +645,19 @@ fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_
         );
         r1.link_local
             .insert("eth0".to_string(), "fe80::1".parse().unwrap());
-        r1.collected
+        let costs = &mut r1
+            .collected
             .entry(("default".to_string(), Version::V3, "1".to_string()))
             .or_default()
-            .costs
-            .insert("lo0".to_string(), collected);
+            .costs;
+        match collected {
+            Some(c) => {
+                costs.insert("lo0".to_string(), c);
+            }
+            None => {
+                costs.remove("lo0");
+            }
+        }
         let mut r2 = router(
             Platform::FrrTraditional,
             vec![process(
@@ -665,12 +673,12 @@ fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_
     let lo_prefix = pfx("2001:db8:ffff::1/128");
     let profile = OspfProfile::of(Platform::FrrTraditional);
     for configured in [None, Some(0)] {
-        let built = make(configured, 0);
+        let built = make(configured, Some(0));
         let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
         let r = c.route(lo_prefix).expect("the route of the loopback");
         assert_eq!((r.metric, r.unknown.clone()), (10, None), "{configured:?}");
     }
-    for (configured, collected) in [(Some(5), 0), (None, 5)] {
+    for (configured, collected) in [(Some(5), Some(0)), (None, Some(5)), (Some(5), None)] {
         let built = make(configured, collected);
         let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
         assert!(
@@ -678,7 +686,7 @@ fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_
                 || c.absent_gap(lo_prefix).is_some(),
                 |r| r.unknown.is_some()
             ),
-            "{configured:?} {collected}: {:#?}",
+            "{configured:?} {collected:?}: {:#?}",
             c.routes
         );
     }
