@@ -1025,16 +1025,16 @@ fn assemble(
     let mut runs = Vec::new();
     let mut parts = Vec::new();
     let mut replies = Vec::new();
-    let mut offset = 0;
+    let mut offset = 0usize;
     for o in outs {
         let n = o.run.branch_count();
         for (i, result) in o.replies {
             replies.push(Reply {
-                forward_branch: offset + i,
+                forward_branch: offset.saturating_add(i),
                 result,
             });
         }
-        offset += n;
+        offset = offset.saturating_add(n);
         for p in o.parts {
             parts.push(Part {
                 packets: p.packets.copy_to(summary_arena),

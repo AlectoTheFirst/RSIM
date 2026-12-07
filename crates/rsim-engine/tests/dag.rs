@@ -6,7 +6,10 @@ use rsim_core::{
     FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, NetFunction, Outcome, PacketSet,
     Reason, ReasonCode, SourceSpan, Verdict, VerdictKind,
 };
-use rsim_engine::{Answer, ExecOptions, Executor, Query, RunBody, Summary, Twin, TwinBuilder};
+use rsim_engine::{
+    Answer, AttachmentKind, AttachmentRecord, ExecOptions, Executor, Query, RunBody, Summary, Twin,
+    TwinBuilder,
+};
 use rsim_functions::Meta;
 use rsim_topologies::*;
 
@@ -99,6 +102,10 @@ impl NetFunction for Fan {
 /// `a{i}` and `b{i}`, both send it to `s{i+1}`, and `s{n}` delivers it. The
 /// walk has `2^n` paths.
 fn diamonds(n: usize) -> Twin {
+    diamonds_builder(n).build().unwrap()
+}
+
+fn diamonds_builder(n: usize) -> TwinBuilder {
     let profile = generic_router();
     let f = |id: String, next: Vec<String>| Fan {
         meta: Meta::new(id.as_str(), "r1", &profile),
@@ -119,7 +126,7 @@ fn diamonds(n: usize) -> Twin {
         b.add(f(format!("b{i}"), vec![format!("s{}", i + 1)]));
     }
     b.add(f(format!("s{n}"), Vec::new()));
-    b.build().unwrap()
+    b
 }
 
 fn run(twin: &Twin, opts: ExecOptions) -> Answer {
@@ -217,4 +224,26 @@ fn the_ends_of_steps_that_keep_the_context_share_its_arc() {
     assert_eq!(ends.len(), 2);
     assert!(std::sync::Arc::ptr_eq(&ends[0].ctx, &ends[1].ctx));
     assert!(std::sync::Arc::ptr_eq(&ends[0].state, &ends[1].state));
+}
+
+#[test]
+fn the_branch_index_of_a_run_after_a_saturated_run_saturates() {
+    let mut b = diamonds_builder(70);
+    b.attachment(AttachmentRecord {
+        address: ip("192.0.2.1"),
+        device: DeviceId::new("r1"),
+        interface: InterfaceId::new("eth0"),
+        kind: AttachmentKind::Client,
+        host: "client".into(),
+        provenance: Vec::new(),
+    });
+    let twin = b.build().unwrap();
+    let spec = rsim_core::SetSpec {
+        src_ip: Some(vec!["192.0.2.0/31".parse().unwrap()]),
+        ..rsim_core::SetSpec::default()
+    };
+    let q = Query::set(PacketSet::from_spec(&twin.arena(None), &spec)).without_reply();
+    let a = Executor::new(&twin).run(&q).unwrap();
+    let counts: Vec<usize> = a.runs.iter().map(rsim_engine::Run::branch_count).collect();
+    assert_eq!(counts, [usize::MAX, 1]);
 }
