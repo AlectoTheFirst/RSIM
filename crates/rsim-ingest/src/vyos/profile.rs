@@ -6,30 +6,74 @@ use crate::session_check::FilterRules;
 use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
-/// The paths of the unhandled stanzas that can change the forward result
-/// of each packet of the router: forwarding and kernel settings, proxies
-/// and relays, other NAT forms, WAN load balancing, IPsec and the virtual
-/// servers of `high-availability`. Each packet that enters the router is
-/// `Unknown` when the config has one. The VyOS 1.4 and 1.5 configuration
-/// guides describe these stanzas. Not confirmed against a device.
-pub const DEVICE_GATE: &[&str] = &[
-    "system/ip",
-    "system/ipv6",
-    "system/sysctl",
-    "system/conntrack",
-    "service/haproxy",
-    "service/webproxy",
-    "service/dhcp-relay",
-    "service/dhcpv6-relay",
-    "service/broadcast-relay",
-    "nat/static",
-    "nat/cgnat",
-    "nat66",
-    "nat64",
-    "load-balancing",
-    "vpn/ipsec",
-    "high-availability/virtual-server",
+/// The paths of the unhandled stanzas that a reader of the lowering gives
+/// `Unknown` for, with the segments of [`crate::coverage::Entry`]. An entry
+/// covers the stanza at its path and each stanza below it.
+///
+/// - The global `forward` and `input` filters make the packets of their
+///   family unknown at `policy` and `policy-local`, and the global `output`
+///   filters and `policy local-route` the packets of the router.
+/// - An option of a firewall, NAT or policy route rule makes the rule
+///   unhandled (`Rule::unhandled`), and `policy route6` gives `Unknown` for
+///   the IPv6 packets of its interfaces.
+/// - `firewall zone * member vrf` makes the zone of each interface of the
+///   VRF unknown.
+/// - The access lists and the community lists act only through a route map
+///   or a routing process, whose readers give an unknown term or a gap for
+///   a node that names one.
+/// - The unhandled lines of `protocols bgp`, `ospf` and `ospfv3` and the
+///   `vni` of a VRF are gaps of the routing calculation, and with no
+///   collected route rows the routes other than the connected and the local
+///   routes are unknown.
+/// - A group of `high-availability vrrp group` makes each frame of the
+///   hand-off of the port of its interface to a MAC that the hand-off does
+///   not hold unknown.
+///
+/// Each other unhandled stanza outside the lines of an interface makes each
+/// packet that enters the router `Unknown` (`Config::device_unhandled`).
+pub const SCOPED: &[&str] = &[
+    "firewall/ipv4/forward",
+    "firewall/ipv6/forward",
+    "firewall/ipv4/input",
+    "firewall/ipv6/input",
+    "firewall/ipv4/output",
+    "firewall/ipv6/output",
+    "firewall/ipv4/name/*/rule/*",
+    "firewall/ipv6/name/*/rule/*",
+    "firewall/zone/*/member/vrf",
+    "nat/source/rule/*",
+    "nat/destination/rule/*",
+    "policy/route/*/rule/*",
+    "policy/route6",
+    "policy/local-route",
+    "policy/local-route6",
+    "policy/access-list",
+    "policy/access-list6",
+    "policy/large-community-list",
+    "policy/extcommunity-list",
+    "protocols/bgp",
+    "protocols/ospf",
+    "protocols/ospfv3",
+    "vrf/name/*/protocols/bgp",
+    "vrf/name/*/protocols/ospf",
+    "vrf/name/*/protocols/ospfv3",
+    "vrf/name/*/vni",
+    "high-availability/vrrp/group",
 ];
+
+/// True if [`SCOPED`] covers the unhandled stanza at `path`, the path of the
+/// coverage report.
+pub fn scoped(path: &str) -> bool {
+    let keys: Vec<&str> = path.split('/').collect();
+    SCOPED.iter().any(|p| {
+        let segments: Vec<&str> = p.split('/').collect();
+        segments.len() <= keys.len()
+            && segments
+                .iter()
+                .zip(&keys)
+                .all(|(s, k)| crate::coverage::matches(s, k))
+    })
+}
 
 /// True: the policy route runs before the destination NAT on the
 /// prerouting hook. The `vyos-1x` templates of VyOS 1.4 and 1.5 put the
@@ -70,6 +114,15 @@ pub const RELAY_PORTS: &[(&str, (u16, u16))] = &[
 /// networks". A frame with another TPID and no `vif-s` of its tag is
 /// `Unknown`.
 pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
+
+/// The VLAN IDs of a `vif`, `vif-s` or `vif-c` subinterface that the
+/// lowering reads: 1 to 4094. The CLI of `vyos-1x` accepts 0 to 4094
+/// (`interface-definitions/include/interface/vif.xml.i`, validator `numeric
+/// --range 0-4094`). The VLAN ID 0 is the null VLAN ID of a priority-tagged
+/// frame (IEEE 802.1Q, table "Reserved VID values"), and the Linux handling
+/// of a subinterface of VLAN 0 is not modelled. Each other key is an
+/// unhandled stanza of its subinterface.
+pub const VLAN_IDS: std::ops::RangeInclusive<u16> = 1..=4094;
 
 /// The TPID of the S-tag of a `vif-s` subinterface for its `protocol`.
 /// `802.1ad` gives 0x88a8, `802.1q` gives 0x8100, and another value gives

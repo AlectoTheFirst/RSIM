@@ -358,14 +358,15 @@ pub fn physical(name: &str) -> (&str, Option<u16>) {
     }
 }
 
-/// The VLAN of an interface in the link join. An interface with no tag
-/// gives `Some(None)`, and an interface with one tag of TPID 0x8100 gives
-/// its VLAN. An interface with another tag or with 2 tags gives `None` and
-/// is not in the link join.
+/// The VLAN of an interface in the link join. An interface with no tag and
+/// no subinterface name gives `Some(None)`, and an interface with one tag
+/// of TPID 0x8100 gives its VLAN. A subinterface with no tag, and an
+/// interface with another tag or with 2 tags, gives `None` and is not in
+/// the link join.
 fn join_vlan(cfg: &Config, name: &str) -> Option<Option<u16>> {
     match cfg.interfaces.iter().find(|i| i.name == name) {
         Some(i) => match i.tags.as_slice() {
-            [] => Some(None),
+            [] if physical(&i.name).0 == i.name => Some(None),
             [t] if t.tpid == rsim_core::bits::TPID_8021Q => Some(Some(t.vlan)),
             _ => None,
         },
@@ -588,7 +589,9 @@ pub fn lower_in(
                 let span = l.span(r.lines);
                 let target = match r.table.as_deref() {
                     Some("main") => Some(main.clone()),
-                    Some(t) if t.parse::<u32>().is_ok() => {
+                    Some(t)
+                        if t.parse::<u32>().is_ok() && !cfg.vrf_tables.iter().any(|v| v == t) =>
+                    {
                         tables.insert(t.to_string());
                         Some(l.id(&if pbr_first {
                             format!("dnat/route-table-{t}")
@@ -658,7 +661,10 @@ pub fn lower_in(
     let wireguard: Vec<WireguardEncap> = active
         .iter()
         .filter(|i| i.kind == Kind::Wireguard)
-        .map(|i| l.wireguard(i, &main_fib, &main_addrs, local_zone.as_deref()))
+        .map(|i| {
+            let zone = local_zone.as_deref().filter(|_| local_zones(cfg) == 1);
+            l.wireguard(i, &main_fib, &main_addrs, zone)
+        })
         .collect();
     let local_id = l.id("local");
     let meta = l.meta("route", vec![l.first_line()]);
@@ -1751,7 +1757,7 @@ impl L<'_> {
         let mut to_local = Vec::new();
         let zones = self.cfg.zones.clone();
         for to in &zones {
-            let out = if Some(to.name.as_str()) == local {
+            let out = if to.local || Some(to.name.as_str()) == local {
                 &mut to_local
             } else {
                 &mut forward
@@ -1857,6 +1863,16 @@ impl L<'_> {
                     unhandled_in(f, format!("firewall {f:?} forward filter"), whole.clone()),
                 ),
             );
+        }
+        if local_zones(self.cfg) > 1 {
+            let span = zones
+                .iter()
+                .filter(|z| z.local)
+                .nth(1)
+                .map_or_else(|| whole.clone(), |z| self.span(z.lines));
+            self.note("more than one local zone, policy to the router not lowered".to_string());
+            let name = "more than one local zone".to_string();
+            to_local.insert(0, (ZoneScope::default(), FRule::unhandled(name, span)));
         }
         for f in self.cfg.input_filter.clone() {
             self.note(format!("global {f:?} input filter not lowered"));
@@ -2139,6 +2155,11 @@ fn interface_scope(name: &mut Option<String>) -> Option<BTreeSet<InterfaceId>> {
     let set = BTreeSet::from([InterfaceId::new(n)]);
     *name = None;
     Some(set)
+}
+
+/// The number of zones with `local-zone`.
+fn local_zones(cfg: &Config) -> usize {
+    cfg.zones.iter().filter(|z| z.local).count()
 }
 
 /// A match of all packets of a family, or of all packets.
