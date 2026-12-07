@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::edge::Edge;
 use crate::error::DdError;
 use crate::hash::Map;
+use crate::unique::{Probe, Unique, node_hash};
 
 /// The level of the terminal node: below each variable level.
 pub(crate) const TERMINAL_LEVEL: u32 = u32::MAX;
@@ -24,16 +25,30 @@ const TERMINAL: Node = Node {
     hi: Edge::TRUE,
 };
 
+/// A node with 2 equal edges below the terminal level, which no arena
+/// stores.
+const NO_NODE: Node = Node {
+    level: TERMINAL_LEVEL - 1,
+    lo: Edge::FALSE,
+    hi: Edge::FALSE,
+};
+
 /// A read-only arena. All threads can share it. A scratch arena reads it
 /// and adds its own nodes after it.
 #[derive(Debug)]
 pub struct Frozen {
     levels: u32,
     nodes: Vec<Node>,
-    unique: Map<Node, u32>,
+    unique: Unique,
 }
 
 impl Frozen {
+    /// The node at `index`, or a node that is equal to no stored node if
+    /// the index is out of the arena.
+    fn node_at(&self, index: u32) -> Node {
+        self.nodes.get(index as usize).copied().unwrap_or(NO_NODE)
+    }
+
     pub fn levels(&self) -> u32 {
         self.levels
     }
@@ -53,7 +68,7 @@ impl Frozen {
         let level_of = |i: u32| self.nodes[i as usize].level;
         for (i, n) in self.nodes.iter().enumerate().skip(1) {
             check_node(self.levels, i as u32, n, total, level_of)?;
-            if self.unique.get(n) != Some(&(i as u32)) {
+            if self.unique.get(n, |j| self.node_at(j)) != Some(i as u32) {
                 return Err(broken(&format!("node {i} is not in the unique table")));
             }
         }
@@ -282,7 +297,8 @@ pub struct Dd {
     base: Option<Arc<Frozen>>,
     offset: u32,
     nodes: Vec<Node>,
-    unique: Map<Node, u32>,
+    /// The unique table of the local nodes.
+    unique: Unique,
     /// True when [`Dd::release_tables`] freed the unique table. The next
     /// operation that reads it builds it again from `nodes`.
     unique_released: bool,
@@ -320,7 +336,7 @@ impl Dd {
             base,
             offset,
             nodes,
-            unique: Map::default(),
+            unique: Unique::default(),
             unique_released: false,
             cache: OpCache::new(),
             caches: true,
@@ -362,11 +378,12 @@ impl Dd {
             return Err(broken("only a root arena can freeze"));
         }
         let mut s = self;
-        s.restore_unique();
+        s.nodes.shrink_to_fit();
+        let unique = Unique::build(&s.nodes[1..], 1, 0);
         let f = Frozen {
             levels: s.levels,
             nodes: s.nodes,
-            unique: s.unique,
+            unique,
         };
         f.validate()?;
         Ok(Arc::new(f))
@@ -387,7 +404,10 @@ impl Dd {
     /// table, and for `cache` more entries of the operation caches.
     pub fn reserve_tables(&mut self, nodes: usize, cache: usize) {
         self.nodes.reserve(nodes);
-        self.unique.reserve(nodes);
+        if !self.unique_released && nodes > 0 && !self.unique.has_room(nodes) {
+            self.unique =
+                Unique::build(&self.nodes[self.first_local()..], self.first_index(), nodes);
+        }
         self.cache.reserve(cache);
     }
 
@@ -407,7 +427,7 @@ impl Dd {
     /// from the nodes, so a function keeps its canonical edge.
     pub fn release_tables(&mut self) {
         self.cache = OpCache::new();
-        self.unique = Map::default();
+        self.unique = Unique::default();
         self.unique_released = true;
         self.cubes = Map::default();
         self.tasks = Vec::new();
@@ -425,13 +445,29 @@ impl Dd {
     #[cold]
     fn rebuild_unique(&mut self) {
         self.unique_released = false;
-        let first = usize::from(self.base.is_none());
-        let mut unique = Map::default();
-        unique.reserve(self.nodes.len() - first);
-        for (i, n) in self.nodes.iter().enumerate().skip(first) {
-            unique.insert(*n, self.offset + i as u32);
-        }
-        self.unique = unique;
+        self.unique = Unique::build(
+            &self.nodes[self.first_local()..],
+            self.first_index(),
+            self.nodes.len().max(4),
+        );
+    }
+
+    /// The position in `nodes` of the first node of the unique table: 1 in
+    /// a root arena, whose node 0 is the terminal node, else 0.
+    fn first_local(&self) -> usize {
+        usize::from(self.base.is_none())
+    }
+
+    /// The index of the first node of the unique table.
+    fn first_index(&self) -> u32 {
+        self.offset + self.first_local() as u32
+    }
+
+    /// Doubles the slots of the unique table.
+    #[cold]
+    fn grow_unique(&mut self) {
+        let extra = self.unique.len().max(4);
+        self.unique = Unique::build(&self.nodes[self.first_local()..], self.first_index(), extra);
     }
 
     /// Turns the operation caches on or off.
@@ -451,6 +487,16 @@ impl Dd {
 
     fn total(&self) -> u32 {
         self.offset + self.nodes.len() as u32
+    }
+
+    /// The node at `index`, or a node that is equal to no stored node if
+    /// the index is out of the arena.
+    fn node_at(&self, index: u32) -> Node {
+        if index < self.total() {
+            self.node(index)
+        } else {
+            NO_NODE
+        }
     }
 
     pub(crate) fn node(&self, index: u32) -> Node {
@@ -511,15 +557,20 @@ impl Dd {
             )));
         }
         let n = Node { level, lo, hi };
+        let h = node_hash(&n);
         if let Some(b) = &self.base
-            && let Some(&i) = b.unique.get(&n)
+            && let Probe::Found(i) = b.unique.probe(&n, h, |j| b.nodes[j as usize])
         {
             return Ok(Edge::new(i, c));
         }
         self.restore_unique();
-        if let Some(&i) = self.unique.get(&n) {
-            return Ok(Edge::new(i, c));
+        if self.unique.full() {
+            self.grow_unique();
         }
+        let slot = match self.unique.probe(&n, h, |j| self.node(j)) {
+            Probe::Found(i) => return Ok(Edge::new(i, c)),
+            Probe::Empty(slot) => slot,
+        };
         if self.read_only {
             return Err(DdError::ArenaFrozen);
         }
@@ -533,7 +584,7 @@ impl Dd {
             return Err(broken("the arena is full"));
         }
         self.nodes.push(n);
-        self.unique.insert(n, i);
+        self.unique.fill(slot, i);
         Ok(Edge::new(i, c))
     }
 
@@ -591,11 +642,11 @@ impl Dd {
             let index = self.offset + i as u32;
             let n = self.nodes[i];
             check_node(self.levels, index, &n, total, |c| self.node(c).level)?;
-            if self.unique.get(&n) != Some(&index) {
+            if self.unique.get(&n, |j| self.node_at(j)) != Some(index) {
                 return Err(broken(&format!("node {index} is not in the unique table")));
             }
             if let Some(b) = &self.base
-                && b.unique.contains_key(&n)
+                && b.unique.get(&n, |j| b.node_at(j)).is_some()
             {
                 return Err(broken(&format!(
                     "node {index} is a duplicate of a frozen node"
@@ -1861,12 +1912,7 @@ mod tests {
     }
 
     fn frozen(nodes: Vec<Node>) -> Frozen {
-        let unique = nodes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .map(|(i, n)| (*n, i as u32))
-            .collect();
+        let unique = Unique::build(&nodes[1..], 1, 0);
         Frozen {
             levels: 3,
             nodes,
@@ -1909,18 +1955,18 @@ mod tests {
         rejected(&frozen(n), "has level 3");
 
         let mut f = frozen(good());
-        f.unique.remove(&f.nodes[2].clone());
+        f.unique = Unique::build(&f.nodes[1..2], 1, 0);
         rejected(&f, "not in the unique table");
 
         let mut n = good();
         n.push(n[2]);
         let mut f = frozen(n);
-        f.unique.insert(f.nodes[2], 2);
+        f.unique = Unique::build(&f.nodes[1..3], 1, 0);
         rejected(&f, "not in the unique table");
 
         let mut f = frozen(good());
-        f.unique.insert(
-            Node {
+        f.unique.insert_new(
+            &Node {
                 level: 2,
                 lo: Edge::FALSE,
                 hi: Edge::TRUE,
@@ -1939,7 +1985,7 @@ mod tests {
         let f = Arc::new(frozen(good()));
         let mut dd = Dd::scratch(Arc::clone(&f), None);
         dd.nodes.push(f.nodes[1]);
-        dd.unique.insert(f.nodes[1], 3);
+        dd.unique = Unique::build(&dd.nodes, 3, 0);
         match dd.validate() {
             Err(DdError::InvariantBroken(d)) => assert!(d.contains("duplicate"), "{d}"),
             other => panic!("the validator gave {other:?}"),
