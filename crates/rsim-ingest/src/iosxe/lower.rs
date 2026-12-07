@@ -356,6 +356,7 @@ pub fn lower_state(
             name: &i.name,
             channel: i.channel_group.map(|(n, _)| channel(n)),
             shut: i.admin_up == Some(false),
+            l2transport: false,
         })
         .collect();
     routed_summary(&l, &mut sum, &router_ports, NO_LINK, &st.l3, &active);
@@ -556,7 +557,15 @@ pub fn lower_state(
         &unlowered(cfg, &st, &active),
         &cfg.interfaces
             .iter()
-            .flat_map(|i| i.glbp.iter().map(|x| (i.name.clone(), "GLBP", *x)))
+            .flat_map(|i| {
+                i.glbp.iter().map(|x| {
+                    (
+                        Some(i.name.clone()),
+                        format!("GLBP group of {}", i.name),
+                        *x,
+                    )
+                })
+            })
             .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);

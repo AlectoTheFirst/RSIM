@@ -125,6 +125,12 @@ pub struct Config {
     /// The interfaces of `router vrrp` with an IPv6 address family or with
     /// no IPv4 group that the reader reads, with the lines of their stanza.
     pub vrrp_other: Vec<(String, Lines)>,
+    /// The unhandled lines of `router hsrp` outside an interface, with their
+    /// lines.
+    pub hsrp_top: Vec<(String, Lines)>,
+    /// The unhandled lines of `router vrrp` outside an interface, with their
+    /// lines.
+    pub vrrp_top: Vec<(String, Lines)>,
     /// The VRFs with a dynamic routing protocol, with the lines that show
     /// it.
     pub dynamic_vrfs: BTreeMap<String, Vec<(u32, u32)>>,
@@ -205,15 +211,17 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["router", "hsrp"] => {
                 r.mark(s);
-                let (groups, other) = router_groups(&mut r, s, "hsrp");
+                let (groups, other, top) = router_groups(&mut r, s, "hsrp");
                 cfg.hsrp.extend(groups);
                 cfg.hsrp_other.extend(other);
+                cfg.hsrp_top.extend(top);
             }
             ["router", "vrrp"] => {
                 r.mark(s);
-                let (groups, other) = router_groups(&mut r, s, "vrrp");
+                let (groups, other, top) = router_groups(&mut r, s, "vrrp");
                 cfg.vrrp.extend(groups);
                 cfg.vrrp_other.extend(other);
+                cfg.vrrp_top.extend(top);
             }
             ["router", "bgp", _] => {
                 let table = r.table;
@@ -513,15 +521,20 @@ fn unhandled_below(r: &R, path: &mut Vec<String>, s: &Stanza, out: &mut Vec<Stri
     }
 }
 
+/// The IPv4 groups, the interfaces of other groups and the unhandled
+/// lines outside an interface of `router hsrp` or `router vrrp`.
+type Groups = (Vec<FhrpGroup>, Vec<(String, Lines)>, Vec<(String, Lines)>);
+
 /// The IPv4 groups of `router hsrp` or `router vrrp`, whose group lines
-/// start with `word`, and the interfaces with an IPv6 address family or
-/// with no IPv4 group that the reader reads. An unhandled line of a group,
-/// of its interface or of the router stanza goes to the unhandled lines of
-/// the groups that it can change.
-fn router_groups(r: &mut R, s: &Stanza, word: &str) -> (Vec<FhrpGroup>, Vec<(String, Lines)>) {
+/// start with `word`, the interfaces with an IPv6 address family or with no
+/// IPv4 group that the reader reads, and the unhandled lines of the router
+/// stanza outside an interface. An unhandled line of a group, of its
+/// interface or of the router stanza goes to the unhandled lines of the
+/// groups that it can change.
+fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
     let mut out = Vec::new();
     let mut other = Vec::new();
-    let mut top = Vec::new();
+    let mut top: Vec<(String, Lines)> = Vec::new();
     for c in s.children() {
         let mut path = vec![s.key.clone(), c.key.clone()];
         let keys: Vec<&str> = path.iter().map(String::as_str).collect();
@@ -529,7 +542,7 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> (Vec<FhrpGroup>, Vec<(Str
             ["interface", name] if r.table.state(&keys) == State::Handled => (*name).to_string(),
             _ => {
                 if r.table.state(&keys) == State::Unhandled {
-                    top.push(r.table.report_key(&c.key));
+                    top.push((r.table.report_key(&c.key), lines_of(c)));
                 }
                 continue;
             }
@@ -597,9 +610,9 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> (Vec<FhrpGroup>, Vec<(Str
         }
     }
     for g in &mut out {
-        g.unhandled.extend(top.iter().cloned());
+        g.unhandled.extend(top.iter().map(|(k, _)| k.clone()));
     }
-    (out, other)
+    (out, other, top)
 }
 
 fn group(

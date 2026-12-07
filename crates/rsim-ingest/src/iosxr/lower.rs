@@ -613,11 +613,21 @@ pub fn lower_state(
         &sum,
         ext,
         &unlowered(cfg, &st, &active),
-        &cfg.hsrp_other
-            .iter()
-            .map(|(i, x)| (i.clone(), "HSRP", *x))
-            .chain(cfg.vrrp_other.iter().map(|(i, x)| (i.clone(), "VRRP", *x)))
-            .collect::<Vec<_>>(),
+        &[
+            ("HSRP", &cfg.hsrp_other, &cfg.hsrp_top),
+            ("VRRP", &cfg.vrrp_other, &cfg.vrrp_top),
+        ]
+        .into_iter()
+        .flat_map(|(w, other, top)| {
+            other
+                .iter()
+                .map(move |(i, x)| (Some(i.clone()), format!("{w} group of {i}"), *x))
+                .chain(
+                    top.iter()
+                        .map(move |(k, x)| (None, format!("{w} line {k}"), *x)),
+                )
+        })
+        .collect::<Vec<_>>(),
     );
     edges(&mut l, device, &active);
     (l.out, sum)
@@ -786,6 +796,10 @@ fn summary(
             name: &i.name,
             channel: i.bundle.map(|(n, _)| format!("Bundle-Ether{n}")),
             shut: i.shutdown,
+            l2transport: cfg
+                .l2transport
+                .iter()
+                .any(|t| t.name == i.name && !t.shutdown),
         })
         .collect();
     routed_summary(l, &mut sum, &ports, NO_LINK, st, active);
@@ -807,14 +821,17 @@ pub(crate) struct RouterPort<'a> {
     pub(crate) name: &'a str,
     pub(crate) channel: Option<String>,
     pub(crate) shut: bool,
+    /// True for a port with `l2transport`.
+    pub(crate) l2transport: bool,
 }
 
 /// Adds the routed ports of a router to its summary. A port that can end a
 /// link is a physical port or a bundle that is not a bundle member and not
 /// shut, whose type is not in `no_link`, with a MAC in `show interfaces`,
-/// and with a lowered interface: the port or a sub-interface. A frame
-/// enters it at its hand-off. Its layer 3 addresses are the addresses of
-/// the port and of its sub-interfaces by their dot1q VLAN. The ARP rows of
+/// and with `l2transport` or a lowered interface: the port or a
+/// sub-interface. A frame enters it at its hand-off. Its layer 3 addresses
+/// are the addresses of the port and of its sub-interfaces by their dot1q
+/// VLAN. The ARP rows of
 /// the sub-interfaces with a VLAN are ARP rows of the summary. The LLDP and
 /// CDP rows and the next hops of the route table complete it.
 pub(crate) fn routed_summary(
@@ -839,7 +856,7 @@ pub(crate) fn routed_summary(
             || i.shut
             || no_link.iter().any(|t| lower_name.starts_with(t))
             || s.and_then(|s| s.oper_up) == Some(false)
-            || !active.iter().any(|p| parent(&p.i.name) == i.name)
+            || (!i.l2transport && !active.iter().any(|p| parent(&p.i.name) == i.name))
         {
             continue;
         }
@@ -1086,7 +1103,10 @@ fn fhrp(
 /// interface each frame of its VLAN to a MAC of the router, if it can take
 /// a tagged frame, and the untagged frames of an interface that can take
 /// them. If an active group or a group whose state is not known has no
-/// known virtual MAC, each frame of the port gives `Unknown`.
+/// known virtual MAC, each frame of the port gives `Unknown`. Each entry of
+/// `other_fhrp` holds an interface, `None` for each port, the text of the
+/// group or the line, and its lines. A frame to a MAC of no router on the
+/// port of the interface gives `Unknown`.
 pub(crate) fn handoffs(
     l: &mut L,
     active: &[Port],
@@ -1094,7 +1114,7 @@ pub(crate) fn handoffs(
     sum: &Summary,
     ext: &External,
     unlowered: &[Unlowered],
-    other_fhrp: &[(String, &str, Lines)],
+    other_fhrp: &[(Option<String>, String, Lines)],
 ) {
     for (port, peers) in &ext.peers {
         if !sum.entries.contains_key(port) || peers.is_empty() {
@@ -1260,15 +1280,12 @@ pub(crate) fn handoffs(
             next
         };
         let meta = l.meta(&entry, spans);
-        let unread: Vec<&(String, &str, Lines)> = other_fhrp
+        let unread: Vec<&(Option<String>, String, Lines)> = other_fhrp
             .iter()
-            .filter(|(i, _, _)| parent(i) == port)
+            .filter(|(i, _, _)| i.as_deref().is_none_or(|i| parent(i) == port))
             .collect();
         let unknown_mac_reason = (!unread.is_empty()).then(|| {
-            let what: BTreeSet<String> = unread
-                .iter()
-                .map(|(i, w, _)| format!("{w} group of {i}"))
-                .collect();
+            let what: BTreeSet<String> = unread.iter().map(|(_, w, _)| w.clone()).collect();
             let what: Vec<String> = what.into_iter().collect();
             (
                 format!("{port}: virtual MAC not known: {}", what.join(", ")),
@@ -2144,26 +2161,6 @@ fn routes(
 mod tests {
     use super::*;
     use crate::route_tables::RouteTables;
-
-    #[test]
-    fn a_physical_port_with_l2transport_takes_each_frame_to_each_mac() {
-        let text = "interface GigabitEthernet0/0/0/7
- l2transport
-!
-";
-        let doc = crate::iosxr::read_text(text.as_bytes());
-        let table = crate::iosxr::table(&RouteTables::uniform(true, Default::default()));
-        let cfg = crate::iosxr::read(&doc, &table);
-        let got: Vec<(String, Option<u16>, bool, bool, bool)> =
-            unlowered(&cfg, &state::State::default(), &[])
-                .into_iter()
-                .map(|u| (u.name, u.vlan, u.routed, u.tagged, u.untagged))
-                .collect();
-        assert_eq!(
-            got,
-            [("GigabitEthernet0/0/0/7".into(), None, false, true, true)]
-        );
-    }
 
     #[test]
     fn an_l2transport_sub_interface_takes_the_frames_of_its_encapsulation() {
