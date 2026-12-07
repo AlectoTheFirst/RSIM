@@ -1283,7 +1283,7 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables: tables.clone(),
+                tables: (&tables).into(),
                 egress: egress_peer,
                 flood: miss_peer,
                 hairpin: BTreeSet::new(),
@@ -1318,7 +1318,7 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: Default::default(),
                 meta,
-                tables: tables_svi,
+                tables: tables_svi.into(),
                 egress: egress.clone(),
                 flood: miss.clone(),
                 hairpin: BTreeSet::new(),
@@ -1365,7 +1365,7 @@ impl L<'_> {
             self.out.functions.push(Arc::new(MacLookup {
                 stacked: stacked_bds.clone(),
                 meta,
-                tables,
+                tables: tables.into(),
                 egress,
                 flood: miss,
                 hairpin: BTreeSet::new(),

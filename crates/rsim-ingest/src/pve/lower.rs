@@ -1140,7 +1140,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>) {
         l.push(MacLookup {
             stacked: Default::default(),
             meta,
-            tables,
+            tables: tables.into(),
             egress,
             flood: l.id("flood"),
             hairpin: BTreeSet::new(),

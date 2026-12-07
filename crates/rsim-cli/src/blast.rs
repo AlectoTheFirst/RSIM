@@ -1462,7 +1462,7 @@ mod tests {
         b.add(MacLookup {
             stacked: Default::default(),
             meta: meta("hv1/mac", "hv1"),
-            tables: BTreeMap::new(),
+            tables: BTreeMap::new().into(),
             egress: BTreeMap::new(),
             flood: FunctionId::new("hv1/flood"),
             hairpin: BTreeSet::new(),
@@ -1528,7 +1528,7 @@ mod tests {
         b.add(MacLookup {
             stacked: Default::default(),
             meta: meta("sw1/mac", "sw1"),
-            tables: BTreeMap::from([(bd.clone(), sw_table)]),
+            tables: BTreeMap::from([(bd.clone(), sw_table)]).into(),
             egress: sw_egress,
             flood: FunctionId::new("sw1/flood"),
             hairpin: BTreeSet::new(),
@@ -1616,7 +1616,7 @@ mod tests {
             b.add(MacLookup {
                 stacked: Default::default(),
                 meta: meta(&format!("{ap}/mac"), ap),
-                tables: BTreeMap::from([(bd.clone(), ap_table)]),
+                tables: BTreeMap::from([(bd.clone(), ap_table)]).into(),
                 egress: BTreeMap::from([
                     (up.clone(), FunctionId::new(format!("{ap}/port/1/out"))),
                     (wlan.clone(), FunctionId::new(format!("{ap}/wlan/corp/out"))),

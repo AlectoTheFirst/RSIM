@@ -213,7 +213,8 @@ pub fn layer2_site() -> TwinBuilder {
                     (W1_MAC, entry("port/3")),
                 ]),
             ),
-        ]),
+        ])
+        .into(),
         egress,
         flood: sw.id("flood"),
         hairpin: BTreeSet::new(),
@@ -283,7 +284,8 @@ pub fn layer2_site() -> TwinBuilder {
                     (W1_MAC, ap_entry("wlan/office")),
                 ]),
             ),
-        ]),
+        ])
+        .into(),
         egress: BTreeMap::from([
             (port("port/1"), ap.id("port/1/out")),
             (port("wlan/office"), ap.id("wlan/office/out")),

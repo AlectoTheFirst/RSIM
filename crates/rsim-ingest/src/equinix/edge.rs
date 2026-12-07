@@ -597,7 +597,7 @@ pub fn groups(
         out.functions.push(Arc::new(MacLookup {
             stacked: Default::default(),
             meta: Meta::new(mac_f.clone(), device, profile).with_span(g.span.clone()),
-            tables: BTreeMap::from([(bd.clone(), table)]),
+            tables: BTreeMap::from([(bd.clone(), table)]).into(),
             egress,
             flood: unknown_f.clone(),
             hairpin: BTreeSet::new(),

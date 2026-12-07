@@ -760,7 +760,7 @@ impl L<'_> {
         self.add(rsim_functions::MacLookup {
             stacked: Default::default(),
             meta,
-            tables: tables.clone(),
+            tables: tables.into(),
             egress: egress_t,
             flood: miss,
             hairpin: BTreeSet::new(),

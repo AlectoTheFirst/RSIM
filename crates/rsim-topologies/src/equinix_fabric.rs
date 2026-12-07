@@ -248,7 +248,7 @@ fn switch(
     fns.push(Arc::new(MacLookup {
         stacked: Default::default(),
         meta: dev.meta("mac", 50, 50),
-        tables,
+        tables: tables.into(),
         egress,
         flood: dev.id("flood"),
         hairpin: BTreeSet::new(),
