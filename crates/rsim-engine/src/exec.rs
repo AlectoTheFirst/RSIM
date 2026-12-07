@@ -949,8 +949,8 @@ fn assemble(
     let mut parts = Vec::new();
     let mut replies = Vec::new();
     let mut offset = 0;
-    for (r, o) in outs.into_iter().enumerate() {
-        let n = o.run.branches(r).len();
+    for o in outs {
+        let n = o.run.branch_count();
         for (i, result) in o.replies {
             replies.push(Reply {
                 forward_branch: offset + i,

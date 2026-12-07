@@ -59,8 +59,8 @@ pub struct Part {
 }
 
 /// One function application and its branches. The nodes of a run are in a
-/// list; the root is at index 0, and a child has a larger index than its
-/// parent.
+/// list, and the root is at index 0. The nodes form a DAG: 2 edges can lead
+/// to the same node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecNode {
     pub function: FunctionId,
@@ -159,6 +159,16 @@ impl Run {
             RunBody::Walked(nodes) => walk_branches(nodes, run, &mut out),
         }
         out
+    }
+
+    /// The number of branches of the run, as in [`Run::branches`], from the
+    /// DAG of its nodes with no list of the paths. The count saturates at
+    /// `usize::MAX`.
+    pub fn branch_count(&self) -> usize {
+        match &self.body {
+            RunBody::Ended(_) => 1,
+            RunBody::Walked(nodes) => path_count(nodes),
+        }
     }
 }
 
@@ -262,6 +272,42 @@ impl Answer {
             _ => None,
         })
     }
+}
+
+/// The number of paths from the root to an end. Each node counts once, after
+/// its children.
+fn path_count(nodes: &[ExecNode]) -> usize {
+    if nodes.is_empty() {
+        return 0;
+    }
+    let mut count: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((i, ready)) = stack.pop() {
+        if count[i].is_some() {
+            continue;
+        }
+        if ready {
+            let n = nodes[i].edges.iter().fold(0usize, |acc, e| {
+                let paths = match (e.next, &e.end) {
+                    (Some(child), _) => count[child].unwrap_or(0),
+                    (None, Some(_)) => 1,
+                    (None, None) => 0,
+                };
+                acc.saturating_add(paths)
+            });
+            count[i] = Some(n);
+            continue;
+        }
+        stack.push((i, true));
+        for e in &nodes[i].edges {
+            if let Some(child) = e.next
+                && count[child].is_none()
+            {
+                stack.push((child, false));
+            }
+        }
+    }
+    count[0].unwrap_or(0)
 }
 
 fn walk_branches<'a>(nodes: &'a [ExecNode], run: usize, out: &mut Vec<BranchView<'a>>) {
