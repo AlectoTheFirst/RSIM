@@ -1493,9 +1493,11 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
     out
 }
 
-/// The TPIDs of a VLAN tag that a port of a UniFi device reads: none. No
-/// UniFi document states them, so each tagged frame is `Unknown`.
-pub const PORT_TPIDS: &[u16] = &[];
+/// The TPIDs of a VLAN tag that a port of a UniFi device reads: 0x8100.
+/// The UniFi switch datasheets on techspecs.ui.com list "802.1Q VLAN", and
+/// IEEE Std 802.1Q clause 9.3 gives 0x8100 as the TPID of the C-TAG. A
+/// frame with another TPID is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
 
 /// The largest Ethernet frame with the FCS of a port of a UniFi device with
 /// the flag `jumboframe_enabled` off. Not confirmed against a device.
