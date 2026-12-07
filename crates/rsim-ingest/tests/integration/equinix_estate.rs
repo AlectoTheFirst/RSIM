@@ -443,10 +443,7 @@ fn a_fabric_port_with_a_tpid_that_the_device_port_does_not_read_is_unknown() {
         let a = run(&t, "192.0.2.10", dst);
         let s = steps(&a);
         assert_eq!(
-            a.branches()
-                .iter()
-                .map(|b| b.verdict.kind())
-                .collect::<Vec<_>>(),
+            a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>(),
             [VerdictKind::Unknown],
             "{what}: {s:#?}"
         );
