@@ -15,7 +15,7 @@
 //! tables of that peer in `n1-routes.json` hold it and 192.0.2.128/25,
 //! which the import policy of n1 denies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use rsim_core::{Header, PROTO_TCP};
@@ -23,7 +23,7 @@ use rsim_engine::{Answer, Executor, Query};
 use rsim_guard::Category;
 use rsim_ingest::bgp::Collected as Section;
 use rsim_ingest::collected::{Collected, RouteRow, row_span};
-use rsim_ingest::estate::{Estate, Input, assemble, assemble_with};
+use rsim_ingest::estate::{self, Estate, Input, Reused, assemble, assemble_with};
 
 #[path = "support/delta.rs"]
 mod delta;
@@ -1823,4 +1823,67 @@ fn the_short_interface_name_of_a_static_route_resolves_to_the_config_name() {
         hops.iter().all(|h| h.contains("TenGigE0/0/0/0")) && !hops.is_empty(),
         "{hops:?}"
     );
+}
+
+/// The build of the layers on a held base of `inputs()` and the full build
+/// of the same layers. The 2 builds must give the same estate.
+fn on_held_base(layers: &[Layer], hashes: &BTreeMap<(String, String), String>) -> (Estate, Estate) {
+    let none = BTreeMap::new();
+    let twin = assemble(inputs()).builder.build().expect("the twin builds");
+    let base = estate::assemble_base(inputs(), &none, &twin);
+    let build_on = || {
+        estate::assemble_scenario_on(&base, &twin, inputs(), &none, hashes, layers)
+            .expect("the scenario builds")
+    };
+    let build_full =
+        || estate::assemble_scenario(inputs(), &none, hashes, layers).expect("the scenario builds");
+    delta::same(build_full(), build_on(), &twin);
+    let full = build_full();
+    assert_eq!(full.reused, Reused::default());
+    (full, build_on())
+}
+
+fn names(xs: &[&str]) -> BTreeSet<String> {
+    xs.iter().map(|x| x.to_string()).collect()
+}
+
+#[test]
+fn a_build_on_the_held_base_takes_the_parse_and_the_first_lowering_of_each_unchanged_device() {
+    let layers = [Layer::parse("link-down n1:Ethernet1/3").unwrap()];
+    let (_, on) = on_held_base(&layers, &BTreeMap::new());
+    assert_eq!(on.reused.parsed, names(&["n1", "x1", "x2", "x3"]));
+    assert_eq!(on.reused.summaries, names(&["x1", "x2", "x3"]));
+    let x1 = fixture("x1-config.txt").replace("  remote-as 64501\n", "  remote-as 64999\n");
+    let layer = Layer::Source(SourcePatch::ReplaceSection {
+        device: "x1".into(),
+        section: "config".into(),
+        base_blob_hash: "base".into(),
+        text: x1,
+    });
+    let hashes = BTreeMap::from([(("x1".to_string(), "config".to_string()), "base".to_string())]);
+    let (full, on) = on_held_base(&[layer], &hashes);
+    assert_eq!(on.reused.parsed, names(&["n1", "x2", "x3"]));
+    assert_eq!(on.reused.summaries, names(&["n1", "x2", "x3"]));
+    assert_eq!(sessions(&on), sessions(&full));
+}
+
+#[test]
+fn a_device_whose_input_differs_from_the_input_of_the_held_base_is_parsed_and_lowered_again() {
+    let none = BTreeMap::new();
+    let twin = assemble(inputs()).builder.build().expect("the twin builds");
+    let base = estate::assemble_base(inputs(), &none, &twin);
+    let mut changed = inputs();
+    for i in &mut changed {
+        if let Input::Iosxr { name, sections, .. } = i
+            && name == "x2"
+        {
+            sections.get_mut("rib").unwrap().0.push(b'\n');
+        }
+    }
+    let layers = [Layer::parse("link-down n1:Ethernet1/3").unwrap()];
+    let hashes = BTreeMap::new();
+    let on = estate::assemble_scenario_on(&base, &twin, changed, &none, &hashes, &layers)
+        .expect("the scenario builds");
+    assert_eq!(on.reused.parsed, names(&["n1", "x1", "x3"]));
+    assert_eq!(on.reused.summaries, names(&["x1", "x3"]));
 }

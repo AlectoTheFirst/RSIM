@@ -1,11 +1,11 @@
 //! The build of a scenario on a held base against the full build.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use rsim_engine::Twin;
 use rsim_ingest::bgp::SessionSections;
-use rsim_ingest::estate::{self, Estate, Input, SectionHashes};
+use rsim_ingest::estate::{self, Estate, Input, Reused, SectionHashes};
 use rsim_ingest::scenario::Layer;
 
 /// The scenario of `estate::assemble_scenario`. The build on a held base of
@@ -30,6 +30,9 @@ pub fn assemble_scenario(
             Err(a)
         }
         (Ok(a), Ok(b)) => {
+            assert_eq!(a.reused, Reused::default(), "the reuse of the full build");
+            assert_eq!(b.reused.parsed, held_parse(&inputs, layers, &a));
+            assert!(b.reused.summaries.is_subset(&b.reused.parsed));
             same(a, b, &twin);
             estate::assemble_scenario(inputs, sessions, hashes, layers)
         }
@@ -39,6 +42,36 @@ pub fn assemble_scenario(
             b.err()
         ),
     }
+}
+
+/// The VyOS, NX-OS, IOS-XR and IOS-XE devices of `inputs` with a config
+/// that the full build `full` reads and that no source layer edits.
+fn held_parse(inputs: &[Input], layers: &[Layer], full: &Estate) -> BTreeSet<String> {
+    let edited: BTreeSet<&str> = layers
+        .iter()
+        .filter_map(|l| match l {
+            Layer::Source(p) => Some(p.target().0),
+            _ => None,
+        })
+        .collect();
+    inputs
+        .iter()
+        .filter_map(|i| match i {
+            Input::Vyos { name, .. }
+            | Input::Nxos { name, .. }
+            | Input::Iosxr { name, .. }
+            | Input::Iosxe { name, .. } => Some(name),
+            _ => None,
+        })
+        .filter(|d| !edited.contains(d.as_str()))
+        .filter(|d| {
+            !full
+                .notes
+                .get(*d)
+                .is_some_and(|n| n.iter().any(|t| t.starts_with("config not JSON")))
+        })
+        .cloned()
+        .collect()
 }
 
 fn text(x: &impl Debug) -> String {
