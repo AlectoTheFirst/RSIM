@@ -1,6 +1,7 @@
 //! Property tests: the branches partition the input in each alternative of a
-//! forwarding choice, the result is deterministic, and a function with no
-//! QoS write leaves the marking and the class unchanged.
+//! forwarding choice, the result is deterministic, the branch count of a run
+//! is the length of its branch list, and a function with no QoS write leaves
+//! the marking and the class unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -122,6 +123,7 @@ proptest! {
                 .collect()
         };
         prop_assert_eq!(verdicts(&a), verdicts(&again));
+        prop_assert!(branch_counts_agree(&a));
 
         // Only the tunnel ends of these twins write QoS fields: the outer
         // header has its own marking. So each step with an output outside a
@@ -145,6 +147,21 @@ proptest! {
             }
         }
     }
+}
+
+/// True if the branch count of each run of the answer and of its replies is
+/// the length of the branch list of the run.
+fn branch_counts_agree(a: &rsim_engine::Answer) -> bool {
+    let runs = a
+        .runs
+        .iter()
+        .enumerate()
+        .all(|(r, run)| run.branch_count() == run.branches(r).len());
+    let replies = a.replies.iter().all(|r| match &r.result {
+        rsim_engine::ReplyResult::Ran(x) => branch_counts_agree(x),
+        rsim_engine::ReplyResult::NotRun(_) => true,
+    });
+    runs && replies
 }
 
 trait QosUnset {
