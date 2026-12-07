@@ -2782,6 +2782,24 @@ fn assemble_pass(
     }
     e.covered = covered.kept.unwrap_or_default();
     let mut missing: Vec<(Option<usize>, String)> = Vec::new();
+    // The parsed sections of each NX-OS, IOS-XR and IOS-XE device, for each
+    // of its lowerings in the pass.
+    let mut vendor_states = States {
+        nxos: switches
+            .iter()
+            .map(|(d, (cfg, col, _, sections))| {
+                (d.clone(), nxos::lower::state_of(cfg, col, sections))
+            })
+            .collect(),
+        iosxr: xr
+            .iter()
+            .map(|(d, (cfg, _, sections))| (d.clone(), iosxr::lower::state_of(cfg, sections)))
+            .collect(),
+        iosxe: xe
+            .iter()
+            .map(|(d, (cfg, _, sections))| (d.clone(), iosxe::lower::state_of(cfg, sections)))
+            .collect(),
+    };
 
     // The OSPF databases of the twin from the router configs. The collected
     // database of each device is the reference of the database guard, and
@@ -2997,18 +3015,18 @@ fn assemble_pass(
     // places of the endpoints.
     let nx_profile = nxos::profile();
     let mut summaries: BTreeMap<String, crate::links::Summary> = BTreeMap::new();
-    for (d, (cfg, col, file, sections)) in &switches {
+    for (d, (cfg, col, file, _)) in &switches {
         let ext = crate::links::External {
             pass: plan.summary_pass(d),
             ..Default::default()
         };
-        let (low, sum) = nxos::lower(
+        let (low, sum) = nxos::lower::lower_state(
             d,
             source(patches, d, file),
             &nx_profile,
             cfg,
             col,
-            sections,
+            vendor_states.nxos[d].clone(),
             &ext,
         );
         if let Some(x) = bgp_devices.get_mut(d) {
@@ -3018,36 +3036,36 @@ fn assemble_pass(
     }
     // The first lowering of each IOS-XR router gives its summary.
     let xr_profile = iosxr::profile();
-    for (d, (cfg, file, sections)) in &xr {
+    for (d, (cfg, file, _)) in &xr {
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
             ..Default::default()
         };
-        let (_, sum) = iosxr::lower(
+        let (_, sum) = iosxr::lower::lower_state(
             d,
             source(patches, d, file),
             &xr_profile,
             cfg,
-            sections,
+            vendor_states.iosxr[d].clone(),
             &ext,
         );
         summaries.insert(d.clone(), sum);
     }
     // The first lowering of each IOS-XE device gives its summary.
     let xe_profile = iosxe::profile();
-    for (d, (cfg, file, sections)) in &xe {
+    for (d, (cfg, file, _)) in &xe {
         let ext = crate::links::External {
             ospf: ios_ospf.get(d).cloned(),
             pass: plan.summary_pass(d),
             ..Default::default()
         };
-        let (_, sum) = iosxe::lower(
+        let (_, sum) = iosxe::lower::lower_state(
             d,
             source(patches, d, file),
             &xe_profile,
             cfg,
-            sections,
+            vendor_states.iosxe[d].clone(),
             &ext,
         );
         summaries.insert(d.clone(), sum);
@@ -3719,6 +3737,7 @@ fn assemble_pass(
         &switches,
         &xr,
         &xe,
+        &vendor_states,
         &ios_ospf,
         &ospf_in,
         patches,
@@ -3764,6 +3783,7 @@ fn assemble_pass(
                 &switches,
                 &xr,
                 &xe,
+                &vendor_states,
                 &ios_ospf,
                 &ospf_in,
                 patches,
@@ -3804,6 +3824,7 @@ fn assemble_pass(
                     &switches,
                     &xr,
                     &xe,
+                    &vendor_states,
                     &ios_ospf,
                     &ospf_in,
                     patches,
@@ -3850,6 +3871,7 @@ fn assemble_pass(
                     &switches,
                     &xr,
                     &xe,
+                    &vendor_states,
                     &ios_ospf,
                     &ospf_in,
                     patches,
@@ -4156,18 +4178,18 @@ fn assemble_pass(
     }
 
     // The NX-OS switches, with their links and endpoints.
-    for (device, (cfg, col, file, sections)) in switches {
-        let (device, cfg, col, file, sections) = (&device, &cfg, &col, &file, &sections);
+    for (device, (cfg, col, file, _)) in switches {
+        let (device, cfg, col, file) = (&device, &cfg, &col, &file);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        let (low, _) = nxos::lower(
+        let (low, _) = nxos::lower::lower_state(
             device,
             source(patches, device, file),
             &nx_profile,
             cfg,
             col,
-            sections,
+            vendor_states.nxos.remove(device).unwrap_or_default(),
             &ext,
         );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
@@ -4193,18 +4215,18 @@ fn assemble_pass(
     }
 
     // The IOS-XR routers, with their links.
-    for (device, (cfg, file, sections)) in xr {
-        let (device, cfg, file, sections) = (&device, &cfg, &file, &sections);
+    for (device, (cfg, file, _)) in xr {
+        let (device, cfg, file) = (&device, &cfg, &file);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        let (low, _) = iosxr::lower(
+        let (low, _) = iosxr::lower::lower_state(
             device,
             source(patches, device, file),
             &xr_profile,
             cfg,
-            sections,
+            vendor_states.iosxr.remove(device).unwrap_or_default(),
             &ext,
         );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
@@ -4224,18 +4246,18 @@ fn assemble_pass(
     }
 
     // The IOS-XE routers and switches, with their links and endpoints.
-    for (device, (cfg, file, sections)) in xe {
-        let (device, cfg, file, sections) = (&device, &cfg, &file, &sections);
+    for (device, (cfg, file, _)) in xe {
+        let (device, cfg, file) = (&device, &cfg, &file);
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.ospf = ios_ospf.remove(device);
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
-        let (low, _) = iosxe::lower(
+        let (low, _) = iosxe::lower::lower_state(
             device,
             source(patches, device, file),
             &xe_profile,
             cfg,
-            sections,
+            vendor_states.iosxe.remove(device).unwrap_or_default(),
             &ext,
         );
         e.notes.entry(device.clone()).or_default().extend(low.notes);
@@ -4990,8 +5012,15 @@ fn direct_links(
     out
 }
 
-/// The IGP view of each device with BGP from a lowering of the device over
-/// its OSPF state.
+/// The parsed sections of each NX-OS, IOS-XR and IOS-XE device of a pass.
+struct States {
+    nxos: BTreeMap<String, nxos::state::State>,
+    iosxr: BTreeMap<String, iosxr::state::State>,
+    iosxe: BTreeMap<String, iosxe::state::State>,
+}
+
+/// The IGP view of each device with BGP from the route tables of the device
+/// over its OSPF state (`igp_tables` of its vendor).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn bgp_igp(
     bgp_devices: &mut BTreeMap<String, crate::bgp_build::DeviceInput>,
@@ -4999,6 +5028,7 @@ fn bgp_igp(
     switches: &BTreeMap<String, (nxos::Config, Collected, String, Sections)>,
     xr: &BTreeMap<String, (iosxr::Config, String, Sections)>,
     xe: &BTreeMap<String, (iosxe::Config, String, Sections)>,
+    states: &States,
     ios_ospf: &BTreeMap<String, crate::ospf::DeviceOspf>,
     ospf_in: &BTreeMap<String, rsim_routing::ospf::build::RouterInput>,
     patches: &Patches,
@@ -5021,41 +5051,45 @@ fn bgp_igp(
                 ),
                 r.col.ospf.as_ref(),
             )
-        } else if let Some((cfg, col, file, sections)) = switches.get(device) {
+        } else if let (Some((cfg, col, file, _)), Some(st)) =
+            (switches.get(device), states.nxos.get(device))
+        {
             let ext = crate::links::External {
                 pass: plan.summary_pass(device),
                 ..Default::default()
             };
-            let (low, _) = nxos::lower(
+            let fibs = nxos::lower::igp_tables(
                 device,
                 source(patches, device, file),
                 &nxos::profile(),
                 cfg,
                 col,
-                sections,
+                st,
                 &ext,
             );
-            (low.igp, col.ospf.as_ref())
-        } else if let Some((cfg, file, sections)) = xr.get(device) {
-            let (low, _) = iosxr::lower(
+            (fibs, col.ospf.as_ref())
+        } else if let (Some((cfg, file, _)), Some(st)) = (xr.get(device), states.iosxr.get(device))
+        {
+            let fibs = iosxr::lower::igp_tables(
                 device,
                 source(patches, device, file),
                 &iosxr::profile(),
                 cfg,
-                sections,
+                st,
                 &ext(),
             );
-            (low.igp, ios_ospf.get(device))
-        } else if let Some((cfg, file, sections)) = xe.get(device) {
-            let (low, _) = iosxe::lower(
+            (fibs, ios_ospf.get(device))
+        } else if let (Some((cfg, file, _)), Some(st)) = (xe.get(device), states.iosxe.get(device))
+        {
+            let fibs = iosxe::lower::igp_tables(
                 device,
                 source(patches, device, file),
                 &iosxe::profile(),
                 cfg,
-                sections,
+                st,
                 &ext(),
             );
-            (low.igp, ios_ospf.get(device))
+            (fibs, ios_ospf.get(device))
         } else {
             (Vec::new(), None)
         };

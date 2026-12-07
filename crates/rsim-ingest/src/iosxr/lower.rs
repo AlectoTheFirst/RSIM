@@ -294,61 +294,41 @@ pub fn interface_states(
         .unwrap_or_default()
 }
 
-/// Lowers one IOS-XR router. `sections` holds the text sections of
-/// [`super::SECTIONS`], each with its file name. `ext` gives the links from
-/// the estate. Gives the summary of the router for the estate too.
-pub fn lower(
-    device: &str,
-    file: SourceFile<'_>,
-    profile: &VendorProfile,
-    cfg: &Config,
-    sections: &BTreeMap<String, (Vec<u8>, String)>,
-    ext: &External,
-) -> (Lowered, Summary) {
-    let names = super::names(cfg);
-    let mut st = state::read(sections, &names);
-    let shared = nxos::Config {
-        acls: acls(cfg),
-        ..nxos::Config::default()
-    };
-    let mut l = L::new(device, file, profile, &shared);
-    if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
-        && st.interfaces.is_none()
-    {
-        let mut map = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if i.shutdown {
-                continue;
-            }
-            map.insert(
-                i.name.clone(),
-                state::IfState {
-                    oper_up: Some(true),
-                    admin_down: false,
-                    mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
-                    speed_mbps: None,
-                    full_duplex: None,
-                    mtu: None,
-                    span: l.span(i.lines),
-                },
-            );
+/// The parsed sections of an IOS-XR router for [`lower_state`] and
+/// [`igp_tables`].
+pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) -> state::State {
+    state::read(sections, &super::names(cfg))
+}
+
+/// The interface states of a device of an add-device layer with no
+/// interface section: each interface that is not shut down is up, with a
+/// synthetic MAC.
+fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state::IfState> {
+    let mut map = BTreeMap::new();
+    for i in &cfg.interfaces {
+        if i.shutdown {
+            continue;
         }
-        st.interfaces = Some(Ok(map));
+        map.insert(
+            i.name.clone(),
+            state::IfState {
+                oper_up: Some(true),
+                admin_down: false,
+                mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                speed_mbps: None,
+                full_duplex: None,
+                mtu: None,
+                span: l.span(i.lines),
+            },
+        );
     }
-    for (name, e) in [
-        ("interfaces", error(&st.interfaces)),
-        ("vrfs", error(&st.vrfs)),
-        ("rib", error(&st.rib)),
-        ("arp", error(&st.arp)),
-        ("lldp", error(&st.lldp)),
-        ("cdp", error(&st.cdp)),
-        ("hsrp", error(&st.hsrp)),
-        ("vrrp", error(&st.vrrp)),
-    ] {
-        if let Some(e) = e {
-            l.note(format!("section {name} not read: {e}"));
-        }
-    }
+    map
+}
+
+/// The ports of the layer 3 interfaces that the lowering lowers: each
+/// interface that is not shut down, not down in `show interfaces` and has
+/// an address.
+fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active: Vec<Port> = Vec::new();
     for i in &cfg.interfaces {
@@ -397,6 +377,141 @@ pub fn lower(
             mac: s.and_then(|s| s.mac),
         });
     }
+    active
+}
+
+/// The IGP candidates of each VRF of the route tables of [`lower_state`],
+/// with no other function of the lowering.
+pub fn igp_tables(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    st: &state::State,
+    ext: &External,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
+    let names = super::names(cfg);
+    let shared = nxos::Config {
+        acls: acls(cfg),
+        ..nxos::Config::default()
+    };
+    let mut l = L::new(device, file, profile, &shared);
+    let added;
+    let st = if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.interfaces.is_none()
+    {
+        let mut x = st.clone();
+        x.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
+        added = x;
+        &added
+    } else {
+        st
+    };
+    let active = active_ports(&mut l, cfg, st);
+    let mut groups = fhrp(
+        &mut l,
+        cfg,
+        &cfg.hsrp,
+        &st.hsrp,
+        &HSRP_RULES,
+        &active,
+        &names,
+    );
+    groups.extend(fhrp(
+        &mut l,
+        cfg,
+        &cfg.vrrp,
+        &st.vrrp,
+        &VRRP_RULES,
+        &active,
+        &names,
+    ));
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let rib = st.rib.as_ref().and_then(|x| x.as_ref().ok());
+    let mut vrfs: BTreeSet<String> = cfg.vrfs.keys().cloned().collect();
+    vrfs.insert(DEFAULT_VRF.to_string());
+    vrfs.extend(active.iter().map(|p| p.vrf().to_string()));
+    if let Some(r) = rib {
+        vrfs.extend(r.paths.iter().map(|p| p.vrf.clone()));
+        vrfs.extend(r.unread.iter().filter_map(|u| u.vrf.clone()));
+    }
+    let vips = vips(&groups, &active);
+    let other_vrf =
+        |v: &str| format!("next hop in VRF {v} through a label switched path, not lowered");
+    let resolver = resolver(rib, &vrfs);
+    let hops = Hops {
+        next: "nexthop",
+        other_vrf: &other_vrf,
+        learned: super::profile::LEARNED_CODES,
+        statics: super::profile::STATIC_CODES,
+        dynamic: &cfg.dynamic_vrfs,
+        resolver: &resolver,
+        computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
+        config_statics: &cfg.static_routes,
+        names: &names,
+        addressed: &addressed(&cfg.interfaces),
+        ospf: ext.ospf.as_ref(),
+        platform: Platform::Iosxr,
+        pass: &ext.pass,
+        bgp: &ext.bgp,
+    };
+    for v in &vrfs {
+        fib(&mut l, v, &active, rib, &vips, &hops);
+    }
+    l.out.igp
+}
+
+/// Lowers one IOS-XR router. `sections` holds the text sections of
+/// [`super::SECTIONS`], each with its file name. `ext` gives the links from
+/// the estate. Gives the summary of the router for the estate too.
+pub fn lower(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    ext: &External,
+) -> (Lowered, Summary) {
+    lower_state(device, file, profile, cfg, state_of(cfg, sections), ext)
+}
+
+/// [`lower`] with the sections parsed by [`state_of`].
+pub fn lower_state(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    mut st: state::State,
+    ext: &External,
+) -> (Lowered, Summary) {
+    let names = super::names(cfg);
+    let shared = nxos::Config {
+        acls: acls(cfg),
+        ..nxos::Config::default()
+    };
+    let mut l = L::new(device, file, profile, &shared);
+    if matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device)
+        && st.interfaces.is_none()
+    {
+        st.interfaces = Some(Ok(added_interfaces(&l, device, cfg)));
+    }
+    for (name, e) in [
+        ("interfaces", error(&st.interfaces)),
+        ("vrfs", error(&st.vrfs)),
+        ("rib", error(&st.rib)),
+        ("arp", error(&st.arp)),
+        ("lldp", error(&st.lldp)),
+        ("cdp", error(&st.cdp)),
+        ("hsrp", error(&st.hsrp)),
+        ("vrrp", error(&st.vrrp)),
+    ] {
+        if let Some(e) = e {
+            l.note(format!("section {name} not read: {e}"));
+        }
+    }
+    let active = active_ports(&mut l, cfg, &st);
     cross_check(&mut l, cfg, &st);
     let mut groups = fhrp(
         &mut l,
