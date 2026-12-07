@@ -1,0 +1,861 @@
+//! Two NX-OS leaves with a layer 2 VNI over a routed link, on synthetic
+//! configs and sections.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use rsim_core::{Header, PROTO_TCP, VerdictKind};
+use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
+use rsim_ingest::estate::{Estate, Input, assemble};
+
+const HOST1: &str = "00:00:5e:00:53:11";
+const HOST2: &str = "00:00:5e:00:53:12";
+
+/// The MAC of the routed port Ethernet1/49 of leaf `n`.
+fn uplink_mac(n: u8) -> String {
+    format!("00:00:5e:00:53:4{n}")
+}
+
+/// The MAC of the SVI Vlan10 of leaf `n`.
+fn svi_mac(n: u8) -> String {
+    format!("00:00:5e:00:53:1{}", n + 4)
+}
+
+/// The options of the fixture.
+#[derive(Clone)]
+struct Opts {
+    /// The `member vni` block of the NVE interface.
+    member: &'static str,
+    /// More lines of the NVE interface.
+    nve_extra: &'static str,
+    /// The NVE peer section of leaf1, or `None` for no section.
+    peers: Option<&'static str>,
+    /// The state of the VNI in the NVE VNI section of leaf1.
+    vni_state: &'static str,
+    /// True if the MAC table of leaf1 has host2.
+    leaf1_knows_host2: bool,
+    /// More lines of Ethernet1/49 of leaf1.
+    uplink_extra: &'static str,
+    /// The bytes of the NVE VNI section of leaf2 in place of the fixture.
+    leaf2_vnis: Option<&'static str>,
+    /// The bytes of the NVE peer section of leaf1 in place of the fixture.
+    leaf1_peers: Option<&'static str>,
+    /// True if leaf2 has no MAC table rows.
+    leaf2_no_macs: bool,
+    /// The bytes of the MAC table section of leaf2, if it has one.
+    leaf2_mac_section: Option<&'static str>,
+    /// True if leaf1 has no NVE VNI section.
+    leaf1_no_vnis: bool,
+    /// True if the LLDP section of leaf2 has the router r3 on Ethernet1/5.
+    r3: bool,
+    /// The bytes of the ingress replication section of leaf1 in place of
+    /// the fixture, or `Some("")` for no section.
+    leaf1_ir: Option<&'static str>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts {
+            member: "  member vni 10010\n    ingress-replication protocol bgp\n",
+            nve_extra: "",
+            peers: Some("Up"),
+            vni_state: "Up",
+            leaf1_knows_host2: true,
+            uplink_extra: "",
+            leaf2_vnis: None,
+            leaf1_peers: None,
+            leaf2_no_macs: false,
+            leaf2_mac_section: None,
+            leaf1_no_vnis: false,
+            r3: false,
+            leaf1_ir: None,
+        }
+    }
+}
+
+fn config(n: u8, o: &Opts) -> String {
+    let link = if n == 1 { "172.16.0.0" } else { "172.16.0.1" };
+    format!(
+        "hostname leaf{n}
+feature nv overlay
+nv overlay evpn
+vlan 1,10
+vlan 10
+  vn-segment 10010
+interface nve1
+  no shutdown
+  host-reachability protocol bgp
+  source-interface loopback1
+{extra}{member}interface loopback1
+  ip address 192.0.2.{n}/32
+interface Ethernet1/49
+  no switchport
+  ip address {link}/31
+{uplink}  no shutdown
+interface Vlan10
+  no shutdown
+  ip address 198.51.100.{n}/24
+interface Ethernet1/5
+  switchport
+  switchport access vlan 10
+  no shutdown
+evpn
+  vni 10010 l2
+    rd auto
+    route-target import auto
+router bgp 65000
+  neighbor 172.16.0.{peer}
+",
+        extra = o.nve_extra,
+        uplink = if n == 1 { o.uplink_extra } else { "" },
+        member = o.member,
+        peer = if n == 1 { 1 } else { 0 },
+    )
+}
+
+fn route(
+    dev: &str,
+    i: u64,
+    prefix: &str,
+    protocol: &str,
+    gw: Option<&str>,
+    iface: &str,
+) -> RouteRow {
+    RouteRow {
+        vrf: "default".into(),
+        prefix: prefix.into(),
+        protocol: protocol.into(),
+        selected: true,
+        next_hop: gw.map(Into::into),
+        interface: Some(iface.into()),
+        kind: None,
+        span: row_span(dev, "routes", "b1", i),
+        distance: None,
+        metric: None,
+    }
+}
+
+fn mac_row(dev: &str, mac: &str, port: &str, i: u64) -> MacRow {
+    MacRow {
+        vlan: 10,
+        mac: mac.into(),
+        port: Some(port.into()),
+        kind: Some("dynamic".into()),
+        span: row_span(dev, "mac_table", "b3", i),
+    }
+}
+
+fn arp(dev: &str, iface: &str, ip: &str, mac: &str, i: u64) -> NeighbourRow {
+    NeighbourRow {
+        interface: iface.into(),
+        ip: ip.into(),
+        mac: Some(mac.into()),
+        state: None,
+        span: row_span(dev, "neighbours", "b2", i),
+    }
+}
+
+fn link(dev: &str, iface: &str, mac: &str, i: u64) -> LinkRow {
+    LinkRow {
+        interface: iface.into(),
+        mac: Some(mac.into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span(dev, "links", "b4", i),
+    }
+}
+
+fn collected(n: u8, o: &Opts) -> Collected {
+    let dev = format!("leaf{n}");
+    let d = dev.as_str();
+    let (me, peer) = (n, 3 - n);
+    let (local_link, peer_link) = if n == 1 {
+        ("172.16.0.0", "172.16.0.1")
+    } else {
+        ("172.16.0.1", "172.16.0.0")
+    };
+    let (local_host, remote_host) = if n == 1 {
+        (HOST1, HOST2)
+    } else {
+        (HOST2, HOST1)
+    };
+    Collected {
+        routes: vec![
+            route(
+                d,
+                0,
+                &format!("192.0.2.{me}/32"),
+                "local",
+                None,
+                "loopback1",
+            ),
+            route(
+                d,
+                1,
+                &format!("192.0.2.{peer}/32"),
+                "ospf-1",
+                Some(peer_link),
+                "Ethernet1/49",
+            ),
+            route(d, 2, "172.16.0.0/31", "direct", None, "Ethernet1/49"),
+            route(
+                d,
+                3,
+                &format!("{local_link}/32"),
+                "local",
+                None,
+                "Ethernet1/49",
+            ),
+            route(d, 4, "198.51.100.0/24", "direct", None, "Vlan10"),
+        ],
+        links: vec![
+            link(d, "Ethernet1/49", &uplink_mac(n), 0),
+            link(d, "Vlan10", &svi_mac(n), 1),
+        ],
+        neighbours: vec![
+            arp(d, "Ethernet1/49", peer_link, &uplink_mac(3 - n), 0),
+            arp(d, "Vlan10", "198.51.100.11", HOST1, 1),
+            arp(d, "Vlan10", "198.51.100.12", HOST2, 2),
+        ],
+        macs: [
+            Some(mac_row(d, local_host, "Eth1/5", 0)),
+            (n == 2 || o.leaf1_knows_host2)
+                .then(|| mac_row(d, remote_host, &format!("nve1(192.0.2.{peer})"), 1)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|_| n == 1 || !o.leaf2_no_macs)
+        .collect(),
+        ..Collected::default()
+    }
+}
+
+fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
+    let peer = 3 - n;
+    let host = format!("leaf{n}");
+    let ifs: Vec<String> = ["Ethernet1/49", "Ethernet1/5", "Vlan10", "loopback1", "nve1"]
+        .iter()
+        .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up","svi_admin_state":"up","svi_line_proto":"up"}}"#))
+        .collect();
+    let mut m = BTreeMap::from([
+        (
+            "interfaces".to_string(),
+            format!(
+                r#"{{"TABLE_interface":{{"ROW_interface":[{}]}}}}"#,
+                ifs.join(",")
+            ),
+        ),
+        (
+            "lldp".to_string(),
+            format!(
+                r#"{{"TABLE_nbor_detail":{{"ROW_nbor_detail":[{{"l_port_id":"Eth1/49","sys_name":"leaf{peer}","port_id":"Ethernet1/49"}}]}}}}"#
+            ),
+        ),
+        (
+            "version".to_string(),
+            format!(r#"{{"host_name":"{host}"}}"#),
+        ),
+    ]);
+    let state = if n == 1 { o.vni_state } else { "Up" };
+    m.insert(
+        "nve_vnis".into(),
+        format!(
+            r#"{{"TABLE_nve_vni":{{"ROW_nve_vni":[{{"if-name":"nve1","vni":"10010","vni-state":"{state}","type":"L2 [10]"}}]}}}}"#
+        ),
+    );
+    let peers = if n == 1 { o.peers } else { Some("Up") };
+    if let Some(p) = peers {
+        m.insert(
+            "nve_peers".into(),
+            format!(
+                r#"{{"TABLE_nve_peers":{{"ROW_nve_peers":[{{"if-name":"nve1","peer-ip":"192.0.2.{peer}","peer-state":"{p}"}}]}}}}"#
+            ),
+        );
+    }
+    match (n, o.leaf1_ir) {
+        (1, Some("")) => {}
+        (1, Some(raw)) => {
+            m.insert("nve_ir".into(), raw.into());
+        }
+        _ => {
+            m.insert(
+                "nve_ir".into(),
+                format!(
+                    r#"{{"TABLE_nve_vni_ingress_replication":{{"ROW_nve_vni_ingress_replication":[{{"if-name":"nve1","vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}","source":"BGP-IMET","up-time":"P1D"}}]}}}}]}}}}"#
+                ),
+            );
+        }
+    }
+    if let (2, Some(raw)) = (n, o.leaf2_vnis) {
+        m.insert("nve_vnis".into(), raw.into());
+    }
+    if let (1, Some(raw)) = (n, o.leaf1_peers) {
+        m.insert("nve_peers".into(), raw.into());
+    }
+    if n == 2 && o.r3 {
+        m.insert(
+            "lldp".into(),
+            r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[{"l_port_id":"Eth1/49","sys_name":"leaf1","port_id":"Ethernet1/49"},{"l_port_id":"Eth1/5","sys_name":"r3","port_id":"GigabitEthernet0/0/0/1"}]}}"#.into(),
+        );
+    }
+    if n == 1 && o.leaf1_no_vnis {
+        m.remove("nve_vnis");
+    }
+    if let (2, Some(raw)) = (n, o.leaf2_mac_section) {
+        m.insert("mac_table".into(), raw.into());
+    }
+    m.into_iter()
+        .map(|(k, v)| (k.clone(), (v.into_bytes(), format!("{host}/{k}"))))
+        .collect()
+}
+
+const R3_MAC: &str = "00:00:5e:00:53:33";
+
+/// The IOS-XR router r3 with its routed port GigabitEthernet0/0/0/1 on
+/// Ethernet1/5 of leaf2.
+fn r3() -> Input {
+    let sections = [
+        (
+            "interfaces",
+            "Tue Nov 17 10:00:01.000 UTC
+GigabitEthernet0/0/0/1 is up, line protocol is up
+  Interface state transitions: 1
+  Hardware is GigabitEthernet, address is 0000.5e00.5333 (bia 0000.5e00.5333)
+  Internet address is 198.51.100.13/24
+  MTU 1514 bytes, BW 1000000 Kbit (Max: 1000000 Kbit)
+  Encapsulation ARPA,
+",
+        ),
+        (
+            "rib",
+            "Tue Nov 17 10:00:02.000 UTC
+
+Codes: C - connected, S - static, R - RIP, B - BGP, (>) - Diversion path
+       L - local, (!) - FRR Backup path
+
+Gateway of last resort is not set
+
+C    198.51.100.0/24 is directly connected, 3d04h, GigabitEthernet0/0/0/1
+L    198.51.100.13/32 is directly connected, 3d04h, GigabitEthernet0/0/0/1
+",
+        ),
+        (
+            "lldp",
+            "Tue Nov 17 10:00:06.000 UTC
+Capability codes:
+        (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+        (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+
+------------------------------------------------
+Local Interface: GigabitEthernet0/0/0/1
+Chassis id: 0000.5e00.5300
+Port id: Ethernet1/5
+Port Description: access
+System Name: leaf2
+
+System Description:
+Example NX-OS Software
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B
+Enabled Capabilities: B
+
+Total entries displayed: 1
+
+",
+        ),
+    ]
+    .into_iter()
+    .map(|(n, t)| (n.to_string(), (t.as_bytes().to_vec(), format!("r3/{n}"))))
+    .collect();
+    Input::Iosxr {
+        name: "r3".into(),
+        config: b"hostname r3\ninterface GigabitEthernet0/0/0/1\n ipv4 address 198.51.100.13 255.255.255.0\n!\nend\n".to_vec(),
+        file: "r3/config".into(),
+        collected: Collected::default(),
+        sections,
+    }
+}
+
+fn estate(o: &Opts) -> Estate {
+    assemble(
+        [1u8, 2]
+            .iter()
+            .map(|&n| Input::Nxos {
+                name: format!("leaf{n}"),
+                config: config(n, o).into_bytes(),
+                file: format!("leaf{n}/config"),
+                collected: collected(n, o),
+                sections: sections(n, o),
+            })
+            .collect(),
+    )
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn run(t: &Twin, src: &str, dst: &str) -> Answer {
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    Executor::new(t)
+        .run(&Query::path(t, &h))
+        .expect("the query runs")
+}
+
+fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
+    a.branches()
+        .iter()
+        .map(|b| {
+            (
+                b.verdict.kind(),
+                b.steps
+                    .iter()
+                    .map(|s| format!("{} {}", s.function, s.reason.detail))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn has(steps: &[String], text: &str) -> bool {
+    steps.iter().any(|s| s.contains(text))
+}
+
+#[test]
+fn the_vxlan_lines_are_handled_and_read() {
+    let e = estate(&Opts::default());
+    for leaf in ["leaf1", "leaf2"] {
+        let c = &e.coverage[leaf];
+        let unhandled: Vec<&String> = c.unhandled.keys().collect();
+        assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
+        assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
+    }
+}
+
+#[test]
+fn a_frame_to_a_remote_mac_crosses_the_tunnel_and_the_reply_comes_back() {
+    let t = estate(&Opts::default())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+    for text in [
+        "leaf1/mac 00:00:5e:00:53:12 on port nve1(192.0.2.2)",
+        "leaf1/vxlan/encap/192.0.2.2 VXLAN VNI 10010 from 192.0.2.1 to 192.0.2.2",
+        "leaf1/vxlan/route 192.0.2.2/32 (ospf) in VRF default via 172.16.0.1 on Ethernet1/49",
+        "leaf2/vxlan-decap VXLAN VNI 10010, bridge domain leaf2/vlan10",
+        "leaf2/mac-tunnel 00:00:5e:00:53:12 on port Ethernet1/5",
+    ] {
+        assert!(has(steps, text), "{text}: {steps:#?}");
+    }
+    let reply = a.reply_of(0).expect("the reply ran");
+    assert_eq!(
+        reply.verdict().map(rsim_core::Verdict::kind),
+        Some(VerdictKind::Deliver),
+        "{:#?}",
+        show(reply)
+    );
+    assert!(has(
+        &show(reply)[0].1,
+        "leaf2/vxlan/encap/192.0.2.1 VXLAN VNI 10010 from 192.0.2.2 to 192.0.2.1"
+    ));
+}
+
+#[test]
+fn the_flood_copies_into_the_tunnel_and_the_far_end_does_not_send_it_back() {
+    let o = Opts {
+        leaf1_knows_host2: false,
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    let tunnel: Vec<&(VerdictKind, Vec<String>)> = branches
+        .iter()
+        .filter(|(_, s)| has(s, "flood copy to port nve1(192.0.2.2)"))
+        .collect();
+    assert_eq!(tunnel.len(), 1, "{branches:#?}");
+    let (verdict, steps) = tunnel[0];
+    assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert!(has(steps, "leaf2/vxlan-decap"), "{steps:#?}");
+    // A frame out of the tunnel never floods back into it.
+    let flood = t
+        .function(&rsim_core::FunctionId::new("leaf2/flood-tunnel"))
+        .expect("the flood of the tunnel");
+    let next: Vec<String> = flood.successors().iter().map(ToString::to_string).collect();
+    assert!(!next.is_empty(), "{next:?}");
+    assert!(next.iter().all(|f| !f.contains("vxlan/encap")), "{next:?}");
+    let mac = t
+        .function(&rsim_core::FunctionId::new("leaf2/mac-tunnel"))
+        .expect("the MAC lookup of the tunnel");
+    assert!(
+        mac.successors()
+            .iter()
+            .all(|f| !f.as_str().contains("vxlan/encap")),
+        "{:?}",
+        mac.successors()
+    );
+}
+
+#[test]
+fn a_tunnel_end_with_an_option_that_is_not_lowered_is_unknown() {
+    let o = Opts {
+        nve_extra: "  source-interface hold-down-time 30\n",
+        ..Opts::default()
+    };
+    let e = estate(&o);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "source-interface hold-down-time 30"),
+        "{branches:#?}"
+    );
+}
+
+/// The flood copies of leaf1 into the tunnel for a frame to a MAC that it
+/// does not know, with their verdicts.
+fn tunnel_copies(o: Opts) -> Vec<(VerdictKind, Vec<String>)> {
+    let o = Opts {
+        leaf1_knows_host2: false,
+        ..o
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    show(&a)
+        .into_iter()
+        .filter(|(_, s)| has(s, "flood copy to port nve1"))
+        .collect()
+}
+
+#[test]
+fn with_no_ingress_replication_section_the_flood_into_the_tunnel_is_unknown() {
+    let copies = tunnel_copies(Opts {
+        leaf1_ir: Some(""),
+        ..Opts::default()
+    });
+    assert_eq!(copies.len(), 1, "{copies:#?}");
+    assert_eq!(copies[0].0, VerdictKind::Unknown, "{copies:#?}");
+    assert!(
+        has(
+            &copies[0].1,
+            "ingress replication peer list for VNI 10010 not collected"
+        ),
+        "{copies:#?}"
+    );
+    // A known MAC still crosses the tunnel.
+    let o = Opts {
+        leaf1_ir: Some(""),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    assert_eq!(show(&a)[0].0, VerdictKind::Deliver);
+}
+
+#[test]
+fn with_no_vni_section_the_tunnel_end_is_unknown() {
+    let o = Opts {
+        leaf1_no_vnis: true,
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert!(
+        branches
+            .iter()
+            .any(|(v, s)| *v == VerdictKind::Unknown && has(s, "no NVE VNI section")),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_vni_that_is_down_has_no_tunnel() {
+    let o = Opts {
+        vni_state: "Down",
+        ..Opts::default()
+    };
+    let e = estate(&o);
+    assert!(
+        e.notes["leaf1"]
+            .iter()
+            .any(|n| n.contains("VNI 10010: collected state not up")),
+        "{:?}",
+        e.notes["leaf1"]
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+}
+
+#[test]
+fn a_peer_section_that_is_not_read_makes_the_flood_unknown() {
+    for (peers, raw, why) in [
+        (None, None, "no NVE peer section"),
+        (Some("Init"), None, "state of NVE peer 192.0.2.2 not known"),
+        (
+            Some("Up"),
+            Some(r#"{"TABLE_peers":{"ROW_peers":[]}}"#),
+            "no TABLE_nve_peers",
+        ),
+        (
+            Some("Up"),
+            Some(
+                r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#,
+            ),
+            "ingress replication peer 192.0.2.2 of VNI 10010 not in the NVE peers",
+        ),
+    ] {
+        let copies = tunnel_copies(Opts {
+            peers,
+            leaf1_peers: raw,
+            ..Opts::default()
+        });
+        assert_eq!(copies.len(), 1, "{why}: {copies:#?}");
+        assert_eq!(copies[0].0, VerdictKind::Unknown, "{why}: {copies:#?}");
+        assert!(has(&copies[0].1, why), "{why}: {copies:#?}");
+    }
+}
+
+#[test]
+fn an_ingress_replication_peer_that_is_down_gets_no_copy() {
+    let copies = tunnel_copies(Opts {
+        peers: Some("Down"),
+        ..Opts::default()
+    });
+    assert!(copies.is_empty(), "{copies:#?}");
+}
+
+#[test]
+fn the_flood_goes_only_to_the_ingress_replication_peers_of_its_vni() {
+    let copies = tunnel_copies(Opts {
+        leaf1_peers: Some(
+            r#"{"TABLE_nve_peers":{"ROW_nve_peers":[{"if-name":"nve1","peer-ip":"192.0.2.2","peer-state":"Up"},{"if-name":"nve1","peer-ip":"192.0.2.9","peer-state":"Up"}]}}"#,
+        ),
+        ..Opts::default()
+    });
+    assert_eq!(copies.len(), 1, "{copies:#?}");
+    assert_eq!(copies[0].0, VerdictKind::Deliver, "{copies:#?}");
+    assert!(
+        has(&copies[0].1, "flood copy to port nve1(192.0.2.2)"),
+        "{copies:#?}"
+    );
+}
+
+#[test]
+fn a_vni_with_no_ingress_replication_row_or_no_peer_table_makes_the_flood_unknown() {
+    for (raw, why) in [
+        (
+            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10020","TABLE_peer":{"ROW_peer":[{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            "ingress replication peer list for VNI 10010 not collected",
+        ),
+        (
+            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10010"}]}}"#,
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_peer is missing in the section nve_ir",
+        ),
+        (
+            r#"{"TABLE_vni":{"ROW_vni":[]}}"#,
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingress_replication is missing in the section nve_ir",
+        ),
+    ] {
+        let copies = tunnel_copies(Opts {
+            leaf1_ir: Some(raw),
+            ..Opts::default()
+        });
+        assert_eq!(copies.len(), 1, "{copies:#?}");
+        assert_eq!(copies[0].0, VerdictKind::Unknown, "{copies:#?}");
+        assert!(has(&copies[0].1, why), "{why}: {copies:#?}");
+    }
+}
+
+#[test]
+fn an_output_acl_on_the_egress_of_the_outer_header_is_unknown() {
+    let o = Opts {
+        uplink_extra: "  ip access-group FABRIC out\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "leaf1/vxlan/acl-out/Ethernet1/49"),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_vni_section_with_no_vni_table_makes_the_tunnel_end_unknown() {
+    let o = Opts {
+        leaf2_vnis: Some(r#"{"TABLE_vni":{"ROW_vni":[]}}"#),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(steps, "no TABLE_nve_vni"), "{steps:#?}");
+}
+
+#[test]
+fn an_empty_vni_section_is_an_empty_table() {
+    let o = Opts {
+        leaf2_vnis: Some("{}"),
+        ..Opts::default()
+    };
+    let e = estate(&o);
+    assert!(
+        e.notes["leaf2"]
+            .iter()
+            .any(|n| n.contains("VNI 10010: not in the collected VNIs")),
+        "{:?}",
+        e.notes["leaf2"]
+    );
+}
+
+/// The run of a packet that leaf2 routes into VLAN 10 from its uplink.
+fn routed_by_leaf2(t: &Twin) -> Vec<(VerdictKind, Vec<String>)> {
+    let h = Header::request(ip("172.16.0.0"), ip("198.51.100.12"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("leaf2", "Ethernet1/49")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    show(&a)
+}
+
+#[test]
+fn a_switch_with_no_mac_table_section_gives_unknown_for_a_unicast_frame() {
+    let o = Opts {
+        leaf2_no_macs: true,
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = routed_by_leaf2(&t);
+    assert!(!branches.is_empty());
+    for (verdict, steps) in &branches {
+        assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert!(has(steps, "MAC table not collected"), "{steps:#?}");
+    }
+    // A frame out of the tunnel that the MAC lookup does not find.
+    assert_eq!(miss_of(&t, "leaf2/mac-tunnel"), ["leaf2/mac-miss-tunnel"]);
+}
+
+/// The successors of a MAC lookup that are not a port egress.
+fn miss_of(t: &Twin, f: &str) -> Vec<String> {
+    t.function(&rsim_core::FunctionId::new(f))
+        .expect("the MAC lookup")
+        .successors()
+        .iter()
+        .map(ToString::to_string)
+        .filter(|s| !s.contains("/port/") && !s.contains("/svi/") && !s.contains("vxlan/"))
+        .collect()
+}
+
+#[test]
+fn with_no_mac_table_a_frame_out_of_the_tunnel_finds_the_router_at_the_far_end_of_a_port() {
+    let o = Opts {
+        leaf2_no_macs: true,
+        r3: true,
+        ..Opts::default()
+    };
+    let mut leaf1 = collected(1, &o);
+    leaf1
+        .macs
+        .push(mac_row("leaf1", R3_MAC, "nve1(192.0.2.2)", 2));
+    leaf1
+        .neighbours
+        .push(arp("leaf1", "Vlan10", "198.51.100.13", R3_MAC, 3));
+    let mut inputs: Vec<Input> = vec![
+        Input::Nxos {
+            name: "leaf1".into(),
+            config: config(1, &o).into_bytes(),
+            file: "leaf1/config".into(),
+            collected: leaf1,
+            sections: sections(1, &o),
+        },
+        Input::Nxos {
+            name: "leaf2".into(),
+            config: config(2, &o).into_bytes(),
+            file: "leaf2/config".into(),
+            collected: collected(2, &o),
+            sections: sections(2, &o),
+        },
+    ];
+    inputs.push(r3());
+    let t = assemble(inputs).builder.build().expect("the twin builds");
+    let h = Header::request(ip("172.16.0.1"), ip("198.51.100.13"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Ethernet1/49")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let branches = show(&a);
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf2/mac-tunnel 00:00:5e:00:53:33 on port Ethernet1/5"
+        ),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn an_empty_mac_table_section_is_an_empty_table() {
+    let o = Opts {
+        leaf2_no_macs: true,
+        leaf2_mac_section: Some("{}"),
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let branches = routed_by_leaf2(&t);
+    assert!(
+        branches
+            .iter()
+            .any(|(_, s)| has(s, "flood copy to port Ethernet1/5")),
+        "{branches:#?}"
+    );
+    assert!(
+        branches
+            .iter()
+            .all(|(_, s)| !has(s, "MAC table not collected")),
+        "{branches:#?}"
+    );
+    assert_eq!(miss_of(&t, "leaf2/mac-tunnel"), ["leaf2/flood-tunnel"]);
+}
+
+use rsim_test_support::spans;
+
+#[test]
+fn each_function_of_the_vxlan_leaves_has_a_source_span() {
+    spans::assert_spans(
+        &estate(&Opts::default())
+            .builder
+            .build()
+            .expect("the twin builds"),
+    );
+}

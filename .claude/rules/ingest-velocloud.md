@@ -29,5 +29,5 @@ Each function of a VeloCloud edge has a source span. A function whose records gi
 
 | Task | Command |
 |---|---|
-| VeloCloud ingestion tests | `cargo test -p rsim-ingest --test velocloud` |
-| VeloCloud lowering tests | `cargo test -p rsim-ingest --test velocloud_lower` |
+| VeloCloud ingestion tests | `cargo test -p rsim-ingest --test integration velocloud::` |
+| VeloCloud lowering tests | `cargo test -p rsim-ingest --test integration velocloud_lower::` |

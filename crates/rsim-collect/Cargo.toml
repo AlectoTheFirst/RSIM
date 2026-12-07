@@ -41,6 +41,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 webpki-roots = { version = "=1.0.12", optional = true }
 
 [dev-dependencies]
+rsim-test-support.workspace = true
 arrow-array = "60.1.0"
 criterion = "0.8"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }

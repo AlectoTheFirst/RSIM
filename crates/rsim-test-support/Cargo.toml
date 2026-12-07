@@ -1,0 +1,17 @@
+[package]
+name = "rsim-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.4.3"
+rsim-engine.workspace = true
+rsim-ingest.workspace = true
+rsim-store.workspace = true
+
+[lints]
+workspace = true

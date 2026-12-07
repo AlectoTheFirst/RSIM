@@ -41,5 +41,5 @@ The portable scenario `rsim_scenario_spec: 1` (`rsim_contract::scenario::Scenari
 | Task | Command |
 |---|---|
 | Tests of the file, the layers and the folder | `cargo test -p rsim-scenario` |
-| Tests of the scenario routes | `cargo test -p rsim-api --test scenarios` |
-| Tests of the scenario commands | `cargo test -p rsim-cli --test scenario` |
+| Tests of the scenario routes | `cargo test -p rsim-api --test integration scenarios::` |
+| Tests of the scenario commands | `cargo test -p rsim-cli --test integration scenario::` |

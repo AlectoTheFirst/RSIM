@@ -29,6 +29,7 @@ url = "2.5.9"
 webpki-roots = "=1.0.12"
 
 [dev-dependencies]
+rsim-test-support.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }
 boon = "=0.6.1"
 getrandom = "0.4.3"

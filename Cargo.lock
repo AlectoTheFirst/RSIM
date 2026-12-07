@@ -3178,6 +3178,7 @@ dependencies = [
  "rsim-inventory",
  "rsim-mcp",
  "rsim-store",
+ "rsim-test-support",
  "rustls",
  "schemars",
  "serde",
@@ -3210,6 +3211,7 @@ dependencies = [
  "rsim-ingest",
  "rsim-scenario",
  "rsim-store",
+ "rsim-test-support",
  "rsim-topologies",
  "serde",
  "serde_json",
@@ -3239,6 +3241,7 @@ dependencies = [
  "rsim-inventory",
  "rsim-routing",
  "rsim-store",
+ "rsim-test-support",
  "russh",
  "rustls",
  "serde_json",
@@ -3314,6 +3317,7 @@ dependencies = [
  "rsim-guard",
  "rsim-routing",
  "rsim-store",
+ "rsim-test-support",
  "rsim-textfsm",
  "serde_json",
 ]
@@ -3343,6 +3347,7 @@ dependencies = [
  "rsim-cli",
  "rsim-contract",
  "rsim-store",
+ "rsim-test-support",
  "serde",
  "serde_json",
 ]
@@ -3383,6 +3388,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsim-test-support"
+version = "0.1.4"
+dependencies = [
+ "getrandom 0.4.3",
+ "rsim-engine",
+ "rsim-ingest",
+ "rsim-store",
+]
+
+[[package]]
 name = "rsim-textfsm"
 version = "0.1.4"
 dependencies = [
@@ -3411,6 +3426,7 @@ dependencies = [
  "rsim-cli",
  "rsim-contract",
  "rsim-store",
+ "rsim-test-support",
  "serde",
  "serde_json",
  "tachyonfx",

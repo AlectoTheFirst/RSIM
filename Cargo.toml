@@ -19,6 +19,7 @@ members = [
     "crates/rsim-guard",
     "crates/rsim-tui",
     "crates/rsim-scenario",
+    "crates/rsim-test-support",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ rsim-inventory = { path = "crates/rsim-inventory" }
 rsim-routing = { path = "crates/rsim-routing" }
 rsim-guard = { path = "crates/rsim-guard" }
 rsim-scenario = { path = "crates/rsim-scenario" }
+rsim-test-support = { path = "crates/rsim-test-support" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
