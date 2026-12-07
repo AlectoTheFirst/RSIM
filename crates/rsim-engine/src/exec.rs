@@ -12,8 +12,8 @@ use rsim_core::{
 };
 
 use crate::answer::{
-    Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult, Run,
-    RunBody, Summary, aggregate,
+    Answer, BranchView, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply,
+    ReplyResult, Run, RunBody, Summary, aggregate,
 };
 use crate::twin::Twin;
 
@@ -515,14 +515,29 @@ impl<'t> Executor<'t> {
 
     /// Builds the reply of each delivered branch of a run and runs it from
     /// the interface that delivered the forward packets, with the flow state
-    /// of that branch.
+    /// of that branch. Delivered branches with the same destination,
+    /// delivering interface, last function kind, packets and flow state
+    /// share 1 reply.
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "the order of a packet set uses its edge and its arena address, which do not change"
+    )]
     fn replies(
         &self,
         run: &Run,
         mode: Mode,
         branches: &mut usize,
     ) -> Result<Vec<(usize, ReplyResult)>, Stop> {
+        type Key<'a> = (
+            &'a Destination,
+            Option<&'a DeviceId>,
+            Option<&'a InterfaceId>,
+            bool,
+            &'a PacketSet,
+            &'a FlowState,
+        );
         let mut out = Vec::new();
+        let mut done: BTreeMap<Key<'_>, ReplyResult> = BTreeMap::new();
         for b in run.branches(0) {
             let Verdict::Deliver(d) = b.verdict else {
                 continue;
@@ -533,92 +548,116 @@ impl<'t> Executor<'t> {
                 .steps
                 .last()
                 .is_some_and(|s| s.kind == FunctionKind::Egress);
-            let result = match d {
-                Destination::Endpoint(e) => {
-                    match (b.ctx.device.known(), b.ctx.egress_interface.known()) {
-                        (Some(dev), Some(iface)) => match self.twin.ingress(dev, iface) {
-                            Some(f) => {
-                                let ing = Ingress::Found {
-                                    device: dev.clone(),
-                                    interface: iface.clone(),
-                                    function: f.clone(),
-                                    basis: IngressBasis::Reply,
-                                };
-                                let reply_arena = self.run_arena(self.opts.node_budget);
-                                let rs_fwd = b.packets.copy_to(&reply_arena);
-                                let rs = rs_fwd.reply();
-                                if let Err(Stop::Fault(DdError::NodeBudget { budget })) =
-                                    fault_of(&rs)
-                                {
-                                    ReplyResult::NotRun(format!(
-                                        "reply over the node budget {budget}"
-                                    ))
-                                } else if *branches >= self.opts.max_branches {
-                                    let sa = self.reply_summary_arena();
-                                    let rs_summary = rs.copy_to(&sa);
-                                    drop(rs);
-                                    drop(rs_fwd);
-                                    drop(reply_arena);
-                                    let v = Verdict::Unknown(self.branch_limit());
-                                    let o = ended(&rs_summary, ing, v);
-                                    ReplyResult::Ran(Box::new(assemble(
-                                        mode,
-                                        &rs_summary,
-                                        &sa,
-                                        vec![o],
-                                    )))
-                                } else {
-                                    let saved_branches = *branches;
-                                    let reply_state = b.state.copy_to(&reply_arena);
-                                    let r = fault_of(&rs).and_then(|()| {
-                                        let q = Query {
-                                            ingress: None,
-                                            packets: rs.clone(),
-                                            reply: false,
-                                            mode,
-                                        };
-                                        self.try_run(&rs, &ing, f, &q, reply_state, branches)
-                                    });
-                                    match r {
-                                        Ok(mut o) => {
-                                            if routed {
-                                                assume_reply_start(&mut o.run, e, dev, iface);
-                                            }
-                                            let sa = self.reply_summary_arena();
-                                            let a = assemble(mode, &rs, &sa, vec![o]);
-                                            reply_arena.release_tables();
-                                            ReplyResult::Ran(Box::new(a))
-                                        }
-                                        Err(Stop::Fault(DdError::NodeBudget { budget })) => {
-                                            *branches = saved_branches;
-                                            ReplyResult::NotRun(format!(
-                                                "reply over the node budget {budget}"
-                                            ))
-                                        }
-                                        Err(Stop::Error(ExecError::StartRequiresContext(
-                                            func,
-                                            _,
-                                        ))) => ReplyResult::NotRun(format!(
-                                            "reply ingress {func} requires context"
-                                        )),
-                                        Err(e) => return Err(e),
-                                    }
-                                }
-                            }
-                            None => {
-                                ReplyResult::NotRun(format!("no ingress function at {dev}/{iface}"))
-                            }
-                        },
-                        _ => ReplyResult::NotRun("delivering interface not known".to_string()),
-                    }
-                }
-                Destination::Device(d) => {
-                    ReplyResult::NotRun(format!("reply from device {d} not supported"))
+            let key = (
+                d,
+                b.ctx.device.known(),
+                b.ctx.egress_interface.known(),
+                routed,
+                b.packets,
+                b.state,
+            );
+            let result = match done.get(&key) {
+                Some(r) => r.clone(),
+                None => {
+                    let r = self.reply(&b, d, routed, mode, branches)?;
+                    done.insert(key, r.clone());
+                    r
                 }
             };
             out.push((b.index, result));
         }
         Ok(out)
+    }
+
+    /// Builds and runs the reply of 1 delivered branch.
+    fn reply(
+        &self,
+        b: &BranchView<'_>,
+        d: &Destination,
+        routed: bool,
+        mode: Mode,
+        branches: &mut usize,
+    ) -> Result<ReplyResult, Stop> {
+        let e = match d {
+            Destination::Endpoint(e) => e,
+            Destination::Device(d) => {
+                return Ok(ReplyResult::NotRun(format!(
+                    "reply from device {d} not supported"
+                )));
+            }
+        };
+        let (Some(dev), Some(iface)) = (b.ctx.device.known(), b.ctx.egress_interface.known())
+        else {
+            return Ok(ReplyResult::NotRun(
+                "delivering interface not known".to_string(),
+            ));
+        };
+        let Some(f) = self.twin.ingress(dev, iface) else {
+            return Ok(ReplyResult::NotRun(format!(
+                "no ingress function at {dev}/{iface}"
+            )));
+        };
+        let ing = Ingress::Found {
+            device: dev.clone(),
+            interface: iface.clone(),
+            function: f.clone(),
+            basis: IngressBasis::Reply,
+        };
+        let reply_arena = self.run_arena(self.opts.node_budget);
+        let rs_fwd = b.packets.copy_to(&reply_arena);
+        let rs = rs_fwd.reply();
+        if let Err(Stop::Fault(DdError::NodeBudget { budget })) = fault_of(&rs) {
+            return Ok(ReplyResult::NotRun(format!(
+                "reply over the node budget {budget}"
+            )));
+        }
+        if *branches >= self.opts.max_branches {
+            let sa = self.reply_summary_arena();
+            let rs_summary = rs.copy_to(&sa);
+            drop(rs);
+            drop(rs_fwd);
+            drop(reply_arena);
+            let v = Verdict::Unknown(self.branch_limit());
+            let o = ended(&rs_summary, ing, v);
+            return Ok(ReplyResult::Ran(Arc::new(assemble(
+                mode,
+                &rs_summary,
+                &sa,
+                vec![o],
+            ))));
+        }
+        let saved_branches = *branches;
+        let reply_state = b.state.copy_to(&reply_arena);
+        let r = fault_of(&rs).and_then(|()| {
+            let q = Query {
+                ingress: None,
+                packets: rs.clone(),
+                reply: false,
+                mode,
+            };
+            self.try_run(&rs, &ing, f, &q, reply_state, branches)
+        });
+        match r {
+            Ok(mut o) => {
+                if routed {
+                    assume_reply_start(&mut o.run, e, dev, iface);
+                }
+                let sa = self.reply_summary_arena();
+                let a = assemble(mode, &rs, &sa, vec![o]);
+                reply_arena.release_tables();
+                Ok(ReplyResult::Ran(Arc::new(a)))
+            }
+            Err(Stop::Fault(DdError::NodeBudget { budget })) => {
+                *branches = saved_branches;
+                Ok(ReplyResult::NotRun(format!(
+                    "reply over the node budget {budget}"
+                )))
+            }
+            Err(Stop::Error(ExecError::StartRequiresContext(func, _))) => Ok(ReplyResult::NotRun(
+                format!("reply ingress {func} requires context"),
+            )),
+            Err(e) => Err(e),
+        }
     }
 
     /// The reason of a branch past [`ExecOptions::max_branches`].

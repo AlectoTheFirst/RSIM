@@ -1,6 +1,7 @@
 //! The answer of a query and the summary of its paths.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rsim_core::{
     AlternativeKind, Context, Delay, Destination, DeviceId, FlowState, FunctionId, InterfaceId,
@@ -207,9 +208,11 @@ pub struct Reply {
     pub result: ReplyResult,
 }
 
+/// The result of a reply. Forward branches with the same reply share 1
+/// answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplyResult {
-    Ran(Box<Answer>),
+    Ran(Arc<Answer>),
     /// The reply was not run. The text says why.
     NotRun(String),
 }
