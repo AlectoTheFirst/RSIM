@@ -461,6 +461,13 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// - The IPv6 routing lines have the scope `Ipv6Only`. They change only
 ///   IPv6 packets (Cisco IOS XE IPv6 Configuration Guide, "Implementing
 ///   IPv6 Addressing and Basic Connectivity" and "IPv6 Static Routing").
+///   `ipv6 local policy route-map` has the scope `Ipv6Only`: it enables
+///   "local policy-based routing (PBR) for IPv6 packets" (Cisco IOS IPv6
+///   Command Reference, chapter "IPv6 Commands: ipv6 h to ipv6 mi").
+/// - `ipv6 access-list` defines "an IPv6 access list" (Cisco IOS IPv6
+///   Command Reference, chapter "IPv6 Commands: ipv6 a to ipv6 g") and acts
+///   only through a line that names it, such as the unhandled
+///   `ipv6 traffic-filter` line of an interface or a route map.
 /// - `class-map` and `policy-map` act only through a `service-policy` line
 ///   of an interface, and `zone security` and `policy-map type inspect`
 ///   only through a `zone-member security` line of an interface and a
@@ -489,6 +496,8 @@ pub const GATE: &[Entry] = &[
     ("ipv6 unicast-routing", Scope::Ipv6Only),
     ("ipv6 multicast-routing ..", Scope::Ipv6Only),
     ("ipv6 route ..", Scope::Ipv6Only),
+    ("ipv6 local policy route-map ..", Scope::Ipv6Only),
+    ("ipv6 access-list ..", Scope::None),
     ("class-map ..", Scope::None),
     ("policy-map ..", Scope::None),
     ("zone security ..", Scope::None),

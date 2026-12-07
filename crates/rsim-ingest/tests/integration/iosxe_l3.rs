@@ -1675,6 +1675,61 @@ fn an_ipv6_route_line_makes_only_the_ipv6_packets_unknown() {
 }
 
 #[test]
+fn a_global_ipv6_line_with_no_source_makes_each_packet_unknown_and_local_pbr_only_ipv6() {
+    for (line, ipv4) in [
+        ("ipv6 local policy route-map PBR6", false),
+        ("ipv6 source-route", true),
+        ("ipv6 cef", true),
+    ] {
+        // The gate of the line `ipv6 route` of the fixture comes first.
+        let config =
+            config_and(&format!("{line}\n")).replace("ipv6 route ::/0 2001:db8:3::1\n", "");
+        let at = line_of(&config, line);
+        let reason = format!("{line} not lowered");
+        let t = twin_of_config(&config);
+        let a = run(
+            &t,
+            "GigabitEthernet0/0/5",
+            "2001:db8::1",
+            "2001:db8:1::1",
+            443,
+        );
+        let (verdict, steps) = only(&a);
+        assert_eq!(verdict, VerdictKind::Unknown, "{line}: {steps:#?}");
+        assert!(has(&steps, &reason), "{line}: {steps:#?}");
+        assert!(
+            spans_of(&a, "edge1/acl-in/GigabitEthernet0/0/5")
+                .contains(&format!("edge1/config:{at}-{at}")),
+            "{line}"
+        );
+        let (verdict, steps) = only(&lan(&t));
+        assert_eq!(has(&steps, &reason), ipv4, "{line}: {steps:#?}");
+        if ipv4 {
+            assert_eq!(verdict, VerdictKind::Unknown, "{line}: {steps:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_global_ipv6_management_line_changes_no_forwarding() {
+    let config = config_and(
+        "ipv6 host ns1 2001:db8::53\nipv6 icmp error-interval 100 10\nipv6 dhcp pool LAN6\n address prefix 2001:db8:5::/64\n",
+    );
+    let t = twin_of_config(&config);
+    assert_eq!(show(&lan(&t)), show(&lan(&twin())));
+    let v6 = |t: &Twin| {
+        show(&run(
+            t,
+            "GigabitEthernet0/0/5",
+            "2001:db8::1",
+            "2001:db8:1::1",
+            443,
+        ))
+    };
+    assert_eq!(v6(&t), v6(&twin()));
+}
+
+#[test]
 fn the_report_of_an_ike_key_is_masked() {
     let config = config_and("crypto isakmp key FAKEISAKMPKEY address 198.51.100.200\n");
     let doc = iosxe::read_text(config.as_bytes());

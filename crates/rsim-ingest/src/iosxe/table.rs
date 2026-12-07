@@ -19,6 +19,17 @@ const fn e(path: &'static str, state: State, reach: Reach) -> Entry {
 /// (`crypto pki`, `crypto key`, `crypto logging`). The IPsec and IKE
 /// stanzas of `crypto` and the tracked objects of `track` are unhandled,
 /// and the mask hides their secrets in the report.
+///
+/// The global `ipv6` lines of this table, from the Cisco IOS IPv6 Command
+/// Reference: `ipv6 host` defines "a static host name-to-address mapping in
+/// the host name cache" and `ipv6 icmp error-interval` configures "the
+/// interval and bucket size for IPv6 Internet Control Message Protocol
+/// (ICMP) error messages" (chapter "IPv6 Commands: ipv6 h to ipv6 mi"), and
+/// `ipv6 dhcp pool` configures "a Dynamic Host Configuration Protocol (DHCP)
+/// for IPv6 server configuration information pool" (chapter "IPv6 Commands:
+/// ipv6 a to ipv6 g"), which an unhandled `ipv6 dhcp server` line of an
+/// interface uses. Each other global `ipv6` line with no entry is
+/// unhandled.
 const MANAGEMENT: &[Entry] = &[
     e("Building configuration...", Irrelevant, Subtree),
     e("Current configuration ..", Irrelevant, Subtree),
@@ -59,6 +70,9 @@ const MANAGEMENT: &[Entry] = &[
     e("crypto pki ..", Irrelevant, Subtree),
     e("crypto key ..", Irrelevant, Subtree),
     e("crypto logging ..", Irrelevant, Subtree),
+    e("ipv6 host ..", Irrelevant, Subtree),
+    e("ipv6 icmp error-interval ..", Irrelevant, Subtree),
+    e("ipv6 dhcp pool ..", Irrelevant, Subtree),
     e("license ..", Irrelevant, Subtree),
     e("snmp-server ..", Irrelevant, Subtree),
     e("no snmp-server ..", Irrelevant, Subtree),
@@ -212,7 +226,6 @@ const FORWARDING: &[Entry] = &[
     e("vtp mode *", Handled, Subtree),
     e("vlan *", Handled, Node),
     e("vlan */name ..", Handled, Subtree),
-    e("ipv6 ..", Irrelevant, Subtree),
     e("ipv6 unicast-routing", Unhandled, Subtree),
     e("ipv6 multicast-routing ..", Unhandled, Subtree),
     e("ipv6 route ..", Unhandled, Subtree),
