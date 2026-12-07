@@ -115,10 +115,11 @@ pub struct RouteAt {
     pub key: u32,
 }
 
-/// The computed state of a route at a process.
+/// The computed state of a route at a process. The routes of a
+/// [`BgpResult`] share 1 `Selection` of each value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteState {
-    Selected(Box<Selection>),
+    Selected(Arc<Selection>),
     Unknown(Unknown),
 }
 
@@ -549,7 +550,7 @@ fn outcome(g: &Group<'_, '_>, picks: &[BestPath]) -> (OutcomeKey, BTreeMap<Route
             }
             (BestPath::Path(p), c) => match c.selection_of(p) {
                 Some(sel) => {
-                    routes.insert(route_at(g, v), RouteState::Selected(Box::new(sel.clone())));
+                    routes.insert(route_at(g, v), RouteState::Selected(Arc::new(sel.clone())));
                     Some(sel.multipath().map(plain).collect())
                 }
                 None => None,
@@ -2997,12 +2998,33 @@ fn mapped_path(p: &BgpPath, map: &[(SourceSpan, SourceSpan)]) -> BgpPath {
     q
 }
 
-/// `s` with the spans that `map` changes.
+/// True if `map` changes a span of `p`.
+fn spans_change(p: &BgpPath, map: &[(SourceSpan, SourceSpan)]) -> bool {
+    p.spans
+        .iter()
+        .any(|s| map.binary_search_by(|(from, _)| from.cmp(s)).is_ok())
+}
+
+/// The shared path `p` with the spans that `map` changes. A path with no
+/// such span stays shared.
+fn mapped_shared(p: &Arc<BgpPath>, map: &[(SourceSpan, SourceSpan)]) -> Arc<BgpPath> {
+    if spans_change(p, map) {
+        Arc::new(mapped_path(p, map))
+    } else {
+        p.clone()
+    }
+}
+
+/// `s` with the spans that `map` changes. A selection with no such span
+/// stays shared.
 fn mapped_state(s: &RouteState, map: &[(SourceSpan, SourceSpan)]) -> RouteState {
     match s {
-        RouteState::Selected(sel) => RouteState::Selected(Box::new(Selection {
-            best: mapped_path(&sel.best, map),
-            others: sel.others.iter().map(|p| mapped_path(p, map)).collect(),
+        RouteState::Selected(sel) if !sel.multipath().any(|p| spans_change(p, map)) => {
+            RouteState::Selected(sel.clone())
+        }
+        RouteState::Selected(sel) => RouteState::Selected(Arc::new(Selection {
+            best: mapped_shared(&sel.best, map),
+            others: sel.others.iter().map(|p| mapped_shared(p, map)).collect(),
         })),
         RouteState::Unknown(u) => RouteState::Unknown(u.clone()),
     }
@@ -3486,10 +3508,17 @@ fn compute_classes(
     work_units.extend(pec_map.into_values());
     let fixed = prefix_free_spans(&net);
 
+    let from_base: Vec<bool> = slots.iter().map(Option::is_some).collect();
+    let interner = std::sync::Mutex::new(Interner::default());
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
         let (r, rs) = run_group(&net, gi, &groups_keys[gi], options, &mut ev);
-        (r, Rows::Own(Table::own(rs.into_iter().collect())), ev)
+        let mut rows: Vec<(RouteAt, RouteState)> = rs.into_iter().collect();
+        interner
+            .lock()
+            .expect("no thread panics while it holds the interner")
+            .rows(&mut rows);
+        (r, Rows::Own(Table::own(rows)), ev)
     };
     let solve_unit = |unit: &[Member<'_>]| -> Vec<(usize, Slot)> {
         let (rep_gi, rep_class) = &unit[0];
@@ -3583,14 +3612,17 @@ fn compute_classes(
     let mut table_of = vec![u32::MAX; net.key_list.len()];
     let mut groups = Vec::with_capacity(total);
     let mut events = Vec::new();
-    let mut attrs = Interner::default();
+    let mut attrs = interner
+        .into_inner()
+        .expect("no thread panics while it holds the interner");
     let mut rows: Vec<Rows> = Vec::with_capacity(total);
     for (gi, slot) in slots.into_iter().enumerate() {
         let (r, mut t, ev) = slot.expect("every prefix group ran");
         for k in &groups_keys[gi] {
             table_of[net.key_id(k) as usize] = gi as u32;
         }
-        if let Rows::Own(t) = &mut t
+        if from_base[gi]
+            && let Rows::Own(t) = &mut t
             && let Some(rs) = Arc::get_mut(&mut t.rows)
         {
             attrs.rows(rs);
@@ -3644,29 +3676,48 @@ fn compute_classes(
     })
 }
 
-/// The shared attributes of the paths of a result, one value of each.
+/// The shared selections, paths and attributes of the routes of a result,
+/// 1 value of each.
 #[derive(Default)]
 struct Interner {
-    held: std::collections::BTreeSet<Arc<BgpAttr>>,
+    attrs: BTreeSet<Arc<BgpAttr>>,
+    paths: BTreeSet<Arc<BgpPath>>,
+    selections: BTreeSet<Arc<Selection>>,
 }
 
 impl Interner {
-    fn path(&mut self, p: &mut BgpPath) {
-        match self.held.get(&p.attr) {
-            Some(a) => p.attr = a.clone(),
+    fn path(&mut self, p: &mut Arc<BgpPath>) {
+        if let Some(held) = self.paths.get(p) {
+            *p = held.clone();
+            return;
+        }
+        match self.attrs.get(&p.attr) {
+            Some(a) if !Arc::ptr_eq(a, &p.attr) => Arc::make_mut(p).attr = a.clone(),
+            Some(_) => {}
             None => {
-                self.held.insert(p.attr.clone());
+                self.attrs.insert(p.attr.clone());
             }
         }
+        self.paths.insert(p.clone());
+    }
+
+    fn selection(&mut self, sel: &mut Arc<Selection>) {
+        if let Some(held) = self.selections.get(sel) {
+            *sel = held.clone();
+            return;
+        }
+        let s = Arc::make_mut(sel);
+        self.path(&mut s.best);
+        for p in &mut s.others {
+            self.path(p);
+        }
+        self.selections.insert(sel.clone());
     }
 
     fn rows(&mut self, rows: &mut [(RouteAt, RouteState)]) {
         for (_, s) in rows {
             if let RouteState::Selected(sel) = s {
-                self.path(&mut sel.best);
-                for p in &mut sel.others {
-                    self.path(p);
-                }
+                self.selection(sel);
             }
         }
     }
@@ -4021,6 +4072,101 @@ mod tests {
         assert_eq!(rows(&on), rows(&off));
         let (p, q) = (table(&on, "198.51.100.0/24"), table(&on, "203.0.113.0/24"));
         assert!(!Arc::ptr_eq(&p.rows, &q.rows));
+    }
+
+    /// The best path of the route of `prefix` at `device`, as the rows of
+    /// `r` hold it.
+    fn held<'r>(r: &'r BgpResult, device: &str, prefix: &str) -> &'r BgpPath {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        let at = r.routes.at(device, DEFAULT_VRF, &key).unwrap();
+        let t = &r.routes.tables[r.routes.table_of[at.key as usize] as usize];
+        let probe = RouteAt {
+            process: at.process,
+            key: t.to_rows(at.key),
+        };
+        let i = t.rows.binary_search_by(|(a, _)| a.cmp(&probe)).unwrap();
+        match &t.rows[i].1 {
+            RouteState::Selected(s) => &s.best,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The spans of the best path of the route of `prefix` at `device` on
+    /// lookup.
+    fn spans_at(r: &BgpResult, device: &str, prefix: &str) -> Vec<SourceSpan> {
+        let key = RouteKey::unicast(prefix.parse().unwrap());
+        match r.routes.route(device, DEFAULT_VRF, &key).as_deref() {
+            Some(RouteState::Selected(s)) => s.best.spans.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn routes_with_equal_attributes_share_1_attribute_value_and_1_path() {
+        let (p, q) = ("198.51.100.0/24", "203.0.113.0/24");
+        let mut input = chain(&[(p, Vec::new()), (q, Vec::new())]);
+        input.observed.push(Observed {
+            device: "r3".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+            key: RouteKey::unicast(q.parse().unwrap()),
+            peers: BTreeSet::from([ip4(192, 0, 2, 3)]),
+            next_hops: BTreeSet::new(),
+        });
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert!(!Arc::ptr_eq(&table(&on, p).rows, &table(&on, q).rows));
+        for d in ["r2", "r3"] {
+            let (a, b) = (held(&on, d, p), held(&on, d, q));
+            assert_eq!(a, b);
+            assert!(std::ptr::eq(a, b), "{d}");
+            assert!(Arc::ptr_eq(&a.attr, &b.attr), "{d}");
+        }
+    }
+
+    #[test]
+    fn the_routes_of_2_prefixes_of_1_class_share_their_paths() {
+        let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
+        let (p, q) = ("198.51.100.0/24", "203.0.113.0/24");
+        let mut input = chain(&[(p, vec![span(10)]), (q, vec![span(11)])]);
+        let ext = ip4(192, 0, 2, 9);
+        let mut n = Neighbor::new(ext, Asn(64500));
+        n.activated = [Family::Ipv4Unicast].into();
+        input.processes[2].neighbors.insert(ext, n);
+        for prefix in [p, q] {
+            input.seeds.push(Seed {
+                device: "r3".to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                neighbor: ext,
+                key: RouteKey::unicast(prefix.parse().unwrap()),
+                path: BgpPath::new(
+                    Peer {
+                        address: Some(ext),
+                        router_id: Some(v4(10, 255, 1, 9)),
+                        asn: Asn(64500),
+                        kind: SessionKind::Ebgp,
+                    },
+                    Some(ext),
+                    AsPath::sequence(&[64500]),
+                ),
+                received: false,
+            });
+        }
+        let (on, off) = with_and_without_classes(&input);
+        assert_eq!(rows(&on), rows(&off));
+        assert!(Arc::ptr_eq(&table(&on, p).rows, &table(&on, q).rows));
+        assert_eq!(spans_at(&on, "r1", p), vec![span(10)]);
+        assert_eq!(spans_at(&on, "r1", q), vec![span(11)]);
+        let at = |prefix: &str| {
+            let key = RouteKey::unicast(prefix.parse().unwrap());
+            on.routes.route("r3", DEFAULT_VRF, &key).unwrap()
+        };
+        let (a, b) = (at(p), at(q));
+        let (RouteState::Selected(a), RouteState::Selected(b)) = (&*a, &*b) else {
+            panic!("{a:?} {b:?}");
+        };
+        let (pa, pb): (&BgpPath, &BgpPath) = (&a.best, &b.best);
+        assert_eq!(pa.next_hop, Some(ext));
+        assert!(std::ptr::eq(pa, pb));
     }
 
     /// r1 with 2 eBGP seeds of each prefix of `marked` that tie, from

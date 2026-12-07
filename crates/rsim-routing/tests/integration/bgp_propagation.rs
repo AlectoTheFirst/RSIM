@@ -473,7 +473,7 @@ fn a_selection_holds_its_best_path_once_and_2_prefixes_share_the_attributes() {
     let (p, q) = (best(&r, "r1", P).unwrap(), best(&r, "r1", Q).unwrap());
     assert_eq!(p.others.len(), 1);
     assert_ne!(p.others[0].next_hop, p.best.next_hop);
-    assert_eq!(p.multipath().next(), Some(&p.best));
+    assert_eq!(p.multipath().next(), Some(&*p.best));
     let sel = |k: &str| match r.routes.route("r1", "default", &key(k)).unwrap() {
         std::borrow::Cow::Borrowed(RouteState::Selected(s)) => s,
         other => panic!("{other:?}"),

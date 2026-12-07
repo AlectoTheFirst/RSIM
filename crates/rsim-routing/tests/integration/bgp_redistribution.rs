@@ -89,7 +89,7 @@ fn selected(
     prefix: &str,
 ) -> Option<rsim_routing::bgp::Selection> {
     match get(r, &at(device, vrf, prefix))? {
-        RouteState::Selected(s) => Some(*s),
+        RouteState::Selected(s) => Some((*s).clone()),
         RouteState::Unknown(_) => None,
     }
 }
