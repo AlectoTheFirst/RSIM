@@ -5139,7 +5139,7 @@ impl Parsed {
                     Err(err) => return Some(Err(err)),
                 };
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.clone()),
+                    col.routes.iter().map(|r| r.vrf.to_string()),
                     vyos::dynamic_vrfs(&doc),
                 );
                 let table = vyos::table(&tables);
@@ -5168,7 +5168,7 @@ impl Parsed {
             } => {
                 let doc = nxos::read_text(config);
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.clone()),
+                    col.routes.iter().map(|r| r.vrf.to_string()),
                     nxos::dynamic_vrfs(&doc),
                 );
                 let table = nxos::table(&tables);
