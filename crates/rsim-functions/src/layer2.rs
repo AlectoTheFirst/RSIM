@@ -1744,6 +1744,24 @@ mod tests {
         assert_eq!(out[0].spans, vec![span]);
     }
 
+    #[test]
+    fn the_spans_of_the_hand_off_hold_the_spans_of_the_unknown_mac_reason() {
+        let span = rsim_core::SourceSpan::line("r1/config", 7);
+        let f = Layer3HandOff {
+            compiled: Default::default(),
+            tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
+            meta: test_meta("r1/handoff"),
+            macs: BTreeSet::from([Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01])]),
+            untagged: Some(FunctionId::new("r1/in/eth0")),
+            tagged: BTreeMap::new(),
+            stacked: BTreeMap::new(),
+            unknown_mac_reason: Some(("eth0: virtual MAC not known".into(), vec![span.clone()])),
+        };
+        let mut spans = Vec::new();
+        f.each_span(&mut |s| spans.push(s.clone()));
+        assert!(spans.contains(&span), "{spans:?}");
+    }
+
     fn test_meta(id: &str) -> Meta {
         Meta {
             id: FunctionId::new(id),

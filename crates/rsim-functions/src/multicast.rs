@@ -386,6 +386,47 @@ mod tests {
     }
 
     #[test]
+    fn a_multicast_lookup_with_no_ingress_interface_is_unknown() {
+        let oif = |i: &str| (InterfaceId::new(i), FunctionId::new(format!("r1/out/{i}")));
+        let f = MulticastLookup {
+            meta: Meta {
+                id: FunctionId::new("r1/mcast"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            routes: BTreeMap::from([(
+                VrfId::new("default"),
+                vec![McastRoute {
+                    source: None,
+                    group: "233.252.0.0/24".parse().unwrap(),
+                    iif: None,
+                    oifs: vec![oif("eth1"), oif("eth2")],
+                    spans: Vec::new(),
+                }],
+            )]),
+            unicast: None,
+            rpf_interface: None,
+            unknown: None,
+            compiled: Default::default(),
+        };
+        let spec = rsim_core::SetSpec {
+            src_ip: Some(vec!["192.0.2.1/32".parse().unwrap()]),
+            dst_ip: Some(vec!["233.252.0.5/32".parse().unwrap()]),
+            ..rsim_core::SetSpec::default()
+        };
+        let input = PacketSet::from_spec(&rsim_core::SetArena::standalone(), &spec);
+        let ctx = Context {
+            vrf: Attr::Known(VrfId::new("default")),
+            ..Context::default()
+        };
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        let outcomes: Vec<&rsim_core::Outcome> = out.iter().map(|b| &b.outcome).collect();
+        assert_eq!(outcomes, [&rsim_core::Outcome::Unknown]);
+    }
+
+    #[test]
     fn the_group_mac_has_the_low_23_bits_of_the_group() {
         let m = group_mac("233.252.0.20".parse().unwrap()).unwrap();
         assert_eq!(m, Mac([0x01, 0x00, 0x5e, 0x7c, 0x00, 0x14]));

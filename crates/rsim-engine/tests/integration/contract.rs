@@ -296,13 +296,16 @@ fn a_marking_rewrite_with_no_declared_qos_write_breaks_the_contract() {
         assert!(check_contract(&out, input, &ctx, &branches).is_ok());
     }
 
-    out.rewrite = Rewrite {
-        dscp: Some(FieldValue::Known(0)),
-        ..Rewrite::default()
+    let pass = Pass {
+        rewrite: Rewrite {
+            dscp: Some(FieldValue::Known(0)),
+            ..Rewrite::default()
+        },
+        ..Pass::new("r1/pass", "r1/next")
     };
     for input in &inputs {
-        let branches = out.apply(input, &ctx, &state);
-        assert!(check_contract(&out, input, &ctx, &branches).is_err());
+        let branches = pass.apply(input, &ctx, &state);
+        assert!(check_contract(&pass, input, &ctx, &branches).is_err());
     }
 }
 
@@ -2167,4 +2170,335 @@ fn a_branch_that_clears_a_provided_attribute_kept_by_its_edge_is_a_violation() {
         matches!(&err, rsim_engine::ExecError::ContractViolation { function, .. } if *function == fid("r1/decap")),
         "{err:?}"
     );
+}
+
+#[test]
+fn port_ingress_declares_the_priority_that_it_removes_with_the_tag() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let tags = rsim_functions::TagRules {
+        native_tagged: rsim_functions::TagAction::Native,
+        priority_tagged: rsim_functions::TagAction::Native,
+        ..rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
+    };
+    let port_in = PortIngress {
+        tags,
+        meta: Meta::new("sw1/p1/in", "sw1", &profile),
+        port: PortId::new("eth0"),
+        native: Some(BridgeDomainId::new("bd1")),
+        tagged: BTreeMap::from([(20, BridgeDomainId::new("bd20"))]),
+        next: fid("sw1/mac"),
+    };
+    let frame = |vlan: u16, priority: u8| {
+        let mut h = udp("192.0.2.1", 40000, "198.51.100.2", 53);
+        h.vlan = FieldValue::Known(vlan);
+        h.l2_priority = FieldValue::Known(priority);
+        h.vlan_tpid = FieldValue::Known(0x8100);
+        single(&arena, h)
+    };
+    for input in [frame(0, 5), frame(1, 3)] {
+        let branches = port_in.apply(&input, &Context::default(), &FlowState::new());
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].outcome, Outcome::Forward(fid("sw1/mac")));
+        check_contract(&port_in, &input, &Context::default(), &branches).unwrap();
+    }
+}
+
+#[test]
+fn a_vxlan_packet_with_an_unknown_outer_destination_is_unknown_at_the_decapsulation() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let decap = tenant_decap(&profile);
+    let mut outer = rsim_functions::OuterFields {
+        udp_port: 4789,
+        src_port: FieldValue::Known(49152),
+        dscp: FieldValue::Known(0),
+        ecn: FieldValue::Known(0),
+    }
+    .header(ip("198.51.100.1"), ip("198.51.100.2"), 10010);
+    outer.dst_ip = FieldValue::Unknown;
+    let inner = udp("192.0.2.1", 40000, "192.0.2.2", 53).untagged();
+    let input = single(&arena, inner).encapsulate(&outer).done;
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    check_partition(&input, &branches).unwrap();
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+    assert_eq!(
+        branches[0].reason.detail,
+        "outer destination address not known"
+    );
+}
+
+#[test]
+fn a_vni_with_the_next_function_of_the_plain_packets_is_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let decap = VxlanDecap {
+        vnis: BTreeMap::from([(
+            10010,
+            (
+                rsim_functions::Segment::Vrf(rsim_core::VrfId::new("tenant")),
+                fid("r1/local"),
+            ),
+        )]),
+        ..tenant_decap(&profile)
+    };
+    let input = vxlan_packet(&arena, "198.51.100.2");
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+    check_contract(&decap, &input, &ctx, &branches).unwrap();
+}
+
+#[test]
+fn a_vcmp_segment_with_the_next_function_of_the_plain_packets_is_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let decap = rsim_functions::VcmpDecap {
+        meta: Meta::new("r1/decap", "r1", &profile),
+        segments: [(1, (rsim_core::VrfId::new("blue"), fid("r1/plain")))].into(),
+        plain: Some(fid("r1/plain")),
+    };
+    let (src, dst) = (ip("198.51.100.1"), ip("203.0.113.1"));
+    let mut outer = Header::request(src, dst, PROTO_UDP).with_dst_port(rsim_functions::VCMP_PORT);
+    outer.src_port = FieldValue::Known(2426);
+    outer.dscp = FieldValue::Known(0);
+    outer.ecn = FieldValue::Known(0);
+    outer.fragment = FieldValue::Known(rsim_core::Fragment::Unfragmented);
+    outer.src_mac = FieldValue::Unknown;
+    outer.dst_mac = FieldValue::Unknown;
+    outer = outer.untagged();
+    outer.encap = vec![Encap::Vcmp {
+        src,
+        dst,
+        segment: 1,
+    }];
+    let inner = udp("192.0.2.1", 40000, "192.0.2.2", 53).untagged();
+    let input = single(&arena, inner).encapsulate(&outer).done;
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let branches = decap.apply(&input, &ctx, &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+    check_contract(&decap, &input, &ctx, &branches).unwrap();
+}
+
+#[test]
+fn a_circuit_from_an_outer_tag_end_to_a_one_tag_end_does_not_strip_the_inner_tag() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let s_tag = rsim_functions::VlanTag {
+        vlan: 100,
+        tpid: 0x88a8,
+    };
+    let circuit = rsim_functions::Circuit {
+        meta: Meta::new("acct/port/p1/circuit", "acct", &profile),
+        port: PortId::new("port/p1"),
+        legs: vec![rsim_functions::CircuitLeg {
+            circuit: "c1".into(),
+            near: rsim_functions::Tags::outer_only(s_tag),
+            far: rsim_functions::FarEnd::Port {
+                port: PortId::new("port/p2"),
+                tags: rsim_functions::Tags::one(rsim_functions::VlanTag::dot1q(300)),
+                peer: fid("sw2/in"),
+            },
+            spans: Vec::new(),
+            port_based: false,
+        }],
+    };
+    let spec = |inner: Option<u16>| rsim_core::SetSpec {
+        vlan: Some(vec![(100, 100)]),
+        vlan_tpid: Some(vec![(0x88a8, 0x88a8)]),
+        inner_vlan: inner.map(|v| vec![(v, v)]),
+        ..rsim_core::SetSpec::default()
+    };
+    let two = PacketSet::from_spec(&arena, &spec(Some(50)));
+    let one = PacketSet::from_spec(&arena, &spec(None));
+    let branches = circuit.apply(&two, &Context::default(), &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+    let branches = circuit.apply(&one, &Context::default(), &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Forward(fid("sw2/in"))]);
+    let input = two.union(&one);
+    let branches = circuit.apply(&input, &Context::default(), &FlowState::new());
+    check_contract(&circuit, &input, &Context::default(), &branches).unwrap();
+}
+
+#[test]
+fn a_session_commit_with_no_session_lookup_before_it_is_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let p = single(
+        &arena,
+        udp("192.0.2.1", 40000, "198.51.100.2", 53).untagged(),
+    );
+    let commit = rsim_functions::SessionCommit {
+        meta: Meta::new("r1/commit", "r1", &profile),
+        next: fid("r1/next"),
+        keep_untranslated: true,
+    };
+    let ctx = Context {
+        vrf: Attr::Known(rsim_core::VrfId::new("default")),
+        ..Context::default()
+    };
+    let out = commit.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn a_firewall_policy_with_no_session_lookup_before_it_reads_the_flow_as_untracked() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let policy = FirewallPolicy::new(
+        Meta::new("fw1/policy", "fw1", &profile),
+        rsim_core::ObjectId::new("p1"),
+        Vec::new(),
+        RuleAction::Permit,
+        fid("fw1/next"),
+    )
+    .with_established(StateAction::Drop);
+    let input = single(
+        &arena,
+        udp("192.0.2.1", 40000, "198.51.100.2", 53).untagged(),
+    );
+    let branches = policy.apply(&input, &Context::default(), &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+}
+
+#[test]
+fn a_wireguard_encapsulation_with_no_source_zone_clears_the_source_zone() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let wg = rsim_functions::WireguardEncap::new(
+        Meta::new("r1/wireguard/wg0", "r1", &profile),
+        InterfaceId::new("wg0"),
+        vec![rsim_functions::WireguardPeer {
+            name: "p1".into(),
+            allowed: vec!["198.51.100.0/24".parse().unwrap()],
+            endpoint: Some((ip("203.0.113.9"), 51820)),
+            source: Ok(ip("192.0.2.1")),
+            source_interface: Some(InterfaceId::new("eth0")),
+            spans: Vec::new(),
+        }],
+        rsim_functions::WireguardSettings {
+            dscp: FieldValue::Known(0),
+            overhead: rsim_functions::Overhead::default(),
+            listen_port: Some(51820),
+            unknown: None,
+            src_zone: Attr::Unset,
+            underlay: rsim_core::VrfId::new("default"),
+            next: fid("r1/route"),
+        },
+    );
+    assert!(!wg.provides().contains(&ContextAttr::SrcZone));
+    assert!(wg.clears().contains(&ContextAttr::SrcZone));
+    let input = single(
+        &arena,
+        udp("192.0.2.10", 40000, "198.51.100.5", 53).untagged(),
+    );
+    let branches = wg.apply(&input, &Context::default(), &FlowState::new());
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/route")));
+    check_structure(&wg, &Context::default(), &branches).unwrap();
+}
+
+#[test]
+fn a_mac_lookup_with_no_ingress_port_is_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let bd = BridgeDomainId::new("bd1");
+    let mac: rsim_core::Mac = "00:00:5e:00:53:01".parse().unwrap();
+    let lookup = rsim_functions::MacLookup {
+        meta: Meta::new("sw1/mac", "sw1", &profile),
+        tables: BTreeMap::from([(
+            bd.clone(),
+            BTreeMap::from([(
+                mac,
+                rsim_functions::MacEntry {
+                    port: PortId::new("p1"),
+                    spans: Vec::new(),
+                },
+            )]),
+        )])
+        .into(),
+        egress: BTreeMap::from([(PortId::new("p1"), fid("sw1/p1/out"))]),
+        flood: fid("sw1/flood"),
+        hairpin: BTreeSet::new(),
+        blocked: BTreeMap::new(),
+        stacked: BTreeSet::new(),
+    };
+    assert!(lookup.requires().contains(&ContextAttr::IngressPort));
+    let mut h = udp("192.0.2.1", 40000, "192.0.2.2", 53).untagged();
+    h.dst_mac = FieldValue::Known(mac);
+    let input = single(&arena, h);
+    let ctx = Context {
+        bridge_domain: Attr::Known(bd),
+        ..Context::default()
+    };
+    let branches = lookup.apply(&input, &ctx, &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+}
+
+#[test]
+fn a_flood_with_no_ingress_port_is_unknown() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let bd = BridgeDomainId::new("bd1");
+    let flood = rsim_functions::Flood {
+        meta: Meta::new("sw1/flood", "sw1", &profile),
+        ports: BTreeMap::from([(
+            bd.clone(),
+            vec![
+                (PortId::new("p1"), fid("sw1/p1/out")),
+                (PortId::new("p2"), fid("sw1/p2/out")),
+            ],
+        )]),
+        stacked: BTreeSet::new(),
+    };
+    assert!(flood.requires().contains(&ContextAttr::IngressPort));
+    let input = single(&arena, udp("192.0.2.1", 40000, "192.0.2.2", 53).untagged());
+    let ctx = Context {
+        bridge_domain: Attr::Known(bd),
+        ..Context::default()
+    };
+    let branches = flood.apply(&input, &ctx, &FlowState::new());
+    let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
+    assert_eq!(outcomes, [&Outcome::Unknown]);
+}
+
+#[test]
+fn an_egress_marking_rewrite_is_a_declared_qos_write() {
+    let arena = SetArena::standalone();
+    let dev = Dev::new("r1", nxos());
+    let mut out = dev.egress(
+        "eth1",
+        EgressMode::Transparent,
+        Some(("r2/in/eth1", None)),
+        1,
+    );
+    out.rewrite = Rewrite {
+        dscp: Some(FieldValue::Known(0)),
+        ..Rewrite::default()
+    };
+    assert!(out.qos_writes().contains(&rsim_core::HeaderField::Dscp));
+    let mut h = udp("192.0.2.1", 1, "198.51.100.2", 53);
+    h.dscp = FieldValue::Known(46);
+    let input = single(&arena, h);
+    let ctx = Context::default();
+    let branches = out.apply(&input, &ctx, &FlowState::new());
+    check_contract(&out, &input, &ctx, &branches).unwrap();
 }
