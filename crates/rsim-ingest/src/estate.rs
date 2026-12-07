@@ -5185,7 +5185,7 @@ enum Joins {
     },
     /// The facts of an NX-OS, IOS-XR or IOS-XE device, with no OSPF, no
     /// BGP and the snapshot pass.
-    Other(crate::links::External),
+    Other(Box<crate::links::External>),
 }
 
 /// What the final lowering of a device adds to the estate.
@@ -5291,7 +5291,7 @@ fn lowered(
         e.lowerings.insert(
             device.to_string(),
             Lowering {
-                joins: Joins::Other(ext),
+                joins: Joins::Other(Box::new(ext)),
                 bgp,
                 ospf,
                 steady: low.steady,
