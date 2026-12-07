@@ -1864,6 +1864,25 @@ fn a_build_on_the_held_base_takes_the_parse_and_the_first_lowering_of_each_uncha
 }
 
 #[test]
+fn a_link_down_on_a_far_device_that_changes_no_input_of_n1_takes_its_final_lowering_from_the_held_base()
+ {
+    let layers = [Layer::parse("link-down x3:TenGigE0/0/0/0").unwrap()];
+    let (_, on) = on_held_base(&layers, &BTreeMap::new());
+    assert_eq!(on.reused.lowered, names(&["n1"]));
+}
+
+#[test]
+fn a_device_whose_bgp_routes_change_takes_no_final_lowering_of_the_held_base() {
+    // The session x1 to x2 sends the routes of x2 to n1 and x3. The layer
+    // changes no OSPF input.
+    let layers = [Layer::parse("session-down bgp x1 default 192.0.2.2").unwrap()];
+    let (_, on) = on_held_base(&layers, &BTreeMap::new());
+    assert_eq!(on.reused.parsed, names(&["n1", "x1", "x2", "x3"]));
+    assert_eq!(on.reused.ospf, 1);
+    assert!(on.reused.lowered.is_empty(), "{:?}", on.reused);
+}
+
+#[test]
 fn a_device_whose_input_differs_from_the_input_of_the_held_base_is_parsed_and_lowered_again() {
     let none = BTreeMap::new();
     let twin = assemble(inputs()).builder.build().expect("the twin builds");

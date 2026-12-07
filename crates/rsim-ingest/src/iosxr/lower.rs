@@ -1949,6 +1949,7 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
         &ospf,
         &mut l.out.guard,
         &mut l.out.base,
+        &mut l.out.steady,
     );
 }
 

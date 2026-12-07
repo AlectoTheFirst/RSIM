@@ -212,13 +212,25 @@ impl TwinBuilder {
     }
 
     pub fn add_arc(&mut self, f: Arc<dyn NetFunction>) -> &mut Self {
+        self.add_held(f);
+        self
+    }
+
+    /// Adds a function, and gives the function that the builder holds in
+    /// its place: the function of the shared twin with the identifier and
+    /// the content of `f`, else `f`.
+    pub fn add_held(&mut self, f: Arc<dyn NetFunction>) -> Arc<dyn NetFunction> {
         let held = self.shared.as_ref().and_then(|s| s.get(f.id()));
         let f = match held {
-            Some(old) if old.same(f.as_ref()) => old.clone(),
+            Some(old)
+                if std::ptr::addr_eq(Arc::as_ptr(old), Arc::as_ptr(&f)) || old.same(f.as_ref()) =>
+            {
+                old.clone()
+            }
             _ => f,
         };
-        self.functions.push(f);
-        self
+        self.functions.push(f.clone());
+        f
     }
 
     /// Replaces each function for which `f` gives another function. A new

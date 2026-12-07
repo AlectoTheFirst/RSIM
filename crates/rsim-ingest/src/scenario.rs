@@ -149,6 +149,56 @@ pub struct BaseVrf {
     pub routes: BTreeMap<Prefix, CollectedRoute>,
 }
 
+/// Whether each table of the lowering of a device in a base pass stays the
+/// table of a scenario pass on the same input with no down interface on the
+/// device, by the value of [`DeviceScenario::routing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steady([bool; 2]);
+
+impl Default for Steady {
+    fn default() -> Steady {
+        Steady([true; 2])
+    }
+}
+
+impl Steady {
+    /// True if each table stays with `routing` as [`DeviceScenario::routing`].
+    pub fn holds(&self, routing: bool) -> bool {
+        self.0[usize::from(routing)]
+    }
+
+    /// Marks the device as not steady.
+    pub(crate) fn never(&mut self) {
+        self.0 = [false; 2];
+    }
+
+    /// Adds the VRF with the collected table `t` with the guard results of
+    /// the base and the tables `base`: [`forward`] with the computed table
+    /// of the base and no down interface gives `t`, with no prefix and with
+    /// each prefix as an OSPF prefix in doubt. A route that [`forward`]
+    /// changes has the spans of the layers, and a span stands for them.
+    fn add(&mut self, t: &Fib, base: &BaseVrf) {
+        let spans = [SourceSpan::line("layer", 1)];
+        let down = BTreeSet::new();
+        let none = BTreeSet::new();
+        let all: BTreeSet<Prefix> = t
+            .entries()
+            .into_iter()
+            .chain(base.computed.entries())
+            .map(|(p, _)| p)
+            .collect();
+        let keeps = |routing: bool| {
+            [&none, &all].into_iter().all(|doubt| {
+                forward(t, base, &base.computed, &down, &spans, routing, doubt).same_routes(t)
+            })
+        };
+        // A table that stays with `routing` stays with no `routing`.
+        let routed = self.0[1] && keeps(true);
+        let fixed = self.0[0] && (routed || keeps(false));
+        self.0 = [fixed, routed];
+    }
+}
+
 /// True if the interface `name` is down: a layer names it or the interface
 /// of which it is a sub-interface.
 pub fn is_down(down: &BTreeSet<String>, name: &str) -> bool {
@@ -205,7 +255,7 @@ pub fn set_cost(cfg: &mut RouterConfig, interface: &str, cost: u32) -> bool {
 /// VRF to `tables`. A scenario pass marks `t` with the rows of the base.
 /// It then replaces `t` with the table of [`forward`], or of [`fallback`]
 /// for a VRF with no tables in the base, if that table differs from `t` in
-/// a route or in a guard result.
+/// a route or in a guard result. A base pass adds the VRF to `steady`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     pass: &Pass,
@@ -217,6 +267,7 @@ pub(crate) fn finish(
     ospf: &crate::ospf::routes::OspfRoutes,
     rows: &mut Vec<Row>,
     tables: &mut Vec<(String, BaseVrf)>,
+    steady: &mut Steady,
 ) {
     match pass {
         Pass::Snapshot | Pass::Base => {
@@ -225,15 +276,14 @@ pub(crate) fn finish(
             if matches!(pass, Pass::Base) {
                 let mut computed = computed;
                 computed.shrink_to_fit();
-                tables.push((
-                    vrf.to_string(),
-                    BaseVrf {
-                        computed,
-                        collected: t.clone(),
-                        rows: r.clone(),
-                        routes: routes.clone(),
-                    },
-                ));
+                let base = BaseVrf {
+                    computed,
+                    collected: t.clone(),
+                    rows: r.clone(),
+                    routes: routes.clone(),
+                };
+                steady.add(t, &base);
+                tables.push((vrf.to_string(), base));
             }
             rows.extend(r);
         }

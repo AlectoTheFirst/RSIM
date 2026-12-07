@@ -17,10 +17,22 @@ pub fn assemble_scenario(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<Estate, String> {
+    held_scenario(inputs, sessions, hashes, layers).map(|(e, _)| e)
+}
+
+/// [`assemble_scenario`] with the reuse of the build on a held base, or
+/// `None` when the twin of the snapshot does not build.
+#[allow(dead_code)]
+pub fn held_scenario(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+) -> Result<(Estate, Option<Reused>), String> {
     let full = estate::assemble_scenario(inputs.clone(), sessions, hashes, layers);
     let snapshot = estate::assemble_with(inputs.clone(), sessions);
     let Ok(twin) = snapshot.builder.build() else {
-        return full;
+        return full.map(|e| (e, None));
     };
     let base = estate::assemble_base(inputs.clone(), sessions, &twin);
     let on = estate::assemble_scenario_on(&base, &twin, inputs.clone(), sessions, hashes, layers);
@@ -33,8 +45,9 @@ pub fn assemble_scenario(
             assert_eq!(a.reused, Reused::default(), "the reuse of the full build");
             assert_eq!(b.reused.parsed, held_parse(&inputs, layers, &a));
             assert!(b.reused.summaries.is_subset(&b.reused.parsed));
+            assert!(b.reused.lowered.is_subset(&b.reused.parsed));
             same(&a, &b, &twin);
-            Ok(a)
+            Ok((a, Some(b.reused)))
         }
         (a, b) => panic!(
             "the full build gives {:?} and the build on a held base gives {:?}",

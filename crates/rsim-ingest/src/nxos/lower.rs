@@ -2091,6 +2091,7 @@ impl L<'_> {
                 &ospf,
                 &mut self.out.guard,
                 &mut self.out.base,
+                &mut self.out.steady,
             );
         } else {
             let mut rows = Vec::new();
@@ -2105,7 +2106,13 @@ impl L<'_> {
                 &ospf,
                 &mut rows,
                 &mut tables,
+                &mut crate::scenario::Steady::default(),
             );
+            // A scenario pass takes the table of `scenario::fallback` for a
+            // VRF with no tables in the base.
+            if matches!(pass, crate::scenario::Pass::Base) {
+                self.out.steady.never();
+            }
         }
     }
 }

@@ -94,6 +94,12 @@ pub struct Lowered {
     /// prefix routes of the device. `None` with no tunnel end that the
     /// lowering makes exact.
     pub evpn_next_hop: Option<std::net::IpAddr>,
+    /// Whether the tables of the lowering in a base pass stay the tables of
+    /// a scenario pass.
+    pub steady: crate::scenario::Steady,
+    /// The gateways of the default routes that the edge marks look up in
+    /// the addresses of the twin.
+    pub exit_gateways: BTreeSet<IpAddr>,
 }
 
 struct L<'a> {
@@ -650,7 +656,7 @@ pub fn lower_in(
     let main = l.id("route");
     let local_routes = local_routes(&main_addrs);
     let main_fib = l.main_fib(col, &main_addrs, &local_routes);
-    let exits = exit_marks(&active, &main_fib, twin, &addrs);
+    let exits = exit_marks(&active, &main_fib, twin, &addrs, &mut l.out.exit_gateways);
     let wireguard: Vec<WireguardEncap> = active
         .iter()
         .filter(|i| i.kind == Kind::Wireguard)
@@ -1010,11 +1016,13 @@ fn out_name(i: &Interface) -> String {
 /// addresses of a device of the twin (`twin`) or of the router itself. A
 /// next hop with no gateway, a link-local gateway and a WireGuard interface
 /// give no mark. The packets of an edge with no link leave the twin.
+/// `looked` gets each gateway that the marks look up in `twin`.
 fn exit_marks<'a>(
     active: &[&'a Interface],
     main: &Fib,
     twin: &BTreeSet<IpAddr>,
     own: &Addrs,
+    looked: &mut BTreeSet<IpAddr>,
 ) -> BTreeMap<&'a str, ExitMark> {
     let mine: BTreeSet<IpAddr> = own.values().flatten().map(|(a, _, _)| *a).collect();
     let mut gateways: BTreeMap<&'a str, BTreeSet<IpAddr>> = BTreeMap::new();
@@ -1031,6 +1039,9 @@ fn exit_marks<'a>(
                 IpAddr::V4(v) => v.is_link_local(),
                 IpAddr::V6(v) => v.is_unicast_link_local(),
             };
+            if !link_local {
+                looked.insert(g);
+            }
             if link_local || twin.contains(&g) || mine.contains(&g) {
                 continue;
             }
@@ -1424,6 +1435,7 @@ impl L<'_> {
             &ospf,
             &mut self.out.guard,
             &mut self.out.base,
+            &mut self.out.steady,
         );
     }
 
