@@ -934,6 +934,84 @@ fn a_vlan_of_a_sub_interface_that_is_not_lowered_gives_unknown() {
     }
 }
 
+/// pe2 with the address 203.0.113.130/26 on the untagged `Bundle-Ether20`,
+/// and an ARP row of 203.0.113.140 on it.
+fn pe2_with_untagged_bundle() -> Input {
+    let config = PE2_CONFIG.replacen(
+        "interface Bundle-Ether20\n!\n",
+        "interface Bundle-Ether20\n vrf RED\n ipv4 address 203.0.113.130 255.255.255.192\n!\n",
+        1,
+    );
+    let interfaces = PE2_INTERFACES.replacen(
+        "Internet address is Unknown",
+        "Internet address is 203.0.113.130/26",
+        1,
+    );
+    let rib = format!(
+        "{PE2_RIB}C    203.0.113.128/26 is directly connected, 3d04h, Bundle-Ether20\n\
+         L    203.0.113.130/32 is directly connected, 3d04h, Bundle-Ether20\n"
+    );
+    let arp = format!(
+        "{PE2_ARP}203.0.113.130   -          0000.5e00.5370  Interface  ARPA  BE20\n\
+         203.0.113.140   00:00:41   0000.5e00.5391  Dynamic    ARPA  BE20\n"
+    );
+    let sections = [
+        ("interfaces", interfaces.as_str()),
+        ("rib", rib.as_str()),
+        ("arp", arp.as_str()),
+        ("lldp", PE2_LLDP),
+        ("hsrp", PE2_HSRP),
+    ]
+    .into_iter()
+    .map(|(n, t)| (n.to_string(), (t.as_bytes().to_vec(), format!("pe2/{n}"))))
+    .collect();
+    Input::Iosxr {
+        name: "pe2".into(),
+        config: config.into_bytes(),
+        file: "pe2/config".into(),
+        collected: Collected::default(),
+        sections,
+    }
+}
+
+#[test]
+fn an_untagged_frame_of_an_l2transport_sub_interface_with_no_tag_is_unknown() {
+    let query_140 = |t: &Twin| {
+        only(&query(
+            t,
+            "pe2",
+            "GigabitEthernet0/0/0/5",
+            "198.51.100.250",
+            "203.0.113.140",
+            false,
+        ))
+    };
+    let l2 = "interface Bundle-Ether20.400 l2transport\n encapsulation untagged\n!\n";
+    let t = twin_of(assemble(vec![
+        core1(),
+        pe1_with(l2),
+        pe2_with_untagged_bundle(),
+    ]));
+    let (verdict, steps) = query_140(&t);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20 ")
+                && s.contains("Bundle-Ether20.400 l2transport not lowered")),
+        "{steps:#?}"
+    );
+    // With no such sub-interface, the untagged frame is dropped.
+    let t = twin_of(assemble(vec![
+        core1(),
+        pe1(sections()),
+        pe2_with_untagged_bundle(),
+    ]));
+    let (verdict, steps) = query_140(&t);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "pe1/handoff/Bundle-Ether20"), "{steps:#?}");
+}
+
 #[test]
 fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
     let encap = "encapsulation dot1q 300 second-dot1q 5";
