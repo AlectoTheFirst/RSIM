@@ -1,5 +1,5 @@
-//! A fixed hasher for the unique table and the operation caches. The
-//! tables are only used for lookups, never iterated for a result.
+//! A fixed hasher for the lookup maps of the operations and of the shadow
+//! check. The maps are only used for lookups, never iterated for a result.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};

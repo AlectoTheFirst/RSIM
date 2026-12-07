@@ -417,3 +417,19 @@ fn a_swap_of_2_far_blocks_makes_few_nodes() {
     assert!(made <= 4 * 4 * BITS as usize, "the swap made {made} nodes");
     dd.validate().unwrap();
 }
+
+#[test]
+fn an_arena_with_start_room_gives_the_same_edges_as_an_arena_with_none() {
+    let frozen = Dd::new(N).freeze().unwrap();
+    let mut plain = Dd::scratch(Arc::clone(&frozen), None);
+    let mut roomy = Dd::scratch(frozen, None);
+    roomy.reserve_tables(4096, 4096);
+    assert_eq!(sample(&mut plain), sample(&mut roomy));
+    assert_eq!(plain.local_nodes(), roomy.local_nodes());
+    assert_eq!(plain.unique_entries(), roomy.unique_entries());
+    roomy.reserve_tables(plain.local_nodes() * 8, 0);
+    let g = roomy.var(N - 1).unwrap();
+    let h = plain.var(N - 1).unwrap();
+    assert_eq!(g, h);
+    roomy.validate().unwrap();
+}
