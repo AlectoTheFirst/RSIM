@@ -1231,7 +1231,11 @@ impl<'n, 'a> Group<'n, 'a> {
                 && k.family != Family::EvpnIpPrefix
             {
                 for (ri, r) in p.redistributions.iter().enumerate() {
-                    let offer = g.resolve(i, redistribute_offer(p, r, &k, route));
+                    let offer = g.resolve(
+                        i,
+                        k.family == Family::EvpnIpPrefix,
+                        redistribute_offer(p, r, &k, route),
+                    );
                     if !matches!(offer, Offer::None) {
                         g.redistributed[v].push((ri, offer));
                     }
