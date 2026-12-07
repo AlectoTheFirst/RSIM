@@ -83,10 +83,12 @@ pub struct ExecOptions {
     /// The maximum number of runs of one query. When a query has this
     /// number of runs, a part over the node budget does not split again.
     pub max_runs: usize,
-    /// The maximum number of branches of one query, over the forward walks
-    /// and the reply walks. A branch to a next function past this limit,
-    /// and a part of the input that starts after it, end as `Unknown` with
-    /// the reason `StepBudget`.
+    /// The maximum number of branches that the walks of one query follow,
+    /// over the forward walks and the reply walks. A branch into a shared
+    /// subtree of the walk counts once, and the paths through the subtree
+    /// do not count. A branch to a next function past this limit, and a
+    /// part of the input that starts after it, end as `Unknown` with the
+    /// reason `StepBudget`.
     pub max_branches: usize,
 }
 
@@ -154,6 +156,36 @@ struct LoopKey {
     function: FunctionId,
     ctx: Context,
     state: FlowState,
+}
+
+/// The most loop keys of a subtree that the walk shares.
+const MAX_SUBTREE_KEYS: usize = 256;
+
+/// The loop keys of the function applications of a subtree of the walk.
+/// `None` when the subtree has more than [`MAX_SUBTREE_KEYS`] keys.
+#[derive(Clone, Debug)]
+struct SubtreeKeys(Option<BTreeSet<LoopKey>>);
+
+impl SubtreeKeys {
+    fn new(key: LoopKey) -> Self {
+        SubtreeKeys(Some(BTreeSet::from([key])))
+    }
+
+    fn add(&mut self, keys: impl IntoIterator<Item = LoopKey>) {
+        if let Some(set) = &mut self.0 {
+            set.extend(keys);
+            if set.len() > MAX_SUBTREE_KEYS {
+                self.0 = None;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: SubtreeKeys) {
+        match other.0 {
+            Some(keys) => self.add(keys),
+            None => self.0 = None,
+        }
+    }
 }
 
 /// The runs and the branches of one query so far.
@@ -646,15 +678,15 @@ impl<'t> Executor<'t> {
             emitted: 0,
             clean: true,
             max_depth: 0,
-            paths: 0,
-            subtree_keys: std::collections::BTreeSet::from([key]),
+            subtree_keys: SubtreeKeys::new(key),
         })
     }
 
     /// Follows every branch from the start function, depth first, in the
-    /// order of the branches, and adds each path to `branches`. Clean
-    /// subtrees that reconverge at an identical `(function, packets, ctx,
-    /// state)` are reused as DAG nodes. The walk uses an explicit stack.
+    /// order of the branches, and adds each followed branch to `branches`.
+    /// Clean subtrees that reconverge at an identical `(function, packets,
+    /// ctx, state)` are reused as DAG nodes. The walk uses an explicit
+    /// stack.
     #[allow(
         clippy::mutable_key_type,
         reason = "the order of a packet set uses its edge and its arena address, which do not change"
@@ -676,8 +708,7 @@ impl<'t> Executor<'t> {
         struct MemoEntry {
             node: usize,
             max_depth: usize,
-            paths: usize,
-            keys: std::collections::BTreeSet<LoopKey>,
+            keys: BTreeSet<LoopKey>,
         }
         let mut nodes = Vec::new();
         let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
@@ -706,11 +737,11 @@ impl<'t> Executor<'t> {
                 // A later branch can reach the subtree when the walk has
                 // branched or when a frame on the stack has a branch to
                 // follow.
-                let shared = done.clean
-                    && done.subtree_keys.len() <= 256
+                let keys = done.subtree_keys.0.as_ref().filter(|_| done.clean);
+                if let Some(keys) = keys
                     && (*branches > start_branches + 1
-                        || stack.iter().any(|f| !f.pending.as_slice().is_empty()));
-                if shared {
+                        || stack.iter().any(|f| !f.pending.as_slice().is_empty()))
+                {
                     memo.insert(
                         MemoKey {
                             function: done.key.function.clone(),
@@ -721,22 +752,15 @@ impl<'t> Executor<'t> {
                         MemoEntry {
                             node: done.node,
                             max_depth: done.max_depth,
-                            paths: done.paths.max(1),
-                            keys: done.subtree_keys.clone(),
+                            keys: keys.clone(),
                         },
                     );
                 }
                 if let Some(parent) = stack.last_mut() {
                     parent.clean &= done.clean;
                     parent.max_depth = parent.max_depth.max(done.max_depth + 1);
-                    parent.paths += done.paths.max(1);
-                    if parent.clean && parent.subtree_keys.len() <= 256 {
-                        for k in done.subtree_keys {
-                            parent.subtree_keys.insert(k);
-                            if parent.subtree_keys.len() > 256 {
-                                break;
-                            }
-                        }
+                    if parent.clean {
+                        parent.subtree_keys.merge(done.subtree_keys);
                     }
                 }
                 continue;
@@ -790,7 +814,6 @@ impl<'t> Executor<'t> {
                     let mut split_emitted = 0usize;
                     if !looped.is_empty() {
                         top.clean = false;
-                        top.paths += 1;
                         let mut loop_step = step.clone();
                         loop_step.output = looped;
                         let edge = terminal(
@@ -803,7 +826,6 @@ impl<'t> Executor<'t> {
                     }
                     if !mixed.is_empty() {
                         top.clean = false;
-                        top.paths += 1;
                         let mut mixed_step = step.clone();
                         mixed_step.output = mixed;
                         let edge = terminal(
@@ -830,7 +852,6 @@ impl<'t> Executor<'t> {
                     fresh_step.output = fresh.clone();
                     let edge = if depth >= self.opts.max_steps {
                         top.clean = false;
-                        top.paths += 1;
                         terminal(
                             fresh_step,
                             Verdict::Unknown(Reason::new(
@@ -841,7 +862,6 @@ impl<'t> Executor<'t> {
                         )
                     } else if *branches > self.opts.max_branches {
                         top.clean = false;
-                        top.paths += 1;
                         terminal(fresh_step, Verdict::Unknown(self.branch_limit()), b)
                     } else {
                         let mkey = MemoKey {
@@ -852,14 +872,11 @@ impl<'t> Executor<'t> {
                         };
                         if let Some(m) = memo.get(&mkey)
                             && depth + m.max_depth < self.opts.max_steps
-                            && *branches + m.paths.saturating_sub(1) <= self.opts.max_branches
                             && !m.keys.iter().any(|k| visited.contains_key(k))
                         {
-                            *branches += m.paths.saturating_sub(1);
                             top.max_depth = top.max_depth.max(m.max_depth + 1);
-                            top.paths += m.paths;
                             if top.clean {
-                                top.subtree_keys.extend(m.keys.iter().cloned());
+                                top.subtree_keys.add(m.keys.iter().cloned());
                             }
                             ExecEdge {
                                 step: fresh_step,
@@ -882,22 +899,18 @@ impl<'t> Executor<'t> {
                     nodes[parent].edges.push(edge);
                 }
                 Outcome::Deliver(d) => {
-                    top.paths += 1;
                     let v = Verdict::Deliver(d.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Exit(x) => {
-                    top.paths += 1;
                     let v = Verdict::Exit(x.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Drop => {
-                    top.paths += 1;
                     let v = Verdict::Drop(b.reason.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
                 Outcome::Unknown => {
-                    top.paths += 1;
                     let v = Verdict::Unknown(b.reason.clone());
                     nodes[parent].edges.push(terminal(step, v, b));
                 }
@@ -917,8 +930,7 @@ struct Frame {
     emitted: usize,
     clean: bool,
     max_depth: usize,
-    paths: usize,
-    subtree_keys: std::collections::BTreeSet<LoopKey>,
+    subtree_keys: SubtreeKeys,
 }
 
 /// A run that ended before a function.
@@ -1371,6 +1383,28 @@ mod tests {
         };
         let parts = vec![part(&a), part(&b)];
         (a.union(&b), parts)
+    }
+
+    #[test]
+    fn the_loop_keys_of_a_subtree_stop_at_the_cap() {
+        let key = |i: usize| LoopKey {
+            function: FunctionId::new(format!("f{i}").as_str()),
+            ctx: Context::default(),
+            state: FlowState::new(),
+        };
+        let mut keys = SubtreeKeys::new(key(0));
+        keys.add((1..MAX_SUBTREE_KEYS).map(key));
+        assert_eq!(keys.0.as_ref().map(BTreeSet::len), Some(MAX_SUBTREE_KEYS));
+        keys.add([key(0)]);
+        assert_eq!(keys.0.as_ref().map(BTreeSet::len), Some(MAX_SUBTREE_KEYS));
+        keys.add([key(MAX_SUBTREE_KEYS)]);
+        assert!(keys.0.is_none());
+        keys.add([key(0)]);
+        assert!(keys.0.is_none());
+
+        let mut parent = SubtreeKeys::new(key(0));
+        parent.merge(SubtreeKeys(None));
+        assert!(parent.0.is_none());
     }
 
     #[test]
