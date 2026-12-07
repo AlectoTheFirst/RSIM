@@ -703,8 +703,14 @@ impl<'t> Executor<'t> {
                         visited.remove(&done.key);
                     }
                 }
-                let branched = *branches > start_branches + 1;
-                if branched && done.clean && done.subtree_keys.len() <= 256 {
+                // A later branch can reach the subtree when the walk has
+                // branched or when a frame on the stack has a branch to
+                // follow.
+                let shared = done.clean
+                    && done.subtree_keys.len() <= 256
+                    && (*branches > start_branches + 1
+                        || stack.iter().any(|f| !f.pending.as_slice().is_empty()));
+                if shared {
                     memo.insert(
                         MemoKey {
                             function: done.key.function.clone(),
