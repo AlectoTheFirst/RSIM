@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Dependency, FieldValue, FlowState, FunctionId,
-    FunctionKind, InterfaceId, NetFunction, ObjectId, PacketSet, ReasonCode, Rewrite,
+    FunctionKind, HeaderField, InterfaceId, NetFunction, ObjectId, PacketSet, ReasonCode, Rewrite,
     RulePredicate, SessionMatch, Tri,
 };
 
@@ -126,14 +126,25 @@ fn nat_apply(
                         ctx.clone(),
                         state,
                     ),
-                    NatAction::Translate { addr, port } => meta.forward(
-                        set.rewrite(&rewrite_for(side, addr, port)),
-                        next,
-                        ReasonCode::Translated,
-                        format!("translated to {addr}, {by}"),
-                        ctx.clone(),
-                        state,
-                    ),
+                    NatAction::Translate { addr, port } => {
+                        let rebound = match (port, side) {
+                            (PortTranslation::Allocate, Side::Source) => {
+                                Some(state.with_unknown_rebound(&set, HeaderField::SrcPort))
+                            }
+                            (PortTranslation::Allocate, Side::Destination) => {
+                                Some(state.with_unknown_rebound(&set, HeaderField::DstPort))
+                            }
+                            (PortTranslation::Preserve | PortTranslation::To(_), _) => None,
+                        };
+                        meta.forward(
+                            set.rewrite(&rewrite_for(side, addr, port)),
+                            next,
+                            ReasonCode::Translated,
+                            format!("translated to {addr}, {by}"),
+                            ctx.clone(),
+                            rebound.as_ref().unwrap_or(state),
+                        )
+                    }
                 }
                 .with_spans(spans)
             }

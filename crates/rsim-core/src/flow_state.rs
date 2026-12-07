@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::header::HeaderField;
 use crate::id::{DeviceId, FunctionId, VrfId};
 use crate::packet_set::PacketSet;
 use crate::set::SetArena;
+use crate::sweep::HoldsSets;
 
 /// One firewall session with its NAT binding.
 ///
@@ -27,6 +29,10 @@ pub struct Session {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowState {
     sessions: BTreeMap<DeviceId, Vec<Session>>,
+    /// For a session, by device and index: the original requests, without
+    /// the reply-varied fields, whose unknown flow field a translation after
+    /// the commit of the session set to a new unknown value.
+    rebound: BTreeMap<(DeviceId, u32), PacketSet>,
 }
 
 impl FlowState {
@@ -39,10 +45,49 @@ impl FlowState {
         self.sessions.get(device).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// Each session, by device and in creation order.
-    pub(crate) fn all_sessions(&self) -> impl Iterator<Item = &Session> {
-        let FlowState { sessions } = self;
-        sessions.values().flatten()
+    /// Calls `f` with each packet set of the flow state.
+    pub(crate) fn each_held_set(&self, f: &mut dyn FnMut(&PacketSet)) {
+        let FlowState { sessions, rebound } = self;
+        for s in sessions.values().flatten() {
+            s.each_set(f);
+        }
+        for s in rebound.values() {
+            f(s);
+        }
+    }
+
+    /// The original requests of the session `index` of `device` whose
+    /// unknown flow field a later translation set to a new unknown value.
+    pub fn rebound(&self, device: &DeviceId, index: u32) -> Option<&PacketSet> {
+        self.rebound.get(&(device.clone(), index))
+    }
+
+    /// The flow state after a translation that sets `field` of `packets` to
+    /// a new unknown value. Each session that exists holds the original
+    /// requests of the packets whose `field` is unknown already, because an
+    /// unknown value of the session can differ from the new unknown value.
+    /// `field` is a flow field: an address or a port.
+    pub fn with_unknown_rebound(&self, packets: &PacketSet, field: HeaderField) -> FlowState {
+        if self.sessions.is_empty() {
+            return self.clone();
+        }
+        let key = packets.unknown_flow_key(field);
+        if key.is_empty() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        for (device, list) in &self.sessions {
+            for i in 0..list.len() {
+                let index = u32::try_from(i).expect("too many sessions");
+                let slot = (device.clone(), index);
+                let joined = match next.rebound.get(&slot) {
+                    Some(old) => old.union(&key),
+                    None => key.clone(),
+                };
+                next.rebound.insert(slot, joined);
+            }
+        }
+        next
     }
 
     pub fn session(&self, device: &DeviceId, index: u32) -> Option<&Session> {
@@ -84,7 +129,12 @@ impl FlowState {
                 (dev.clone(), copied)
             })
             .collect();
-        FlowState { sessions }
+        let rebound = self
+            .rebound
+            .iter()
+            .map(|(k, s)| (k.clone(), s.copy_to(arena)))
+            .collect();
+        FlowState { sessions, rebound }
     }
 
     pub fn session_count(&self) -> usize {

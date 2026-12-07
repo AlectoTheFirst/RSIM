@@ -64,9 +64,7 @@ impl HoldsSets for Session {
 
 impl HoldsSets for FlowState {
     fn each_set(&self, f: &mut dyn FnMut(&PacketSet)) {
-        for s in self.all_sessions() {
-            s.each_set(f);
-        }
+        self.each_held_set(f);
     }
 }
 

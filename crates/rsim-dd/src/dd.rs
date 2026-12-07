@@ -389,8 +389,14 @@ impl Dd {
         }
     }
 
-    /// A root arena with `levels` variable levels.
+    /// A root arena with `levels` variable levels. `levels` is below
+    /// `FREE_LEVEL - 4`.
     pub fn new(levels: u32) -> Dd {
+        assert!(
+            levels < FREE_LEVEL - 4,
+            "the levels of an arena are below {}",
+            FREE_LEVEL - 4
+        );
         Dd::with(levels, None, None, false)
     }
 

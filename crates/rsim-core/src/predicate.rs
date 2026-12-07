@@ -830,12 +830,17 @@ impl RulePredicate {
         }
     }
 
-    /// Classifies one header: definite match (in `M-`), definite no match
-    /// (not in `M+`), or uncertain.
+    /// Classifies one header: definite match (in `M-` and in `M+`),
+    /// definite no match (not in `M-` and not in `M+`), or uncertain. A
+    /// header in only 1 of `M-` and `M+` is uncertain.
     pub fn classify(&self, h: &Header) -> MatchClass {
-        if self.definite().eval(h) == Tri::True {
+        let definite = self.definite().eval(h);
+        let upper = self.upper().eval(h);
+        if definite == Tri::True && upper == Tri::True {
             MatchClass::Match
-        } else if self.upper().eval(h) == Tri::False {
+        } else if definite == Tri::True {
+            MatchClass::Uncertain
+        } else if upper == Tri::False {
             MatchClass::NoMatch
         } else {
             MatchClass::Uncertain
