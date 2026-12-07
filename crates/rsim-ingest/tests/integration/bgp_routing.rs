@@ -539,14 +539,14 @@ fn a_mutual_redistribution_of_bgp_and_ospf_that_withdraws_its_own_source_is_a_cy
         .iter()
         .find(|n| n.starts_with("routing rounds: a cycle of"))
         .unwrap_or_else(|| panic!("{notes:?}"));
-    let b = e.bgp_routing.as_ref().unwrap();
     let p: rsim_core::Prefix = "203.0.113.64/26".parse().unwrap();
-    let c = b.vrfs["x1"]["default"]
-        .candidates
+    let computed = e.guard["x1"]
         .iter()
-        .find(|c| c.prefix == p)
-        .unwrap_or_else(|| panic!("{:?}", b.vrfs["x1"]["default"].candidates));
-    assert_eq!(c.route.unknown_reason(), Some(why.as_str()));
+        .find(|r| r.vrf == "default" && r.prefix == p)
+        .and_then(|r| r.computed.clone())
+        .unwrap_or_else(|| panic!("{:#?}", e.guard["x1"]));
+    assert_eq!(computed.unknown.as_deref(), Some(why.as_str()));
+    assert!(computed.next_hops.is_empty(), "{computed:?}");
 }
 
 #[test]
