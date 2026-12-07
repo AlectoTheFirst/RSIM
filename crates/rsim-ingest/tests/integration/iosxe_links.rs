@@ -2098,7 +2098,8 @@ fn show_vlan_brief_gives_the_vlans_of_a_switch_with_no_vtp_mode_line() {
         "198.51.100.50",
         "192.0.2.1",
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "acc1/local/gate"), "{steps:#?}");
     // A VLAN that is not active makes each port that carries it unknown.
     let suspended = ACC1_VLANS.replace(
         "20   VOICE                            active",

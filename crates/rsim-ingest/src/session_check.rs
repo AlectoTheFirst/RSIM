@@ -24,7 +24,10 @@
 //!
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
-//! in each other case. A packet to 224.0.0.5 arrives when it gets to the
+//! in each other case. A packet that ends at the function
+//! [`crate::nxos::lower::LOCAL_GATE`] of the device of the other end arrives
+//! at that device, and a layer that changes a stanza of
+//! [`FilterRules::own_packets`] leaves the session not decided. A packet to 224.0.0.5 arrives when it gets to the
 //! route lookup of the device. A class with no step, for example at an
 //! interface with no ingress function, is not known.
 
@@ -257,6 +260,7 @@ impl Check<'_> {
                 kinds.insert(Kind::Other);
                 continue;
             };
+            let gate = format!("{to}/{}", crate::nxos::lower::LOCAL_GATE);
             for b in a.branches() {
                 let on = |s: &&rsim_core::TraceStep| s.device.as_ref().map(ToString::to_string);
                 seen.devices.extend(b.steps.iter().filter_map(on));
@@ -265,8 +269,10 @@ impl Check<'_> {
                     .steps
                     .iter()
                     .any(|s| s.kind == FunctionKind::RouteLookup && on(s).as_deref() == Some(to));
+                let gated = last.is_some_and(|s| s.function.as_str() == gate);
                 kinds.insert(match b.verdict {
                     _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
+                    _ if arrival == Arrival::Device && gated => Kind::Deliver,
                     Verdict::Deliver(Destination::Device(d))
                         if arrival == Arrival::Device && d.to_string() == to =>
                     {

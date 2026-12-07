@@ -59,6 +59,10 @@ pub(crate) struct L<'a> {
     pub(crate) out: Lowered,
 }
 
+/// The name of the function between the local input and the delivery of a
+/// device with a gate of the scope `LocalInput`.
+pub(crate) const LOCAL_GATE: &str = "local/gate";
+
 impl<'a> L<'a> {
     pub(crate) fn new(
         dev: &'a str,
@@ -121,7 +125,7 @@ impl<'a> L<'a> {
         let next = if local.is_empty() {
             "deliver"
         } else {
-            "local/gate"
+            LOCAL_GATE
         };
         let meta = self.meta("local", vec![self.first_line()]);
         self.add(LocalInput {
@@ -138,10 +142,10 @@ impl<'a> L<'a> {
                 .join(", ");
             let mut rule = FRule::unhandled(why, self.span(first.lines));
             rule.spans = spans.clone();
-            let meta = self.meta("local/gate", spans);
+            let meta = self.meta(LOCAL_GATE, spans);
             self.add(AclMatch {
                 meta,
-                acl: ObjectId::new(format!("{}:local/gate", self.dev)),
+                acl: ObjectId::new(format!("{}:{LOCAL_GATE}", self.dev)),
                 rules: vec![rule],
                 default: RuleAction::Permit,
                 next: self.id("deliver"),

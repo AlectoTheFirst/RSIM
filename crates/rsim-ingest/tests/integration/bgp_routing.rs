@@ -1326,6 +1326,18 @@ fn a_filter_with_an_unknown_result_on_a_session_is_a_gap_of_its_2_ends() {
 }
 
 #[test]
+fn an_lpts_line_of_a_layer_leaves_the_sessions_of_the_router_not_decided() {
+    let s = merged_x1("lpts pifib hardware police\n flow bgp known rate 1000\n");
+    let gaps = gaps(&s);
+    for g in [
+        "n1: bgp gap: neighbor 198.51.100.2: session filters not decided: the filters of the packets of the device itself changed on n1",
+        "x1: bgp gap: neighbor 198.51.100.1: session filters not decided: the filters of the packets of the device itself changed on x1",
+    ] {
+        assert!(gaps.iter().any(|x| x == g), "{gaps:#?}");
+    }
+}
+
+#[test]
 fn a_scenario_calculation_takes_the_collected_selection_only_with_the_input_of_the_base() {
     let selection = |e: &Estate| {
         let b = e.bgp_routing.as_ref().expect("a BGP calculation");

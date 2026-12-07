@@ -281,7 +281,7 @@ pub const IMPACT: &ImpactTable = &[
 pub const FILTERS: FilterRules = FilterRules {
     stateless: true,
     before_route: true,
-    own_packets: &[],
+    own_packets: &["lpts .."],
     own_packets_with: &[],
     open_mode: "session-open-mode",
 };

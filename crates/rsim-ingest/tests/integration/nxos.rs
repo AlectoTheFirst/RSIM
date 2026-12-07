@@ -989,7 +989,8 @@ fn a_vrrp_master_owns_its_virtual_address_and_mac() {
         PROTO_TCP,
         22,
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "leaf1/local/gate"), "{steps:#?}");
     assert!(has(&steps, "00:00:5e:00:01:32"), "{steps:#?}");
 }
 
@@ -2566,7 +2567,8 @@ fn a_routed_sub_interface_sends_and_takes_the_frames_of_its_vlan() {
         )
         .expect("the query runs");
     let (verdict, steps) = only(&a);
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "leaf1/local/gate"), "{steps:#?}");
     assert!(
         has(
             &steps,
