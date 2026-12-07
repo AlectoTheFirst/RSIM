@@ -80,11 +80,13 @@ pub struct ExecEdge {
 }
 
 /// The end of a branch, with the context and the flow state at the end.
+/// The end of a step that keeps the context or the flow state of its input
+/// shares the `Arc` of the input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct End {
     pub verdict: Verdict,
-    pub ctx: Context,
-    pub state: FlowState,
+    pub ctx: Arc<Context>,
+    pub state: Arc<FlowState>,
 }
 
 /// How the ingress of a run was found.

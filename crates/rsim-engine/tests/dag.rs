@@ -187,3 +187,34 @@ fn the_branch_count_of_a_run_saturates() {
     assert_eq!(a.single_summary(), Some(&delivered()));
     assert_eq!(a.runs[0].branch_count(), usize::MAX);
 }
+
+#[test]
+fn the_ends_of_steps_that_keep_the_context_share_its_arc() {
+    let profile = generic_router();
+    let mut b = TwinBuilder::new();
+    b.add(Fan {
+        meta: Meta::new("s0", "r1", &profile),
+        next: vec![FunctionId::new("a0"), FunctionId::new("b0")],
+        ingress: Some(InterfaceId::new("eth0")),
+    });
+    for id in ["a0", "b0"] {
+        b.add(Fan {
+            meta: Meta::new(id, "r1", &profile),
+            next: Vec::new(),
+            ingress: None,
+        });
+    }
+    let twin = b.build().unwrap();
+    let a = run(&twin, ExecOptions::default());
+    let RunBody::Walked(nodes) = &a.runs[0].body else {
+        panic!("the run has no walk")
+    };
+    let ends: Vec<&rsim_engine::End> = nodes
+        .iter()
+        .flat_map(|n| &n.edges)
+        .filter_map(|e| e.end.as_ref())
+        .collect();
+    assert_eq!(ends.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&ends[0].ctx, &ends[1].ctx));
+    assert!(std::sync::Arc::ptr_eq(&ends[0].state, &ends[1].state));
+}
