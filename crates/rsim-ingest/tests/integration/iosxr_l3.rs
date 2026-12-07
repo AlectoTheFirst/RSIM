@@ -349,7 +349,8 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
         "192.0.2.250",
         22,
     ));
-    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
 }
 
 #[test]
@@ -871,7 +872,22 @@ fn an_unhandled_line_of_a_vrf_makes_only_the_packets_of_its_vrf_unknown() {
         blue(&t)
     );
     // The default VRF keeps its answers.
-    let default = |t: &Twin| show(&run(t, "Bundle-Ether10", "198.51.100.2", "203.0.113.1", 80));
+    // The span line of the step `pe1/local/gate` follows the inserted line.
+    let default = |t: &Twin| {
+        show(&run(t, "Bundle-Ether10", "198.51.100.2", "203.0.113.1", 80))
+            .into_iter()
+            .map(|(v, steps)| {
+                let steps: Vec<String> = steps
+                    .into_iter()
+                    .map(|s| match s.rsplit_once(", line ") {
+                        Some((head, _)) if s.starts_with("pe1/local/gate") => head.to_string(),
+                        _ => s,
+                    })
+                    .collect();
+                (v, steps)
+            })
+            .collect::<Vec<_>>()
+    };
     assert_eq!(default(&t), default(&twin()));
 }
 
