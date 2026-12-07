@@ -103,8 +103,9 @@ pub struct RouterMacs {
     /// known. A packet of a VRF with no entry or with an error gives
     /// `Unknown`.
     pub local: BTreeMap<VrfId, Result<Mac, String>>,
-    /// The router MAC of each peer tunnel end.
-    pub peers: BTreeMap<IpAddr, Mac>,
+    /// The router MAC of each peer tunnel end, or why the peer takes no
+    /// packet.
+    pub peers: BTreeMap<IpAddr, Result<Mac, String>>,
     /// The router MAC of a peer tunnel end in each VRF from the twin, or why
     /// it is not known. A packet to a peer of `twin` takes its MAC from
     /// there, and its branch has the assumption that the peer advertises
@@ -284,7 +285,16 @@ impl NetFunction for VxlanEncap {
                             )];
                         }
                     },
-                    (None, Some(m)) => *m,
+                    (None, Some(Ok(m))) => *m,
+                    (None, Some(Err(why))) => {
+                        return vec![self.meta.unknown(
+                            input.clone(),
+                            ReasonCode::NotCollected,
+                            why.clone(),
+                            ctx,
+                            state,
+                        )];
+                    }
                     (None, None) => {
                         return vec![self.meta.unknown(
                             input.clone(),
@@ -1152,7 +1162,7 @@ mod tests {
             overhead: Overhead::default(),
             router_macs: Some(RouterMacs {
                 local: BTreeMap::from([(VrfId::new(TENANT), Ok(mac(LOCAL)))]),
-                peers: peers.iter().map(|(a, m)| (ip(a), mac(m))).collect(),
+                peers: peers.iter().map(|(a, m)| (ip(a), Ok(mac(m)))).collect(),
                 twin: BTreeMap::new(),
             }),
         }

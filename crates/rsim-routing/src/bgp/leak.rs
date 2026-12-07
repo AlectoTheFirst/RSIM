@@ -15,7 +15,8 @@
 //!   path with a next hop into a VRF with no tunnel end is unknown. The
 //!   imported path clears the weight and the ORIGINATOR_ID, keeps the
 //!   CLUSTER_LIST and the address of the peer, rewrites `peer.kind` when
-//!   local, and resolves its next hop in the default VRF.
+//!   local, and resolves its next hop in the VRF of the underlay
+//!   (`VrfTargets::evpn_underlay`).
 //! - A VRF imports the unicast selection of another VRF of the device when
 //!   an export route target of that VRF is an import route target of the
 //!   importing VRF. The leaked path has the weight 0 and the export route
@@ -111,7 +112,11 @@ pub fn evpn_import(vrf: &BgpProcess, best: &BgpPath, rd: Option<RouteDistinguish
         },
     };
     p.leaked = Some(Box::new(Leaked {
-        vrf: DEFAULT_VRF.to_string(),
+        vrf: vrf
+            .targets
+            .evpn_underlay
+            .clone()
+            .unwrap_or_else(|| DEFAULT_VRF.to_string()),
         evpn: true,
     }));
     p.spans.extend(vrf.targets.spans.iter().cloned());

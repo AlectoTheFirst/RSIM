@@ -241,6 +241,9 @@ pub struct VrfTargets {
     /// The next hop of the EVPN IP prefix routes of the VRF: the address
     /// of the tunnel end of the device. `None` when it is not known.
     pub evpn_next_hop: Option<IpAddr>,
+    /// The VRF where the next hops of the EVPN IP prefix routes of the
+    /// device resolve, the VRF of the underlay. `None` is the default VRF.
+    pub evpn_underlay: Option<String>,
     pub spans: Vec<SourceSpan>,
 }
 

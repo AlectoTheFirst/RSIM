@@ -772,9 +772,9 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
         .collect()
 }
 
-/// The VRF of the source interface of the NVE interface, with the spans of
-/// the 2 interfaces, or `None` for the default VRF.
-fn underlay(doc: &Document, file: SourceFile<'_>) -> Option<(String, Vec<SourceSpan>)> {
+/// The VRF of the source interface of the NVE interface, or `None` for the
+/// default VRF.
+fn underlay(doc: &Document) -> Option<String> {
     let top = doc.root.children();
     let nve = top.iter().find(|s| {
         matches!(words(s).as_slice(), ["interface", n] if n.to_ascii_lowercase().starts_with("nve"))
@@ -796,7 +796,7 @@ fn underlay(doc: &Document, file: SourceFile<'_>) -> Option<(String, Vec<SourceS
             ["vrf", "member", v] => Some((*v).to_string()),
             _ => None,
         })?;
-    (vrf != DEFAULT_VRF).then(|| (vrf, vec![span(file, lines(nve)), span(file, lines(i))]))
+    (vrf != DEFAULT_VRF).then_some(vrf)
 }
 
 /// Reads the BGP processes of the config with the policies and the gaps.
@@ -901,16 +901,25 @@ pub fn read(
             Err(why) => gaps.push((p.vrf.clone(), why, c.spans.clone())),
         }
     }
+    let underlay = underlay(doc);
+    match &underlay {
+        Some(v) if !contexts.contains_key(v) => {
+            for p in out.processes.iter().filter(|p| p.vrf != DEFAULT_VRF) {
+                gaps.push((
+                    p.vrf.clone(),
+                    format!("underlay VRF {v} of the NVE source interface with no vrf context"),
+                    p.spans.clone(),
+                ));
+            }
+        }
+        Some(_) | None => {
+            for p in &mut out.processes {
+                p.targets.evpn_underlay.clone_from(&underlay);
+            }
+        }
+    }
     for (vrf, text, spans) in gaps {
         out.gap(&vrf, &UNICAST, text, spans);
-    }
-    if let Some((vrf, spans)) = underlay(doc, file) {
-        out.gap(
-            DEFAULT_VRF,
-            &[Family::EvpnIpPrefix],
-            format!("EVPN next hops in the underlay VRF {vrf} not resolved"),
-            spans,
-        );
     }
     out
 }
@@ -978,6 +987,7 @@ impl VrfContext {
             evpn_export: set(&t.evpn_export)?,
             advertise_evpn: false,
             evpn_next_hop: None,
+            evpn_underlay: None,
             spans: self.spans.clone(),
         })
     }

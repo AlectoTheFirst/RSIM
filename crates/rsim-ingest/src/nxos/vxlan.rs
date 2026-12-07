@@ -150,7 +150,11 @@ pub(super) fn plan(
     let underlay = n
         .source
         .as_ref()
-        .and_then(|(src, _)| active.iter().find(|i| i.name.eq_ignore_ascii_case(src)))
+        .and_then(|(src, _)| {
+            cfg.interfaces
+                .iter()
+                .find(|i| i.name.eq_ignore_ascii_case(src))
+        })
         .and_then(|i| i.vrf.clone())
         .unwrap_or_else(|| super::lower::DEFAULT_VRF.to_string());
     let unknown = |why: String| Plan::Unknown {
@@ -920,9 +924,9 @@ impl L<'_> {
         self.add(VxlanDecap {
             meta,
             underlay: VrfId::new(&t.underlay),
-            local_ends: Some(ends.clone()),
+            local_ends: Some(ends),
             vnis: first,
-            plain: plain.clone(),
+            plain,
             port: Some(PortId::new(&t.nve)),
             unmatched,
             router_macs: if second.is_some() {
@@ -938,7 +942,7 @@ impl L<'_> {
                 underlay: VrfId::new(&t.underlay),
                 local_ends: Some(routed_ends),
                 vnis: l3,
-                plain,
+                plain: None,
                 port: None,
                 unmatched: Unmatched::Drop,
                 router_macs: rmacs,
@@ -985,7 +989,19 @@ impl L<'_> {
                     .iter()
                     .map(|(v, x)| (VrfId::new(v), x.rmac.clone()))
                     .collect(),
-                peers: t.peer_rmacs.iter().map(|(a, (m, _))| (*a, *m)).collect(),
+                peers: t
+                    .peer_rmacs
+                    .iter()
+                    .map(|(a, (m, _))| {
+                        let state = match &t.peers {
+                            Err(why) => Err(format!("NVE peer {a}: {why}")),
+                            Ok(up) if up.iter().any(|p| p.0 == *a) => Ok(*m),
+                            Ok(_) if t.down.contains(a) => Err(format!("NVE peer {a} down")),
+                            Ok(_) => Err(format!("NVE peer {a} not in the NVE peers")),
+                        };
+                        (*a, state)
+                    })
+                    .collect(),
                 twin: t
                     .twin_rmacs
                     .iter()
