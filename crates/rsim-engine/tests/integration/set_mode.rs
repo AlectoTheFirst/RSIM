@@ -461,7 +461,8 @@ proptest! {
 }
 
 /// The verdicts, the steps and the members of each set of an answer and of
-/// its replies.
+/// its replies. Each reply is rendered once, and each delivered branch
+/// holds the index of its reply.
 fn render(a: &Answer) -> String {
     let mut out = String::new();
     for p in &a.summary {
@@ -485,13 +486,23 @@ fn render(a: &Answer) -> String {
             );
         }
     }
-    for (i, r) in a.forward_replies() {
-        match r {
+    for b in a.branches() {
+        let end = b.end;
+        if let Some(i) = a
+            .replies
+            .iter()
+            .position(|r| r.run == b.run && Some(r.end) == end)
+        {
+            out += &format!("branch {} reply {i}\n", b.index);
+        }
+    }
+    for (i, r) in a.replies.iter().enumerate() {
+        match &r.result {
             ReplyResult::Ran(x) => {
-                out += &format!("reply {i}\n{}", render(x));
+                out += &format!("reply {i} {} {:?}\n{}", r.run, r.end, render(x));
             }
             ReplyResult::NotRun(d) => {
-                out += &format!("reply {i} not run {d}\n");
+                out += &format!("reply {i} {} {:?} not run {d}\n", r.run, r.end);
             }
         }
     }
