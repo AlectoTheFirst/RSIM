@@ -888,14 +888,16 @@ fn ospf_in_area(area: &str) -> crate::ospf::routes::OspfRoutes {
 #[test]
 fn an_ospf_prefix_that_moves_out_of_a_differing_area_of_the_base_is_unknown() {
     let prefix = p("203.0.113.0/24");
-    let differs: OspfDiffers = BTreeSet::from([(
-        "default".to_string(),
-        Some("0.0.0.1".parse().unwrap()),
-    )]);
+    let differs: OspfDiffers =
+        BTreeSet::from([("default".to_string(), Some("0.0.0.1".parse().unwrap()))]);
     let base_ospf = ospf_in_area("0.0.0.1");
     let scenario_ospf = ospf_in_area("0.0.0.2");
     assert!(base_ospf.in_areas(&differs, "default").contains(&prefix));
-    assert!(!scenario_ospf.in_areas(&differs, "default").contains(&prefix));
+    assert!(
+        !scenario_ospf
+            .in_areas(&differs, "default")
+            .contains(&prefix)
+    );
 
     let routes: BTreeMap<Prefix, CollectedRoute> =
         BTreeMap::from([(prefix, class("ospf", Class::Compared))]);
