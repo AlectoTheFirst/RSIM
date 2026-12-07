@@ -318,7 +318,7 @@ pub struct DeviceInput {
 }
 
 /// The BGP routes of one device and VRF for the RIB guard.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VrfBgp {
     /// The install candidates of the computed BGP routes.
     pub candidates: Vec<Candidate>,

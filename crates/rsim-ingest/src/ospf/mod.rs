@@ -138,6 +138,12 @@ impl DeviceOspf {
         }
     }
 
+    /// True if `self` and `other` hold the same databases and outcomes. The
+    /// clones of a value share its cache and hold its databases.
+    pub(crate) fn same(&self, other: &DeviceOspf) -> bool {
+        self.routes.shared(&other.routes) || self == other
+    }
+
     /// The databases of a version in a VRF.
     pub fn of(&self, version: Version, vrf: &str) -> impl Iterator<Item = &Database> {
         self.databases

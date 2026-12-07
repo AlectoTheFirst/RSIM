@@ -57,6 +57,11 @@ impl std::fmt::Debug for Cache {
 }
 
 impl Cache {
+    /// True if `self` and `other` are clones of one cache.
+    pub(crate) fn shared(&self, other: &Cache) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn get(&self, vrf: &str, platform: Platform) -> Option<OspfRoutes> {
         let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
         held.get(&(vrf.to_string(), platform)).cloned()

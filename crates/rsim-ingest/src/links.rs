@@ -533,7 +533,7 @@ pub struct VpcSummary {
 }
 
 /// The vPC facts of the peer switch of a vPC pair.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VpcPeer {
     /// The vPC ids whose member port channel is down on the peer.
     pub down: BTreeSet<u32>,
@@ -553,7 +553,7 @@ impl Summary {
 }
 
 /// The far end of a link from a port.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Peer {
     /// The ingress or the hand-off function of the far end.
     pub target: FunctionId,
@@ -565,7 +565,7 @@ pub struct Peer {
 
 /// An endpoint on a port of a switch, with the facts of its VLAN from the
 /// switch with the SVI.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub id: String,
     pub port: String,
@@ -629,6 +629,36 @@ pub struct External {
     pub seen_elsewhere: BTreeMap<Mac, Vec<(String, String, SourceSpan)>>,
     /// Synthetic neighbours inferred from `link-add` layers.
     pub added_neighbours: Vec<AddedNeighbour>,
+}
+
+impl External {
+    /// True if `self` and `other` are equal in each field other than
+    /// `ospf`, `pass` and `bgp`.
+    pub(crate) fn same_joins(&self, other: &External) -> bool {
+        let External {
+            peers,
+            endpoints,
+            vpc_peer,
+            tunnel_ends,
+            far_macs,
+            ospf: _,
+            pass: _,
+            bgp: _,
+            declared,
+            seen_addresses,
+            seen_elsewhere,
+            added_neighbours,
+        } = self;
+        *peers == other.peers
+            && *endpoints == other.endpoints
+            && *vpc_peer == other.vpc_peer
+            && *tunnel_ends == other.tunnel_ends
+            && *far_macs == other.far_macs
+            && *declared == other.declared
+            && *seen_addresses == other.seen_addresses
+            && *seen_elsewhere == other.seen_elsewhere
+            && *added_neighbours == other.added_neighbours
+    }
 }
 
 /// One end of a link: a device and a port.
