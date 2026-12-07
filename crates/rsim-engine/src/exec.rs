@@ -148,14 +148,22 @@ fn fault_of(s: &PacketSet) -> Result<(), Stop> {
     }
 }
 
-/// The full state of a branch at the input of a function. A return to the
-/// same full state is a loop.
 /// The state of a function visit, without packets, for loop detection.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LoopKey {
     function: FunctionId,
-    ctx: Context,
-    state: FlowState,
+    ctx: Arc<Context>,
+    state: Arc<FlowState>,
+}
+
+/// The `Arc` of `input` if `value` is equal to it, else a new `Arc` of
+/// `value`.
+fn share<T: PartialEq>(input: &Arc<T>, value: T) -> Arc<T> {
+    if **input == value {
+        Arc::clone(input)
+    } else {
+        Arc::new(value)
+    }
 }
 
 /// The most loop keys of a subtree that the walk shares.
@@ -678,8 +686,8 @@ impl<'t> Executor<'t> {
         &self,
         id: &FunctionId,
         packets: PacketSet,
-        ctx: Context,
-        state: FlowState,
+        ctx: Arc<Context>,
+        state: Arc<FlowState>,
         nodes: &mut Vec<ExecNode>,
         visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>,
     ) -> Result<Frame, Stop> {
@@ -741,8 +749,8 @@ impl<'t> Executor<'t> {
         struct MemoKey {
             function: FunctionId,
             packets: PacketSet,
-            ctx: Context,
-            state: FlowState,
+            ctx: Arc<Context>,
+            state: Arc<FlowState>,
         }
         struct MemoEntry {
             node: usize,
@@ -757,15 +765,15 @@ impl<'t> Executor<'t> {
         let mut stack = vec![self.open(
             start,
             packets,
-            Context::default(),
-            state,
+            Arc::new(Context::default()),
+            Arc::new(state),
             &mut nodes,
             &mut visited,
         )?];
         while !stack.is_empty() {
             let depth = stack.len();
             let top = stack.last_mut().expect("stack is non-empty");
-            let Some(b) = top.pending.next() else {
+            let Some(mut b) = top.pending.next() else {
                 let done = stack.pop().expect("top exists");
                 if let Some(list) = visited.get_mut(&done.key) {
                     list.pop();
@@ -785,8 +793,8 @@ impl<'t> Executor<'t> {
                         MemoKey {
                             function: done.key.function.clone(),
                             packets: done.packets.clone(),
-                            ctx: done.key.ctx.clone(),
-                            state: done.key.state.clone(),
+                            ctx: Arc::clone(&done.key.ctx),
+                            state: Arc::clone(&done.key.state),
                         },
                         MemoEntry {
                             node: done.node,
@@ -811,12 +819,16 @@ impl<'t> Executor<'t> {
             let parent = top.node;
             let step = trace_step(top.f.as_ref(), &top.packets, &b);
             fault_of(&top.packets)?;
+            // A branch that keeps the context or the flow state of its input
+            // shares the `Arc` of the input.
+            let ctx = share(&top.key.ctx, std::mem::take(&mut b.ctx));
+            let state = share(&top.key.state, std::mem::take(&mut b.state));
             match &b.outcome {
                 Outcome::Forward(next) => {
                     let next_key = LoopKey {
                         function: next.clone(),
-                        ctx: b.ctx.clone(),
-                        state: b.state.clone(),
+                        ctx: Arc::clone(&ctx),
+                        state: Arc::clone(&state),
                     };
                     let seen = visited
                         .get(&next_key)
@@ -858,7 +870,8 @@ impl<'t> Executor<'t> {
                         let edge = terminal(
                             loop_step,
                             Verdict::Drop(Reason::new(ReasonCode::Loop, format!("loop at {next}"))),
-                            b.clone(),
+                            Arc::clone(&ctx),
+                            Arc::clone(&state),
                         );
                         nodes[parent].edges.push(edge);
                         split_emitted += 1;
@@ -873,7 +886,8 @@ impl<'t> Executor<'t> {
                                 ReasonCode::Loop,
                                 format!("partial loop at {next}"),
                             )),
-                            b.clone(),
+                            Arc::clone(&ctx),
+                            Arc::clone(&state),
                         );
                         nodes[parent].edges.push(edge);
                         if split_emitted > 0 {
@@ -897,17 +911,23 @@ impl<'t> Executor<'t> {
                                 ReasonCode::StepBudget,
                                 format!("step limit {} reached", self.opts.max_steps),
                             )),
-                            b,
+                            ctx,
+                            state,
                         )
                     } else if *branches > self.opts.max_branches {
                         top.clean = false;
-                        terminal(fresh_step, Verdict::Unknown(self.branch_limit()), b)
+                        terminal(
+                            fresh_step,
+                            Verdict::Unknown(self.branch_limit()),
+                            ctx,
+                            state,
+                        )
                     } else {
                         let mkey = MemoKey {
                             function: next.clone(),
                             packets: fresh.clone(),
-                            ctx: b.ctx.clone(),
-                            state: b.state.clone(),
+                            ctx: Arc::clone(&ctx),
+                            state: Arc::clone(&state),
                         };
                         if let Some(m) = memo.get(&mkey)
                             && depth + m.max_depth < self.opts.max_steps
@@ -925,7 +945,7 @@ impl<'t> Executor<'t> {
                         } else {
                             let next = next.clone();
                             let child =
-                                self.open(&next, fresh, b.ctx, b.state, &mut nodes, &mut visited)?;
+                                self.open(&next, fresh, ctx, state, &mut nodes, &mut visited)?;
                             let idx = child.node;
                             stack.push(child);
                             ExecEdge {
@@ -939,19 +959,19 @@ impl<'t> Executor<'t> {
                 }
                 Outcome::Deliver(d) => {
                     let v = Verdict::Deliver(d.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
                 Outcome::Exit(x) => {
                     let v = Verdict::Exit(x.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
                 Outcome::Drop => {
                     let v = Verdict::Drop(b.reason.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
                 Outcome::Unknown => {
                     let v = Verdict::Unknown(b.reason.clone());
-                    nodes[parent].edges.push(terminal(step, v, b));
+                    nodes[parent].edges.push(terminal(step, v, ctx, state));
                 }
             }
         }
@@ -981,8 +1001,8 @@ fn ended(input: &PacketSet, ingress: Ingress, verdict: Verdict) -> RunOut {
             input: input.clone(),
             body: RunBody::Ended(Box::new(End {
                 verdict,
-                ctx: Context::default(),
-                state: FlowState::new(),
+                ctx: Arc::new(Context::default()),
+                state: Arc::new(FlowState::new()),
             })),
         },
         parts: vec![Part {
@@ -1119,14 +1139,19 @@ fn check_parts(parts: &[Part], input: &PacketSet) -> Result<(), String> {
     Ok(())
 }
 
-fn terminal(step: TraceStep, verdict: Verdict, b: Branch) -> ExecEdge {
+fn terminal(
+    step: TraceStep,
+    verdict: Verdict,
+    ctx: Arc<Context>,
+    state: Arc<FlowState>,
+) -> ExecEdge {
     ExecEdge {
         step,
         next: None,
         end: Some(End {
             verdict,
-            ctx: b.ctx,
-            state: b.state,
+            ctx,
+            state,
         }),
     }
 }
@@ -1428,8 +1453,8 @@ mod tests {
     fn the_loop_keys_of_a_subtree_stop_at_the_cap() {
         let key = |i: usize| LoopKey {
             function: FunctionId::new(format!("f{i}").as_str()),
-            ctx: Context::default(),
-            state: FlowState::new(),
+            ctx: Arc::new(Context::default()),
+            state: Arc::new(FlowState::new()),
         };
         let mut keys = SubtreeKeys::new(key(0));
         keys.add((1..MAX_SUBTREE_KEYS).map(key));
