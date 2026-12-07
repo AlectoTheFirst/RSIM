@@ -50,7 +50,7 @@ const ENTRIES: &[Entry] = &[
     e("cdp ..", Irrelevant, Subtree),
     e("banner ..", Irrelevant, Subtree),
     e("service ..", Irrelevant, Subtree),
-    e("control-plane ..", Irrelevant, Subtree),
+    e("control-plane", Irrelevant, Node),
     e("crypto ..", Irrelevant, Subtree),
     e("key chain ..", Irrelevant, Subtree),
     e("license ..", Irrelevant, Subtree),

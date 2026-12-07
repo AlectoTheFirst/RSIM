@@ -24,10 +24,12 @@
 //!
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
-//! in each other case. A packet that ends at the function
-//! [`crate::nxos::lower::LOCAL_GATE`] of the device of the other end arrives
-//! at that device, and a layer that changes a stanza of
-//! [`FilterRules::own_packets`] leaves the session not decided. A packet to 224.0.0.5 arrives when it gets to the
+//! in each other case. A packet of a session or an adjacency of the base
+//! that ends at the function [`crate::nxos::lower::LOCAL_GATE`] of the
+//! device of the other end arrives at that device. A packet of a session
+//! that the base does not have and that ends there is not known. A layer
+//! that changes a stanza of [`FilterRules::own_packets`] leaves the session
+//! and the adjacencies of the device not decided. A packet to 224.0.0.5 arrives when it gets to the
 //! route lookup of the device. A class with no step, for example at an
 //! interface with no ingress function, is not known.
 
@@ -244,6 +246,7 @@ impl Check<'_> {
         spec: &SetSpec,
         to: &str,
         arrival: Arrival,
+        local_gate: bool,
     ) -> Seen {
         let mut kinds = BTreeSet::new();
         let mut seen = Seen {
@@ -272,7 +275,7 @@ impl Check<'_> {
                 let gated = last.is_some_and(|s| s.function.as_str() == gate);
                 kinds.insert(match b.verdict {
                     _ if arrival == Arrival::RouteLookup && lookup => Kind::Deliver,
-                    _ if arrival == Arrival::Device && gated => Kind::Deliver,
+                    _ if arrival == Arrival::Device && local_gate && gated => Kind::Deliver,
                     Verdict::Deliver(Destination::Device(d))
                         if arrival == Arrival::Device && d.to_string() == to =>
                     {
@@ -363,8 +366,8 @@ impl Check<'_> {
     /// The class of the packets `spec` to the device `to` at the interfaces
     /// `at`.
     fn class(&self, at: &[(String, String)], spec: &SetSpec, to: &str, arrival: Arrival) -> Class {
-        let base = self.run(self.base, at, spec, to, arrival);
-        let now = self.run(self.now, at, spec, to, arrival);
+        let base = self.run(self.base, at, spec, to, arrival, true);
+        let now = self.run(self.now, at, spec, to, arrival, true);
         // The devices of the steps, the devices of the interfaces and the
         // device of the other end, with a changed filter.
         let to = to.to_string();
@@ -520,7 +523,14 @@ impl Check<'_> {
         let (at_a, direct_b) = Self::hops(self.now_igp, b, &a.device, addr_a);
         let ends = [&a.device, &b.device];
         let run = |at: &[(String, String)], from: IpAddr, to: (&String, IpAddr), opens: bool| {
-            self.run(self.now, at, &tcp(from, to.1, opens), to.0, Arrival::Device)
+            self.run(
+                self.now,
+                at,
+                &tcp(from, to.1, opens),
+                to.0,
+                Arrival::Device,
+                false,
+            )
         };
         // The connection that `a` opens, then the connection that `b` opens.
         let opened = [
@@ -583,7 +593,14 @@ impl Check<'_> {
             for (from, to) in [(0, 1), (1, 0)] {
                 for port in BFD {
                     let spec = bfd(ends[from].1, ends[to].1, port);
-                    let c = self.run(self.now, at[from], &spec, ends[to].0, Arrival::Device);
+                    let c = self.run(
+                        self.now,
+                        at[from],
+                        &spec,
+                        ends[to].0,
+                        Arrival::Device,
+                        false,
+                    );
                     devices.extend(
                         c.devices
                             .iter()
@@ -632,7 +649,10 @@ impl Check<'_> {
             // A device whose filters are after the route lookup gives no
             // result for a packet to 224.0.0.5.
             let evaluated = (self.rules)(&to.device).is_some_and(|r| r.before_route);
-            let own = self.changed.contains_key(&to.device) && !evaluated;
+            let own = self
+                .changed
+                .get(&to.device)
+                .is_some_and(|c| !evaluated || c.own);
             blocked |= evaluated && hello.base == Kind::Deliver && hello.now == Kind::Drop;
             changed |= own || hello.changed() || unicast.changed();
             devices.extend(hello.devices);

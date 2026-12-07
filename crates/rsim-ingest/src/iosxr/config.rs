@@ -601,7 +601,7 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
             }
             path.pop();
         }
-        if ipv6 || groups.is_empty() {
+        if ipv6 || groups.is_empty() || !iface_lines.is_empty() {
             other.push((name.clone(), lines_of(c)));
         }
         for mut g in groups {
