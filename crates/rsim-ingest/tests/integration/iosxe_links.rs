@@ -1191,6 +1191,84 @@ fn a_vlan_filter_makes_the_ports_of_its_vlans_unknown() {
 }
 
 #[test]
+fn a_vlan_that_is_not_lowered_makes_its_svi_unknown() {
+    let filter = "vlan 300\n!\nvlan access-map BLOCK 10\n match ip address 101\n action drop\n!\nvlan filter BLOCK vlan-list 300\n!\n";
+    for extra in ["vlan 300\n state suspend\n!\n", filter] {
+        let config = String::from_utf8(acc1_clean())
+            .unwrap()
+            .replacen("vlan 100,200\n!\n", &format!("vlan 100,200\n!\n{extra}"), 1)
+            .replacen(
+                "interface Vlan99\n",
+                "interface Vlan300\n ip address 203.0.113.65 255.255.255.192\n!\ninterface Vlan99\n",
+                1,
+            );
+        let e = campus_with(config.as_bytes());
+        assert!(
+            e.notes["acc1"]
+                .iter()
+                .any(|n| n.starts_with("Vlan300: options not lowered: ") && n.contains("VLAN 300")),
+            "{extra}: {:#?}",
+            e.notes["acc1"]
+        );
+        let t = twin_of(e);
+        let (verdict, steps) = only(&query(
+            &t,
+            "acc1",
+            "Vlan300",
+            "203.0.113.70",
+            "198.51.100.1",
+        ));
+        assert_eq!(verdict, VerdictKind::Unknown, "{extra}: {steps:#?}");
+        assert!(has(&steps, "acc1/acl-in/Vlan300"), "{extra}: {steps:#?}");
+    }
+}
+
+#[test]
+fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown() {
+    let t = with_host(campus());
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "198.51.100.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(
+            &steps,
+            "control-plane/service-policy input system-cpp-policy not lowered"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "acc1/deliver"), "{steps:#?}");
+    // A packet through the switch is not affected.
+    let (verdict, steps) = only(&query(
+        &t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+    // An empty control-plane stanza changes no packet.
+    let config = String::from_utf8(acc1_clean()).unwrap().replacen(
+        " service-policy input system-cpp-policy\n",
+        "",
+        1,
+    );
+    let t = twin_of(campus_with(config.as_bytes()));
+    let (verdict, steps) = only(&query(
+        &t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "198.51.100.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+}
+
+#[test]
 fn the_tagging_of_the_native_vlan_makes_each_trunk_unknown() {
     let config = String::from_utf8(acc1_clean()).unwrap().replacen(
         "vtp mode transparent\n",

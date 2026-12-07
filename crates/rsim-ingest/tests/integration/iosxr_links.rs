@@ -1197,6 +1197,75 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_an_ipv6_vrrp_group() 
     );
 }
 
+/// The IPv6 address family of the HSRP groups of `Bundle-Ether20.100` in
+/// the running config of pe1.
+const HSRP_IPV6: &str =
+    "  address-family ipv6\n   hsrp 1\n    address linklocal autoconfig\n   !\n  !\n";
+
+/// pe1 with `config` as its running config and `SUB_300` added before
+/// `Loopback0`.
+fn pe1_config_with_sub_300(config: &str) -> Input {
+    Input::Iosxr {
+        name: "pe1".into(),
+        config: config
+            .replacen(
+                "\ninterface Loopback0\n",
+                &format!("\n{SUB_300}interface Loopback0\n"),
+                1,
+            )
+            .into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: sections(),
+    }
+}
+
+#[test]
+fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_an_ipv6_hsrp_group() {
+    let config = String::from_utf8_lossy(CONFIG).into_owned();
+    assert!(config.contains(HSRP_IPV6));
+    let without = config.replacen(HSRP_IPV6, "", 1);
+    let (verdict, steps) = vrrp_run(pe1_config_with_sub_300(&without), "192.0.2.200");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    let (verdict, steps) = vrrp_run(pe1_config_with_sub_300(&config), "192.0.2.200");
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("pe1/handoff/Bundle-Ether20/mac ")
+                && s.contains("virtual MAC not known: HSRP group of Bundle-Ether20.100")),
+        "{steps:#?}"
+    );
+}
+
+const LPTS: &str = "lpts pifib hardware police\n flow ssh known rate 300\n!\n";
+
+#[test]
+fn an_lpts_policy_makes_only_the_packets_to_the_router_unknown() {
+    let t = twin_of(assemble(vec![core1(), pe1_with(LPTS), pe2()]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "core1",
+        "Ethernet1/3",
+        "198.51.100.130",
+        "203.0.113.1",
+        false,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.contains("lpts pifib hardware police not lowered")),
+        "{steps:#?}"
+    );
+    assert!(!has(&steps, "pe1/deliver"), "{steps:#?}");
+    let mut h = Header::request(ip("203.0.113.10"), ip("198.51.100.129"), PROTO_ICMP);
+    h.icmp_type = FieldValue::Known(8);
+    h.icmp_code = FieldValue::Known(0);
+    let (verdict, steps) = only(&run(&t, &h, "pe1", "GigabitEthernet0/0/0/3", false));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+}
+
 use rsim_test_support::spans;
 
 #[test]

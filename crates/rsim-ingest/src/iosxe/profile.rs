@@ -545,9 +545,17 @@ mod tests {
     use rsim_functions::TagAction;
 
     #[test]
-    fn a_trunk_takes_a_frame_with_the_tag_of_the_native_vlan_into_the_native_vlan() {
-        assert_eq!(
+    fn a_trunk_keeps_a_frame_with_the_tag_of_the_native_vlan_unknown() {
+        assert!(matches!(
             super::port_tags(true, Some(1)).native_tagged,
+            TagAction::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn a_trunk_takes_a_frame_of_vlan_0_into_the_native_vlan() {
+        assert_eq!(
+            super::port_tags(true, Some(1)).priority_tagged,
             TagAction::Native
         );
     }

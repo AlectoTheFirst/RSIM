@@ -2331,6 +2331,116 @@ fn an_unhandled_global_line_makes_each_packet_of_the_switch_unknown() {
 }
 
 #[test]
+fn ip_access_list_match_local_traffic_makes_each_packet_of_the_switch_unknown() {
+    let text = "ip access-list match-local-traffic";
+    let config = format!("{}{text}\n", String::from_utf8(CONFIG.to_vec()).unwrap());
+    let t = estate_of(config.as_bytes(), collected())
+        .builder
+        .build()
+        .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, &format!("{text} not lowered")), "{steps:#?}");
+}
+
+#[test]
+fn a_vlan_line_that_is_not_lowered_makes_the_svi_of_its_vlan_unknown() {
+    for line in ["state suspend", "shutdown"] {
+        let config = format!(
+            "{}vlan 10\n  {line}\n",
+            String::from_utf8(CONFIG.to_vec()).unwrap()
+        );
+        let t = estate_of(config.as_bytes(), collected())
+            .builder
+            .build()
+            .expect("the twin builds");
+        let (verdict, steps) = only(&run(
+            &t,
+            "Vlan10",
+            "192.0.2.10",
+            "192.0.2.130",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(verdict, VerdictKind::Unknown, "{line}: {steps:#?}");
+        assert!(
+            has(
+                &steps,
+                "Vlan10: options not lowered: VLAN 10 with a line not lowered"
+            ),
+            "{line}: {steps:#?}"
+        );
+    }
+}
+
+#[test]
+fn copp_makes_only_the_packets_to_the_switch_unknown() {
+    let t = twin();
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.129",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "copp profile strict not lowered"), "{steps:#?}");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
+}
+
+#[test]
+fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown() {
+    let base = String::from_utf8(CONFIG.to_vec())
+        .unwrap()
+        .replacen("copp profile strict\n", "", 1);
+    let policy = "control-plane\n  service-policy input copp-system-p-policy-strict\n";
+    for (extra, local) in [
+        ("control-plane\n", VerdictKind::Deliver),
+        (policy, VerdictKind::Unknown),
+    ] {
+        let config = format!("{base}{extra}");
+        let t = estate_of(config.as_bytes(), collected())
+            .builder
+            .build()
+            .expect("the twin builds");
+        let (verdict, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.129",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(verdict, local, "{extra}: {steps:#?}");
+        let (verdict, steps) = only(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ));
+        assert_eq!(verdict, VerdictKind::Deliver, "{extra}: {steps:#?}");
+    }
+}
+
+#[test]
 fn a_vlan_configuration_stanza_makes_only_its_vlans_unknown() {
     let config = format!(
         "{}vlan configuration 10\n  ip igmp snooping fast-leave\n",

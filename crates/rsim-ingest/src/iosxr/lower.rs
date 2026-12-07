@@ -2151,6 +2151,26 @@ mod tests {
     use crate::route_tables::RouteTables;
 
     #[test]
+    fn a_physical_port_with_l2transport_takes_each_frame_to_each_mac() {
+        let text = "interface GigabitEthernet0/0/0/7
+ l2transport
+!
+";
+        let doc = crate::iosxr::read_text(text.as_bytes());
+        let table = crate::iosxr::table(&RouteTables::uniform(true, Default::default()));
+        let cfg = crate::iosxr::read(&doc, &table);
+        let got: Vec<(String, Option<u16>, bool, bool, bool)> =
+            unlowered(&cfg, &state::State::default(), &[])
+                .into_iter()
+                .map(|u| (u.name, u.vlan, u.routed, u.tagged, u.untagged))
+                .collect();
+        assert_eq!(
+            got,
+            [("GigabitEthernet0/0/0/7".into(), None, false, true, true)]
+        );
+    }
+
+    #[test]
     fn an_l2transport_sub_interface_takes_the_frames_of_its_encapsulation() {
         let text = "interface Bundle-Ether20.100 l2transport
  encapsulation dot1q 100
