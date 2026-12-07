@@ -1348,7 +1348,10 @@ impl Database {
     /// link and no prefix left. The prefixes of the interface come from the
     /// sources of `with_v3_interface_cost`, and with none the change is a
     /// gap of the prefixes in the old area and in `area`, and so is a move
-    /// of a router with no router LSA in the old area. A prefix that the
+    /// of a router with no router LSA in the old area. A move of an
+    /// interface with no known prefixes that the database does not show,
+    /// such as a loopback of another router, is a gap of the prefixes in
+    /// each area of the router and in `area`. A prefix that the
     /// database shows on another interface of the router stays in the old
     /// area and is a gap of that prefix. The calculating router drops the
     /// neighbours that the move separates from it and their link LSAs on
@@ -1406,6 +1409,7 @@ impl Database {
         let mut peers: BTreeSet<RouterId> = BTreeSet::new();
         let mut own_link_ifaces: Vec<u32> = Vec::new();
         let mut template: Option<Lsa> = None;
+        let searched: Vec<AreaId> = old_areas.iter().copied().collect();
         for old in old_areas {
             let mut taken: Vec<RouterLink> = Vec::new();
             for lsa in new.v3_router_lsas(old, router) {
@@ -1581,6 +1585,13 @@ impl Database {
                 .iter()
                 .any(|i| i.interface_id == Some(interface_id) && i.area != Some(area))
         {
+            any = true;
+        }
+        if !any && resolved.is_none() && !searched.is_empty() {
+            for old in &searched {
+                new.v3_prefix_gap(*old, router, Some(interface_id));
+            }
+            unknown = true;
             any = true;
         }
         if !any {
