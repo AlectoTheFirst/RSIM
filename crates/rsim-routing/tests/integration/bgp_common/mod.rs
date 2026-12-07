@@ -286,7 +286,7 @@ pub fn best(
         .route(device, "default", &key(prefix))?
         .into_owned()
     {
-        RouteState::Selected(s) => Some(*s),
+        RouteState::Selected(s) => Some((*s).clone()),
         RouteState::Unknown(_) => None,
     }
 }
