@@ -370,13 +370,14 @@ impl HostResolution {
         field: AddrField,
         input: &PacketSet,
     ) -> (Vec<Resolved>, PacketSet, PacketSet) {
-        let part = input.partition_by_prefix(field, &self.hosts);
+        let (unknown, known) = input.by_unknown_address(field);
+        let part = known.partition_by_prefix(field, &self.hosts);
         let found = part
             .matched
             .into_iter()
             .map(|(_, h, s)| (h.mac, h.spans.clone(), s))
             .collect();
-        (found, part.unmatched, part.uncertain)
+        (found, part.unmatched, unknown.union(&part.uncertain))
     }
 }
 
@@ -463,15 +464,17 @@ impl NetFunction for HostResolution {
                 let (on_links, unmatched, unc) = match self.local.as_slice() {
                     [] => (Vec::new(), set, input.empty()),
                     [only] => {
+                        let (unknown, set) = set.by_unknown_address(AddrField::Dst);
                         let s = set.split_prefix(AddrField::Dst, *only);
                         let matched = if s.matched.is_empty() {
                             Vec::new()
                         } else {
                             vec![s.matched]
                         };
-                        (matched, s.unmatched, s.uncertain)
+                        (matched, s.unmatched, unknown.union(&s.uncertain))
                     }
                     _ => {
+                        let (unknown, set) = set.by_unknown_address(AddrField::Dst);
                         let part = set.partition_by_prefix(
                             AddrField::Dst,
                             local_trie.as_ref().expect("built for len > 1"),
@@ -479,7 +482,7 @@ impl NetFunction for HostResolution {
                         (
                             part.matched.into_iter().map(|(_, _, s)| s).collect(),
                             part.unmatched,
-                            part.uncertain,
+                            unknown.union(&part.uncertain),
                         )
                     }
                 };
