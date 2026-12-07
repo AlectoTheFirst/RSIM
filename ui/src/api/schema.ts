@@ -1549,6 +1549,8 @@ export interface components {
         /** @description Brief answer */
         AnswerBriefJson: {
             branches: components["schemas"]["BranchBriefJson"][];
+            /** @description Cut branch list */
+            branches_cut?: components["schemas"]["BranchesCutJson"] | null;
             ingress: components["schemas"]["IngressBriefJson"][];
             mode: string;
             replies: components["schemas"]["ReplyBriefJson"][];
@@ -1565,6 +1567,8 @@ export interface components {
         };
         AnswerJson: {
             branches: components["schemas"]["BranchJson"][];
+            /** @description Cut branch list */
+            branches_cut?: components["schemas"]["BranchesCutJson"] | null;
             ingress: components["schemas"]["IngressJson"][];
             input: components["schemas"]["PacketSetJson"];
             mode: string;
@@ -1918,6 +1922,22 @@ export interface components {
             /** @description The step at `first_step`, if the branch has it. */
             step?: components["schemas"]["TraceStepJson"] | null;
             verdict: components["schemas"]["VerdictJson"];
+        };
+        /**
+         * @description Cut branch list. `branches` holds the first `listed` branches of the
+         *     answer, and `replies` holds the replies of those branches only.
+         */
+        BranchesCutJson: {
+            /**
+             * Format: uint
+             * @description Listed branches
+             */
+            listed: number;
+            /**
+             * Format: uint
+             * @description Branches of the answer
+             */
+            total: number;
         };
         /** @description BGP sections */
         CaptureBgp: "off" | "sessions" | "all";

@@ -134,7 +134,7 @@ fn run(t: &Twin, dst: &str) -> Answer {
 /// The devices of the steps of the one branch, each once in order, and
 /// the verdict.
 fn path(a: &Answer) -> (Vec<String>, VerdictKind) {
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     assert_eq!(branches.len(), 1, "{:#?}", text(a));
     let mut devices: Vec<String> = Vec::new();
     for s in &branches[0].steps {
@@ -153,7 +153,7 @@ const LAN_EGRESS: &str = "no link on interface Ethernet1/3";
 
 /// The reason of the last step of the one branch.
 fn last_reason(a: &Answer) -> String {
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     branches[0].steps.last().unwrap().reason.detail.clone()
 }
 
@@ -182,8 +182,7 @@ fn text(a: &Answer) -> Vec<String> {
 
 fn names_layer(a: &Answer, layer: &str) -> bool {
     a.branches()
-        .iter()
-        .flat_map(|b| &b.steps)
+        .flat_map(|b| b.steps)
         .flat_map(|s| &s.provenance)
         .any(|p| &*p.file == layer)
 }
@@ -935,7 +934,7 @@ fn an_added_link_between_2_routed_ports_takes_the_path_and_its_steps_name_the_la
             VerdictKind::Unknown
         )
     );
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     let nh = branches[0]
         .steps
         .iter()
@@ -1083,7 +1082,7 @@ fn an_added_router_linked_to_the_twin_forwards_over_ospf_with_assumption() {
         "{:#?}",
         text(&a)
     );
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     let nh = branches[0]
         .steps
         .iter()
@@ -1190,8 +1189,7 @@ fn an_ospf_route_over_the_maximum_paths_gives_candidates_with_the_assumption() {
     let a = run(&twin(e), "203.0.113.74");
     let chosen: Vec<_> = a
         .branches()
-        .iter()
-        .flat_map(|b| &b.steps)
+        .flat_map(|b| b.steps)
         .filter_map(|s| Some((s.alternative.as_ref()?.kind, s.assumption.clone())))
         .collect();
     let why = "the router installs 1 of the 2 equal-cost paths".to_string();

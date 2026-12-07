@@ -74,7 +74,7 @@ fn a_path_and_its_reply_cross_the_circuit_with_the_same_tag_at_both_ends() {
     let t = twin();
     let a = run(&t, &tcp("192.0.2.10", 40000, "192.0.2.20", 443));
     assert_eq!(a.verdict(), Some(&deliver("hb")));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(
         functions(b),
         [
@@ -106,7 +106,7 @@ fn a_path_and_its_reply_cross_the_circuit_with_the_same_tag_at_both_ends() {
 
     let reply = a.reply_of(0).expect("a reply");
     assert_eq!(reply.verdict(), Some(&deliver("ha")));
-    let r = &reply.branches()[0];
+    let r = &reply.branches().next().unwrap();
     assert_eq!(tags_after(r, "sw-b/port/1/out"), one_tag(100));
     assert_eq!(
         tags_after(r, "equinix-acct/port/fp-b1/circuit"),
@@ -119,7 +119,7 @@ fn a_path_and_its_reply_cross_the_circuit_with_a_qinq_end() {
     let t = twin();
     let a = run(&t, &tcp("198.51.100.10", 40000, "198.51.100.20", 443));
     assert_eq!(a.verdict(), Some(&deliver("hb2")));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(
         functions(b),
         [
@@ -141,7 +141,7 @@ fn a_path_and_its_reply_cross_the_circuit_with_a_qinq_end() {
 
     let reply = a.reply_of(0).expect("a reply");
     assert_eq!(reply.verdict(), Some(&deliver("ha2")));
-    let r = &reply.branches()[0];
+    let r = &reply.branches().next().unwrap();
     assert_eq!(tags_after(r, "equinix-acct/port/fp-b2/push"), QINQ);
     assert_eq!(
         tags_after(r, "equinix-acct/port/fp-b2/circuit"),
@@ -157,7 +157,7 @@ fn a_path_and_its_reply_cross_the_circuit_with_a_qinq_end() {
 fn a_frame_with_a_tag_of_no_circuit_is_unknown_at_the_port_gate() {
     let t = twin();
     let a = run(&t, &tcp("198.51.100.70", 40000, "198.51.100.80", 443));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(tags_after(b, "sw-a/port/1/out"), one_tag(150));
     assert_eq!(
         b.steps.last().unwrap().function.as_str(),
@@ -220,7 +220,7 @@ fn each_frame_of_a_port_goes_to_one_circuit_or_is_unknown() {
 fn a_frame_to_the_service_profile_end_is_unknown_with_its_reason() {
     let t = twin();
     let a = run(&t, &tcp("203.0.113.10", 40000, "203.0.113.1", 443));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(
         functions(b)[functions(b).len() - 3..],
         [
@@ -294,7 +294,7 @@ fn a_path_and_its_reply_cross_the_circuit_that_swaps_the_s_tag_and_keeps_the_c_t
     let t = twin();
     let a = run(&t, &tcp("192.0.2.130", 40000, "192.0.2.140", 443));
     assert_eq!(a.verdict(), Some(&deliver("hb5")));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(
         functions(b),
         [
@@ -325,7 +325,7 @@ fn a_path_and_its_reply_cross_the_circuit_that_swaps_the_s_tag_and_keeps_the_c_t
 
     let reply = a.reply_of(0).expect("a reply");
     assert_eq!(reply.verdict(), Some(&deliver("ha5")));
-    let r = &reply.branches()[0];
+    let r = &reply.branches().next().unwrap();
     assert_eq!(tags_after(r, "equinix-acct/port/fp-b3/circuit"), s_tag(310));
 }
 

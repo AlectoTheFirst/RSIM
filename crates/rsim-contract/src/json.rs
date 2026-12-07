@@ -147,6 +147,19 @@ pub struct AnswerJson {
     pub summary: Vec<PartJson>,
     pub branches: Vec<BranchJson>,
     pub replies: Vec<ReplyJson>,
+    /// Cut branch list
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_cut: Option<BranchesCutJson>,
+}
+
+/// Cut branch list. `branches` holds the first `listed` branches of the
+/// answer, and `replies` holds the replies of those branches only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BranchesCutJson {
+    /// Listed branches
+    pub listed: usize,
+    /// Branches of the answer
+    pub total: usize,
 }
 
 /// Ingress
@@ -681,6 +694,9 @@ pub struct AnswerBriefJson {
     pub summary: Vec<PartJson>,
     pub branches: Vec<BranchBriefJson>,
     pub replies: Vec<ReplyBriefJson>,
+    /// Cut branch list
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_cut: Option<BranchesCutJson>,
 }
 
 /// Brief ingress
@@ -781,6 +797,7 @@ impl AnswerBriefJson {
                         .map(|x| Box::new(AnswerBriefJson::from_answer(x, form))),
                 })
                 .collect(),
+            branches_cut: a.branches_cut,
         }
     }
 }

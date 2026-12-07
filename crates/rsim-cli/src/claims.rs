@@ -271,14 +271,9 @@ fn branch_mtus(a: &Answer, prefix: &str, min: Option<u64>, out: &mut Vec<Evidenc
             out.push(branch_mtu(format!("{prefix}branch {}", b.index), m, min));
         }
     }
-    for r in &a.replies {
-        if let ReplyResult::Ran(x) = &r.result {
-            branch_mtus(
-                x,
-                &format!("{prefix}reply of branch {} ", r.forward_branch),
-                min,
-                out,
-            );
+    for (i, r) in a.forward_replies() {
+        if let ReplyResult::Ran(x) = r {
+            branch_mtus(x, &format!("{prefix}reply of branch {} ", i), min, out);
         }
     }
 }
@@ -351,13 +346,9 @@ fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
                 .unwrap_or_default(),
         });
     }
-    for r in &a.replies {
-        if let ReplyResult::Ran(x) = &r.result {
-            no_unknown(
-                x,
-                &format!("{prefix}reply of branch {} ", r.forward_branch),
-                out,
-            );
+    for (i, r) in a.forward_replies() {
+        if let ReplyResult::Ran(x) = r {
+            no_unknown(x, &format!("{prefix}reply of branch {} ", i), out);
         }
     }
 }
@@ -486,8 +477,7 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
             detail,
             provenance,
         };
-        let reply = a.replies.iter().find(|r| r.forward_branch == b.index);
-        let x = match reply.map(|r| &r.result) {
+        let x = match a.reply_for(&b) {
             Some(ReplyResult::Ran(x)) => x,
             Some(ReplyResult::NotRun(why)) => {
                 let d = format!("the reply did not run: {why}");
@@ -507,7 +497,6 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
             .collect();
         let arrived: Vec<BTreeSet<String>> = x
             .branches()
-            .into_iter()
             .filter(|rb| matches!(rb.verdict.kind(), VerdictKind::Deliver | VerdictKind::Exit))
             .map(|rb| stateful_devices(&rb.steps))
             .collect();
@@ -1372,7 +1361,7 @@ mod tests {
             rows.iter().all(|r| r.result == ClaimResult::Confirmed),
             "{rows:?}"
         );
-        let m = a.branches()[0].mtu.clone().unwrap();
+        let m = a.branches().next().unwrap().mtu.clone().unwrap();
         assert_eq!(m.all().bytes, Some(1500));
         assert_eq!(m.inside_tunnel.and_then(|i| i.bytes), Some(9166));
     }

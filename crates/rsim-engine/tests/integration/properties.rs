@@ -130,7 +130,6 @@ proptest! {
         let again = Executor::new(twin).run(&q).unwrap();
         let verdicts = |a: &rsim_engine::Answer| -> Vec<String> {
             a.branches()
-                .iter()
                 .map(|b| format!("{:?} {:?}", b.verdict, b.packets.witness()))
                 .collect()
         };
@@ -168,7 +167,7 @@ fn branch_counts_agree(a: &rsim_engine::Answer) -> bool {
         .runs
         .iter()
         .enumerate()
-        .all(|(r, run)| run.branch_count() == run.branches(r).len());
+        .all(|(r, run)| run.branch_count() == run.branches(r).count());
     let replies = a.replies.iter().all(|r| match &r.result {
         rsim_engine::ReplyResult::Ran(x) => branch_counts_agree(x),
         rsim_engine::ReplyResult::NotRun(_) => true,

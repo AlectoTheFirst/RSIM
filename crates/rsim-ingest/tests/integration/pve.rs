@@ -66,7 +66,7 @@ fn run(t: &Twin, src: &str, dst: &str) -> Answer {
 }
 
 fn last_step(a: &Answer) -> (String, String) {
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let s = b.steps.last().expect("a step");
     (s.function.to_string(), s.reason.detail.clone())
 }
@@ -136,7 +136,10 @@ fn a_guest_reaches_a_guest_of_its_bridge_domain_on_the_node() {
         panic!("{:?}", a.verdict());
     };
     assert_eq!(d.as_str(), "db-102-net0");
-    let path: Vec<String> = a.branches()[0]
+    let path: Vec<String> = a
+        .branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .map(|s| s.function.to_string())

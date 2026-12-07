@@ -542,7 +542,6 @@ fn query(t: &Twin, device: &str, ingress: &str, src: &str, dst: &str) -> Answer 
 /// The verdict of each branch, and the functions and reasons of its steps.
 fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
     a.branches()
-        .iter()
         .map(|b| {
             (
                 b.verdict.kind(),
@@ -842,7 +841,10 @@ fn a_path_crosses_from_the_ios_xe_router_to_the_ios_xr_router() {
         assert!(has(&steps, f), "{f} not in {steps:#?}");
     }
     // The link carries the LLDP and CDP rows of both ends.
-    let files: BTreeSet<String> = a.branches()[0]
+    let files: BTreeSet<String> = a
+        .branches()
+        .next()
+        .unwrap()
         .steps
         .iter()
         .filter(|s| s.function.as_str() == "edge1/out/GigabitEthernet0/0/4")

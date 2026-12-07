@@ -56,6 +56,25 @@ fn bench(c: &mut Criterion) {
     c.bench_function("chain of 10 routers forward (60 steps)", |b| {
         b.iter(|| black_box(ex.run(&query(&chain10, black_box(&h), false)).unwrap()))
     });
+
+    let fans = fan_stages(3, 8).build().unwrap();
+    let h = tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+    let ex = Executor::with_options(&fans, opts);
+    let q = || Query::path(&fans, black_box(&h)).with_ingress("r1", "eth0");
+    let a = ex.run(&q()).unwrap();
+    let reply = a.reply_of(0).expect("the reply ran");
+    eprintln!(
+        "3 stages of 8-way ECMP: {:?} on {} paths, reply {:?} on {} paths, {} replies",
+        a.verdict(),
+        a.branch_count(),
+        reply.verdict(),
+        reply.branch_count(),
+        a.replies.len()
+    );
+    c.bench_function(
+        "3 stages of 8-way ECMP forward+reply (512 paths each way)",
+        |b| b.iter(|| black_box(ex.run(&q()).unwrap())),
+    );
 }
 
 criterion_group!(benches, bench);

@@ -14,7 +14,7 @@ fn run(twin: &Twin, from: &str, h: Header) -> Answer {
     let a = Executor::new(twin)
         .run(&Query::path(twin, &h))
         .expect("query runs");
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     if let Some(first) = b.steps.first() {
         assert_eq!(
             first.device.as_ref().map(|d| d.to_string()),
@@ -74,7 +74,7 @@ fn guest_to_dns_through_firewall_snat_ips_and_acl_and_back() {
     );
 
     assert_eq!(*a.verdict().unwrap(), deliver("fra01-dns"));
-    let branches = a.branches();
+    let branches: Vec<_> = a.branches().collect();
     assert_eq!(branches.len(), 1);
     let b = &branches[0];
     assert_eq!(
@@ -152,7 +152,7 @@ fn guest_to_dns_through_firewall_snat_ips_and_acl_and_back() {
     // branch, matches the session and undoes the translation.
     let r = a.reply_of(0).expect("reply ran");
     assert_eq!(*r.verdict().unwrap(), deliver("guest-client"));
-    let rb = r.branches();
+    let rb: Vec<_> = r.branches().collect();
     assert_eq!(rb.len(), 1);
     assert_eq!(
         path(&rb[0].steps),
@@ -208,7 +208,7 @@ fn guest_to_dns_on_tcp_80_is_denied_by_the_default_action() {
     };
     assert_eq!(r.code, ReasonCode::Denied);
     assert!(r.detail.contains("default action"), "{r:?}");
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(
         b.steps.last().unwrap().function.as_str(),
         "fra01-fgt-01/policy"
@@ -229,7 +229,15 @@ fn corp_to_guest_on_telnet_is_blocked_by_the_inline_ips() {
     };
     assert_eq!(r.code, ReasonCode::Denied);
     assert!(r.detail.contains("1a-block-telnet"), "{r:?}");
-    let last = a.branches()[0].steps.last().unwrap().function.to_string();
+    let last = a
+        .branches()
+        .next()
+        .unwrap()
+        .steps
+        .last()
+        .unwrap()
+        .function
+        .to_string();
     assert_eq!(last, "fra01-ips-01/filter-1a-1b");
 }
 
@@ -242,7 +250,7 @@ fn corp_to_guest_on_ssh_passes_and_the_reply_uses_the_session() {
         tcp("10.20.0.53", 50000, "172.31.10.20", 22),
     );
     assert_eq!(*a.verdict().unwrap(), deliver("guest-client"));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let pol = step(&b.steps, &f(FGT, "policy"));
     assert!(pol.reason.detail.contains("corp-to-guest-mgmt"));
     assert_eq!(
@@ -252,7 +260,7 @@ fn corp_to_guest_on_ssh_passes_and_the_reply_uses_the_session() {
 
     let r = a.reply_of(0).expect("reply ran");
     assert_eq!(*r.verdict().unwrap(), deliver("fra01-dns"));
-    let rb = &r.branches()[0];
+    let rb = &r.branches().next().unwrap();
     assert_eq!(
         step(&rb.steps, &f(FGT, "session-lookup")).reason.code,
         ReasonCode::SessionMatched
@@ -280,7 +288,6 @@ fn an_unstated_source_port_against_a_rule_that_reads_it_is_unknown() {
     // that reads the port, and the other ports are delivered.
     let denied = a
         .branches()
-        .into_iter()
         .find(|b| reason_code(b.verdict) == Some(ReasonCode::Denied))
         .expect("a denied branch");
     let Verdict::Drop(d) = denied.verdict else {
@@ -338,7 +345,7 @@ fn an_unhandled_policy_rule_makes_only_the_affected_packets_unknown() {
         panic!("{:?}", web.summary)
     };
     assert_eq!(r.code, ReasonCode::UnhandledStanza);
-    let last = *web.branches()[0].steps.last().unwrap();
+    let last = *web.branches().next().unwrap().steps.last().unwrap();
     assert!(
         last.provenance
             .contains(&SourceSpan::new("fra01-fgt-01.conf", 110, 118))
@@ -372,7 +379,7 @@ fn destination_nat_at_the_edge_and_the_reply_restores_the_public_address() {
         tcp("198.51.100.7", 51000, "203.0.113.10", 443),
     );
     assert_eq!(*a.verdict().unwrap(), deliver("server"));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let dnat = step(&b.steps, "edge-01/dnat");
     assert_eq!(dnat.reason.code, ReasonCode::Translated);
     let w = dnat.output.witness().unwrap();
@@ -396,7 +403,7 @@ fn destination_nat_at_the_edge_and_the_reply_restores_the_public_address() {
 
     let r = a.reply_of(0).expect("reply ran");
     assert_eq!(*r.verdict().unwrap(), deliver("client"));
-    let rb = &r.branches()[0];
+    let rb = &r.branches().next().unwrap();
     let end = rb.packets.witness().unwrap();
     assert_eq!(end.current.src_ip, FieldValue::Known(ip("203.0.113.10")));
     assert_eq!(end.current.src_port, FieldValue::Known(443));
@@ -446,7 +453,7 @@ fn equal_cost_paths_are_shown_one_by_one() {
     ));
 
     // The trace names each path with its result, in the fixed order.
-    let br = a.branches();
+    let br: Vec<_> = a.branches().collect();
     assert_eq!(br.len(), 2);
     let alt = |i: usize| {
         br[i]
@@ -473,21 +480,15 @@ fn equal_cost_paths_are_shown_one_by_one() {
 fn the_ecmp_paths_with_the_same_delivered_packets_share_1_reply() {
     let twin = ecmp().build().unwrap();
     let a = run(&twin, "client", tcp("10.1.0.10", 40000, "10.4.0.10", 80));
-    let ran: Vec<&std::sync::Arc<Answer>> = a
-        .replies
+    let replies: Vec<_> = a.forward_replies().collect();
+    let ran: Vec<&std::sync::Arc<Answer>> = replies
         .iter()
-        .map(|r| match &r.result {
+        .map(|(_, r)| match r {
             rsim_engine::ReplyResult::Ran(x) => x,
             rsim_engine::ReplyResult::NotRun(why) => panic!("{why}"),
         })
         .collect();
-    assert_eq!(
-        a.replies
-            .iter()
-            .map(|r| r.forward_branch)
-            .collect::<Vec<_>>(),
-        [0, 1]
-    );
+    assert_eq!(replies.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1]);
     assert!(std::sync::Arc::ptr_eq(ran[0], ran[1]));
 }
 
@@ -527,7 +528,7 @@ fn a_routing_loop_is_a_drop_with_reason_loop() {
     let twin = routing_loop().build().unwrap();
     let a = run(&twin, "client", tcp("10.1.0.10", 40000, "10.9.0.1", 80));
     assert_eq!(reason_code(a.verdict().unwrap()), Some(ReasonCode::Loop));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let ingresses: Vec<String> = b
         .steps
         .iter()
@@ -551,7 +552,7 @@ fn a_second_visit_with_a_different_header_is_not_a_loop() {
     let twin = hairpin().build().unwrap();
     let a = run(&twin, "client", tcp("10.1.0.10", 40000, "10.9.0.10", 80));
     assert_eq!(*a.verdict().unwrap(), deliver("server"));
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     let r1_routes = b
         .steps
         .iter()
@@ -567,7 +568,7 @@ fn a_later_fragment_has_no_ports_and_does_not_match_a_port_rule() {
     let a = run(&twin, "client", h);
     // The DNAT rule reads the destination port, which is absent, so the rule
     // does not match. The packet goes to the edge itself and the ACL denies it.
-    let b = &a.branches()[0];
+    let b = &a.branches().next().unwrap();
     assert_eq!(
         step(&b.steps, "edge-01/dnat").reason.code,
         ReasonCode::NotTranslated
@@ -594,12 +595,12 @@ fn twin_lists_devices_and_endpoints_in_identifier_order() {
 mod dag {
     use rsim_core::{
         Alternative, AlternativeKind, Branch, Context, ContextAttr, Dependency, Destination,
-        DeviceId, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId, NetFunction,
-        Outcome, PacketSet, Reason, ReasonCode, SourceSpan, Verdict,
+        DeviceId, EndpointId, FlowState, FunctionId, FunctionKind, HeaderField, InterfaceId,
+        NetFunction, Outcome, PacketSet, Reason, ReasonCode, SourceSpan, Verdict, VerdictKind,
     };
     use rsim_engine::{
-        Answer, AttachmentKind, AttachmentRecord, ExecOptions, Executor, Query, RunBody, Summary,
-        Twin, TwinBuilder,
+        Answer, AttachmentKind, AttachmentRecord, ExecOptions, Executor, Query, ReplyResult,
+        RunBody, Summary, Twin, TwinBuilder,
     };
     use rsim_functions::Meta;
     use rsim_topologies::*;
@@ -756,7 +757,32 @@ mod dag {
         };
         assert_eq!(nodes.len(), 4);
         assert_eq!(a.runs[0].branch_count(), 2);
-        assert_eq!(a.branches().len(), 2);
+        assert_eq!(a.branches().count(), 2);
+    }
+
+    #[test]
+    fn a_chain_of_diamonds_follows_a_number_of_branches_linear_in_its_length() {
+        let n = 30;
+        let twin = diamonds(n);
+        // The walk follows 1 branch from the start and 1 more at each diamond.
+        let limit = |max_branches| ExecOptions {
+            max_branches,
+            ..ExecOptions::default()
+        };
+        let a = run(&twin, limit(n + 1));
+        assert_eq!(a.single_summary(), Some(&delivered()));
+        let RunBody::Walked(nodes) = &a.runs[0].body else {
+            panic!("the run has no walk")
+        };
+        assert_eq!(nodes.len(), 3 * n + 1);
+        assert_eq!(a.runs[0].branch_count(), 1 << n);
+
+        let a = run(&twin, limit(n));
+        let kinds = [VerdictKind::Deliver, VerdictKind::Unknown];
+        assert_eq!(
+            a.single_summary(),
+            Some(&Summary::DependsOnPath(kinds.into_iter().collect()))
+        );
     }
 
     #[test]
@@ -768,52 +794,78 @@ mod dag {
         };
         assert_eq!(nodes.len(), 31);
         assert_eq!(a.runs[0].branch_count(), 1024);
-        let branches = a.branches();
-        assert_eq!(branches.len(), 1024);
-        assert!(
-            branches
-                .iter()
-                .all(|b| b.verdict == &Verdict::Deliver(Destination::Device(DeviceId::new("r1"))))
-        );
+        let delivered = Verdict::Deliver(Destination::Device(DeviceId::new("r1")));
+        let mut n = 0;
+        for b in a.branches() {
+            assert_eq!(b.index, n);
+            assert_eq!(b.verdict, &delivered);
+            n += 1;
+        }
+        assert_eq!(n, 1024);
     }
 
     #[test]
-    fn a_run_with_more_paths_than_the_branch_limit_ends_with_the_reason_of_the_limit() {
-        let twin = diamonds(20);
+    fn a_chain_of_20_diamonds_with_replies_delivers_each_path_in_milliseconds() {
+        let twin = fan_stages(20, 2).build().unwrap();
         let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
             .with_ingress("r1", "eth0");
         let started = std::time::Instant::now();
         let a = Executor::new(&twin).run(&q).unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        let Some(Verdict::Unknown(r)) = a.verdict() else {
-            panic!("{:?}", a.summary)
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+        let host = Verdict::Deliver(Destination::Endpoint(EndpointId::new("host")));
+        assert_eq!(a.verdict(), Some(&host));
+        let RunBody::Walked(nodes) = &a.runs[0].body else {
+            panic!("the run has no walk")
         };
-        assert_eq!(r.code, ReasonCode::StepBudget);
-        assert_eq!(r.detail, "branch limit 100000 reached");
-        assert!(matches!(a.runs[0].body, RunBody::Ended(_)));
-        assert_eq!(a.branches().len(), 1);
-        assert!(a.replies.is_empty());
+        assert_eq!(nodes.len(), 3 * 20 + 1);
+        assert_eq!(a.branch_count(), 1 << 20);
+        let [reply] = a.replies.as_slice() else {
+            panic!("{} replies", a.replies.len())
+        };
+        let ReplyResult::Ran(r) = &reply.result else {
+            panic!("{:?}", reply.result)
+        };
+        assert_eq!(r.verdict(), Some(&host));
+        assert_eq!(r.branch_count(), 1 << 20);
+        let last = a.branches().nth(1023).unwrap();
+        assert_eq!(last.index, 1023);
+        assert_eq!(a.reply_for(&last), Some(&reply.result));
+        assert_eq!(
+            a.forward_replies()
+                .take(3)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+    }
 
-        let limit = |max_branches| ExecOptions {
-            max_branches,
-            ..ExecOptions::default()
+    #[test]
+    fn three_stages_of_8_way_ecmp_with_replies_deliver_on_each_of_their_512_paths() {
+        let twin = fan_stages(3, 8).build().unwrap();
+        let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
+            .with_ingress("r1", "eth0");
+        let a = Executor::new(&twin).run(&q).unwrap();
+        let host = Verdict::Deliver(Destination::Endpoint(EndpointId::new("host")));
+        assert_eq!(a.verdict(), Some(&host));
+        assert_eq!(a.branch_count(), 512);
+        assert!(a.branches().all(|b| b.verdict == &host));
+        assert_eq!(a.forward_replies().count(), 512);
+        let [reply] = a.replies.as_slice() else {
+            panic!("{} replies", a.replies.len())
         };
-        let a = run(diamonds_10(), limit(1023));
-        assert!(matches!(a.runs[0].body, RunBody::Ended(_)));
-        let a = run(diamonds_10(), limit(1024));
-        assert_eq!(a.single_summary(), Some(&delivered()));
+        let ReplyResult::Ran(r) = &reply.result else {
+            panic!("{:?}", reply.result)
+        };
+        assert_eq!(r.verdict(), Some(&host));
+        assert_eq!(r.branch_count(), 512);
+        assert!(r.branches().all(|b| b.verdict == &host));
     }
 
     #[test]
     fn the_branch_count_of_a_run_saturates() {
         let twin = diamonds(70);
-        let a = run(
-            &twin,
-            ExecOptions {
-                max_branches: usize::MAX,
-                ..ExecOptions::default()
-            },
-        );
+        let a = run(&twin, ExecOptions::default());
         assert_eq!(a.single_summary(), Some(&delivered()));
         assert_eq!(a.runs[0].branch_count(), usize::MAX);
     }
@@ -866,11 +918,7 @@ mod dag {
             ..rsim_core::SetSpec::default()
         };
         let q = Query::set(PacketSet::from_spec(&twin.arena(None), &spec)).without_reply();
-        let opts = ExecOptions {
-            max_branches: usize::MAX,
-            ..ExecOptions::default()
-        };
-        let a = Executor::with_options(&twin, opts).run(&q).unwrap();
+        let a = Executor::new(&twin).run(&q).unwrap();
         let counts: Vec<usize> = a.runs.iter().map(rsim_engine::Run::branch_count).collect();
         assert_eq!(counts, [usize::MAX, 1]);
     }
