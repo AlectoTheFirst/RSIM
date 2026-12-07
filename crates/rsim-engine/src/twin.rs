@@ -15,7 +15,7 @@ use crate::answer::{Ingress, IngressBasis, Mode};
 
 /// The nodes and the cache entries that the arena of a run of a path query
 /// has room for at its start.
-pub const PATH_RUN_ROOM: usize = 256;
+pub const PATH_RUN_ROOM: usize = 16384;
 
 /// The nodes and the cache entries that the arena of a run of a set query
 /// has room for at its start.
