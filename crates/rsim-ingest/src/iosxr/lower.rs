@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::{
     FieldValue, FunctionId, InterfaceId, Mac, MacCond, Match, NeighbourTarget, ObjectId, PortCond,
-    Prefix, PrefixTable, Rewrite, RulePredicate, SourceSpan, TriePrefixTable, VlanTag, VrfId,
+    Prefix, Rewrite, RulePredicate, SourceSpan, VlanTag, VrfId,
 };
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
@@ -1281,6 +1281,7 @@ pub(crate) fn handoffs(
             )
         });
         l.add(Layer3HandOff {
+            compiled: Default::default(),
             tags: rsim_functions::TagRules::not_known(None),
             meta,
             macs,
@@ -1313,34 +1314,35 @@ pub(crate) fn next_hops(
     ext: &External,
     svis: &BTreeMap<String, (FunctionId, Mac)>,
 ) {
-    let mut neighbours: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+    let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
     for a in st.arp.iter().flatten().flatten() {
-        let p = Prefix::host(a.ip);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        v.push(Neighbour {
-            interface: InterfaceId::new(&a.interface),
-            target: NeighbourTarget::Link,
-            owner: format!("{:?}", a.mac),
-            mac: Some(a.mac),
-            spans: vec![a.span.clone()],
-            assumption: None,
-        });
-        neighbours.insert(p, v);
-    }
-    for an in &ext.added_neighbours {
-        let p = Prefix::host(an.address);
-        let iface = InterfaceId::new(&an.interface);
-        let mut v = neighbours.get(&p).cloned().unwrap_or_default();
-        if !v.iter().any(|n| n.interface == iface) {
-            v.push(Neighbour {
-                interface: iface,
+        rows.push((
+            a.ip,
+            Neighbour {
+                interface: InterfaceId::new(&a.interface),
                 target: NeighbourTarget::Link,
-                owner: an.far_device.clone(),
-                mac: Some(an.mac),
-                spans: an.spans.clone(),
-                assumption: Some(an.assumption.clone()),
-            });
-            neighbours.insert(p, v);
+                owner: format!("{:?}", a.mac),
+                mac: Some(a.mac),
+                spans: vec![a.span.clone()],
+                assumption: None,
+            },
+        ));
+    }
+    let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    for an in &ext.added_neighbours {
+        let iface = InterfaceId::new(&an.interface);
+        if !neighbours.get(an.address).any(|n| n.interface == iface) {
+            neighbours.push(
+                an.address,
+                Neighbour {
+                    interface: iface,
+                    target: NeighbourTarget::Link,
+                    owner: an.far_device.clone(),
+                    mac: Some(an.mac),
+                    spans: an.spans.clone(),
+                    assumption: Some(an.assumption.clone()),
+                },
+            );
         }
     }
     let filtered_out = |i: &nxos::config::Interface| i.acl_out.is_some() || !i.unhandled.is_empty();

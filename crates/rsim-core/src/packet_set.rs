@@ -878,6 +878,30 @@ impl PacketSet {
         known.value_partition(walked, uncertain)
     }
 
+    /// Partitions the VXLAN packets of the set by the group of their VNI.
+    /// The set holds only VXLAN packets. `vnis` is sorted with no duplicate,
+    /// and `key` gives the group of the VNI of an index, below `u32::MAX`.
+    /// The groups are in key order.
+    pub fn partition_by_vxlan_vni(
+        &self,
+        vnis: &[u32],
+        key: &dyn Fn(usize) -> u32,
+    ) -> ValuePartition {
+        debug_assert!(vnis.windows(2).all(|w| w[0] < w[1]));
+        if self.is_empty() || vnis.is_empty() {
+            return ValuePartition {
+                groups: Vec::new(),
+                unmatched: self.clone(),
+                uncertain: self.empty(),
+            };
+        }
+        let values: Vec<u128> = vnis.iter().map(|v| u128::from(*v)).collect();
+        let walked = self.run(&[], |ops| {
+            crate::partition::by_field(ops.dd, self.edge, bits::ENCAP_VNI, &values, key)
+        });
+        self.value_partition(walked, self.empty())
+    }
+
     fn value_partition(
         &self,
         walked: Option<crate::partition::ValueGroups>,

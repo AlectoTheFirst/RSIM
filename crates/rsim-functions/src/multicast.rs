@@ -9,7 +9,7 @@ use rsim_core::{
     ReasonCode, Rewrite, RulePredicate, SourceSpan, VrfId,
 };
 
-use crate::common::{Meta, push_nonempty};
+use crate::common::{Derived, Meta, push_nonempty};
 use crate::forwarding::meta_methods;
 
 /// One multicast route: an (S,G) route with a source, or a (*,G) route.
@@ -46,7 +46,23 @@ pub struct MulticastLookup {
     /// Why the routes are not known. With a reason, each multicast packet is
     /// `Unknown`.
     pub unknown: Option<String>,
+    /// The predicate of each route of each VRF, built from `routes`.
+    pub compiled: Derived<BTreeMap<VrfId, Vec<RulePredicate>>>,
 }
+
+impl MulticastLookup {
+    fn compiled(&self) -> &BTreeMap<VrfId, Vec<RulePredicate>> {
+        self.compiled.get_or_init(|| {
+            self.routes
+                .iter()
+                .map(|(v, rs)| (v.clone(), rs.iter().map(McastRoute::predicate).collect()))
+                .collect()
+        })
+    }
+}
+
+/// The predicate of the multicast destination ranges.
+static MULTICAST: std::sync::LazyLock<RulePredicate> = std::sync::LazyLock::new(multicast);
 
 /// The multicast destination ranges of IPv4 and IPv6.
 fn multicast() -> RulePredicate {
@@ -132,6 +148,11 @@ impl NetFunction for MulticastLookup {
             .map(|v| Dependency::RouteTable(self.meta.device.clone(), v.clone()))
             .collect()
     }
+    fn predicates(&self) -> Vec<&RulePredicate> {
+        std::iter::once(&*MULTICAST)
+            .chain(self.compiled().values().flatten())
+            .collect()
+    }
     fn successors(&self) -> Vec<FunctionId> {
         let mut v: Vec<FunctionId> = self
             .routes
@@ -146,7 +167,7 @@ impl NetFunction for MulticastLookup {
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let mut out = Vec::new();
-        let s = input.split(&multicast());
+        let s = input.split(&MULTICAST);
         let unicast = match &self.unicast {
             Some(next) => self.meta.forward(
                 s.unmatched,
@@ -210,11 +231,13 @@ impl NetFunction for MulticastLookup {
             .rpf_interface
             .as_ref()
             .or_else(|| ctx.ingress_interface.known());
-        for r in self.routes.get(vrf).into_iter().flatten() {
+        let predicates = self.compiled().get(vrf);
+        for (i, r) in self.routes.get(vrf).into_iter().flatten().enumerate() {
             if rest.is_empty() {
                 break;
             }
-            let sp = rest.split(&r.predicate());
+            let p = predicates.and_then(|ps| ps.get(i));
+            let sp = rest.split(p.expect("a predicate of each route"));
             rest = sp.unmatched;
             push_nonempty(
                 &mut out,
@@ -322,6 +345,45 @@ impl NetFunction for MulticastLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_multicast_lookup_keeps_the_predicate_of_each_route() {
+        let route = |group: &str| McastRoute {
+            source: None,
+            group: group.parse().unwrap(),
+            iif: None,
+            oifs: Vec::new(),
+            spans: Vec::new(),
+        };
+        let f = MulticastLookup {
+            meta: Meta {
+                id: FunctionId::new("r1/mcast"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            routes: BTreeMap::from([(
+                VrfId::new("default"),
+                vec![route("233.252.0.0/24"), route("233.252.1.0/24")],
+            )]),
+            unicast: None,
+            rpf_interface: None,
+            unknown: None,
+            compiled: Default::default(),
+        };
+        let first = f.predicates();
+        assert_eq!(first.len(), 3);
+        assert_eq!(*first[0], multicast());
+        assert_eq!(*first[1], route("233.252.0.0/24").predicate());
+        assert_eq!(*first[2], route("233.252.1.0/24").predicate());
+        assert!(
+            first
+                .iter()
+                .zip(f.predicates())
+                .all(|(a, b)| std::ptr::eq(*a, b))
+        );
+    }
 
     #[test]
     fn the_group_mac_has_the_low_23_bits_of_the_group() {

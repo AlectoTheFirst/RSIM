@@ -1290,6 +1290,7 @@ pub fn lower(
             }
             let meta = l.meta(d, &down_name, spans);
             l.out.functions.push(Arc::new(HostPort {
+                table: Default::default(),
                 meta,
                 port: PortId::new(&loc.1),
                 state: PortState::Down(reason),

@@ -12,7 +12,7 @@ use rsim_core::{
 };
 
 use crate::circuit::Tags;
-use crate::common::{Meta, push_nonempty};
+use crate::common::{Derived, Meta, push_nonempty};
 use crate::forwarding::meta_methods;
 
 /// The physical facts of one end of a link: the speed, the duplex and the
@@ -1419,6 +1419,52 @@ pub struct Layer3HandOff {
     /// that `macs` does not hold, for example the virtual MAC of a VRRP
     /// group. A frame to another MAC is then `Unknown`.
     pub unknown_mac_reason: Option<(String, Vec<rsim_core::SourceSpan>)>,
+    /// The predicates of the function, built from the other fields.
+    pub compiled: Derived<HandOffPredicates>,
+}
+
+/// The predicates of a [`Layer3HandOff`]: the MACs of the router, and the
+/// tags of `tagged` grouped by their next function and their TPID, in the
+/// order of the first tag of each group.
+#[derive(Debug)]
+pub struct HandOffPredicates {
+    mine: RulePredicate,
+    tagged: Vec<(Vec<VlanTag>, FunctionId, RulePredicate)>,
+}
+
+impl Layer3HandOff {
+    fn compiled(&self) -> &HandOffPredicates {
+        self.compiled.get_or_init(|| {
+            let mine = exact(Match {
+                dst_mac: MacCond::In(self.macs.clone()),
+                ..Match::any()
+            });
+            let mut groups: BTreeMap<(&FunctionId, u16), Vec<VlanTag>> = BTreeMap::new();
+            for (tag, next) in &self.tagged {
+                groups.entry((next, tag.tpid)).or_default().push(*tag);
+            }
+            let mut tagged: Vec<(Vec<VlanTag>, FunctionId, RulePredicate)> = groups
+                .into_iter()
+                .map(|((next, tpid), tags)| {
+                    let mut ranges: Vec<(u16, u16)> = Vec::new();
+                    for t in &tags {
+                        match ranges.last_mut() {
+                            Some(r) if r.1.checked_add(1) == Some(t.vlan) => r.1 = t.vlan,
+                            _ => ranges.push((t.vlan, t.vlan)),
+                        }
+                    }
+                    let p = exact(Match {
+                        vlan: PortCond::In(ranges),
+                        vlan_tpid: PortCond::one(tpid),
+                        ..Match::any()
+                    });
+                    (tags, next.clone(), p)
+                })
+                .collect();
+            tagged.sort_by_key(|(tags, _, _)| tags[0]);
+            HandOffPredicates { mine, tagged }
+        })
+    }
 }
 
 impl NetFunction for Layer3HandOff {
@@ -1459,6 +1505,12 @@ impl NetFunction for Layer3HandOff {
     fn reads(&self) -> Vec<Dependency> {
         Vec::new()
     }
+    fn predicates(&self) -> Vec<&RulePredicate> {
+        let c = self.compiled();
+        std::iter::once(&c.mine)
+            .chain(c.tagged.iter().map(|(_, _, p)| p))
+            .collect()
+    }
     fn successors(&self) -> Vec<FunctionId> {
         let mut v: Vec<FunctionId> = self.tagged.values().cloned().collect();
         v.extend(self.stacked.values().cloned());
@@ -1469,14 +1521,12 @@ impl NetFunction for Layer3HandOff {
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let fresh = ctx.cross_device();
+        let compiled = self.compiled();
         let stacked = |two: &PacketSet, out: &mut Vec<Branch>| {
             if self.stacked.is_empty() {
                 return two.clone();
             }
-            let s = two.split(&exact(Match {
-                dst_mac: MacCond::In(self.macs.clone()),
-                ..Match::any()
-            }));
+            let s = two.split(&compiled.mine);
             let mut rest = s.unmatched.union(&s.uncertain);
             let mut left = s.matched;
             for ((outer, inner), next) in &self.stacked {
@@ -1499,11 +1549,7 @@ impl NetFunction for Layer3HandOff {
             rest.union(&left)
         };
         with_two_tags(&self.meta, input, &fresh, state, stacked, |input| {
-            let mine = exact(Match {
-                dst_mac: MacCond::In(self.macs.clone()),
-                ..Match::any()
-            });
-            let s = input.split(&mine);
+            let s = input.split(&compiled.mine);
             let mut out = Vec::new();
             let other = match &self.unknown_mac_reason {
                 Some((why, spans)) => self
@@ -1537,17 +1583,18 @@ impl NetFunction for Layer3HandOff {
             );
             let mut rest = s.matched;
             let mut unclear = input.empty();
-            for (tag, next) in &self.tagged {
-                let t = rest.split(&Tags::one(*tag).predicate());
+            for (tags, next, predicate) in &compiled.tagged {
+                let t = rest.split(predicate);
                 unclear = unclear.union(&t.uncertain);
                 rest = t.unmatched;
+                let shown: Vec<String> = tags.iter().map(VlanTag::text).collect();
                 push_nonempty(
                     &mut out,
                     self.meta.forward(
                         t.matched.set_vlan(None),
                         next,
                         ReasonCode::LinkHandOff,
-                        format!("{} to {next}", tag.text()),
+                        format!("{} to {next}", shown.join(", ")),
                         fresh.clone(),
                         state,
                     ),
@@ -1609,6 +1656,7 @@ mod tests {
     fn the_hand_off_keeps_the_qos_class_and_clears_the_rest() {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let f = Layer3HandOff {
+            compiled: Default::default(),
             tags: TagRules::not_known(None),
             meta: Meta {
                 id: FunctionId::new("r1/handoff"),
@@ -1650,6 +1698,7 @@ mod tests {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let vrrp = Mac([0x00, 0x00, 0x5e, 0x00, 0x01, 0x01]);
         let mut f = Layer3HandOff {
+            compiled: Default::default(),
             tags: TagRules::not_known(None),
             meta: Meta {
                 id: FunctionId::new("r1/handoff"),
@@ -1736,6 +1785,7 @@ mod tests {
         );
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let h = Layer3HandOff {
+            compiled: Default::default(),
             meta: test_meta("r1/handoff/eth0"),
             macs: BTreeSet::from([mac]),
             untagged: None,
@@ -1782,6 +1832,7 @@ mod tests {
             tpid: 0x88a8,
         };
         let h = Layer3HandOff {
+            compiled: Default::default(),
             meta: test_meta("r1/handoff/eth0"),
             macs: BTreeSet::from([mac]),
             untagged: None,
@@ -1829,6 +1880,7 @@ mod tests {
     fn the_branches_of_the_hand_off_partition_frames_with_any_tags() {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let h = Layer3HandOff {
+            compiled: Default::default(),
             meta: test_meta("r1/handoff/eth0"),
             macs: BTreeSet::from([mac]),
             untagged: Some(FunctionId::new("r1/in/eth0")),
@@ -2166,6 +2218,54 @@ mod tests {
             [
                 (to("host-a"), alone(&[0x10, 0x11])),
                 (to("host-b"), alone(&[0x12])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hand_off_gives_1_branch_for_the_tags_of_each_interface() {
+        let mac = doc_mac(0x01);
+        let tag = VlanTag::dot1q;
+        let f = Layer3HandOff {
+            compiled: Default::default(),
+            tags: TagRules::not_known(None),
+            meta: test_meta("r1/handoff"),
+            macs: BTreeSet::from([mac]),
+            untagged: None,
+            unknown_mac_reason: None,
+            tagged: BTreeMap::from([
+                (tag(20), FunctionId::new("r1/in/eth0.20")),
+                (tag(21), FunctionId::new("r1/in/eth0.20")),
+                (tag(30), FunctionId::new("r1/in/eth0.30")),
+            ]),
+            stacked: BTreeMap::new(),
+        };
+        assert_eq!(f.predicates().len(), 3);
+        assert!(std::ptr::eq(f.predicates()[1], f.predicates()[1]));
+        let input = PacketSet::from_spec(
+            &SetArena::standalone(),
+            &SetSpec {
+                dst_mac: Some(vec![mac]),
+                vlan: Some(vec![(20, 21), (30, 30)]),
+                ..SetSpec::default()
+            },
+        );
+        let ctx = Context {
+            device: Attr::Known(DeviceId::new("sw1")),
+            ..Context::default()
+        };
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(
+            outcomes(&out),
+            [
+                (
+                    Outcome::Forward(FunctionId::new("r1/in/eth0.20")),
+                    format!("{}, {} to r1/in/eth0.20", tag(20).text(), tag(21).text())
+                ),
+                (
+                    Outcome::Forward(FunctionId::new("r1/in/eth0.30")),
+                    format!("{} to r1/in/eth0.30", tag(30).text())
+                ),
             ]
         );
     }

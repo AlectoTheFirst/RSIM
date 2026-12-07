@@ -26,14 +26,14 @@ use std::sync::Arc;
 
 use rsim_core::{
     AddrCond, EndpointId, FunctionId, InterfaceId, Match, NeighbourTarget, ObjectId, PROTO_TCP,
-    PROTO_UDP, PortCond, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
-    ValueCond, VrfId, ZoneId,
+    PROTO_UDP, PortCond, Prefix, RulePredicate, SourceSpan, ValueCond, VrfId, ZoneId,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, EdgeInterface, Endpoint, TwinBuilder};
 use rsim_functions::{
-    Egress, EgressMode, Fib, FirewallPolicy, Ingress, Link, Meta, Neighbour, NextHopResolution,
-    Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule, RuleAction, SessionCommit,
-    SessionLookup, StateActions, VendorProfile, VrfSelection, ZoneLookup, ZoneRole, ZoneScope,
+    Egress, EgressMode, Fib, FirewallPolicy, Ingress, Link, Meta, Neighbour, NeighbourTable,
+    NextHopResolution, Route, RouteKind, RouteLookup, RouteNextHop, RouteProtocol, Rule,
+    RuleAction, SessionCommit, SessionLookup, StateActions, VendorProfile, VrfSelection,
+    ZoneLookup, ZoneRole, ZoneScope,
 };
 
 use crate::profiles::{fortios, nxos};
@@ -211,7 +211,7 @@ struct Node {
     fib: Fib,
     /// The function that the route lookup gives a packet to.
     after_route: FunctionId,
-    neighbours: TriePrefixTable<Vec<Neighbour>>,
+    neighbours: NeighbourTable,
 }
 
 impl Node {
@@ -228,7 +228,7 @@ impl Node {
             peers: Vec::new(),
             fib: Fib::new(),
             after_route,
-            neighbours: TriePrefixTable::new(),
+            neighbours: NeighbourTable::new(),
         }
     }
 
@@ -277,17 +277,17 @@ impl Node {
 
     fn neighbour(&mut self, addr: IpAddr, iface: usize, target: NeighbourTarget, owner: &str) {
         let span = self.span();
-        let p = Prefix::host(addr);
-        let mut v = self.neighbours.get(&p).cloned().unwrap_or_default();
-        v.push(Neighbour {
-            interface: self.ifaces[iface].clone(),
-            target,
-            owner: owner.to_string(),
-            mac: None,
-            spans: vec![span],
-            assumption: None,
-        });
-        self.neighbours.insert(p, v);
+        self.neighbours.push(
+            addr,
+            Neighbour {
+                interface: self.ifaces[iface].clone(),
+                target,
+                owner: owner.to_string(),
+                mac: None,
+                spans: vec![span],
+                assumption: None,
+            },
+        );
     }
 
     /// The far end of a link at the gateway `addr`.

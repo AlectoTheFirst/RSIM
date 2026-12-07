@@ -39,8 +39,8 @@ pub use policy::{AclMatch, ConnState, FirewallPolicy, ZoneScope};
 pub use profile::{Overhead, PortTranslation, RuleAction, UnzonedInterface, VendorProfile};
 pub use qos::QosNotEvaluated;
 pub use routing::{
-    Neighbour, NextHopResolution, PolicyRoute, Route, RouteKind, RouteLookup, RouteNextHop,
-    RouteProtocol,
+    Neighbour, NeighbourTable, NextHopResolution, PolicyRoute, Route, RouteKind, RouteLookup,
+    RouteNextHop, RouteProtocol,
 };
 pub use rules::{Rule, RuleBody};
 pub use sdwan::{

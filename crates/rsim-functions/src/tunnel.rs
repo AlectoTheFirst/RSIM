@@ -581,13 +581,36 @@ impl NetFunction for VxlanDecap {
             Attr::Known(_) => input.difference(&vxlan),
             _ => input.difference(&all_vxlan),
         };
-        let mut rest = vxlan;
-        for (&vni, (segment, next)) in &self.vnis {
-            let part = rest.vxlan_vni(vni);
-            if part.is_empty() {
-                continue;
-            }
-            rest = rest.difference(&part);
+        // The VNIs with the same segment and the same next function form one
+        // group, in the order of the first VNI of each group.
+        let vnis: Vec<u32> = self.vnis.keys().copied().collect();
+        let mut targets: Vec<(&Segment, &FunctionId)> = Vec::new();
+        let mut ids: BTreeMap<(&Segment, &FunctionId), u32> = BTreeMap::new();
+        let keys: Vec<u32> = self
+            .vnis
+            .values()
+            .map(|(segment, next)| {
+                *ids.entry((segment, next)).or_insert_with(|| {
+                    targets.push((segment, next));
+                    u32::try_from(targets.len() - 1).expect("fewer VNIs than u32::MAX")
+                })
+            })
+            .collect();
+        let parts = vxlan.partition_by_vxlan_vni(&vnis, &|i| keys[i]);
+        let rest = parts.unmatched;
+        for g in parts.groups {
+            let (segment, next) = targets[g.key as usize];
+            let part = g.packets;
+            let shown = match g.values.as_slice() {
+                [i] => format!("VXLAN VNI {}", vnis[*i]),
+                v => format!(
+                    "VXLAN VNIs {}",
+                    v.iter()
+                        .map(|i| vnis[*i].to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
             let mut c = ctx.clone();
             match segment {
                 Segment::Vrf(v) => c.vrf = Attr::Known(v.clone()),
@@ -618,7 +641,7 @@ impl NetFunction for VxlanDecap {
                         inner,
                         next,
                         ReasonCode::Decapsulated,
-                        format!("VXLAN VNI {vni}, {segment}"),
+                        format!("{shown}, {segment}"),
                         c,
                         state,
                     )
@@ -1208,6 +1231,50 @@ mod tests {
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(out[0].reason.detail, format!("peer 192.0.2.2: {why}"));
         assert_eq!(out[0].assumption, None);
+    }
+
+    #[test]
+    fn the_decapsulation_gives_1_branch_for_the_vnis_of_each_segment_and_function() {
+        let s = FlowState::default();
+        let mut h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_UDP);
+        h.src_mac = FieldValue::Known(mac("00:00:5e:00:53:11"));
+        h.dst_mac = FieldValue::Known(mac("00:00:5e:00:53:00"));
+        let input = PacketSet::single(&SetArena::standalone(), &h);
+        let mut sent: Option<PacketSet> = None;
+        for vni in [50001, 50002, 50003] {
+            let mut e = encap(&[("192.0.2.2", PEER)]);
+            e.vnis = BTreeMap::from([(Segment::Vrf(VrfId::new(TENANT)), vni)]);
+            let out = e.apply(&input, &tenant(), &s);
+            let p = out[0].packets.clone();
+            sent = Some(sent.map_or(p.clone(), |a| a.union(&p)));
+        }
+        let mut d = decap(Ok(PEER));
+        let next = |n: &str| (Segment::Vrf(VrfId::new(TENANT)), FunctionId::new(n));
+        d.vnis = BTreeMap::from([
+            (50001, next("leaf2/in/Vlan3001")),
+            (50002, next("leaf2/in/Vlan3001")),
+            (50003, next("leaf2/in/Vlan3003")),
+        ]);
+        let out = d.apply(&sent.unwrap(), &underlay(), &s);
+        let forward: Vec<(Outcome, String)> = out
+            .iter()
+            .filter(|b| matches!(b.outcome, Outcome::Forward(_)))
+            .map(|b| (b.outcome.clone(), b.reason.detail.clone()))
+            .collect();
+        assert_eq!(
+            forward,
+            [
+                (
+                    Outcome::Forward(FunctionId::new("leaf2/in/Vlan3001")),
+                    format!("VXLAN VNIs 50001, 50002, VRF {TENANT}")
+                ),
+                (
+                    Outcome::Forward(FunctionId::new("leaf2/in/Vlan3003")),
+                    format!("VXLAN VNI 50003, VRF {TENANT}")
+                ),
+            ],
+            "{out:?}"
+        );
     }
 
     #[test]

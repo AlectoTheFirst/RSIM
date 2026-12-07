@@ -15,9 +15,9 @@ use rsim_engine::{
     check_contract, check_partition, check_structure,
 };
 use rsim_functions::{
-    AclMatch, Egress, EgressMode, ExitMark, FirewallPolicy, Meta, Neighbour, NextHopResolution,
-    OverlaySelect, OverlayTunnel, PortIngress, Rule, RuleAction, StateAction, Tag, TunnelState,
-    Unmatched, UnzonedInterface, VxlanDecap, ZoneLookup, ZoneRole,
+    AclMatch, Egress, EgressMode, ExitMark, FirewallPolicy, Meta, Neighbour, NeighbourTable,
+    NextHopResolution, OverlaySelect, OverlayTunnel, PortIngress, Rule, RuleAction, StateAction,
+    Tag, TunnelState, Unmatched, UnzonedInterface, VxlanDecap, ZoneLookup, ZoneRole,
 };
 use rsim_topologies::*;
 
@@ -79,7 +79,7 @@ fn the_partition_check_finds_lost_duplicated_and_unequal_packets() {
 #[test]
 fn two_owners_behind_one_link_are_two_owners() {
     let dev = Dev::new("r1", nxos());
-    let mut table: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
+    let mut table = NeighbourTable::new();
     let n = |owner: &str| Neighbour {
         interface: InterfaceId::new("eth1"),
         target: rsim_core::NeighbourTarget::Link,
@@ -88,10 +88,7 @@ fn two_owners_behind_one_link_are_two_owners() {
         spans: Vec::new(),
         assumption: None,
     };
-    table.insert(
-        Prefix::host(ip("10.0.0.9")),
-        vec![n("router-a"), n("router-b")],
-    );
+    table.insert(ip("10.0.0.9"), vec![n("router-a"), n("router-b")]);
     let f = NextHopResolution {
         meta: dev.meta("nexthop", 1, 1),
         neighbours: table,
@@ -120,7 +117,7 @@ fn a_missing_neighbour_of_an_incomplete_table_names_the_address_the_device_and_t
     let dev = Dev::new("r1", nxos());
     let f = NextHopResolution {
         meta: dev.meta("nexthop", 1, 1),
-        neighbours: TriePrefixTable::new(),
+        neighbours: NeighbourTable::new(),
         complete: false,
         egress: BTreeMap::from([(InterfaceId::new("eth1"), fid("r1/out/eth1"))]),
         point_to_point: BTreeMap::new(),
@@ -1697,6 +1694,7 @@ fn an_egress_consumer_after_the_unicast_branch_of_a_multicast_lookup_does_not_bu
     b.add(r1.ingress("eth0", "vrf", 1));
     b.add(r1.vrf(&[], "mroute", 2));
     b.add(rsim_functions::MulticastLookup {
+        compiled: Default::default(),
         meta: Meta::new("r1/mroute", "r1", &profile),
         routes: [(
             rsim_core::VrfId::new("default"),
@@ -1764,10 +1762,10 @@ fn mac_loop() -> TwinBuilder {
             10,
         ));
         let mut nh = r.nexthop(&[(gw, "eth1", Target::Link(peer))], &["eth1"], 20);
-        let mut table: TriePrefixTable<Vec<Neighbour>> = TriePrefixTable::new();
-        let mut n = nh.neighbours.get(&Prefix::host(ip(gw))).unwrap()[0].clone();
+        let mut table = NeighbourTable::new();
+        let mut n = nh.neighbours.get(ip(gw)).next().unwrap().clone();
         n.mac = Some(rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x53, peer_mac]));
-        table.insert(Prefix::host(ip(gw)), vec![n]);
+        table.insert(ip(gw), vec![n]);
         nh.neighbours = table;
         b.add(nh);
         let mut out = r.egress(

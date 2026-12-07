@@ -1420,6 +1420,7 @@ mod tests {
             );
         }
         b.add(Layer3HandOff {
+            compiled: Default::default(),
             tags: rsim_functions::TagRules::not_known(None),
             meta: meta("r1/handoff/eth0", "r1"),
             macs: BTreeSet::from([r1_mac]),
@@ -1441,6 +1442,7 @@ mod tests {
 
         // Bystander router r2 with a different MAC: drops with wrong-MAC.
         b.add(Layer3HandOff {
+            compiled: Default::default(),
             tags: rsim_functions::TagRules::not_known(None),
             meta: meta("r2/handoff/eth0", "r2"),
             macs: BTreeSet::from([r2_mac]),
