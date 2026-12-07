@@ -851,141 +851,181 @@ fn shares_subtrees(a: &Answer) -> bool {
             .all(|r| matches!(&r.body, RunBody::Walked(n) if n.len() < r.branch_count()))
 }
 
-fn walk_cases() -> Vec<WalkCase> {
-    let mut unknown = udp("172.31.10.20", 40000, "10.20.0.53", 53);
-    unknown.src_port = FieldValue::Unknown;
-    unknown.dscp = FieldValue::Unknown;
-    vec![
-        WalkCase {
-            name: "fan",
-            twin: fan_twin(),
-            ingress: Some(("r1", "eth0")),
-            headers: vec![
-                tcp("192.0.2.1", 40000, "198.51.100.1", 80),
-                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
-            ],
-            check: shares_subtrees,
-        },
-        WalkCase {
-            name: "fan IPv6",
-            twin: small_fan_twin(),
-            ingress: Some(("r1", "eth0")),
-            headers: vec![
-                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
-                udp("2001:db8::1", 40001, "2001:db8:1::1", 53),
-            ],
-            check: |a| has_memo_hit(a) && delivers_with_replies(a),
-        },
-        WalkCase {
-            name: "routing loop",
-            twin: loop_twin(),
-            ingress: Some(("r1", "eth0")),
-            headers: vec![
-                tcp("10.1.0.10", 40000, "10.9.0.1", 80),
-                tcp("10.1.0.10", 40001, "10.9.0.2", 22),
-                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
-            ],
-            check: has_loop,
-        },
-        WalkCase {
-            name: "routing loop IPv6",
-            twin: loop_twin(),
-            ingress: Some(("r1", "eth0")),
-            headers: vec![
-                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
-                udp("2001:db8::1", 40001, "2001:db8:1::2", 53),
-            ],
-            check: has_loop,
-        },
-        WalkCase {
-            name: "MAC loop",
-            twin: mac_loop_twin(),
-            ingress: Some(("r1", "eth1")),
-            headers: vec![
-                tcp("192.0.2.10", 40000, "203.0.113.1", 80),
-                tcp("192.0.2.11", 40001, "203.0.113.2", 443),
-                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
-            ],
-            check: has_loop,
-        },
-        WalkCase {
-            name: "MAC loop IPv6",
-            twin: mac_loop_twin(),
-            ingress: Some(("r1", "eth1")),
-            headers: vec![
-                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
-                udp("2001:db8::1", 40001, "2001:db8:1::2", 53),
-            ],
-            check: has_loop,
-        },
-        WalkCase {
-            name: "session loop",
-            twin: session_loop_twin(),
-            ingress: Some(("r1", "eth0")),
-            headers: vec![
-                tcp("192.0.2.1", 40000, "198.51.100.1", 80),
-                tcp("192.0.2.2", 40000, "198.51.100.1", 80),
-            ],
-            check: has_loop,
-        },
-        WalkCase {
-            name: "circuit",
-            twin: equinix_twin(),
-            ingress: None,
-            headers: vec![tcp("192.0.2.10", 40000, "192.0.2.20", 443)],
-            check: |a| has_tagged_step(a) && !a.replies.is_empty(),
-        },
-        WalkCase {
-            name: "switched site",
-            twin: layer2_twin(),
-            ingress: None,
-            headers: vec![
-                tcp("192.0.2.10", 40000, "198.51.100.20", 443),
-                udp("192.0.2.10", 40001, "198.51.100.20", 53),
-            ],
-            check: has_tagged_step,
-        },
-        WalkCase {
-            name: "unknown fields",
-            twin: mini_twin(),
-            ingress: None,
-            headers: vec![unknown, udp("172.31.10.21", 40001, "10.20.0.53", 53)],
-            check: |a| {
-                a.summary.iter().any(|p| {
-                    p.packets
-                        .witness()
-                        .is_some_and(|w| w.original.src_port == FieldValue::Unknown)
-                })
-            },
-        },
-        WalkCase {
-            name: "source NAT with an unknown port",
-            twin: snat_port_twin(),
-            ingress: None,
-            headers: vec![udp("172.31.10.20", 40000, "10.20.0.53", 53)],
-            check: |a| matches!(a.verdict(), Some(Verdict::Unknown(_))),
-        },
-    ]
+/// Runs `c` with no sweep and with each sweep of `SWEEPS`, checks the answer
+/// with no sweep, and asserts that each sweep gives the same answer. Returns
+/// the number of freed nodes of each sweep.
+fn sweep_case(c: &WalkCase) -> [usize; SWEEPS.len()] {
+    let mut freed = [0usize; SWEEPS.len()];
+    let off = run_case(c, Sweep::Off);
+    assert!((c.check)(&off), "{}: {:?}", c.name, off.summary);
+    let want = render(&off);
+    for (i, sweep) in SWEEPS.into_iter().enumerate() {
+        let a = run_case(c, sweep);
+        assert_eq!(render(&a), want, "{} {sweep:?}", c.name);
+        freed[i] = a
+            .runs
+            .iter()
+            .map(|r| r.input.arena().freed_nodes())
+            .sum::<usize>();
+    }
+    freed
 }
 
 #[test]
-fn a_sweep_changes_no_answer_of_a_shared_subtree_a_loop_a_tag_ipv6_or_an_unknown_field() {
-    let mut freed = [0usize; SWEEPS.len()];
-    for c in walk_cases() {
-        let off = run_case(&c, Sweep::Off);
-        assert!((c.check)(&off), "{}: {:?}", c.name, off.summary);
-        let want = render(&off);
-        for (i, sweep) in SWEEPS.into_iter().enumerate() {
-            let a = run_case(&c, sweep);
-            assert_eq!(render(&a), want, "{} {sweep:?}", c.name);
-            freed[i] += a
-                .runs
-                .iter()
-                .map(|r| r.input.arena().freed_nodes())
-                .sum::<usize>();
-        }
-    }
+fn a_sweep_changes_no_answer_of_a_shared_subtree() {
+    sweep_case(&WalkCase {
+        name: "fan",
+        twin: fan_twin(),
+        ingress: Some(("r1", "eth0")),
+        headers: vec![
+            tcp("192.0.2.1", 40000, "198.51.100.1", 80),
+            tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+        ],
+        check: shares_subtrees,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_an_ipv6_shared_subtree_with_replies() {
+    sweep_case(&WalkCase {
+        name: "fan IPv6",
+        twin: small_fan_twin(),
+        ingress: Some(("r1", "eth0")),
+        headers: vec![
+            tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            udp("2001:db8::1", 40001, "2001:db8:1::1", 53),
+        ],
+        check: |a| has_memo_hit(a) && delivers_with_replies(a),
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_routing_loop() {
+    sweep_case(&WalkCase {
+        name: "routing loop",
+        twin: loop_twin(),
+        ingress: Some(("r1", "eth0")),
+        headers: vec![
+            tcp("10.1.0.10", 40000, "10.9.0.1", 80),
+            tcp("10.1.0.10", 40001, "10.9.0.2", 22),
+            tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+        ],
+        check: has_loop,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_an_ipv6_routing_loop() {
+    sweep_case(&WalkCase {
+        name: "routing loop IPv6",
+        twin: loop_twin(),
+        ingress: Some(("r1", "eth0")),
+        headers: vec![
+            tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            udp("2001:db8::1", 40001, "2001:db8:1::2", 53),
+        ],
+        check: has_loop,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_mac_loop() {
+    sweep_case(&WalkCase {
+        name: "MAC loop",
+        twin: mac_loop_twin(),
+        ingress: Some(("r1", "eth1")),
+        headers: vec![
+            tcp("192.0.2.10", 40000, "203.0.113.1", 80),
+            tcp("192.0.2.11", 40001, "203.0.113.2", 443),
+            tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+        ],
+        check: has_loop,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_an_ipv6_mac_loop() {
+    sweep_case(&WalkCase {
+        name: "MAC loop IPv6",
+        twin: mac_loop_twin(),
+        ingress: Some(("r1", "eth1")),
+        headers: vec![
+            tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            udp("2001:db8::1", 40001, "2001:db8:1::2", 53),
+        ],
+        check: has_loop,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_session_loop() {
+    sweep_case(&WalkCase {
+        name: "session loop",
+        twin: session_loop_twin(),
+        ingress: Some(("r1", "eth0")),
+        headers: vec![
+            tcp("192.0.2.1", 40000, "198.51.100.1", 80),
+            tcp("192.0.2.2", 40000, "198.51.100.1", 80),
+        ],
+        check: has_loop,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_tag_of_a_circuit() {
+    sweep_case(&WalkCase {
+        name: "circuit",
+        twin: equinix_twin(),
+        ingress: None,
+        headers: vec![tcp("192.0.2.10", 40000, "192.0.2.20", 443)],
+        check: |a| has_tagged_step(a) && !a.replies.is_empty(),
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_tag_of_a_switched_site() {
+    sweep_case(&WalkCase {
+        name: "switched site",
+        twin: layer2_twin(),
+        ingress: None,
+        headers: vec![
+            tcp("192.0.2.10", 40000, "198.51.100.20", 443),
+            udp("192.0.2.10", 40001, "198.51.100.20", 53),
+        ],
+        check: has_tagged_step,
+    });
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_an_unknown_field_and_frees_nodes_with_each_sweep() {
+    let mut unknown = udp("172.31.10.20", 40000, "10.20.0.53", 53);
+    unknown.src_port = FieldValue::Unknown;
+    unknown.dscp = FieldValue::Unknown;
+    let freed = sweep_case(&WalkCase {
+        name: "unknown fields",
+        twin: mini_twin(),
+        ingress: None,
+        headers: vec![unknown, udp("172.31.10.21", 40001, "10.20.0.53", 53)],
+        check: |a| {
+            a.summary.iter().any(|p| {
+                p.packets
+                    .witness()
+                    .is_some_and(|w| w.original.src_port == FieldValue::Unknown)
+            })
+        },
+    });
     assert!(freed.iter().all(|n| *n > 0), "{freed:?}");
+}
+
+#[test]
+fn a_sweep_changes_no_answer_of_a_source_nat_with_an_unknown_port() {
+    sweep_case(&WalkCase {
+        name: "source NAT with an unknown port",
+        twin: snat_port_twin(),
+        ingress: None,
+        headers: vec![udp("172.31.10.20", 40000, "10.20.0.53", 53)],
+        check: |a| matches!(a.verdict(), Some(Verdict::Unknown(_))),
+    });
 }
 
 const WALK_ADDRS: [&str; 9] = [
