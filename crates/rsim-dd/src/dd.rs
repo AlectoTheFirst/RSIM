@@ -2170,4 +2170,10 @@ mod tests {
             other => panic!("the validator gave {other:?}"),
         }
     }
+
+    #[test]
+    #[should_panic(expected = "levels of an arena")]
+    fn an_arena_with_a_level_at_the_free_level_is_refused() {
+        let _ = Dd::new(u32::MAX);
+    }
 }

@@ -519,3 +519,34 @@ proptest! {
         prop_assert_eq!(&part.unmatched, &rest);
     }
 }
+
+#[test]
+fn a_split_by_1_prefix_and_a_partition_by_1_prefix_agree_on_an_unknown_address() {
+    let arena = SetArena::standalone();
+    let cases = [
+        ("198.51.100.2", "198.51.100.1", "0.0.0.0/0"),
+        ("198.51.100.2", "198.51.100.1", "198.51.100.0/24"),
+        ("198.51.100.2", "198.51.100.1", "::/0"),
+        ("2001:db8::2", "2001:db8::1", "198.51.100.0/24"),
+        ("2001:db8::2", "2001:db8::1", "::/0"),
+    ];
+    for (src, dst, prefix) in cases {
+        let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_UDP);
+        let unknown = PacketSet::single(&arena, &h).rewrite(&rsim_core::Rewrite {
+            dst_ip: Some(FieldValue::Unknown),
+            ..rsim_core::Rewrite::default()
+        });
+        let p: Prefix = prefix.parse().unwrap();
+        let split = unknown.split_prefix(AddrField::Dst, p);
+        let mut t: TriePrefixTable<()> = TriePrefixTable::new();
+        t.insert(p, ());
+        let part = unknown.partition_by_prefix(AddrField::Dst, &t);
+        assert!(
+            split.matched.is_empty() && part.matched.is_empty(),
+            "{prefix}"
+        );
+        assert_eq!(split.unmatched, part.unmatched, "{prefix}");
+        assert_eq!(split.uncertain, part.uncertain, "{prefix}");
+        assert_eq!(split.uncertain, unknown, "{prefix}");
+    }
+}

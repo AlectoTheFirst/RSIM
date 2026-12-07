@@ -365,3 +365,98 @@ impl NetFunction for DestinationNat {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{SessionCommit, SessionLookup, StateActions};
+    use rsim_core::{DeviceId, Header, MatchFields, Outcome, PROTO_UDP, SetArena, VrfId};
+
+    fn meta(device: &str, name: &str) -> Meta {
+        Meta {
+            id: FunctionId::new(format!("{device}/{name}")),
+            device: device.into(),
+            provenance: Vec::new(),
+            processing_delay_ns: None,
+            profile: "test".into(),
+        }
+    }
+
+    fn ctx(device: &str) -> Context {
+        Context {
+            device: Attr::Known(DeviceId::new(device)),
+            vrf: Attr::Known(VrfId::new("default")),
+            ..Context::default()
+        }
+    }
+
+    fn lookup(device: &str) -> SessionLookup {
+        SessionLookup {
+            meta: meta(device, "lookup"),
+            next: FunctionId::new(format!("{device}/nat")),
+            states: StateActions::default(),
+        }
+    }
+
+    /// The packets and the flow state after the session lookup, the source
+    /// NAT to `addr` with an allocated port and the session commit of
+    /// `device`.
+    fn through(device: &str, addr: &str, input: &PacketSet, state: &FlowState) -> Branch {
+        let nat = SourceNat::new(
+            meta(device, "nat"),
+            ObjectId::new("snat"),
+            vec![(
+                None,
+                Rule::new(
+                    "1",
+                    RulePredicate::exact(MatchFields::any()),
+                    NatAction::Translate {
+                        addr: addr.parse().unwrap(),
+                        port: PortTranslation::Allocate,
+                    },
+                ),
+            )],
+            FunctionId::new(format!("{device}/commit")),
+        );
+        let commit = SessionCommit {
+            meta: meta(device, "commit"),
+            next: FunctionId::new(format!("{device}/out")),
+            keep_untranslated: true,
+        };
+        let mut b = lookup(device).apply(input, &ctx(device), state);
+        assert_eq!(b.len(), 1);
+        let first = b.remove(0);
+        let mut b = nat.apply(&first.packets, &first.ctx, &first.state);
+        assert_eq!(b.len(), 1);
+        let second = b.remove(0);
+        let mut b = commit.apply(&second.packets, &second.ctx, &second.state);
+        assert_eq!(b.len(), 1);
+        b.remove(0)
+    }
+
+    #[test]
+    fn a_reply_to_a_port_that_a_later_nat_allocated_again_is_unknown_at_the_first_session() {
+        let h = Header::request(
+            "192.0.2.10".parse().unwrap(),
+            "203.0.113.53".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .with_src_port(40000)
+        .with_dst_port(53);
+        let input = PacketSet::single(&SetArena::standalone(), &h);
+        let one = through("fw1", "198.51.100.1", &input, &FlowState::new());
+        let two = through("fw2", "198.51.100.1", &one.packets, &one.state);
+        let reply = two.packets.reply();
+        let out = lookup("fw1").apply(&reply, &ctx("fw1"), &two.state);
+        assert!(!out.is_empty());
+        for b in &out {
+            assert_ne!(
+                b.reason.code,
+                ReasonCode::SessionMatched,
+                "{}",
+                b.reason.detail
+            );
+            assert_eq!(b.outcome, Outcome::Unknown, "{}", b.reason.detail);
+        }
+    }
+}

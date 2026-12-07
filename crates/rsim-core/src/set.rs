@@ -1035,13 +1035,13 @@ mod tests {
         .into();
         let a = RulePredicate::exact(m.clone());
         let b = RulePredicate::exact(m.clone());
-        let c = RulePredicate::bounded(Match::any().with_protocol(ValueCond::one(17)), m.clone());
+        let c = RulePredicate::bounded(m.clone(), Match::any().with_protocol(ValueCond::one(17)));
         let base = SetBase::build([&a, &b, &c]).unwrap();
         assert_eq!(base.compiled.len(), 2);
         let both = base.compiled[&m];
         assert!(both.definite.is_some() && both.upper.is_some());
-        let definite_only = base.compiled[c.definite()];
-        assert!(definite_only.definite.is_some() && definite_only.upper.is_none());
+        let upper_only = base.compiled[c.upper()];
+        assert!(upper_only.definite.is_none() && upper_only.upper.is_some());
         let arena = SetArena::new(&base, None);
         let found = arena.run(|ops| Ok((ops.predicate(&m, false)?, ops.predicate(&m, true)?)));
         assert_eq!(found, Some((both.definite.unwrap(), both.upper.unwrap())));

@@ -150,6 +150,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_room_of_a_table_saturates() {
+        let table = Unique::default();
+        assert!(!table.has_room(usize::MAX));
+        assert!(Unique::build(&[node(0, 0, 0)], 1, 0).has_room(1));
+    }
+
     proptest! {
         #[test]
         fn the_table_finds_each_node_as_a_hash_map_does(
