@@ -547,6 +547,25 @@ pub struct OspfProfile {
     pub unknown_speed_kbps: Option<u64>,
 }
 
+/// The connected routes that a redistribution of the connected routes
+/// leaves out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectedRule {
+    /// The subnet of each up OSPF interface: the address of the interface
+    /// with its prefix length, with the host bits cleared. FRR
+    /// `ospfd/ospf_zebra.c`, `ospf_distribute_check_connected`, called from
+    /// `ospf_redistribute_check` for `ZEBRA_ROUTE_CONNECT`.
+    InterfaceSubnet,
+    /// No route. FRR `ospf6d/ospf6_zebra.c`, `ospf6_zebra_read_route`,
+    /// leaves out only the link-local prefixes, and
+    /// `ospf6d/ospf6_asbr.c`, `ospf6_asbr_redistribute_add`, has no check of
+    /// the interface prefixes.
+    NoRoute,
+    /// The subnet of each up OSPF interface, and the subnet of a loopback
+    /// with a prefix length shorter than a host route is not known.
+    NotKnown,
+}
+
 /// The rule that sets the forwarding address of an AS-external LSA to the
 /// gateway of the redistributed route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +635,26 @@ impl OspfProfile {
         }
     }
 
+    /// The connected routes that a redistribution of the connected routes
+    /// leaves out.
+    ///
+    /// - FRR OSPFv2: `ConnectedRule::InterfaceSubnet`.
+    /// - FRR OSPFv3: `ConnectedRule::NoRoute`.
+    /// - IOS-XE, IOS-XR and NX-OS: `ConnectedRule::NotKnown`. Cisco document
+    ///   18722, "Redistributing Connected Networks into OSPF", states the
+    ///   rule for Cisco IOS 12.1(3) and later only.
+    pub fn connected_rule(&self, version: Version) -> ConnectedRule {
+        match (self.platform, version) {
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => {
+                ConnectedRule::InterfaceSubnet
+            }
+            (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V3) => {
+                ConnectedRule::NoRoute
+            }
+            (Platform::Iosxe | Platform::Iosxr | Platform::Nxos, _) => ConnectedRule::NotKnown,
+        }
+    }
+
     /// The cost of a loopback with the configured cost `configured` and
     /// the cost `collected` of the collected database.
     ///
@@ -624,7 +663,9 @@ impl OspfProfile {
     ///   (FRR issue 2922).
     /// - FRR OSPFv3: the collected cost, else the configured cost, else 0.
     ///   `ospf6d` takes `ipv6 ospf6 cost` from FRR 9.1 (FRR pull request
-    ///   14787), and the releases before it take 0.
+    ///   14787), and the releases before it take 0. A configured cost that
+    ///   differs from the collected cost is not known, because the release
+    ///   of FRR is not known.
     /// - IOS-XE, IOS-XR and NX-OS: the configured cost, else the collected
     ///   cost, else 1 for OSPFv2 (the loopback cost of the Cisco platforms,
     ///   an owner decision) and 0 for OSPFv3 (RFC 5340 section 4.4.3.9).
@@ -633,16 +674,19 @@ impl OspfProfile {
         version: Version,
         configured: Option<u32>,
         collected: Option<u32>,
-    ) -> u32 {
+    ) -> Option<u32> {
         match (self.platform, version) {
             (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V2) => {
-                collected.unwrap_or(0)
+                Some(collected.unwrap_or(0))
             }
             (Platform::FrrTraditional | Platform::FrrDatacenter, Version::V3) => {
-                collected.or(configured).unwrap_or(0)
+                match (configured, collected) {
+                    (Some(a), Some(b)) if a != b => None,
+                    _ => Some(collected.or(configured).unwrap_or(0)),
+                }
             }
-            (_, Version::V2) => configured.or(collected).unwrap_or(1),
-            (_, Version::V3) => configured.or(collected).unwrap_or(0),
+            (_, Version::V2) => Some(configured.or(collected).unwrap_or(1)),
+            (_, Version::V3) => Some(configured.or(collected).unwrap_or(0)),
         }
     }
 

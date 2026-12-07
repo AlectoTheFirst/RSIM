@@ -1410,12 +1410,14 @@ fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
 #[test]
 fn the_frr_loopback_cost_is_the_collected_cost_else_0_and_ospfv3_takes_the_configured_cost() {
     let frr = OspfProfile::of(Platform::FrrTraditional);
-    assert_eq!(frr.loopback_cost(Version::V2, Some(5), None), 0);
-    assert_eq!(frr.loopback_cost(Version::V2, Some(5), Some(7)), 7);
-    assert_eq!(frr.loopback_cost(Version::V2, None, None), 0);
-    assert_eq!(frr.loopback_cost(Version::V3, Some(5), None), 5);
-    assert_eq!(frr.loopback_cost(Version::V3, Some(5), Some(7)), 7);
-    assert_eq!(frr.loopback_cost(Version::V3, None, None), 0);
+    assert_eq!(frr.loopback_cost(Version::V2, Some(5), None), Some(0));
+    assert_eq!(frr.loopback_cost(Version::V2, Some(5), Some(7)), Some(7));
+    assert_eq!(frr.loopback_cost(Version::V2, None, None), Some(0));
+    assert_eq!(frr.loopback_cost(Version::V3, Some(5), None), Some(5));
+    assert_eq!(frr.loopback_cost(Version::V3, None, Some(7)), Some(7));
+    assert_eq!(frr.loopback_cost(Version::V3, Some(7), Some(7)), Some(7));
+    assert_eq!(frr.loopback_cost(Version::V3, Some(5), Some(7)), None);
+    assert_eq!(frr.loopback_cost(Version::V3, None, None), Some(0));
 }
 
 #[test]
