@@ -448,6 +448,45 @@ fn a_prefix_that_bgp_installs_in_the_round_before_is_a_bgp_prefix_of_the_igp_vie
 }
 
 #[test]
+fn a_redistributed_ebgp_route_of_an_ospf_loopback_is_a_bgp_prefix_of_the_igp_view_after_the_rounds()
+{
+    // n1 redistributes a static route of 192.0.2.2/32, the loopback of x2
+    // that x1 has from OSPF, to x1 over eBGP. No collected BGP route of x1
+    // holds the prefix.
+    let n1 = fixture("n1-config.txt")
+        .replace(
+            "ip route 203.0.113.128/26 Null0\n",
+            "ip route 203.0.113.128/26 Null0\nip route 192.0.2.2/32 Null0\n",
+        )
+        .replace(
+            "    network 203.0.113.128/26\n",
+            "    network 203.0.113.128/26\n    redistribute static route-map ALL\n",
+        )
+        .replace(
+            "route-map FROM-ISP permit 10\n",
+            "route-map ALL permit 10\nroute-map FROM-ISP permit 10\n",
+        );
+    let e = assemble(inputs_with(&n1, &fixture("x1-config.txt")));
+    let b = e.bgp_routing.as_ref().unwrap();
+    let x1 = ("x1".to_string(), "default".to_string());
+    let p: rsim_core::Prefix = "192.0.2.2/32".parse().unwrap();
+    let held = b.installed.get(&x1).expect("the BGP routes of x1");
+    assert!(
+        held.routes.contains_key(&p) || held.unknown.contains(&p),
+        "{held:?}"
+    );
+    let r = format!("{:?}", b.igp[&x1].resolve(ip("192.0.2.2")));
+    assert!(r.contains("Unknown"), "{r}");
+    let notes = e.notes.get("estate").cloned().unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("routing rounds:") && !n.contains("did not settle")),
+        "{notes:?}"
+    );
+}
+
+#[test]
 fn a_redistribution_that_is_not_lowered_on_n1_makes_each_bgp_route_of_its_component_not_computed() {
     let n1 = fixture("n1-config.txt").replace(
         "    network 203.0.113.128/26\n",

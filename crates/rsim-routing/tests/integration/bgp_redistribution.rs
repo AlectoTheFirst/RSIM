@@ -448,6 +448,23 @@ fn a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes() {
 }
 
 #[test]
+fn an_importing_vrf_with_no_tunnel_end_gives_an_unknown_imported_route() {
+    let mut input = fabric();
+    for p in input
+        .processes
+        .iter_mut()
+        .filter(|p| p.device == "l2" && p.vrf == "A")
+    {
+        p.targets.evpn_next_hop = None;
+    }
+    let r = compute(&input, &View::default()).unwrap();
+    let Some(RouteState::Unknown(u)) = get(&r, &at("l2", "A", "10.1.1.0/24")) else {
+        panic!("{:?}", get(&r, &at("l2", "A", "10.1.1.0/24")));
+    };
+    assert!(u.to_string().contains("tunnel end not known"), "{u}");
+}
+
+#[test]
 fn a_vrf_leak_by_route_target_copies_the_selection_with_weight_0_and_once() {
     let mut input = BgpInput::default();
     let mut a = BgpProcess::new("d1", "A", Some(Platform::Iosxe), Asn(65000), v4("10.0.0.1"));

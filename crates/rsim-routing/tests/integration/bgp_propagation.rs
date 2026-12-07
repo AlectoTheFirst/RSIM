@@ -336,6 +336,165 @@ fn next_hop_self_sets_the_next_hop_on_a_confederation_ebgp_session() {
 }
 
 #[test]
+fn a_leaked_path_gets_the_local_address_as_its_next_hop_on_a_confederation_ebgp_session() {
+    use rsim_routing::bgp::Leaked;
+    let mut lab = confederation_pair();
+    lab.proc("r1").platform = Some(Platform::FrrDatacenter);
+    let mut p = ibgp("192.0.2.9", &[64500]);
+    p.leaked = Some(Box::new(Leaked {
+        vrf: "red".to_string(),
+        evpn: false,
+    }));
+    let out = transfer(&lab, &p).0;
+    assert_eq!(sent(&out).next_hop, Some(ip("10.0.0.1")));
+    assert_eq!(sent(&out).leaked, None);
+}
+
+#[test]
+fn a_leaked_path_to_an_ibgp_peer_is_not_known_on_cisco_and_gets_the_local_address_on_frr() {
+    use rsim_routing::bgp::Leaked;
+    let mut p = ibgp("192.0.2.9", &[64500]);
+    p.leaked = Some(Box::new(Leaked {
+        vrf: "red".to_string(),
+        evpn: false,
+    }));
+    for platform in [Platform::Iosxe, Platform::Nxos, Platform::Iosxr] {
+        let mut lab = pair(65001);
+        lab.proc("r1").platform = Some(platform);
+        match transfer(&lab, &p).0 {
+            Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
+            o => panic!("{platform:?}: {o:?}"),
+        }
+    }
+    let mut lab = pair(65001);
+    lab.proc("r1").platform = Some(Platform::FrrDatacenter);
+    assert_eq!(sent(&transfer(&lab, &p).0).next_hop, Some(ip("10.0.0.1")));
+    lab.neighbor_mut("r1", "10.0.0.2").next_hop_self = NextHopSelf::On;
+    assert!(matches!(transfer(&lab, &p).0, Offer::Unknown(_)));
+}
+
+/// r1 of `platform` with an export policy to r2 that prepends `prepend`
+/// and the plain `remove-private-as`.
+fn private_lab(platform: Platform, prepend: &[u32]) -> Lab {
+    let mut lab = Lab::default();
+    lab.router("r1", platform, 65001, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 65002, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    let mut c = Clause::new(10, true);
+    if !prepend.is_empty() {
+        c.sets.push(SetAction::AsPathPrepend(
+            prepend.iter().map(|&a| Asn(a)).collect(),
+        ));
+    }
+    lab.proc("r1").policy.policies.insert(
+        "OUT".into(),
+        RoutePolicy {
+            name: "OUT".into(),
+            body: PolicyBody::RouteMap(vec![c]),
+            spans: Vec::new(),
+        },
+    );
+    let n = lab.neighbor_mut("r1", "10.0.0.2");
+    n.export_policy = Some("OUT".into());
+    n.remove_private_as = RemovePrivateAs::Plain;
+    lab
+}
+
+#[test]
+fn the_order_of_remove_private_as_and_the_export_policy_is_not_known_on_iosxr_and_iosxe() {
+    for platform in [Platform::Iosxr, Platform::Iosxe] {
+        let lab = private_lab(platform, &[65020]);
+        match transfer(&lab, &ibgp("192.0.2.9", &[65010])).0 {
+            Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
+            o => panic!("{platform:?}: {o:?}"),
+        }
+    }
+}
+
+#[test]
+fn remove_private_as_on_a_path_with_public_and_private_as_numbers_is_not_known_on_iosxr_and_iosxe()
+{
+    for platform in [Platform::Iosxr, Platform::Iosxe] {
+        let lab = private_lab(platform, &[]);
+        match transfer(&lab, &ibgp("192.0.2.9", &[65010, 64500])).0 {
+            Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
+            o => panic!("{platform:?}: {o:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_iosxe_sender_in_graceful_shutdown_with_no_send_community_is_not_known() {
+    let mut lab = pair(65002);
+    let n = lab.neighbor_mut("r1", "10.0.0.2");
+    n.graceful_shutdown = true;
+    n.send_community = false;
+    match transfer(&lab, &ebgp("192.0.2.9", &[64500])).0 {
+        Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn replace_as_of_nxos_puts_the_local_as_once_into_an_as_set() {
+    use rsim_routing::bgp::{AsSegment, SegmentKind};
+    let mut lab = Lab::default();
+    lab.router("r1", Platform::Nxos, 64496, "10.255.0.1");
+    lab.router("r2", Platform::Iosxe, 64511, "10.255.0.2");
+    lab.peer("r1", "10.0.0.1", "r2", "10.0.0.2");
+    lab.neighbor_mut("r1", "10.0.0.2").remove_private_as = RemovePrivateAs::ReplaceAs;
+    let mut p = ibgp("192.0.2.9", &[64500]);
+    p.as_path = AsPath {
+        segments: vec![
+            AsSegment {
+                kind: SegmentKind::Sequence,
+                asns: vec![Asn(64500)],
+            },
+            AsSegment {
+                kind: SegmentKind::Set,
+                asns: vec![Asn(65010), Asn(65011), Asn(64501)],
+            },
+        ],
+    };
+    let out = transfer(&lab, &p).0;
+    let set = sent(&out)
+        .as_path
+        .segments
+        .iter()
+        .find(|s| s.kind == SegmentKind::Set)
+        .cloned();
+    assert_eq!(
+        set,
+        Some(AsSegment {
+            kind: SegmentKind::Set,
+            asns: vec![Asn(64496), Asn(64501)],
+        })
+    );
+}
+
+#[test]
+fn an_iosxe_export_policy_that_prepends_the_last_as_runs_remove_private_as_in_both_orders() {
+    let mut lab = pair(65002);
+    let mut c = Clause::new(10, true);
+    c.sets.push(SetAction::AsPathPrependLastAs(1));
+    lab.proc("r1").policy.policies.insert(
+        "OUT".into(),
+        RoutePolicy {
+            name: "OUT".into(),
+            body: PolicyBody::RouteMap(vec![c]),
+            spans: Vec::new(),
+        },
+    );
+    let n = lab.neighbor_mut("r1", "10.0.0.2");
+    n.export_policy = Some("OUT".into());
+    n.remove_private_as = RemovePrivateAs::Plain;
+    match transfer(&lab, &ibgp("192.0.2.9", &[65010])).0 {
+        Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
 fn an_export_policy_that_sets_the_present_next_hop_keeps_it_on_an_ebgp_session() {
     use rsim_routing::bgp::NextHopSet;
     let mut lab = pair(65002);

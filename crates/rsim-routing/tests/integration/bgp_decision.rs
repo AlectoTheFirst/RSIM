@@ -946,3 +946,26 @@ fn smith_set_ignores_dominated_unknown_router_id_when_winners_tie_and_handles_la
     let ow = rsim_routing::bgp::order_winners(&cycle, &options, Some(&profile)).unwrap();
     assert_eq!(ow, Some(vec![0, 1, 2]));
 }
+
+#[test]
+fn a_graceful_shutdown_path_above_another_path_by_weight_or_local_preference_is_not_known_on_nxos()
+{
+    let mut g = ebgp("192.0.2.1", &[64500]);
+    g.communities
+        .insert(rsim_routing::bgp::Community::GRACEFUL_SHUTDOWN);
+    g.weight = 100;
+    let n = ebgp("192.0.2.2", &[64501]);
+    let reason = |c: &[BgpPath]| match best_of(c, &BgpOptions::default(), Platform::Nxos) {
+        Decision::Unknown(u) => u.reason,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(reason(&[g.clone(), n.clone()]), Reason::VendorRuleNotKnown);
+    g.weight = 0;
+    g.local_pref = Some(200);
+    assert_eq!(reason(&[g.clone(), n.clone()]), Reason::VendorRuleNotKnown);
+    g.local_pref = Some(50);
+    match best_of(&[g, n], &BgpOptions::default(), Platform::Nxos) {
+        Decision::Best { best, .. } => assert_eq!(best, 1),
+        other => panic!("{other:?}"),
+    }
+}
