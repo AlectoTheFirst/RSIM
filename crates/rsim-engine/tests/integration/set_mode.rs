@@ -12,7 +12,8 @@ use rsim_core::{
     Reason, ReasonCode, RulePredicate, SourceSpan, Verdict, VrfId,
 };
 use rsim_engine::{
-    Answer, ExecOptions, Executor, Query, ReplyResult, Summary, Sweep, Twin, TwinBuilder,
+    Answer, ExecOptions, Executor, Mode, PATH_RUN_ROOM, Query, ReplyResult, SET_RUN_ROOM, Summary,
+    Sweep, Twin, TwinBuilder,
 };
 use rsim_functions::{EgressMode, Ingress, McastRoute, Meta, MulticastLookup};
 use rsim_topologies::*;
@@ -587,4 +588,26 @@ fn a_query_near_the_node_budget_gives_the_same_answer_with_each_sweep() {
         }
     }
     assert!(split);
+}
+
+#[test]
+fn a_large_query_does_not_change_the_start_capacity_of_a_later_arena() {
+    let twin = mini_enterprise(MiniOpts::default()).build().unwrap();
+    let small = Query::path(&twin, &udp("172.31.10.20", 40000, "10.20.0.53", 53));
+    Executor::new(&twin).run(&small).unwrap();
+    let capacity = || [Mode::Path, Mode::Set].map(|m| twin.run_arena(None, m).node_capacity());
+    let before = capacity();
+    assert!(before[0] >= PATH_RUN_ROOM && before[0] < 2 * PATH_RUN_ROOM);
+    assert!(before[1] >= SET_RUN_ROOM && before[1] < 2 * SET_RUN_ROOM);
+    let spec = rsim_core::SetSpec {
+        src_ip: Some(vec!["172.31.10.0/24".parse().unwrap()]),
+        dst_ip: Some(vec!["10.0.0.0/8".parse().unwrap()]),
+        protocol: Some(vec![(PROTO_TCP, PROTO_TCP), (PROTO_UDP, PROTO_UDP)]),
+        ..rsim_core::SetSpec::default()
+    };
+    let large = Query::set(PacketSet::from_spec(&twin.arena(None), &spec));
+    let a = Executor::new(&twin).run(&large).unwrap();
+    let most = a.runs.iter().map(|r| r.input.arena().local_nodes()).max();
+    assert!(most > Some(4096), "{most:?}");
+    assert_eq!(capacity(), before);
 }

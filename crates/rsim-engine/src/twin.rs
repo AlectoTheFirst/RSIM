@@ -11,7 +11,15 @@ use rsim_core::{
     Prefix, PrefixTable, Reason, ReasonCode, SetArena, SetBase, SourceSpan, TriePrefixTable,
 };
 
-use crate::answer::{Ingress, IngressBasis};
+use crate::answer::{Ingress, IngressBasis, Mode};
+
+/// The nodes and the cache entries that the arena of a run of a path query
+/// has room for at its start.
+pub const PATH_RUN_ROOM: usize = 256;
+
+/// The nodes and the cache entries that the arena of a run of a set query
+/// has room for at its start.
+pub const SET_RUN_ROOM: usize = 4096;
 
 /// A host that sends and receives packets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -619,22 +627,21 @@ impl Twin {
         &self.base
     }
 
-    /// A new arena for the packet sets of one query, with the table room of
-    /// the earlier summary arenas on this twin (`SetArena::for_summary`).
+    /// A new arena for the packet sets of one query. Its tables start empty.
     pub fn arena(&self, budget: Option<usize>) -> Arc<SetArena> {
-        SetArena::for_summary(&self.base, budget)
+        SetArena::new(&self.base, budget)
     }
 
-    /// A new arena for one run of a query, with the table room of the
-    /// earlier runs on this twin (`SetArena::for_run`).
-    pub fn run_arena(&self, budget: Option<usize>) -> Arc<SetArena> {
-        SetArena::for_run(&self.base, budget)
-    }
-
-    /// A new arena for the summaries of a query, with the table room of the
-    /// earlier summary arenas on this twin (`SetArena::for_summary`).
-    pub fn summary_arena(&self) -> Arc<SetArena> {
-        SetArena::for_summary(&self.base, None)
+    /// A new arena for one run of a query of the mode `mode`. Its tables
+    /// start with room for [`PATH_RUN_ROOM`] nodes for a path query and
+    /// [`SET_RUN_ROOM`] nodes for a set query, at most the budget, and grow
+    /// with the nodes of the run.
+    pub fn run_arena(&self, budget: Option<usize>, mode: Mode) -> Arc<SetArena> {
+        let room = match mode {
+            Mode::Path => PATH_RUN_ROOM,
+            Mode::Set => SET_RUN_ROOM,
+        };
+        SetArena::with_room(&self.base, budget, room)
     }
 
     /// The fault of the frozen base, if its validation fails.
