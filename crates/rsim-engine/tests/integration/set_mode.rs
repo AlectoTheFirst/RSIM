@@ -591,6 +591,23 @@ fn a_query_near_the_node_budget_gives_the_same_answer_with_each_sweep() {
 }
 
 #[test]
+fn the_run_arena_of_a_path_query_through_3_devices_holds_its_nodes_from_the_start() {
+    let twin = mini_twin();
+    let q = Query::path(twin, &udp("172.31.10.20", 40000, "10.20.0.53", 53));
+    let opts = ExecOptions {
+        sweep: Sweep::Off,
+        ..ExecOptions::default()
+    };
+    let a = Executor::with_options(twin, opts).run(&q).unwrap();
+    let start = twin.run_arena(None, Mode::Path).node_capacity();
+    let [r] = a.runs.as_slice() else {
+        panic!("{} runs", a.runs.len())
+    };
+    assert!(r.input.arena().local_nodes() > 4096);
+    assert_eq!(r.input.arena().node_capacity(), start);
+}
+
+#[test]
 fn a_large_query_does_not_change_the_start_capacity_of_a_later_arena() {
     let twin = mini_enterprise(MiniOpts::default()).build().unwrap();
     let small = Query::path(&twin, &udp("172.31.10.20", 40000, "10.20.0.53", 53));
