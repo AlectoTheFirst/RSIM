@@ -129,9 +129,18 @@ fn sections(host: &str, vlan: u16) -> BTreeMap<String, (Vec<u8>, String)> {
 }
 
 fn account() -> BTreeMap<String, (Vec<u8>, String)> {
+    account_with_tpid(None)
+}
+
+/// The account with the `tagProtocolId` `p2_tpid` on the port p2.
+fn account_with_tpid(p2_tpid: Option<&str>) -> BTreeMap<String, (Vec<u8>, String)> {
     let port = |uuid: &str| {
+        let mut encapsulation = json!({"type": "DOT1Q"});
+        if let (Some(t), "p2") = (p2_tpid, uuid) {
+            encapsulation["tagProtocolId"] = json!(t);
+        }
         json!({"uuid": uuid, "name": format!("lab-{uuid}"), "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
-               "encapsulation": {"type": "DOT1Q"}})
+               "encapsulation": encapsulation})
     };
     let colo = |p: &str, tag: u16| {
         json!({"accessPoint": {"type": "COLO", "port": {"uuid": p},
@@ -273,6 +282,147 @@ fn the_bound_ports_are_not_edge_ports_and_the_twin_is_the_same_from_2_runs() {
     let fabric = &one.fabric[ACCT];
     assert_eq!(fabric.len(), 1);
     assert_eq!(fabric[0].verdict, rsim_ingest::equinix::Verdict::Lowered);
+}
+
+/// sw-b with the routed port Ethernet1/49 and the address 192.0.2.2/24 on
+/// its sub-interface of VLAN 200.
+fn routed_sw_b() -> Input {
+    let config = "hostname sw-b
+interface Ethernet1/49
+  no switchport
+  no shutdown
+interface Ethernet1/49.200
+  encapsulation dot1q 200
+  ip address 192.0.2.2/24
+  no shutdown
+";
+    let link = |i: &str, n: u64| LinkRow {
+        interface: i.into(),
+        mac: Some("00:00:5e:00:53:02".into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("sw-b", "links", "b4", n),
+    };
+    let ifs: Vec<String> = ["Ethernet1/49", "Ethernet1/49.200"]
+        .iter()
+        .map(|i| format!(r#"{{"interface":"{i}","admin_state":"up","state":"up"}}"#))
+        .collect();
+    let sections = BTreeMap::from([
+        (
+            "lldp".to_string(),
+            r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[]}}"#.to_string(),
+        ),
+        (
+            "interfaces".to_string(),
+            format!(
+                r#"{{"TABLE_interface":{{"ROW_interface":[{}]}}}}"#,
+                ifs.join(",")
+            ),
+        ),
+        ("version".to_string(), r#"{"host_name":"sw-b"}"#.to_string()),
+    ])
+    .into_iter()
+    .map(|(k, v)| (k.clone(), (v.into_bytes(), format!("sw-b/{k}"))))
+    .collect();
+    Input::Nxos {
+        name: "sw-b".into(),
+        config: config.as_bytes().to_vec(),
+        file: "sw-b/config".into(),
+        collected: Collected {
+            routes: vec![RouteRow {
+                vrf: "default".into(),
+                prefix: "192.0.2.0/24".into(),
+                protocol: "direct".into(),
+                selected: true,
+                next_hop: None,
+                interface: Some("Ethernet1/49.200".into()),
+                kind: None,
+                span: row_span("sw-b", "routes", "b1", 0),
+                distance: None,
+                metric: None,
+            }],
+            links: vec![link("Ethernet1/49", 0), link("Ethernet1/49.200", 1)],
+            ..Collected::default()
+        },
+        sections,
+    }
+}
+
+#[test]
+fn a_fabric_port_with_a_tpid_that_the_device_port_does_not_read_is_unknown() {
+    let sw_a = |far: (&str, &str)| Input::Nxos {
+        name: "sw-a".into(),
+        config: switch("sw-a", 100, "192.0.2.1").into_bytes(),
+        file: "sw-a/config".into(),
+        collected: collected("sw-a", 100, ("192.0.2.10", H1), far),
+        sections: sections("sw-a", 100),
+    };
+    let switched = |tpid: Option<&str>| {
+        let mut v = inputs();
+        v[2] = Input::Equinix {
+            name: ACCT.into(),
+            sections: account_with_tpid(tpid),
+        };
+        v
+    };
+    let routed = |tpid: Option<&str>| {
+        vec![
+            sw_a(("192.0.2.2", "00:00:5e:00:53:02")),
+            routed_sw_b(),
+            Input::Equinix {
+                name: ACCT.into(),
+                sections: account_with_tpid(tpid),
+            },
+        ]
+    };
+    for (what, inputs, dst, function) in [
+        (
+            "switch port",
+            switched as fn(Option<&str>) -> Vec<Input>,
+            "192.0.2.20",
+            "sw-b/port/Ethernet1/49/in",
+        ),
+        (
+            "routed port",
+            routed,
+            "192.0.2.2",
+            "sw-b/handoff/Ethernet1/49",
+        ),
+    ] {
+        let t = assemble(inputs(Some("0x8100")))
+            .builder
+            .build()
+            .expect("the twin builds");
+        let a = run(&t, "192.0.2.10", dst);
+        assert!(
+            matches!(a.verdict(), Some(Verdict::Deliver(_))),
+            "{what}: {:?} {:#?}",
+            a.verdict(),
+            steps(&a)
+        );
+        let t = assemble(inputs(Some("0x88A8")))
+            .builder
+            .build()
+            .expect("the twin builds");
+        let a = run(&t, "192.0.2.10", dst);
+        let s = steps(&a);
+        assert_eq!(
+            a.branches()
+                .iter()
+                .map(|b| b.verdict.kind())
+                .collect::<Vec<_>>(),
+            [VerdictKind::Unknown],
+            "{what}: {s:#?}"
+        );
+        assert!(
+            s.contains(&format!(
+                "{function} TPID of the frame not read by the port"
+            )),
+            "{what}: {s:#?}"
+        );
+    }
 }
 
 const NE_MAC: &str = "00:00:5e:00:53:31";

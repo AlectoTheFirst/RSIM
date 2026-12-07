@@ -197,7 +197,7 @@ fn switch(
         let port = PortId::new(p);
         let native = native.map(|v| bd(name, v));
         fns.push(Arc::new(PortIngress {
-            tags: rsim_functions::TagRules::not_known(None),
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: dev.meta(&format!("{p}/in"), line, line),
             port: port.clone(),
             native: native.clone(),

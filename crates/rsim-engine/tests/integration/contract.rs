@@ -311,7 +311,7 @@ fn port_ingress_unknown_vlan_is_unknown() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let port_in = PortIngress {
-        tags: rsim_functions::TagRules::not_known(None),
+        tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         meta: Meta::new("sw1/p1/in", "sw1", &profile),
         port: PortId::new("eth0"),
         native: None,

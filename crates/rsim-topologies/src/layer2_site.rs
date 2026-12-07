@@ -62,7 +62,7 @@ pub fn layer2_site() -> TwinBuilder {
     // Router.
     add!(Layer3HandOff {
         compiled: Default::default(),
-        tags: rsim_functions::TagRules::not_known(None),
+        tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         meta: r.meta("handoff", 1, 1),
         macs: BTreeSet::from([R1_MAC]),
         untagged: Some(r.id("in/eth0")),
@@ -154,7 +154,7 @@ pub fn layer2_site() -> TwinBuilder {
     for (n, (native, tagged), peer, up) in &sw_ports {
         let p = port(&format!("port/{n}"));
         add!(PortIngress {
-            tags: rsim_functions::TagRules::not_known(None),
+            tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: sw.meta(&format!("port/{n}/in"), 40, 40),
             port: p.clone(),
             native: native.clone(),
@@ -229,7 +229,7 @@ pub fn layer2_site() -> TwinBuilder {
 
     // Access point.
     add!(PortIngress {
-        tags: rsim_functions::TagRules::not_known(None),
+        tags: rsim_functions::TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
         meta: ap.meta("port/1/in", 60, 60),
         port: port("port/1"),
         native: Some(lan.clone()),

@@ -386,6 +386,12 @@ pub const FILTERS: FilterRules = FilterRules {
 /// a sub-interface takes the unhandled lines of its parent port.
 pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 
+/// The TPIDs of a VLAN tag that a port of IOS-XE reads: 0x8100, the default
+/// Ethertype of the line `dot1q tunneling ethertype` in the source of
+/// [`SECOND_DOT1Q_TPID`]. That line is unhandled. A frame with another TPID
+/// is `Unknown`.
+pub const PORT_TPIDS: &[u16] = &[SECOND_DOT1Q_TPID];
+
 /// The tag rules of a switch port of IOS-XE. A frame of VLAN 0 goes to the
 /// native VLAN on a trunk and is dropped on an access port: "Troubleshoot
 /// Unknown Protocol Drops in Catalyst 9000 Switches", Cisco document
@@ -401,7 +407,7 @@ pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 /// the handling of a frame with the tag of the native VLAN has no source and
 /// is `Unknown`.
 pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
-    let mut t = rsim_functions::TagRules::not_known(native);
+    let mut t = rsim_functions::TagRules::not_known(PORT_TPIDS, native);
     if trunk {
         t.priority_tagged = rsim_functions::TagAction::Native;
         t.native_tagged = rsim_functions::TagAction::Native;

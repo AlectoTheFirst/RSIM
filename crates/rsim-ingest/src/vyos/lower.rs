@@ -948,7 +948,7 @@ pub fn lower_in(
         });
         l.add(Layer3HandOff {
             compiled: Default::default(),
-            tags: rsim_functions::TagRules::not_known(None),
+            tags: rsim_functions::TagRules::not_known(crate::vyos::profile::PORT_TPIDS, None),
             meta,
             macs: BTreeSet::from([m]),
             unknown_mac_reason,

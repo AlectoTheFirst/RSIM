@@ -77,6 +77,16 @@ impl<'a> L<'a> {
     pub(crate) fn id(&self, f: &str) -> FunctionId {
         FunctionId::new(format!("{}/{f}", self.dev))
     }
+    /// The TPIDs of a VLAN tag that a port of the device reads, from the
+    /// profile of its vendor. A vendor with none gives no TPID.
+    pub(crate) fn port_tpids(&self) -> &'static [u16] {
+        match self.profile.name.as_str() {
+            "nxos" => super::profile::PORT_TPIDS,
+            "iosxe" => crate::iosxe::profile::PORT_TPIDS,
+            "iosxr" => crate::iosxr::profile::PORT_TPIDS,
+            _ => &[],
+        }
+    }
     /// The span of line 1 of the config, in the base config for a candidate
     /// config.
     pub(crate) fn first_line(&self) -> SourceSpan {
@@ -865,7 +875,7 @@ pub fn lower_state(
         let meta = l.meta(&f, spans);
         l.add(rsim_functions::Layer3HandOff {
             compiled: Default::default(),
-            tags: rsim_functions::TagRules::not_known(None),
+            tags: rsim_functions::TagRules::not_known(l.port_tpids(), None),
             meta,
             macs,
             untagged: members
