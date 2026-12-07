@@ -22,7 +22,7 @@ use super::config::{
     AclAction, AddrSpec, Config, Interface, Lines, NatKind, NatRole, NatTarget, PortSpec,
 };
 use super::names::Names;
-use crate::collected::{Collected, Typed};
+use crate::collected::{Collected, RouteProtocol, Typed};
 use crate::links::{External, Summary};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
 use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
@@ -1733,12 +1733,12 @@ impl L<'_> {
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let protocol = &*rows[0].protocol;
+                let protocol = &rows[0].protocol;
                 let kind = match protocol {
-                    "direct" => RouteKind::Connected,
-                    "local" => RouteKind::Local,
+                    RouteProtocol::Direct => RouteKind::Connected,
+                    RouteProtocol::Local => RouteKind::Local,
                     _ => route_kind(
-                        super::profile::protocol_word(protocol),
+                        super::profile::protocol_word(protocol.as_str()),
                         super::profile::LEARNED_WORDS,
                         super::profile::STATIC_WORDS,
                     ),
@@ -1791,7 +1791,10 @@ impl L<'_> {
                 // not fall to a shorter prefix.
                 let problem = if let Some(why) = &vxlan_problem {
                     Some(why.as_str())
-                } else if rows.iter().any(|r| matches!(&*r.protocol, "hsrp" | "vrrp")) {
+                } else if rows
+                    .iter()
+                    .any(|r| matches!(r.protocol, RouteProtocol::Hsrp | RouteProtocol::Vrrp))
+                {
                     Some("route of a gateway group not active on this switch")
                 } else {
                     None
@@ -2036,17 +2039,19 @@ impl L<'_> {
                 continue;
             };
             routes.entry(p).or_insert_with(|| {
-                if super::profile::protocol_word(&r.protocol).starts_with("ospf") {
+                if super::profile::protocol_word(r.protocol.as_str()).starts_with("ospf") {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
                         class: ospf.class(p),
                     }
-                } else if no_statics && super::profile::protocol_word(&r.protocol) == "static" {
+                } else if no_statics
+                    && super::profile::protocol_word(r.protocol.as_str()) == "static"
+                {
                     rsim_guard::CollectedRoute {
                         protocol: r.protocol.to_string(),
                         class: rsim_guard::Class::Seeded,
                     }
-                } else if super::profile::protocol_word(&r.protocol) == "bgp"
+                } else if super::profile::protocol_word(r.protocol.as_str()) == "bgp"
                     && let Some(b) = &bgp
                 {
                     rsim_guard::CollectedRoute {
@@ -2054,7 +2059,7 @@ impl L<'_> {
                         class: b.class(p),
                     }
                 } else {
-                    guard_route(&r.protocol)
+                    guard_route(r.protocol.as_str())
                 }
             });
         }
@@ -2078,7 +2083,10 @@ impl L<'_> {
             col.routes
                 .iter()
                 .filter(|r| r.selected && *r.vrf == *vrf)
-                .filter_map(|r| Some((r.prefix.value()?, r.distance, r.metric))),
+                .filter_map(|r| {
+                    let (d, m) = (r.distance.map(u64::from), r.metric.map(u64::from));
+                    Some((r.prefix.value()?, d, m))
+                }),
         );
         if record {
             crate::scenario::finish(
@@ -2141,7 +2149,7 @@ fn guard_route(word: &str) -> rsim_guard::CollectedRoute {
 fn path_of(r: &crate::collected::RouteRow, vrf: &str, names: &Names) -> Path {
     let hop = r.next_hop.as_ref().map(Typed::text);
     let (gateway, other) = match hop.as_deref() {
-        Some(g) if *r.protocol != *"direct" => {
+        Some(g) if r.protocol != RouteProtocol::Direct => {
             let (addr, suffix) = match g.split_once('%') {
                 Some((a, v)) => (a, Some(v)),
                 None => (g, None),
@@ -2180,7 +2188,7 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
                     .contains_key(&(vrf.to_string(), prefix.to_string(), g.text()))
             })
         });
-        let target = if *rows[0].protocol == *"local" {
+        let target = if rows[0].protocol == RouteProtocol::Local {
             Target::Local
         } else if rows.iter().any(|r| {
             r.interface
@@ -2188,7 +2196,11 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
                 .is_some_and(|i| i.eq_ignore_ascii_case("null0"))
         }) {
             Target::Null
-        } else if tunnelled || rows.iter().any(|r| matches!(&*r.protocol, "hsrp" | "vrrp")) {
+        } else if tunnelled
+            || rows
+                .iter()
+                .any(|r| matches!(r.protocol, RouteProtocol::Hsrp | RouteProtocol::Vrrp))
+        {
             Target::Unknown
         } else {
             Target::Paths(rows.iter().map(|r| path_of(r, vrf, names)).collect())

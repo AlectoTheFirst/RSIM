@@ -273,7 +273,7 @@ fn a_kept_route_whose_collected_metric_differs_from_the_base_is_unknown_after_a_
             {
                 for r in &mut collected.routes {
                     let p: rsim_core::Prefix = r.prefix.value().unwrap();
-                    if *r.protocol == *"ospf-1" && p.contains(target) {
+                    if r.protocol.as_str() == "ospf-1" && p.contains(target) {
                         r.distance = Some(110);
                         r.metric = Some(30);
                     }

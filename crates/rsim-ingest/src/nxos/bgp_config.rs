@@ -746,7 +746,7 @@ pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
     for r in col
         .routes
         .iter()
-        .filter(|r| r.selected && super::profile::protocol_word(&r.protocol) == "bgp")
+        .filter(|r| r.selected && super::profile::protocol_word(r.protocol.as_str()) == "bgp")
     {
         let e = by.entry((r.vrf.to_string(), r.prefix.text())).or_default();
         let hop = r
