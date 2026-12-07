@@ -22,7 +22,7 @@ use super::lower::{L, iface_addr};
 use super::names::Names;
 use super::profile::{ACCESS_VLAN, DEFAULT_MODE_IS_ACCESS, NATIVE_VLAN, STATE_WORDS, VPC_GUIDE};
 use super::state::{self, State};
-use crate::collected::Collected;
+use crate::collected::{Collected, Typed};
 use crate::links::{External, PortVlans, Summary, VlanInfo, VpcSummary};
 use crate::scenario::Pass;
 
@@ -121,7 +121,7 @@ impl L<'_> {
                     .links
                     .iter()
                     .find(|r| names.resolve(&r.interface) == i.name)
-                    .and_then(|r| Some((state::mac(r.mac.as_deref()?)?, r.span.clone()))),
+                    .and_then(|r| Some((state::mac(&r.mac.as_ref()?.text())?, r.span.clone()))),
                 virtual_gateway: !i.fhrp.is_empty() || i.anycast_gateway,
                 ..Gateway::default()
             };
@@ -626,7 +626,7 @@ impl L<'_> {
         sum.next_hops = col
             .routes
             .iter()
-            .filter_map(|r| r.next_hop.as_deref())
+            .filter_map(|r| r.next_hop.as_ref().map(Typed::text))
             .filter_map(|g| g.split('%').next()?.parse().ok())
             .collect();
         sum.next_hops.extend(
@@ -636,10 +636,10 @@ impl L<'_> {
         );
         for n in &col.neighbours {
             let iface = names.resolve(&n.interface);
-            if let (Some(v), Ok(ip), Some(m)) = (
+            if let (Some(v), Some(ip), Some(m)) = (
                 svi_vlan(&iface).filter(|_| svis.contains_key(&iface)),
-                n.ip.parse::<IpAddr>(),
-                n.mac.as_deref().and_then(state::mac),
+                n.ip.value(),
+                n.mac.as_ref().and_then(|m| state::mac(&m.text())),
             ) {
                 sum.arp.push((Some(v), ip, m, n.span.clone()));
             }
@@ -1113,7 +1113,7 @@ impl L<'_> {
         let mut own_rows: BTreeMap<(u16, Mac), (String, SourceSpan)> = BTreeMap::new();
         let mut rows: BTreeMap<(u16, Mac), Vec<(String, SourceSpan)>> = BTreeMap::new();
         for r in &col.macs {
-            let (Ok(v), Some(m)) = (u16::try_from(r.vlan), state::mac(&r.mac)) else {
+            let (Ok(v), Some(m)) = (u16::try_from(r.vlan), state::mac(&r.mac.text())) else {
                 continue;
             };
             if !vlans.contains(&v) {

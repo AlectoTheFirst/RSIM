@@ -37,11 +37,11 @@ fn inputs_of(devices: Vec<triangle::Device>) -> Vec<Input> {
                 .enumerate()
                 .map(|(i, (prefix, protocol, hop, iface))| RouteRow {
                     vrf: "default".into(),
-                    prefix: prefix.clone(),
-                    protocol: protocol.clone(),
+                    prefix: prefix.into(),
+                    protocol: protocol.as_str().into(),
                     selected: true,
-                    next_hop: hop.clone(),
-                    interface: iface.clone(),
+                    next_hop: hop.as_ref().map(Into::into),
+                    interface: iface.as_deref().map(Into::into),
                     kind: None,
                     span: row_span(&name, "routes", "b1", i as u64),
                     distance: None,
@@ -53,8 +53,8 @@ fn inputs_of(devices: Vec<triangle::Device>) -> Vec<Input> {
                 .iter()
                 .enumerate()
                 .map(|(i, (iface, mac))| LinkRow {
-                    interface: iface.clone(),
-                    mac: Some(mac.clone()),
+                    interface: iface.as_str().into(),
+                    mac: Some(mac.into()),
                     admin_up: None,
                     oper_state: None,
                     parent: None,
@@ -67,9 +67,9 @@ fn inputs_of(devices: Vec<triangle::Device>) -> Vec<Input> {
                 .iter()
                 .enumerate()
                 .map(|(i, (iface, ip, mac))| NeighbourRow {
-                    interface: iface.clone(),
-                    ip: ip.clone(),
-                    mac: Some(mac.clone()),
+                    interface: iface.as_str().into(),
+                    ip: ip.into(),
+                    mac: Some(mac.into()),
                     state: Some("REACHABLE".into()),
                     span: row_span(&name, "neighbours", "b3", i as u64),
                 })
@@ -275,8 +275,8 @@ fn a_kept_route_whose_collected_metric_differs_from_the_base_is_unknown_after_a_
                 && name == "r1"
             {
                 for r in &mut collected.routes {
-                    let p: rsim_core::Prefix = r.prefix.parse().unwrap();
-                    if r.protocol == "ospf-1" && p.contains(target) {
+                    let p: rsim_core::Prefix = r.prefix.value().unwrap();
+                    if *r.protocol == *"ospf-1" && p.contains(target) {
                         r.distance = Some(110);
                         r.metric = Some(30);
                     }
@@ -858,7 +858,7 @@ fn inputs_with_free_ports() -> Vec<Input> {
         {
             collected.links.push(LinkRow {
                 interface: "Ethernet1/4".into(),
-                mac: Some(triangle::mac(n + 1, 4)),
+                mac: Some(triangle::mac(n + 1, 4).into()),
                 admin_up: None,
                 oper_state: None,
                 parent: None,

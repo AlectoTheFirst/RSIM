@@ -45,7 +45,7 @@ fn route(vrf: &str, prefix: &str, protocol: &str, iface: &str, hop: Option<&str>
         prefix: prefix.into(),
         protocol: protocol.into(),
         selected: true,
-        next_hop: hop.map(str::to_string),
+        next_hop: hop.map(Into::into),
         interface: Some(iface.into()),
         kind: None,
         span: row_span("leaf1", "routes", "b1", 0),
@@ -1562,7 +1562,7 @@ fn a_vrf_with_bgp_and_no_rows_is_unknown_outside_its_connected_routes() {
             "vrf context RED\n  ip route 0.0.0.0/0 192.0.2.9\n",
         );
     let mut col = collected();
-    col.routes.retain(|r| r.vrf != "RED");
+    col.routes.retain(|r| *r.vrf != *"RED");
     let e = estate_of(config.as_bytes(), col);
     let unhandled = &e.coverage["leaf1"].unhandled;
     assert!(
@@ -1721,7 +1721,7 @@ fn a_next_hop_that_resolves_through_a_gateway_group_route_is_unknown() {
 fn a_direct_route_with_an_address_of_the_switch_as_next_hop_is_connected() {
     let mut col = collected();
     for r in &mut col.routes {
-        if r.vrf == "default" && r.prefix == "192.0.2.0/26" {
+        if *r.vrf == *"default" && r.prefix == "192.0.2.0/26" {
             r.next_hop = Some("192.0.2.2".into());
         }
     }

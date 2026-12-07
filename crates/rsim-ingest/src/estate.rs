@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::bgp::{self, SessionSections};
 use crate::bgp_peers::{BgpConfig, InterfaceAddresses, address_of};
-use crate::collected::{self, Collected};
+use crate::collected::{self, Collected, Typed};
 use crate::coverage::{Coverage, Table, classify};
 use crate::facts::{self, DeviceFacts};
 use crate::links::{BgpPeerFact, PortAddress, Summary};
@@ -2368,7 +2368,7 @@ fn assemble_pass(
                     }
                 };
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.clone()),
+                    col.routes.iter().map(|r| r.vrf.to_string()),
                     vyos::dynamic_vrfs(&doc),
                 );
                 let table = vyos::table(&tables);
@@ -2391,11 +2391,11 @@ fn assemble_pass(
                             continue;
                         }
                         col.links.push(collected::LinkRow {
-                            interface: i.name.clone(),
-                            mac: Some(format!(
+                            interface: i.name.as_str().into(),
+                            mac: Some(Typed::new(&format!(
                                 "{:?}",
                                 crate::scenario::synthetic_mac(&name, &i.name)
-                            )),
+                            ))),
                             admin_up: None,
                             oper_state: None,
                             parent: None,
@@ -2503,7 +2503,7 @@ fn assemble_pass(
             } => {
                 let doc = nxos::read_text(&config);
                 let tables = RouteTables::new(
-                    col.routes.iter().map(|r| r.vrf.clone()),
+                    col.routes.iter().map(|r| r.vrf.to_string()),
                     nxos::dynamic_vrfs(&doc),
                 );
                 let table = nxos::table(&tables);
@@ -2980,7 +2980,7 @@ fn assemble_pass(
             r.col
                 .routes
                 .iter()
-                .filter_map(|x| x.next_hop.as_deref()?.parse::<IpAddr>().ok()),
+                .filter_map(|x| x.next_hop.as_ref()?.value()),
         );
         next_hops.extend(
             r.cfg
@@ -3157,7 +3157,7 @@ fn assemble_pass(
             r.col
                 .links
                 .iter()
-                .filter_map(|l| nxos::state::mac(l.mac.as_deref()?)),
+                .filter_map(|l| nxos::state::mac(&l.mac.as_ref()?.text())),
         );
     }
     let ios = xr
@@ -3186,7 +3186,7 @@ fn assemble_pass(
         device_macs.extend(
             col.links
                 .iter()
-                .filter_map(|l| nxos::state::mac(l.mac.as_deref()?)),
+                .filter_map(|l| nxos::state::mac(&l.mac.as_ref()?.text())),
         );
     }
     for (_, sections) in &sites {
@@ -4053,9 +4053,9 @@ fn assemble_pass(
                     .entry(r.device.clone())
                     .or_default()
                     .push(collected::NeighbourRow {
-                        interface,
-                        ip: ip.clone(),
-                        mac: Some(c.mac.clone()),
+                        interface: interface.into(),
+                        ip: Typed::new(ip),
+                        mac: Some(Typed::new(&c.mac)),
                         state: Some("CLIENT".into()),
                         span: SourceSpan::row(
                             &files.clients,
@@ -4414,7 +4414,7 @@ fn pve_host_routes(
             r.col
                 .routes
                 .iter()
-                .filter(|x| x.protocol == "bgp")
+                .filter(|x| *x.protocol == *"bgp")
                 .map(move |x| (d, x))
         })
         .chain(switches.iter().flat_map(|(d, (_, col, _, _))| {
@@ -4427,7 +4427,7 @@ fn pve_host_routes(
         BTreeMap::new();
     for (d, r) in rows.filter(|(_, r)| r.selected) {
         groups
-            .entry((d, r.vrf.clone(), r.prefix.clone()))
+            .entry((d, r.vrf.to_string(), r.prefix.text()))
             .or_default()
             .push(r);
     }
@@ -4440,7 +4440,7 @@ fn pve_host_routes(
         }
         let hops: Vec<(std::net::IpAddr, &collected::RouteRow)> = list
             .iter()
-            .filter_map(|r| Some((r.next_hop.as_deref()?.parse().ok()?, *r)))
+            .filter_map(|r| Some((r.next_hop.as_ref()?.value()?, *r)))
             .collect();
         if hops.is_empty()
             || hops.len() != list.len()
@@ -5179,10 +5179,10 @@ fn device_addresses(summaries: &BTreeMap<String, Summary>) -> BTreeSet<IpAddr> {
 fn hop_vrfs(rows: &[collected::RouteRow]) -> BTreeMap<IpAddr, BTreeSet<String>> {
     let mut out: BTreeMap<IpAddr, BTreeSet<String>> = BTreeMap::new();
     for r in rows {
-        let Some(hop) = r.next_hop.as_deref() else {
+        let Some(hop) = r.next_hop.as_ref().map(Typed::text) else {
             continue;
         };
-        let (addr, vrf) = hop.split_once('%').unwrap_or((hop, r.vrf.as_str()));
+        let (addr, vrf) = hop.split_once('%').unwrap_or((&hop, &r.vrf));
         if let Ok(a) = addr.parse::<IpAddr>() {
             out.entry(a).or_default().insert(vrf.to_string());
         }
@@ -5455,7 +5455,7 @@ fn vyos_bandwidths(col: &Collected) -> BTreeMap<String, Option<u64>> {
         .iter()
         .map(|r| {
             (
-                r.interface.clone(),
+                r.interface.to_string(),
                 r.mbps.filter(|m| *m > 0).and_then(|m| m.checked_mul(1000)),
             )
         })
@@ -5471,9 +5471,9 @@ fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::
     col.routes
         .iter()
         .filter(|r| r.selected && !r.protocol.starts_with("ospf"))
-        .filter_map(|r| match r.prefix.as_str() {
-            "0.0.0.0/0" => Some((r.vrf.clone(), rsim_routing::ospf::Version::V2)),
-            "::/0" => Some((r.vrf.clone(), rsim_routing::ospf::Version::V3)),
+        .filter_map(|r| match r.prefix.text().as_str() {
+            "0.0.0.0/0" => Some((r.vrf.to_string(), rsim_routing::ospf::Version::V2)),
+            "::/0" => Some((r.vrf.to_string(), rsim_routing::ospf::Version::V3)),
             _ => None,
         })
         .collect()
@@ -5674,7 +5674,7 @@ mod layer_tests {
     #[test]
     fn a_vyos_interface_with_a_speed_that_is_not_known_has_no_bandwidth_value() {
         let row = |interface: &str, mbps| crate::collected::SpeedRow {
-            interface: interface.to_string(),
+            interface: interface.into(),
             mbps,
             duplex: None,
             span: SourceSpan::line("r1/link_speeds", 1),

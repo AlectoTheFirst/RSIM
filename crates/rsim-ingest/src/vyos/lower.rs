@@ -25,7 +25,7 @@ use rsim_routing::{Candidate, Platform, install};
 
 use crate::ospf::routes::OspfRoutes;
 
-use crate::collected::Collected;
+use crate::collected::{Collected, Typed};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
 use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
 use crate::vyos::config::{Action, Config, Family, Interface, Kind, Lines, RuleMatch, Side};
@@ -236,7 +236,7 @@ pub fn disable_down_links(cfg: &mut Config, links: &[crate::collected::LinkRow])
                     .as_deref()
                     .is_some_and(|s| !super::profile::OPER_UP.contains(&s))
         })
-        .map(|l| l.interface.as_str())
+        .map(|l| &*l.interface)
         .collect();
     let mut out = Vec::new();
     for i in &mut cfg.interfaces {
@@ -272,10 +272,10 @@ fn addresses(cfg: &Config, col: &Collected) -> Addrs {
     for row in col
         .addresses
         .iter()
-        .filter(|r| !disabled.contains(r.interface.as_str()))
+        .filter(|r| !disabled.contains(&*r.interface))
     {
         if let Some((ip, len)) = iface_addr(&row.prefix).filter(|(ip, _)| !ip.is_loopback()) {
-            let v = m.entry(row.interface.clone()).or_default();
+            let v = m.entry(row.interface.to_string()).or_default();
             if !v.iter().any(|(a, _, _)| *a == ip) {
                 v.push((ip, len, Some(row.span.clone())));
             }
@@ -332,7 +332,7 @@ pub type Layer2Links = BTreeMap<String, (FunctionId, Vec<SourceSpan>, Option<Lin
 
 /// The physical facts of an interface from the collected link speeds.
 pub fn interface_facts(col: &Collected, iface: &str) -> Option<LinkEnd> {
-    let r = col.speeds.iter().find(|r| r.interface == iface)?;
+    let r = col.speeds.iter().find(|r| *r.interface == *iface)?;
     Some(LinkEnd {
         speed_mbps: r.mbps,
         full_duplex: r.duplex.as_deref().map(|d| d == "full"),
@@ -786,7 +786,7 @@ pub fn lower_in(
             .state
             .as_deref()
             .is_some_and(|s| s.contains("FAILED") || s.contains("INCOMPLETE"));
-        let Ok(ip) = n.ip.parse::<IpAddr>() else {
+        let Some(ip) = n.ip.value() else {
             continue;
         };
         if failed || n.mac.is_none() {
@@ -795,10 +795,10 @@ pub fn lower_in(
         let p = Prefix::host(ip);
         let mut v = neighbours.get(&p).cloned().unwrap_or_default();
         v.push(Neighbour {
-            interface: InterfaceId::new(&n.interface),
+            interface: InterfaceId::new(&*n.interface),
             target: NeighbourTarget::Link,
-            owner: n.mac.clone().unwrap_or_default(),
-            mac: n.mac.as_deref().and_then(|m| m.parse().ok()),
+            owner: n.mac.as_ref().map(Typed::text).unwrap_or_default(),
+            mac: n.mac.as_ref().and_then(Typed::value),
             spans: vec![n.span.clone()],
             assumption: None,
         });
@@ -1120,15 +1120,15 @@ pub fn link_summary(
     }
     let addrs = interface_addresses(cfg, col);
     let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
-    for r in col.routes.iter().filter(|r| r.selected && r.vrf == VRF) {
-        by_prefix.entry(r.prefix.clone()).or_default().push(r);
+    for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF) {
+        by_prefix.entry(r.prefix.text()).or_default().push(r);
     }
     s.routes = resolver(&by_prefix, &[], col.routes_v1);
     for l in col.links.iter().filter(|l| l.parent.is_none()) {
-        let Some(m) = l.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()) else {
+        let Some(m) = l.mac.as_ref().and_then(Typed::value) else {
             continue;
         };
-        let iface = l.interface.clone();
+        let iface = l.interface.to_string();
         s.entries.insert(
             iface.clone(),
             FunctionId::new(format!("{device}/handoff/{iface}")),
@@ -1149,10 +1149,7 @@ pub fn link_summary(
         s.l3.insert(iface, vlans);
     }
     for n in &col.neighbours {
-        let (Some(m), Ok(ip)) = (
-            n.mac.as_deref().and_then(|m| m.parse::<Mac>().ok()),
-            n.ip.parse::<IpAddr>(),
-        ) else {
+        let (Some(m), Some(ip)) = (n.mac.as_ref().and_then(Typed::value), n.ip.value()) else {
             continue;
         };
         if let Some(vlan) = join_vlan(cfg, &n.interface) {
@@ -1179,9 +1176,9 @@ pub fn link_summary(
 pub fn interface_mac(col: &Collected, iface: &str) -> Option<Mac> {
     col.links
         .iter()
-        .find(|r| r.interface == iface)
-        .and_then(|r| r.mac.as_deref())
-        .and_then(|m| m.parse().ok())
+        .find(|r| *r.interface == *iface)
+        .and_then(|r| r.mac.as_ref())
+        .and_then(Typed::value)
 }
 
 /// The local routes: one host route for each interface address.
@@ -1361,29 +1358,29 @@ impl L<'_> {
             .map(|i| i.name.as_str())
             .collect();
         let mut routes = BTreeMap::new();
-        for r in col.routes.iter().filter(|r| r.selected && r.vrf == VRF) {
-            let Ok(p) = r.prefix.parse::<Prefix>() else {
+        for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *VRF) {
+            let Some(p) = r.prefix.value() else {
                 continue;
             };
             let seeded = r.interface.as_deref().is_some_and(|i| access.contains(i))
                 && !given.contains(&p)
-                && r.protocol != "kernel";
+                && *r.protocol != *"kernel";
             routes.entry(p).or_insert_with(|| {
-                if matches!(r.protocol.as_str(), "ospf" | "ospf6") {
+                if matches!(&*r.protocol, "ospf" | "ospf6") {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: ospf.class(p),
                     }
-                } else if r.protocol == "bgp"
+                } else if *r.protocol == *"bgp"
                     && let Some(b) = &bgp
                 {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: b.class(p),
                     }
                 } else if seeded {
                     rsim_guard::CollectedRoute {
-                        protocol: r.protocol.clone(),
+                        protocol: r.protocol.to_string(),
                         class: rsim_guard::Class::Seeded,
                     }
                 } else {
@@ -1408,8 +1405,8 @@ impl L<'_> {
             &computed,
             col.routes
                 .iter()
-                .filter(|r| r.selected && r.vrf == VRF)
-                .filter_map(|r| Some((r.prefix.parse().ok()?, r.distance, r.metric))),
+                .filter(|r| r.selected && *r.vrf == *VRF)
+                .filter_map(|r| Some((r.prefix.value()?, r.distance, r.metric))),
         );
         crate::scenario::finish(
             self.pass,
@@ -1432,9 +1429,9 @@ impl L<'_> {
         let rib: Vec<_> = col
             .routes
             .iter()
-            .filter(|r| r.selected && r.vrf == VRF)
+            .filter(|r| r.selected && *r.vrf == *VRF)
             .collect();
-        let collected = col.routes.iter().any(|r| r.vrf == VRF);
+        let collected = col.routes.iter().any(|r| *r.vrf == *VRF);
         let added = matches!(self.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
         if !collected {
             let mut cands = self.config_candidates(addrs);
@@ -1496,7 +1493,7 @@ impl L<'_> {
         } else {
             let mut by_prefix: BTreeMap<String, Vec<&crate::collected::RouteRow>> = BTreeMap::new();
             for r in rib {
-                by_prefix.entry(r.prefix.clone()).or_default().push(r);
+                by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
             let resolver = resolver(&by_prefix, locals, col.routes_v1);
             for (prefix, rows) in by_prefix {
@@ -1505,7 +1502,7 @@ impl L<'_> {
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-                let kind = match rows[0].protocol.as_str() {
+                let kind = match &*rows[0].protocol {
                     "connected" => RouteKind::Connected,
                     "local" => RouteKind::Local,
                     word => route_kind(
@@ -2207,8 +2204,8 @@ fn range_prefixes(a: IpAddr, b: IpAddr) -> Option<Vec<Prefix>> {
 /// The path of a collected route row: its interface and its next hop.
 fn path_of(r: &crate::collected::RouteRow) -> Path {
     Path {
-        interface: r.interface.clone(),
-        gateway: r.next_hop.as_deref().and_then(|g| g.parse().ok()),
+        interface: r.interface.as_deref().map(str::to_string),
+        gateway: r.next_hop.as_ref().and_then(Typed::value),
         vrf: None,
     }
 }
@@ -2277,7 +2274,7 @@ fn resolver(
             continue;
         };
         let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
-        let target = if rows[0].protocol == "local" {
+        let target = if *rows[0].protocol == *"local" {
             Target::Local
         } else if null_route(rows, v1) {
             Target::Null
