@@ -2,20 +2,24 @@
 //! budget, the flood rule with a flood function that exists only in the
 //! tests, and the 2 rules that join concrete mode and set mode.
 
-use std::sync::OnceLock;
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 use proptest::prelude::*;
 use rsim_core::{
     Branch, Context, ContextAttr, Dependency, Destination, DeviceId, EndpointId, FieldValue,
     FloodCopy, FlowState, FunctionId, FunctionKind, Header, HeaderField, InterfaceId, MatchFields,
     NetFunction, Outcome, PROTO_TCP, PROTO_UDP, PacketPair, PacketSet, PortCond, PortId, Prefix,
-    Reason, ReasonCode, RulePredicate, SourceSpan, Verdict, VrfId,
+    Reason, ReasonCode, RulePredicate, SetArena, SourceSpan, Verdict, VrfId,
 };
 use rsim_engine::{
     Answer, ExecOptions, Executor, Mode, PATH_RUN_ROOM, Query, ReplyResult, RunBody, SET_RUN_ROOM,
     Summary, Sweep, Twin, TwinBuilder,
 };
-use rsim_functions::{EgressMode, Ingress, McastRoute, Meta, MulticastLookup};
+use rsim_functions::{
+    EgressMode, Ingress, McastRoute, Meta, MulticastLookup, NextHopResolution, Route, RouteKind,
+    RouteLookup, RouteNextHop,
+};
 use rsim_topologies::*;
 
 fn deliver(e: &str) -> Verdict {
@@ -682,14 +686,61 @@ fn small_fan_twin() -> &'static Twin {
     TWIN.get_or_init(|| fan_stages(2, 2).build().unwrap())
 }
 
+/// Adds the route 2001:db8:1::/48 on eth1 through the IPv6 address of the
+/// peer to the route lookup of r1 and r2. The next-hop resolution of each
+/// router gets the neighbour of that address with the entry of the IPv4
+/// address of the peer in `peers`. The IPv6 address of r1 is
+/// 2001:db8:12::1, and the IPv6 address of r2 is 2001:db8:12::2.
+fn with_ipv6_route(mut b: TwinBuilder, peers: [&str; 2]) -> TwinBuilder {
+    b.replace(|f| {
+        let any: &dyn std::any::Any = f;
+        let device = f.device()?.as_str();
+        let i = ["r1", "r2"].iter().position(|d| *d == device)?;
+        let gw4 = ip(peers[i]);
+        let gw6 = ip(["2001:db8:12::2", "2001:db8:12::1"][i]);
+        if let Some(r) = any.downcast_ref::<RouteLookup>() {
+            let mut r = r.clone();
+            let hop = RouteNextHop {
+                interface: InterfaceId::new("eth1"),
+                gateway: Some(gw6),
+                next: fid(&format!("{device}/nexthop")),
+            };
+            let span = SourceSpan::line(format!("{device}.routes6"), 1);
+            for t in r.tables.values_mut() {
+                t.insert(
+                    pfx("2001:db8:1::/48"),
+                    Route::new(RouteKind::Static, vec![hop.clone()], vec![span.clone()]),
+                );
+            }
+            return Some(Arc::new(r) as Arc<dyn NetFunction>);
+        }
+        let mut nh = any.downcast_ref::<NextHopResolution>()?.clone();
+        let n = nh.neighbours.get(gw4).next()?.clone();
+        nh.neighbours.push(gw6, n);
+        Some(Arc::new(nh) as Arc<dyn NetFunction>)
+    });
+    b
+}
+
 fn loop_twin() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| routing_loop().build().unwrap())
+    TWIN.get_or_init(|| {
+        with_ipv6_route(routing_loop(), ["10.0.12.2", "10.0.12.1"])
+            .build()
+            .unwrap()
+    })
 }
 
 fn mac_loop_twin() -> &'static Twin {
     static TWIN: OnceLock<Twin> = OnceLock::new();
-    TWIN.get_or_init(|| crate::contract::mac_loop().build().unwrap())
+    TWIN.get_or_init(|| {
+        with_ipv6_route(
+            crate::contract::mac_loop(),
+            ["198.51.100.2", "198.51.100.1"],
+        )
+        .build()
+        .unwrap()
+    })
 }
 
 fn session_loop_twin() -> &'static Twin {
@@ -748,10 +799,37 @@ fn run_case(c: &WalkCase, sweep: Sweep) -> Answer {
     Executor::with_options(c.twin, opts).run(&q).unwrap()
 }
 
+fn is_loop(v: &Verdict) -> bool {
+    matches!(v, Verdict::Drop(r) | Verdict::Unknown(r) if r.code == ReasonCode::Loop)
+}
+
 fn has_loop(a: &Answer) -> bool {
-    a.branches().any(|b| {
-        matches!(b.verdict, Verdict::Drop(r) | Verdict::Unknown(r) if r.code == ReasonCode::Loop)
+    a.branches().any(|b| is_loop(b.verdict))
+}
+
+/// True if a node of a run has 2 or more incoming edges, so the walk
+/// reaches a shared subtree again.
+fn has_memo_hit(a: &Answer) -> bool {
+    a.runs.iter().any(|r| match &r.body {
+        RunBody::Walked(nodes) => {
+            let mut seen = BTreeSet::new();
+            nodes
+                .iter()
+                .flat_map(|n| &n.edges)
+                .filter_map(|e| e.next)
+                .any(|i| !seen.insert(i))
+        }
+        RunBody::Ended(_) => false,
     })
+}
+
+/// True if each forward branch delivers and each reply ran and delivers.
+fn delivers_with_replies(a: &Answer) -> bool {
+    matches!(a.verdict(), Some(Verdict::Deliver(_)))
+        && !a.replies.is_empty()
+        && a.forward_replies().all(|(_, r)| {
+            matches!(r, ReplyResult::Ran(x) if matches!(x.verdict(), Some(Verdict::Deliver(_))))
+        })
 }
 
 fn has_tagged_step(a: &Answer) -> bool {
@@ -789,6 +867,16 @@ fn walk_cases() -> Vec<WalkCase> {
             check: shares_subtrees,
         },
         WalkCase {
+            name: "fan IPv6",
+            twin: small_fan_twin(),
+            ingress: Some(("r1", "eth0")),
+            headers: vec![
+                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+                udp("2001:db8::1", 40001, "2001:db8:1::1", 53),
+            ],
+            check: |a| has_memo_hit(a) && delivers_with_replies(a),
+        },
+        WalkCase {
             name: "routing loop",
             twin: loop_twin(),
             ingress: Some(("r1", "eth0")),
@@ -800,6 +888,16 @@ fn walk_cases() -> Vec<WalkCase> {
             check: has_loop,
         },
         WalkCase {
+            name: "routing loop IPv6",
+            twin: loop_twin(),
+            ingress: Some(("r1", "eth0")),
+            headers: vec![
+                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+                udp("2001:db8::1", 40001, "2001:db8:1::2", 53),
+            ],
+            check: has_loop,
+        },
+        WalkCase {
             name: "MAC loop",
             twin: mac_loop_twin(),
             ingress: Some(("r1", "eth1")),
@@ -807,6 +905,16 @@ fn walk_cases() -> Vec<WalkCase> {
                 tcp("192.0.2.10", 40000, "203.0.113.1", 80),
                 tcp("192.0.2.11", 40001, "203.0.113.2", 443),
                 tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+            ],
+            check: has_loop,
+        },
+        WalkCase {
+            name: "MAC loop IPv6",
+            twin: mac_loop_twin(),
+            ingress: Some(("r1", "eth1")),
+            headers: vec![
+                tcp("2001:db8::1", 40000, "2001:db8:1::1", 443),
+                udp("2001:db8::1", 40001, "2001:db8:1::2", 53),
             ],
             check: has_loop,
         },
@@ -968,12 +1076,53 @@ fn walk_twins() -> Vec<(&'static Twin, DeviceId, InterfaceId)> {
     ]
 }
 
+/// The verdict of each delivered branch of `a` that holds the original
+/// request `orig`, with the summaries and the verdicts of the reply of
+/// `orig` on that branch, in sorted order. The sets are copied to `arena`.
+fn replies_of(a: &Answer, orig: &Header, arena: &Arc<SetArena>) -> Vec<String> {
+    let one = PacketSet::single(arena, orig);
+    let mut out = Vec::new();
+    for b in a.branches() {
+        let mine = b.packets.copy_to(arena).filter_original(&one);
+        if mine.is_empty() {
+            continue;
+        }
+        let Some(r) = a.reply_for(&b) else {
+            continue;
+        };
+        let reply = match r {
+            ReplyResult::NotRun(d) => format!("not run {d}"),
+            ReplyResult::Ran(x) => {
+                let rs = mine.reply();
+                let of = |s: &PacketSet| !s.copy_to(arena).filter_original(&rs).is_empty();
+                let parts: Vec<String> = x
+                    .summary
+                    .iter()
+                    .filter(|p| of(&p.packets))
+                    .map(|p| format!("{:?}", p.summary))
+                    .collect();
+                let verdicts: BTreeSet<String> = x
+                    .branches()
+                    .filter(|rb| of(rb.packets))
+                    .map(|rb| format!("{:?}", rb.verdict))
+                    .collect();
+                format!("{parts:?} {verdicts:?}")
+            }
+        };
+        out.push(format!("{:?} reply {reply}", b.verdict));
+    }
+    out.sort();
+    out
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// The 2 rules on loops, shared subtrees, tags, IPv6 and unknown
-    /// fields, and the set query with a sweep gives the answer with no
-    /// sweep, with its replies.
+    /// fields, the replies of concrete mode and set mode for each witness,
+    /// and the set query with a sweep gives the answer with no sweep, with
+    /// its replies. An IPv6 request reaches a loop on the loop twins and a
+    /// shared subtree with replies on the fan twin.
     #[test]
     fn concrete_mode_and_set_mode_agree_on_loops_shared_subtrees_tags_ipv6_and_unknown_fields(
         t in 0..6usize,
@@ -986,6 +1135,15 @@ proptest! {
         let path = ex.run(&path_q).unwrap();
         let set_q = Query::set(path_q.packets.clone()).with_ingress(device.clone(), interface.clone());
         let set = ex.run(&set_q).unwrap();
+        let v6 = matches!(h.dst_ip, FieldValue::Known(a) if a.is_ipv6());
+        let routed6 = h.dst_ip == FieldValue::Known(ip("2001:db8:1::1"))
+            && !matches!(h.vlan, FieldValue::Known(_));
+        if t < 2 && routed6 {
+            prop_assert!(has_loop(&path) && has_loop(&set), "{:?}", h);
+        }
+        if t == 3 && v6 {
+            prop_assert!(has_memo_hit(&set) && !set.replies.is_empty(), "{:?}", h);
+        }
         let path_summary = path.single_summary().unwrap().clone();
         if let Summary::Same(v @ (Verdict::Deliver(_) | Verdict::Exit(_) | Verdict::Drop(_))) =
             &path_summary
@@ -997,10 +1155,21 @@ proptest! {
         for p in &set.summary {
             let w = p.packets.witness().unwrap();
             let q = Query::path(twin, &w.original)
-                .with_ingress(device.clone(), interface.clone())
-                .without_reply();
+                .with_ingress(device.clone(), interface.clone());
             let one = ex.run(&q).unwrap();
             prop_assert_eq!(one.single_summary(), Some(&p.summary), "{:?}", w.original);
+            let arena = twin.arena(None);
+            let wanted = replies_of(&one, &w.original, &arena);
+            prop_assert!(
+                set.branches().any(|b| !b
+                    .packets
+                    .copy_to(&arena)
+                    .filter_original(&PacketSet::single(&arena, &w.original))
+                    .is_empty()),
+                "{:?}",
+                w.original
+            );
+            prop_assert_eq!(replies_of(&set, &w.original, &arena), wanted, "{:?}", w.original);
         }
         let with = |mode: Sweep| {
             let opts = ExecOptions {
