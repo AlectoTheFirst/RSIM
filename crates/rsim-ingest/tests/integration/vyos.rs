@@ -1641,6 +1641,27 @@ mod twin {
     }
 
     #[test]
+    fn a_local_route_policy_makes_a_forwarded_packet_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["policy", "local-route", "rule", "10"],
+                serde_json::json!({"inbound-interface": "eth0", "set": {"table": "100"}}),
+            );
+        });
+        let t = build_covered(&config);
+        let a = run(&t, "eth0", tcp("192.0.2.200", "203.0.113.130", 443));
+        let (path, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{path:?} {v:?}");
+        let (detail, _, unknown) = step(&a, "r1/in/eth0/unhandled");
+        assert!(unknown, "{detail}");
+        assert!(
+            detail.contains("r1: policy/local-route not lowered"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn a_second_local_zone_makes_the_packets_to_the_router_unknown() {
         let (_, base) = first(&run(
             &build().0,
