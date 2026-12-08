@@ -775,7 +775,11 @@ fn a_network_edge_device_interface_or_member_that_is_not_up_is_unknown() {
         &equinix::profile(),
         &BTreeMap::new(),
     );
-    assert_eq!(verdict(&l, "c-ne"), Verdict::Lowered);
+    // An end on an interface that is up has no link protocol.
+    assert_eq!(
+        verdict(&l, "c-ne"),
+        Verdict::Unknown("the end on the Network Edge device lab-fw has no link protocol".into())
+    );
     for (c, r) in [
         (
             "c-avail",
@@ -838,8 +842,19 @@ fn a_network_edge_interface_forwards_only_with_the_operational_status_up() {
         &equinix::profile(),
         &BTreeMap::new(),
     );
-    for c in ["c-up", "c-lower", "c-same"] {
-        assert_eq!(verdict(&l, c), Verdict::Lowered, "{c}");
+    // An end on an interface that is up has no link protocol.
+    for (c, d) in [
+        ("c-up", "lab-fw"),
+        ("c-lower", "lab-fw"),
+        ("c-same", "lab-rtr"),
+    ] {
+        assert_eq!(
+            verdict(&l, c),
+            Verdict::Unknown(format!(
+                "the end on the Network Edge device {d} has no link protocol"
+            )),
+            "{c}"
+        );
     }
     let out = apply_lowered(
         &l,

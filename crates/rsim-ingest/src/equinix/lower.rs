@@ -298,10 +298,6 @@ fn at<'a>(
                     d.name
                 )),
                 Some(i) => {
-                    let no_protocol = format!(
-                        "the end on the Network Edge device {} has no link protocol",
-                        d.name
-                    );
                     let bad = e
                         .protocol
                         .as_ref()
@@ -311,8 +307,7 @@ fn at<'a>(
                                 d.name
                             )
                         })
-                        .or_else(|| edge::not_up(d, i))
-                        .or(Some(no_protocol));
+                        .or_else(|| edge::not_up(d, i));
                     At::Edge(d, i, bad)
                 }
             },
@@ -686,6 +681,22 @@ pub fn lower_with(
                 out.notes.push(format!("{}: {r}", plans[*i].row.uuid));
                 plans[*i].reason = Some(r);
             }
+        }
+    }
+
+    // A Network Edge end with no link protocol makes its circuit unknown.
+    for plan in plans.iter_mut() {
+        if plan.row.verdict == Verdict::Ended || plan.reason.is_some() {
+            continue;
+        }
+        if let Some(d) = plan.ends.iter().find_map(|e| match e {
+            At::Edge(d, _, _) => Some(*d),
+            _ => None,
+        }) {
+            plan.reason = Some(format!(
+                "the end on the Network Edge device {} has no link protocol",
+                d.name
+            ));
         }
     }
 

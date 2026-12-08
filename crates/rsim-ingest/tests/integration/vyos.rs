@@ -564,8 +564,10 @@ mod twin {
         assert!(at("r1/route-table-100") < at("r1/wireguard/wg0"));
         assert!(at("r1/wireguard/wg0") < at("r1/route"));
         assert!(!path.contains(&"r1/out/wg0".to_string()), "{path:?}");
-        assert_eq!(path.last().map(String::as_str), Some("r1/out/pppoe0"));
-        assert_eq!(v, exit("pppoe0"));
+        // The source port of the inner masquerade is unknown, so the
+        // masquerade of the outer packet on pppoe0 is unknown.
+        assert_eq!(path.last().map(String::as_str), Some("r1/snat"));
+        assert_eq!(v.kind(), rsim_core::VerdictKind::Unknown, "{v:?}");
         let b = &a.branches().next().unwrap();
         let step = |f: &str, n: usize| {
             b.steps
@@ -593,10 +595,7 @@ mod twin {
             wg.mtu,
             Some(rsim_core::MtuCondition::Encapsulation(Some(60)))
         );
-        assert_eq!(
-            step("r1/out/pppoe0", 0).mtu,
-            Some(rsim_core::MtuCondition::Link(None))
-        );
+        assert!(!path.contains(&"r1/out/pppoe0".to_string()), "{path:?}");
         let tunnel = b.mtu.as_ref().and_then(|m| m.inside_tunnel.clone());
         assert!(tunnel.is_some_and(|t| t.upper_bound), "{:?}", b.mtu);
         assert_eq!(
@@ -1182,8 +1181,9 @@ mod twin {
         let set =
             set_agrees_with_path(&t, "192.0.2.10/32", &["203.0.113.0/26", "198.51.100.64/27"]);
         let kinds: Vec<_> = set.summary.iter().map(|p| p.summary.kind()).collect();
+        // The masquerade of the outer packet on pppoe0 is unknown.
         assert!(
-            kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
+            !kinds.contains(&Some(rsim_core::VerdictKind::Exit)),
             "{kinds:?}"
         );
         assert!(

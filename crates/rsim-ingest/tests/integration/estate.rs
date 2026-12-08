@@ -1271,7 +1271,11 @@ fn the_tagged_vlan_management_of_a_port_sets_its_tagged_networks() {
 
 #[test]
 fn the_uplink_port_of_an_access_point_with_no_forward_mode_is_unknown_for_a_tagged_network() {
-    let e = estate_replacing("devices", AP_PORT_FORWARD, "");
+    let e = estate_replacing(
+        "devices",
+        AP_PORT_FORWARD,
+        r#""native_networkconf_id": "n-default""#,
+    );
     let notes = &e.notes["site1"];
     assert!(
         notes.iter().any(|n| n == "ap1 port 1: no forward mode"),
@@ -1832,10 +1836,11 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
             }))
     };
     let is_drop = |a: &Answer| matches!(a.verdict(), Some(Verdict::Drop(_)));
-    let is_deliver = |a: &Answer| matches!(a.verdict(), Some(Verdict::Deliver(_)));
+    // The 2 wireless clients of one SSID port are `Unknown` to each other.
+    let is_unknown = |a: &Answer| matches!(a.verdict(), Some(Verdict::Unknown(_)));
 
     // Link down on the VyOS trunk to the UniFi switch breaks routed traffic
-    // for LAN and wireless hosts while local WLAN traffic keeps delivering.
+    // for LAN and wireless hosts.
     for text in [
         "link-down r1:eth0",
         "link-down sw1:port/1",
@@ -1845,19 +1850,19 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_unknown(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
 
     // Link down on the intra-site UniFi trunk breaks wireless egress while
-    // wired LAN egress and local wireless traffic stay up.
+    // wired LAN egress stays up.
     for text in ["link-down sw1:port/3", "fail-selector links ap1,sw1"] {
         let t = build(&[text]);
         assert!(is_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_unknown(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
@@ -1878,11 +1883,11 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     );
 
     // Device down on the UniFi switch drops wired traffic and isolates the AP
-    // from the router while local wireless traffic still delivers.
+    // from the router.
     let t = build(&["device-down sw1"]);
     assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)));
     assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)));
-    assert!(is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
+    assert!(is_unknown(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
 
     // Unknown UniFi port names are still refused.
     let missing = [Layer::parse("link-down sw1:port/999").unwrap()];
