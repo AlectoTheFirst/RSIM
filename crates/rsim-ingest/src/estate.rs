@@ -2686,6 +2686,10 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                e.notes
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(col.unread_notes());
                 if plan.is_added_device(&name) && col.links.is_empty() {
                     let src = source(patches, &name, &file);
                     for i in &cfg.interfaces {
@@ -2808,6 +2812,10 @@ fn assemble_pass(
                     continue;
                 };
                 let mut cfg = cfg.clone();
+                e.notes
+                    .entry(name.clone())
+                    .or_default()
+                    .extend(col.unread_notes());
                 plan.all_down(&name, cfg.interfaces.iter().map(|i| &i.name));
                 let down = plan.down(&name);
                 if down.is_none() && own.is_some() {
@@ -4481,6 +4489,9 @@ fn assemble_pass(
     // of the twin.
     let profile = vyos::profile();
     let twin_addresses = device_addresses(&summaries);
+    let twin_read = routers
+        .values()
+        .all(|r| r.col.unread_of(rsim_store::ADDRESSES.name).next().is_none());
     for (device, r) in routers {
         let device = &device;
         let links = l2.get(device).cloned().unwrap_or_default();
@@ -4517,6 +4528,7 @@ fn assemble_pass(
             &col,
             &links,
             &twin_addresses,
+            twin_read,
             &pass,
             &bgp_routes,
             added_neighbours,
@@ -4687,6 +4699,7 @@ fn assemble_pass(
             velocloud::HubChoice::None,
             &joined.devices,
             &twin_addresses,
+            twin_read,
         );
         for (d, notes) in low.notes {
             e.notes.entry(d).or_default().extend(notes);
@@ -6409,7 +6422,7 @@ fn neighbour_up(state: Option<&str>) -> bool {
 /// The bandwidth in kbit/s of each VyOS interface of the collected link
 /// speeds, `None` for a speed that is not known.
 fn vyos_bandwidths(col: &Collected) -> BTreeMap<String, Option<u64>> {
-    col.speeds
+    col.read_speeds()
         .iter()
         .map(|r| {
             (

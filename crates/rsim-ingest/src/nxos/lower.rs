@@ -57,6 +57,11 @@ pub(crate) struct L<'a> {
     file: SourceFile<'a>,
     pub(super) profile: &'a VendorProfile,
     pub(super) cfg: &'a Config,
+    /// The reason and the span of each gate of the collected rows that
+    /// gives `Unknown` for each packet that enters the device.
+    pub(crate) gates: Vec<(String, SourceSpan)>,
+    /// The spans of the unread MAC table rows.
+    pub(crate) unread_macs: Vec<SourceSpan>,
     pub(crate) out: Lowered,
 }
 
@@ -76,6 +81,8 @@ impl<'a> L<'a> {
             file,
             profile,
             cfg,
+            gates: Vec::new(),
+            unread_macs: Vec::new(),
             out: Lowered::default(),
         }
     }
@@ -200,7 +207,8 @@ pub fn state_of(
 ) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read(sections, &names);
-    st.no_mac_table = !super::state::mac_table_collected(sections, !col.macs.is_empty());
+    st.no_mac_table = !col.unread_macs().is_empty()
+        || !super::state::mac_table_collected(sections, !col.macs.is_empty());
     st
 }
 
@@ -316,13 +324,7 @@ pub fn igp_tables(
     st: &super::state::State,
     ext: &External,
 ) -> Vec<(String, crate::guard::IgpRoutes)> {
-    let mut l = L {
-        dev: device,
-        file,
-        profile,
-        cfg,
-        out: Lowered::default(),
-    };
+    let mut l = L::new(device, file, profile, cfg);
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
@@ -396,13 +398,9 @@ pub fn lower_state(
     ext: &External,
 ) -> (Lowered, Summary) {
     let mut sum = Summary::default();
-    let mut l = L {
-        dev: device,
-        file,
-        profile,
-        cfg,
-        out: Lowered::default(),
-    };
+    let mut l = L::new(device, file, profile, cfg);
+    l.gates = col.device_gates();
+    l.unread_macs = col.unread_macs();
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let added = matches!(&ext.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
     let synthetic = (added && col.links.is_empty()).then(|| added_links(&l, device, cfg, col));
@@ -476,7 +474,7 @@ pub fn lower_state(
     }
     // The ARP rows of the routed ports: `None` for the untagged interface,
     // and the VLAN of each sub-interface with a dot1q VLAN.
-    for n in &col.neighbours {
+    for n in col.read_neighbours() {
         let iface = names.resolve(&n.interface);
         let port = iface.split_once('.').map_or(iface.as_str(), |x| x.0);
         let vlan = if port == iface {
@@ -619,8 +617,11 @@ pub fn lower_state(
     // Ingress and the input ACLs.
     for i in &active {
         let gate = vxlan_gate(i);
-        let filtered =
-            i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty() || gate.is_some();
+        let filtered = i.acl_in.is_some()
+            || !i.unhandled.is_empty()
+            || !i.gates.is_empty()
+            || !l.gates.is_empty()
+            || gate.is_some();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -889,7 +890,7 @@ pub fn lower_state(
 
     // Next hops, the output ACLs and egress.
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
-    for n in &col.neighbours {
+    for n in col.read_neighbours() {
         let Some(ip) = n.ip.value() else {
             continue;
         };
@@ -1759,6 +1760,12 @@ impl L<'_> {
     ) -> AclMatch {
         let mut rules = Vec::new();
         if dir == "in" {
+            for (why, span) in &self.gates {
+                rules.push(FRule::unhandled(
+                    format!("{}: {why}", self.dev),
+                    span.clone(),
+                ));
+            }
             for g in &i.gates {
                 let span = self.span(g.lines);
                 rules.push(match g.scope {

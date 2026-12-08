@@ -55,6 +55,7 @@ fn main() {
         &col,
         &Default::default(),
         &Default::default(),
+        col.unread_of("addresses").next().is_none(),
     );
     println!(
         "collected: {} addresses, {} routes, {} neighbours",
