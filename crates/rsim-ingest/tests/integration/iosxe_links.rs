@@ -103,6 +103,7 @@ Total entries displayed: 3";
 fn pe1() -> Input {
     let sections = iosxr::SECTIONS
         .iter()
+        .filter(|n| !n.contains("ipv6"))
         .map(|n| {
             let path = format!(
                 "{}/tests/fixtures/iosxr/{n}.txt",
@@ -2515,7 +2516,10 @@ fn an_ipv6_traffic_filter_makes_its_switch_port_unknown() {
         "198.51.100.1",
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(says(&steps, "ipv6 traffic-filter"), "{steps:#?}");
+    assert!(
+        says(&steps, "layer 3 option on a switch port not lowered"),
+        "{steps:#?}"
+    );
 }
 
 /// The notes of the lowering of acc1 with the section `bundle_members`

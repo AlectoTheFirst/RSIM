@@ -172,6 +172,8 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 addresses: i.addresses.clone(),
                 acl_in: i.acl_in.clone(),
                 acl_out: i.acl_out.clone(),
+                acl6_in: i.acl6_in.clone(),
+                acl6_out: i.acl6_out.clone(),
                 nat: i.nat,
                 qos_in: i.qos_in.clone(),
                 qos_out: i.qos_out.clone(),

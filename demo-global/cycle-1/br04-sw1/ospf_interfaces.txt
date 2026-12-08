@@ -1,0 +1,12 @@
+Loopback0 is up, line protocol is up
+  Internet Address 10.100.255.4/32, Area 0, Attached via Interface Enable
+  Process ID 1, Router ID 10.100.255.4, Network Type LOOPBACK, Cost: 1
+Vlan110 is up, line protocol is up
+  Internet Address 10.100.4.1/24, Area 0, Attached via Interface Enable
+  Process ID 1, Router ID 10.100.255.4, Network Type BROADCAST, Cost: 1
+TenGigabitEthernet1/1/1 is up, line protocol is up
+  Internet Address 10.250.0.36/31, Area 0, Attached via Interface Enable
+  Process ID 1, Router ID 10.100.255.4, Network Type POINT_TO_POINT, Cost: 80
+TenGigabitEthernet1/1/2 is up, line protocol is up
+  Internet Address 10.250.0.38/31, Area 0, Attached via Interface Enable
+  Process ID 1, Router ID 10.100.255.4, Network Type POINT_TO_POINT, Cost: 180

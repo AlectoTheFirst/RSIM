@@ -18,6 +18,7 @@ const RIB: &str = include_str!("../fixtures/iosxr/rib.txt");
 fn sections() -> BTreeMap<String, (Vec<u8>, String)> {
     iosxr::SECTIONS
         .iter()
+        .filter(|n| !n.contains("ipv6"))
         .map(|n| {
             let path = format!(
                 "{}/tests/fixtures/iosxr/{n}.txt",
@@ -896,4 +897,214 @@ use rsim_test_support::spans;
 #[test]
 fn each_function_of_the_iosxr_router_has_a_source_span() {
     spans::assert_spans(&twin());
+}
+
+const RIB_IPV6: &str = "\
+Tue Nov 17 10:00:02.000 UTC
+
+Codes: C - connected, S - static, R - RIP, B - BGP, (>) - Diversion path
+       U - per-user static route, o - ODR, L - local, G  - DAGR, l - LISP
+
+Gateway of last resort is not set
+
+L    2001:db8::1/128 is directly connected,
+      3d04h, Loopback0
+C    2001:db8:10::/64 is directly connected,
+      3d04h, Bundle-Ether10
+L    2001:db8:10::1/128 is directly connected,
+      3d04h, Bundle-Ether10
+S    2001:db8:100::/48
+      [1/0] via 2001:db8:10::2, 1d00h
+B    2001:db8:200::/48
+      [20/0] via fe80::200:5eff:fe00:5311, 1d00h, Bundle-Ether10
+";
+
+const IPV6_NEIGHBORS: &str = "\
+Tue Nov 17 10:00:02.000 UTC
+IPv6 Address                             Age Link-layer Addr State Interface            Location
+2001:db8:10::2                            12 0000.5e00.5311  REACH Bundle-Ether10       0/RP0/CPU0
+fe80::200:5eff:fe00:5311                  45 0000.5e00.5311  REACH Bundle-Ether10       0/RP0/CPU0
+[Mcast adjacency]                          - 0000.0000.0000  REACH Bundle-Ether10       0/RP0/CPU0
+";
+
+fn ipv6_sections() -> BTreeMap<String, (Vec<u8>, String)> {
+    let mut s = sections();
+    for (name, text) in [("rib_ipv6", RIB_IPV6), ("ipv6_neighbors", IPV6_NEIGHBORS)] {
+        s.insert(
+            name.to_string(),
+            (text.as_bytes().to_vec(), format!("pe1/{name}")),
+        );
+    }
+    s
+}
+
+#[test]
+fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
+    let e = estate_with(ipv6_sections());
+    assert!(!e.notes["pe1"].iter().any(|n| n == "IPv6 not lowered"));
+    let t = e.builder.build().expect("the twin builds");
+    let from = "GigabitEthernet0/0/0/3";
+    let (verdict, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
+    assert!(has(&steps, "route 2001:db8:100::/48"), "{steps:#?}");
+    assert!(
+        has(&steps, "pe1/out/Bundle-Ether10"),
+        "{verdict:?} {steps:#?}"
+    );
+    let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:200::1", 443));
+    assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");
+    let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8::1", 443));
+    assert!(
+        has(&steps, "pe1/route 2001:db8::1/128, address of pe1"),
+        "{steps:#?}"
+    );
+    let (verdict, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:ffff::1", 443));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "no route in VRF default"), "{steps:#?}");
+
+    let category = |e: &Estate, p: &str| {
+        e.guard["pe1"]
+            .iter()
+            .find(|r| r.vrf == "default" && r.prefix.to_string() == p)
+            .unwrap_or_else(|| panic!("{p} not in the guard"))
+            .category
+    };
+    let e = estate_with(ipv6_sections());
+    use rsim_guard::Category::{Match, Seeded};
+    assert_eq!(category(&e, "2001:db8:10::/64"), Match);
+    assert_eq!(category(&e, "2001:db8:10::1/128"), Match);
+    assert_eq!(category(&e, "2001:db8::1/128"), Match);
+    assert_eq!(category(&e, "2001:db8:100::/48"), Seeded);
+    let bgp = e.guard["pe1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "2001:db8:200::/48")
+        .expect("the BGP route is in the guard");
+    assert_eq!(
+        (bgp.category.name(), bgp.reason.as_str()),
+        (
+            "not_computed",
+            "bgp gap: address-family vpnv4 unicast on pe1"
+        )
+    );
+    assert_eq!(category(&e, "0.0.0.0/0"), Match);
+
+    // The IPv6 static route of the config is a candidate of the guard.
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replacen(
+        "router static\n",
+        "router static\n address-family ipv6 unicast\n  2001:db8:100::/48 2001:db8:10::2\n !\n",
+        1,
+    );
+    let e = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: config.into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: ipv6_sections(),
+    }]);
+    assert_eq!(category(&e, "2001:db8:100::/48"), Match);
+}
+
+#[test]
+fn with_no_ipv6_route_table_each_ipv6_packet_is_unknown() {
+    let e = estate();
+    assert!(e.notes["pe1"].iter().any(|n| n == "IPv6 not lowered"));
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/0/3",
+        "2001:db8:99::9",
+        "2001:db8:100::1",
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "route ::/0 in VRF default, no next hop"),
+        "{steps:#?}"
+    );
+}
+
+/// The twin of the config with `from` replaced by `to`, with the IPv6
+/// sections.
+fn ipv6_twin_with(from: &str, to: &str) -> Twin {
+    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    assert!(text.contains(from), "{from}");
+    assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: text.replacen(from, to, 1).into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: ipv6_sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds")
+}
+
+#[test]
+fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
+    let t2 = ipv6_twin_with(
+        " ipv4 access-group EDGE-IN ingress\n",
+        " ipv4 access-group EDGE-IN ingress\n ipv6 access-group EDGE6-IN ingress\n",
+    );
+    let from = "GigabitEthernet0/0/0/3";
+    // The list of the fixture permits each IPv6 packet.
+    let (_, steps) = only(&run(&t2, from, "2001:db8:99::9", "2001:db8:100::1", 80));
+    assert!(has(&steps, "rule ipv6 EDGE6-IN/10"), "{steps:#?}");
+    assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");
+
+    let text = String::from_utf8(CONFIG.to_vec())
+        .unwrap()
+        .replacen(
+            "ipv6 access-list EDGE6-IN\n 10 permit ipv6 any any\n",
+            "ipv6 access-list EDGE6-IN\n 10 permit tcp 2001:db8:99::/48 any eq 443\n 20 deny tcp any host 2001:db8:100::5\n 30 permit icmpv6 any any echo-request\n",
+            1,
+        )
+        .replacen(
+            " ipv4 access-group EDGE-IN ingress\n",
+            " ipv6 access-group EDGE6-IN ingress\n",
+            1,
+        );
+    let t = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: text.into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections: ipv6_sections(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
+    assert!(has(&steps, "rule ipv6 EDGE6-IN/10"), "{steps:#?}");
+    assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");
+    let (verdict, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 80));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    let (verdict, steps) = only(&run(&t, from, "2001:db8:1::9", "2001:db8:100::5", 443));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "rule ipv6 EDGE6-IN/20"), "{steps:#?}");
+    // With no IPv4 list on the interface, the IPv4 packets pass.
+    let (_, steps) = only(&run(&t, from, "198.51.100.9", "192.0.2.1", 23));
+    assert!(has(&steps, "IPv4 not filtered"), "{steps:#?}");
+    // IOS-XR permits the neighbour solicitation after the last entry.
+    let icmp = |ty: u8| {
+        let mut h = Header::request(ip("2001:db8:1::9"), ip("2001:db8:100::1"), 58);
+        h.icmp_type = rsim_core::FieldValue::Known(ty);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("pe1", from)
+                    .without_reply(),
+            )
+            .expect("the query runs");
+        only(&a)
+    };
+    let (_, steps) = icmp(135);
+    assert!(
+        has(&steps, "implicit permit of ICMPv6 type 135"),
+        "{steps:#?}"
+    );
+    let (_, steps) = icmp(128);
+    assert!(has(&steps, "rule ipv6 EDGE6-IN/30"), "{steps:#?}");
+    let (verdict, steps) = icmp(129);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
 }

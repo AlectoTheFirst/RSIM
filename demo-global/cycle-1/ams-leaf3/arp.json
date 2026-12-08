@@ -1,0 +1,120 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Vlan510",
+              "ip-addr-out": "10.80.10.10",
+              "mac": "025e.0a50.0a0a",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan510",
+              "ip-addr-out": "10.80.10.11",
+              "mac": "025e.0a50.0a0b",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "DMZ"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Vlan310",
+              "ip-addr-out": "10.48.10.11",
+              "mac": "025e.0a30.0a0b",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan310",
+              "ip-addr-out": "10.48.10.12",
+              "mac": "025e.0a30.0a0c",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "PCI"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Vlan130",
+              "ip-addr-out": "10.16.30.11",
+              "mac": "025e.0a10.1e0b",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan130",
+              "ip-addr-out": "10.16.30.12",
+              "mac": "025e.0a10.1e0c",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "PROD"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Vlan410",
+              "ip-addr-out": "10.64.10.53",
+              "mac": "025e.0a40.0a35",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan410",
+              "ip-addr-out": "10.64.10.123",
+              "mac": "025e.0a40.0a7b",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "SHARED-SVC"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Ethernet1/49",
+              "ip-addr-out": "10.1.100.8",
+              "mac": "025e.0001.0005",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/50",
+              "ip-addr-out": "10.1.100.10",
+              "mac": "025e.0002.0005",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "default"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "mgmt0",
+              "ip-addr-out": "10.255.1.1",
+              "mac": "025e.fe00.0000",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 1,
+        "vrf-name-out": "management"
+      }
+    ]
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "TABLE_nve_vni": {
+    "ROW_nve_vni": [
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "n/a",
+        "mode": "CP",
+        "type": "L3 [PROD]",
+        "vni": "50001",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "n/a",
+        "mode": "CP",
+        "type": "L3 [DEV]",
+        "vni": "50002",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "n/a",
+        "mode": "CP",
+        "type": "L3 [PCI]",
+        "vni": "50003",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "n/a",
+        "mode": "CP",
+        "type": "L3 [SHARED-SVC]",
+        "vni": "50004",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "n/a",
+        "mode": "CP",
+        "type": "L3 [DMZ]",
+        "vni": "50005",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "UnicastBGP",
+        "mode": "CP",
+        "type": "L2 [130]",
+        "vni": "20130",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "UnicastBGP",
+        "mode": "CP",
+        "type": "L2 [310]",
+        "vni": "20310",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "UnicastBGP",
+        "mode": "CP",
+        "type": "L2 [410]",
+        "vni": "20410",
+        "vni-state": "Up"
+      },
+      {
+        "flags": "",
+        "if-name": "nve1",
+        "mcast": "UnicastBGP",
+        "mode": "CP",
+        "type": "L2 [510]",
+        "vni": "20510",
+        "vni-state": "Up"
+      }
+    ]
+  }
+}

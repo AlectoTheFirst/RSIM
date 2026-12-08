@@ -12,12 +12,15 @@ use crate::{BoxFuture, Device, HttpReply, Https, Ssh, TransportError};
 type Replies = HashMap<(String, String), Result<Vec<u8>, TransportError>>;
 
 /// A transport with a fixed reply for each device and command. A command
-/// with no reply fails. Each call waits for the delay of the transport.
+/// with no reply fails with a connect error, or with the error of
+/// [`FakeTransport::reply_else`]. Each call waits for the delay of the
+/// transport.
 /// An HTTPS read can also reply with a status from 400 to 599.
 #[derive(Debug, Default)]
 pub struct FakeTransport {
     replies: Mutex<Replies>,
     statuses: Mutex<HashMap<(String, String), (u16, String)>>,
+    fallback: Mutex<Option<TransportError>>,
     log: Mutex<Vec<(String, String)>>,
     delay: Duration,
     calls: AtomicUsize,
@@ -46,6 +49,11 @@ impl FakeTransport {
             .lock()
             .expect("the lock is not poisoned")
             .insert(key, reply);
+    }
+
+    /// Sets the error of each command with no reply.
+    pub fn reply_else(&self, error: TransportError) {
+        *self.fallback.lock().expect("the lock is not poisoned") = Some(error);
     }
 
     /// Sets a status from 400 to 599 with its text as the reply of an
@@ -137,7 +145,14 @@ impl FakeTransport {
             .expect("the lock is not poisoned")
             .get(&(device.id.clone(), command.to_string()))
             .cloned()
-            .unwrap_or_else(|| Err(TransportError::Connect("no reply is recorded".into())))
+            .unwrap_or_else(|| {
+                Err(self
+                    .fallback
+                    .lock()
+                    .expect("the lock is not poisoned")
+                    .clone()
+                    .unwrap_or_else(|| TransportError::Connect("no reply is recorded".into())))
+            })
     }
 
     /// The status of a command, else its reply as a body.

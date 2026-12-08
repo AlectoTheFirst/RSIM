@@ -59,11 +59,16 @@ impl Outcome {
 pub struct Scope(pub BTreeSet<(String, String)>);
 
 impl Scope {
-    /// IPv4 unicast in each of the VRFs.
-    fn ipv4_unicast(vrfs: impl IntoIterator<Item = String>) -> Scope {
+    /// IPv4 unicast and IPv6 unicast in each of the VRFs.
+    fn unicast(vrfs: impl IntoIterator<Item = String>) -> Scope {
         Scope(
             vrfs.into_iter()
-                .map(|v| (v, IPV4_UNICAST.to_string()))
+                .flat_map(|v| {
+                    [
+                        (v.clone(), IPV4_UNICAST.to_string()),
+                        (v, IPV6_UNICAST.to_string()),
+                    ]
+                })
                 .collect(),
         )
     }
@@ -105,6 +110,8 @@ impl SectionOutcome {
 
 /// The address family of IPv4 unicast.
 pub const IPV4_UNICAST: &str = "ipv4-unicast";
+/// The name of the IPv6 unicast address family.
+pub const IPV6_UNICAST: &str = "ipv6-unicast";
 
 /// One BGP session as the device states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +190,11 @@ pub const SESSIONS: &str = "bgp_sessions";
 pub const NXOS_SESSIONS_DEFAULT: &str = "bgp_sessions_default";
 /// The IOS-XR and IOS-XE section of the summaries of the VRFs.
 pub const VRF_SESSIONS: &str = "bgp_vrf_sessions";
+/// The IOS-XR and IOS-XE section of the IPv6 unicast summary of the global
+/// table.
+pub const SESSIONS_IPV6: &str = "bgp_sessions_ipv6";
+/// The IOS-XR and IOS-XE section of the IPv6 unicast summaries of the VRFs.
+pub const VRF_SESSIONS_IPV6: &str = "bgp_vrf_sessions_ipv6";
 
 /// The session sections that a vendor reads, the section of the tables of
 /// its neighbours and the sections of the neighbour detail.
@@ -192,8 +204,23 @@ pub fn sections(vendor: &str) -> &'static [&'static str] {
     match vendor {
         "vyos" => &[SESSIONS, ROUTES],
         "nxos" => &[SESSIONS, NXOS_SESSIONS_DEFAULT, ROUTES],
-        "iosxr" => &[SESSIONS, VRF_SESSIONS, ROUTES, NEIGHBORS, VRF_NEIGHBORS],
-        "iosxe" => &[SESSIONS, VRF_SESSIONS, ROUTES, NEIGHBORS],
+        "iosxr" => &[
+            SESSIONS,
+            VRF_SESSIONS,
+            SESSIONS_IPV6,
+            VRF_SESSIONS_IPV6,
+            ROUTES,
+            NEIGHBORS,
+            VRF_NEIGHBORS,
+        ],
+        "iosxe" => &[
+            SESSIONS,
+            VRF_SESSIONS,
+            SESSIONS_IPV6,
+            VRF_SESSIONS_IPV6,
+            ROUTES,
+            NEIGHBORS,
+        ],
         _ => &[],
     }
 }
@@ -240,8 +267,16 @@ pub fn read(vendor: &str, s: &SessionSections) -> Sessions {
     match vendor {
         "vyos" => vyos(a(SESSIONS)),
         "nxos" => nxos(a(SESSIONS), a(NXOS_SESSIONS_DEFAULT)),
-        "iosxr" => iosxr(a(SESSIONS), a(VRF_SESSIONS)),
-        "iosxe" => iosxe(a(SESSIONS), a(VRF_SESSIONS)),
+        "iosxr" => cisco(
+            Cisco::Iosxr,
+            [a(SESSIONS), a(VRF_SESSIONS)],
+            [a(SESSIONS_IPV6), a(VRF_SESSIONS_IPV6)],
+        ),
+        "iosxe" => cisco(
+            Cisco::Iosxe,
+            [a(SESSIONS), a(VRF_SESSIONS)],
+            [a(SESSIONS_IPV6), a(VRF_SESSIONS_IPV6)],
+        ),
         _ => Sessions::none(not_fresh(Answer::NotCollected).expect("not fresh")),
     }
 }
@@ -289,7 +324,7 @@ fn scalar<'s>(s: &'s Stanza, key: &str) -> Option<&'s str> {
 /// The address family keys of an FRR summary and the names of the families.
 const FRR_FAMILIES: &[(&str, &str)] = &[
     ("ipv4Unicast", IPV4_UNICAST),
-    ("ipv6Unicast", "ipv6-unicast"),
+    ("ipv6Unicast", IPV6_UNICAST),
     ("ipv4Multicast", "ipv4-multicast"),
     ("ipv6Multicast", "ipv6-multicast"),
     ("ipv4LabeledUnicast", "ipv4-labeled-unicast"),
@@ -406,10 +441,9 @@ const NXOS_ESTABLISHED: &str = "Established";
 
 /// The sessions of an NX-OS switch from the sessions of all VRFs, or from
 /// the sessions of the global table when the switch refuses the form of all
-/// VRFs. The answer gives no address family, and whether it lists the IPv6
-/// and EVPN neighbours is not confirmed, so the scope is IPv4 unicast in
-/// each VRF row with a table of neighbours, and only in `default` for the
-/// global table. An answer with VRF rows and no table of neighbours is
+/// VRFs. The answer gives no address family. The scope is IPv4 unicast and
+/// IPv6 unicast in each VRF row with a table of neighbours, and only in
+/// `default` for the global table. An answer with VRF rows and no table of neighbours is
 /// `Failed`. An empty answer `{}` has no session and an empty scope.
 pub fn nxos(all: Answer<'_>, default: Answer<'_>) -> Sessions {
     let (answer, global) = match (all, default) {
@@ -440,7 +474,7 @@ pub fn nxos(all: Answer<'_>, default: Answer<'_>) -> Sessions {
             outcome: SectionOutcome {
                 outcome: Outcome::CompleteEmpty,
                 scope: if global {
-                    Scope::ipv4_unicast(["default".to_string()])
+                    Scope::unicast(["default".to_string()])
                 } else {
                     Scope::none()
                 },
@@ -485,7 +519,7 @@ pub fn nxos(all: Answer<'_>, default: Answer<'_>) -> Sessions {
         rows,
         outcome: SectionOutcome {
             outcome,
-            scope: Scope::ipv4_unicast(vrfs),
+            scope: Scope::unicast(vrfs),
             detail: (!notes.is_empty()).then(|| notes.join(", ")),
         },
     }
@@ -549,7 +583,14 @@ enum Cisco {
 /// prefix count. The scope is IPv4 unicast in each VRF whose summary is
 /// read.
 pub fn iosxr(global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
-    cisco(Cisco::Iosxr, global, vrfs)
+    cisco(Cisco::Iosxr, [global, vrfs], [Answer::NotCollected; 2])
+}
+
+/// The sessions of an IOS-XR router with the IPv6 unicast summaries
+/// `ipv6` of the global table and of the VRFs. The scope also holds IPv6
+/// unicast in each VRF whose IPv6 summary is read.
+pub fn iosxr_families(ipv4: [Answer<'_>; 2], ipv6: [Answer<'_>; 2]) -> Sessions {
+    cisco(Cisco::Iosxr, ipv4, ipv6)
 }
 
 /// The sessions of an IOS-XE router from `show ip bgp summary` and the
@@ -557,18 +598,31 @@ pub fn iosxr(global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
 /// the mark `*` of a dynamic peer. The scope is IPv4 unicast in each VRF
 /// whose summary is read.
 pub fn iosxe(global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
-    cisco(Cisco::Iosxe, global, vrfs)
+    cisco(Cisco::Iosxe, [global, vrfs], [Answer::NotCollected; 2])
+}
+
+/// The sessions of an IOS-XE router with the IPv6 unicast summaries
+/// `ipv6` of the global table and of the VRFs, whose rows are read by their
+/// columns. The scope also holds IPv6 unicast in each VRF whose IPv6
+/// summary is read.
+pub fn iosxe_families(ipv4: [Answer<'_>; 2], ipv6: [Answer<'_>; 2]) -> Sessions {
+    cisco(Cisco::Iosxe, ipv4, ipv6)
 }
 
 /// The read of one summary: its rows and its outcome.
 struct Part {
+    family: &'static str,
     vrf: String,
     rows: Vec<SessionRow>,
     outcome: Outcome,
     detail: Option<String>,
 }
 
-fn cisco(vendor: Cisco, global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
+/// The sessions of the summaries of the 2 families. Each pair holds the
+/// summary of the global table and the summaries of the VRFs. An IPv6
+/// summary that the device does not have gives no part.
+fn cisco(vendor: Cisco, ipv4: [Answer<'_>; 2], ipv6: [Answer<'_>; 2]) -> Sessions {
+    let [global, vrfs] = ipv4;
     if matches!(global, Answer::NotCollected) && matches!(vrfs, Answer::NotCollected) {
         return Sessions::none(not_fresh(global).expect("not fresh"));
     }
@@ -577,12 +631,13 @@ fn cisco(vendor: Cisco, global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
     match global {
         Answer::Fresh(bytes, file) => {
             let text = String::from_utf8_lossy(bytes);
-            parts.push(summary(vendor, "default", &text, 0, file));
+            parts.push(summary(vendor, IPV4_UNICAST, "default", &text, 0, file));
         }
         a => {
             let o = not_fresh(a).expect("not fresh");
             notes.push(format!("default: {}", o.detail.unwrap_or_default()));
             parts.push(Part {
+                family: IPV4_UNICAST,
                 vrf: "default".into(),
                 rows: Vec::new(),
                 outcome: o.outcome,
@@ -593,13 +648,14 @@ fn cisco(vendor: Cisco, global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
     match vrfs {
         Answer::Fresh(bytes, file) => {
             let text = String::from_utf8_lossy(bytes);
-            parts.extend(vrf_parts(vendor, &text, file));
+            parts.extend(vrf_parts(vendor, IPV4_UNICAST, &text, file));
         }
         Answer::NotCollected => {}
         a => {
             let o = not_fresh(a).expect("not fresh");
             notes.push(format!("VRF summaries: {}", o.detail.unwrap_or_default()));
             parts.push(Part {
+                family: IPV4_UNICAST,
                 vrf: String::new(),
                 rows: Vec::new(),
                 outcome: o.outcome,
@@ -607,17 +663,48 @@ fn cisco(vendor: Cisco, global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
             });
         }
     }
+    for (k, a) in ipv6.into_iter().enumerate() {
+        match a {
+            Answer::Fresh(bytes, file) => {
+                let text = String::from_utf8_lossy(bytes);
+                if k == 0 {
+                    parts.push(summary(vendor, IPV6_UNICAST, "default", &text, 0, file));
+                } else {
+                    parts.extend(vrf_parts(vendor, IPV6_UNICAST, &text, file));
+                }
+            }
+            Answer::NotCollected | Answer::Absent(_) => {}
+            a => {
+                let o = not_fresh(a).expect("not fresh");
+                let what = if k == 0 { "default" } else { "VRF summaries" };
+                notes.push(format!(
+                    "{what} {IPV6_UNICAST}: {}",
+                    o.detail.unwrap_or_default()
+                ));
+                parts.push(Part {
+                    family: IPV6_UNICAST,
+                    vrf: String::new(),
+                    rows: Vec::new(),
+                    outcome: o.outcome,
+                    detail: None,
+                });
+            }
+        }
+    }
     let read = |o: Outcome| matches!(o, Outcome::Complete | Outcome::CompleteEmpty);
-    let scope: BTreeSet<String> = parts
+    let scope: BTreeSet<(String, String)> = parts
         .iter()
         .filter(|p| read(p.outcome) || p.outcome == Outcome::Partial)
-        .map(|p| p.vrf.clone())
+        .map(|p| (p.vrf.clone(), p.family.to_string()))
         .collect();
-    notes.extend(
-        parts
-            .iter()
-            .filter_map(|p| p.detail.as_ref().map(|d| format!("{}: {d}", p.vrf))),
-    );
+    notes.extend(parts.iter().filter_map(|p| {
+        let d = p.detail.as_ref()?;
+        Some(if p.family == IPV4_UNICAST {
+            format!("{}: {d}", p.vrf)
+        } else {
+            format!("{} {}: {d}", p.vrf, p.family)
+        })
+    }));
     let outcome = if parts.iter().all(|p| p.outcome == Outcome::NotCaptured) {
         Outcome::NotCaptured
     } else if parts
@@ -639,7 +726,7 @@ fn cisco(vendor: Cisco, global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
         rows: parts.into_iter().flat_map(|p| p.rows).collect(),
         outcome: SectionOutcome {
             outcome,
-            scope: Scope::ipv4_unicast(scope),
+            scope: Scope(scope),
             detail: (!notes.is_empty()).then(|| notes.join(", ")),
         },
     }
@@ -648,7 +735,7 @@ fn cisco(vendor: Cisco, global: Answer<'_>, vrfs: Answer<'_>) -> Sessions {
 /// The parts of the section of the VRFs: each line `VRF: <name>` starts the
 /// answer of a VRF, and `VRF: <name> failed` is a VRF whose command failed.
 /// A text before the first such line is a part that is not read.
-fn vrf_parts(vendor: Cisco, text: &str, file: &str) -> Vec<Part> {
+fn vrf_parts(vendor: Cisco, family: &'static str, text: &str, file: &str) -> Vec<Part> {
     let lines: Vec<&str> = text.lines().collect();
     let starts: Vec<usize> = (0..lines.len())
         .filter(|&i| lines[i].starts_with(VRF_LINE))
@@ -657,6 +744,7 @@ fn vrf_parts(vendor: Cisco, text: &str, file: &str) -> Vec<Part> {
     let first = starts.first().copied().unwrap_or(lines.len());
     if lines[..first].iter().any(|l| !l.trim().is_empty()) {
         out.push(Part {
+            family,
             vrf: String::new(),
             rows: Vec::new(),
             outcome: Outcome::Failed,
@@ -668,6 +756,7 @@ fn vrf_parts(vendor: Cisco, text: &str, file: &str) -> Vec<Part> {
         let head = lines[at][VRF_LINE.len()..].trim();
         if let Some(name) = head.strip_suffix(VRF_FAILED) {
             out.push(Part {
+                family,
                 vrf: name.trim().to_string(),
                 rows: Vec::new(),
                 outcome: Outcome::Failed,
@@ -677,7 +766,7 @@ fn vrf_parts(vendor: Cisco, text: &str, file: &str) -> Vec<Part> {
         }
         let mut body = lines[at + 1..end].join("\n");
         body.push('\n');
-        out.push(summary(vendor, head, &body, at + 1, file));
+        out.push(summary(vendor, family, head, &body, at + 1, file));
     }
     out
 }
@@ -728,13 +817,21 @@ fn joined(text: &str) -> Vec<(usize, String)> {
 
 /// Reads one summary. `offset` is the number of lines of the section before
 /// the text.
-fn summary(vendor: Cisco, vrf: &str, text: &str, offset: usize, file: &str) -> Part {
+fn summary(
+    vendor: Cisco,
+    family: &'static str,
+    vrf: &str,
+    text: &str,
+    offset: usize,
+    file: &str,
+) -> Part {
     let content: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !time_line(l))
         .collect();
     let part = |outcome, detail: Option<String>| Part {
+        family,
         vrf: vrf.to_string(),
         rows: Vec::new(),
         outcome,
@@ -760,14 +857,15 @@ fn summary(vendor: Cisco, vrf: &str, text: &str, offset: usize, file: &str) -> P
         );
     }
     let (rows, unread) = match vendor {
-        Cisco::Iosxr => xr_rows(vrf, &shaped, offset, file),
-        Cisco::Iosxe => match xe_rows(vrf, text, &shaped, offset, file) {
+        Cisco::Iosxe if family == IPV4_UNICAST => match xe_rows(vrf, text, &shaped, offset, file) {
             Ok(x) => x,
             Err(e) => return part(Outcome::Failed, Some(e)),
         },
+        _ => column_rows(vrf, family, &shaped, offset, file),
     };
     let (outcome, detail) = rows_outcome(rows.len(), &unread);
     Part {
+        family,
         vrf: vrf.to_string(),
         rows,
         outcome,
@@ -788,9 +886,12 @@ fn line_span(file: &str, offset: usize, i: usize) -> SourceSpan {
     SourceSpan::new(file, n, n)
 }
 
-/// The rows of an IOS-XR summary by their columns.
-fn xr_rows(
+/// The rows of a summary by their columns: the neighbour, the speaker or
+/// the version, the AS, 5 counters, the up or down time and the state or
+/// the prefix count.
+fn column_rows(
     vrf: &str,
+    family: &str,
     shaped: &[(usize, String)],
     offset: usize,
     file: &str,
@@ -808,7 +909,7 @@ fn xr_rows(
                 rows.push(SessionRow {
                     vrf: vrf.to_string(),
                     peer,
-                    family: Some(IPV4_UNICAST.into()),
+                    family: Some(family.into()),
                     peer_asn: Some(w[2].to_string()),
                     state,
                     established,

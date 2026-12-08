@@ -1,0 +1,797 @@
+
+            OSPF Router with ID (10.100.255.4) (Process ID 1)
+
+                Router Link States (Area 0)
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.10.255.1
+  Advertising Router: 10.10.255.1
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 9
+
+    Link connected to: a Transit Network
+     (Link ID) Designated Router address: 10.10.250.2
+     (Link Data) Router Interface address: 10.10.250.1
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.11
+     (Link Data) Router Interface address: 10.250.0.8
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.8
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.21
+     (Link Data) Router Interface address: 10.250.0.10
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.10
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.255.1
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.99.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.110.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.120.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.10.255.2
+  Advertising Router: 10.10.255.2
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 9
+
+    Link connected to: a Transit Network
+     (Link ID) Designated Router address: 10.10.250.2
+     (Link Data) Router Interface address: 10.10.250.2
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.12
+     (Link Data) Router Interface address: 10.250.0.12
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.12
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.22
+     (Link Data) Router Interface address: 10.250.0.14
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.14
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.255.2
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.99.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.110.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.10.120.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.21.255.1
+  Advertising Router: 10.21.255.1
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 7
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.22
+     (Link Data) Router Interface address: 10.250.0.16
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.16
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.12
+     (Link Data) Router Interface address: 10.250.0.18
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.18
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.21.255.1
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.21.110.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.21.130.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.22.255.1
+  Advertising Router: 10.22.255.1
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 7
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.21
+     (Link Data) Router Interface address: 10.250.0.20
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.20
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.11
+     (Link Data) Router Interface address: 10.250.0.22
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.22
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.22.255.1
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.22.110.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.22.130.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.100.255.1
+  Advertising Router: 10.100.255.1
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 6
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.11
+     (Link Data) Router Interface address: 10.250.0.24
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.24
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.21
+     (Link Data) Router Interface address: 10.250.0.26
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.26
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.255.1
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.1.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.100.255.2
+  Advertising Router: 10.100.255.2
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 6
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.12
+     (Link Data) Router Interface address: 10.250.0.28
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.28
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.22
+     (Link Data) Router Interface address: 10.250.0.30
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.30
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.255.2
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.2.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.100.255.3
+  Advertising Router: 10.100.255.3
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 6
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.21
+     (Link Data) Router Interface address: 10.250.0.32
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.32
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.11
+     (Link Data) Router Interface address: 10.250.0.34
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.34
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.255.3
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.3.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.100.255.4
+  Advertising Router: 10.100.255.4
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 6
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.22
+     (Link Data) Router Interface address: 10.250.0.36
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.36
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.12
+     (Link Data) Router Interface address: 10.250.0.38
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.38
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.255.4
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.100.4.0
+     (Link Data) Network Mask: 255.255.255.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.250.255.11
+  Advertising Router: 10.250.255.11
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 14
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.12
+     (Link Data) Router Interface address: 10.250.0.0
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.0
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.21
+     (Link Data) Router Interface address: 10.250.0.4
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.4
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.10.255.1
+     (Link Data) Router Interface address: 10.250.0.9
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.8
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.22.255.1
+     (Link Data) Router Interface address: 10.250.0.23
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.22
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.1
+     (Link Data) Router Interface address: 10.250.0.25
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.24
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.3
+     (Link Data) Router Interface address: 10.250.0.35
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.34
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.255.11
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.1.103.0
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.250.255.12
+  Advertising Router: 10.250.255.12
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 14
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.11
+     (Link Data) Router Interface address: 10.250.0.1
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.0
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.22
+     (Link Data) Router Interface address: 10.250.0.6
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.6
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.10.255.2
+     (Link Data) Router Interface address: 10.250.0.13
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.12
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 20
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.21.255.1
+     (Link Data) Router Interface address: 10.250.0.19
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.18
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 150
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.2
+     (Link Data) Router Interface address: 10.250.0.29
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.28
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.4
+     (Link Data) Router Interface address: 10.250.0.39
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.38
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.255.12
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.1.103.2
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.250.255.21
+  Advertising Router: 10.250.255.21
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 14
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.22
+     (Link Data) Router Interface address: 10.250.0.2
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.2
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.11
+     (Link Data) Router Interface address: 10.250.0.5
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.4
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.10.255.1
+     (Link Data) Router Interface address: 10.250.0.11
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.10
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.22.255.1
+     (Link Data) Router Interface address: 10.250.0.21
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.20
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.1
+     (Link Data) Router Interface address: 10.250.0.27
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.26
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.3
+     (Link Data) Router Interface address: 10.250.0.33
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.32
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.255.21
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.2.103.0
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+  LS age: 100
+  Options: (No TOS-capability, DC)
+  LS Type: Router Links
+  Link State ID: 10.250.255.22
+  Advertising Router: 10.250.255.22
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Length: 48
+  Number of Links: 14
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.21
+     (Link Data) Router Interface address: 10.250.0.3
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.2
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 10
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.250.255.12
+     (Link Data) Router Interface address: 10.250.0.7
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.6
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 100
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.10.255.2
+     (Link Data) Router Interface address: 10.250.0.15
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.14
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 120
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.21.255.1
+     (Link Data) Router Interface address: 10.250.0.17
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.16
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 50
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.2
+     (Link Data) Router Interface address: 10.250.0.31
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.30
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 180
+
+    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 10.100.255.4
+     (Link Data) Router Interface address: 10.250.0.37
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.0.36
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 80
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.250.255.22
+     (Link Data) Network Mask: 255.255.255.255
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: 10.2.103.2
+     (Link Data) Network Mask: 255.255.255.254
+      Number of MTID metrics: 0
+       TOS 0 Metrics: 1
+

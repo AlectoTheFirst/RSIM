@@ -1,0 +1,42 @@
+------------------------------------------------
+Local Intf: Te1/1/1
+Chassis id: 025e.0010.0000
+Port id: TenGigE0/0/0/5
+Port Description: br02-sw1
+System Name: ams-wan2
+
+System Description:
+Cisco IOS XR Software, Version 7.11.2
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.1.25
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/1/2
+Chassis id: 025e.0020.0000
+Port id: TenGigE0/0/0/5
+Port Description: br02-sw1
+System Name: iad-wan2
+
+System Description:
+Cisco IOS XR Software, Version 7.11.2
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.25
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+
+Total entries displayed: 2

@@ -72,11 +72,12 @@ pub struct Tables {
     pub bgp: super::bgpsim::Bgp,
 }
 
-/// The connected and local routes of a device, and its static routes.
+/// The connected and local routes of the up interfaces of a device, and
+/// its static routes that do not leave on a down interface.
 fn own_routes(e: &Estate, d: usize) -> Vec<Route> {
     let dev = &e.devs[d];
     let mut out = Vec::new();
-    for i in &dev.ifaces {
+    for i in dev.ifaces.iter().filter(|i| i.up) {
         for (a, l) in i.addr.iter().chain(i.secondary.iter()) {
             if *l < 32 {
                 out.push(Route {
@@ -111,15 +112,15 @@ fn own_routes(e: &Estate, d: usize) -> Vec<Route> {
         }
     }
     for s in &dev.statics {
-        let iface = dev
-            .ifaces
-            .iter()
-            .find(|i| {
-                i.vrf == s.vrf
-                    && i.addr
-                        .is_some_and(|(a, l)| network(a, l) == network(s.next_hop, l))
-            })
-            .map(|i| i.name.clone());
+        let out_iface = dev.ifaces.iter().find(|i| {
+            i.vrf == s.vrf
+                && i.addr
+                    .is_some_and(|(a, l)| network(a, l) == network(s.next_hop, l))
+        });
+        if out_iface.is_some_and(|i| !i.up) {
+            continue;
+        }
+        let iface = out_iface.map(|i| i.name.clone());
         out.push(Route {
             vrf: s.vrf.clone(),
             prefix: s.prefix,
@@ -127,8 +128,12 @@ fn own_routes(e: &Estate, d: usize) -> Vec<Route> {
             external: false,
             metric: 0,
             paths: vec![Path {
-                next_hop: Some(s.next_hop),
-                iface,
+                next_hop: (!s.null()).then_some(s.next_hop),
+                iface: if s.null() {
+                    Some("Null0".to_string())
+                } else {
+                    iface
+                },
                 vxlan: None,
             }],
         });
@@ -314,7 +319,7 @@ fn macs(e: &Estate) -> Vec<Vec<MacEntry>> {
         let links = l2_links(e, v);
         let owners = owners(e, v);
         for (s, dev) in e.devs.iter().enumerate() {
-            if !dev.has_vlan(v) || dev.l3vni.as_ref().is_some_and(|x| x.2 == v) {
+            if !dev.has_vlan(v) || dev.l3vnis.iter().any(|x| x.2 == v) {
                 continue;
             }
             for (m, at, port) in &owners {
@@ -449,7 +454,7 @@ fn arp(e: &Estate) -> Vec<Vec<Arp>> {
                     for x in e
                         .externals
                         .iter()
-                        .filter(|x| x.dev == d && x.port == i.name)
+                        .filter(|x| x.dev == d && x.port == i.name && i.up)
                     {
                         rows.push(Arp {
                             iface: i.name.clone(),

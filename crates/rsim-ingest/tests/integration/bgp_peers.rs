@@ -884,6 +884,7 @@ fn an_address_family_that_the_reader_does_not_name_leaves_the_families_open() {
 fn iosxr_sections(device: &str) -> BTreeMap<String, (Vec<u8>, String)> {
     iosxr::SECTIONS
         .iter()
+        .filter(|n| !n.contains("ipv6"))
         .map(|n| {
             (
                 n.to_string(),

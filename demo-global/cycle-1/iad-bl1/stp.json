@@ -1,0 +1,41 @@
+{
+  "TABLE_tree": {
+    "ROW_tree": [
+      {
+        "TABLE_port": {
+          "ROW_port": []
+        },
+        "tree_id": "3001",
+        "tree_tree_type": "rstp"
+      },
+      {
+        "TABLE_port": {
+          "ROW_port": []
+        },
+        "tree_id": "3002",
+        "tree_tree_type": "rstp"
+      },
+      {
+        "TABLE_port": {
+          "ROW_port": []
+        },
+        "tree_id": "3003",
+        "tree_tree_type": "rstp"
+      },
+      {
+        "TABLE_port": {
+          "ROW_port": []
+        },
+        "tree_id": "3004",
+        "tree_tree_type": "rstp"
+      },
+      {
+        "TABLE_port": {
+          "ROW_port": []
+        },
+        "tree_id": "3005",
+        "tree_tree_type": "rstp"
+      }
+    ]
+  }
+}

@@ -10,7 +10,9 @@
 //! line `<file><TAB><command>` for each command that the source sends, and
 //! the reply files. A cycle folder holds only the files that differ from the
 //! cycle before it: the replies of a cycle are the files of the cycles up to
-//! it, and a file of a later cycle replaces the file of the same name.
+//! it, and a file of a later cycle replaces the file of the same name. The
+//! device refuses a command with no line in `commands.txt`, so an optional
+//! section of that command is absent.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,8 @@ use crate::iosxe::IosxeSource;
 use crate::iosxr::IosxrSource;
 use crate::nxos::NxosSource;
 use crate::{
-    CaptureBgp, Clock, Collector, CycleReport, DEFAULT_INTERVAL, Device, Limits, Schedule, Vendor,
+    CaptureBgp, Clock, Collector, CycleReport, DEFAULT_INTERVAL, Device, Limits, Schedule,
+    TransportError, Vendor,
 };
 
 /// The time of the first cycle: 2026-11-02 08:00:00 UTC, in milliseconds
@@ -172,6 +175,7 @@ pub async fn seed(store: Store, folder: &Path) -> Result<Vec<CycleReport>, Strin
     let devices = devices(folder)?;
     let cycles = cycles(folder)?;
     let fake = Arc::new(FakeTransport::new(Duration::ZERO));
+    fake.reply_else(TransportError::NotFound("no reply is recorded".into()));
     let clock = Arc::new(SetClock::default());
     let mut collector = Collector::new(
         store,

@@ -1,0 +1,9 @@
+IPv6 Routing Table - BLUE - 3 entries
+Codes: C - Connected, L - Local, S - Static, U - Per-user Static route
+       B - BGP, R - RIP, H - NHRP, I1 - ISIS L1
+C   2001:DB8:0:2::/64 [0/0]
+     via GigabitEthernet2, directly connected
+L   2001:DB8:0:2::1/128 [0/0]
+     via GigabitEthernet2, receive
+L   FF00::/8 [0/0]
+     via Null0, receive

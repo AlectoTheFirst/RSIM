@@ -1,0 +1,7 @@
+BGP router identifier 192.0.2.1, local AS number 64500
+BGP table version is 4, main routing table version 4
+1 network entries using 272 bytes of memory
+1 path entries using 160 bytes of memory
+
+Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
+2001:DB8:0:1::2 4        64501     120     119        4    0    0 1d02h           1

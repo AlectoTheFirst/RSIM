@@ -1,0 +1,62 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_safi": {
+                "ROW_safi": [
+                  {
+                    "TABLE_prefix": {
+                      "ROW_prefix": [
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65290 64500",
+                                "best": "true",
+                                "ipnexthop": "10.2.101.5",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "0.0.0.0/0"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65290",
+                                "best": "true",
+                                "ipnexthop": "10.2.101.5",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.0.0.0/8"
+                        }
+                      ]
+                    },
+                    "af-name": "IPv4 Unicast",
+                    "safi": "1"
+                  }
+                ]
+              },
+              "afi": "1"
+            }
+          ]
+        },
+        "vrf-name-out": "PCI"
+      }
+    ]
+  }
+}

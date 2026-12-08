@@ -460,6 +460,107 @@ fn what_is_not_lowered_gives_unknown() {
     );
 }
 
+/// The estate of the switch with an IPv6 address on Ethernet1/2 and the
+/// collected IPv6 route and neighbour rows.
+fn estate_ipv6() -> Estate {
+    estate_ipv6_and("")
+}
+
+/// The estate of [`estate_ipv6`] with the lines `lines` at the end of the
+/// config.
+fn estate_ipv6_and(lines: &str) -> Estate {
+    let mut config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+        "  ip address 198.51.100.1/30\n",
+        "  ip address 198.51.100.1/30\n  ipv6 address 2001:db8:0:2::1/64\n",
+    );
+    config.push_str(lines);
+    let mut col = collected();
+    col.routes.extend([
+        route("default", "2001:db8:0:2::/64", "direct", "Eth1/2", None),
+        route("default", "2001:db8:0:2::1/128", "local", "Eth1/2", None),
+        route(
+            "default",
+            "2001:db8:1::/48",
+            "static",
+            "Eth1/2",
+            Some("2001:db8:0:2::2"),
+        ),
+    ]);
+    col.neighbours.push(arp(
+        "Ethernet1/2",
+        "2001:db8:0:2::2",
+        "00:00:5e:00:53:02",
+        20,
+    ));
+    let mut sections = sections();
+    sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+    assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: col,
+        sections,
+    }])
+}
+
+#[test]
+fn with_the_ipv6_route_tables_an_ipv6_packet_follows_the_collected_routes() {
+    let e = estate_ipv6();
+    assert!(!e.notes["leaf1"].iter().any(|n| n == "IPv6 not lowered"));
+    let rows: Vec<String> = e.guard["leaf1"]
+        .iter()
+        .filter(|r| r.prefix.to_string().contains(':'))
+        .map(|r| format!("{} {} {}", r.prefix, r.protocol, r.category.name()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "2001:db8:0:2::/64 direct match",
+            "2001:db8:0:2::1/128 local match",
+            "2001:db8:1::/48 static seeded",
+        ]
+    );
+    let t = e.builder.build().expect("the twin builds");
+    let to = |dst: &str| only(&run(&t, "Vlan30", "2001:db8::1", dst, PROTO_TCP, 443));
+    let (verdict, steps) = to("2001:db8:1::1");
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(has(
+        &steps,
+        "route 2001:db8:1::/48 in VRF default via 2001:db8:0:2::2 on Ethernet1/2"
+    ));
+    assert!(has(
+        &steps,
+        "nexthop 2001:db8:0:2::2, 00:00:5e:00:53:02 on Ethernet1/2"
+    ));
+    assert!(
+        has(&steps, "no link on interface Ethernet1/2"),
+        "{steps:#?}"
+    );
+    let (_, steps) = to("2001:db8:0:2::1");
+    assert!(
+        has(&steps, "route 2001:db8:0:2::1/128, address of leaf1"),
+        "{steps:#?}"
+    );
+    let (verdict, steps) = to("2001:db8:ffff::1");
+    assert_eq!(verdict, VerdictKind::Drop);
+    assert!(has(&steps, "no route in VRF default"), "{steps:#?}");
+}
+
+#[test]
+fn an_ipv6_static_route_of_the_config_is_a_candidate_of_the_guard() {
+    let category = |e: &Estate| {
+        e.guard["leaf1"]
+            .iter()
+            .find(|r| r.prefix.to_string() == "2001:db8:1::/48")
+            .map(|r| r.category.name())
+    };
+    let e = estate_ipv6_and("ipv6 route 2001:db8:1::/48 2001:db8:0:2::2\n");
+    assert_eq!(category(&e), Some("match"));
+    let e = estate_ipv6_and("ipv6 route 2001:db8:1::/48 2001:db8:0:2::9\n");
+    assert_ne!(category(&e), Some("match"));
+    assert_ne!(category(&e), Some("seeded"));
+}
+
 #[test]
 fn without_a_route_table_the_config_routes_decide() {
     let text = String::from_utf8(CONFIG.to_vec()).unwrap();
@@ -3851,4 +3952,106 @@ fn a_nat_rule_of_an_inside_interface_with_an_input_acl_is_unknown() {
         ),
         "{steps:#?}"
     );
+}
+
+/// The estate of [`estate_ipv6`] with the IPv6 access list `V6IN` on
+/// Vlan30 in the direction in, with the entries `entries`.
+fn estate_ipv6_acl(entries: &str) -> Estate {
+    let mut config = String::from_utf8(CONFIG.to_vec())
+        .unwrap()
+        .replace(
+            "  ip address 198.51.100.1/30\n",
+            "  ip address 198.51.100.1/30\n  ipv6 address 2001:db8:0:2::1/64\n",
+        )
+        .replace(
+            "  ip access-group FROM30 in\n",
+            "  ip access-group FROM30 in\n  ipv6 traffic-filter V6IN in\n",
+        );
+    config.push_str(&format!("ipv6 access-list V6IN\n{entries}"));
+    let mut sections = sections();
+    sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+    let mut col = collected();
+    col.routes.extend([
+        route("default", "2001:db8:0:2::/64", "direct", "Eth1/2", None),
+        route("default", "2001:db8:0:2::1/128", "local", "Eth1/2", None),
+    ]);
+    assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: col,
+        sections,
+    }])
+}
+
+#[test]
+fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
+    let t = estate_ipv6_acl(
+        "  10 permit tcp 2001:db8::/64 host 2001:db8:0:2::1 eq 443\n  20 deny udp any any eq 53\n  30 permit udp any any flow-label 5\n",
+    )
+    .builder
+    .build()
+    .expect("the twin builds");
+    let to = |src: &str, proto: u8, port: u16| {
+        only(&run(&t, "Vlan30", src, "2001:db8:0:2::1", proto, port))
+    };
+    let (_, steps) = to("2001:db8::1", PROTO_TCP, 443);
+    assert!(has(&steps, "rule ipv6 V6IN/10"), "{steps:#?}");
+    assert!(has(&steps, "address of leaf1"), "{steps:#?}");
+    let (verdict, steps) = to("2001:db8::1", PROTO_UDP, 53);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "rule ipv6 V6IN/20"), "{steps:#?}");
+    // The entry 30 has a word that the lowering does not read.
+    let (verdict, steps) = to("2001:db8::1", PROTO_UDP, 500);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "flow-label 5 not lowered"), "{steps:#?}");
+    // A packet that matches no entry is denied.
+    let (verdict, steps) = to("2001:db8:5::1", PROTO_TCP, 443);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    // The implicit rule of neighbour discovery depends on the platform.
+    let mut ns = Header::request(ip("2001:db8::1"), ip("2001:db8:0:2::1"), 58);
+    ns.icmp_type = rsim_core::FieldValue::Known(135);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &ns)
+                .with_ingress("leaf1", "Vlan30")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "implicit rule of ICMPv6 type 135 not known"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn an_ipv6_access_list_that_the_config_does_not_have_makes_the_ipv6_packets_unknown() {
+    let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+        "  ip access-group FROM30 in\n",
+        "  ip access-group FROM30 in\n  ipv6 traffic-filter NONE in\n",
+    );
+    let mut sections = sections();
+    sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+    let t = assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: config.into_bytes(),
+        file: "leaf1/config@000000000000".into(),
+        collected: collected(),
+        sections,
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "2001:db8::1",
+        "2001:db8:0:2::1",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(has(&steps, "IPv6 ACL NONE does not exist"), "{steps:#?}");
 }

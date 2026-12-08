@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use rsim_ingest::bgp::{
-    self, Answer, IPV4_UNICAST, Outcome, Scope, SectionOutcome, SessionRow, Sessions,
+    self, Answer, IPV4_UNICAST, IPV6_UNICAST, Outcome, Scope, SectionOutcome, SessionRow, Sessions,
 };
 use rsim_store::{Class, Format, SectionEntry, SectionStatus};
 
@@ -32,6 +32,15 @@ fn scope(pairs: &[(&str, &str)]) -> Scope {
 /// IPv4 unicast in each of the VRFs.
 fn ipv4(vrfs: &[&str]) -> Scope {
     scope(&vrfs.iter().map(|v| (*v, IPV4_UNICAST)).collect::<Vec<_>>())
+}
+
+fn unicast(vrfs: &[&str]) -> Scope {
+    scope(
+        &vrfs
+            .iter()
+            .flat_map(|v| [(*v, IPV4_UNICAST), (*v, IPV6_UNICAST)])
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn row<'a>(s: &'a Sessions, vrf: &str, peer: &str) -> &'a SessionRow {
@@ -133,12 +142,13 @@ fn vyos_outcomes_of_an_empty_a_misread_and_a_missing_answer() {
 }
 
 #[test]
-fn nxos_reads_the_vrf_rows_and_covers_ipv4_unicast_only() {
+fn nxos_reads_the_vrf_rows_and_covers_ipv4_and_ipv6_unicast() {
     let text = fixture("nxos/bgp_sessions.json");
     let s = bgp::nxos(fresh(&text), Answer::Absent("not sent"));
     assert_eq!(outcome(&s), Outcome::Complete, "{:?}", s.outcome);
-    assert_eq!(s.outcome.scope, ipv4(&["RED", "default"]));
-    assert!(!s.outcome.scope.covers("default", "ipv6-unicast"));
+    assert_eq!(s.outcome.scope, unicast(&["RED", "default"]));
+    assert!(s.outcome.scope.covers("default", "ipv6-unicast"));
+    assert!(!s.outcome.scope.covers("default", "l2vpn-evpn"));
     assert_eq!(s.rows.len(), 4);
     assert_eq!(row(&s, "default", "198.51.100.2").state, "Idle");
     assert!(!row(&s, "default", "198.51.100.2").established);
@@ -151,7 +161,7 @@ fn nxos_reads_the_vrf_rows_and_covers_ipv4_unicast_only() {
 fn nxos_falls_back_to_the_global_table_and_guards_a_misread() {
     let text = fixture("nxos/bgp_sessions.json");
     let s = bgp::nxos(Answer::Absent("% Invalid command"), fresh(&text));
-    assert_eq!(s.outcome.scope, ipv4(&["default"]));
+    assert_eq!(s.outcome.scope, unicast(&["default"]));
     let s = bgp::nxos(
         Answer::Absent("% Invalid command"),
         Answer::Absent("% Invalid command"),
@@ -191,7 +201,7 @@ fn nxos_falls_back_to_the_global_table_and_guards_a_misread() {
     let renamed = text.replacen("\"TABLE_neighbor\"", "\"TABLE_peer\"", 1);
     let s = bgp::nxos(fresh(&renamed), Answer::Absent("not sent"));
     assert_eq!(outcome(&s), Outcome::Complete);
-    assert_eq!(s.outcome.scope, ipv4(&["RED"]));
+    assert_eq!(s.outcome.scope, unicast(&["RED"]));
     assert!(s.outcome.detail.unwrap().contains("VRF default"));
     let all = text.replace("\"TABLE_neighbor\"", "\"TABLE_peer\"");
     let s = bgp::nxos(fresh(&all), Answer::Absent("not sent"));
@@ -322,4 +332,77 @@ fn iosxe_outcomes_of_no_bgp_and_a_misread_row() {
     let s = bgp::iosxe(fresh(&global), Answer::Failed("the connect failed"));
     assert_eq!(outcome(&s), Outcome::Partial);
     assert_eq!(s.outcome.scope, ipv4(&["default"]));
+}
+
+const IOSXE_IPV6: &str = "\
+BGP router identifier 192.0.2.1, local AS number 64500
+BGP table version is 4, main routing table version 4
+
+Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
+2001:DB8:0:1::2 4        64501     120     119        4    0    0 1d02h           1
+2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:2
+                4        64502       0       0        1    0    0 never    Idle
+";
+
+const IOSXR_IPV6: &str = "\
+Tue Nov 17 20:52:43.123 UTC
+BGP router identifier 192.0.2.1, local AS number 64500
+BGP main routing table version 4
+
+Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
+2001:db8:0:1::2
+                  0 64501     120     119        4    0    0    1d02h          1
+";
+
+#[test]
+fn iosxe_and_iosxr_read_the_ipv6_summaries_into_the_scope_of_ipv6_unicast() {
+    let global = fixture("iosxe/bgp_sessions.txt");
+    let s = bgp::iosxe_families(
+        [fresh(&global), Answer::NotCollected],
+        [fresh(IOSXE_IPV6), fresh(&format!("VRF: RED\n{IOSXE_IPV6}"))],
+    );
+    assert_eq!(outcome(&s), Outcome::Complete, "{:?}", s.outcome);
+    assert_eq!(
+        s.outcome.scope,
+        scope(&[
+            ("RED", IPV6_UNICAST),
+            ("default", IPV4_UNICAST),
+            ("default", IPV6_UNICAST)
+        ])
+    );
+    let up = row(&s, "default", "2001:db8:0:1::2");
+    assert_eq!(up.family.as_deref(), Some(IPV6_UNICAST));
+    assert_eq!((up.established, up.prefixes_received), (true, Some(1)));
+    assert_eq!(up.peer_asn.as_deref(), Some("64501"));
+    let down = row(&s, "RED", "2001:db8:aaaa:bbbb:cccc:dddd:eeee:2");
+    assert_eq!((down.state.as_str(), down.span.first_line), ("Idle", 7));
+    assert_eq!(
+        row(&s, "default", "192.0.2.2").family.as_deref(),
+        Some(IPV4_UNICAST)
+    );
+
+    let global = fixture("iosxr/bgp_sessions.txt");
+    let s = bgp::iosxr_families(
+        [fresh(&global), Answer::NotCollected],
+        [fresh(IOSXR_IPV6), Answer::NotCollected],
+    );
+    assert_eq!(outcome(&s), Outcome::Complete, "{:?}", s.outcome);
+    assert!(s.outcome.scope.covers("default", IPV6_UNICAST));
+    assert!(row(&s, "default", "2001:db8:0:1::2").established);
+
+    // An IPv6 summary that the device does not have leaves the scope of
+    // IPv4 unicast, and a failed one makes the read partial.
+    let s = bgp::iosxr_families(
+        [fresh(&global), Answer::NotCollected],
+        [Answer::Absent("% Invalid input"), Answer::NotCollected],
+    );
+    assert_eq!(outcome(&s), Outcome::Complete);
+    assert_eq!(s.outcome.scope, ipv4(&["default"]));
+    let s = bgp::iosxr_families(
+        [fresh(&global), Answer::NotCollected],
+        [Answer::Failed("timeout"), Answer::NotCollected],
+    );
+    assert_eq!(outcome(&s), Outcome::Partial);
+    assert_eq!(s.outcome.scope, ipv4(&["default"]));
+    assert!(s.outcome.detail.unwrap().contains("default ipv6-unicast"));
 }

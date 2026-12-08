@@ -1,0 +1,174 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_neighbor": {
+          "ROW_neighbor": [
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.2.103.2",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65250",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.250.200.3",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "64510",
+              "remoteport": "41022",
+              "state": "Established"
+            }
+          ]
+        },
+        "local-as": "65231",
+        "router-id": "10.2.0.32",
+        "vrf-name-out": "PROD",
+        "vrfestablishedpeers": "2",
+        "vrfpeers": "2"
+      },
+      {
+        "TABLE_neighbor": {
+          "ROW_neighbor": [
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.2.100.28",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65200",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.2.0.1",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65200",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.2.100.30",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65200",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.2.0.2",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65200",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.0.100.2",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65131",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "10.1.0.32",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65131",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "2001:db8:a02:641c::1",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65200",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "2001:db8:a02:641e::1",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65200",
+              "remoteport": "41022",
+              "state": "Established"
+            },
+            {
+              "connectionsdropped": "0",
+              "lastflap": "P41DT3H",
+              "lastread": "PT14S",
+              "lastwrite": "PT21S",
+              "localport": "179",
+              "neighbor-id": "2001:db8:a00:6402::1",
+              "notificationsreceived": "0",
+              "notificationssent": "0",
+              "remoteas": "65131",
+              "remoteport": "41022",
+              "state": "Established"
+            }
+          ]
+        },
+        "local-as": "65231",
+        "router-id": "10.2.0.32",
+        "vrf-name-out": "default",
+        "vrfestablishedpeers": "9",
+        "vrfpeers": "9"
+      }
+    ]
+  },
+  "localas": "65231",
+  "totalestablishedpeers": "11",
+  "totalpeers": "11"
+}

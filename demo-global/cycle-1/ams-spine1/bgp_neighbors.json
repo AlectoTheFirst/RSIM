@@ -1,0 +1,174 @@
+{
+  "TABLE_neighbor": {
+    "ROW_neighbor": [
+      {
+        "neighbor": "10.1.100.1",
+        "remote-id": "10.1.100.1",
+        "remoteas": "65101",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.11",
+        "remote-id": "10.1.0.11",
+        "remoteas": "65101",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.5",
+        "remote-id": "10.1.100.5",
+        "remoteas": "65101",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.12",
+        "remote-id": "10.1.0.12",
+        "remoteas": "65101",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.9",
+        "remote-id": "10.1.100.9",
+        "remoteas": "65103",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.13",
+        "remote-id": "10.1.0.13",
+        "remoteas": "65103",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.13",
+        "remote-id": "10.1.100.13",
+        "remoteas": "65103",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.14",
+        "remote-id": "10.1.0.14",
+        "remoteas": "65103",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.17",
+        "remote-id": "10.1.100.17",
+        "remoteas": "65121",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.21",
+        "remote-id": "10.1.0.21",
+        "remoteas": "65121",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.21",
+        "remote-id": "10.1.100.21",
+        "remoteas": "65122",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.22",
+        "remote-id": "10.1.0.22",
+        "remoteas": "65122",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.25",
+        "remote-id": "10.1.100.25",
+        "remoteas": "65131",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.31",
+        "remote-id": "10.1.0.31",
+        "remoteas": "65131",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.29",
+        "remote-id": "10.1.100.29",
+        "remoteas": "65131",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.32",
+        "remote-id": "10.1.0.32",
+        "remoteas": "65131",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6400::2",
+        "remote-id": "10.1.100.1",
+        "remoteas": "65101",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6404::2",
+        "remote-id": "10.1.100.5",
+        "remoteas": "65101",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6408::2",
+        "remote-id": "10.1.100.9",
+        "remoteas": "65103",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:640c::2",
+        "remote-id": "10.1.100.13",
+        "remoteas": "65103",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6410::2",
+        "remote-id": "10.1.100.17",
+        "remoteas": "65121",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6414::2",
+        "remote-id": "10.1.100.21",
+        "remoteas": "65122",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6418::2",
+        "remote-id": "10.1.100.25",
+        "remoteas": "65131",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:641c::2",
+        "remote-id": "10.1.100.29",
+        "remoteas": "65131",
+        "state": "Established",
+        "vrf": "default"
+      }
+    ]
+  }
+}

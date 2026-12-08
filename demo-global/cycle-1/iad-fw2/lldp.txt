@@ -1,0 +1,142 @@
+------------------------------------------------
+Local Intf: Te0/1/0
+Chassis id: 025e.0018.0000
+Port id: Ethernet1/1
+Port Description: iad-fw2
+System Name: iad-svc2
+
+System Description:
+Cisco Nexus Operating System (NX-OS) Software 10.3(4a)
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.17
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te0/1/1
+Chassis id: 025e.0018.0000
+Port id: Ethernet1/2
+Port Description: iad-fw2
+System Name: iad-svc2
+
+System Description:
+Cisco Nexus Operating System (NX-OS) Software 10.3(4a)
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.17
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te0/1/2
+Chassis id: 025e.0018.0000
+Port id: Ethernet1/3
+Port Description: iad-fw2
+System Name: iad-svc2
+
+System Description:
+Cisco Nexus Operating System (NX-OS) Software 10.3(4a)
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.17
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te0/1/3
+Chassis id: 025e.0018.0000
+Port id: Ethernet1/4
+Port Description: iad-fw2
+System Name: iad-svc2
+
+System Description:
+Cisco Nexus Operating System (NX-OS) Software 10.3(4a)
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.17
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te0/1/4
+Chassis id: 025e.0018.0000
+Port id: Ethernet1/5
+Port Description: iad-fw2
+System Name: iad-svc2
+
+System Description:
+Cisco Nexus Operating System (NX-OS) Software 10.3(4a)
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.17
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Gi0/0/0
+Chassis id: 025e.001d.0000
+Port id: Te0/1/1
+Port Description: iad-fw2
+System Name: iad-edge1
+
+System Description:
+Cisco IOS Software [Cupertino], ASR1001-X Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.22
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Gi0/0/1
+Chassis id: 025e.001e.0000
+Port id: Te0/1/1
+Port Description: iad-fw2
+System Name: iad-edge2
+
+System Description:
+Cisco IOS Software [Cupertino], ASR1001-X Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.23
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+
+Total entries displayed: 7

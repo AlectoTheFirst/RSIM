@@ -1,0 +1,1012 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_addrf": {
+          "ROW_addrf": [
+            {
+              "TABLE_prefix": {
+                "ROW_prefix": [
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:1::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:2::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:b::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:c::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "local",
+                          "ifname": "loopback0",
+                          "ipnexthop": "2001:db8:a01:e::1",
+                          "metric": 0,
+                          "pref": 0,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": true,
+                    "ipprefix": "2001:db8:a01:e::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:15::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:16::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:1f::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:20::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:10b::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:10c::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "local",
+                          "ifname": "loopback1",
+                          "ipnexthop": "2001:db8:a01:10e::1",
+                          "metric": 0,
+                          "pref": 0,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": true,
+                    "ipprefix": "2001:db8:a01:10e::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:115::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:116::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:11f::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a01:120::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "direct",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::2",
+                          "metric": 0,
+                          "pref": 0,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": true,
+                    "ipprefix": "2001:db8:a01:640c::/64",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "local",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::2",
+                          "metric": 0,
+                          "pref": 0,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": true,
+                    "ipprefix": "2001:db8:a01:640c::2/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "direct",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::2",
+                          "metric": 0,
+                          "pref": 0,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": true,
+                    "ipprefix": "2001:db8:a01:640e::/64",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "local",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::2",
+                          "metric": 0,
+                          "pref": 0,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": true,
+                    "ipprefix": "2001:db8:a01:640e::2/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 1
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:1::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:2::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:b::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:c::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:d::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:e::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:15::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:16::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:1f::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:20::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:10b::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:10c::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:10d::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:10e::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:115::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:116::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:11f::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  },
+                  {
+                    "TABLE_path": {
+                      "ROW_path": [
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/49",
+                          "ipnexthop": "2001:db8:a01:640c::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        },
+                        {
+                          "clientname": "bgp-65103",
+                          "ifname": "Ethernet1/50",
+                          "ipnexthop": "2001:db8:a01:640e::1",
+                          "metric": 0,
+                          "pref": 20,
+                          "ubest": "true",
+                          "uptime": "P41DT3H12M"
+                        }
+                      ]
+                    },
+                    "attached": false,
+                    "ipprefix": "2001:db8:a02:120::1/128",
+                    "mcast-nhops": 0,
+                    "ucast-nhops": 2
+                  }
+                ]
+              },
+              "addrf": "ipv6"
+            }
+          ]
+        },
+        "vrf-name-out": "default"
+      }
+    ]
+  }
+}

@@ -55,6 +55,9 @@ pub struct Interface {
     pub ipv6: Vec<(String, Lines)>,
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
+    /// The IPv6 access list of each direction.
+    pub acl6_in: Option<(String, Lines)>,
+    pub acl6_out: Option<(String, Lines)>,
     pub nat: Option<(NatRole, Lines)>,
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
@@ -380,6 +383,12 @@ pub struct NatPool {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// The IPv6 access lists by name.
+    pub acls6: BTreeMap<String, Acl>,
+    /// The ICMPv6 types with an implicit rule of an IPv6 access list after
+    /// its last entry: true for a permit, false for a rule that is not
+    /// known.
+    pub acl6_implicit: &'static [(u8, bool)],
     pub interfaces: Vec<Interface>,
     pub acls: BTreeMap<String, Acl>,
     pub address_groups: BTreeMap<String, Vec<AddrSpec>>,
@@ -476,7 +485,10 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         table,
         read: BTreeSet::new(),
     };
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        acl6_implicit: super::profile::ACL6_IMPLICIT,
+        ..Config::default()
+    };
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
@@ -489,8 +501,13 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["ip", "access-list", name] if table.state(&[s.key.as_str()]) == State::Handled => {
                 r.mark(s);
-                let acl = access_list(&mut r, s, name);
+                let acl = access_list(&mut r, s, name, false);
                 cfg.acls.insert((*name).to_string(), acl);
+            }
+            ["ipv6", "access-list", name] if table.state(&[s.key.as_str()]) == State::Handled => {
+                r.mark(s);
+                let acl = access_list(&mut r, s, name, true);
+                cfg.acls6.insert((*name).to_string(), acl);
             }
             ["object-group", "ip", "address", name] => {
                 r.mark(s);
@@ -536,7 +553,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 }
                 cfg.port_groups.insert((*name).to_string(), members);
             }
-            ["ip", "route", rest @ ..] => {
+            ["ip" | "ipv6", "route", rest @ ..] => {
                 r.mark(s);
                 cfg.static_routes
                     .push(static_route("default", rest, Lines::of(s)));
@@ -546,7 +563,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 cfg.vrfs.insert((*name).to_string(), Lines::of(s));
                 for c in s.children() {
                     match words(&c.key).as_slice() {
-                        ["ip", "route", rest @ ..] => {
+                        ["ip" | "ipv6", "route", rest @ ..] => {
                             r.mark(c);
                             cfg.static_routes
                                 .push(static_route(name, rest, Lines::of(c)));
@@ -897,6 +914,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 i.acl_out = Some(((*acl).to_string(), lines));
                 true
             }
+            ["ipv6", "traffic-filter", acl, "in"] => {
+                i.acl6_in = Some(((*acl).to_string(), lines));
+                true
+            }
+            ["ipv6", "traffic-filter", acl, "out"] => {
+                i.acl6_out = Some(((*acl).to_string(), lines));
+                true
+            }
             ["ip", "nat", "inside"] => {
                 i.nat = Some((NatRole::Inside, lines));
                 true
@@ -1040,7 +1065,7 @@ pub fn mask_len(mask: &str) -> Option<u8> {
     (v.checked_shl(len).unwrap_or(0) == 0).then(|| u8::try_from(len).unwrap_or(32))
 }
 
-fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
+fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
@@ -1062,7 +1087,8 @@ fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                match ace(seq, action, rest, Lines::of(c), &super::profile::ACE_WORDS) {
+                let read = if v6 { ace6 } else { ace };
+                match read(seq, action, rest, Lines::of(c), &super::profile::ACE_WORDS) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),
                 }
@@ -1088,7 +1114,8 @@ pub(crate) fn addr_spec(w: &[&str], i: &mut usize) -> Option<AddrSpec> {
         "host" => {
             let a = w.get(*i + 1)?;
             *i += 2;
-            AddrSpec::Prefix(format!("{a}/32"))
+            let len = if a.contains(':') { 128 } else { 32 };
+            AddrSpec::Prefix(format!("{a}/{len}"))
         }
         "addrgroup" => {
             let g = w.get(*i + 1)?;
@@ -1165,14 +1192,37 @@ fn is_port(w: &str) -> bool {
 /// The protocols whose entries can have ports.
 const PORT_PROTOCOLS: &[&str] = &["tcp", "udp", "sctp", "6", "17", "132"];
 
-/// Reads an ACL entry: `<protocol> <source> [<port>] <destination> [<port>]
-/// [<options>]`.
+/// Reads an entry of an IPv4 access list: `<protocol> <source> [<port>]
+/// <destination> [<port>] [<options>]`.
 pub(crate) fn ace(
     seq: &str,
     action: AclAction,
     w: &[&str],
     lines: Lines,
     known: &AceWords,
+) -> Option<Ace> {
+    ace_of(seq, action, w, lines, known, false)
+}
+
+/// Reads an entry of an IPv6 access list, in the form of [`ace`] with the
+/// ICMPv6 names.
+pub(crate) fn ace6(
+    seq: &str,
+    action: AclAction,
+    w: &[&str],
+    lines: Lines,
+    known: &AceWords,
+) -> Option<Ace> {
+    ace_of(seq, action, w, lines, known, true)
+}
+
+fn ace_of(
+    seq: &str,
+    action: AclAction,
+    w: &[&str],
+    lines: Lines,
+    known: &AceWords,
+    v6: bool,
 ) -> Option<Ace> {
     let protocol = (*w.first()?).to_string();
     let mut i = 1;
@@ -1203,9 +1253,19 @@ pub(crate) fn ace(
         other: Vec::new(),
         lines,
     };
-    if protocol == "icmp"
+    let icmp = if v6 {
+        super::lower::ICMPV6_WORDS.contains(&protocol.as_str())
+    } else {
+        protocol == "icmp"
+    };
+    let type_of = if v6 {
+        super::lower::icmp6_type
+    } else {
+        super::lower::icmp_type
+    };
+    if icmp
         && let Some(t) = w.get(i)
-        && super::lower::icmp_type(t).is_some()
+        && type_of(t).is_some()
     {
         let code = w
             .get(i + 1)
@@ -1247,7 +1307,7 @@ pub(crate) fn static_route(vrf: &str, w: &[&str], lines: Lines) -> StaticRoute {
     while let Some(word) = w.get(i) {
         match *word {
             "name" | "tag" => i += 1,
-            a if a.parse::<std::net::Ipv4Addr>().is_ok() && r.next_hop.is_none() => {
+            a if a.parse::<std::net::IpAddr>().is_ok() && r.next_hop.is_none() => {
                 r.next_hop = Some(a.to_string());
             }
             n if preference.is_none()

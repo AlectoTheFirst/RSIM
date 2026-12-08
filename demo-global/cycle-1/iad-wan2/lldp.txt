@@ -1,0 +1,132 @@
+Mon Nov  2 08:00:00.000 UTC
+Capability codes:
+        (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+        (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/0
+Chassis id: 025e.001f.0000
+Port id: TenGigE0/0/0/0
+Port Description: iad-wan2
+System Name: iad-wan1
+
+System Description: 
+Cisco IOS XR Software, Version 7.11.2
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.2.24
+Peer MAC Address: 02:5e:00:1f:00:03
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/1
+Chassis id: 025e.001a.0000
+Port id: Ethernet1/1
+Port Description: iad-wan2
+System Name: iad-bl2
+
+System Description: 
+Cisco Nexus Operating System (NX-OS) Software 10.3(4a)
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.2.19
+Peer MAC Address: 02:5e:00:1a:00:0c
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/2
+Chassis id: 025e.0010.0000
+Port id: TenGigE0/0/0/2
+Port Description: iad-wan2
+System Name: ams-wan2
+
+System Description: 
+Cisco IOS XR Software, Version 7.11.2
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.1.25
+Peer MAC Address: 02:5e:00:10:00:05
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/3
+Chassis id: 025e.0022.0000
+Port id: Te1/1/2
+Port Description: iad-wan2
+System Name: lon-core2
+
+System Description: 
+Cisco IOS Software [Cupertino], C9500-48Y4C Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.3.11
+Peer MAC Address: 02:5e:00:22:00:0d
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/4
+Chassis id: 025e.0026.0000
+Port id: Te1/1/1
+Port Description: iad-wan2
+System Name: sin-sw1
+
+System Description: 
+Cisco IOS Software [Cupertino], C9300-48P Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.4.10
+Peer MAC Address: 02:5e:00:26:00:08
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/5
+Chassis id: 025e.0029.0000
+Port id: Te1/1/2
+Port Description: iad-wan2
+System Name: br02-sw1
+
+System Description: 
+Cisco IOS Software [Cupertino], C9300-48P Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.7.10
+Peer MAC Address: 02:5e:00:29:00:06
+
+------------------------------------------------
+Local Interface: TenGigE0/0/0/6
+Chassis id: 025e.002b.0000
+Port id: Te1/1/1
+Port Description: iad-wan2
+System Name: br04-sw1
+
+System Description: 
+Cisco IOS Software [Cupertino], C9300-48P Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+Hold Time: 120 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+  IPv4 address: 10.255.9.10
+Peer MAC Address: 02:5e:00:2b:00:05
+
+Total entries displayed: 7

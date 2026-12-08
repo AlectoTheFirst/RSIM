@@ -1,0 +1,17 @@
+BGP table version is 14, local router ID is 10.2.0.41
+Status codes: s suppressed, d damped, h history, * valid, > best, i - internal, 
+              r RIB-failure, S Stale, m multipath, b backup-path, f RT-Filter, 
+              x best-external, a additional-path, c RIB-compressed, 
+              t secondary path, L long-lived-stale,
+Origin codes: i - IGP, e - EGP, ? - incomplete
+RPKI validation codes: V valid, I invalid, N Not found
+
+     Network          Next Hop            Metric LocPrf Weight Path
+ *>  10.1.101.6/31    10.2.101.6                             0 65221 65200 65231 65131 65100 65121 ?
+ *>  10.1.101.16/31   10.2.101.6                             0 65221 65200 65231 65131 65100 65122 ?
+ r>  10.2.101.6/31    10.2.101.6               0             0 65221 ?
+ *>  10.2.101.16/31   10.2.101.6                             0 65221 65200 65222 ?
+ *>  10.64.10.0/24    10.2.101.6                             0 65221 65200 65231 65131 65100 65103 ?
+ *>  10.64.138.0/24   10.2.101.6                             0 65221 65200 65203 ?
+
+Total number of prefixes 6 

@@ -1,0 +1,58 @@
+{
+  "TABLE_nve_vni_ingr_repl": {
+    "ROW_nve_vni_ingr_repl": [
+      {
+        "TABLE_peer": {
+          "ROW_peer": [
+            {
+              "repl-ip": "10.1.2.2",
+              "source": "BGP-IMET",
+              "up-time": "5w6d"
+            }
+          ]
+        },
+        "if-name": "nve1",
+        "vni": "20130"
+      },
+      {
+        "TABLE_peer": {
+          "ROW_peer": [
+            {
+              "repl-ip": "10.1.2.2",
+              "source": "BGP-IMET",
+              "up-time": "5w6d"
+            }
+          ]
+        },
+        "if-name": "nve1",
+        "vni": "20310"
+      },
+      {
+        "TABLE_peer": {
+          "ROW_peer": [
+            {
+              "repl-ip": "10.1.2.2",
+              "source": "BGP-IMET",
+              "up-time": "5w6d"
+            }
+          ]
+        },
+        "if-name": "nve1",
+        "vni": "20410"
+      },
+      {
+        "TABLE_peer": {
+          "ROW_peer": [
+            {
+              "repl-ip": "10.1.2.2",
+              "source": "BGP-IMET",
+              "up-time": "5w6d"
+            }
+          ]
+        },
+        "if-name": "nve1",
+        "vni": "20510"
+      }
+    ]
+  }
+}

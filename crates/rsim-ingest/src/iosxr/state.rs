@@ -134,6 +134,10 @@ pub struct State {
     pub vrfs: Section<Vec<VrfMembers>>,
     pub rib: Section<Rib>,
     pub arp: Section<Vec<ArpRow>>,
+    /// The rows of the IPv6 neighbour table.
+    pub nd: Section<Vec<ArpRow>>,
+    /// The VRFs whose IPv6 route table is in `rib`.
+    pub ipv6_vrfs: BTreeSet<String>,
     pub lldp: Section<Vec<Neighbour>>,
     pub cdp: Section<Vec<Neighbour>>,
     pub hsrp: Section<Vec<HsrpRow>>,
@@ -153,7 +157,7 @@ pub(crate) fn library() -> Result<&'static Library, String> {
 
 /// True for the time line that IOS-XR prints before each answer, for
 /// example `Tue Nov 17 10:00:00.000 UTC`.
-fn is_time_line(line: &str) -> bool {
+pub(crate) fn is_time_line(line: &str) -> bool {
     let w: Vec<&str> = line.split_whitespace().collect();
     matches!(
         w.first(),
@@ -277,11 +281,24 @@ fn section<T>(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
+    let mut rib = section(sections, "rib", |p| Ok(rib(p, names)));
+    let ipv6 = sections.get("rib_ipv6").map(|(bytes, file)| {
+        Ok(super::ipv6::routes(
+            &String::from_utf8_lossy(bytes),
+            file,
+            names,
+        ))
+    });
+    let ipv6_vrfs = super::ipv6::merge(&mut rib, ipv6);
     State {
         interfaces: section(sections, "interfaces", |p| Ok(interfaces(p, names))),
         vrfs: section(sections, "vrfs", |p| Ok(vrfs(p, names))),
-        rib: section(sections, "rib", |p| Ok(rib(p, names))),
+        rib,
+        ipv6_vrfs,
         arp: section(sections, "arp", |p| Ok(arp(p, names))),
+        nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
+            super::ipv6::neighbours(&String::from_utf8_lossy(bytes), file, names)
+        }),
         lldp: section(sections, "lldp", |p| Ok(lldp(p, names))),
         cdp: section(sections, "cdp", |p| Ok(cdp(p, names))),
         hsrp: section(sections, "hsrp", |p| hsrp(p, names)),

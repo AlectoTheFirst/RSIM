@@ -170,6 +170,9 @@ pub struct State {
     /// The VNI of each route path with a VXLAN encapsulation, by VRF,
     /// prefix and next hop, from the route table section.
     pub vxlan_paths: BTreeMap<(String, String, String), (u32, SourceSpan)>,
+    /// True if the snapshot holds the section `rib_ipv6`: the collected
+    /// route rows of a VRF then hold its IPv6 routes.
+    pub ipv6_routes: bool,
     /// True if the switch has no collected MAC table: the MAC lookup then
     /// gives `Unknown` for a frame to a MAC that the twin does not place,
     /// except a broadcast frame, which floods.
@@ -467,6 +470,7 @@ pub fn interface_bandwidths(
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
     let mut st = State {
         bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
+        ipv6_routes: sections.contains_key("rib_ipv6"),
         ..State::default()
     };
     let json = |n: &str| -> Option<(Value, &str)> {

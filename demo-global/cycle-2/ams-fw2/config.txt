@@ -1,0 +1,217 @@
+Building configuration...
+
+Current configuration : 6474 bytes
+!
+! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
+!
+version 17.9
+service timestamps debug datetime msec
+service timestamps log datetime msec
+service password-encryption
+no platform punt-keepalive disable-kernel-core
+!
+hostname ams-fw2
+!
+vrf definition Mgmt-intf
+ !
+ address-family ipv4
+ exit-address-family
+ !
+ address-family ipv6
+ exit-address-family
+!
+no logging console
+enable secret 9 $9$DEMOSALT$FAKEHASHFAKEHASH
+!
+no aaa new-model
+!
+ip routing
+!
+no ip domain lookup
+ip domain name demo.example
+login on-success log
+!
+redundancy
+ mode none
+!
+interface Loopback0
+ ip address 10.1.0.42 255.255.255.255
+!
+interface TenGigabitEthernet0/1/0
+ description ams-svc2 PROD
+ ip address 10.1.101.11 255.255.255.254
+ ip access-group PROD-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/1
+ description ams-svc2 DEV
+ ip address 10.1.101.13 255.255.255.254
+ ip access-group DEV-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/2
+ description ams-svc2 PCI
+ ip address 10.1.101.15 255.255.255.254
+ ip access-group PCI-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/3
+ description ams-svc2 SHARED-SVC
+ ip address 10.1.101.17 255.255.255.254
+ ip access-group SHARED-SVC-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/4
+ description ams-svc2 DMZ
+ ip address 10.1.101.19 255.255.255.254
+ ip access-group DMZ-IN in
+ negotiation auto
+!
+interface GigabitEthernet0
+ vrf forwarding Mgmt-intf
+ ip address 10.255.1.21 255.255.255.0
+ negotiation auto
+!
+interface GigabitEthernet0/0/0
+ description ams-edge1
+ ip address 10.1.102.2 255.255.255.254
+ ip access-group OUTSIDE-IN in
+ negotiation auto
+!
+interface GigabitEthernet0/0/1
+ description ams-edge2
+ ip address 10.1.102.6 255.255.255.254
+ ip access-group OUTSIDE-IN in
+ negotiation auto
+!
+router bgp 65190
+ bgp router-id 10.1.0.42
+ bgp log-neighbor-changes
+ neighbor 10.1.101.10 remote-as 65122
+ neighbor 10.1.101.10 description ams-svc2 PROD
+ neighbor 10.1.101.12 remote-as 65122
+ neighbor 10.1.101.12 description ams-svc2 DEV
+ neighbor 10.1.101.14 remote-as 65122
+ neighbor 10.1.101.14 description ams-svc2 PCI
+ neighbor 10.1.101.16 remote-as 65122
+ neighbor 10.1.101.16 description ams-svc2 SHARED-SVC
+ neighbor 10.1.101.18 remote-as 65122
+ neighbor 10.1.101.18 description ams-svc2 DMZ
+ neighbor 10.1.102.3 remote-as 64500
+ neighbor 10.1.102.3 description ams-edge1
+ neighbor 10.1.102.7 remote-as 64500
+ neighbor 10.1.102.7 description ams-edge2
+ !
+ address-family ipv4
+  network 10.0.0.0 mask 255.0.0.0
+  neighbor 10.1.101.10 activate
+  neighbor 10.1.101.10 soft-reconfiguration inbound
+  neighbor 10.1.101.10 route-map FW-TO-FABRIC-PREPEND out
+  neighbor 10.1.101.12 activate
+  neighbor 10.1.101.12 soft-reconfiguration inbound
+  neighbor 10.1.101.12 route-map FW-TO-FABRIC-PREPEND out
+  neighbor 10.1.101.14 activate
+  neighbor 10.1.101.14 soft-reconfiguration inbound
+  neighbor 10.1.101.14 route-map FW-TO-FABRIC-PREPEND out
+  neighbor 10.1.101.16 activate
+  neighbor 10.1.101.16 soft-reconfiguration inbound
+  neighbor 10.1.101.16 route-map FW-TO-FABRIC-PREPEND out
+  neighbor 10.1.101.18 activate
+  neighbor 10.1.101.18 soft-reconfiguration inbound
+  neighbor 10.1.101.18 route-map FW-TO-FABRIC-PREPEND out
+  neighbor 10.1.102.3 activate
+  neighbor 10.1.102.3 soft-reconfiguration inbound
+  neighbor 10.1.102.3 route-map FW-TO-EDGE-PREPEND out
+  neighbor 10.1.102.7 activate
+  neighbor 10.1.102.7 soft-reconfiguration inbound
+  neighbor 10.1.102.7 route-map FW-TO-EDGE-PREPEND out
+ exit-address-family
+!
+ip forward-protocol nd
+no ip http server
+no ip http secure-server
+ip route 10.0.0.0 255.0.0.0 Null0
+ip route vrf Mgmt-intf 0.0.0.0 0.0.0.0 10.255.1.1
+ip ssh version 2
+!
+ip access-list extended PROD-IN
+ 10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+ 20 permit tcp 10.16.0.0 0.0.255.255 10.48.0.0 0.0.255.255 eq 8443
+ 30 deny ip any 10.48.0.0 0.0.255.255
+ 40 permit tcp 10.10.0.0 0.0.255.255 10.32.0.0 0.0.255.255 eq 22
+ 50 deny ip any 10.32.0.0 0.0.255.255
+ 60 permit ip any any
+!
+ip access-list extended DEV-IN
+ 10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+ 20 permit udp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+ 30 permit udp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+ 40 permit tcp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 443
+ 50 permit tcp 10.32.0.0 0.0.255.255 eq 22 10.10.0.0 0.0.255.255
+ 60 permit tcp 10.32.0.0 0.0.255.255 10.16.0.0 0.0.255.255 eq 5432
+ 70 deny ip any 10.0.0.0 0.255.255.255
+ 80 permit tcp 10.32.0.0 0.0.255.255 any eq 443
+ 90 deny ip any any
+!
+ip access-list extended PCI-IN
+ 10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+ 20 permit tcp 10.48.0.0 0.0.255.255 eq 8443 10.16.0.0 0.0.255.255
+ 30 permit udp 10.48.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+ 40 permit udp 10.48.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+ 50 deny ip any any
+!
+ip access-list extended SHARED-SVC-IN
+ 10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+ 20 permit udp 10.64.0.0 0.0.255.255 eq 53 10.0.0.0 0.255.255.255
+ 30 permit udp 10.64.0.0 0.0.255.255 eq 123 10.0.0.0 0.255.255.255
+ 40 permit tcp 10.64.0.0 0.0.255.255 eq 443 10.0.0.0 0.255.255.255
+ 50 permit udp 10.64.0.0 0.0.255.255 any eq 53
+ 60 permit tcp 10.64.0.0 0.0.255.255 any eq 443
+ 70 deny ip any any
+!
+ip access-list extended DMZ-IN
+ 10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+ 20 permit tcp 10.80.0.0 0.0.255.255 eq 443 any
+ 30 permit tcp 10.80.0.0 0.0.255.255 10.16.0.0 0.0.255.255 eq 8443
+ 40 permit udp 10.80.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+ 50 permit udp 10.80.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+ 60 deny ip any any
+!
+ip access-list extended OUTSIDE-IN
+ 10 permit tcp 10.1.102.0 0.0.0.255 10.1.102.0 0.0.0.255
+ 20 permit tcp any 10.80.0.0 0.0.255.255 eq 443
+ 30 permit tcp any eq 443 10.0.0.0 0.255.255.255
+ 40 permit udp any eq 53 10.64.0.0 0.0.255.255
+ 50 deny ip any any
+!
+ip prefix-list FW-TO-EDGE seq 5 permit 10.0.0.0/8
+ip prefix-list FW-TO-FABRIC seq 5 permit 0.0.0.0/0
+ip prefix-list FW-TO-FABRIC seq 10 permit 10.0.0.0/8
+!
+route-map FW-TO-EDGE-PREPEND permit 10
+ match ip address prefix-list FW-TO-EDGE
+ set as-path prepend 65190 65190 65190
+!
+route-map FW-TO-FABRIC-PREPEND permit 10
+ match ip address prefix-list FW-TO-FABRIC
+ set as-path prepend 65190 65190 65190
+!
+snmp-server community FAKECOMMUNITY RO
+!
+control-plane
+ service-policy input system-cpp-policy
+!
+banner login ^C
+Demo estate. Authorized access only.
+^C
+!
+line con 0
+ stopbits 1
+line vty 0 4
+ password 7 FAKEVTYPASSWORD
+ login
+ transport input ssh
+!
+ntp server vrf Mgmt-intf 10.255.1.5
+!
+end

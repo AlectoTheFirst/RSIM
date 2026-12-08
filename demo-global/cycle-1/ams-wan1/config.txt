@@ -1,0 +1,155 @@
+Mon Nov  2 08:00:00.000 UTC
+Building configuration...
+!! IOS XR Configuration 7.11.2
+!! Last configuration change at Mon Nov  2 07:30:00 2026 by admin
+!
+hostname ams-wan1
+clock timezone UTC 0
+logging console disabled
+logging buffered 1000000
+domain name demo.example
+username admin
+ group root-lr
+ group cisco-support
+ secret 10 $6$DEMOSALT$FAKEHASHFAKEHASH
+!
+vrf MGMT
+ address-family ipv4 unicast
+ !
+!
+line default
+ transport input ssh
+!
+snmp-server community FAKECOMMUNITY RO
+ntp
+ server vrf MGMT 10.255.1.5
+!
+interface Loopback0
+ ipv4 address 10.250.255.11 255.255.255.255
+!
+interface MgmtEth0/RP0/CPU0/0
+ vrf MGMT
+ ipv4 address 10.255.1.24 255.255.255.0
+!
+interface TenGigE0/0/0/0
+ description ams-wan2
+ mtu 9216
+ ipv4 address 10.250.0.0 255.255.255.254
+ load-interval 30
+!
+interface TenGigE0/0/0/1
+ description ams-bl1
+ mtu 9216
+ ipv4 address 10.1.103.0 255.255.255.254
+ load-interval 30
+!
+interface TenGigE0/0/0/2
+ description iad-wan1
+ mtu 9216
+ ipv4 address 10.250.0.4 255.255.255.254
+ load-interval 30
+!
+interface TenGigE0/0/0/3
+ description lon-core1
+ mtu 9216
+ ipv4 address 10.250.0.9 255.255.255.254
+ load-interval 30
+!
+interface TenGigE0/0/0/4
+ description sao-sw1
+ mtu 9216
+ ipv4 address 10.250.0.23 255.255.255.254
+ load-interval 30
+!
+interface TenGigE0/0/0/5
+ description br01-sw1
+ mtu 9216
+ ipv4 address 10.250.0.25 255.255.255.254
+ load-interval 30
+!
+interface TenGigE0/0/0/6
+ description br03-sw1
+ mtu 9216
+ ipv4 address 10.250.0.35 255.255.255.254
+ load-interval 30
+!
+route-policy PASS
+  pass
+end-policy
+!
+router static
+ vrf MGMT
+  address-family ipv4 unicast
+   0.0.0.0/0 10.255.1.1
+  !
+ !
+!
+router ospf CORE
+ router-id 10.250.255.11
+ redistribute bgp 65150
+ default-information originate
+ area 0
+  interface Loopback0
+   cost 1
+   passive enable
+  !
+  interface TenGigE0/0/0/0
+   cost 10
+   network point-to-point
+  !
+  interface TenGigE0/0/0/1
+   cost 1
+   network point-to-point
+   passive enable
+  !
+  interface TenGigE0/0/0/2
+   cost 100
+   network point-to-point
+  !
+  interface TenGigE0/0/0/3
+   cost 20
+   network point-to-point
+  !
+  interface TenGigE0/0/0/4
+   cost 150
+   network point-to-point
+  !
+  interface TenGigE0/0/0/5
+   cost 80
+   network point-to-point
+  !
+  interface TenGigE0/0/0/6
+   cost 180
+   network point-to-point
+  !
+ !
+!
+router bgp 65150
+ bgp router-id 10.250.255.11
+ address-family ipv4 unicast
+  redistribute connected
+  redistribute ospf CORE match internal
+  redistribute static
+ !
+ neighbor 10.250.255.12
+  remote-as 65150
+  description ams-wan2
+  update-source Loopback0
+  address-family ipv4 unicast
+   soft-reconfiguration inbound always
+   next-hop-self
+  !
+ !
+ neighbor 10.1.103.1
+  remote-as 65131
+  description ams-bl1
+  address-family ipv4 unicast
+   soft-reconfiguration inbound always
+   route-policy PASS in
+   route-policy PASS out
+  !
+ !
+!
+ssh server v2
+ssh server vrf MGMT
+end

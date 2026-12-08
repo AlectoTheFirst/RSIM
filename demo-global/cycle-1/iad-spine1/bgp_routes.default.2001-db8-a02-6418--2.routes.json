@@ -1,0 +1,334 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_safi": {
+                "ROW_safi": [
+                  {
+                    "TABLE_prefix": {
+                      "ROW_prefix": [
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:1::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:2::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65101",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:b::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65101",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:c::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65103",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:d::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65103",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:e::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65121",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:15::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65122",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:16::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:1f::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65101",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:10b::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65101",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:10c::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65103",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:10d::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65103",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:10e::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65121",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:115::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131 65100 65122",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:116::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231 65131",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a01:11f::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a02:1f::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65231",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6418::2",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a02:11f::1/128"
+                        }
+                      ]
+                    },
+                    "af-name": "IPv6 Unicast",
+                    "safi": "1"
+                  }
+                ]
+              },
+              "afi": "2"
+            }
+          ]
+        },
+        "vrf-name-out": "default"
+      }
+    ]
+  }
+}

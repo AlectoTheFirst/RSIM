@@ -422,6 +422,43 @@ fn byte(line: &str, i: usize) -> u8 {
     line.as_bytes().get(i).copied().unwrap_or(0)
 }
 
+/// The lines of an answer, each with its index. An IPv6 next hop alone on
+/// its line, before an indented line that starts with a number, is one
+/// line with that line, at the index of the second line. The columns of
+/// the second line keep their place when the next hop ends before them.
+fn joined_next_hops(text: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        let alone = l.is_ascii()
+            && l.starts_with(' ')
+            && matches!(l.split_whitespace().collect::<Vec<_>>().as_slice(), [a] if ipv6(a).is_some());
+        let rest = lines.get(i + 1).filter(|n| {
+            n.is_ascii() && n.starts_with(' ') && n.split_whitespace().next().is_some_and(digits)
+        });
+        match rest {
+            Some(n) if alone => {
+                let hop = l.trim_end();
+                let at = n.len() - n.trim_start().len();
+                let line = if hop.len() < at {
+                    format!("{hop}{}", &n[hop.len()..])
+                } else {
+                    format!("{hop} {}", n.trim_start())
+                };
+                out.push((i + 1, line));
+                i += 2;
+            }
+            _ => {
+                out.push((i, l.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 /// Each path row of one answer, in order. No line before the first header
 /// line is a row. A standard header sets the columns. A row is read by
 /// position when it fits the columns of the header, or the columns at the
@@ -434,7 +471,8 @@ pub fn path_rows(text: &str) -> Vec<Row> {
     let mut cur = Geometry::default();
     let mut carried: Option<(String, u32)> = None;
     let mut pending: Option<String> = None;
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in joined_next_hops(text) {
+        let line = line.as_str();
         let no = u32::try_from(i + 1).unwrap_or(u32::MAX);
         if !line.is_ascii() {
             carried = None;
@@ -705,6 +743,39 @@ mod tests {
         assert_eq!(rows[0].local_pref, None);
         assert_eq!(rows[0].origin, '?');
         assert_eq!(rows[3].lines, (8, 9));
+    }
+
+    #[test]
+    fn an_ipv6_table_with_the_next_hop_and_the_attributes_on_the_next_lines() {
+        let text = "\
+BGP table version is 4, local router ID is 192.0.2.1
+     Network          Next Hop            Metric LocPrf Weight Path
+ *>   2001:DB8:100::/48
+                       2001:DB8:0:1::2          0             0 64501 i
+ *>   2001:DB8:AAAA:BBBB:CCCC::/80
+                       2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:2
+                                                0             0 64501 64502 ?
+ *    2001:DB8:200::/48 2001:DB8:0:1::2          0             0 64501 i
+
+Total number of prefixes 3
+";
+        let rows = path_rows(text);
+        let short: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|r| (r.network.as_str(), r.next_hop.as_str(), r.as_path.as_str()))
+            .collect();
+        assert_eq!(
+            short,
+            [
+                ("2001:DB8:100::/48", "2001:DB8:0:1::2", "64501"),
+                (
+                    "2001:DB8:AAAA:BBBB:CCCC::/80",
+                    "2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:2",
+                    "64501 64502"
+                ),
+                ("2001:DB8:200::/48", "2001:DB8:0:1::2", "64501"),
+            ]
+        );
     }
 
     #[test]

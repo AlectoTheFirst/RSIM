@@ -63,6 +63,9 @@ pub struct Interface {
     /// The IPv4 ACLs of the `in` and the `out` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
+    /// The IPv6 access list of each direction, of `ipv6 traffic-filter`.
+    pub acl6_in: Option<(String, Lines)>,
+    pub acl6_out: Option<(String, Lines)>,
     pub nat: Option<(NatRole, Lines)>,
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
@@ -131,11 +134,15 @@ pub struct Config {
     pub hostname: Option<String>,
     /// True with `ip routing`, false with `no ip routing`.
     pub ip_routing: Option<(bool, Lines)>,
+    /// True with the line `ipv6 unicast-routing`.
+    pub ipv6_routing: bool,
     pub interfaces: Vec<Interface>,
     pub vrfs: BTreeMap<String, Vrf>,
     /// The IPv4 access lists, named and numbered. An entry of a standard
     /// list is an entry of the protocol `ip` with any destination.
     pub acls: BTreeMap<String, Acl>,
+    /// The IPv6 access lists by name.
+    pub acls6: BTreeMap<String, Acl>,
     /// The static routes. The VRF of a route of the global table is
     /// `default`.
     pub static_routes: Vec<StaticRoute>,
@@ -264,14 +271,23 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 r.mark(s);
                 numbered_acl_line(&r, s, &w, &mut cfg.acls);
             }
-            ["ip", "route", "vrf", vrf, rest @ ..] => {
+            ["ipv6", "access-list", name] => {
+                r.mark(s);
+                let acl = ipv6_acl(&mut r, s, name);
+                cfg.acls6.insert((*name).to_string(), acl);
+            }
+            ["ip" | "ipv6", "route", "vrf", vrf, rest @ ..] => {
                 r.mark(s);
                 cfg.static_routes.push(static_route(vrf, rest, lines_of(s)));
             }
-            ["ip", "route", rest @ ..] => {
+            ["ip" | "ipv6", "route", rest @ ..] => {
                 r.mark(s);
                 cfg.static_routes
                     .push(static_route("default", rest, lines_of(s)));
+            }
+            ["ipv6", "unicast-routing"] => {
+                r.mark(s);
+                cfg.ipv6_routing = true;
             }
             ["ip", "routing"] => {
                 r.mark(s);
@@ -466,7 +482,9 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
             });
         }
         ["ipv6", "address", "dhcp" | "autoconfig", ..] => i.ipv6_dynamic = Some(lines),
-        ["ipv6", "address", a, ..] => i.ipv6.push(((*a).to_string(), lines)),
+        ["ipv6", "address", a] => i.ipv6.push(((*a).to_string(), lines)),
+        ["ipv6", "address", _, "link-local"] => i.ipv6_enable = Some(lines),
+        ["ipv6", "address", ..] => i.ipv6_dynamic = Some(lines),
         ["ipv6", "enable"] => i.ipv6_enable = Some(lines),
         // `ospf_config` reads the OSPF lines and the bandwidth.
         ["bandwidth", _] | ["ip", "ospf", ..] | ["ipv6", "ospf", ..] | ["ospfv3", ..] => {}
@@ -476,6 +494,14 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
                 i.acl_in = a;
             } else {
                 i.acl_out = a;
+            }
+        }
+        ["ipv6", "traffic-filter", acl, dir @ ("in" | "out")] => {
+            let a = Some(((*acl).to_string(), lines));
+            if *dir == "in" {
+                i.acl6_in = a;
+            } else {
+                i.acl6_out = a;
             }
         }
         ["ip", "nat", "inside"] => i.nat = Some((NatRole::Inside, lines)),
@@ -712,6 +738,58 @@ fn named_acl(r: &mut R, s: &Stanza, name: &str, standard: bool) -> Acl {
             ["remark", ..] => true,
             [action @ ("permit" | "deny"), rest @ ..] => {
                 add_entry(&mut acl, seq, action, rest, standard, lines_of(c))
+            }
+            _ => false,
+        };
+        if !ok {
+            acl.unreadable.push(r.table.report_key(&c.key));
+        }
+    }
+    acl
+}
+
+/// Reads an `ipv6 access-list <name>` stanza. An entry has its sequence
+/// number as `sequence <n>` before the action or as the last 2 words, and
+/// an entry with none takes the number of the entry before it plus 10.
+fn ipv6_acl(r: &mut R, s: &Stanza, name: &str) -> Acl {
+    let mut acl = Acl {
+        name: name.to_string(),
+        entries: Vec::new(),
+        unreadable: Vec::new(),
+        lines: lines_of(s),
+    };
+    for c in s.children() {
+        r.mark(c);
+        let w = words(&c.key);
+        let number = |n: &&str| n.parse::<u64>().is_ok();
+        let (seq, rest) = match w.as_slice() {
+            ["sequence", n, rest @ ..] if number(n) => (Some(*n), rest),
+            [rest @ .., "sequence", n] if number(n) => (Some(*n), rest),
+            rest => (None, rest),
+        };
+        let ok = match rest {
+            ["remark", ..] => true,
+            [action @ ("permit" | "deny"), rest @ ..] => {
+                let action = if *action == "permit" {
+                    AclAction::Permit
+                } else {
+                    AclAction::Deny
+                };
+                let seq = seq.map_or_else(
+                    || {
+                        let last = acl.entries.last().and_then(|e| e.seq.parse::<u64>().ok());
+                        (last.unwrap_or(0) + 10).to_string()
+                    },
+                    str::to_string,
+                );
+                let e = crate::nxos::config::ace6(
+                    &seq,
+                    action,
+                    rest,
+                    lines_of(c),
+                    &super::profile::ACE_WORDS,
+                );
+                e.map(|e| acl.entries.push(e)).is_some()
             }
             _ => false,
         };

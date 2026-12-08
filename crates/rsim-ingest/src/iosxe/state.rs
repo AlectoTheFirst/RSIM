@@ -140,10 +140,14 @@ fn section<T>(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
+    let mut rib = routes(sections, names);
+    let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6_routes(sections, names));
     State {
         l3: crate::iosxr::state::State {
             interfaces: section(sections, "interfaces", |p, _| Ok(interfaces(p, names))),
-            rib: routes(sections, names),
+            rib,
+            ipv6_vrfs,
+            nd: ipv6_neighbours(sections, names),
             arp: section(sections, "arp", |p, _| Ok(arp(p, names))),
             lldp: section(sections, "lldp", |p, _| Ok(lldp(p, names))),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
@@ -166,6 +170,60 @@ pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> St
             .get("arp_vrfs")
             .map(|(bytes, file)| arp_vrfs(&String::from_utf8_lossy(bytes), file, names)),
     }
+}
+
+/// The IPv6 route tables. With the section `rib_ipv6_global`, the global
+/// table comes from it, and the section `rib_ipv6` gives only the tables of
+/// the VRFs.
+fn ipv6_routes(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+) -> Option<Result<crate::iosxr::ipv6::Ipv6Rib, String>> {
+    let read = |name: &str| {
+        sections
+            .get(name)
+            .map(|(bytes, file)| super::ipv6::routes(&String::from_utf8_lossy(bytes), file, names))
+    };
+    let all = read("rib_ipv6");
+    let global = read("rib_ipv6_global");
+    Some(Ok(match (all, global) {
+        (None, None) => return None,
+        (Some(a), None) => a,
+        (None, Some(g)) => g,
+        (Some(mut a), Some(g)) => {
+            let other = |vrf: Option<&str>| vrf != Some(DEFAULT_VRF);
+            a.rib.paths.retain(|p| other(Some(&p.vrf)));
+            a.rib.unread.retain(|u| other(u.vrf.as_deref()));
+            a.rib.paths.extend(g.rib.paths);
+            a.rib.unread.extend(g.rib.unread);
+            a.vrfs.extend(g.vrfs);
+            a
+        }
+    }))
+}
+
+/// The rows of the IPv6 neighbour tables of the sections `ipv6_neighbors`
+/// and `ipv6_neighbors_vrfs`.
+fn ipv6_neighbours(
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+    names: &Names,
+) -> Section<Vec<ArpRow>> {
+    let mut out: Section<Vec<ArpRow>> = None;
+    for name in ["ipv6_neighbors", "ipv6_neighbors_vrfs"] {
+        let Some((bytes, file)) = sections.get(name) else {
+            continue;
+        };
+        let rows = crate::iosxr::ipv6::neighbours(&String::from_utf8_lossy(bytes), file, names);
+        out = Some(match (out.take(), rows) {
+            (Some(Err(e)), _) | (_, Err(e)) => Err(e),
+            (Some(Ok(mut a)), Ok(b)) => {
+                a.extend(b);
+                Ok(a)
+            }
+            (None, Ok(b)) => Ok(b),
+        });
+    }
+    out
 }
 
 /// The groups of `show standby` or `show vrrp` with the address field and

@@ -1,0 +1,120 @@
+Building configuration...
+
+Current configuration : 2165 bytes
+!
+! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
+!
+version 17.9
+service timestamps debug datetime msec
+service timestamps log datetime msec
+service password-encryption
+no platform punt-keepalive disable-kernel-core
+!
+hostname br03-sw1
+!
+vrf definition Mgmt-vrf
+ !
+ address-family ipv4
+ exit-address-family
+ !
+ address-family ipv6
+ exit-address-family
+!
+no logging console
+enable secret 9 $9$DEMOSALT$FAKEHASHFAKEHASH
+!
+no aaa new-model
+switch 1 provision c9300-48p
+!
+ip routing
+!
+no ip domain lookup
+ip domain name demo.example
+login on-success log
+vtp domain DEMO
+vtp mode transparent
+!
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+!
+redundancy
+ mode sso
+!
+vlan 110
+ name USERS
+!
+interface Loopback0
+ ip address 10.100.255.3 255.255.255.255
+ ip ospf 1 area 0
+ ip ospf cost 1
+!
+interface Vlan110
+ description USERS
+ ip address 10.100.3.1 255.255.255.0
+ ip ospf 1 area 0
+ ip ospf cost 1
+!
+interface GigabitEthernet1/0/1
+ description users
+ switchport access vlan 110
+ switchport mode access
+ spanning-tree portfast
+!
+interface GigabitEthernet1/0/2
+ description users
+ switchport access vlan 110
+ switchport mode access
+ spanning-tree portfast
+!
+interface TenGigabitEthernet1/1/1
+ description iad-wan1
+ no switchport
+ ip address 10.250.0.32 255.255.255.254
+ ip ospf network point-to-point
+ ip ospf 1 area 0
+ ip ospf cost 80
+!
+interface TenGigabitEthernet1/1/2
+ description ams-wan1
+ no switchport
+ ip address 10.250.0.34 255.255.255.254
+ ip ospf network point-to-point
+ ip ospf 1 area 0
+ ip ospf cost 180
+!
+interface GigabitEthernet0/0
+ vrf forwarding Mgmt-vrf
+ ip address 10.255.8.10 255.255.255.0
+ negotiation auto
+!
+router ospf 1
+ router-id 10.100.255.3
+ passive-interface default
+ no passive-interface TenGigabitEthernet1/1/1
+ no passive-interface TenGigabitEthernet1/1/2
+!
+ip forward-protocol nd
+no ip http server
+no ip http secure-server
+ip route vrf Mgmt-vrf 0.0.0.0 0.0.0.0 10.255.8.1
+ip ssh version 2
+!
+snmp-server community FAKECOMMUNITY RO
+!
+control-plane
+ service-policy input system-cpp-policy
+!
+banner login ^C
+Demo estate. Authorized access only.
+^C
+!
+line con 0
+ stopbits 1
+line vty 0 4
+ password 7 FAKEVTYPASSWORD
+ login
+ transport input ssh
+!
+ntp server vrf Mgmt-vrf 10.255.8.5
+!
+end

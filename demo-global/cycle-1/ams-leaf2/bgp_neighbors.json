@@ -1,0 +1,48 @@
+{
+  "TABLE_neighbor": {
+    "ROW_neighbor": [
+      {
+        "neighbor": "10.1.100.4",
+        "remote-id": "10.1.100.4",
+        "remoteas": "65100",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.1",
+        "remote-id": "10.1.0.1",
+        "remoteas": "65100",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.100.6",
+        "remote-id": "10.1.100.6",
+        "remoteas": "65100",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.1.0.2",
+        "remote-id": "10.1.0.2",
+        "remoteas": "65100",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6404::1",
+        "remote-id": "10.1.100.4",
+        "remoteas": "65100",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a01:6406::1",
+        "remote-id": "10.1.100.6",
+        "remoteas": "65100",
+        "state": "Established",
+        "vrf": "default"
+      }
+    ]
+  }
+}

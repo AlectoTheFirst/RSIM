@@ -136,6 +136,14 @@ fn config_body(dev: &Dev) -> String {
                 if let Some((a, l)) = i.addr {
                     let _ = writeln!(s, " ip address {a} {}", mask(l));
                 }
+                match i.nat {
+                    Some(NatSide::Inside) => s.push_str(" ip nat inside\n"),
+                    Some(NatSide::Outside) => s.push_str(" ip nat outside\n"),
+                    None => {}
+                }
+                if let Some(acl) = &i.acl_in {
+                    let _ = writeln!(s, " ip access-group {acl} in");
+                }
                 if let Some(h) = &i.hsrp {
                     let _ = writeln!(
                         s,
@@ -164,9 +172,10 @@ fn config_body(dev: &Dev) -> String {
         .iter()
         .find(|i| i.name == "Loopback0")
         .and_then(|i| i.addr)
+        .filter(|_| dev.ifaces.iter().any(|i| i.ospf))
     {
         let _ = writeln!(s, "router ospf 1\n router-id {}", rid.0);
-        if dev.role == Role::Inet {
+        if dev.role == Role::Inet || dev.ospf_default {
             s.push_str(" default-information originate metric 1\n");
         }
         s.push_str(" passive-interface default\n");
@@ -195,33 +204,80 @@ fn config_body(dev: &Dev) -> String {
             );
         }
         s.push_str(" !\n address-family ipv4\n");
+        for (_, (a, l)) in &bgp.networks {
+            let _ = writeln!(s, "  network {a} mask {}", mask(*l));
+        }
         for n in &bgp.neighbors {
             let _ = writeln!(
                 s,
-                "  neighbor {a} activate\n  neighbor {a} soft-reconfiguration inbound\n  neighbor {a} route-map ISP-IN in\n  neighbor {a} route-map ISP-OUT out",
+                "  neighbor {a} activate\n  neighbor {a} soft-reconfiguration inbound",
                 a = n.addr
             );
+            if provider_policy(bgp) {
+                let _ = writeln!(
+                    s,
+                    "  neighbor {a} route-map ISP-IN in\n  neighbor {a} route-map ISP-OUT out",
+                    a = n.addr
+                );
+            }
+            if let Some(l) = &n.inbound {
+                let _ = writeln!(s, "  neighbor {} route-map {} in", n.addr, l.name);
+            }
+            if let Some(name) = out_map(n) {
+                let _ = writeln!(s, "  neighbor {} route-map {name} out", n.addr);
+            }
         }
         s.push_str(" exit-address-family\n!\n");
     }
     s.push_str("ip forward-protocol nd\nno ip http server\nno ip http secure-server\n");
+    if let Some(acl) = &dev.nat_acl {
+        for i in dev
+            .ifaces
+            .iter()
+            .filter(|i| i.nat == Some(NatSide::Outside))
+        {
+            let _ = writeln!(
+                s,
+                "ip nat inside source list {acl} interface {} overload",
+                i.name
+            );
+        }
+    }
+    for (inside, outside) in &dev.nat_statics {
+        let _ = writeln!(s, "ip nat inside source static {inside} {outside}");
+    }
     for st in &dev.statics {
         let vrf = if st.vrf == "default" {
             String::new()
         } else {
             format!("vrf {} ", st.vrf)
         };
+        let hop = if st.null() {
+            "Null0".to_string()
+        } else {
+            st.next_hop.to_string()
+        };
         let _ = writeln!(
             s,
-            "ip route {vrf}{} {} {}",
+            "ip route {vrf}{} {} {hop}",
             st.prefix.0,
-            mask(st.prefix.1),
-            st.next_hop
+            mask(st.prefix.1)
         );
     }
     s.push_str("ip ssh version 2\n!\n");
-    if dev.bgp.is_some() {
-        s.push_str("ip prefix-list DEFAULT-ONLY seq 5 permit 0.0.0.0/0\n!\nroute-map ISP-IN permit 10\n match ip address prefix-list DEFAULT-ONLY\n!\nroute-map ISP-OUT deny 10\n!\n");
+    for acl in &dev.acls {
+        let _ = writeln!(s, "ip access-list extended {}", acl.name);
+        for (seq, text) in &acl.entries {
+            let _ = writeln!(s, " {seq} {text}");
+        }
+        s.push_str("!\n");
+    }
+    match &dev.bgp {
+        Some(bgp) if provider_policy(bgp) => {
+            s.push_str("ip prefix-list DEFAULT-ONLY seq 5 permit 0.0.0.0/0\n!\nroute-map ISP-IN permit 10\n match ip address prefix-list DEFAULT-ONLY\n!\nroute-map ISP-OUT deny 10\n!\n");
+        }
+        Some(bgp) => policies(bgp, &mut s),
+        None => {}
     }
     let _ = writeln!(
         s,
@@ -229,6 +285,91 @@ fn config_body(dev: &Dev) -> String {
         mgmt_vrf(dev),
         dev.site + 1
     );
+    s
+}
+
+/// True for a process with no policy in the model: each neighbour is a
+/// provider, with the import policy `ISP-IN` and the export policy
+/// `ISP-OUT`.
+fn provider_policy(bgp: &Bgp) -> bool {
+    bgp.networks.is_empty()
+        && bgp
+            .neighbors
+            .iter()
+            .all(|n| n.out.is_none() && n.inbound.is_none() && n.prepend == 0)
+}
+
+/// The name of the export route map of a neighbour.
+fn out_map(n: &Neighbor) -> Option<String> {
+    match (&n.out, n.prepend) {
+        (Some(l), 0) => Some(l.name.clone()),
+        (Some(l), _) => Some(format!("{}-PREPEND", l.name)),
+        (None, 0) => None,
+        (None, _) => Some("PREPEND".to_string()),
+    }
+}
+
+/// The prefix lists and the route maps of the neighbours.
+fn policies(bgp: &Bgp, s: &mut String) {
+    let mut lists: BTreeMap<&str, &PrefixList> = BTreeMap::new();
+    // The route map of each name: its prefix list, its prepend count and
+    // true for a deny clause. An inbound list with no entries denies each
+    // route.
+    let mut maps: BTreeMap<String, (Option<&str>, u8, bool)> = BTreeMap::new();
+    for n in &bgp.neighbors {
+        for l in n.out.iter().chain(n.inbound.iter()) {
+            lists.insert(l.name.as_str(), l);
+        }
+        if let Some(l) = &n.inbound {
+            let deny = l.entries.is_empty();
+            let list = (!deny).then_some(l.name.as_str());
+            maps.insert(l.name.clone(), (list, 0, deny));
+        }
+        if let Some(name) = out_map(n) {
+            maps.insert(
+                name,
+                (n.out.as_ref().map(|l| l.name.as_str()), n.prepend, false),
+            );
+        }
+    }
+    for (name, l) in lists {
+        for (k, ((a, len), le)) in l.entries.iter().enumerate() {
+            let tail = if le > len {
+                format!(" le {le}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                s,
+                "ip prefix-list {name} seq {} permit {a}/{len}{tail}",
+                5 * (k + 1)
+            );
+        }
+    }
+    s.push_str("!\n");
+    for (name, (list, prepend, deny)) in maps {
+        let action = if deny { "deny" } else { "permit" };
+        let _ = writeln!(s, "route-map {name} {action} 10");
+        if let Some(l) = list {
+            let _ = writeln!(s, " match ip address prefix-list {l}");
+        }
+        if prepend > 0 {
+            let asns = vec![bgp.asn.to_string(); usize::from(prepend)];
+            let _ = writeln!(s, " set as-path prepend {}", asns.join(" "));
+        }
+        s.push_str("!\n");
+    }
+}
+
+/// The answer of `show ip access-lists`.
+fn acls(dev: &Dev) -> String {
+    let mut s = String::new();
+    for acl in &dev.acls {
+        let _ = writeln!(s, "Extended IP access list {}", acl.name);
+        for (seq, text) in &acl.entries {
+            let _ = writeln!(s, "    {seq} {text}");
+        }
+    }
     s
 }
 
@@ -271,7 +412,8 @@ fn interfaces(dev: &Dev) -> String {
         } else {
             ""
         };
-        let _ = writeln!(s, "{} is up, line protocol is up{tail}", i.name);
+        let state = if i.up { "up" } else { "down" };
+        let _ = writeln!(s, "{} is {state}, line protocol is {state}{tail}", i.name);
         match i.mac {
             Some(m) => {
                 let _ = writeln!(
@@ -350,7 +492,7 @@ fn lldp(e: &Estate, d: usize) -> String {
         for x in e
             .externals
             .iter()
-            .filter(|x| x.dev == d && x.port == i.name)
+            .filter(|x| x.dev == d && x.port == i.name && i.up)
         {
             let _ = write!(
                 s,
@@ -468,6 +610,9 @@ fn line(r: &Route, pad: &str) -> String {
                 r.paths[0].iface.as_deref().unwrap_or("Null0")
             );
         }
+        Kind::Static if r.paths[0].next_hop.is_none() => {
+            let _ = writeln!(s, "{head} is directly connected, Null0");
+        }
         k => {
             let ad = match k {
                 Kind::Static => 1,
@@ -540,7 +685,7 @@ fn inventory(dev: &Dev) -> String {
     let descr = if switch(dev) {
         format!("Cisco Catalyst {} Series Chassis", &dev.model[1..5])
     } else {
-        "Cisco ASR1001-X Chassis".to_string()
+        format!("Cisco {} Chassis", dev.model)
     };
     format!(
         "NAME: \"Chassis\", DESCR: \"{descr}\"\nPID: {:<17} , VID: V02  , SN: {}\n\nNAME: \"Power Supply Module 0\", DESCR: \"Cisco 650W AC Power Supply\"\nPID: PWR-C1-650WAC     , VID: V01  , SN: DEMOPS{}\n\n",
@@ -765,7 +910,7 @@ pub fn render(
     out.insert("rib", rib(dev, &t.ribs[d], true));
     out.insert("rib_global", rib(dev, &t.ribs[d], false));
     out.insert("arp", arp_rows(dev, t, d, "default"));
-    out.insert("acls", String::new());
+    out.insert("acls", acls(dev));
     out.insert("inventory", inventory(dev));
     out.insert("hsrp", hsrp_brief(dev));
     out.insert("vrrp", String::new());

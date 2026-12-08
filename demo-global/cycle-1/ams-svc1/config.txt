@@ -1,0 +1,295 @@
+!Command: show running-config
+!Running configuration last done at: Mon Nov  2 07:30:00 2026
+!Time: Mon Nov  2 08:00:00 2026
+
+version 10.3(4a) Bios:version 05.47
+hostname ams-svc1
+vdc ams-svc1 id 1
+  limit-resource vlan minimum 16 maximum 4094
+  limit-resource vrf minimum 2 maximum 4096
+
+nv overlay evpn
+feature bgp
+feature fabric forwarding
+feature interface-vlan
+feature lldp
+feature nv overlay
+feature vn-segment-vlan-based
+
+username admin password 5 $5$DEMOSALT$FAKEHASHFAKEHASHFAKEHASH  role network-admin
+ip domain-lookup
+ip domain-name demo.example
+copp profile strict
+snmp-server community FAKECOMMUNITY group network-operator
+ntp server 10.255.1.5 use-vrf management
+
+fabric forwarding anycast-gateway-mac 0000.5e00.5300
+vlan 1,3001,3002,3003,3004,3005
+vlan 3001
+  name PROD-L3VNI
+  vn-segment 50001
+vlan 3002
+  name DEV-L3VNI
+  vn-segment 50002
+vlan 3003
+  name PCI-L3VNI
+  vn-segment 50003
+vlan 3004
+  name SHARED-SVC-L3VNI
+  vn-segment 50004
+vlan 3005
+  name DMZ-L3VNI
+  vn-segment 50005
+
+vrf context PROD
+  vni 50001
+  rd auto
+  address-family ipv4 unicast
+    route-target both 65000:50001
+    route-target both 65000:50001 evpn
+vrf context DEV
+  vni 50002
+  rd auto
+  address-family ipv4 unicast
+    route-target both 65000:50002
+    route-target both 65000:50002 evpn
+vrf context PCI
+  vni 50003
+  rd auto
+  address-family ipv4 unicast
+    route-target both 65000:50003
+    route-target both 65000:50003 evpn
+vrf context SHARED-SVC
+  vni 50004
+  rd auto
+  address-family ipv4 unicast
+    route-target both 65000:50004
+    route-target both 65000:50004 evpn
+vrf context DMZ
+  vni 50005
+  rd auto
+  address-family ipv4 unicast
+    route-target both 65000:50005
+    route-target both 65000:50005 evpn
+vrf context management
+  ip route 0.0.0.0/0 10.255.1.1
+
+interface loopback0
+  ip address 10.1.0.21/32
+  ipv6 address 2001:db8:a01:15::1/128
+
+interface loopback1
+  ip address 10.1.1.21/32
+  ipv6 address 2001:db8:a01:115::1/128
+
+interface Ethernet1/49
+  description ams-spine1
+  no switchport
+  mtu 9216
+  ip address 10.1.100.17/31
+  ipv6 address 2001:db8:a01:6410::2/64
+  no shutdown
+
+interface Ethernet1/50
+  description ams-spine2
+  no switchport
+  mtu 9216
+  ip address 10.1.100.19/31
+  ipv6 address 2001:db8:a01:6412::2/64
+  no shutdown
+
+interface Vlan3001
+  description PROD-L3VNI
+  no shutdown
+  mtu 9216
+  vrf member PROD
+  ip forward
+
+interface Vlan3002
+  description DEV-L3VNI
+  no shutdown
+  mtu 9216
+  vrf member DEV
+  ip forward
+
+interface Vlan3003
+  description PCI-L3VNI
+  no shutdown
+  mtu 9216
+  vrf member PCI
+  ip forward
+
+interface Vlan3004
+  description SHARED-SVC-L3VNI
+  no shutdown
+  mtu 9216
+  vrf member SHARED-SVC
+  ip forward
+
+interface Vlan3005
+  description DMZ-L3VNI
+  no shutdown
+  mtu 9216
+  vrf member DMZ
+  ip forward
+
+interface nve1
+  no shutdown
+  host-reachability protocol bgp
+  source-interface loopback1
+  member vni 50001 associate-vrf
+  member vni 50002 associate-vrf
+  member vni 50003 associate-vrf
+  member vni 50004 associate-vrf
+  member vni 50005 associate-vrf
+
+interface mgmt0
+  description oob management
+  vrf member management
+  ip address 10.255.1.16/24
+
+interface Ethernet1/1
+  description ams-fw1
+  no switchport
+  mtu 9216
+  vrf member PROD
+  ip address 10.1.101.0/31
+  no shutdown
+
+interface Ethernet1/2
+  description ams-fw1
+  no switchport
+  mtu 9216
+  vrf member DEV
+  ip address 10.1.101.2/31
+  no shutdown
+
+interface Ethernet1/3
+  description ams-fw1
+  no switchport
+  mtu 9216
+  vrf member PCI
+  ip address 10.1.101.4/31
+  no shutdown
+
+interface Ethernet1/4
+  description ams-fw1
+  no switchport
+  mtu 9216
+  vrf member SHARED-SVC
+  ip address 10.1.101.6/31
+  no shutdown
+
+interface Ethernet1/5
+  description ams-fw1
+  no switchport
+  mtu 9216
+  vrf member DMZ
+  ip address 10.1.101.8/31
+  no shutdown
+
+line console
+line vty
+boot nxos bootflash:/nxos64-cs.10.3.4a.M.bin
+route-map PROD-DIRECT permit 10
+route-map DEV-DIRECT permit 10
+route-map PCI-DIRECT permit 10
+route-map SHARED-SVC-DIRECT permit 10
+route-map DMZ-DIRECT permit 10
+router bgp 65121
+  router-id 10.1.0.21
+  bestpath as-path multipath-relax
+  bestpath compare-routerid
+  log-neighbor-changes
+  address-family ipv4 unicast
+    network 10.1.0.21/32
+    network 10.1.1.21/32
+    maximum-paths 4
+  address-family ipv6 unicast
+    network 2001:db8:a01:15::1/128
+    network 2001:db8:a01:115::1/128
+    maximum-paths 4
+  address-family l2vpn evpn
+  neighbor 10.1.100.16
+    remote-as 65100
+    description ams-spine1
+    address-family ipv4 unicast
+  neighbor 10.1.0.1
+    remote-as 65100
+    description ams-spine1
+    update-source loopback0
+    ebgp-multihop 5
+    address-family l2vpn evpn
+      send-community
+      send-community extended
+  neighbor 10.1.100.18
+    remote-as 65100
+    description ams-spine2
+    address-family ipv4 unicast
+  neighbor 10.1.0.2
+    remote-as 65100
+    description ams-spine2
+    update-source loopback0
+    ebgp-multihop 5
+    address-family l2vpn evpn
+      send-community
+      send-community extended
+  neighbor 2001:db8:a01:6410::1
+    remote-as 65100
+    description ams-spine1
+    address-family ipv6 unicast
+  neighbor 2001:db8:a01:6412::1
+    remote-as 65100
+    description ams-spine2
+    address-family ipv6 unicast
+  vrf PROD
+    router-id 10.1.0.21
+    address-family ipv4 unicast
+      advertise l2vpn evpn
+      redistribute direct route-map PROD-DIRECT
+    neighbor 10.1.101.1
+      remote-as 65190
+      description ams-fw1
+      address-family ipv4 unicast
+        soft-reconfiguration inbound
+  vrf DEV
+    router-id 10.1.0.21
+    address-family ipv4 unicast
+      advertise l2vpn evpn
+      redistribute direct route-map DEV-DIRECT
+    neighbor 10.1.101.3
+      remote-as 65190
+      description ams-fw1
+      address-family ipv4 unicast
+        soft-reconfiguration inbound
+  vrf PCI
+    router-id 10.1.0.21
+    address-family ipv4 unicast
+      advertise l2vpn evpn
+      redistribute direct route-map PCI-DIRECT
+    neighbor 10.1.101.5
+      remote-as 65190
+      description ams-fw1
+      address-family ipv4 unicast
+        soft-reconfiguration inbound
+  vrf SHARED-SVC
+    router-id 10.1.0.21
+    address-family ipv4 unicast
+      advertise l2vpn evpn
+      redistribute direct route-map SHARED-SVC-DIRECT
+    neighbor 10.1.101.7
+      remote-as 65190
+      description ams-fw1
+      address-family ipv4 unicast
+        soft-reconfiguration inbound
+  vrf DMZ
+    router-id 10.1.0.21
+    address-family ipv4 unicast
+      advertise l2vpn evpn
+      redistribute direct route-map DMZ-DIRECT
+    neighbor 10.1.101.9
+      remote-as 65190
+      description ams-fw1
+      address-family ipv4 unicast
+        soft-reconfiguration inbound
+evpn

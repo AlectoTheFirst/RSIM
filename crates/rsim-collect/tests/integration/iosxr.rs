@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsim_collect::fake::FakeTransport;
-use rsim_collect::iosxr::{IosxrSource, sections};
+use rsim_collect::iosxr::{IPV6_NEIGHBORS, IosxrSource, RIB_IPV6, sections};
 use rsim_collect::*;
 use rsim_store::{SectionStatus, Snapshot, Store};
 
@@ -123,6 +123,33 @@ async fn the_first_cycle_keeps_each_text_answer() {
     for s in ["cdp", "arp", "inventory", "hsrp", "vrrp"] {
         assert!(matches!(status(&e, s), SectionStatus::Absent { .. }), "{s}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ipv6_sections_keep_their_answers_and_an_age_makes_no_snapshot() {
+    let mut e = env();
+    e.c.run_cycle().await.unwrap();
+    for s in [RIB_IPV6, IPV6_NEIGHBORS] {
+        assert!(matches!(status(&e, s), SectionStatus::Absent { .. }), "{s}");
+    }
+    let nd = fixture("ipv6_neighbors.txt");
+    set(&e.t, RIB_IPV6, &fixture("rib_ipv6.txt"));
+    set(&e.t, IPV6_NEIGHBORS, &nd);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+    for s in [RIB_IPV6, IPV6_NEIGHBORS] {
+        assert_eq!(status(&e, s), SectionStatus::Fresh, "{s}");
+    }
+    set(&e.t, IPV6_NEIGHBORS, &nd.replace(" 45 0000", " 61 0000"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_none());
+    set(
+        &e.t,
+        IPV6_NEIGHBORS,
+        &nd.replace("5311  REACH", "5399  REACH"),
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
 }
 
 #[tokio::test(start_paused = true)]

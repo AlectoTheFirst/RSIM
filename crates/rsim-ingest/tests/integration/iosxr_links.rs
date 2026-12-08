@@ -20,6 +20,7 @@ const CONFIG: &[u8] = include_bytes!("../fixtures/iosxr/running-config.txt");
 fn sections() -> Sections {
     iosxr::SECTIONS
         .iter()
+        .filter(|n| !n.contains("ipv6"))
         .map(|n| {
             let path = format!(
                 "{}/tests/fixtures/iosxr/{n}.txt",

@@ -1,0 +1,41 @@
+config.txt	show running-config
+version.txt	show version
+interfaces.txt	show interfaces
+lldp.txt	show lldp neighbors detail
+cdp.txt	show cdp neighbors detail
+bundle_members.txt	show bundle
+vrfs.txt	show vrf all detail
+rib.txt	show route vrf all ipv4
+arp.txt	show arp vrf all
+inventory.txt	show inventory
+hsrp.txt	show hsrp
+vrrp.txt	show vrrp
+bgp_sessions.txt	show bgp summary
+bgp_neighbors.txt	show bgp neighbors
+bgp_vrf_neighbors.txt	show bgp vrf all neighbors
+ospf.txt	show ospf
+ospf_interfaces.txt	show ospf interface
+ospf_neighbors.txt	show ospf neighbor
+ospf_lsdb_router.txt	show ospf database router detail
+ospf_lsdb_network.txt	show ospf database network detail
+ospf_lsdb_summary.txt	show ospf database summary detail
+ospf_lsdb_asbr_summary.txt	show ospf database asbr-summary detail
+ospf_lsdb_external.txt	show ospf database external detail
+ospf_lsdb_nssa_external.txt	show ospf database nssa-external detail
+ospfv3.txt	show ospfv3
+ospfv3_interfaces.txt	show ospfv3 interface
+ospfv3_neighbors.txt	show ospfv3 neighbor
+ospfv3_lsdb_router.txt	show ospfv3 database router
+ospfv3_lsdb_network.txt	show ospfv3 database network
+ospfv3_lsdb_inter_area_prefix.txt	show ospfv3 database inter-area-prefix
+ospfv3_lsdb_inter_area_router.txt	show ospfv3 database inter-area-router
+ospfv3_lsdb_external.txt	show ospfv3 database external
+ospfv3_lsdb_nssa.txt	show ospfv3 database nssa-external
+ospfv3_lsdb_link.txt	show ospfv3 database link
+ospfv3_lsdb_intra_area_prefix.txt	show ospfv3 database prefix
+bgp_routes.default.10.250.255.12.received-routes.txt	show bgp neighbors 10.250.255.12 received routes
+bgp_routes.default.10.250.255.12.routes.txt	show bgp neighbors 10.250.255.12 routes
+bgp_routes.default.10.250.255.12.advertised-routes.txt	show bgp neighbors 10.250.255.12 advertised-routes
+bgp_routes.default.10.1.103.1.received-routes.txt	show bgp neighbors 10.1.103.1 received routes
+bgp_routes.default.10.1.103.1.routes.txt	show bgp neighbors 10.1.103.1 routes
+bgp_routes.default.10.1.103.1.advertised-routes.txt	show bgp neighbors 10.1.103.1 advertised-routes

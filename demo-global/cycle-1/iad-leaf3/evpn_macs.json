@@ -1,0 +1,38 @@
+{
+  "TABLE_l2route_evpn_mac_all": {
+    "ROW_l2route_evpn_mac_all": [
+      {
+        "flags": "L,",
+        "mac-addr": "025e.0a10.9e0b",
+        "next-hop1": "Eth1/1",
+        "prod-type": "Local",
+        "seq-num": "0",
+        "topo-id": "130"
+      },
+      {
+        "flags": "L,",
+        "mac-addr": "025e.0a30.8a0b",
+        "next-hop1": "Eth1/2",
+        "prod-type": "Local",
+        "seq-num": "0",
+        "topo-id": "310"
+      },
+      {
+        "flags": "L,",
+        "mac-addr": "025e.0a40.8a35",
+        "next-hop1": "Eth1/3",
+        "prod-type": "Local",
+        "seq-num": "0",
+        "topo-id": "410"
+      },
+      {
+        "flags": "L,",
+        "mac-addr": "025e.0a50.8a0a",
+        "next-hop1": "Eth1/4",
+        "prod-type": "Local",
+        "seq-num": "0",
+        "topo-id": "510"
+      }
+    ]
+  }
+}

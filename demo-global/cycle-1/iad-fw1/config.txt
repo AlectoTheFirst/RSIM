@@ -1,0 +1,214 @@
+Building configuration...
+
+Current configuration : 6227 bytes
+!
+! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
+!
+version 17.9
+service timestamps debug datetime msec
+service timestamps log datetime msec
+service password-encryption
+no platform punt-keepalive disable-kernel-core
+!
+hostname iad-fw1
+!
+vrf definition Mgmt-intf
+ !
+ address-family ipv4
+ exit-address-family
+ !
+ address-family ipv6
+ exit-address-family
+!
+no logging console
+enable secret 9 $9$DEMOSALT$FAKEHASHFAKEHASH
+!
+no aaa new-model
+!
+ip routing
+!
+no ip domain lookup
+ip domain name demo.example
+login on-success log
+!
+redundancy
+ mode none
+!
+interface Loopback0
+ ip address 10.2.0.41 255.255.255.255
+!
+interface TenGigabitEthernet0/1/0
+ description iad-svc1 PROD
+ ip address 10.2.101.1 255.255.255.254
+ ip access-group PROD-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/1
+ description iad-svc1 DEV
+ ip address 10.2.101.3 255.255.255.254
+ ip access-group DEV-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/2
+ description iad-svc1 PCI
+ ip address 10.2.101.5 255.255.255.254
+ ip access-group PCI-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/3
+ description iad-svc1 SHARED-SVC
+ ip address 10.2.101.7 255.255.255.254
+ ip access-group SHARED-SVC-IN in
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/4
+ description iad-svc1 DMZ
+ ip address 10.2.101.9 255.255.255.254
+ ip access-group DMZ-IN in
+ negotiation auto
+!
+interface GigabitEthernet0
+ vrf forwarding Mgmt-intf
+ ip address 10.255.2.20 255.255.255.0
+ negotiation auto
+!
+interface GigabitEthernet0/0/0
+ description iad-edge1
+ ip address 10.2.102.0 255.255.255.254
+ ip access-group OUTSIDE-IN in
+ negotiation auto
+!
+interface GigabitEthernet0/0/1
+ description iad-edge2
+ ip address 10.2.102.4 255.255.255.254
+ ip access-group OUTSIDE-IN in
+ negotiation auto
+!
+router bgp 65290
+ bgp router-id 10.2.0.41
+ bgp log-neighbor-changes
+ neighbor 10.2.101.0 remote-as 65221
+ neighbor 10.2.101.0 description iad-svc1 PROD
+ neighbor 10.2.101.2 remote-as 65221
+ neighbor 10.2.101.2 description iad-svc1 DEV
+ neighbor 10.2.101.4 remote-as 65221
+ neighbor 10.2.101.4 description iad-svc1 PCI
+ neighbor 10.2.101.6 remote-as 65221
+ neighbor 10.2.101.6 description iad-svc1 SHARED-SVC
+ neighbor 10.2.101.8 remote-as 65221
+ neighbor 10.2.101.8 description iad-svc1 DMZ
+ neighbor 10.2.102.1 remote-as 64500
+ neighbor 10.2.102.1 description iad-edge1
+ neighbor 10.2.102.5 remote-as 64500
+ neighbor 10.2.102.5 description iad-edge2
+ !
+ address-family ipv4
+  network 10.0.0.0 mask 255.0.0.0
+  neighbor 10.2.101.0 activate
+  neighbor 10.2.101.0 soft-reconfiguration inbound
+  neighbor 10.2.101.0 route-map FW-TO-FABRIC out
+  neighbor 10.2.101.2 activate
+  neighbor 10.2.101.2 soft-reconfiguration inbound
+  neighbor 10.2.101.2 route-map FW-TO-FABRIC out
+  neighbor 10.2.101.4 activate
+  neighbor 10.2.101.4 soft-reconfiguration inbound
+  neighbor 10.2.101.4 route-map FW-TO-FABRIC out
+  neighbor 10.2.101.6 activate
+  neighbor 10.2.101.6 soft-reconfiguration inbound
+  neighbor 10.2.101.6 route-map FW-TO-FABRIC out
+  neighbor 10.2.101.8 activate
+  neighbor 10.2.101.8 soft-reconfiguration inbound
+  neighbor 10.2.101.8 route-map FW-TO-FABRIC out
+  neighbor 10.2.102.1 activate
+  neighbor 10.2.102.1 soft-reconfiguration inbound
+  neighbor 10.2.102.1 route-map FW-TO-EDGE out
+  neighbor 10.2.102.5 activate
+  neighbor 10.2.102.5 soft-reconfiguration inbound
+  neighbor 10.2.102.5 route-map FW-TO-EDGE out
+ exit-address-family
+!
+ip forward-protocol nd
+no ip http server
+no ip http secure-server
+ip route 10.0.0.0 255.0.0.0 Null0
+ip route vrf Mgmt-intf 0.0.0.0 0.0.0.0 10.255.2.1
+ip ssh version 2
+!
+ip access-list extended PROD-IN
+ 10 permit tcp 10.2.101.0 0.0.0.255 10.2.101.0 0.0.0.255
+ 20 permit tcp 10.16.0.0 0.0.255.255 10.48.0.0 0.0.255.255 eq 8443
+ 30 deny ip any 10.48.0.0 0.0.255.255
+ 40 permit tcp 10.10.0.0 0.0.255.255 10.32.0.0 0.0.255.255 eq 22
+ 50 deny ip any 10.32.0.0 0.0.255.255
+ 60 permit ip any any
+!
+ip access-list extended DEV-IN
+ 10 permit tcp 10.2.101.0 0.0.0.255 10.2.101.0 0.0.0.255
+ 20 permit udp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+ 30 permit udp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+ 40 permit tcp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 443
+ 50 permit tcp 10.32.0.0 0.0.255.255 eq 22 10.10.0.0 0.0.255.255
+ 60 deny ip any 10.0.0.0 0.255.255.255
+ 70 permit tcp 10.32.0.0 0.0.255.255 any eq 443
+ 80 deny ip any any
+!
+ip access-list extended PCI-IN
+ 10 permit tcp 10.2.101.0 0.0.0.255 10.2.101.0 0.0.0.255
+ 20 permit tcp 10.48.0.0 0.0.255.255 eq 8443 10.16.0.0 0.0.255.255
+ 30 permit udp 10.48.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+ 40 permit udp 10.48.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+ 50 deny ip any any
+!
+ip access-list extended SHARED-SVC-IN
+ 10 permit tcp 10.2.101.0 0.0.0.255 10.2.101.0 0.0.0.255
+ 20 permit udp 10.64.0.0 0.0.255.255 eq 53 10.0.0.0 0.255.255.255
+ 30 permit udp 10.64.0.0 0.0.255.255 eq 123 10.0.0.0 0.255.255.255
+ 40 permit tcp 10.64.0.0 0.0.255.255 eq 443 10.0.0.0 0.255.255.255
+ 50 permit udp 10.64.0.0 0.0.255.255 any eq 53
+ 60 permit tcp 10.64.0.0 0.0.255.255 any eq 443
+ 70 deny ip any any
+!
+ip access-list extended DMZ-IN
+ 10 permit tcp 10.2.101.0 0.0.0.255 10.2.101.0 0.0.0.255
+ 20 permit tcp 10.80.0.0 0.0.255.255 eq 443 any
+ 30 permit tcp 10.80.0.0 0.0.255.255 10.16.0.0 0.0.255.255 eq 8443
+ 40 permit udp 10.80.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+ 50 permit udp 10.80.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+ 60 deny ip any any
+!
+ip access-list extended OUTSIDE-IN
+ 10 permit tcp 10.2.102.0 0.0.0.255 10.2.102.0 0.0.0.255
+ 20 permit tcp any 10.80.0.0 0.0.255.255 eq 443
+ 30 permit tcp any eq 443 10.0.0.0 0.255.255.255
+ 40 permit udp any eq 53 10.64.0.0 0.0.255.255
+ 50 deny ip any any
+!
+ip prefix-list FW-TO-EDGE seq 5 permit 10.0.0.0/8
+ip prefix-list FW-TO-FABRIC seq 5 permit 0.0.0.0/0
+ip prefix-list FW-TO-FABRIC seq 10 permit 10.0.0.0/8
+!
+route-map FW-TO-EDGE permit 10
+ match ip address prefix-list FW-TO-EDGE
+!
+route-map FW-TO-FABRIC permit 10
+ match ip address prefix-list FW-TO-FABRIC
+!
+snmp-server community FAKECOMMUNITY RO
+!
+control-plane
+ service-policy input system-cpp-policy
+!
+banner login ^C
+Demo estate. Authorized access only.
+^C
+!
+line con 0
+ stopbits 1
+line vty 0 4
+ password 7 FAKEVTYPASSWORD
+ login
+ transport input ssh
+!
+ntp server vrf Mgmt-intf 10.255.2.5
+!
+end

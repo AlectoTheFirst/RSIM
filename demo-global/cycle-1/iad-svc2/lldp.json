@@ -1,0 +1,76 @@
+{
+  "TABLE_nbor_detail": {
+    "ROW_nbor_detail": [
+      {
+        "chassis_id": "025e.0011.0000",
+        "l_port_id": "Eth1/49",
+        "mgmt_addr": "10.255.2.10",
+        "port_desc": "iad-svc2",
+        "port_id": "Ethernet1/6",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-spine1",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0012.0000",
+        "l_port_id": "Eth1/50",
+        "mgmt_addr": "10.255.2.11",
+        "port_desc": "iad-svc2",
+        "port_id": "Ethernet1/6",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-spine2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.001c.0000",
+        "l_port_id": "Eth1/1",
+        "mgmt_addr": "10.255.2.21",
+        "port_desc": "iad-svc2 PROD",
+        "port_id": "TenGigabitEthernet0/1/0",
+        "sys_desc": "Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a",
+        "sys_name": "iad-fw2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.001c.0000",
+        "l_port_id": "Eth1/2",
+        "mgmt_addr": "10.255.2.21",
+        "port_desc": "iad-svc2 DEV",
+        "port_id": "TenGigabitEthernet0/1/1",
+        "sys_desc": "Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a",
+        "sys_name": "iad-fw2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.001c.0000",
+        "l_port_id": "Eth1/3",
+        "mgmt_addr": "10.255.2.21",
+        "port_desc": "iad-svc2 PCI",
+        "port_id": "TenGigabitEthernet0/1/2",
+        "sys_desc": "Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a",
+        "sys_name": "iad-fw2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.001c.0000",
+        "l_port_id": "Eth1/4",
+        "mgmt_addr": "10.255.2.21",
+        "port_desc": "iad-svc2 SHARED-SVC",
+        "port_id": "TenGigabitEthernet0/1/3",
+        "sys_desc": "Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a",
+        "sys_name": "iad-fw2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.001c.0000",
+        "l_port_id": "Eth1/5",
+        "mgmt_addr": "10.255.2.21",
+        "port_desc": "iad-svc2 DMZ",
+        "port_id": "TenGigabitEthernet0/1/4",
+        "sys_desc": "Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a",
+        "sys_name": "iad-fw2",
+        "ttl": 120
+      }
+    ]
+  }
+}

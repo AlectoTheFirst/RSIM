@@ -1,0 +1,75 @@
+
+VLAN3001
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35769
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+
+VLAN3002
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35770
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+
+VLAN3003
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35771
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+
+VLAN3004
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35772
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+
+VLAN3005
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35773
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+
+VLAN0110
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32878
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+Eth1/1           Desg FWD 4         128.2    P2p Edge
+
+VLAN0120
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32888
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+Eth1/2           Desg FWD 4         128.2    P2p Edge
+
+VLAN0210
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32978
+             Address     025e.0014.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+Po1              Desg FWD 2         128.1    P2p
+Eth1/3           Desg FWD 4         128.2    P2p Edge

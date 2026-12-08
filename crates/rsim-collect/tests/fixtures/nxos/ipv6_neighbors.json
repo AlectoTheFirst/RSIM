@@ -1,0 +1,3 @@
+{"TABLE_vrf": {"ROW_vrf": {"vrf-name-out": "default", "TABLE_afi": {"ROW_afi": {"afi": "ipv6", "count": "2", "TABLE_adj": {"ROW_adj": [
+  {"intf-out": "Ethernet1/1", "ipv6-addr": "2001:db8:0:1::2", "time-stamp": "00:01:02", "mac": "0000.5e00.5311", "pref": "50", "owner": "icmpv6"},
+  {"intf-out": "Ethernet1/1", "ipv6-addr": "fe80::200:5eff:fe00:5311", "time-stamp": "00:04:12", "mac": "0000.5e00.5311", "pref": "50", "owner": "icmpv6"}]}}}}}}

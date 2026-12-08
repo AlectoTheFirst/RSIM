@@ -1,0 +1,83 @@
+{
+  "TABLE_neighbor": {
+    "ROW_neighbor": [
+      {
+        "neighbor": "10.2.100.16",
+        "remote-id": "10.2.100.16",
+        "remoteas": "65200",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.2.0.1",
+        "remote-id": "10.2.0.1",
+        "remoteas": "65200",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.2.100.18",
+        "remote-id": "10.2.100.18",
+        "remoteas": "65200",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.2.0.2",
+        "remote-id": "10.2.0.2",
+        "remoteas": "65200",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "10.2.101.1",
+        "remote-id": "10.2.101.1",
+        "remoteas": "65290",
+        "state": "Established",
+        "vrf": "PROD"
+      },
+      {
+        "neighbor": "10.2.101.3",
+        "remote-id": "10.2.101.3",
+        "remoteas": "65290",
+        "state": "Established",
+        "vrf": "DEV"
+      },
+      {
+        "neighbor": "10.2.101.5",
+        "remote-id": "10.2.101.5",
+        "remoteas": "65290",
+        "state": "Established",
+        "vrf": "PCI"
+      },
+      {
+        "neighbor": "10.2.101.7",
+        "remote-id": "10.2.101.7",
+        "remoteas": "65290",
+        "state": "Established",
+        "vrf": "SHARED-SVC"
+      },
+      {
+        "neighbor": "10.2.101.9",
+        "remote-id": "10.2.101.9",
+        "remoteas": "65290",
+        "state": "Established",
+        "vrf": "DMZ"
+      },
+      {
+        "neighbor": "2001:db8:a02:6410::1",
+        "remote-id": "10.2.100.16",
+        "remoteas": "65200",
+        "state": "Established",
+        "vrf": "default"
+      },
+      {
+        "neighbor": "2001:db8:a02:6412::1",
+        "remote-id": "10.2.100.18",
+        "remoteas": "65200",
+        "state": "Established",
+        "vrf": "default"
+      }
+    ]
+  }
+}

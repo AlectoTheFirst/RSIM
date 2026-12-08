@@ -1,0 +1,25 @@
+Mon Nov  2 08:00:00.000 UTC
+Loopback0 is up, line protocol is up
+  Internet Address 10.250.255.22/32, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type LOOPBACK, Cost: 1
+TenGigE0/0/0/0 is up, line protocol is up
+  Internet Address 10.250.0.3/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 10
+TenGigE0/0/0/1 is up, line protocol is up
+  Internet Address 10.2.103.2/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 1
+TenGigE0/0/0/2 is up, line protocol is up
+  Internet Address 10.250.0.7/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 100
+TenGigE0/0/0/3 is up, line protocol is up
+  Internet Address 10.250.0.15/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 120
+TenGigE0/0/0/4 is up, line protocol is up
+  Internet Address 10.250.0.17/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 50
+TenGigE0/0/0/5 is up, line protocol is up
+  Internet Address 10.250.0.31/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 180
+TenGigE0/0/0/6 is up, line protocol is up
+  Internet Address 10.250.0.37/31, Area 0, Attached via Interface Enable
+  Process ID CORE, Router ID 10.250.255.22, Network Type POINT_TO_POINT, Cost: 80

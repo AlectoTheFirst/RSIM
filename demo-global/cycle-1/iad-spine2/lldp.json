@@ -1,0 +1,86 @@
+{
+  "TABLE_nbor_detail": {
+    "ROW_nbor_detail": [
+      {
+        "chassis_id": "025e.0013.0000",
+        "l_port_id": "Eth1/1",
+        "mgmt_addr": "10.255.2.12",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-leaf1",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0014.0000",
+        "l_port_id": "Eth1/2",
+        "mgmt_addr": "10.255.2.13",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-leaf2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0015.0000",
+        "l_port_id": "Eth1/3",
+        "mgmt_addr": "10.255.2.14",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-leaf3",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0016.0000",
+        "l_port_id": "Eth1/4",
+        "mgmt_addr": "10.255.2.15",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-leaf4",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0017.0000",
+        "l_port_id": "Eth1/5",
+        "mgmt_addr": "10.255.2.16",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-svc1",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0018.0000",
+        "l_port_id": "Eth1/6",
+        "mgmt_addr": "10.255.2.17",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-svc2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0019.0000",
+        "l_port_id": "Eth1/7",
+        "mgmt_addr": "10.255.2.18",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-bl1",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.001a.0000",
+        "l_port_id": "Eth1/8",
+        "mgmt_addr": "10.255.2.19",
+        "port_desc": "iad-spine2",
+        "port_id": "Ethernet1/50",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-bl2",
+        "ttl": 120
+      }
+    ]
+  }
+}

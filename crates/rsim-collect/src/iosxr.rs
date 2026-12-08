@@ -1,13 +1,20 @@
 //! The IOS XR source: read-only `show` commands over SSH, each answer as
-//! text. The commands are the commands of the HST collector, which has not
-//! run against a live IOS XR router; they are not confirmed on a device.
+//! text. The commands of IPv4 are the commands of the HST collector, which
+//! has not run against a live IOS XR router; they are not confirmed on a
+//! device.
 //!
 //! The BGP sections follow the setting of the device, [`CaptureBgp`]: the
 //! session summary of the global table and of each VRF of the `router bgp`
-//! block, which cover IPv4 unicast, and with `all` the neighbour detail
-//! and the tables of each IPv4 neighbour.
+//! block, for IPv4 unicast and for IPv6 unicast, and with `all` the
+//! neighbour detail and the tables of each neighbour in the unicast family
+//! of its address.
+//!
+//! The IPv6 sections are not commands of the HST collector and are not
+//! confirmed on a device: the route tables `rib_ipv6`, the neighbour tables
+//! `ipv6_neighbors`, the summaries `bgp_sessions_ipv6` and
+//! `bgp_vrf_sessions_ipv6`, and the `ipv6 unicast` tables of a neighbour.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_store::{Class, Format};
@@ -67,6 +74,13 @@ const HSRP: &[&str] = ages![
     "Last resign"
 ];
 const TIME: &[&str] = volatile![];
+/// The age of an IPv6 neighbour is a number of seconds.
+const ND: &[&str] = ages!["~#"];
+
+/// The section of the IPv6 route tables of all VRFs.
+pub const RIB_IPV6: &str = "rib_ipv6";
+/// The section of the IPv6 neighbour tables of all VRFs.
+pub const IPV6_NEIGHBORS: &str = "ipv6_neighbors";
 
 /// One section of the static list: the name, the command, the class,
 /// whether a device can refuse it and the volatile parts.
@@ -108,6 +122,14 @@ const SPECS: &[Spec] = {
         ("vrfs", "show vrf all detail", Configuration, false, TIME),
         ("rib", "show route vrf all ipv4", Observation, false, AGES),
         ("arp", "show arp vrf all", Observation, true, AGES),
+        (RIB_IPV6, "show route vrf all ipv6", Observation, true, AGES),
+        (
+            IPV6_NEIGHBORS,
+            "show ipv6 neighbors vrf all",
+            Observation,
+            true,
+            ND,
+        ),
         ("inventory", "show inventory", Configuration, true, TIME),
         ("hsrp", "show hsrp", Observation, true, HSRP),
         ("vrrp", "show vrrp", Observation, true, TIME),
@@ -130,16 +152,25 @@ pub fn bgp_vrf_sessions_command(vrf: &str) -> String {
     format!("show bgp vrf {vrf} ipv4 unicast summary")
 }
 
+/// The command of the IPv6 unicast session summary of the global table.
+pub const BGP_SESSIONS_IPV6_COMMAND: &str = "show bgp ipv6 unicast summary";
+
+/// The command of the IPv6 unicast session summary of a VRF.
+pub fn bgp_vrf_sessions_ipv6_command(vrf: &str) -> String {
+    format!("show bgp vrf {vrf} ipv6 unicast summary")
+}
+
 /// The keyword of each direction of [`bgp::DIRECTIONS`] in a command.
 const DIRECTION_WORDS: [&str; 3] = ["received routes", "routes", "advertised-routes"];
 
-/// The command of a table of a neighbour, with the index of its direction
-/// in [`bgp::DIRECTIONS`].
-pub fn bgp_route_command(vrf: &str, peer: Ipv4Addr, direction: usize) -> String {
-    let scope = if vrf == bgp::DEFAULT_VRF {
-        String::new()
-    } else {
-        format!("vrf {vrf} ipv4 unicast ")
+/// The command of a table of a neighbour in the unicast family of its
+/// address, with the index of its direction in [`bgp::DIRECTIONS`].
+pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
+    let scope = match (peer.is_ipv6(), vrf == bgp::DEFAULT_VRF) {
+        (false, true) => String::new(),
+        (false, false) => format!("vrf {vrf} ipv4 unicast "),
+        (true, true) => "ipv6 unicast ".to_string(),
+        (true, false) => format!("vrf {vrf} ipv6 unicast "),
     };
     format!(
         "show bgp {scope}neighbors {peer} {}",
@@ -216,6 +247,20 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
             true,
             BGP_COUNTERS,
         ));
+        out.push(text(
+            bgp::SESSIONS_IPV6,
+            BGP_SESSIONS_IPV6_COMMAND,
+            Observation,
+            true,
+            BGP_COUNTERS,
+        ));
+        out.push(text(
+            bgp::VRF_SESSIONS_IPV6,
+            "show bgp vrf <name> ipv6 unicast summary",
+            Observation,
+            true,
+            BGP_COUNTERS,
+        ));
     }
     if capture.all() {
         out.push(text(
@@ -234,7 +279,7 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
         ));
         out.push(text(
             bgp::ROUTES,
-            "show bgp [vrf <vrf> ipv4 unicast] neighbors <address> <direction>",
+            "show bgp [vrf <vrf>] [<ipv4|ipv6> unicast] neighbors <address> <direction>",
             Observation,
             true,
             BGP_ROUTES,
@@ -246,7 +291,7 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
 }
 
 /// The sections whose commands come from the answers of other sections.
-const DERIVED: [&str; 2] = [BGP_VRF_SESSIONS, bgp::ROUTES];
+const DERIVED: [&str; 3] = [BGP_VRF_SESSIONS, bgp::VRF_SESSIONS_IPV6, bgp::ROUTES];
 
 /// Reads an IOS XR router.
 pub struct IosxrSource {
@@ -268,10 +313,10 @@ impl Source for IosxrSource {
         sections_with(device.capture_bgp)
     }
 
-    /// Reads the sections of the static list, then the session summary of
-    /// each VRF of the `router bgp` block of the running config in name
-    /// order, then the 3 tables of each IPv4 neighbour of the session
-    /// summaries. A failed or absent running config makes the section
+    /// Reads the sections of the static list, then the IPv4 and the IPv6
+    /// session summary of each VRF of the `router bgp` block of the running
+    /// config in name order, then the 3 tables of each neighbour of the
+    /// session summaries. A failed or absent running config makes the section
     /// [`BGP_VRF_SESSIONS`] absent, and a failed or absent summary of the
     /// global table makes the section of the tables absent, except a
     /// connect error or a timeout, which the section takes as its error, as
@@ -294,12 +339,14 @@ impl Source for IosxrSource {
                 timeouts,
                 self.ssh.serial(device),
                 read,
-                |spec, view| {
-                    if spec.name == BGP_VRF_SESSIONS {
+                |spec, view| match spec.name {
+                    BGP_VRF_SESSIONS => {
                         bgp::vrf_session_plan(view, bgp_vrfs, bgp_vrf_sessions_command)
-                    } else {
-                        bgp::text_route_plan(view, BGP_VRF_SESSIONS, bgp_route_command)
                     }
+                    bgp::VRF_SESSIONS_IPV6 => {
+                        bgp::vrf_session_plan(view, bgp_vrfs, bgp_vrf_sessions_ipv6_command)
+                    }
+                    _ => bgp::text_route_plan(view, BGP_VRF_SESSIONS, bgp_route_command),
                 },
             )
             .await
@@ -331,7 +378,16 @@ mod tests {
 
     #[test]
     fn the_commands_of_a_neighbour() {
-        let p: Ipv4Addr = "192.0.2.2".parse().unwrap();
+        let p: IpAddr = "192.0.2.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8::2".parse().unwrap();
+        assert_eq!(
+            bgp_route_command("default", v6, 1),
+            "show bgp ipv6 unicast neighbors 2001:db8::2 routes"
+        );
+        assert_eq!(
+            bgp_route_command("RED", v6, 0),
+            "show bgp vrf RED ipv6 unicast neighbors 2001:db8::2 received routes"
+        );
         assert_eq!(
             bgp_route_command("default", p, 0),
             "show bgp neighbors 192.0.2.2 received routes"

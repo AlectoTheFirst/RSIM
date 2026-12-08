@@ -1,0 +1,92 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Vlan210",
+              "ip-addr-out": "10.32.10.11",
+              "mac": "025e.0a20.0a0b",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan210",
+              "ip-addr-out": "10.32.10.12",
+              "mac": "025e.0a20.0a0c",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "DEV"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Vlan110",
+              "ip-addr-out": "10.16.10.11",
+              "mac": "025e.0a10.0a0b",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan110",
+              "ip-addr-out": "10.16.10.12",
+              "mac": "025e.0a10.0a0c",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan120",
+              "ip-addr-out": "10.16.20.11",
+              "mac": "025e.0a10.140b",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Vlan120",
+              "ip-addr-out": "10.16.20.12",
+              "mac": "025e.0a10.140c",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 4,
+        "vrf-name-out": "PROD"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Ethernet1/49",
+              "ip-addr-out": "10.1.100.0",
+              "mac": "025e.0001.0003",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/50",
+              "ip-addr-out": "10.1.100.2",
+              "mac": "025e.0002.0003",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 2,
+        "vrf-name-out": "default"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "mgmt0",
+              "ip-addr-out": "10.255.1.1",
+              "mac": "025e.fe00.0000",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 1,
+        "vrf-name-out": "management"
+      }
+    ]
+  }
+}

@@ -464,3 +464,309 @@ async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_b
     let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
     delta::same(&full, &on, &twin);
 }
+
+/// The committed folder of the global estate.
+fn committed_global() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo-global")
+}
+
+#[test]
+fn the_committed_global_folder_is_the_output_of_the_generator() {
+    let tmp = tempfile::tempdir().unwrap();
+    demo_enterprise::generate_global(tmp.path()).unwrap();
+    let fresh = files(tmp.path());
+    let mut old = files(&committed_global());
+    old.remove(Path::new("README.md"));
+    let missing: Vec<&PathBuf> = fresh.keys().filter(|k| !old.contains_key(*k)).collect();
+    let extra: Vec<&PathBuf> = old.keys().filter(|k| !fresh.contains_key(*k)).collect();
+    let changed: Vec<&PathBuf> = fresh
+        .iter()
+        .filter(|(k, v)| old.get(*k).is_some_and(|o| o != *v))
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        missing.is_empty() && extra.is_empty() && changed.is_empty(),
+        "demo-global/ is not current; run `cargo run -p rsim-collect --example demo_enterprise -- demo-global global`. \
+         missing {missing:?}, extra {extra:?}, changed {changed:?}"
+    );
+}
+
+/// Checks that each branch of a query ends in `Deliver` at an endpoint of
+/// `at`, and that each reply ends in `reply` with `text` in its verdict.
+fn expect_reply(
+    t: &Twin,
+    (src, dst, proto, port): (&str, &str, u8, u16),
+    at: &str,
+    reply: VerdictKind,
+    text: &str,
+) {
+    let a = run(t, src, dst, proto, port);
+    let v = verdicts(&a);
+    assert!(!v.is_empty(), "{src} -> {dst}: no branch");
+    for (b, (k, s)) in v.iter().enumerate() {
+        assert_eq!(*k, VerdictKind::Deliver, "{src} -> {dst}:{port}: {v:#?}");
+        assert!(s.contains(at), "{src} -> {dst}:{port}: {at} not in {s}");
+        for (k, s) in verdicts(a.reply_of(b).expect("the reply ran")) {
+            assert_eq!(k, reply, "the reply of {src} -> {dst}: {s}");
+            assert!(
+                s.contains(text),
+                "the reply of {src} -> {dst}: {text} not in {s}"
+            );
+        }
+    }
+}
+
+/// The verdict kind, the verdict text and the functions of each branch of
+/// a TCP packet to the port 179 that enters `device` on `Ethernet1/1`.
+fn underlay(
+    t: &Twin,
+    src: &str,
+    dst: &str,
+    device: &str,
+) -> Vec<(VerdictKind, String, Vec<String>)> {
+    let h = Header::request(ip(src), ip(dst), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(179);
+    let q = Query::path(t, &h)
+        .with_ingress(device, "Ethernet1/1")
+        .without_reply();
+    let a = Executor::new(t).run(&q).expect("the query runs");
+    a.branches()
+        .map(|b| {
+            let steps = b.steps.iter().map(|s| s.function.to_string()).collect();
+            (b.verdict.kind(), format!("{:?}", b.verdict), steps)
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "slow-e2e"]
+async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reports = rsim_collect::demo::seed(new_store(tmp.path()), &committed_global())
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), demo_enterprise::CYCLES);
+    for r in &reports {
+        assert!(r.snapshot.is_some(), "{r:?}");
+        assert!(!r.changed.is_empty(), "{r:?}");
+    }
+    let store = new_store(tmp.path());
+    let snap = store.latest().unwrap().expect("a snapshot");
+    assert_eq!(snap.devices.len(), 43);
+    let e = estate::build(&store, &snap).unwrap();
+
+    // The only unhandled stanzas are the control plane policies of NX-OS and
+    // IOS-XE.
+    let local_input = [
+        "copp profile strict",
+        "control-plane/service-policy input system-cpp-policy",
+    ];
+    for (device, cov) in &e.coverage {
+        let unhandled: Vec<&String> = cov
+            .unhandled
+            .keys()
+            .filter(|k| !local_input.contains(&k.as_str()))
+            .collect();
+        assert!(unhandled.is_empty(), "{device}: {unhandled:?}");
+        let unread = e.unread.get(device).cloned().unwrap_or_default();
+        assert!(unread.is_empty(), "{device}: {unread:?}");
+    }
+
+    // Each OSPF LSA and each route of the guard matches. The 2 seeded rows
+    // are the cloud prefix 10.200.0.0/16 at the border leaves with the
+    // cloud on-ramp.
+    for rows in e.ospf_guard.values() {
+        for r in rows {
+            assert_eq!(r.category.name(), "match", "{r:?}");
+        }
+    }
+    let mut seeded = Vec::new();
+    for (device, rows) in &e.guard {
+        for r in rows {
+            match r.category.name() {
+                "match" => {}
+                "seeded" => seeded.push(format!("{device} {} {}", r.vrf, r.prefix)),
+                _ => panic!("{device}: {r:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        seeded,
+        ["ams-bl2 PROD 10.200.0.0/16", "iad-bl2 PROD 10.200.0.0/16"]
+    );
+    let b = e.bgp_routing.as_ref().expect("a BGP calculation");
+    let r = b.result.as_deref().expect("a result").as_ref().expect("ok");
+    assert_eq!(r.worst, rsim_routing::bgp::ConvergenceKind::Converged);
+
+    // In cycle 3 the provider link of ams-edge1 is down, so only ams-edge2
+    // has the static default route of the default VRF in Amsterdam.
+    let static_default = |device: &str| {
+        e.guard[device].iter().any(|r| {
+            r.vrf == "default" && r.prefix.to_string() == "0.0.0.0/0" && r.protocol == "S*"
+        })
+    };
+    assert!(!static_default("ams-edge1"));
+    assert!(static_default("ams-edge2"));
+
+    let t = e.builder.build().expect("the twin builds");
+    let tcp = PROTO_TCP;
+    let udp = PROTO_UDP;
+    // Inside the PROD VRF of Amsterdam.
+    expect(
+        &t,
+        ("10.16.10.11", "10.16.20.12", tcp, 8443),
+        VerdictKind::Deliver,
+        "ams-leaf2/vlan120/",
+    );
+    expect(
+        &t,
+        ("10.16.10.11", "10.16.30.11", tcp, 5432),
+        VerdictKind::Deliver,
+        "ams-leaf3/vlan130/",
+    );
+    // PROD to PCI goes through the firewall, which permits only 8443.
+    expect(
+        &t,
+        ("10.16.20.11", "10.48.10.11", tcp, 8443),
+        VerdictKind::Deliver,
+        "ams-leaf3/vlan310/",
+    );
+    expect(
+        &t,
+        ("10.16.20.11", "10.48.10.11", tcp, 22),
+        VerdictKind::Drop,
+        "PROD-IN/30",
+    );
+    // The change of cycle 2 lets DEV reach the PROD database, and the
+    // firewall drops the reply.
+    expect_reply(
+        &t,
+        ("10.32.10.11", "10.16.30.11", tcp, 5432),
+        "ams-leaf3/vlan130/",
+        VerdictKind::Drop,
+        "PROD-IN/50",
+    );
+    expect(
+        &t,
+        ("10.32.10.11", "10.48.10.11", tcp, 8443),
+        VerdictKind::Drop,
+        "DEV-IN/70",
+    );
+    // From the London campus over the WAN.
+    expect(
+        &t,
+        ("10.10.110.20", "10.16.10.11", tcp, 443),
+        VerdictKind::Deliver,
+        "ams-leaf1/vlan110/",
+    );
+    expect(
+        &t,
+        ("10.10.110.20", "10.16.30.11", tcp, 5432),
+        VerdictKind::Drop,
+        "WAN-IN/10",
+    );
+    expect(
+        &t,
+        ("10.10.110.20", "10.64.10.53", udp, 53),
+        VerdictKind::Deliver,
+        "ams-leaf3/vlan410/",
+    );
+    expect(
+        &t,
+        ("10.10.110.20", "10.32.10.11", tcp, 22),
+        VerdictKind::Deliver,
+        "ams-leaf1/vlan210/",
+    );
+    // A branch reaches the second data centre.
+    expect(
+        &t,
+        ("10.100.3.20", "10.16.148.11", tcp, 8443),
+        VerdictKind::Deliver,
+        "iad-leaf1/vlan120/",
+    );
+    // Between the data centres over the interconnect.
+    expect(
+        &t,
+        ("10.16.10.11", "10.16.158.11", tcp, 5432),
+        VerdictKind::Deliver,
+        "iad-leaf3/vlan130/",
+    );
+    expect(
+        &t,
+        ("10.32.10.11", "10.64.138.53", udp, 53),
+        VerdictKind::Deliver,
+        "iad-leaf3/vlan410/",
+    );
+    // A region office reaches a printer of the campus.
+    expect(
+        &t,
+        ("10.21.110.20", "10.10.120.20", tcp, 9100),
+        VerdictKind::Deliver,
+        "lon-acc1/vlan120/",
+    );
+    // The DMZ reaches the PROD application port through the firewall.
+    expect(
+        &t,
+        ("10.80.10.10", "10.16.20.11", tcp, 8443),
+        VerdictKind::Deliver,
+        "ams-leaf1/vlan120/",
+    );
+    // The internet and the cloud are outside the twin. The path ends at the
+    // provider port of the internet edge and at the cloud port of the
+    // border leaf, which have no link.
+    expect(
+        &t,
+        ("10.16.10.11", "198.51.100.80", tcp, 443),
+        VerdictKind::Unknown,
+        "no link on interface GigabitEthernet0/0/0",
+    );
+    expect(
+        &t,
+        ("10.10.110.20", "10.200.1.10", tcp, 443),
+        VerdictKind::Unknown,
+        "no link on interface Ethernet1/4",
+    );
+    // The IPv6 underlay. The guard matches the IPv6 routes of BGP, and a
+    // packet between the loopbacks of 2 leaves of the 2 data centres goes
+    // over the interconnect on 4 equal paths. The control plane policy of
+    // the last switch is not lowered, as for an IPv4 packet to a switch.
+    let learned = |device: &str, prefix: &str| {
+        e.guard[device].iter().any(|r| {
+            r.vrf == "default" && r.prefix.to_string() == prefix && r.protocol.starts_with("bgp")
+        })
+    };
+    assert!(learned("ams-spine1", "2001:db8:a02:d::1/128"));
+    assert!(learned("iad-leaf3", "2001:db8:a01:b::1/128"));
+    let leaf1 = "2001:db8:a01:b::1";
+    let a = underlay(&t, leaf1, "2001:db8:a02:d::1", "ams-spine1");
+    assert_eq!(a.len(), 4, "{a:#?}");
+    for (kind, text, steps) in &a {
+        assert_eq!(*kind, VerdictKind::Unknown, "{text}");
+        assert!(
+            text.contains("iad-leaf3:local/gate rule copp profile strict"),
+            "{text}"
+        );
+        let dci = steps
+            .iter()
+            .any(|s| s == "ams-bl1/out/Ethernet1/2" || s == "ams-bl2/out/Ethernet1/2");
+        assert!(
+            dci && steps.last().is_some_and(|s| s == "iad-leaf3/local/gate"),
+            "{steps:?}"
+        );
+    }
+    let a = underlay(&t, leaf1, "2001:db8:a01:c::1", "ams-spine1");
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(
+        a[0].2.iter().any(|s| s == "ams-spine1/out/Ethernet1/2"),
+        "{a:#?}"
+    );
+    assert_eq!(
+        a[0].2.last().map(String::as_str),
+        Some("ams-leaf2/local/gate")
+    );
+    let a = underlay(&t, leaf1, "2001:db8:ffff::1", "ams-spine2");
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].0, VerdictKind::Drop, "{a:#?}");
+    assert!(a[0].1.contains("no route in VRF default"), "{a:#?}");
+}

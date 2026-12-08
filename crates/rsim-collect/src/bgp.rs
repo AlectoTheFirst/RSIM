@@ -4,13 +4,14 @@
 //!
 //! With [`CaptureBgp::Sessions`], a source reads the summary of each BGP
 //! session: the state and the prefix counts. With [`CaptureBgp::All`], it
-//! also reads the neighbour detail and the 3 tables of each IPv4 unicast
-//! neighbour of the session answers of the same cycle. A listen range is
-//! never a neighbour of a command; a dynamic peer that a session answer
-//! lists is.
+//! also reads the neighbour detail and the 3 tables of each neighbour of the
+//! session answers of the same cycle, in the unicast family of the
+//! neighbour address: `ipv4 unicast` for an IPv4 address and `ipv6 unicast`
+//! for an IPv6 address. A listen range is never a neighbour of a command; a
+//! dynamic peer that a session answer lists is.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 use serde_json::Value;
 
@@ -20,6 +21,12 @@ use crate::{BoxFuture, RawSection, SectionSpec, Timeouts, TransportError, fetch_
 
 /// The section of the summary of each session.
 pub const SESSIONS: &str = "bgp_sessions";
+/// The section of the summary of each session of IPv6 unicast, on IOS XE
+/// and IOS XR.
+pub const SESSIONS_IPV6: &str = "bgp_sessions_ipv6";
+/// The section of the IPv6 unicast summary of each VRF of the BGP process,
+/// on IOS XE and IOS XR, in the form of the section of the IPv4 summaries.
+pub const VRF_SESSIONS_IPV6: &str = "bgp_vrf_sessions_ipv6";
 /// The section of the neighbour detail.
 pub const NEIGHBORS: &str = "bgp_neighbors";
 /// The section of the 3 tables of each neighbour.
@@ -47,7 +54,7 @@ pub const FAILED: &str = "failed";
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Peer {
     pub vrf: String,
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
 }
 
 /// One command of a combined section, with the head of its answer.
@@ -62,7 +69,7 @@ pub(crate) struct Part {
 /// the index of a direction in [`DIRECTIONS`].
 pub(crate) fn route_parts(
     peers: &BTreeSet<Peer>,
-    command: impl Fn(&str, Ipv4Addr, usize) -> String,
+    command: impl Fn(&str, IpAddr, usize) -> String,
 ) -> Vec<Part> {
     peers
         .iter()
@@ -286,19 +293,27 @@ pub(crate) fn vrf_session_plan(
     }
 }
 
-/// The parts of the tables of the IPv4 neighbours of the text summaries of
-/// the global table, [`SESSIONS`], and of the VRFs, `vrf_sessions`.
+/// The parts of the tables of the neighbours of the text summaries: the
+/// IPv4 neighbours of the global table, [`SESSIONS`], and of the VRFs,
+/// `vrf_sessions`, and the IPv6 neighbours of [`SESSIONS_IPV6`] and
+/// [`VRF_SESSIONS_IPV6`].
 pub(crate) fn text_route_plan(
     view: &[RawSection],
     vrf_sessions: &str,
-    command: impl Fn(&str, Ipv4Addr, usize) -> String,
+    command: impl Fn(&str, IpAddr, usize) -> String,
 ) -> Plan {
     Plan {
         parts: text_of(view, SESSIONS).map(|global| {
             let mut peers = BTreeSet::new();
-            text_peers(&global, DEFAULT_VRF, &mut peers);
+            text_peers(&global, DEFAULT_VRF, false, &mut peers);
             if let Ok(vrfs) = text_of(view, vrf_sessions) {
-                vrf_text_peers(&vrfs, &mut peers);
+                vrf_text_peers(&vrfs, false, &mut peers);
+            }
+            if let Ok(global) = text_of(view, SESSIONS_IPV6) {
+                text_peers(&global, DEFAULT_VRF, true, &mut peers);
+            }
+            if let Ok(vrfs) = text_of(view, VRF_SESSIONS_IPV6) {
+                vrf_text_peers(&vrfs, true, &mut peers);
             }
             route_parts(&peers, command)
         }),
@@ -307,14 +322,17 @@ pub(crate) fn text_route_plan(
     }
 }
 
-/// The IPv4 neighbours of a text summary: the first word of each line that
-/// is an IPv4 address, after the mark `*` of a dynamic peer.
-pub(crate) fn text_peers(text: &str, vrf: &str, out: &mut BTreeSet<Peer>) {
+/// The neighbours of a text summary: the first word of each line that is
+/// an address, after the mark `*` of a dynamic peer. With `v6`, only the
+/// IPv6 addresses are neighbours, else only the IPv4 addresses.
+pub(crate) fn text_peers(text: &str, vrf: &str, v6: bool, out: &mut BTreeSet<Peer>) {
     for line in text.lines() {
         let Some(first) = line.split_whitespace().next() else {
             continue;
         };
-        if let Ok(address) = first.trim_start_matches('*').parse::<Ipv4Addr>() {
+        if let Ok(address) = first.trim_start_matches('*').parse::<IpAddr>()
+            && address.is_ipv6() == v6
+        {
             out.insert(Peer {
                 vrf: vrf.to_string(),
                 address,
@@ -323,9 +341,10 @@ pub(crate) fn text_peers(text: &str, vrf: &str, out: &mut BTreeSet<Peer>) {
     }
 }
 
-/// The IPv4 neighbours of the parts of a combined text section of the VRFs:
-/// each line `VRF: <name>` starts the answer of a VRF.
-pub(crate) fn vrf_text_peers(text: &str, out: &mut BTreeSet<Peer>) {
+/// The neighbours of the parts of a combined text section of the VRFs: each
+/// line `VRF: <name>` starts the answer of a VRF. `v6` selects the family
+/// of the addresses, as in [`text_peers`].
+pub(crate) fn vrf_text_peers(text: &str, v6: bool, out: &mut BTreeSet<Peer>) {
     let mut vrf: Option<&str> = None;
     for line in text.lines() {
         if let Some(head) = line.strip_prefix(VRF_LINE) {
@@ -334,7 +353,7 @@ pub(crate) fn vrf_text_peers(text: &str, out: &mut BTreeSet<Peer>) {
             continue;
         }
         if let Some(v) = vrf {
-            text_peers(line, v, out);
+            text_peers(line, v, v6, out);
         }
     }
 }
@@ -380,12 +399,17 @@ mod tests {
                     *198.51.100.7   4 64502     11\n\
                     2001:db8::1     4 64503      1\n";
         let mut peers = BTreeSet::new();
-        text_peers(text, "default", &mut peers);
+        text_peers(text, "default", false, &mut peers);
         let got: Vec<String> = peers.iter().map(|p| p.address.to_string()).collect();
         assert_eq!(got, ["192.0.2.2", "198.51.100.7"]);
         let mut peers = BTreeSet::new();
+        text_peers(text, "default", true, &mut peers);
+        let got: Vec<String> = peers.iter().map(|p| p.address.to_string()).collect();
+        assert_eq!(got, ["2001:db8::1"]);
+        let mut peers = BTreeSet::new();
         vrf_text_peers(
             "VRF: BLUE failed\nVRF: RED\n203.0.113.9 4 64504 1\n",
+            false,
             &mut peers,
         );
         assert_eq!(

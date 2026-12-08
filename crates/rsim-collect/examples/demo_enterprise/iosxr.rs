@@ -63,10 +63,17 @@ fn config(dev: &Dev) -> String {
         }
         s.push_str("!\n");
     }
+    let static_default = dev
+        .statics
+        .iter()
+        .any(|x| x.vrf == "default" && x.prefix.1 == 0);
     if let Some(bgp) = &dev.bgp {
         let _ = writeln!(s, "router ospf CORE\n router-id {}", bgp.router_id);
         if dev.ospf_redistribute_bgp {
             let _ = writeln!(s, " redistribute bgp {}", bgp.asn);
+        }
+        if dev.ospf_default {
+            s.push_str(" default-information originate\n");
         }
         s.push_str(" area 0\n");
         for i in dev.ifaces.iter().filter(|i| i.ospf) {
@@ -82,8 +89,14 @@ fn config(dev: &Dev) -> String {
         s.push_str(" !\n!\n");
         let _ = writeln!(
             s,
-            "router bgp {}\n bgp router-id {}\n default-information originate\n address-family ipv4 unicast\n  redistribute connected\n  redistribute ospf CORE match internal\n  redistribute static\n !",
-            bgp.asn, bgp.router_id
+            "router bgp {}\n bgp router-id {}\n{}address-family ipv4 unicast\n  redistribute connected\n  redistribute ospf CORE match internal\n  redistribute static\n !",
+            bgp.asn,
+            bgp.router_id,
+            if static_default {
+                " default-information originate\n "
+            } else {
+                " "
+            }
         );
         for n in &bgp.neighbors {
             let _ = writeln!(
