@@ -2826,6 +2826,43 @@ fn routed_vlan(sum: &Summary, port: &str, tag: Option<u16>) -> Result<VlanInfo, 
 /// device itself, which joins each VLAN of the device.
 type L2Node = (String, Option<u16>);
 
+/// The nodes of the far ends of the routed port `port` of the device `dev`
+/// for the tag `tag`: the VLAN of a far switch port, and no node for a far
+/// routed port. `None` when the port has no link, or when a far end is a
+/// switch port with no known VLANs, a switch port that does not carry the
+/// tag, or neither a switch port nor a routed port.
+fn far_nodes(
+    switches: &BTreeMap<String, Summary>,
+    out: &Joined,
+    dev: &str,
+    port: &str,
+    tag: Option<u16>,
+) -> Option<Vec<L2Node>> {
+    let peers = out
+        .devices
+        .get(dev)?
+        .peers
+        .get(port)
+        .filter(|p| !p.is_empty())?;
+    let mut nodes = Vec::new();
+    for p in peers {
+        let sum = switches.get(&p.far.0)?;
+        match sum.ports.get(&p.far.1) {
+            Some(Some(pv)) => {
+                let v = match tag {
+                    Some(t) => pv.tagged.contains(&t).then_some(t)?,
+                    None => pv.native?,
+                };
+                nodes.push((p.far.0.clone(), Some(v)));
+            }
+            Some(None) => return None,
+            None if sum.routed.contains(&p.far.1) => {}
+            None => return None,
+        }
+    }
+    Some(nodes)
+}
+
 /// The VLANs of the device `sum`: of its SVIs, its switch ports and its MAC
 /// table rows.
 fn device_vlans(sum: &Summary) -> BTreeSet<u16> {
@@ -2954,9 +2991,7 @@ fn unknown_mac_vlans(
                     .collect()
             }),
             Some(None) => None,
-            None => far_vlans(switches, out, &u.device, p, u.tag)
-                .filter(|list| !list.is_empty())
-                .map(|list| list.into_iter().map(|(d, v)| (d, Some(v))).collect()),
+            None => far_nodes(switches, out, &u.device, p, u.tag),
         });
         let start: Vec<L2Node> = match at {
             Some(nodes) => nodes,
