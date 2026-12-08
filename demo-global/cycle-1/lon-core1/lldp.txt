@@ -1,0 +1,142 @@
+------------------------------------------------
+Local Intf: Te1/0/47
+Chassis id: 025e.0022.0000
+Port id: Te1/0/47
+Port Description: lon-core1
+System Name: lon-core2
+
+System Description:
+Cisco IOS Software [Cupertino], C9500-48Y4C Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.3.11
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/0/48
+Chassis id: 025e.0022.0000
+Port id: Te1/0/48
+Port Description: lon-core1
+System Name: lon-core2
+
+System Description:
+Cisco IOS Software [Cupertino], C9500-48Y4C Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.3.11
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/0/10
+Chassis id: 025e.0023.0000
+Port id: Te1/1/1
+Port Description: lon-core1
+System Name: lon-acc1
+
+System Description:
+Cisco IOS Software [Cupertino], C9300-48P Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.10.99.10
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/0/11
+Chassis id: 025e.0024.0000
+Port id: Te1/1/1
+Port Description: lon-core1
+System Name: lon-acc2
+
+System Description:
+Cisco IOS Software [Cupertino], C9300-48P Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.10.99.11
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/0/12
+Chassis id: 025e.0025.0000
+Port id: Te1/1/1
+Port Description: lon-core1
+System Name: lon-acc3
+
+System Description:
+Cisco IOS Software [Cupertino], C9300-48P Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.10.99.12
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/1/1
+Chassis id: 025e.000f.0000
+Port id: TenGigE0/0/0/3
+Port Description: lon-core1
+System Name: ams-wan1
+
+System Description:
+Cisco IOS XR Software, Version 7.11.2
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.1.24
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te1/1/2
+Chassis id: 025e.001f.0000
+Port id: TenGigE0/0/0/3
+Port Description: lon-core1
+System Name: iad-wan1
+
+System Description:
+Cisco IOS XR Software, Version 7.11.2
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.2.24
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+
+Total entries displayed: 7

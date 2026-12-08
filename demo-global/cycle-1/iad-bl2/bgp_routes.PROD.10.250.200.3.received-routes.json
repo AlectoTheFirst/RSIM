@@ -1,0 +1,46 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_safi": {
+                "ROW_safi": [
+                  {
+                    "TABLE_prefix": {
+                      "ROW_prefix": [
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "64510",
+                                "best": "false",
+                                "community": "64510:102",
+                                "ipnexthop": "10.250.200.3",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.200.0.0/16"
+                        }
+                      ]
+                    },
+                    "af-name": "IPv4 Unicast",
+                    "safi": "1"
+                  }
+                ]
+              },
+              "afi": "1"
+            }
+          ]
+        },
+        "vrf-name-out": "PROD"
+      }
+    ]
+  }
+}

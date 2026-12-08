@@ -4,6 +4,7 @@
 pub mod bgp;
 pub mod bgp_config;
 pub mod config;
+pub mod ipv6;
 pub mod lower;
 mod mask;
 pub mod ospf_config;
@@ -29,6 +30,8 @@ pub const SECTIONS: &[&str] = &[
     "vrfs",
     "rib",
     "arp",
+    "rib_ipv6",
+    "ipv6_neighbors",
     "lldp",
     "cdp",
     "hsrp",

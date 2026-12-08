@@ -43,8 +43,8 @@ use super::route::{Kind, Route};
 /// The VRF of the EVPN table of a speaker.
 const EVPN: &str = "evpn";
 
-/// An EVPN route by its originating leaf and its prefix.
-type EvpnKey = (Ipv4Addr, (Ipv4Addr, u8));
+/// An EVPN route by its originating leaf, its VRF and its prefix.
+type EvpnKey = (Ipv4Addr, String, (Ipv4Addr, u8));
 
 /// A BGP path at a speaker.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +66,8 @@ pub struct Rx {
     pub cluster: Vec<Ipv4Addr>,
     /// The originating leaf of an EVPN path, by its router ID.
     pub rd: Option<Ipv4Addr>,
+    /// The VRF of an EVPN path at its originating leaf.
+    pub tenant: Option<String>,
     /// The path is imported from EVPN into the tenant VRF.
     pub imported: bool,
 }
@@ -83,6 +85,11 @@ struct Nb {
     client: bool,
     evpn: bool,
     up: bool,
+    next_hop_unchanged: bool,
+    prepend: u8,
+    out: Option<PrefixList>,
+    /// The paths of a router outside the twin, after the import policy.
+    seeds: Vec<Rx>,
 }
 
 /// One VRF of a device with BGP.
@@ -93,6 +100,8 @@ struct Speaker {
     asn: u32,
     rid: Ipv4Addr,
     nbs: Vec<Nb>,
+    /// The limit of the multipath.
+    max_paths: usize,
 }
 
 /// The BGP state of the estate.
@@ -105,6 +114,8 @@ pub struct Bgp {
     pub sent: BTreeMap<(usize, String, Ipv4Addr), Vec<Rx>>,
     /// The best path of each prefix of each speaker, by device and VRF.
     pub best: BTreeMap<(usize, String), BTreeMap<(Ipv4Addr, u8), Rx>>,
+    /// The other paths of the multipath of a prefix, by device and VRF.
+    pub multipath: BTreeMap<(usize, String), BTreeMap<(Ipv4Addr, u8), Vec<Rx>>>,
 }
 
 impl Bgp {
@@ -126,30 +137,45 @@ impl Bgp {
                 continue;
             }
             for p in table.values() {
-                let Some(nh) = p.next_hop else {
+                if p.next_hop.is_none() {
                     continue;
-                };
-                let iface = dev
-                    .ifaces
-                    .iter()
-                    .filter(|i| &i.vrf == vrf && i.mode != Mode::Mgmt)
-                    .find(|i| i.addr.is_some_and(|(a, l)| network(a, l) == network(nh, l)))
-                    .map(|i| i.name.clone());
-                let vxlan = p
-                    .imported
-                    .then(|| dev.l3vni.as_ref().map(|x| x.1))
-                    .flatten();
+                }
+                let others = self
+                    .multipath
+                    .get(&(d, vrf.clone()))
+                    .and_then(|m| m.get(&p.prefix));
+                let vxlan = p.imported.then(|| dev.l3vni(vrf)).flatten();
+                let mut hops: Vec<Ipv4Addr> = std::iter::once(p)
+                    .chain(others.into_iter().flatten())
+                    .filter_map(|x| x.next_hop)
+                    .collect();
+                hops.sort();
+                hops.dedup();
+                let paths = hops
+                    .into_iter()
+                    .map(|nh| super::route::Path {
+                        next_hop: Some(nh),
+                        iface: if p.imported {
+                            None
+                        } else {
+                            dev.ifaces
+                                .iter()
+                                .filter(|i| &i.vrf == vrf && i.mode != Mode::Mgmt)
+                                .find(|i| {
+                                    i.addr.is_some_and(|(a, l)| network(a, l) == network(nh, l))
+                                })
+                                .map(|i| i.name.clone())
+                        },
+                        vxlan,
+                    })
+                    .collect();
                 out.push(Route {
                     vrf: vrf.clone(),
                     prefix: p.prefix,
                     kind: if p.ebgp { Kind::Ebgp } else { Kind::Ibgp },
                     external: false,
                     metric: p.med.unwrap_or(0),
-                    paths: vec![super::route::Path {
-                        next_hop: Some(nh),
-                        iface: if p.imported { None } else { iface },
-                        vxlan,
-                    }],
+                    paths,
                 });
             }
         }
@@ -171,19 +197,24 @@ fn speakers(e: &Estate) -> Vec<Speaker> {
             continue;
         };
         let mut vrfs: BTreeSet<String> = b.neighbors.iter().map(|n| n.vrf.clone()).collect();
-        if let Some((v, _, _)) = &dev.l3vni {
-            vrfs.insert(v.clone());
-        }
+        vrfs.extend(dev.l3vnis.iter().map(|x| x.0.clone()));
+        vrfs.extend(b.networks.iter().map(|x| x.0.clone()));
         if b.neighbors.iter().any(|n| n.evpn) {
             vrfs.insert(EVPN.to_string());
         }
         for vrf in vrfs {
+            let max_paths = if vrf == "default" {
+                usize::from(b.max_paths)
+            } else {
+                1
+            };
             out.push(Speaker {
                 d,
                 vrf,
                 asn: b.asn,
                 rid: b.router_id,
                 nbs: Vec::new(),
+                max_paths,
             });
         }
     }
@@ -222,10 +253,45 @@ fn speakers(e: &Estate) -> Vec<Speaker> {
                 client: n.rr_client,
                 evpn: n.evpn,
                 up: n.up,
+                next_hop_unchanged: n.next_hop_unchanged,
+                prepend: n.prepend,
+                out: n.out.clone(),
+                seeds: seeds(e, n),
             });
         }
     }
     out
+}
+
+/// The paths that a router outside the twin sends to the neighbour `n`,
+/// after the import policy.
+fn seeds(e: &Estate, n: &Neighbor) -> Vec<Rx> {
+    if !n.up {
+        return Vec::new();
+    }
+    e.externals
+        .iter()
+        .filter(|x| x.ip == n.addr)
+        .flat_map(|x| &x.routes)
+        .filter(|p| n.inbound.as_ref().is_none_or(|l| l.permits(**p)))
+        .map(|p| Rx {
+            prefix: *p,
+            next_hop: Some(n.addr),
+            as_path: vec![n.remote_as],
+            origin: 'i',
+            med: None,
+            local_pref: None,
+            weight: 0,
+            from: Some(n.addr),
+            ebgp: true,
+            router_id: n.addr,
+            originator: None,
+            cluster: Vec::new(),
+            rd: None,
+            tenant: None,
+            imported: false,
+        })
+        .collect()
 }
 
 /// The route of the longest prefix of `rib` in `vrf` that holds `a`.
@@ -308,24 +374,33 @@ fn select(cands: Vec<(Rx, u32)>) -> Option<Rx> {
 /// routes `rib`.
 fn originated(e: &Estate, s: &Speaker, rib: &[Route]) -> Vec<Rx> {
     let dev = &e.devs[s.d];
-    let wan = dev.role == Role::Wan;
-    let tenant = dev.l3vni.as_ref().is_some_and(|(v, _, _)| *v == s.vrf);
-    if !(wan && s.vrf == "default") && !tenant {
-        return Vec::new();
-    }
+    let wan = dev.role == Role::Wan && s.vrf == "default";
+    let tenant = dev.l3vni(&s.vrf).is_some();
+    let networks: Vec<(Ipv4Addr, u8)> = dev
+        .bgp
+        .iter()
+        .flat_map(|b| &b.networks)
+        .filter(|x| x.0 == s.vrf)
+        .map(|x| x.1)
+        .collect();
     let mut out: Vec<Rx> = rib
         .iter()
         .filter(|r| r.vrf == s.vrf)
-        .filter(|r| match r.kind {
-            Kind::Connected => true,
-            Kind::Static | Kind::Ospf => wan && !r.external,
-            _ => false,
+        .filter_map(|r| {
+            let statement = networks.contains(&r.prefix);
+            let redistributed = match r.kind {
+                Kind::Connected => wan || tenant,
+                Kind::Static | Kind::Ospf => wan && !r.external,
+                _ => false,
+            };
+            let igp = !matches!(r.kind, Kind::Ebgp | Kind::Ibgp);
+            (redistributed || (statement && igp)).then_some((r, statement))
         })
-        .map(|r| Rx {
+        .map(|(r, statement)| Rx {
             prefix: r.prefix,
             next_hop: None,
             as_path: Vec::new(),
-            origin: '?',
+            origin: if statement { 'i' } else { '?' },
             med: Some(if r.kind == Kind::Ospf { r.metric } else { 0 }),
             local_pref: None,
             weight: 32_768,
@@ -335,6 +410,7 @@ fn originated(e: &Estate, s: &Speaker, rib: &[Route]) -> Vec<Rx> {
             originator: None,
             cluster: Vec::new(),
             rd: None,
+            tenant: None,
             imported: false,
         })
         .collect();
@@ -349,6 +425,9 @@ fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) 
     if !n.up || p.from == Some(n.addr) {
         return None;
     }
+    if n.out.as_ref().is_some_and(|l| !l.permits(p.prefix)) {
+        return None;
+    }
     let learned_ibgp = p.from.is_some() && !p.ebgp;
     if n.ibgp && learned_ibgp {
         let from_client = s.nbs.iter().any(|m| Some(m.addr) == p.from && m.client);
@@ -356,9 +435,14 @@ fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) 
             return None;
         }
     }
+    // A path of the VRF of the speaker that goes into EVPN.
+    let local_evpn = n.evpn && p.rd.is_none();
     let mut q = p.clone();
     q.weight = 0;
     q.imported = false;
+    if local_evpn {
+        q.rd = Some(s.rid);
+    }
     if n.ibgp {
         q.local_pref = Some(p.local_pref.unwrap_or(100));
         if learned_ibgp {
@@ -366,7 +450,6 @@ fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) 
             q.cluster.insert(0, s.rid);
         } else if n.evpn {
             q.next_hop = vtep;
-            q.rd = Some(s.rid);
         } else {
             q.next_hop = Some(local);
         }
@@ -374,15 +457,24 @@ fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) 
         if p.as_path.contains(&n.remote_as) {
             return None;
         }
-        q.as_path.insert(0, s.asn);
-        q.next_hop = Some(local);
+        for _ in 0..=n.prepend {
+            q.as_path.insert(0, s.asn);
+        }
+        if local_evpn {
+            q.next_hop = vtep;
+        } else if !(n.evpn && n.next_hop_unchanged) {
+            q.next_hop = Some(local);
+        }
         q.local_pref = None;
         if !p.as_path.is_empty() {
             q.med = None;
         }
         q.originator = None;
         q.cluster.clear();
-        q.rd = None;
+        if !n.evpn {
+            q.rd = None;
+            q.tenant = None;
+        }
     }
     q.router_id = s.rid;
     q.from = Some(local);
@@ -390,22 +482,58 @@ fn export(s: &Speaker, n: &Nb, local: Ipv4Addr, p: &Rx, vtep: Option<Ipv4Addr>) 
     Some(q)
 }
 
+/// The paths of `cands` that the multipath installs beside `best`: the
+/// paths with another next hop that are equal to `best` up to the IGP cost.
+fn multipath(best: &Rx, cands: &[(Rx, u32)], limit: usize) -> Vec<Rx> {
+    let Some(cost) = cands.iter().find(|c| c.0 == *best).map(|c| c.1) else {
+        return Vec::new();
+    };
+    let key = |p: &Rx, c: u32| {
+        (
+            p.weight,
+            p.local_pref.unwrap_or(100),
+            p.from.is_none(),
+            p.as_path.len(),
+            p.origin,
+            p.med.unwrap_or(0),
+            p.ebgp,
+            c,
+        )
+    };
+    let mut hops = BTreeSet::from([best.next_hop]);
+    let mut out = Vec::new();
+    for (p, c) in cands {
+        if out.len() + 1 >= limit {
+            break;
+        }
+        if key(p, *c) == key(best, cost) && hops.insert(p.next_hop) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 /// The BGP state of the estate with the route tables `igp` of the other
-/// protocols of each device, which resolve the next hops, and the installed
-/// routes `rib`, which the `redistribute` statements read.
+/// protocols of each device and the installed routes `rib` of the round
+/// before. A next hop resolves in `igp`, else through a BGP route of `rib`
+/// with the cost 0. The `redistribute` and `network` statements read `rib`.
 pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
     let sp = speakers(e);
     let origins: Vec<Vec<Rx>> = sp.iter().map(|s| originated(e, s, &rib[s.d])).collect();
     let own: Vec<BTreeSet<Ipv4Addr>> = sp.iter().map(|s| own_addresses(e, s.d, &s.vrf)).collect();
-    let tenant_of = |s: &Speaker| -> Option<usize> {
-        let (v, _, _) = e.devs[s.d].l3vni.as_ref()?;
-        sp.iter().position(|x| x.d == s.d && &x.vrf == v)
-    };
     let evpn_of =
         |s: &Speaker| -> Option<usize> { sp.iter().position(|x| x.d == s.d && x.vrf == EVPN) };
+    let tenants_of = |s: &Speaker| -> Vec<usize> {
+        sp.iter()
+            .enumerate()
+            .filter(|(_, x)| x.d == s.d && e.devs[s.d].l3vni(&x.vrf).is_some())
+            .map(|(i, _)| i)
+            .collect()
+    };
     // The paths of each speaker from each neighbour, by neighbour address.
     let mut inbox: Vec<BTreeMap<Ipv4Addr, Vec<Rx>>> = vec![BTreeMap::new(); sp.len()];
     let mut best: Vec<BTreeMap<(Ipv4Addr, u8), Rx>> = vec![BTreeMap::new(); sp.len()];
+    let mut others: Vec<BTreeMap<(Ipv4Addr, u8), Vec<Rx>>> = vec![BTreeMap::new(); sp.len()];
     let mut evpn_best: Vec<BTreeMap<EvpnKey, Rx>> = vec![BTreeMap::new(); sp.len()];
     let mut rounds = 0;
     loop {
@@ -416,6 +544,7 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
         );
         // The selection of each speaker from the paths of the round before.
         let mut next_best = Vec::with_capacity(sp.len());
+        let mut next_others = Vec::with_capacity(sp.len());
         let mut next_evpn = Vec::with_capacity(sp.len());
         for (i, s) in sp.iter().enumerate() {
             let resolve_vrf = if s.vrf == EVPN {
@@ -430,12 +559,15 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
                 if own[i].contains(&nh) {
                     return None;
                 }
-                let r = lookup(&igp[s.d], vrf, nh)?;
+                let r = lookup(&igp[s.d], vrf, nh).or_else(|| {
+                    lookup(&rib[s.d], vrf, nh).filter(|r| matches!(r.kind, Kind::Ebgp | Kind::Ibgp))
+                })?;
                 Some(match r.kind {
-                    Kind::Connected | Kind::Local => 0,
+                    Kind::Connected | Kind::Local | Kind::Ebgp | Kind::Ibgp => 0,
                     _ => r.metric,
                 })
             };
+            let seeds = s.nbs.iter().flat_map(|n| &n.seeds);
             if s.vrf == EVPN {
                 let mut by: BTreeMap<EvpnKey, Vec<(Rx, u32)>> = BTreeMap::new();
                 for p in inbox[i].values().flatten() {
@@ -443,7 +575,10 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
                         continue;
                     }
                     if let (Some(rd), Some(c)) = (p.rd, cost(p, resolve_vrf)) {
-                        by.entry((rd, p.prefix)).or_default().push((p.clone(), c));
+                        let tenant = p.tenant.clone().unwrap_or_default();
+                        by.entry((rd, tenant, p.prefix))
+                            .or_default()
+                            .push((p.clone(), c));
                     }
                 }
                 next_evpn.push(
@@ -452,21 +587,25 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
                         .collect::<BTreeMap<_, _>>(),
                 );
                 next_best.push(BTreeMap::new());
+                next_others.push(BTreeMap::new());
                 continue;
             }
             let mut by: BTreeMap<(Ipv4Addr, u8), Vec<(Rx, u32)>> = BTreeMap::new();
             for p in origins[i].iter().cloned() {
                 by.entry(p.prefix).or_default().push((p, 0));
             }
-            for p in inbox[i].values().flatten() {
+            for p in inbox[i].values().flatten().chain(seeds) {
                 if let Some(c) = cost(p, resolve_vrf) {
                     by.entry(p.prefix).or_default().push((p.clone(), c));
                 }
             }
-            if tenant_of(s) == Some(i)
+            if e.devs[s.d].l3vni(&s.vrf).is_some()
                 && let Some(ev) = evpn_of(s)
             {
                 for p in evpn_best[ev].values() {
+                    if p.tenant.as_deref().is_some_and(|t| t != s.vrf) {
+                        continue;
+                    }
                     let mut q = p.clone();
                     q.imported = true;
                     if let Some(c) = cost(&q, "default") {
@@ -474,11 +613,22 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
                     }
                 }
             }
-            next_best.push(
-                by.into_iter()
-                    .filter_map(|(k, c)| select(c).map(|p| (k, p)))
-                    .collect::<BTreeMap<_, _>>(),
-            );
+            let mut b = BTreeMap::new();
+            let mut m = BTreeMap::new();
+            for (k, c) in by {
+                let Some(p) = select(c.clone()) else {
+                    continue;
+                };
+                if s.max_paths > 1 {
+                    let more = multipath(&p, &c, s.max_paths);
+                    if !more.is_empty() {
+                        m.insert(k, more);
+                    }
+                }
+                b.insert(k, p);
+            }
+            next_best.push(b);
+            next_others.push(m);
             next_evpn.push(BTreeMap::new());
         }
         // The sends of each speaker from its new selection.
@@ -487,12 +637,15 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
             let vtep = e.devs[s.d].vtep;
             let paths: Vec<Rx> = if s.vrf == EVPN {
                 let mut v: Vec<Rx> = next_evpn[i].values().cloned().collect();
-                if let Some(t) = tenant_of(s) {
+                for t in tenants_of(s) {
                     v.extend(
                         next_best[t]
                             .values()
                             .filter(|p| !p.imported && (p.from.is_none() || p.ebgp))
-                            .cloned(),
+                            .map(|p| Rx {
+                                tenant: Some(sp[t].vrf.clone()),
+                                ..p.clone()
+                            }),
                     );
                 }
                 v
@@ -511,8 +664,12 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
                 next_inbox[fi].insert(local, out);
             }
         }
-        let done = next_best == best && next_evpn == evpn_best && next_inbox == inbox;
+        let done = next_best == best
+            && next_others == others
+            && next_evpn == evpn_best
+            && next_inbox == inbox;
         best = next_best;
+        others = next_others;
         evpn_best = next_evpn;
         inbox = next_inbox;
         if done {
@@ -525,17 +682,37 @@ pub fn run(e: &Estate, igp: &[Vec<Route>], rib: &[Vec<Route>]) -> Bgp {
             continue;
         }
         for n in &s.nbs {
-            out.received.insert(
-                (s.d, s.vrf.clone(), n.addr),
-                inbox[i].get(&n.addr).cloned().unwrap_or_default(),
-            );
+            let received = if n.seeds.is_empty() {
+                inbox[i].get(&n.addr).cloned().unwrap_or_default()
+            } else {
+                n.seeds.clone()
+            };
+            out.received.insert((s.d, s.vrf.clone(), n.addr), received);
             let sent = match n.far {
                 Some((fi, local)) => inbox[fi].get(&local).cloned().unwrap_or_default(),
-                None => Vec::new(),
+                None => {
+                    // The address of the device on the subnet of a router
+                    // outside the twin.
+                    let local = e.devs[s.d]
+                        .ifaces
+                        .iter()
+                        .filter_map(|x| x.addr)
+                        .find(|(a, l)| network(*a, *l) == network(n.addr, *l))
+                        .map(|x| x.0);
+                    match local {
+                        Some(local) if e.externals.iter().any(|x| x.ip == n.addr) => best[i]
+                            .values()
+                            .filter_map(|p| export(s, n, local, p, None))
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                }
             };
             out.sent.insert((s.d, s.vrf.clone(), n.addr), sent);
         }
         out.best.insert((s.d, s.vrf.clone()), best[i].clone());
+        out.multipath
+            .insert((s.d, s.vrf.clone()), others[i].clone());
     }
     out
 }

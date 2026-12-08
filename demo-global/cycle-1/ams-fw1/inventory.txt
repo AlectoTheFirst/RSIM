@@ -1,0 +1,6 @@
+NAME: "Chassis", DESCR: "Cisco ASR1002-HX Chassis"
+PID: ASR1002-HX        , VID: V02  , SN: DEMO010011
+
+NAME: "Power Supply Module 0", DESCR: "Cisco 650W AC Power Supply"
+PID: PWR-C1-650WAC     , VID: V01  , SN: DEMOPS010011
+

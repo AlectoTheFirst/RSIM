@@ -1,0 +1,42 @@
+------------------------------------------------
+Local Intf: Te0/1/0
+Chassis id: 025e.000b.0000
+Port id: Gi0/0/0
+Port Description: ams-edge1
+System Name: ams-fw1
+
+System Description:
+Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.1.20
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+------------------------------------------------
+Local Intf: Te0/1/1
+Chassis id: 025e.000c.0000
+Port id: Gi0/0/0
+Port Description: ams-edge1
+System Name: ams-fw2
+
+System Description:
+Cisco IOS Software [Cupertino], ASR1002-HX Software, Version 17.09.04a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: R
+Management Addresses:
+    IP: 10.255.1.21
+Auto Negotiation - not supported
+Physical media capabilities - not advertised
+Media Attachment Unit type - not advertised
+Vlan ID: - not advertised
+
+
+Total entries displayed: 2

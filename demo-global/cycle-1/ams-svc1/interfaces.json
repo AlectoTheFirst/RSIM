@@ -1,0 +1,200 @@
+{
+  "TABLE_interface": {
+    "ROW_interface": [
+      {
+        "admin_state": "up",
+        "eth_ip_addr": "10.1.0.21",
+        "eth_ip_mask": 32,
+        "interface": "loopback0",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "eth_ip_addr": "10.1.1.21",
+        "eth_ip_mask": 32,
+        "interface": "loopback1",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-spine1",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.0003",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.100.17",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/49",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-spine2",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.0004",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.100.19",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/50",
+        "state": "up"
+      },
+      {
+        "interface": "Vlan3001",
+        "svi_admin_state": "up",
+        "svi_desc": "PROD-L3VNI",
+        "svi_line_proto": "up",
+        "svi_mac": "025e.0007.0fff",
+        "svi_mtu": 9216
+      },
+      {
+        "interface": "Vlan3002",
+        "svi_admin_state": "up",
+        "svi_desc": "DEV-L3VNI",
+        "svi_line_proto": "up",
+        "svi_mac": "025e.0007.0fff",
+        "svi_mtu": 9216
+      },
+      {
+        "interface": "Vlan3003",
+        "svi_admin_state": "up",
+        "svi_desc": "PCI-L3VNI",
+        "svi_line_proto": "up",
+        "svi_mac": "025e.0007.0fff",
+        "svi_mtu": 9216
+      },
+      {
+        "interface": "Vlan3004",
+        "svi_admin_state": "up",
+        "svi_desc": "SHARED-SVC-L3VNI",
+        "svi_line_proto": "up",
+        "svi_mac": "025e.0007.0fff",
+        "svi_mtu": 9216
+      },
+      {
+        "interface": "Vlan3005",
+        "svi_admin_state": "up",
+        "svi_desc": "DMZ-L3VNI",
+        "svi_line_proto": "up",
+        "svi_mac": "025e.0007.0fff",
+        "svi_mtu": 9216
+      },
+      {
+        "admin_state": "up",
+        "interface": "nve1",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "oob management",
+        "eth_bw": 1000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.000b",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.255.1.16",
+        "eth_ip_mask": 24,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mtu": "1500",
+        "eth_outpkts": 176904552,
+        "eth_speed": "1 Gb/s",
+        "interface": "mgmt0",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-fw1",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.000c",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.101.0",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/1",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-fw1",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.000d",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.101.2",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/2",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-fw1",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.000e",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.101.4",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/3",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-fw1",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.000f",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.101.6",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/4",
+        "state": "up"
+      },
+      {
+        "admin_state": "up",
+        "desc": "ams-fw1",
+        "eth_bw": 10000000,
+        "eth_duplex": "full",
+        "eth_hw_addr": "025e.0007.0010",
+        "eth_inpkts": 184220113,
+        "eth_ip_addr": "10.1.101.8",
+        "eth_ip_mask": 31,
+        "eth_link_flapped": "5week(s) 6day(s)",
+        "eth_mode": "routed",
+        "eth_mtu": "9216",
+        "eth_outpkts": 176904552,
+        "eth_speed": "10 Gb/s",
+        "interface": "Ethernet1/5",
+        "state": "up"
+      }
+    ]
+  }
+}

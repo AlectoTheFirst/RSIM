@@ -5,13 +5,20 @@
 //!
 //! The BGP sections follow the setting of the device, [`CaptureBgp`]: the
 //! session summary of the global table and of each VRF of the `router bgp`
-//! block, and with `all` the neighbour detail and the tables of each IPv4
-//! neighbour. The BGP commands are the commands of the HST collector, which
-//! has not run against a live IOS XE router; they are not confirmed on a
-//! device.
+//! block, for IPv4 unicast and for IPv6 unicast, and with `all` the
+//! neighbour detail and the tables of each neighbour in the unicast family
+//! of its address. The BGP commands of IPv4 are the commands of the HST
+//! collector, which has not run against a live IOS XE router; they are not
+//! confirmed on a device.
+//!
+//! The IPv6 sections are not commands of the HST collector and are not
+//! confirmed on a device: the route tables `rib_ipv6` and
+//! `rib_ipv6_global`, the neighbour tables `ipv6_neighbors` and
+//! `ipv6_neighbors_vrfs`, the summaries `bgp_sessions_ipv6` and
+//! `bgp_vrf_sessions_ipv6`, and the `ipv6 unicast` tables of a neighbour.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_store::{Class, Format};
@@ -90,6 +97,21 @@ const NONE: &[&str] = &[];
 /// `VRF: <name> failed`.
 pub const ARP_VRFS: &str = "arp_vrfs";
 
+/// The section of the IPv6 route tables of the VRFs.
+pub const RIB_IPV6: &str = "rib_ipv6";
+/// The section of the IPv6 route table of the global routing table.
+pub const RIB_IPV6_GLOBAL: &str = "rib_ipv6_global";
+/// The section of the IPv6 neighbour table of the global routing table.
+pub const IPV6_NEIGHBORS: &str = "ipv6_neighbors";
+/// The section of the IPv6 neighbour tables of the VRFs, in the form of
+/// [`ARP_VRFS`].
+pub const IPV6_NEIGHBORS_VRFS: &str = "ipv6_neighbors_vrfs";
+
+/// The command of the IPv6 neighbour table of a VRF.
+pub fn ipv6_neighbors_vrf_command(vrf: &str) -> String {
+    format!("show ipv6 neighbors vrf {vrf}")
+}
+
 /// The section whose answer names the VRFs.
 const VRFS: &str = "vrfs";
 
@@ -138,6 +160,21 @@ const SPECS: &[Spec] = {
         ("rib", "show ip route vrf *", Observation, false, ROUTES),
         ("rib_global", "show ip route", Observation, false, ROUTES),
         ("arp", "show ip arp", Observation, true, ARP),
+        (RIB_IPV6, "show ipv6 route vrf *", Observation, true, ROUTES),
+        (
+            RIB_IPV6_GLOBAL,
+            "show ipv6 route",
+            Observation,
+            true,
+            ROUTES,
+        ),
+        (
+            IPV6_NEIGHBORS,
+            "show ipv6 neighbors",
+            Observation,
+            true,
+            ARP,
+        ),
         ("acls", "show ip access-lists", Configuration, true, ACLS),
         ("inventory", "show inventory", Configuration, true, NONE),
         ("hsrp", "show standby brief", Observation, true, NONE),
@@ -167,13 +204,20 @@ const SPECS: &[Spec] = {
             NONE,
         ),
         (ARP_VRFS, "show ip arp vrf <name>", Observation, true, ARP),
+        (
+            IPV6_NEIGHBORS_VRFS,
+            "show ipv6 neighbors vrf <name>",
+            Observation,
+            true,
+            ARP,
+        ),
     ]
 };
 
 /// The sections of an IOS XE router with the BGP sections of the default
 /// setting. A text answer keeps its raw bytes; the change hash leaves out
-/// the volatile parts. The commands of the section [`ARP_VRFS`] come from
-/// the answer of `show vrf detail`.
+/// the volatile parts. The commands of the sections [`ARP_VRFS`] and
+/// [`IPV6_NEIGHBORS_VRFS`] come from the answer of `show vrf detail`.
 pub fn sections() -> Vec<SectionSpec> {
     sections_with(CaptureBgp::default())
 }
@@ -210,18 +254,24 @@ pub fn bgp_vrf_sessions_command(vrf: &str) -> String {
     format!("show ip bgp vpnv4 vrf {vrf} summary")
 }
 
-/// The command of a table of a neighbour, with the index of its direction
-/// in [`bgp::DIRECTIONS`].
-pub fn bgp_route_command(vrf: &str, peer: Ipv4Addr, direction: usize) -> String {
-    let scope = if vrf == bgp::DEFAULT_VRF {
-        String::new()
-    } else {
-        format!("vpnv4 vrf {vrf} ")
-    };
-    format!(
-        "show ip bgp {scope}neighbors {peer} {}",
-        bgp::DIRECTIONS[direction]
-    )
+/// The command of the IPv6 unicast session summary of the global table.
+pub const BGP_SESSIONS_IPV6_COMMAND: &str = "show bgp ipv6 unicast summary";
+
+/// The command of the IPv6 unicast session summary of a VRF.
+pub fn bgp_vrf_sessions_ipv6_command(vrf: &str) -> String {
+    format!("show bgp vpnv6 unicast vrf {vrf} summary")
+}
+
+/// The command of a table of a neighbour in the unicast family of its
+/// address, with the index of its direction in [`bgp::DIRECTIONS`].
+pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
+    let d = bgp::DIRECTIONS[direction];
+    match (peer.is_ipv6(), vrf == bgp::DEFAULT_VRF) {
+        (false, true) => format!("show ip bgp neighbors {peer} {d}"),
+        (false, false) => format!("show ip bgp vpnv4 vrf {vrf} neighbors {peer} {d}"),
+        (true, true) => format!("show bgp ipv6 unicast neighbors {peer} {d}"),
+        (true, false) => format!("show bgp vpnv6 unicast vrf {vrf} neighbors {peer} {d}"),
+    }
 }
 
 /// The numbers and the ages of a session summary: the memory, the table
@@ -273,6 +323,20 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
             true,
             BGP_COUNTERS,
         ));
+        out.push(text(
+            bgp::SESSIONS_IPV6,
+            BGP_SESSIONS_IPV6_COMMAND,
+            Observation,
+            true,
+            BGP_COUNTERS,
+        ));
+        out.push(text(
+            bgp::VRF_SESSIONS_IPV6,
+            "show bgp vpnv6 unicast vrf <name> summary",
+            Observation,
+            true,
+            BGP_COUNTERS,
+        ));
     }
     if capture.all() {
         out.push(text(
@@ -284,7 +348,7 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
         ));
         out.push(text(
             bgp::ROUTES,
-            "show ip bgp [vpnv4 vrf <vrf>] neighbors <address> <direction>",
+            "show ip bgp [vpnv4 vrf <vrf>] neighbors <address> <direction>, show bgp <ipv6 unicast|vpnv6 unicast vrf <vrf>> neighbors <address> <direction>",
             Observation,
             true,
             BGP_ROUTES,
@@ -296,7 +360,13 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
 }
 
 /// The sections whose commands come from the answers of other sections.
-const DERIVED: [&str; 3] = [ARP_VRFS, BGP_VRF_SESSIONS, bgp::ROUTES];
+const DERIVED: [&str; 5] = [
+    ARP_VRFS,
+    IPV6_NEIGHBORS_VRFS,
+    BGP_VRF_SESSIONS,
+    bgp::VRF_SESSIONS_IPV6,
+    bgp::ROUTES,
+];
 
 /// Reads an IOS XE router.
 pub struct IosxeSource {
@@ -319,11 +389,11 @@ impl Source for IosxeSource {
     }
 
     /// Reads the sections of the static list, then the sections whose
-    /// commands come from the answers before them: the ARP table of each
-    /// VRF of the answer of `show vrf detail` in name order, the session
-    /// summary of each VRF of the `router bgp` block of the running config
-    /// in name order, and the 3 tables of each IPv4 neighbour of the
-    /// session summaries. A failed or absent answer of the section that
+    /// commands come from the answers before them: the ARP table and the
+    /// IPv6 neighbour table of each VRF of the answer of `show vrf detail`
+    /// in name order, the IPv4 and the IPv6 session summary of each VRF of
+    /// that family of the `router bgp` block of the running config in name
+    /// order, and the 3 tables of each neighbour of the session summaries. A failed or absent answer of the section that
     /// names the commands makes the section absent, except a connect error
     /// or a timeout, which the section takes as its error, as it does when
     /// each of its commands ends in one.
@@ -346,31 +416,18 @@ impl Source for IosxeSource {
                 self.ssh.serial(device),
                 read,
                 |spec, view| match spec.name {
-                    ARP_VRFS => Plan {
-                        parts: view
-                            .iter()
-                            .find(|s| s.spec.name == VRFS)
-                            .ok_or_else(|| {
-                                TransportError::NotFound(
-                                    "the section of the VRFs is not read".into(),
-                                )
-                            })
-                            .and_then(vrf_names)
-                            .map(|names| {
-                                names
-                                    .into_iter()
-                                    .map(|n| Part {
-                                        command: arp_vrf_command(&n),
-                                        head: n,
-                                    })
-                                    .collect()
-                            }),
-                        what: "the section of the VRFs",
-                        line: bgp::VRF_LINE,
-                    },
-                    BGP_VRF_SESSIONS => {
-                        bgp::vrf_session_plan(view, bgp_vrfs, bgp_vrf_sessions_command)
-                    }
+                    ARP_VRFS => vrf_plan(view, arp_vrf_command),
+                    IPV6_NEIGHBORS_VRFS => vrf_plan(view, ipv6_neighbors_vrf_command),
+                    BGP_VRF_SESSIONS => bgp::vrf_session_plan(
+                        view,
+                        |c| bgp_vrfs(c, "ipv4"),
+                        bgp_vrf_sessions_command,
+                    ),
+                    bgp::VRF_SESSIONS_IPV6 => bgp::vrf_session_plan(
+                        view,
+                        |c| bgp_vrfs(c, "ipv6"),
+                        bgp_vrf_sessions_ipv6_command,
+                    ),
                     _ => bgp::text_route_plan(view, BGP_VRF_SESSIONS, bgp_route_command),
                 },
             )
@@ -379,13 +436,39 @@ impl Source for IosxeSource {
     }
 }
 
-/// The VRFs of the `router bgp` block: `address-family ipv4 vrf <name>`
-/// and `address-family ipv4 unicast vrf <name>`.
-fn bgp_vrfs(config: &str) -> Vec<String> {
+/// The parts of a section with one command for each VRF of the answer of
+/// `show vrf detail`, in name order.
+fn vrf_plan(view: &[RawSection], command: fn(&str) -> String) -> Plan {
+    Plan {
+        parts: view
+            .iter()
+            .find(|s| s.spec.name == VRFS)
+            .ok_or_else(|| TransportError::NotFound("the section of the VRFs is not read".into()))
+            .and_then(vrf_names)
+            .map(|names| {
+                names
+                    .into_iter()
+                    .map(|n| Part {
+                        command: command(&n),
+                        head: n,
+                    })
+                    .collect()
+            }),
+        what: "the section of the VRFs",
+        line: bgp::VRF_LINE,
+    }
+}
+
+/// The VRFs of a family, `ipv4` or `ipv6`, of the `router bgp` block:
+/// `address-family <family> vrf <name>` and
+/// `address-family <family> unicast vrf <name>`.
+fn bgp_vrfs(config: &str, family: &str) -> Vec<String> {
+    let plain = format!("address-family {family} vrf ");
+    let unicast = format!("address-family {family} unicast vrf ");
     bgp::config_bgp_vrfs(config, |l| {
         let l = l.trim();
-        l.strip_prefix("address-family ipv4 vrf ")
-            .or_else(|| l.strip_prefix("address-family ipv4 unicast vrf "))
+        l.strip_prefix(plain.as_str())
+            .or_else(|| l.strip_prefix(unicast.as_str()))
             .map(str::trim)
     })
 }
@@ -424,6 +507,31 @@ mod tests {
         let text = "VRF RED (VRF Id = 2); default RD 65000:2; default VPNID <not set>\n  Interfaces:\n    Gi2\nVRF BLUE (VRF Id = 1); default RD <not set>; default VPNID <not set>\n  Description: VRF RED\nVRF Mgmt-intf (VRF Id = 3); default RD <not set>; default VPNID <not set>\n";
         let names: Vec<String> = vrf_names(&section(text)).unwrap().into_iter().collect();
         assert_eq!(names, ["BLUE", "Mgmt-intf", "RED"]);
+    }
+
+    #[test]
+    fn the_bgp_vrfs_of_a_family_and_the_commands_of_a_neighbour() {
+        let config = "router bgp 64500\n address-family ipv4 vrf RED\n                       address-family ipv6 unicast vrf GREEN\n address-family ipv6 vrf BLUE\n";
+        assert_eq!(bgp_vrfs(config, "ipv4"), ["RED"]);
+        assert_eq!(bgp_vrfs(config, "ipv6"), ["BLUE", "GREEN"]);
+        let v4: IpAddr = "192.0.2.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8::2".parse().unwrap();
+        assert_eq!(
+            bgp_route_command("default", v4, 1),
+            "show ip bgp neighbors 192.0.2.2 routes"
+        );
+        assert_eq!(
+            bgp_route_command("RED", v4, 0),
+            "show ip bgp vpnv4 vrf RED neighbors 192.0.2.2 received-routes"
+        );
+        assert_eq!(
+            bgp_route_command("default", v6, 2),
+            "show bgp ipv6 unicast neighbors 2001:db8::2 advertised-routes"
+        );
+        assert_eq!(
+            bgp_route_command("RED", v6, 1),
+            "show bgp vpnv6 unicast vrf RED neighbors 2001:db8::2 routes"
+        );
     }
 
     #[test]

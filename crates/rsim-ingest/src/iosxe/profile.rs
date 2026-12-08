@@ -340,6 +340,16 @@ pub const MERGE: MergeRules = MergeRules {
         ("ip access-list ../permit ..", LineRule::Add),
         ("ip access-list ../deny ..", LineRule::Add),
         ("ip access-list ../remark ..", LineRule::Add),
+        ("interface */ipv6 traffic-filter * in", LineRule::Same),
+        ("interface */ipv6 traffic-filter * out", LineRule::Same),
+        (
+            "ipv6 access-list ../sequence * permit ..",
+            LineRule::Ordered,
+        ),
+        ("ipv6 access-list ../sequence * deny ..", LineRule::Ordered),
+        ("ipv6 access-list ../permit ..", LineRule::Add),
+        ("ipv6 access-list ../deny ..", LineRule::Add),
+        ("ipv6 access-list ../remark ..", LineRule::Add),
         ("ip prefix-list * seq * ..", LineRule::Replace(5)),
         ("ip route ..", LineRule::Add),
         ("ipv6 route ..", LineRule::Add),
@@ -544,10 +554,6 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 ///   `ipv6 local policy route-map` has the scope `Ipv6Only`: it enables
 ///   "local policy-based routing (PBR) for IPv6 packets" (Cisco IOS IPv6
 ///   Command Reference, chapter "IPv6 Commands: ipv6 h to ipv6 mi").
-/// - `ipv6 access-list` defines "an IPv6 access list" (Cisco IOS IPv6
-///   Command Reference, chapter "IPv6 Commands: ipv6 a to ipv6 g") and acts
-///   only through a line that names it, such as the unhandled
-///   `ipv6 traffic-filter` line of an interface or a route map.
 /// - `class-map` and `policy-map` act only through a `service-policy` line
 ///   of an interface, and `zone security` and `policy-map type inspect`
 ///   only through a `zone-member security` line of an interface and a
@@ -580,11 +586,8 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 pub const GATE: &[Entry] = &[
     ("bfd ..", Scope::None),
     ("control-plane/..", Scope::LocalInput),
-    ("ipv6 unicast-routing", Scope::Ipv6Only),
     ("ipv6 multicast-routing ..", Scope::Ipv6Only),
-    ("ipv6 route ..", Scope::Ipv6Only),
     ("ipv6 local policy route-map ..", Scope::Ipv6Only),
-    ("ipv6 access-list ..", Scope::None),
     ("class-map ..", Scope::None),
     ("policy-map ..", Scope::None),
     ("zone security ..", Scope::None),
@@ -649,3 +652,14 @@ mod tests {
         ));
     }
 }
+
+/// The ICMPv6 types with an implicit rule of an IPv6 access list before its
+/// implicit deny, each with true for a permit and false for a rule that is
+/// not known. "Every IPv6 ACL has implicit permit icmp any any nd-na,
+/// permit icmp any any nd-ns, and deny ipv6 any any statements as its last
+/// match conditions" (Cisco IOS IPv6 Command Reference, `deny (IPv6)`), and
+/// "IPv6 ACLs on the Cisco ASR 1000 platform do not contain implicit permit
+/// rules" (Security and VPN Configuration Guide, Cisco IOS XE 17.x, "IPv6
+/// Access Control Lists"). The lowering does not read the platform, so the
+/// rule of the 2 types is not known.
+pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(135, false), (136, false)];

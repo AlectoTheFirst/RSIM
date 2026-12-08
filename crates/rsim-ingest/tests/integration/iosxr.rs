@@ -60,8 +60,8 @@ fn the_coverage_shares_of_the_fixture() {
         &doc,
         &iosxr::table(&RouteTables::uniform(true, Default::default())),
     );
-    assert_eq!(cov.lines[&State::Handled], 141);
-    assert_eq!(cov.lines[&State::Irrelevant], 96);
+    assert_eq!(cov.lines[&State::Handled], 143);
+    assert_eq!(cov.lines[&State::Irrelevant], 94);
     assert_eq!(cov.lines[&State::Unhandled], 10);
     assert!(cov.share(State::Unhandled) < 0.05);
 }
@@ -165,7 +165,7 @@ fn the_states_of_key_stanzas() {
             Unhandled,
         ),
         (&["ipv4 access-list EDGE-IN", "20 permit"], Handled, Handled),
-        (&["ipv6 access-list EDGE6-IN"], Irrelevant, Irrelevant),
+        (&["ipv6 access-list EDGE6-IN"], Handled, Handled),
         (&["route-policy PASS", "pass"], Handled, Handled),
         (&["end-policy"], Handled, Handled),
         (&["prefix-set PS-CUSTOMER"], Handled, Handled),

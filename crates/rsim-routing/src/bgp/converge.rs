@@ -1146,6 +1146,7 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
                 let pair = [a.clone(), b.clone()];
                 let what = match decide(&pair, &p.options.of_family(k.family), Some(&profile)) {
                     Decision::Tie { .. } if g.observed_between(v, a, b) => continue,
+                    Decision::Tie { .. } if g.same_effect_paths(v, a, b) => continue,
                     Decision::Best { step, .. } => match step {
                         Some(DecisionStep::Med) if !p.options.always_compare_med && !one_as => {
                             "the med decides and the candidates have more than 1 neighbour as"
@@ -1166,46 +1167,102 @@ fn strict(g: &Group<'_, '_>, dom: &[BTreeSet<BestPath>], part: &[usize]) -> Resu
     Ok(())
 }
 
+/// The selection of `v` in a round of [`collected_pass`]: the candidate
+/// that the collected selection of `v` marks, when it marks exactly 1, else
+/// the selection of the decision.
+fn collected_pick(
+    g: &Group<'_, '_>,
+    v: usize,
+    get: &dyn Fn(usize) -> Option<BestPath>,
+) -> BestPath {
+    let cands = g
+        .candidates(v, get)
+        .expect("a closed component gives each variable");
+    if let Some(o) = g.net.observed.get(&g.vars[v]) {
+        let mut hit = cands
+            .iter()
+            .filter_map(|c| c.offer.as_ref().ok())
+            .filter(|x| o.marks(x));
+        if let (Some(x), None) = (hit.next(), hit.next()) {
+            return BestPath::Path(x.clone());
+        }
+    }
+    g.choose(v, &cands).pick()
+}
+
 /// The rounds of the forward pass for component `part` in which a variable
 /// with a collected selection takes the candidate that it marks, when it marks
 /// exactly 1 candidate. The fixed point indexed by position in `part`, or
 /// `Err` after `4 * m + 16` rounds for `m = part.len()` variables with no
 /// fixed point.
-fn collected_pass(g: &Group<'_, '_>, part: &[usize]) -> Result<Vec<BestPath>, String> {
+fn collected_pass(
+    g: &Group<'_, '_>,
+    part: &[usize],
+    readers: &[Vec<usize>],
+) -> Result<Vec<BestPath>, String> {
     let m = part.len();
     let pos_of: BTreeMap<usize, usize> =
         part.iter().enumerate().map(|(idx, &v)| (v, idx)).collect();
+    let limit = 4 * m + 16;
     let mut state = vec![BestPath::None; m];
-    for _ in 0..4 * m + 16 {
-        let get = |w: usize| {
-            Some(
-                pos_of
-                    .get(&w)
-                    .map_or(BestPath::None, |&idx| state[idx].clone()),
-            )
-        };
-        let next: Vec<BestPath> = part
-            .iter()
-            .map(|&v| {
-                let cands = g
-                    .candidates(v, &get)
-                    .expect("a closed component gives each variable");
-                if let Some(o) = g.net.observed.get(&g.vars[v]) {
-                    let mut hit = cands
-                        .iter()
-                        .filter_map(|c| c.offer.as_ref().ok())
-                        .filter(|x| o.marks(x));
-                    if let (Some(x), None) = (hit.next(), hit.next()) {
-                        return BestPath::Path(x.clone());
-                    }
+    // The variables whose candidates read a variable that changed in the
+    // round before. The first round takes each variable.
+    let mut dirty: Vec<usize> = part.to_vec();
+    let mut step = |state: &mut [BestPath]| -> bool {
+        let mut picks = Vec::new();
+        {
+            let get = |w: usize| {
+                Some(
+                    pos_of
+                        .get(&w)
+                        .map_or(BestPath::None, |&idx| state[idx].clone()),
+                )
+            };
+            for &v in &dirty {
+                let pick = collected_pick(g, v, &get);
+                if pick != state[pos_of[&v]] {
+                    picks.push((v, pick));
                 }
-                g.choose(v, &cands).pick()
-            })
-            .collect();
-        if next == state {
+            }
+        }
+        let mut next = BTreeSet::new();
+        let fixed = picks.is_empty();
+        for (v, pick) in picks {
+            state[pos_of[&v]] = pick;
+            next.extend(
+                readers[v]
+                    .iter()
+                    .copied()
+                    .filter(|r| pos_of.contains_key(r)),
+            );
+        }
+        dirty = next.into_iter().collect();
+        fixed
+    };
+    // Brent's algorithm on the states of the rounds. `tortoise` is the
+    // state of round `power` before the last doubling.
+    let mut tortoise = state.clone();
+    let (mut power, mut lam) = (1usize, 0usize);
+    let mut round = 0;
+    while round < limit {
+        if step(&mut state) {
             return Ok(state);
         }
-        state = next;
+        round += 1;
+        lam += 1;
+        if state == tortoise {
+            // The rounds repeat with the period `lam`. The state of round
+            // `limit` is the state `(limit - round) % lam` rounds later.
+            for _ in 0..(limit - round) % lam {
+                step(&mut state);
+            }
+            break;
+        }
+        if power == lam {
+            tortoise.clone_from(&state);
+            power *= 2;
+            lam = 0;
+        }
     }
     let get = |w: usize| {
         Some(
@@ -2366,7 +2423,7 @@ fn run_group(
             let check = if !has_obs && let Some(fp) = &fixed_states[pi] {
                 confirmed(&g, part, fp).map(|()| fp.clone())
             } else {
-                collected_pass(&g, part)
+                collected_pass(&g, part, &readers)
                     .and_then(|state| confirmed(&g, part, &state).map(|()| state))
             };
             match check {
@@ -2531,10 +2588,11 @@ fn run_group(
             part.iter()
                 .filter(|&&v| {
                     let get = |w: usize| Some(picks[w].clone());
-                    g.candidates(v, &get).is_some_and(|c| {
-                        matches!(g.choose_unobserved(v, &c), Choice::Tie(_))
-                            && matches!(g.choose(v, &c), Choice::Best(..))
-                    })
+                    g.candidates(v, &get)
+                        .is_some_and(|c| match g.choose_unobserved(v, &c) {
+                            Choice::Tie(t) => matches!(g.observe(v, t), Choice::Best(..)),
+                            _ => false,
+                        })
                 })
                 .map(|&v| route_at(&g, v))
                 .collect()

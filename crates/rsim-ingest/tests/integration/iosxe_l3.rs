@@ -1650,10 +1650,8 @@ fn a_certificate_and_a_key_of_the_router_change_no_forwarding() {
 }
 
 #[test]
-fn an_ipv6_route_line_makes_only_the_ipv6_packets_unknown() {
-    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
-    let line = line_of(&text, "ipv6 route ::/0 2001:db8:3::1");
-    let reason = "ipv6 route ::/0 2001:db8:3::1 not lowered";
+fn with_no_ipv6_route_table_an_ipv6_packet_is_unknown_at_the_route_lookup() {
+    let reason = "route ::/0 in VRF default, no next hop";
     let t = twin();
     let a = run(
         &t,
@@ -1665,10 +1663,6 @@ fn an_ipv6_route_line_makes_only_the_ipv6_packets_unknown() {
     let (verdict, steps) = only(&a);
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, reason), "{steps:#?}");
-    assert!(
-        spans_of(&a, "edge1/acl-in/GigabitEthernet0/0/5")
-            .contains(&format!("edge1/config:{line}-{line}"))
-    );
     let (_, steps) = only(&lan(&t));
     assert!(!has(&steps, reason), "{steps:#?}");
 }
@@ -1810,4 +1804,186 @@ fn a_pool_nat_rule_with_no_overload_makes_the_source_port_unknown() {
         snat.output.witness().expect("a packet").current.src_port,
         rsim_core::FieldValue::Unknown
     );
+}
+
+const RIB_IPV6_GLOBAL: &str = "\
+IPv6 Routing Table - default - 6 entries
+Codes: C - Connected, L - Local, S - Static, U - Per-user Static route
+       B - BGP, R - RIP, H - NHRP, I1 - ISIS L1
+S   ::/0 [1/0]
+     via 2001:DB8:5::2
+C   2001:DB8:5::/64 [0/0]
+     via GigabitEthernet0/0/5, directly connected
+L   2001:DB8:5::1/128 [0/0]
+     via GigabitEthernet0/0/5, receive
+C   2001:DB8:9::/64 [0/0]
+     via GigabitEthernet0/0/9, directly connected
+L   2001:DB8:9::1/128 [0/0]
+     via GigabitEthernet0/0/9, receive
+S   2001:DB8:100::/48 [1/0]
+     via 2001:DB8:5::2
+L   FF00::/8 [0/0]
+     via Null0, receive
+";
+
+const IPV6_NEIGHBORS: &str = "\
+IPv6 Address                              Age Link-layer Addr State Interface
+2001:DB8:5::2                               0 0000.5e00.5399  REACH Gi0/0/5
+FE80::200:5EFF:FE00:5399                    7 0000.5e00.5399  STALE Gi0/0/5
+";
+
+/// The estate of the config with IPv6 routing, an IPv6 address on
+/// GigabitEthernet0/0/5, an interface with only an IPv6 address and the 2
+/// IPv6 static routes of the route table, with the IPv6 sections. With
+/// `routing` false, the config has no `ipv6 unicast-routing` line.
+fn ipv6_estate(routing: bool) -> Estate {
+    let config = config_with(
+        "interface GigabitEthernet0/0/5\n",
+        "interface GigabitEthernet0/0/5\n ipv6 address 2001:db8:5::1/64\n",
+    )
+    .replace(
+        "ipv6 route ::/0 2001:db8:3::1\n",
+        &format!(
+            "ipv6 route ::/0 2001:db8:5::2\nipv6 route 2001:db8:100::/48 2001:db8:5::2\n{}interface GigabitEthernet0/0/9\n ipv6 address 2001:db8:9::1/64\n!\n",
+            if routing { "ipv6 unicast-routing\n" } else { "" }
+        ),
+    );
+    let mut s = sections();
+    for (name, text) in [
+        ("rib_ipv6_global", RIB_IPV6_GLOBAL),
+        ("ipv6_neighbors", IPV6_NEIGHBORS),
+    ] {
+        s.insert(
+            name.to_string(),
+            (text.as_bytes().to_vec(), format!("edge1/{name}")),
+        );
+    }
+    assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: s,
+    }])
+}
+
+#[test]
+fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
+    let e = ipv6_estate(true);
+    assert!(!e.notes["edge1"].iter().any(|n| n == "IPv6 not lowered"));
+    let category = |p: &str| {
+        e.guard["edge1"]
+            .iter()
+            .find(|r| r.vrf == "default" && r.prefix.to_string() == p)
+            .unwrap_or_else(|| panic!("{p} not in the guard"))
+            .category
+    };
+    use rsim_guard::Category::Match;
+    for p in [
+        "::/0",
+        "2001:db8:5::/64",
+        "2001:db8:5::1/128",
+        "2001:db8:9::/64",
+        "2001:db8:9::1/128",
+        "2001:db8:100::/48",
+    ] {
+        assert_eq!(category(p), Match, "{p}");
+    }
+    let t = ipv6_estate(true).builder.build().expect("the twin builds");
+    let from = "GigabitEthernet0/0/9";
+    let (verdict, steps) = only(&run(&t, from, "2001:db8:9::9", "2001:db8:100::1", 443));
+    assert!(has(&steps, "route 2001:db8:100::/48"), "{steps:#?}");
+    assert!(
+        has(&steps, "edge1/out/GigabitEthernet0/0/5"),
+        "{verdict:?} {steps:#?}"
+    );
+    let (_, steps) = only(&run(&t, from, "2001:db8:9::9", "2001:db8:5::1", 443));
+    assert!(
+        has(&steps, "edge1/route 2001:db8:5::1/128, address of edge1"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn with_no_ipv6_routing_line_the_ipv6_routes_are_not_used() {
+    let e = ipv6_estate(false);
+    assert!(e.notes["edge1"].iter().any(|n| n == "IPv6 not lowered"));
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(
+        &t,
+        "GigabitEthernet0/0/5",
+        "2001:db8:5::9",
+        "2001:db8:100::1",
+        443,
+    );
+    let (verdict, steps) = only(&a);
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "route ::/0 in VRF default, no next hop"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
+    let config = String::from_utf8(CONFIG.to_vec())
+        .unwrap()
+        .replacen(
+            "interface GigabitEthernet0/0/5\n",
+            "interface GigabitEthernet0/0/5\n ipv6 address 2001:db8:5::1/64\n",
+            1,
+        )
+        .replacen(
+            "ipv6 route ::/0 2001:db8:3::1\n",
+            "ipv6 route ::/0 2001:db8:5::2\nipv6 route 2001:db8:100::/48 2001:db8:5::2\nipv6 unicast-routing\ninterface GigabitEthernet0/0/9\n ipv6 address 2001:db8:9::1/64\n ipv6 traffic-filter V6IN in\n!\nipv6 access-list V6IN\n sequence 10 permit tcp 2001:DB8:9::/64 any eq 443\n deny udp any any eq 53 sequence 20\n permit udp any any\n!\n",
+            1,
+        );
+    let mut s = sections();
+    for (name, text) in [
+        ("rib_ipv6_global", RIB_IPV6_GLOBAL),
+        ("ipv6_neighbors", IPV6_NEIGHBORS),
+    ] {
+        s.insert(
+            name.to_string(),
+            (text.as_bytes().to_vec(), format!("edge1/{name}")),
+        );
+    }
+    let t = assemble(vec![Input::Iosxe {
+        name: "edge1".into(),
+        config: config.into_bytes(),
+        file: "edge1/config".into(),
+        collected: Collected::default(),
+        sections: s,
+    }])
+    .builder
+    .build()
+    .expect("the twin builds");
+    let from = "GigabitEthernet0/0/9";
+    let (_, steps) = only(&run(&t, from, "2001:db8:9::9", "2001:db8:100::1", 443));
+    assert!(has(&steps, "rule ipv6 V6IN/10"), "{steps:#?}");
+    assert!(has(&steps, "edge1/out/GigabitEthernet0/0/5"), "{steps:#?}");
+    let (verdict, steps) = only(&run(&t, from, "2001:db8:9::9", "2001:db8:100::1", 80));
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    let udp = |port: u16| {
+        let h = Header::request(
+            "2001:db8:9::9".parse().unwrap(),
+            "2001:db8:100::1".parse().unwrap(),
+            17,
+        )
+        .with_src_port(40000)
+        .with_dst_port(port);
+        let a = Executor::new(&t)
+            .run(
+                &Query::path(&t, &h)
+                    .with_ingress("edge1", from)
+                    .without_reply(),
+            )
+            .expect("the query runs");
+        only(&a)
+    };
+    let (verdict, steps) = udp(53);
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "rule ipv6 V6IN/20"), "{steps:#?}");
+    let (_, steps) = udp(500);
+    assert!(has(&steps, "rule ipv6 V6IN/30"), "{steps:#?}");
 }

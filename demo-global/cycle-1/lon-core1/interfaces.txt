@@ -1,0 +1,136 @@
+Loopback0 is up, line protocol is up
+  Hardware is Loopback
+  Internet address is 10.10.255.1/32
+  MTU 1500 bytes, BW 8000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+TenGigabitEthernet1/0/47 is up, line protocol is up (connected)
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.0002 (bia 025e.0021.0002)
+  Description: lon-core2
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+TenGigabitEthernet1/0/48 is up, line protocol is up (connected)
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.0003 (bia 025e.0021.0003)
+  Description: lon-core2
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+Port-channel1 is up, line protocol is up (connected)
+  Hardware is EtherChannel, address is 025e.0021.0002 (bia 025e.0021.0002)
+  Description: lon-core2
+  MTU 1500 bytes, BW 20000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 20Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+Vlan99 is up, line protocol is up
+  Hardware is Ethernet SVI, address is 025e.0021.0005 (bia 025e.0021.0005)
+  Description: MGMT
+  Internet address is 10.10.99.2/24
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+Vlan110 is up, line protocol is up
+  Hardware is Ethernet SVI, address is 025e.0021.0006 (bia 025e.0021.0006)
+  Description: USERS
+  Internet address is 10.10.110.2/24
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+Vlan120 is up, line protocol is up
+  Hardware is Ethernet SVI, address is 025e.0021.0007 (bia 025e.0021.0007)
+  Description: PRINTERS
+  Internet address is 10.10.120.2/24
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+Vlan900 is up, line protocol is up
+  Hardware is Ethernet SVI, address is 025e.0021.0008 (bia 025e.0021.0008)
+  Description: CORE-TRANSIT
+  Internet address is 10.10.250.1/29
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+TenGigabitEthernet1/0/10 is up, line protocol is up (connected)
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.0009 (bia 025e.0021.0009)
+  Description: lon-acc1
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+TenGigabitEthernet1/0/11 is up, line protocol is up (connected)
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.000a (bia 025e.0021.000a)
+  Description: lon-acc2
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+TenGigabitEthernet1/0/12 is up, line protocol is up (connected)
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.000b (bia 025e.0021.000b)
+  Description: lon-acc3
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+TenGigabitEthernet1/1/1 is up, line protocol is up
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.000c (bia 025e.0021.000c)
+  Description: ams-wan1
+  Internet address is 10.250.0.8/31
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+TenGigabitEthernet1/1/2 is up, line protocol is up
+  Hardware is Ten Gigabit Ethernet, address is 025e.0021.000d (bia 025e.0021.000d)
+  Description: iad-wan1
+  Internet address is 10.250.0.10/31
+  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 10Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns
+GigabitEthernet0/0 is up, line protocol is up
+  Hardware is RP management port, address is 025e.0021.000e (bia 025e.0021.000e)
+  Description: oob management
+  Internet address is 10.255.3.10/24
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+     reliability 255/255, txload 1/255, rxload 1/255
+  Encapsulation ARPA, loopback not set
+  Full-duplex, 1Gb/s, media type is SFP
+  5 minute input rate 112000 bits/sec, 41 packets/sec
+  5 minute output rate 98000 bits/sec, 37 packets/sec
+     18422011 packets input, 2210643120 bytes, 0 no buffer
+     17690455 packets output, 2005548221 bytes, 0 underruns

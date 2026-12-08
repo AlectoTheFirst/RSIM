@@ -1,0 +1,2 @@
+IPv6 Address                              Age Link-layer Addr State Interface
+2001:DB8:0:2::2                             3 0000.5e00.5312  REACH Gi2

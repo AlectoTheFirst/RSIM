@@ -1,0 +1,3 @@
+IPv6 Address                              Age Link-layer Addr State Interface
+2001:DB8:0:1::2                             0 0000.5e00.5311  REACH Gi1
+FE80::200:5EFF:FE00:5311                    7 0000.5e00.5311  STALE Gi1

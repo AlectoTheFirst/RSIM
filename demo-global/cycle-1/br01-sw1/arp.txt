@@ -1,0 +1,8 @@
+Protocol  Address          Age (min)  Hardware Addr   Type   Interface
+Internet  10.250.0.24            -   025e.0028.0005  ARPA   TenGigabitEthernet1/1/1
+Internet  10.250.0.25            3   025e.000f.0008  ARPA   TenGigabitEthernet1/1/1
+Internet  10.250.0.26            -   025e.0028.0006  ARPA   TenGigabitEthernet1/1/2
+Internet  10.250.0.27            3   025e.001f.0008  ARPA   TenGigabitEthernet1/1/2
+Internet  10.100.1.1             -   025e.0028.0002  ARPA   Vlan110
+Internet  10.100.1.20            3   025e.0a64.0114  ARPA   Vlan110
+Internet  10.100.1.21            3   025e.0a64.0115  ARPA   Vlan110

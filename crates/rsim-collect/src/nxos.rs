@@ -9,11 +9,16 @@
 //! The BGP sections follow the setting of the device, [`CaptureBgp`]: the
 //! sessions of all VRFs, or of the global table when the switch refuses the
 //! form of all VRFs, and with `all` the neighbour detail and the tables of
-//! each IPv4 neighbour. The BGP commands are the commands of the HST
-//! collector and their JSON keys are not confirmed on a device.
+//! each neighbour, in the unicast family of its address. The BGP commands
+//! of IPv4 are the commands of the HST collector and their JSON keys are
+//! not confirmed on a device.
+//!
+//! The sections `rib_ipv6` and `ipv6_neighbors` and the `ipv6 unicast`
+//! tables of a neighbour are not commands of the HST collector. Their JSON
+//! keys are not confirmed on a device.
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_store::{
@@ -197,6 +202,16 @@ const ARP_KEEP: &[&str] = &[
     "/TABLE_vrf/ROW_vrf/*/TABLE_adj/ROW_adj/*/intf-out",
 ];
 
+/// The times of `show ipv6 neighbor`, in the neighbour rows below the VRF
+/// rows and below the address family rows. The keys are not confirmed on a
+/// device.
+const ND_TIMES: &[&str] = &[
+    "/*/*/*/*/*/*/*time*",
+    "/*/*/*/*/*/*/*age*",
+    "/*/*/*/*/*/*/*/*/*/*time*",
+    "/*/*/*/*/*/*/*/*/*/*age*",
+];
+
 const LLDP_KEEP: &[&str] = &[
     "/TABLE_nbor_detail/ROW_nbor_detail/*/l_port_id",
     "/TABLE_nbor_detail/ROW_nbor_detail/*/sys_name",
@@ -276,6 +291,24 @@ const SPECS: &[Spec] = {
         row("arp", "show ip arp vrf all | json", Observation, Json, true)
             .keep(ARP_KEEP)
             .extracts(&[&ArpExtract]),
+        row(
+            RIB_IPV6,
+            "show ipv6 route vrf all | json",
+            Observation,
+            Json,
+            true,
+        )
+        .keep(ROUTE_KEEP)
+        .extracts(&[&RouteExtract]),
+        row(
+            IPV6_NEIGHBORS,
+            "show ipv6 neighbor vrf all | json",
+            Observation,
+            Json,
+            true,
+        )
+        .volatile(ND_TIMES)
+        .extracts(&[&NdExtract]),
         row(
             "vrf_interfaces",
             "show vrf interface | json",
@@ -360,6 +393,11 @@ const SPECS: &[Spec] = {
     ]
 };
 
+/// The section of the IPv6 route tables of all VRFs.
+pub const RIB_IPV6: &str = "rib_ipv6";
+/// The section of the IPv6 neighbour tables of all VRFs.
+pub const IPV6_NEIGHBORS: &str = "ipv6_neighbors";
+
 /// The section of the sessions of the global table, which the fetch reads
 /// only when the switch refuses the form of all VRFs. Else the section is
 /// absent.
@@ -370,16 +408,17 @@ pub const BGP_SESSIONS_COMMAND: &str = "show bgp sessions vrf all | json";
 /// The command of the sessions of the global table.
 pub const BGP_SESSIONS_DEFAULT_COMMAND: &str = "show bgp sessions | json";
 
-/// The command of a table of a neighbour, with the index of its direction
-/// in [`bgp::DIRECTIONS`].
-pub fn bgp_route_command(vrf: &str, peer: Ipv4Addr, direction: usize) -> String {
+/// The command of a table of a neighbour in the unicast family of its
+/// address, with the index of its direction in [`bgp::DIRECTIONS`].
+pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
     let scope = if vrf == bgp::DEFAULT_VRF {
         String::new()
     } else {
         format!("vrf {vrf} ")
     };
+    let family = if peer.is_ipv6() { "ipv6" } else { "ipv4" };
     format!(
-        "show bgp {scope}ipv4 unicast neighbors {peer} {} | json",
+        "show bgp {scope}{family} unicast neighbors {peer} {} | json",
         bgp::DIRECTIONS[direction]
     )
 }
@@ -481,7 +520,7 @@ fn bgp_specs(capture: CaptureBgp) -> Vec<Spec> {
         out.push(
             row(
                 bgp::ROUTES,
-                "show bgp [vrf <vrf>] ipv4 unicast neighbors <address> <direction> | json",
+                "show bgp [vrf <vrf>] <ipv4|ipv6> unicast neighbors <address> <direction> | json",
                 Observation,
                 Json,
                 true,
@@ -544,8 +583,9 @@ pub fn sections_with(native_json: bool, capture: CaptureBgp) -> Vec<SectionSpec>
     out
 }
 
-/// The IPv4 neighbours of an answer of `show bgp sessions` after
-/// [`shape`]: `neighbor-id` of each row of each VRF row. An answer that is
+/// The neighbours of an answer of `show bgp sessions` after [`shape`]:
+/// each `neighbor-id` that is an address, of each row of each VRF row. An
+/// answer that is
 /// not JSON gives [`TransportError::NotFound`].
 fn json_peers(bytes: &[u8]) -> Result<BTreeSet<Peer>, TransportError> {
     let mut out = BTreeSet::new();
@@ -626,7 +666,7 @@ impl Source for NxosSource {
     /// Reads the sections of the static list. When the switch refuses the
     /// sessions of all VRFs, the fetch then reads the sessions of the
     /// global table, [`BGP_SESSIONS_DEFAULT`]. Then it reads the 3 tables
-    /// of each IPv4 neighbour of the first of the 2 sessions sections whose
+    /// of each neighbour of the first of the 2 sessions sections whose
     /// answer is JSON. A failed, absent or unreadable answer of the
     /// sessions makes the section of the tables absent, except a
     /// connect error or a timeout, which the section takes as its error, as
@@ -789,6 +829,7 @@ struct SpeedExtract;
 struct RouteExtract;
 struct MacExtract;
 struct ArpExtract;
+struct NdExtract;
 
 impl Extract for LinkExtract {
     fn table(&self) -> &'static TableSchema {
@@ -989,9 +1030,89 @@ impl Extract for ArpExtract {
     }
 }
 
+impl Extract for NdExtract {
+    fn table(&self) -> &'static TableSchema {
+        &NEIGHBOURS
+    }
+
+    /// One row for each neighbour of each VRF row: the rows of `TABLE_adj`
+    /// below each `TABLE_afi` row, else below the VRF row. The address is
+    /// `ipv6-addr`, else `ip-addr-out`.
+    fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
+        let v = json(bytes)?;
+        let mut out = Vec::new();
+        for vr in top_rows(&v, "vrf")? {
+            let families = rows(vr, "afi");
+            let holders: Vec<&Value> = if families.is_empty() {
+                vec![vr]
+            } else {
+                families.iter().collect()
+            };
+            for h in holders {
+                for r in rows(h, "adj") {
+                    let (Some(interface), Some(ip)) =
+                        (text(r, "intf-out"), first(r, &["ipv6-addr", "ip-addr-out"]))
+                    else {
+                        return Err("an IPv6 neighbour has no interface or address".into());
+                    };
+                    let ip: std::net::Ipv6Addr = ip
+                        .parse()
+                        .map_err(|_| format!("{ip} is not an IPv6 address"))?;
+                    out.push(vec![
+                        Cell::Str(interface),
+                        Cell::Str(ip.to_string()),
+                        cell(text(r, "mac").and_then(|m| mac(&m))),
+                        Cell::Null,
+                    ]);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ipv6_neighbours_read_with_and_with_no_family_rows() {
+        let adj = r#"{"ROW_adj":[{"intf-out":"Ethernet1/49","ipv6-addr":"2001:DB8:1::1","time-stamp":"00:04:12","mac":"0000.5e00.5301"}]}"#;
+        for answer in [
+            format!(
+                r#"{{"TABLE_vrf":{{"ROW_vrf":[{{"vrf-name-out":"default","TABLE_afi":{{"ROW_afi":[{{"afi":"ipv6","TABLE_adj":{adj}}}]}}}}]}}}}"#
+            ),
+            format!(
+                r#"{{"TABLE_vrf":{{"ROW_vrf":[{{"vrf-name-out":"default","TABLE_adj":{adj}}}]}}}}"#
+            ),
+        ] {
+            let rows = NdExtract.rows(answer.as_bytes()).unwrap();
+            assert_eq!(
+                rows,
+                [vec![
+                    Cell::Str("Ethernet1/49".into()),
+                    Cell::Str("2001:db8:1::1".into()),
+                    Cell::Str("00:00:5e:00:53:01".into()),
+                    Cell::Null,
+                ]]
+            );
+        }
+        assert_eq!(NdExtract.rows(b"{}").unwrap(), Vec::<Row>::new());
+        let bad = r#"{"TABLE_vrf":{"ROW_vrf":[{"TABLE_adj":{"ROW_adj":[{"intf-out":"Ethernet1/1","ipv6-addr":"192.0.2.1"}]}}]}}"#;
+        assert!(NdExtract.rows(bad.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_command_of_a_table_has_the_family_of_the_neighbour_address() {
+        assert_eq!(
+            bgp_route_command("default", "192.0.2.2".parse().unwrap(), 1),
+            "show bgp ipv4 unicast neighbors 192.0.2.2 routes | json"
+        );
+        assert_eq!(
+            bgp_route_command("RED", "2001:db8::2".parse().unwrap(), 0),
+            "show bgp vrf RED ipv6 unicast neighbors 2001:db8::2 received-routes | json"
+        );
+    }
 
     #[test]
     fn a_single_row_becomes_a_list() {

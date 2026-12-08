@@ -1,0 +1,12 @@
+Tue Nov 17 20:52:43.123 UTC
+BGP router identifier 192.0.2.1, local AS number 64500
+BGP generic scan interval 60 secs
+BGP table state: Active
+BGP main routing table version 4
+
+Process       RcvTblVer   bRIB/RIB   LabelVer  ImportVer  SendTblVer  StandbyVer
+Speaker               4          4          4          4           4           0
+
+Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
+2001:db8:0:1::2
+                  0 64501     120     119        4    0    0    1d02h          1

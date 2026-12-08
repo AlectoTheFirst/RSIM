@@ -36,6 +36,9 @@ pub struct Path {
     pub best: bool,
     /// The route table installs the prefix from another protocol.
     pub rib_failure: bool,
+    /// The communities of the path, as `<AS>:<value>` words. `None` for a
+    /// path whose table row holds no communities.
+    pub community: Option<String>,
 }
 
 /// The 3 tables of a neighbour.
@@ -84,7 +87,10 @@ pub fn tables(e: &Estate, t: &Tables, d: usize, n: &Neighbor) -> NeighborTables 
     if e.devs[d].bgp.is_none() || !n.up {
         return NeighborTables::default();
     }
-    if e.externals.iter().any(|x| x.ip == n.addr) {
+    if e.externals
+        .iter()
+        .any(|x| x.ip == n.addr && x.routes.is_empty())
+    {
         let path = |prefix, best| Path {
             prefix,
             next_hop: n.addr,
@@ -96,6 +102,7 @@ pub fn tables(e: &Estate, t: &Tables, d: usize, n: &Neighbor) -> NeighborTables 
             from: Some(n.addr),
             best,
             rib_failure: best,
+            community: None,
         };
         return NeighborTables {
             received: PROVIDER.iter().map(|(p, _)| path(*p, false)).collect(),
@@ -127,9 +134,35 @@ pub fn tables(e: &Estate, t: &Tables, d: usize, n: &Neighbor) -> NeighborTables 
         from: x.from,
         best,
         rib_failure: best && installed_elsewhere(x.prefix),
+        community: None,
     };
     let rx = t.bgp.received.get(&key).cloned().unwrap_or_default();
-    let received: Vec<Path> = rx.iter().map(|x| of(x, false)).collect();
+    // A router outside the twin sends each of its prefixes, and the import
+    // policy keeps the paths of the BGP calculation.
+    let outside: Vec<Path> = e
+        .externals
+        .iter()
+        .filter(|x| x.ip == n.addr)
+        .flat_map(|x| x.routes.iter().map(move |p| (p, &x.community)))
+        .map(|(p, community)| Path {
+            prefix: *p,
+            next_hop: n.addr,
+            as_path: vec![n.remote_as],
+            origin: 'i',
+            local_pref: None,
+            med: None,
+            weight: 0,
+            from: Some(n.addr),
+            best: false,
+            rib_failure: false,
+            community: community.clone(),
+        })
+        .collect();
+    let received: Vec<Path> = if outside.is_empty() {
+        rx.iter().map(|x| of(x, false)).collect()
+    } else {
+        outside
+    };
     let accepted: Vec<Path> = rx
         .iter()
         .map(|x| of(x, t.bgp.is_best(d, &n.vrf, x)))
@@ -293,7 +326,7 @@ pub fn nxos(vrf: &str, paths: &[Path]) -> String {
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    json!({
+                    let mut row = json!({
                         "pathnr": i.to_string(),
                         "ipnexthop": p.next_hop.to_string(),
                         "aspath": p.as_path.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "),
@@ -302,7 +335,11 @@ pub fn nxos(vrf: &str, paths: &[Path]) -> String {
                         "metric": p.med.map(|m| m.to_string()).unwrap_or_default(),
                         "weight": p.weight.to_string(),
                         "best": p.best.to_string(),
-                    })
+                    });
+                    if let Some(c) = &p.community {
+                        row["community"] = json!(c);
+                    }
+                    row
                 })
                 .collect();
             json!({
@@ -354,16 +391,22 @@ pub fn neighbor_detail(dev: &Dev, vrfs: &dyn Fn(&str) -> bool, time: &str) -> St
 }
 
 /// The NX-OS neighbour detail.
-pub fn nxos_neighbors(dev: &Dev) -> String {
+pub fn nxos_neighbors(dev: &Dev, v6: &super::v6::Map) -> String {
     let Some(bgp) = &dev.bgp else {
         return "{}\n".to_string();
     };
     let rows: Vec<Value> = bgp
         .neighbors
         .iter()
-        .map(|n| {
+        .map(|n| (n.addr.to_string(), n))
+        .chain(
+            v6.neighbors(dev)
+                .into_iter()
+                .map(|(n, a)| (a.to_string(), n)),
+        )
+        .map(|(id, n)| {
             json!({
-                "neighbor": n.addr.to_string(),
+                "neighbor": id,
                 "vrf": n.vrf,
                 "remoteas": n.remote_as.to_string(),
                 "remote-id": n.addr.to_string(),
@@ -418,6 +461,7 @@ mod tests {
             from: None,
             best: true,
             rib_failure: false,
+            community: None,
         };
         let r = row(5, " *>", "10.21.10.0/24", &p);
         let header = "     Network          Next Hop            Metric LocPrf Weight Path";

@@ -38,6 +38,9 @@ pub struct Interface {
     /// The IPv4 ACLs of the `ingress` and the `egress` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
+    /// The IPv6 access list of each direction, of `ipv6 access-group`.
+    pub acl6_in: Option<(String, Lines)>,
+    pub acl6_out: Option<(String, Lines)>,
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
     pub qos_out: Option<(String, Lines)>,
@@ -120,6 +123,8 @@ pub struct Config {
     pub vrfs: BTreeMap<String, Lines>,
     /// The IPv4 access lists.
     pub acls: BTreeMap<String, Acl>,
+    /// The IPv6 access lists by name.
+    pub acls6: BTreeMap<String, Acl>,
     /// The IPv4 HSRP groups.
     pub hsrp: Vec<FhrpGroup>,
     /// The IPv4 VRRP groups.
@@ -144,8 +149,8 @@ pub struct Config {
     /// The BGP processes and the gaps for the BGP calculation, with no file
     /// in the spans.
     pub bgp_routing: crate::bgp_config::DeviceBgp,
-    /// The IPv4 static routes of `router static`, for the computed route
-    /// table.
+    /// The IPv4 and IPv6 static routes of `router static`, for the computed
+    /// route table.
     pub static_routes: Vec<crate::nxos::config::StaticRoute>,
     /// The OSPFv2 and OSPFv3 processes of `router ospf` and `router
     /// ospfv3`.
@@ -211,8 +216,13 @@ pub fn read(doc: &Document, table: &Table) -> Config {
             }
             ["ipv4", "access-list", name] => {
                 r.mark(s);
-                let acl = access_list(&mut r, s, name);
+                let acl = access_list(&mut r, s, name, false);
                 cfg.acls.insert((*name).to_string(), acl);
+            }
+            ["ipv6", "access-list", name] => {
+                r.mark(s);
+                let acl = access_list(&mut r, s, name, true);
+                cfg.acls6.insert((*name).to_string(), acl);
             }
             ["router", "hsrp"] => {
                 r.mark(s);
@@ -256,8 +266,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     cfg
 }
 
-/// The IPv4 static routes of `router static`, from the `address-family ipv4
-/// unicast` stanza of the default VRF and of each `vrf` stanza.
+/// The static routes of `router static`, from the `address-family ipv4
+/// unicast` and `address-family ipv6 unicast` stanzas of the default VRF and
+/// of each `vrf` stanza.
 fn router_static(s: &Stanza) -> Vec<crate::nxos::config::StaticRoute> {
     let mut out = Vec::new();
     let mut family = |vrf: &str, af: &Stanza| {
@@ -267,10 +278,13 @@ fn router_static(s: &Stanza) -> Vec<crate::nxos::config::StaticRoute> {
     };
     for c in s.children() {
         match words(&c.key).as_slice() {
-            ["address-family", "ipv4", "unicast"] => family(DEFAULT_VRF, c),
+            ["address-family", "ipv4" | "ipv6", "unicast"] => family(DEFAULT_VRF, c),
             ["vrf", v] => {
                 for af in c.children() {
-                    if words(&af.key).as_slice() == ["address-family", "ipv4", "unicast"] {
+                    if matches!(
+                        words(&af.key).as_slice(),
+                        ["address-family", "ipv4" | "ipv6", "unicast"]
+                    ) {
                         family(v, af);
                     }
                 }
@@ -294,7 +308,7 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
         unhandled: Vec::new(),
         lines,
     };
-    let Some((prefix, rest)) = ipv4_prefix(w) else {
+    let Some((prefix, rest)) = route_prefix(w) else {
         r.unhandled
             .push(format!("prefix {}", w.first().unwrap_or(&"")));
         return r;
@@ -306,7 +320,7 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
         match *word {
             "tag" => i += 1,
             "description" => break,
-            a if a.parse::<std::net::Ipv4Addr>().is_ok() && r.next_hop.is_none() => {
+            a if a.parse::<std::net::IpAddr>().is_ok() && r.next_hop.is_none() => {
                 r.next_hop = Some(a.to_string());
             }
             n if distance.is_none()
@@ -332,13 +346,16 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
     r
 }
 
-/// An IPv4 address with a dotted mask or a prefix length, as
-/// `address/length`.
-fn ipv4_prefix<'a, 'b>(w: &'a [&'b str]) -> Option<(String, &'a [&'b str])> {
+/// An IPv4 address with a dotted mask or a prefix length, or an IPv6
+/// address with a prefix length, as `address/length`.
+fn route_prefix<'a, 'b>(w: &'a [&'b str]) -> Option<(String, &'a [&'b str])> {
     let (first, rest) = w.split_first()?;
     if let Some((a, len)) = first.split_once('/') {
-        a.parse::<std::net::Ipv4Addr>().ok()?;
-        let len: u8 = len.parse().ok().filter(|l| *l <= 32)?;
+        let max = match a.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        let len: u8 = len.parse().ok().filter(|l| *l <= max)?;
         return Some((format!("{a}/{len}"), rest));
     }
     first.parse::<std::net::Ipv4Addr>().ok()?;
@@ -422,7 +439,7 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 true
             }
             ["ipv4", "address", rest @ ..] => {
-                match ipv4_prefix(rest) {
+                match route_prefix(rest).filter(|(p, _)| !p.contains(':')) {
                     Some((prefix, [])) => i.addresses.push(Address {
                         prefix,
                         secondary: false,
@@ -437,8 +454,13 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
-            ["ipv6", "address", a, ..] => {
+            ["ipv6", "address", a] => {
                 i.ipv6.push(((*a).to_string(), lines));
+                true
+            }
+            ["ipv6", "address", _, "link-local"] => true,
+            ["ipv6", "address", ..] => {
+                unreadable = true;
                 true
             }
             ["ipv4", "access-group", acl, dir @ ("ingress" | "egress")] => {
@@ -447,6 +469,15 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                     i.acl_in = a;
                 } else {
                     i.acl_out = a;
+                }
+                true
+            }
+            ["ipv6", "access-group", acl, dir @ ("ingress" | "egress")] => {
+                let a = Some(((*acl).to_string(), lines));
+                if *dir == "ingress" {
+                    i.acl6_in = a;
+                } else {
+                    i.acl6_out = a;
                 }
                 true
             }
@@ -685,7 +716,7 @@ fn group(
     g
 }
 
-fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
+fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
@@ -703,13 +734,12 @@ fn access_list(r: &mut R, s: &Stanza, name: &str) -> Acl {
                 } else {
                     AclAction::Deny
                 };
-                match crate::nxos::config::ace(
-                    seq,
-                    action,
-                    rest,
-                    lines_of(c),
-                    &super::profile::ACE_WORDS,
-                ) {
+                let read = if v6 {
+                    crate::nxos::config::ace6
+                } else {
+                    crate::nxos::config::ace
+                };
+                match read(seq, action, rest, lines_of(c), &super::profile::ACE_WORDS) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),
                 }

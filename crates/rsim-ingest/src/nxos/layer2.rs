@@ -488,6 +488,8 @@ impl L<'_> {
                 Some(true)
                     if i.acl_in.is_some()
                         || i.acl_out.is_some()
+                        || i.acl6_in.is_some()
+                        || i.acl6_out.is_some()
                         || i.nat.is_some()
                         || i.vrf.is_some() =>
                 {

@@ -241,6 +241,8 @@ pub const MERGE: MergeRules = MergeRules {
         ("interface */vrf ..", LineRule::Replace(1)),
         ("interface */ipv4 access-group * ingress", LineRule::Same),
         ("interface */ipv4 access-group * egress", LineRule::Same),
+        ("interface */ipv6 access-group * ingress", LineRule::Same),
+        ("interface */ipv6 access-group * egress", LineRule::Same),
         ("interface */cost ..", LineRule::Replace(1)),
         ("interface */network ..", LineRule::Replace(1)),
         ("interface */priority ..", LineRule::Replace(1)),
@@ -378,3 +380,11 @@ pub const GATE: &[Entry] = &[
     ("vrf */rd ..", Scope::None),
     ("interface * l2transport", Scope::None),
 ];
+
+/// The ICMPv6 types with an implicit rule of an IPv6 access list before its
+/// implicit deny, each with true for a permit and false for a rule that is
+/// not known. "Every IPv6 ACL has implicit permit icmp any any nd-na,
+/// permit icmp any any nd-ns, and deny ipv6 any any statements" (IP
+/// Addresses and Services Command Reference for Cisco 8000 Series Routers,
+/// chapter "Access List Commands").
+pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(135, true), (136, true)];

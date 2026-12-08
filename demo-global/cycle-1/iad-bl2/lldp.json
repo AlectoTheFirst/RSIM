@@ -1,0 +1,46 @@
+{
+  "TABLE_nbor_detail": {
+    "ROW_nbor_detail": [
+      {
+        "chassis_id": "025e.0011.0000",
+        "l_port_id": "Eth1/49",
+        "mgmt_addr": "10.255.2.10",
+        "port_desc": "iad-bl2",
+        "port_id": "Ethernet1/8",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-spine1",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0012.0000",
+        "l_port_id": "Eth1/50",
+        "mgmt_addr": "10.255.2.11",
+        "port_desc": "iad-bl2",
+        "port_id": "Ethernet1/8",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "iad-spine2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.0020.0000",
+        "l_port_id": "Eth1/1",
+        "mgmt_addr": "10.255.2.25",
+        "port_desc": "iad-bl2",
+        "port_id": "TenGigE0/0/0/1",
+        "sys_desc": "Cisco IOS XR Software, Version 7.11.2",
+        "sys_name": "iad-wan2",
+        "ttl": 120
+      },
+      {
+        "chassis_id": "025e.000a.0000",
+        "l_port_id": "Eth1/2",
+        "mgmt_addr": "10.255.1.19",
+        "port_desc": "iad-bl2",
+        "port_id": "Ethernet1/2",
+        "sys_desc": "Cisco Nexus Operating System (NX-OS) Software 10.3(4a)",
+        "sys_name": "ams-bl2",
+        "ttl": 120
+      }
+    ]
+  }
+}

@@ -1,0 +1,3 @@
+{"TABLE_vrf": {"ROW_vrf": {"vrf-name-out": "default", "TABLE_addrf": {"ROW_addrf": {"addrf": "ipv6", "TABLE_prefix": {"ROW_prefix": [
+   {"ipprefix": "2001:db8:0:1::/64", "ucast-nhops": "1", "attached": "true", "TABLE_path": {"ROW_path": {"ifname": "Ethernet1/1", "uptime": "P10DT1H", "pref": "0", "metric": "0", "clientname": "direct", "ubest": "true"}}},
+   {"ipprefix": "2001:db8:100::/48", "ucast-nhops": "1", "TABLE_path": {"ROW_path": {"ipnexthop": "2001:db8:0:1::2", "ifname": "Ethernet1/1", "uptime": "P1D", "pref": "20", "metric": "0", "clientname": "bgp-65001", "ubest": "true"}}}]}}}}}}

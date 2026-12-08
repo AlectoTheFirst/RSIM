@@ -1,0 +1,62 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_safi": {
+                "ROW_safi": [
+                  {
+                    "TABLE_prefix": {
+                      "ROW_prefix": [
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65222",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6416::2",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a02:16::1/128"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65222",
+                                "best": "true",
+                                "ipnexthop": "2001:db8:a02:6416::2",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "2001:db8:a02:116::1/128"
+                        }
+                      ]
+                    },
+                    "af-name": "IPv6 Unicast",
+                    "safi": "1"
+                  }
+                ]
+              },
+              "afi": "2"
+            }
+          ]
+        },
+        "vrf-name-out": "default"
+      }
+    ]
+  }
+}

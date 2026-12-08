@@ -275,7 +275,7 @@ pub fn of(e: &Estate, d: usize, redistributed: &Redistributed) -> Option<Ospf> {
     let in_area: BTreeSet<Ipv4Addr> = reach.iter().map(|x| rids[x]).collect();
     let mut externals = Vec::new();
     for x in &reach {
-        if e.devs[*x].role == Role::Inet {
+        if e.devs[*x].role == Role::Inet || e.devs[*x].ospf_default {
             externals.push(AsExternal {
                 adv: rids[x],
                 net: Ipv4Addr::UNSPECIFIED,

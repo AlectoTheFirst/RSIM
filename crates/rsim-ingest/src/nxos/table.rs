@@ -68,8 +68,11 @@ const ENTRIES: &[Entry] = &[
     e("interface */ip address ..", Handled, Subtree),
     e("interface */ipv6 address ..", Handled, Subtree),
     e("interface */ipv6 link-local ..", Handled, Subtree),
+    e("interface */ipv6 nd ..", Irrelevant, Subtree),
     e("interface */ip access-group * in", Handled, Subtree),
     e("interface */ip access-group * out", Handled, Subtree),
+    e("interface */ipv6 traffic-filter * in", Handled, Subtree),
+    e("interface */ipv6 traffic-filter * out", Handled, Subtree),
     e("interface */ip nat inside", Handled, Subtree),
     e("interface */ip nat outside", Handled, Subtree),
     e("interface */service-policy input *", Handled, Subtree),
@@ -252,14 +255,21 @@ const ENTRIES: &[Entry] = &[
     e("ip route ..", Handled, Subtree),
     e("vrf context *", Handled, Node),
     e("vrf context */ip route ..", Handled, Subtree),
+    e("vrf context */ipv6 route ..", Handled, Subtree),
     e("vrf context */description ..", Irrelevant, Subtree),
     e("vrf context */ip domain-name ..", Irrelevant, Subtree),
     e("vrf context */ip name-server ..", Irrelevant, Subtree),
     e("ip nat inside source ..", Handled, Subtree),
     e("ip nat pool ..", Handled, Subtree),
     e("ip nat translation ..", Irrelevant, Subtree),
-    e("ipv6 route ..", Irrelevant, Subtree),
-    e("ipv6 access-list ..", Irrelevant, Subtree),
+    e("ipv6 route ..", Handled, Subtree),
+    e("ipv6 access-list *", Handled, Node),
+    e("ipv6 access-list */*", Handled, Subtree),
+    e(
+        "ipv6 access-list */statistics per-entry",
+        Irrelevant,
+        Subtree,
+    ),
 ];
 
 /// The routing processes of NX-OS that can add IPv4 routes.
@@ -277,8 +287,7 @@ const PROCESSES: &[&str] = &[
 /// come from the route table; the other routing lines of a VRF without rows
 /// are unhandled. The route maps, the lists, the multicast
 /// routing and the routing lines of an interface are known-irrelevant only
-/// if each VRF with a dynamic protocol has rows. IPv6 is known-irrelevant,
-/// because each IPv6 packet is unknown at the route lookup.
+/// if each VRF with a dynamic protocol has rows.
 pub fn table(tables: &RouteTables) -> Table {
     let mut t = Table::new(ENTRIES).with_mask(super::mask);
     let default = tables.routing(DEFAULT_VRF);

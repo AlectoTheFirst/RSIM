@@ -4199,7 +4199,21 @@ fn assemble_pass(
         call: 0,
         reused: 0,
     };
-    let mut bgp_build = Some(calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new()));
+    let mut first = calls.build(&bgp_devices, &e.bgp, &crate::bgp_build::Rounds::new());
+    // The first round with an unknown route runs again with the routes of
+    // the calculation before that resolve a next hop, until these routes do
+    // not change.
+    let mut resolving = crate::bgp_build::Rounds::new();
+    for _ in 1..crate::bgp_build::FIRST_ROUND_CALCULATIONS {
+        let next = crate::bgp_build::resolving(&first.installed);
+        if next == resolving || first.installed.values().all(|i| i.unknown.is_empty()) {
+            break;
+        }
+        drop(first);
+        first = calls.build(&bgp_devices, &e.bgp, &next);
+        resolving = next;
+    }
+    let mut bgp_build = Some(first);
     // The rounds of the routing calculation: OSPF with the BGP routes that
     // the round before installs, the IGP views of the devices with BGP, and
     // BGP over them, until a round installs the BGP routes of the round
@@ -7049,6 +7063,7 @@ mod layer_tests {
                     routes,
                     unknown: BTreeSet::new(),
                     next_hops: BTreeMap::new(),
+                    metrics: BTreeMap::new(),
                 },
             )])
         };
@@ -7115,6 +7130,7 @@ mod layer_tests {
             routes: ps.iter().map(|p| (*p, false)).collect(),
             unknown: BTreeSet::new(),
             next_hops: BTreeMap::new(),
+            metrics: BTreeMap::new(),
         };
         let prev = Rounds::from([
             (r1.clone(), inst(&[moving])),
@@ -7257,6 +7273,7 @@ mod layer_tests {
                 routes: BTreeMap::from([(p_osc, false), (p_stable, false)]),
                 unknown: BTreeSet::new(),
                 next_hops: BTreeMap::new(),
+                metrics: BTreeMap::new(),
             },
         );
         let mut s1 = Rounds::new();
@@ -7266,6 +7283,7 @@ mod layer_tests {
                 routes: BTreeMap::from([(p_stable, false)]),
                 unknown: BTreeSet::new(),
                 next_hops: BTreeMap::new(),
+                metrics: BTreeMap::new(),
             },
         );
         let osc = oscillating_prefixes(&[s0.clone(), s1]);
@@ -7578,6 +7596,7 @@ mod layer_tests {
             routes: ps.iter().map(|p| (*p, false)).collect(),
             unknown: BTreeSet::new(),
             next_hops: BTreeMap::new(),
+            metrics: BTreeMap::new(),
         };
         let prev = Rounds::from([(dv("r1"), inst(&[moving]))]);
         let last = Rounds::from([(dv("r1"), inst(&[]))]);

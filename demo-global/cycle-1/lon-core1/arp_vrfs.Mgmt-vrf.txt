@@ -1,0 +1,3 @@
+Protocol  Address          Age (min)  Hardware Addr   Type   Interface
+Internet  10.255.3.1             3   025e.fe00.0002  ARPA   GigabitEthernet0/0
+Internet  10.255.3.10            -   025e.0021.000e  ARPA   GigabitEthernet0/0

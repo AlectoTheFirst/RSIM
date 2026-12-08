@@ -1,0 +1,5 @@
+Tue Nov 17 20:52:43.123 UTC
+IPv6 Address                             Age Link-layer Addr State Interface            Location
+2001:db8:0:1::2                           12 0000.5e00.5311  REACH TenGigE0/0/0/1       0/0/CPU0
+fe80::200:5eff:fe00:5311                  45 0000.5e00.5311  REACH TenGigE0/0/0/1       0/0/CPU0
+[Mcast adjacency]                          - 0000.0000.0000  REACH TenGigE0/0/0/1       0/0/CPU0

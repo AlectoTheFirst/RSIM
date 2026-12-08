@@ -1,0 +1,79 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_safi": {
+                "ROW_safi": [
+                  {
+                    "TABLE_prefix": {
+                      "ROW_prefix": [
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65103",
+                                "best": "false",
+                                "ipnexthop": "10.1.100.9",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.1.0.13/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65103",
+                                "best": "false",
+                                "ipnexthop": "10.1.100.9",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.1.1.13/32"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65103",
+                                "best": "false",
+                                "ipnexthop": "10.1.100.9",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "i",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.1.2.2/32"
+                        }
+                      ]
+                    },
+                    "af-name": "IPv4 Unicast",
+                    "safi": "1"
+                  }
+                ]
+              },
+              "afi": "1"
+            }
+          ]
+        },
+        "vrf-name-out": "default"
+      }
+    ]
+  }
+}

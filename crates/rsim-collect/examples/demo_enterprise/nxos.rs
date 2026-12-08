@@ -40,11 +40,11 @@ pub fn vlan_list(v: &[u16]) -> String {
     v.iter().map(u16::to_string).collect::<Vec<_>>().join(",")
 }
 
-fn config(e: &Estate, d: usize) -> String {
+fn config(e: &Estate, d: usize, v6: &super::v6::Map) -> String {
     let dev = &e.devs[d];
     let mut s = String::new();
     let n = &dev.name;
-    let leaf = dev.l3vni.is_some();
+    let leaf = !dev.l3vnis.is_empty();
     let _ = writeln!(
         s,
         "!Command: show running-config\n!Running configuration last done at: Mon Nov  2 07:30:00 2026\n!Time: Mon Nov  2 08:00:00 2026\n"
@@ -58,16 +58,20 @@ fn config(e: &Estate, d: usize) -> String {
     if leaf {
         s.push_str("nv overlay evpn\n");
     }
-    let mut features = vec!["ospf", "bgp", "lldp"];
+    let mut features = vec!["bgp", "lldp"];
+    if !dev.bgp_underlay {
+        features.push("ospf");
+    }
     if leaf {
         features.extend([
             "interface-vlan",
             "vn-segment-vlan-based",
-            "lacp",
-            "vpc",
             "nv overlay",
             "fabric forwarding",
         ]);
+        if dev.vpc_domain.is_some() {
+            features.extend(["lacp", "vpc"]);
+        }
     }
     features.sort();
     for f in features {
@@ -104,10 +108,15 @@ fn config(e: &Estate, d: usize) -> String {
         }
         s.push('\n');
     }
-    if let Some((vrf, vni, _)) = &dev.l3vni {
+    for (vrf, vni, _) in &dev.l3vnis {
+        let rt = if dev.bgp_underlay {
+            format!("{RT_AS}:{vni}")
+        } else {
+            "auto".to_string()
+        };
         let _ = writeln!(
             s,
-            "vrf context {vrf}\n  vni {vni}\n  rd auto\n  address-family ipv4 unicast\n    route-target both auto\n    route-target both auto evpn"
+            "vrf context {vrf}\n  vni {vni}\n  rd auto\n  address-family ipv4 unicast\n    route-target both {rt}\n    route-target both {rt} evpn"
         );
     }
     let _ = writeln!(s, "vrf context management");
@@ -168,7 +177,7 @@ fn config(e: &Estate, d: usize) -> String {
                 );
                 for v in dev.vlans.iter() {
                     match v.vni {
-                        Some(vni) if Some(vni) == dev.l3vni.as_ref().map(|x| x.1) => {
+                        Some(vni) if dev.is_l3vni(vni) => {
                             let _ = writeln!(s, "  member vni {vni} associate-vrf");
                         }
                         Some(vni) => {
@@ -205,6 +214,9 @@ fn config(e: &Estate, d: usize) -> String {
                 if let Some((a, l)) = i.addr {
                     let _ = writeln!(s, "  ip address {a}/{l}");
                 }
+                if let Some((a, l)) = v6.iface(i).filter(|_| dev.ipv6) {
+                    let _ = writeln!(s, "  ipv6 address {a}/{l}");
+                }
                 if i.ospf {
                     let _ = writeln!(s, "  ip ospf cost {}", i.ospf_cost);
                     s.push_str("  ip ospf network point-to-point\n");
@@ -221,6 +233,9 @@ fn config(e: &Estate, d: usize) -> String {
                 }
                 if let Some((a, l)) = i.secondary {
                     let _ = writeln!(s, "  ip address {a}/{l} secondary");
+                }
+                if let Some((a, l)) = v6.iface(i).filter(|_| dev.ipv6) {
+                    let _ = writeln!(s, "  ipv6 address {a}/{l}");
                 }
                 if i.ospf {
                     let _ = writeln!(
@@ -245,9 +260,37 @@ fn config(e: &Estate, d: usize) -> String {
         "boot nxos bootflash:/nxos64-cs.{}.M.bin",
         dev.version.replace(['(', ')'], ".").trim_end_matches('.')
     );
-    if let Some((vrf, _, _)) = &dev.l3vni {
+    for (vrf, _, _) in &dev.l3vnis {
         let _ = writeln!(s, "route-map {vrf}-DIRECT permit 10");
     }
+    if dev.bgp_underlay {
+        underlay_bgp(dev, &mut s, v6);
+    } else {
+        ospf_and_bgp(dev, &mut s);
+    }
+    if leaf {
+        s.push_str("evpn\n");
+        for v in &dev.vlans {
+            if let Some(vni) = v.vni
+                && !dev.is_l3vni(vni)
+            {
+                let rt = if dev.bgp_underlay {
+                    format!("{RT_AS}:{vni}")
+                } else {
+                    "auto".to_string()
+                };
+                let _ = writeln!(
+                    s,
+                    "  vni {vni} l2\n    rd auto\n    route-target import {rt}\n    route-target export {rt}"
+                );
+            }
+        }
+    }
+    s
+}
+
+/// The OSPF process of the underlay and the BGP process with iBGP EVPN.
+fn ospf_and_bgp(dev: &Dev, s: &mut String) {
     let rid = dev.bgp.as_ref().map(|b| b.router_id);
     if let Some(rid) = rid {
         let _ = writeln!(s, "router ospf UNDERLAY\n  router-id {rid}");
@@ -275,7 +318,7 @@ fn config(e: &Estate, d: usize) -> String {
                 s.push_str("      route-reflector-client\n");
             }
         }
-        if let Some((vrf, _, _)) = &dev.l3vni {
+        if let Some((vrf, _, _)) = dev.l3vnis.first() {
             let _ = writeln!(
                 s,
                 "  vrf {vrf}\n    address-family ipv4 unicast\n      advertise l2vpn evpn\n      redistribute direct route-map {vrf}-DIRECT"
@@ -289,20 +332,118 @@ fn config(e: &Estate, d: usize) -> String {
             }
         }
     }
-    if leaf {
-        s.push_str("evpn\n");
-        for v in &dev.vlans {
-            if let Some(vni) = v.vni
-                && Some(vni) != dev.l3vni.as_ref().map(|x| x.1)
-            {
-                let _ = writeln!(
-                    s,
-                    "  vni {vni} l2\n    rd auto\n    route-target import auto\n    route-target export auto"
-                );
+}
+
+/// The AS of the route targets of a fabric with an AS for each switch.
+const RT_AS: u32 = 65000;
+
+/// The prefix lists and the route maps of the export policies of a device,
+/// and the lines of a neighbour that uses them.
+fn policies(bgp: &Bgp, s: &mut String) {
+    let mut lists: BTreeMap<&str, &PrefixList> = BTreeMap::new();
+    for n in &bgp.neighbors {
+        if let Some(l) = &n.out {
+            lists.insert(l.name.as_str(), l);
+        }
+    }
+    for (name, l) in lists {
+        for (k, ((a, len), le)) in l.entries.iter().enumerate() {
+            let tail = if le > len {
+                format!(" le {le}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                s,
+                "ip prefix-list {name} seq {} permit {a}/{len}{tail}",
+                5 * (k + 1)
+            );
+        }
+        let _ = writeln!(
+            s,
+            "route-map {name} permit 10\n  match ip address prefix-list {name}"
+        );
+    }
+    if bgp.neighbors.iter().any(|n| n.next_hop_unchanged) {
+        s.push_str("route-map NH-UNCHANGED permit 10\n  set ip next-hop unchanged\n");
+    }
+}
+
+/// The BGP process of a switch of a fabric with an eBGP underlay and an
+/// eBGP EVPN overlay.
+fn underlay_bgp(dev: &Dev, s: &mut String, v6: &super::v6::Map) {
+    let Some(bgp) = &dev.bgp else {
+        return;
+    };
+    policies(bgp, s);
+    let _ = writeln!(
+        s,
+        "router bgp {}\n  router-id {}\n  bestpath as-path multipath-relax\n  bestpath compare-routerid\n  log-neighbor-changes\n  address-family ipv4 unicast",
+        bgp.asn, bgp.router_id
+    );
+    for (_, (a, l)) in bgp.networks.iter().filter(|x| x.0 == "default") {
+        let _ = writeln!(s, "    network {a}/{l}");
+    }
+    let _ = writeln!(s, "    maximum-paths {}", bgp.max_paths);
+    let networks = v6.networks(dev);
+    if !networks.is_empty() {
+        s.push_str("  address-family ipv6 unicast\n");
+        for (a, l) in networks {
+            let _ = writeln!(s, "    network {a}/{l}");
+        }
+        let _ = writeln!(s, "    maximum-paths {}", bgp.max_paths);
+    }
+    s.push_str("  address-family l2vpn evpn\n");
+    if dev.role == Role::Spine {
+        s.push_str("    retain route-target all\n");
+    }
+    for nb in bgp.neighbors.iter().filter(|x| x.vrf == "default") {
+        let _ = writeln!(
+            s,
+            "  neighbor {}\n    remote-as {}\n    description {}",
+            nb.addr, nb.remote_as, nb.desc
+        );
+        if let Some(src) = &nb.update_source {
+            let _ = writeln!(s, "    update-source {src}");
+        }
+        if nb.multihop {
+            s.push_str("    ebgp-multihop 5\n");
+        }
+        if nb.evpn {
+            s.push_str(
+                "    address-family l2vpn evpn\n      send-community\n      send-community extended\n",
+            );
+            if nb.next_hop_unchanged {
+                s.push_str("      route-map NH-UNCHANGED out\n");
+            }
+        } else {
+            s.push_str("    address-family ipv4 unicast\n");
+        }
+    }
+    for (nb, a) in v6.neighbors(dev) {
+        let _ = writeln!(
+            s,
+            "  neighbor {a}\n    remote-as {}\n    description {}\n    address-family ipv6 unicast",
+            nb.remote_as, nb.desc
+        );
+    }
+    for (vrf, _, _) in &dev.l3vnis {
+        let _ = writeln!(
+            s,
+            "  vrf {vrf}\n    router-id {}\n    address-family ipv4 unicast\n      advertise l2vpn evpn\n      redistribute direct route-map {vrf}-DIRECT",
+            bgp.router_id
+        );
+        for nb in bgp.neighbors.iter().filter(|x| &x.vrf == vrf) {
+            let _ = writeln!(
+                s,
+                "    neighbor {}\n      remote-as {}\n      description {}\n      address-family ipv4 unicast\n        soft-reconfiguration inbound",
+                nb.addr, nb.remote_as, nb.desc
+            );
+            if let Some(l) = &nb.out {
+                let _ = writeln!(s, "        route-map {} out", l.name);
             }
         }
     }
-    s
 }
 
 fn version(dev: &Dev) -> String {
@@ -476,9 +617,7 @@ fn vlans(dev: &Dev) -> String {
 
 fn vrfs(dev: &Dev) -> String {
     let mut names = vec!["default".to_string(), "management".to_string()];
-    if let Some((v, _, _)) = &dev.l3vni {
-        names.push(v.clone());
-    }
+    names.extend(dev.l3vnis.iter().map(|x| x.0.clone()));
     let rows: Vec<Value> = names
         .iter()
         .enumerate()
@@ -612,7 +751,7 @@ fn vrf_interfaces(dev: &Dev) -> String {
     let ids = |v: &str| match v {
         "default" => 1,
         "management" => 2,
-        _ => 3,
+        _ => 3 + dev.l3vnis.iter().position(|x| x.0 == v).unwrap_or(0),
     };
     let rows: Vec<Value> = dev
         .ifaces
@@ -733,14 +872,14 @@ fn stp(dev: &Dev) -> String {
 fn leaves_of(e: &Estate, vtep: Ipv4Addr) -> impl Iterator<Item = &Dev> {
     e.devs
         .iter()
-        .filter(move |d| d.l3vni.is_some() && d.vtep == Some(vtep))
+        .filter(move |d| !d.l3vnis.is_empty() && d.vtep == Some(vtep))
 }
 
 /// The MAC of the SVI of the layer 3 VNI of the first leaf with the tunnel
 /// end `vtep`.
 fn router_mac(e: &Estate, vtep: Ipv4Addr) -> Option<Mac> {
     let d = leaves_of(e, vtep).next()?;
-    let vlan = d.l3vni.as_ref()?.2;
+    let vlan = d.l3vnis.first()?.2;
     d.ifaces
         .iter()
         .find(|i| i.mode == Mode::Svi(vlan))
@@ -762,12 +901,11 @@ fn nve_peers(e: &Estate, dev: &Dev) -> String {
 /// The ingress replication peers of each layer 2 VNI: the peer tunnel ends
 /// with a leaf that has the VLAN.
 fn nve_ir(e: &Estate, dev: &Dev) -> String {
-    let l3 = dev.l3vni.as_ref().map(|x| x.1);
     let rows: Vec<Value> = dev
         .vlans
         .iter()
         .filter_map(|v| {
-            let vni = v.vni.filter(|n| Some(*n) != l3)?;
+            let vni = v.vni.filter(|n| !dev.is_l3vni(*n))?;
             let peers: Vec<Value> = dev
                 .nve_peers
                 .iter()
@@ -826,14 +964,13 @@ fn spanning_tree(dev: &Dev) -> String {
 }
 
 fn nve_vnis(dev: &Dev) -> String {
-    let l3 = dev.l3vni.as_ref();
     let rows: Vec<Value> = dev
         .vlans
         .iter()
         .filter_map(|v| {
             let vni = v.vni?;
-            Some(if Some(vni) == l3.map(|x| x.1) {
-                json!({"if-name": "nve1", "vni": vni.to_string(), "mcast": "n/a", "vni-state": "Up", "mode": "CP", "type": format!("L3 [{}]", l3.expect("the L3 VNI").0), "flags": ""})
+            Some(if let Some(l3) = dev.l3vnis.iter().find(|x| x.1 == vni) {
+                json!({"if-name": "nve1", "vni": vni.to_string(), "mcast": "n/a", "vni-state": "Up", "mode": "CP", "type": format!("L3 [{}]", l3.0), "flags": ""})
             } else {
                 json!({"if-name": "nve1", "vni": vni.to_string(), "mcast": "UnicastBGP", "vni-state": "Up", "mode": "CP", "type": format!("L2 [{}]", v.id), "flags": ""})
             })
@@ -870,22 +1007,31 @@ fn evpn(e: &Estate, d: usize, with_ip: bool) -> String {
     pretty(&json!({format!("TABLE_{t}"): {format!("ROW_{t}"): rows}}))
 }
 
-fn bgp_sessions(dev: &Dev) -> Option<String> {
+fn bgp_sessions(dev: &Dev, v6: &super::v6::Map) -> Option<String> {
     let bgp = dev.bgp.as_ref()?;
-    let mut by_vrf: BTreeMap<&str, Vec<&Neighbor>> = BTreeMap::new();
+    let mut by_vrf: BTreeMap<&str, Vec<(String, &Neighbor)>> = BTreeMap::new();
     for n in &bgp.neighbors {
-        by_vrf.entry(n.vrf.as_str()).or_default().push(n);
+        by_vrf
+            .entry(n.vrf.as_str())
+            .or_default()
+            .push((n.addr.to_string(), n));
     }
-    let total = bgp.neighbors.len();
-    let up = bgp.neighbors.iter().filter(|n| n.up).count();
+    for (n, a) in v6.neighbors(dev) {
+        by_vrf
+            .entry(n.vrf.as_str())
+            .or_default()
+            .push((a.to_string(), n));
+    }
+    let total: usize = by_vrf.values().map(Vec::len).sum();
+    let up = by_vrf.values().flatten().filter(|n| n.1.up).count();
     let vrfs: Vec<Value> = by_vrf
         .iter()
         .map(|(vrf, ns)| {
             let rows: Vec<Value> = ns
                 .iter()
-                .map(|n| {
+                .map(|(id, n)| {
                     json!({
-                        "neighbor-id": n.addr.to_string(),
+                        "neighbor-id": id,
                         "connectionsdropped": "0",
                         "remoteas": n.remote_as.to_string(),
                         "lastflap": "P41DT3H",
@@ -903,7 +1049,7 @@ fn bgp_sessions(dev: &Dev) -> Option<String> {
                 "vrf-name-out": vrf,
                 "local-as": bgp.asn.to_string(),
                 "vrfpeers": ns.len().to_string(),
-                "vrfestablishedpeers": ns.iter().filter(|n| n.up).count().to_string(),
+                "vrfestablishedpeers": ns.iter().filter(|n| n.1.up).count().to_string(),
                 "router-id": bgp.router_id.to_string(),
                 "TABLE_neighbor": {"ROW_neighbor": rows},
             })
@@ -920,10 +1066,11 @@ fn bgp_sessions(dev: &Dev) -> Option<String> {
 /// The reply of each section of a switch, by section name.
 pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String> {
     let dev = &e.devs[d];
-    let leaf = dev.l3vni.is_some();
+    let leaf = !dev.l3vnis.is_empty();
     let feature = |on: bool, f: &dyn Fn() -> String| if on { f() } else { NO_FEATURE.to_string() };
+    let v6 = super::v6::Map::new(e);
     let mut out = BTreeMap::new();
-    out.insert("config", config(e, d));
+    out.insert("config", config(e, d, &v6));
     out.insert("version", version(dev));
     out.insert("interfaces", interfaces(dev));
     out.insert("lldp", lldp(e, d));
@@ -934,6 +1081,10 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));
     out.insert("arp", arp(dev, t, d));
+    if dev.ipv6 {
+        out.insert("rib_ipv6", super::v6::rib(&v6, dev, &t.ribs[d]));
+        out.insert("ipv6_neighbors", super::v6::neighbors(&v6, t, d));
+    }
     out.insert("vrf_interfaces", vrf_interfaces(dev));
     out.insert("acl", acl(dev));
     out.insert("trunks", trunks(dev));
@@ -951,10 +1102,10 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("pim_neighbors", NO_FEATURE.to_string());
     out.insert(
         "bgp_sessions",
-        bgp_sessions(dev).unwrap_or_else(|| NO_FEATURE.to_string()),
+        bgp_sessions(dev, &v6).unwrap_or_else(|| NO_FEATURE.to_string()),
     );
     if dev.bgp.is_some() {
-        out.insert("bgp_neighbors", super::bgp::nxos_neighbors(dev));
+        out.insert("bgp_neighbors", super::bgp::nxos_neighbors(dev, &v6));
     }
     super::ospf::nxos(e, d, &t.redistributed, &mut out);
     out

@@ -1,0 +1,130 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_safi": {
+                "ROW_safi": [
+                  {
+                    "TABLE_prefix": {
+                      "ROW_prefix": [
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "",
+                                "best": "true",
+                                "ipnexthop": "0.0.0.0",
+                                "localpref": "100",
+                                "metric": "0",
+                                "origin": "?",
+                                "pathnr": "0",
+                                "weight": "32768"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.1.101.6/31"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65100 65122",
+                                "best": "true",
+                                "ipnexthop": "10.1.1.22",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "?",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.1.101.16/31"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65100 65131 65231 65200 65221",
+                                "best": "true",
+                                "ipnexthop": "10.2.1.21",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "?",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.2.101.6/31"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65100 65131 65231 65200 65222",
+                                "best": "true",
+                                "ipnexthop": "10.2.1.22",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "?",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.2.101.16/31"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65100 65103",
+                                "best": "true",
+                                "ipnexthop": "10.1.2.2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "?",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.64.10.0/24"
+                        },
+                        {
+                          "TABLE_path": {
+                            "ROW_path": [
+                              {
+                                "aspath": "65100 65131 65231 65200 65203",
+                                "best": "true",
+                                "ipnexthop": "10.2.2.2",
+                                "localpref": "100",
+                                "metric": "",
+                                "origin": "?",
+                                "pathnr": "0",
+                                "weight": "0"
+                              }
+                            ]
+                          },
+                          "ipprefix": "10.64.138.0/24"
+                        }
+                      ]
+                    },
+                    "af-name": "IPv4 Unicast",
+                    "safi": "1"
+                  }
+                ]
+              },
+              "afi": "1"
+            }
+          ]
+        },
+        "vrf-name-out": "SHARED-SVC"
+      }
+    ]
+  }
+}

@@ -4,12 +4,14 @@
 pub mod bgp;
 pub mod bgpsim;
 pub mod build;
+pub mod global;
 pub mod iosxe;
 pub mod iosxr;
 pub mod model;
 pub mod nxos;
 pub mod ospf;
 pub mod route;
+pub mod v6;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -45,6 +47,16 @@ fn file_name(s: &SectionSpec) -> String {
     format!("{}.{ext}", s.name)
 }
 
+/// The IPv6 sections with a command of their own. A device of an estate
+/// with no IPv6 address has no reply of them, and its `commands.txt` has
+/// no line of them.
+const IPV6_SECTIONS: [&str; 4] = [
+    "rib_ipv6",
+    "rib_ipv6_global",
+    "ipv6_neighbors",
+    rsim_collect::bgp::SESSIONS_IPV6,
+];
+
 /// The BGP setting of the collector for a device: all BGP tables for a
 /// device with BGP, else the sessions.
 pub fn capture(dev: &model::Dev) -> CaptureBgp {
@@ -79,9 +91,15 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
     let mut files = BTreeMap::new();
     let mut commands = String::new();
     for s in specs.iter().filter(|s| !derived(s)) {
-        let text = replies
-            .remove(s.name)
-            .unwrap_or_else(|| panic!("{}: no reply of {}", dev.name, s.name));
+        let Some(text) = replies.remove(s.name) else {
+            assert!(
+                IPV6_SECTIONS.contains(&s.name),
+                "{}: no reply of {}",
+                dev.name,
+                s.name
+            );
+            continue;
+        };
         let f = file_name(s);
         commands.push_str(&format!("{f}\t{}\n", s.command));
         files.insert(f, text.into_bytes());
@@ -101,17 +119,17 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
                 let dir = rsim_collect::bgp::DIRECTIONS[i];
                 let (command, text, ext) = match dev.os {
                     Os::Nxos => (
-                        rsim_collect::nxos::bgp_route_command(&n.vrf, n.addr, i),
+                        rsim_collect::nxos::bgp_route_command(&n.vrf, n.addr.into(), i),
                         bgp::nxos(&n.vrf, paths),
                         "json",
                     ),
                     Os::Iosxe => (
-                        rsim_collect::iosxe::bgp_route_command(&n.vrf, n.addr, i),
+                        rsim_collect::iosxe::bgp_route_command(&n.vrf, n.addr.into(), i),
                         bgp::iosxe(dev, paths),
                         "txt",
                     ),
                     Os::Iosxr => (
-                        rsim_collect::iosxr::bgp_route_command(&n.vrf, n.addr, i),
+                        rsim_collect::iosxr::bgp_route_command(&n.vrf, n.addr.into(), i),
                         bgp::iosxr(dev, i, paths, iosxr::TIME),
                         "txt",
                     ),
@@ -127,6 +145,22 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
             }
         }
     }
+    let map = v6::Map::new(e);
+    for (n, a) in map.neighbors(dev) {
+        let tables = bgp::tables(e, t, d, n);
+        for (i, paths) in tables.all().into_iter().enumerate() {
+            let f = format!(
+                "{}.{}.{}.{}.json",
+                rsim_collect::bgp::ROUTES,
+                n.vrf,
+                a.to_string().replace(':', "-"),
+                rsim_collect::bgp::DIRECTIONS[i]
+            );
+            let command = rsim_collect::nxos::bgp_route_command(&n.vrf, a.into(), i);
+            commands.push_str(&format!("{f}\t{command}\n"));
+            files.insert(f, v6::bgp_table(&map, paths).into_bytes());
+        }
+    }
     assert!(
         replies.is_empty(),
         "{}: replies with no command: {:?}",
@@ -137,9 +171,8 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
     files
 }
 
-/// The files of each device in a cycle, and the list of the devices.
-fn cycle(n: usize) -> (Files, String) {
-    let e = build::estate(n);
+/// The files of each device of an estate, and the list of the devices.
+fn cycle(e: Estate) -> (Files, String) {
     let t = route::tables(&e);
     let mut files = Files::new();
     let mut devices = String::new();
@@ -163,6 +196,16 @@ fn cycle(n: usize) -> (Files, String) {
 /// and in each later cycle the files that differ from the cycle before it.
 /// The files of an earlier run in the folder are replaced.
 pub fn generate(out: &Path) -> io::Result<()> {
+    generate_with(out, build::estate)
+}
+
+/// Writes the folder of the global estate, in the layout of `generate`.
+pub fn generate_global(out: &Path) -> io::Result<()> {
+    generate_with(out, global::estate)
+}
+
+/// Writes the folder of the estate that `estate` gives for each cycle.
+fn generate_with(out: &Path, estate: fn(usize) -> Estate) -> io::Result<()> {
     std::fs::create_dir_all(out)?;
     for entry in std::fs::read_dir(out)? {
         let entry = entry?;
@@ -173,7 +216,7 @@ pub fn generate(out: &Path) -> io::Result<()> {
     }
     let mut before: Option<Files> = None;
     for n in 1..=CYCLES {
-        let (files, devices) = cycle(n);
+        let (files, devices) = cycle(estate(n));
         if n == 1 {
             std::fs::write(out.join(DEVICES), devices)?;
         }

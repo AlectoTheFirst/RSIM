@@ -635,3 +635,16 @@ mod tests {
         );
     }
 }
+
+/// The ICMPv6 types with an implicit rule of an IPv6 access list before its
+/// implicit deny, each with true for a permit and false for a rule that is
+/// not known. The Nexus 7000 guide lists implicit permits of `nd-na`,
+/// `nd-ns`, `router-advertisement` and `router-solicitation` (Cisco Nexus
+/// 7000 Series NX-OS Security Configuration Guide, "Configuring IP ACLs").
+/// The Nexus 9000 guide lists only `deny ipv6 any any`, and states that
+/// "Neighbor Solicitation (NS) and Neighbor Advertisement (NA) messages do
+/// not match under the implicit rule" (Cisco Nexus 9000 Series NX-OS
+/// Security Configuration Guide, Release 10.3(x), "Configuring IP ACLs").
+/// The lowering does not read the platform, so the rule of the 4 types is
+/// not known.
+pub const ACL6_IMPLICIT: &[(u8, bool)] = &[(133, false), (134, false), (135, false), (136, false)];

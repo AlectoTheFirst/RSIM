@@ -1,0 +1,4 @@
+Neighbor ID     Pri   State           Dead Time   Address         Interface
+10.10.255.2       1   FULL/DR         00:00:35    10.10.250.2     Vlan900
+10.250.255.11     1   FULL/  -        00:00:35    10.250.0.9      TenGigabitEthernet1/1/1
+10.250.255.21     1   FULL/  -        00:00:35    10.250.0.11     TenGigabitEthernet1/1/2

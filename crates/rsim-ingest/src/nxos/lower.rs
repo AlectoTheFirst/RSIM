@@ -202,6 +202,16 @@ pub(crate) fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
     Some((a.parse().ok()?, l.parse().ok()?))
 }
 
+/// The IPv6 addresses of an interface other than the link-local addresses:
+/// the address, the prefix length and the lines.
+fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + '_ {
+    i.ipv6.iter().filter_map(|(a, lines)| {
+        let (ip, len) = iface_addr(a)?;
+        let link_local = matches!(ip, IpAddr::V6(x) if x.is_unicast_link_local());
+        (!link_local).then_some((ip, len, *lines))
+    })
+}
+
 /// The port of a routed interface: the parent port of a sub-interface, and
 /// the interface itself for another interface.
 fn routed_port(i: &Interface) -> &str {
@@ -662,8 +672,9 @@ pub fn lower_state(
     };
     let vxlan_gate = |i: &Interface| -> Option<RulePredicate> {
         let (underlay, to_end) = to_tunnel_end.as_ref()?;
-        (vrf_of(i) == underlay.as_str() && (i.acl_in.is_some() || i.nat.is_some()))
-            .then(|| to_end.clone())
+        (vrf_of(i) == underlay.as_str()
+            && (i.acl_in.is_some() || i.acl6_in.is_some() || i.nat.is_some()))
+        .then(|| to_end.clone())
     };
 
     // The interfaces with an input ACL and with an output ACL, for the NAT
@@ -690,6 +701,7 @@ pub fn lower_state(
     for i in &active {
         let gate = vxlan_gate(i);
         let filtered = i.acl_in.is_some()
+            || i.acl6_in.is_some()
             || !i.unhandled.is_empty()
             || !i.gates.is_empty()
             || !l.gates.is_empty()
@@ -850,7 +862,9 @@ pub fn lower_state(
         let fib = l.fib(v, &active, col, &names, &vips, "snat", &vx, true);
         tables.insert(VrfId::new(v), fib);
     }
-    l.note("IPv6 not lowered".into());
+    if !st.ipv6_routes {
+        l.note("IPv6 not lowered".into());
+    }
     let dev = l.dev;
     let bd = move |v: u16| super::layer2::bd_of(dev, v);
     let local = l
@@ -1004,8 +1018,12 @@ pub fn lower_state(
         .filter(|i| l.iface_gated(&i.name))
         .map(|i| i.name.clone())
         .collect();
-    let filtered_out =
-        |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty() || gated.contains(&i.name);
+    let filtered_out = |i: &Interface| {
+        i.acl_out.is_some()
+            || i.acl6_out.is_some()
+            || !i.unhandled.is_empty()
+            || gated.contains(&i.name)
+    };
     // The next hops of the outer header of a VXLAN packet. An egress with an
     // output ACL, a NAT role or a line not lowered gives Unknown
     // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
@@ -1293,6 +1311,7 @@ fn vxlan_mcast_out(
             let gated = active.iter().any(|i| {
                 i.name == o.as_str()
                     && (i.acl_out.is_some()
+                        || i.acl6_out.is_some()
                         || !i.unhandled.is_empty()
                         || i.nat.is_some()
                         || l.iface_gated(&i.name))
@@ -1487,6 +1506,83 @@ fn protocol_number(p: &str) -> Result<Option<u8>, String> {
         }
     };
     Ok(Some(n))
+}
+
+/// The protocol words of ICMPv6 in an entry of an IPv6 access list.
+pub(crate) const ICMPV6_WORDS: &[&str] = &["icmp", "icmpv6", "58"];
+
+/// The protocol number of a protocol of an entry of an IPv6 access list,
+/// or `None` for all IPv6 protocols.
+fn protocol_number6(p: &str) -> Result<Option<u8>, String> {
+    let n = match p {
+        "ipv6" => return Ok(None),
+        "icmp" | "icmpv6" => 58,
+        "tcp" => 6,
+        "udp" => 17,
+        "gre" => 47,
+        "esp" => 50,
+        "ahp" => 51,
+        "eigrp" => 88,
+        "ospf" => 89,
+        "pim" => 103,
+        "pcp" => 108,
+        "sctp" => 132,
+        other => {
+            return other
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("protocol {other}"));
+        }
+    };
+    Ok(Some(n))
+}
+
+/// The ICMPv6 type and the code of an ICMPv6 name of an entry of an IPv6
+/// access list, or of a type number. The numbers are those of RFC 4443,
+/// RFC 4861, RFC 2710, RFC 3810, RFC 2894, RFC 4620 and RFC 6275.
+pub fn icmp6_type(name: &str) -> Option<(u8, Option<u8>)> {
+    if let Ok(n) = name.parse::<u8>() {
+        return Some((n, None));
+    }
+    let t = match name {
+        "unreachable" | "destination-unreachable" => (1, None),
+        "no-route" => (1, Some(0)),
+        "no-admin" => (1, Some(1)),
+        "beyond-scope" => (1, Some(2)),
+        "address-unreachable" => (1, Some(3)),
+        "port-unreachable" => (1, Some(4)),
+        "packet-too-big" => (2, None),
+        "time-exceeded" => (3, None),
+        "hop-limit" => (3, Some(0)),
+        "reassembly-timeout" => (3, Some(1)),
+        "parameter-problem" => (4, None),
+        "header" => (4, Some(0)),
+        "next-header" => (4, Some(1)),
+        "parameter-option" => (4, Some(2)),
+        "echo-request" => (128, None),
+        "echo-reply" => (129, None),
+        "mld-query" => (130, None),
+        "mld-report" => (131, None),
+        "mld-reduction" => (132, None),
+        "router-solicitation" => (133, None),
+        "router-advertisement" => (134, None),
+        "nd-ns" => (135, None),
+        "nd-na" => (136, None),
+        "redirect" => (137, None),
+        "router-renumbering" => (138, None),
+        "renum-command" => (138, Some(0)),
+        "renum-result" => (138, Some(1)),
+        "renum-seq-number" => (138, Some(255)),
+        "ni-query" => (139, None),
+        "ni-response" => (140, None),
+        "mldv2" => (143, None),
+        "dhaad-request" => (144, None),
+        "dhaad-reply" => (145, None),
+        "mpd-solicitation" => (146, None),
+        "mpd-advertisement" => (147, None),
+        _ => return None,
+    };
+    Some(t)
 }
 
 /// The number of a port name of an NX-OS ACL entry.
@@ -1714,16 +1810,24 @@ impl L<'_> {
     /// The predicate of an ACL entry. A part that cannot be lowered gives
     /// match bounds: the entry matches nothing for certain, and at most the
     /// packets of its other parts.
-    fn ace_predicate(&mut self, e: &super::config::Ace, name: &str) -> RulePredicate {
+    fn ace_predicate(&mut self, e: &super::config::Ace, name: &str, v6: bool) -> RulePredicate {
         let mut problems: Vec<String> = e.unhandled.clone();
-        let mut upper = ipv4();
-        match protocol_number(&e.protocol) {
+        let mut upper = if v6 { ipv6() } else { ipv4() };
+        let number = if v6 {
+            protocol_number6(&e.protocol)
+        } else {
+            protocol_number(&e.protocol)
+        };
+        match number {
             Ok(Some(n)) => upper.protocol = ValueCond::one(n),
             Ok(None) => {}
             Err(x) => problems.push(x),
         }
         for (side, target) in [(&e.source, 0), (&e.destination, 1)] {
             match self.addr(side, 0) {
+                Ok(Some(v)) if v.iter().any(|p| p.is_ipv4() == v6) => {
+                    problems.push("address of another family".into());
+                }
                 Ok(Some(v)) if target == 0 => upper.src_ip = AddrCond::In(v),
                 Ok(Some(v)) => upper.dst_ip = AddrCond::In(v),
                 Ok(None) => {}
@@ -1739,7 +1843,8 @@ impl L<'_> {
             }
         }
         if let Some((t, code)) = &e.icmp {
-            match icmp_type(t) {
+            let ty = if v6 { icmp6_type(t) } else { icmp_type(t) };
+            match ty {
                 Some((ty, c)) => {
                     upper.icmp_type = ValueCond::one(ty);
                     let c = code.as_deref().and_then(|x| x.parse::<u8>().ok()).or(c);
@@ -1765,7 +1870,7 @@ impl L<'_> {
         }
     }
 
-    /// The rules of an IP ACL, without its implicit rules. An ACL that the
+    /// The rules of an IPv4 ACL, without its implicit rules. An ACL that the
     /// config does not have or that has no entry, or a line that the handler
     /// cannot read, gives an unhandled rule. With no `deny` action, each deny
     /// entry is an unhandled rule.
@@ -1776,25 +1881,56 @@ impl L<'_> {
         permit: A,
         deny: Option<A>,
     ) -> Vec<FRule<A>> {
-        let Some(acl) = self.cfg.acls.get(name).cloned() else {
-            let msg = format!("ACL {name} does not exist");
+        self.acl_rules_of(name, bind, permit, deny, false)
+    }
+
+    /// The rules of [`L::acl_rules`] for an IPv4 ACL, or with `v6` for an
+    /// IPv6 ACL. An unhandled rule of an IPv6 ACL is a rule for the IPv6
+    /// packets, and each rule name of it starts with `ipv6 `.
+    fn acl_rules_of<A: Clone>(
+        &mut self,
+        name: &str,
+        bind: Lines,
+        permit: A,
+        deny: Option<A>,
+        v6: bool,
+    ) -> Vec<FRule<A>> {
+        let family = |msg: String, span| {
+            if v6 {
+                FRule::unhandled_within(msg, RulePredicate::exact(ipv6()), span)
+            } else {
+                FRule::unhandled(msg, span)
+            }
+        };
+        let lists = if v6 { &self.cfg.acls6 } else { &self.cfg.acls };
+        let label = if v6 {
+            format!("IPv6 ACL {name}")
+        } else {
+            format!("ACL {name}")
+        };
+        let Some(acl) = lists.get(name).cloned() else {
+            let msg = format!("{label} does not exist");
             self.note(msg.clone());
-            return vec![FRule::unhandled(msg, self.span(bind))];
+            return vec![family(msg, self.span(bind))];
         };
         let mut out = Vec::new();
         if acl.entries.is_empty() && acl.unreadable.is_empty() {
-            let msg = format!("ACL {name} has no entry");
+            let msg = format!("{label} has no entry");
             self.note(msg.clone());
-            return vec![FRule::unhandled(msg, self.span(acl.lines))];
+            return vec![family(msg, self.span(acl.lines))];
         }
         if !acl.unreadable.is_empty() {
-            let msg = format!("ACL {name}: lines not read: {}", acl.unreadable.join(", "));
+            let msg = format!("{label}: lines not read: {}", acl.unreadable.join(", "));
             self.note(msg.clone());
-            out.push(FRule::unhandled(msg, self.span(acl.lines)));
+            out.push(family(msg, self.span(acl.lines)));
         }
         for e in &acl.entries {
-            let rname = format!("{name}/{}", e.seq);
-            let p = self.ace_predicate(e, &rname);
+            let rname = if v6 {
+                format!("ipv6 {name}/{}", e.seq)
+            } else {
+                format!("{name}/{}", e.seq)
+            };
+            let p = self.ace_predicate(e, &rname, v6);
             let span = self.span(e.lines);
             if !e.other.is_empty() {
                 let msg = format!("{rname}: {} not lowered", e.other.join(" "));
@@ -1808,7 +1944,7 @@ impl L<'_> {
                 (AclAction::Deny, None) => {
                     let msg = format!("{rname}: a deny of a NAT ACL before another NAT rule");
                     self.note(msg.clone());
-                    out.push(FRule::unhandled(msg, span));
+                    out.push(family(msg, span));
                     continue;
                 }
             };
@@ -1833,7 +1969,9 @@ impl L<'_> {
     /// each other gate for each packet. The unhandled options of the
     /// interface come next, so the function gives `Unknown` for each packet.
     /// With no bound ACL, the function permits the other packets. An IPv4
-    /// ACL does not filter IPv6 packets.
+    /// ACL does not filter IPv6 packets, and an IPv6 ACL does not filter
+    /// IPv4 packets. After the entries of an IPv6 ACL, each ICMPv6 type of
+    /// `Config::acl6_implicit` is permitted or gives `Unknown`.
     pub(crate) fn interface_acl(
         &mut self,
         i: &Interface,
@@ -1878,28 +2016,68 @@ impl L<'_> {
             }
             rules.push(FRule::unhandled(msg, self.span(i.lines)));
         }
-        let default = match bound {
-            Some((name, lines)) => {
-                rules.extend(self.acl_rules(
-                    name,
-                    *lines,
-                    RuleAction::Permit,
-                    Some(RuleAction::Deny),
-                ));
-                let mut v6 = FRule::new(
-                    format!("{name}/IPv6 not filtered"),
-                    RulePredicate::exact(ipv6()),
-                    RuleAction::Permit,
-                );
-                if let Some(s) = self.profile.source.first() {
-                    v6 = v6.with_span(s.clone());
-                }
-                rules.push(v6);
-                self.profile.acl_default
+        let bound6 = if dir == "in" { &i.acl6_in } else { &i.acl6_out }.clone();
+        let bound6 = bound6.as_ref();
+        if let Some((name, lines)) = bound {
+            rules.extend(self.acl_rules(name, *lines, RuleAction::Permit, Some(RuleAction::Deny)));
+        }
+        if let Some((name, lines)) = bound6 {
+            rules.extend(self.acl_rules_of(
+                name,
+                *lines,
+                RuleAction::Permit,
+                Some(RuleAction::Deny),
+                true,
+            ));
+            for (ty, permit) in self.cfg.acl6_implicit {
+                let m = RulePredicate::exact(MatchFields {
+                    protocol: ValueCond::one(58),
+                    icmp_type: ValueCond::one(*ty),
+                    ..ipv6()
+                });
+                let span = self.span(*lines);
+                rules.push(if *permit {
+                    FRule::new(
+                        format!("ipv6 {name}/implicit permit of ICMPv6 type {ty}"),
+                        m,
+                        RuleAction::Permit,
+                    )
+                    .with_span(span)
+                } else {
+                    FRule::unhandled_within(
+                        format!("ipv6 {name}: implicit rule of ICMPv6 type {ty} not known"),
+                        m,
+                        span,
+                    )
+                });
             }
-            None => RuleAction::Permit,
+        }
+        let other = match (bound, bound6) {
+            (Some((name, _)), None) => Some((format!("{name}/IPv6 not filtered"), ipv6())),
+            (None, Some((name, _))) => Some((format!("ipv6 {name}/IPv4 not filtered"), ipv4())),
+            _ => None,
         };
-        let spans = vec![bound.map_or_else(|| self.span(i.lines), |(_, l)| self.span(*l))];
+        if let Some((name, m)) = other {
+            let mut rule = FRule::new(name, RulePredicate::exact(m), RuleAction::Permit);
+            if let Some(s) = self.profile.source.first() {
+                rule = rule.with_span(s.clone());
+            }
+            rules.push(rule);
+        }
+        let default = if bound.is_some() || bound6.is_some() {
+            self.profile.acl_default
+        } else {
+            RuleAction::Permit
+        };
+        let mut spans: Vec<_> = [bound, bound6]
+            .into_iter()
+            .flatten()
+            .map(|(_, l)| self.span(*l))
+            .collect();
+        if spans.is_empty() {
+            spans.push(self.span(i.lines));
+        }
+        let bound = bound.or(bound6);
         let fname = format!("acl-{dir}/{}", i.name);
         let meta = self.meta(&fname, spans);
         let acl = bound.map_or_else(
@@ -2168,7 +2346,10 @@ impl L<'_> {
     /// dynamic routing protocol in the VRF, only the connected routes give
     /// an answer: the static routes and each other destination are unknown.
     /// The addresses of the interfaces of the VRF are local routes.
-    /// Each IPv6 packet is unknown. Each next hop goes to the function
+    /// Each IPv6 packet is unknown, unless the VRF has collected route rows
+    /// and the snapshot holds the IPv6 route tables. The IPv6 addresses of
+    /// the interfaces are then local routes too. Each next hop goes to the
+    /// function
     /// `next`, and each VXLAN path to the encapsulation of `vx`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fib(
@@ -2197,7 +2378,7 @@ impl L<'_> {
             ));
             t = unread_fib(&unread);
         } else if !collected {
-            let mut cands = self.config_candidates(vrf, active, names, next);
+            let mut cands = self.config_candidates(vrf, active, names, next, false);
             if added {
                 let ospf = OspfRoutes::of(col.ospf.as_ref(), vrf, PLATFORM);
                 let interface_of = |gw: IpAddr| {
@@ -2422,8 +2603,19 @@ impl L<'_> {
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
         }
+        let v6 = collected && vx.st.ipv6_routes;
+        if v6 {
+            for i in active.iter().filter(|i| vrf_of(i) == vrf) {
+                for (ip, _, lines) in ipv6_addresses(i) {
+                    t.insert(
+                        Prefix::host(ip),
+                        Route::new(RouteKind::Local, Vec::new(), vec![self.span(lines)]),
+                    );
+                }
+            }
+        }
         // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
-        if unread.is_empty() {
+        if unread.is_empty() && !v6 {
             let v6: Prefix = "::/0".parse().expect("a valid prefix");
             t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
         }
@@ -2436,13 +2628,15 @@ impl L<'_> {
         t
     }
 
-    /// The connected routes and the static routes of the config of a VRF.
+    /// The connected routes and the static routes of the config of a VRF,
+    /// with the connected routes of the IPv6 addresses when `v6` is true.
     fn config_candidates(
         &mut self,
         vrf: &str,
         active: &[Interface],
         names: &Names,
         next: &str,
+        v6: bool,
     ) -> Vec<Candidate> {
         let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {
             interface: InterfaceId::new(iface),
@@ -2466,9 +2660,20 @@ impl L<'_> {
                     ));
                 }
             }
+            for (ip, len, lines) in ipv6_addresses(i).filter(|a| v6 && a.1 < 128) {
+                out.push(Candidate::new(
+                    Prefix::new(ip, len),
+                    PLATFORM.distance(rsim_routing::Origin::Connected),
+                    Route::new(
+                        RouteKind::Connected,
+                        vec![hop(self, &i.name, None)],
+                        vec![self.span(lines)],
+                    ),
+                ));
+            }
         }
         for r in self.cfg.static_routes.clone() {
-            if r.vrf != vrf {
+            if r.vrf != vrf || (!v6 && r.prefix.contains(':')) {
                 continue;
             }
             let span = vec![self.span(r.lines)];
@@ -2543,8 +2748,10 @@ impl L<'_> {
 
     /// The RIB guard of a VRF: the computed route table of the connected,
     /// static, local, OSPFv2 and BGP routes against the collected route
-    /// table `t`, whose routes it marks. The notes of the static routes are
-    /// not kept, as the device forwards on `t`. A VRF with
+    /// table `t`, whose routes it marks. With the IPv6 route tables in the
+    /// snapshot, the IPv6 addresses give connected and local routes, and the
+    /// IPv6 static routes and the OSPFv3 routes are candidates. The notes of
+    /// the static routes are not kept, as the device forwards on `t`. A VRF with
     /// no BGP routes from the calculation keeps its collected BGP routes not
     /// computed. An EVPN IP prefix route that the VRF imports goes through
     /// the NVE interface to each tunnel end of its paths, and is unknown when
@@ -2564,7 +2771,8 @@ impl L<'_> {
     ) {
         let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
-        let mut cands = self.config_candidates(vrf, active, names, next);
+        let v6 = vx.st.ipv6_routes;
+        let mut cands = self.config_candidates(vrf, active, names, next, v6);
         self.out.notes.truncate(notes);
         for i in active.iter().filter(|i| vrf_of(i) == vrf) {
             for a in &i.addresses {
@@ -2575,6 +2783,13 @@ impl L<'_> {
                         Route::new(RouteKind::Local, Vec::new(), vec![self.span(a.lines)]),
                     ));
                 }
+            }
+            for (ip, _, lines) in ipv6_addresses(i).filter(|_| v6) {
+                cands.push(Candidate::new(
+                    Prefix::host(ip),
+                    PLATFORM.distance(rsim_routing::Origin::Connected),
+                    Route::new(RouteKind::Local, Vec::new(), vec![self.span(lines)]),
+                ));
             }
         }
         let ospf = OspfRoutes::of(col.ospf.as_ref(), vrf, PLATFORM);
@@ -2597,14 +2812,20 @@ impl L<'_> {
         };
         let mut igp = cands.clone();
         igp.extend(ospf.candidates(PLATFORM, true, &hop, &interface_of));
-        cands.extend(ospf.candidates(PLATFORM, false, &hop, &interface_of));
+        cands.extend(ospf.candidates(PLATFORM, v6, &hop, &interface_of));
         if let Some(b) = &bgp {
             cands.extend(b.candidates.iter().cloned());
             cands.extend(overlay_candidates(b, vrf, vx.tunnel, &hop));
         }
-        // A VRF with no static route of the config takes its collected static
-        // routes as inputs.
-        let no_statics = !self.cfg.static_routes.iter().any(|r| r.vrf == vrf);
+        // A VRF with no static route of the config in a family takes its
+        // collected static routes of that family as inputs.
+        let no_statics = |ipv4: bool| {
+            !self
+                .cfg
+                .static_routes
+                .iter()
+                .any(|r| r.vrf == vrf && r.prefix.contains(':') != ipv4)
+        };
         let mut routes = BTreeMap::new();
         for r in col.routes.iter().filter(|r| r.selected && *r.vrf == *vrf) {
             let Some(p) = r.prefix.value() else {
@@ -2617,7 +2838,7 @@ impl L<'_> {
                         class: ospf.class(p),
                         distance: None,
                     }
-                } else if no_statics
+                } else if no_statics(p.is_ipv4())
                     && super::profile::protocol_word(r.protocol.as_str()) == "static"
                 {
                     rsim_guard::CollectedRoute {

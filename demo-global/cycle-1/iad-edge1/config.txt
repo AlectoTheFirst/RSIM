@@ -1,0 +1,130 @@
+Building configuration...
+
+Current configuration : 2898 bytes
+!
+! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
+!
+version 17.9
+service timestamps debug datetime msec
+service timestamps log datetime msec
+service password-encryption
+no platform punt-keepalive disable-kernel-core
+!
+hostname iad-edge1
+!
+vrf definition Mgmt-intf
+ !
+ address-family ipv4
+ exit-address-family
+ !
+ address-family ipv6
+ exit-address-family
+!
+no logging console
+enable secret 9 $9$DEMOSALT$FAKEHASHFAKEHASH
+!
+no aaa new-model
+!
+ip routing
+!
+no ip domain lookup
+ip domain name demo.example
+login on-success log
+!
+redundancy
+ mode none
+!
+interface Loopback0
+ ip address 10.2.0.51 255.255.255.255
+!
+interface TenGigabitEthernet0/1/0
+ description iad-fw1
+ ip address 10.2.102.1 255.255.255.254
+ ip nat inside
+ negotiation auto
+!
+interface TenGigabitEthernet0/1/1
+ description iad-fw2
+ ip address 10.2.102.3 255.255.255.254
+ ip nat inside
+ negotiation auto
+!
+interface GigabitEthernet0/0/0
+ description isp-a-pe2
+ ip address 203.0.113.2 255.255.255.254
+ ip nat outside
+ negotiation auto
+!
+interface GigabitEthernet0
+ vrf forwarding Mgmt-intf
+ ip address 10.255.2.22 255.255.255.0
+ negotiation auto
+!
+router bgp 64500
+ bgp router-id 10.2.0.51
+ bgp log-neighbor-changes
+ neighbor 10.2.102.0 remote-as 65290
+ neighbor 10.2.102.0 description iad-fw1
+ neighbor 10.2.102.2 remote-as 65290
+ neighbor 10.2.102.2 description iad-fw2
+ neighbor 203.0.113.3 remote-as 64496
+ neighbor 203.0.113.3 description isp-a-pe2
+ !
+ address-family ipv4
+  network 0.0.0.0 mask 0.0.0.0
+  network 192.0.2.128 mask 255.255.255.128
+  neighbor 10.2.102.0 activate
+  neighbor 10.2.102.0 soft-reconfiguration inbound
+  neighbor 10.2.102.0 route-map DEFAULT-ONLY out
+  neighbor 10.2.102.2 activate
+  neighbor 10.2.102.2 soft-reconfiguration inbound
+  neighbor 10.2.102.2 route-map DEFAULT-ONLY out
+  neighbor 203.0.113.3 activate
+  neighbor 203.0.113.3 soft-reconfiguration inbound
+  neighbor 203.0.113.3 route-map ISP-IN in
+  neighbor 203.0.113.3 route-map PUBLIC out
+ exit-address-family
+!
+ip forward-protocol nd
+no ip http server
+no ip http secure-server
+ip nat inside source list NAT-SRC interface GigabitEthernet0/0/0 overload
+ip nat inside source static 10.80.138.10 192.0.2.138
+ip route 192.0.2.128 255.255.255.128 Null0
+ip route 0.0.0.0 0.0.0.0 203.0.113.3
+ip route vrf Mgmt-intf 0.0.0.0 0.0.0.0 10.255.2.1
+ip ssh version 2
+!
+ip access-list extended NAT-SRC
+ 10 permit ip 10.0.0.0 0.255.255.255 any
+!
+ip prefix-list DEFAULT-ONLY seq 5 permit 0.0.0.0/0
+ip prefix-list PUBLIC seq 5 permit 192.0.2.128/25
+!
+route-map DEFAULT-ONLY permit 10
+ match ip address prefix-list DEFAULT-ONLY
+!
+route-map ISP-IN deny 10
+!
+route-map PUBLIC permit 10
+ match ip address prefix-list PUBLIC
+!
+snmp-server community FAKECOMMUNITY RO
+!
+control-plane
+ service-policy input system-cpp-policy
+!
+banner login ^C
+Demo estate. Authorized access only.
+^C
+!
+line con 0
+ stopbits 1
+line vty 0 4
+ password 7 FAKEVTYPASSWORD
+ login
+ transport input ssh
+!
+ntp server vrf Mgmt-intf 10.255.2.5
+!
+end

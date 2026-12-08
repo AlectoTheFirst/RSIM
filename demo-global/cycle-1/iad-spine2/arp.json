@@ -1,0 +1,76 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Ethernet1/1",
+              "ip-addr-out": "10.2.100.3",
+              "mac": "025e.0013.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/2",
+              "ip-addr-out": "10.2.100.7",
+              "mac": "025e.0014.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/3",
+              "ip-addr-out": "10.2.100.11",
+              "mac": "025e.0015.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/4",
+              "ip-addr-out": "10.2.100.15",
+              "mac": "025e.0016.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/5",
+              "ip-addr-out": "10.2.100.19",
+              "mac": "025e.0017.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/6",
+              "ip-addr-out": "10.2.100.23",
+              "mac": "025e.0018.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/7",
+              "ip-addr-out": "10.2.100.27",
+              "mac": "025e.0019.0004",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/8",
+              "ip-addr-out": "10.2.100.31",
+              "mac": "025e.001a.0004",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 8,
+        "vrf-name-out": "default"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "mgmt0",
+              "ip-addr-out": "10.255.2.1",
+              "mac": "025e.fe00.0001",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 1,
+        "vrf-name-out": "management"
+      }
+    ]
+  }
+}

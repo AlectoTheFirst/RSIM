@@ -119,9 +119,15 @@ fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     for acl in acls.values_mut() {
         place_unreadable(acl);
     }
+    let mut acls6 = cfg.acls6.clone();
+    for acl in acls6.values_mut() {
+        place_unreadable(acl);
+    }
     let (vlans, unknown_vlans) = super::layer2::vlans(cfg, st);
     nxos::Config {
         acls,
+        acls6,
+        acl6_implicit: super::profile::ACL6_IMPLICIT,
         nat_rules: cfg.nat_rules.clone(),
         nat_pools: cfg.nat_pools.clone(),
         interfaces: super::layer2::interfaces(cfg, st),
@@ -204,6 +210,7 @@ pub fn igp_tables(
     }
     let other_vrf = |v: &str| format!("next hop in VRF {v} not lowered");
     let resolver = crate::iosxr::lower::resolver(rib, &vrfs);
+    let ipv6 = ipv6_vrfs(cfg, st);
     let addressed: BTreeSet<String> = cfg
         .interfaces
         .iter()
@@ -221,6 +228,7 @@ pub fn igp_tables(
             resolver: &resolver,
             computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
             config_statics: &cfg.static_routes,
+            ipv6: &ipv6,
             names: &names,
             addressed: &addressed,
             ospf: ext.ospf.as_ref(),
@@ -393,6 +401,14 @@ pub fn lower_state(
         .flatten()
         .flatten()
         .chain(vrf_arp.iter().copied())
+        .chain(
+            st.l3
+                .nd
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|a| matches!(a.ip, IpAddr::V6(x) if !x.is_unicast_link_local())),
+        )
     {
         if let Some(v) = nxos::layer2::svi_vlan(&a.interface)
             && svi_links.contains_key(&a.interface)
@@ -471,6 +487,15 @@ pub fn lower_state(
     let other_vrf = |v: &str| format!("next hop in VRF {v} not lowered");
     let resolver = crate::iosxr::lower::resolver(rib, &vrfs);
     sum.routes = resolver.clone();
+    let ipv6 = ipv6_vrfs(cfg, &st);
+    if !cfg.ipv6_routing && !st.l3.ipv6_vrfs.is_empty() {
+        l.note("no ipv6 unicast-routing line in the config, IPv6 routes not used".into());
+    }
+    if let Some(Err(e)) = &st.l3.nd {
+        l.note(format!(
+            "IPv6 neighbour section not read: {e}, IPv6 next hops not known"
+        ));
+    }
     let mut tables = BTreeMap::new();
     let mut forwards = false;
     let mut vrf_forwards = false;
@@ -492,6 +517,7 @@ pub fn lower_state(
             resolver: &resolver,
             computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
             config_statics: &cfg.static_routes,
+            ipv6: &ipv6,
             names: &names,
             addressed: &addressed,
             ospf: ext.ospf.as_ref(),
@@ -515,7 +541,9 @@ pub fn lower_state(
         }
         tables.insert(VrfId::new(v), t);
     }
-    l.note("IPv6 not lowered".into());
+    if ipv6.is_empty() {
+        l.note("IPv6 not lowered".into());
+    }
     let meta = l.meta("route", vec![l.first_line()]);
     l.add(RouteLookup {
         meta,
@@ -651,6 +679,17 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
     out
 }
 
+/// The VRFs whose IPv6 routes the lowering uses: the VRFs of the IPv6 route
+/// tables of the sections, with the line `ipv6 unicast-routing` in the
+/// config.
+fn ipv6_vrfs(cfg: &Config, st: &State) -> BTreeSet<String> {
+    if cfg.ipv6_routing {
+        st.l3.ipv6_vrfs.clone()
+    } else {
+        BTreeSet::new()
+    }
+}
+
 /// Whether the section `arp_vrfs` gives the ARP table of a VRF other than
 /// the default VRF, or why it does not.
 fn vrf_arp_state(st: &State, vrf: &str) -> Result<(), String> {
@@ -736,7 +775,11 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
                 i.name
             ));
         }
-        if i.addresses.is_empty() {
+        let ipv6 = !ipv6_vrfs(cfg, st).is_empty()
+            && i.ipv6
+                .iter()
+                .any(|a| crate::iosxr::lower::global_ipv6(&a.0).is_some());
+        if i.addresses.is_empty() && !(ipv6 && i.dynamic_address.is_none()) {
             continue;
         }
         let mut lowered = port(i, admin, cfg, st);
@@ -924,6 +967,8 @@ fn port(i: &Interface, admin: Option<bool>, cfg: &Config, st: &State) -> nxos::c
         addresses: i.addresses.clone(),
         acl_in: i.acl_in.clone(),
         acl_out: i.acl_out.clone(),
+        acl6_in: i.acl6_in.clone(),
+        acl6_out: i.acl6_out.clone(),
         nat: i.nat,
         qos_in: i
             .qos_in
@@ -1012,6 +1057,9 @@ fn cross_check_routes(l: &mut L, cfg: &Config, st: &State) {
         let Ok(prefix) = r.prefix.parse::<rsim_core::Prefix>() else {
             continue;
         };
+        if !prefix.is_ipv4() && !(cfg.ipv6_routing && st.l3.ipv6_vrfs.contains(&r.vrf)) {
+            continue;
+        }
         let gateway = r.next_hop.as_deref().and_then(|g| g.parse::<IpAddr>().ok());
         let installed = rib.paths.iter().any(|p| {
             p.vrf == r.vrf

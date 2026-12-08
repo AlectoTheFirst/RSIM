@@ -102,8 +102,9 @@ const MANAGEMENT: &[Entry] = &[
 /// The handled lines and the options of the handled stanzas with no effect
 /// on the forwarding. The speed, the duplex and the negotiation of a port
 /// are known-irrelevant, because the collected interface state gives the
-/// link state. IPv6 is known-irrelevant, because each IPv6 packet is
-/// unknown at the route lookup; the IPv6 addresses of an interface are read.
+/// link state. The lines `ipv6 nd`, `ipv6 redirects` and `ipv6
+/// unreachables` of an interface are known-irrelevant, and the IPv6
+/// addresses of an interface are read.
 const FORWARDING: &[Entry] = &[
     e("interface *", Handled, Node),
     e("interface */shutdown", Handled, Subtree),
@@ -115,6 +116,8 @@ const FORWARDING: &[Entry] = &[
     e("interface */ipv6 address ..", Handled, Subtree),
     e("interface */ip access-group * in", Handled, Subtree),
     e("interface */ip access-group * out", Handled, Subtree),
+    e("interface */ipv6 traffic-filter * in", Handled, Subtree),
+    e("interface */ipv6 traffic-filter * out", Handled, Subtree),
     e("interface */ip nat inside", Handled, Subtree),
     e("interface */ip nat outside", Handled, Subtree),
     e("interface */service-policy input *", Handled, Subtree),
@@ -217,6 +220,8 @@ const FORWARDING: &[Entry] = &[
     e("ip access-list standard *", Handled, Node),
     e("ip access-list standard */*", Handled, Subtree),
     e("access-list ..", Handled, Subtree),
+    e("ipv6 access-list *", Handled, Node),
+    e("ipv6 access-list */*", Handled, Subtree),
     e("ip route ..", Handled, Subtree),
     e("ip routing", Handled, Subtree),
     e("no ip routing", Handled, Subtree),
@@ -226,9 +231,9 @@ const FORWARDING: &[Entry] = &[
     e("vtp mode *", Handled, Subtree),
     e("vlan *", Handled, Node),
     e("vlan */name ..", Handled, Subtree),
-    e("ipv6 unicast-routing", Unhandled, Subtree),
+    e("ipv6 unicast-routing", Handled, Subtree),
     e("ipv6 multicast-routing ..", Unhandled, Subtree),
-    e("ipv6 route ..", Unhandled, Subtree),
+    e("ipv6 route ..", Handled, Subtree),
     e("ipv6 nat ..", Unhandled, Subtree),
 ];
 

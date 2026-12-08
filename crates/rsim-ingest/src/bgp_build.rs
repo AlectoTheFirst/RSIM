@@ -23,6 +23,10 @@
 //! IP prefix routes of a VRF have the tunnel end of the device as their
 //! next hop.
 //!
+//! A next hop resolves through a BGP route that the route table of the round
+//! before installs, when the cost of the next hops of that route in the IGP
+//! view is its MED. The first round has no such route.
+//!
 //! A gap covers each process in the component of its VRF over the sessions,
 //! the far ends of the neighbours and the leaks between the VRFs of a
 //! device, for the families of the gap. A
@@ -71,8 +75,9 @@ pub const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
 
 /// The IGP view of a VRF: the install stage of the candidates other than BGP
 /// with an unknown candidate of each BGP prefix of the VRF at the lowest BGP
-/// distance of the platform, the metric of each computed OSPF route, and
-/// the reason why the OSPF of a family is not computed in full.
+/// distance of the platform, the metric of each computed OSPF route, the
+/// reason why the OSPF of a family is not computed in full, and the next
+/// hops of the BGP routes of the round before.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct IgpTable {
     /// The candidates other than BGP.
@@ -101,6 +106,9 @@ pub struct IgpTable {
     pub ospf_types: BTreeMap<Prefix, crate::ospf::routes::RouteType>,
     /// The external route tag of each computed OSPF route.
     pub ospf_tags: BTreeMap<Prefix, Option<u32>>,
+    /// The next hops and the MED of each BGP route of the round before
+    /// that resolves a next hop, after [`IgpTable::install`].
+    pub bgp_hops: BTreeMap<Prefix, (BTreeSet<IpAddr>, u32)>,
 }
 
 /// The lowest BGP distance of a platform: its eBGP or its iBGP distance.
@@ -130,10 +138,22 @@ impl IgpTable {
 
     /// Installs the candidates with an unknown BGP candidate of each prefix
     /// of `bgp` into `routes`, and the candidates alone into `plain`.
-    pub fn install(&mut self, bgp: &BTreeSet<Prefix>) {
+    /// `held` is the installed BGP state of the VRF in the round before.
+    /// `bgp_hops` gets each of its routes with [`Installed::metrics`] whose
+    /// prefix has no route in `plain`.
+    pub fn install(&mut self, bgp: &BTreeSet<Prefix>, held: Option<&Installed>) {
         self.plain = rsim_routing::install(self.cands.clone(), self.through_default)
             .entries()
             .into_iter()
+            .collect();
+        self.bgp_hops = held
+            .into_iter()
+            .flat_map(|h| {
+                h.metrics
+                    .iter()
+                    .filter(|(q, _)| !h.unknown.contains(q) && !self.plain.contains_key(q))
+                    .filter_map(|(q, m)| Some((*q, (h.next_hops.get(q)?.clone(), *m))))
+            })
             .collect();
         let mut all = self.cands.clone();
         all.extend(bgp.iter().map(|q| {
@@ -164,10 +184,17 @@ impl IgpTable {
     /// lookup is unknown. A prefix of `gap_prefixes` that holds `addr` and
     /// is longer than the route of the lookup, or of the same length as a
     /// route other than an OSPF route, makes the lookup unknown.
-    /// A static route gives the cost 0 and an OSPF route its metric. Each
-    /// other route, an unknown route and no route give an unknown
-    /// resolution.
+    /// A static route gives the cost 0 and an OSPF route its metric. A BGP
+    /// route of `bgp_hops` gives the cost of its next hops in this table
+    /// when each next hop has that cost and the MED of the route is that
+    /// cost. Each other route, an unknown route and no route give an
+    /// unknown resolution.
     pub fn resolve(&self, addr: IpAddr) -> Resolution {
+        self.resolve_from(addr, &mut Vec::new())
+    }
+
+    /// [`IgpTable::resolve`] below the BGP routes `through`.
+    fn resolve_from(&self, addr: IpAddr, through: &mut Vec<Prefix>) -> Resolution {
         let found = self.lookup(addr);
         if let Some((_, r)) = found
             && matches!(r.kind, RouteKind::Connected | RouteKind::Local)
@@ -195,6 +222,11 @@ impl IgpTable {
         let Some((p, r)) = found else {
             return Resolution::Unknown("no computed route".to_string());
         };
+        if r.kind == BGP
+            && let Some((hops, med)) = self.bgp_hops.get(&p)
+        {
+            return self.through_bgp(p, hops, *med, through);
+        }
         if unknown_route(r) {
             let why = r.unknown_reason().unwrap_or("a route with no next hop");
             return Resolution::Unknown(format!("route {p} unknown: {why}"));
@@ -208,6 +240,43 @@ impl IgpTable {
             },
             RouteKind::Null => Resolution::Unknown(format!("route {p} is a discard route")),
             k => Resolution::Unknown(format!("cost of the {} route {p} not known", k.name())),
+        }
+    }
+
+    /// The resolution of a next hop through the BGP route `p` with the next
+    /// hops `hops` and the MED `med`.
+    fn through_bgp(
+        &self,
+        p: Prefix,
+        hops: &BTreeSet<IpAddr>,
+        med: u32,
+        through: &mut Vec<Prefix>,
+    ) -> Resolution {
+        if through.contains(&p) {
+            return Resolution::Unknown(format!("bgp route {p} resolves through itself"));
+        }
+        through.push(p);
+        let mut cost = None;
+        for h in hops {
+            match self.resolve_from(*h, through) {
+                Resolution::Resolved { cost: c } if cost.is_none_or(|x| x == c) => cost = Some(c),
+                Resolution::Resolved { .. } => {
+                    return Resolution::Unknown(format!(
+                        "the next hops of the bgp route {p} have different costs"
+                    ));
+                }
+                Resolution::Unresolved => {
+                    return Resolution::Unknown(format!(
+                        "next hop {h} of the bgp route {p} not resolved"
+                    ));
+                }
+                unknown @ Resolution::Unknown(_) => return unknown,
+            }
+        }
+        through.pop();
+        match cost {
+            Some(c) if c == med => Resolution::Resolved { cost: c },
+            _ => Resolution::Unknown(format!("cost of the bgp route {p} not known")),
         }
     }
 
@@ -351,11 +420,50 @@ pub struct Installed {
     /// The next hops of the best path and the multipath paths of each
     /// route of `routes`.
     pub next_hops: BTreeMap<Prefix, BTreeSet<std::net::IpAddr>>,
+    /// The MED, 0 for none, of each route of `next_hops` whose paths have
+    /// one MED and resolve their next hops in the VRF.
+    pub metrics: BTreeMap<Prefix, u32>,
 }
 
 /// The installed BGP routes of each device and VRF: the state of a round of
 /// the routing calculation.
 pub type Rounds = BTreeMap<(String, String), Installed>;
+
+/// The bound on the calculations of the first round.
+pub const FIRST_ROUND_CALCULATIONS: usize = 8;
+
+/// The routes of `state` that resolve a next hop: the next hops and the MED
+/// of each route of [`Installed::metrics`] that is not unknown, with no
+/// installed prefix.
+pub fn resolving(state: &Rounds) -> Rounds {
+    state
+        .iter()
+        .filter_map(|(key, held)| {
+            let metrics: BTreeMap<Prefix, u32> = held
+                .metrics
+                .iter()
+                .filter(|(p, _)| !held.unknown.contains(p) && held.next_hops.contains_key(p))
+                .map(|(p, m)| (*p, *m))
+                .collect();
+            let next_hops = held
+                .next_hops
+                .iter()
+                .filter(|(p, _)| metrics.contains_key(p))
+                .map(|(p, hops)| (*p, hops.clone()))
+                .collect();
+            (!metrics.is_empty()).then(|| {
+                (
+                    key.clone(),
+                    Installed {
+                        next_hops,
+                        metrics,
+                        ..Installed::default()
+                    },
+                )
+            })
+        })
+        .collect()
+}
 
 /// The BGP calculation of the twin with its input.
 #[derive(Clone, Debug)]
@@ -892,6 +1000,14 @@ fn installed(
                 let hops: BTreeSet<std::net::IpAddr> =
                     sel.multipath().filter_map(|p| p.next_hop).collect();
                 if !hops.is_empty() {
+                    let meds: BTreeSet<u32> = sel.multipath().map(|p| p.med.unwrap_or(0)).collect();
+                    if let (Some(med), 1, true) = (
+                        meds.first(),
+                        meds.len(),
+                        sel.multipath().all(|p| p.leaked.is_none()),
+                    ) {
+                        entry.metrics.insert(prefix, *med);
+                    }
                     entry.next_hops.insert(prefix, hops);
                 }
             }
@@ -1566,7 +1682,7 @@ pub fn build(
         }
         set.insert(Prefix::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         set.insert(Prefix::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0));
-        t.install(&set);
+        t.install(&set, before.get(&(d.clone(), v.clone())));
     }
     // The ends whose session the filters of the scenario take down.
     let mut filtered: Vec<SessionEnd> = Vec::new();
@@ -2368,7 +2484,7 @@ mod tests {
         let mut set: BTreeSet<Prefix> = bgp.iter().map(|p| pfx(p)).collect();
         set.insert(pfx("0.0.0.0/0"));
         set.insert(pfx("::/0"));
-        t.install(&set);
+        t.install(&set, None);
         t
     }
 
@@ -2599,7 +2715,7 @@ mod tests {
     ) -> IgpTable {
         let r = crate::guard::igp(cands, routes, collected, Platform::Iosxr, false);
         let mut t = IgpTable::new(r.cands, r.through_default, bgp_distance(Platform::Iosxr));
-        t.install(&BTreeSet::new());
+        t.install(&BTreeSet::new(), None);
         t
     }
 
@@ -2666,5 +2782,88 @@ mod tests {
         let id = Some("198.51.100.1".parse::<Ipv4Addr>().unwrap());
         assert_eq!(seed_router_id(SessionKind::Ibgp, id), None);
         assert_eq!(seed_router_id(SessionKind::Ebgp, id), id);
+    }
+
+    /// The view of `cands` with the BGP routes `held` of the round before:
+    /// each a prefix, its next hops and its MED, `None` for a route with no
+    /// entry in [`Installed::metrics`].
+    fn view_over(cands: Vec<Candidate>, held: &[(&str, &[&str], Option<u32>)]) -> IgpTable {
+        let mut before = Installed::default();
+        for (p, hops, med) in held {
+            before.routes.insert(pfx(p), false);
+            before
+                .next_hops
+                .insert(pfx(p), hops.iter().map(|h| ip(h)).collect());
+            if let Some(m) = med {
+                before.metrics.insert(pfx(p), *m);
+            }
+        }
+        let mut t = IgpTable::new(cands, false, bgp_distance(Platform::Nxos));
+        t.ospf = BTreeMap::from([(pfx("192.0.2.64/26"), Ok(7))]);
+        let set: BTreeSet<Prefix> = held.iter().map(|(p, _, _)| pfx(p)).collect();
+        t.install(&set, Some(&before));
+        t
+    }
+
+    #[test]
+    fn a_next_hop_resolves_through_a_bgp_route_of_the_round_before() {
+        let links = || {
+            vec![
+                connected("192.0.2.0/31", "eth1"),
+                connected("192.0.2.2/31", "eth2"),
+                connected("2001:db8:0:1::/64", "eth1"),
+            ]
+        };
+        // An IPv4 and an IPv6 tunnel end behind 2 connected next hops.
+        let t = view_over(
+            links(),
+            &[
+                ("198.51.100.1/32", &["192.0.2.1", "192.0.2.3"], Some(0)),
+                ("2001:db8:ff::1/128", &["2001:db8:0:1::2"], Some(0)),
+                ("198.51.100.2/32", &["198.51.100.1"], Some(0)),
+            ],
+        );
+        let done = Resolution::Resolved { cost: 0 };
+        assert_eq!(t.resolve(ip("198.51.100.1")), done);
+        assert_eq!(t.resolve(ip("2001:db8:ff::1")), done);
+        // A BGP route through a BGP route.
+        assert_eq!(t.resolve(ip("198.51.100.2")), done);
+        // The first round has no BGP route of the round before.
+        let first = view_over(links(), &[]);
+        assert!(unknown(first.resolve(ip("198.51.100.1"))));
+    }
+
+    #[test]
+    fn a_next_hop_through_a_bgp_route_with_no_known_cost_is_unknown() {
+        let links = || {
+            vec![
+                connected("192.0.2.0/31", "eth1"),
+                ospf("192.0.2.64/26", "192.0.2.1"),
+            ]
+        };
+        for held in [
+            // The MED is not the cost of the next hop.
+            [("198.51.100.1/32", &["192.0.2.1"][..], Some(5))],
+            // The paths of the route have no single MED.
+            [("198.51.100.1/32", &["192.0.2.1"][..], None)],
+            // The next hops have the costs 0 and 7.
+            [("198.51.100.1/32", &["192.0.2.1", "192.0.2.65"][..], Some(0))],
+            // The next hop has no route.
+            [("198.51.100.1/32", &["203.0.113.1"][..], Some(0))],
+            // The route resolves through itself.
+            [("198.51.100.0/24", &["198.51.100.9"][..], Some(0))],
+        ] {
+            let t = view_over(links(), &held);
+            let r = t.resolve(ip("198.51.100.1"));
+            assert!(unknown(r.clone()), "{held:?}: {r:?}");
+        }
+        // A prefix with a route of another protocol keeps that route.
+        let mut cands = links();
+        cands.push(connected("198.51.100.0/24", "eth3"));
+        let t = view_over(cands, &[("198.51.100.0/24", &["203.0.113.1"], Some(0))]);
+        assert_eq!(
+            t.resolve(ip("198.51.100.1")),
+            Resolution::Resolved { cost: 0 }
+        );
     }
 }

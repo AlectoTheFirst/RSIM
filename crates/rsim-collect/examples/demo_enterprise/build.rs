@@ -66,18 +66,25 @@ const BORDER: [Pair; 2] = [
 /// The number of access switches of each site.
 const ACCESS: [usize; 2] = [8, 4];
 
-struct Builder {
-    e: Estate,
+pub(super) struct Builder {
+    pub(super) e: Estate,
     /// The next free /31 of each p2p range, by range.
-    p2p: std::collections::BTreeMap<[u8; 3], u8>,
+    pub(super) p2p: std::collections::BTreeMap<[u8; 3], u8>,
 }
 
-fn sc(site: usize) -> u8 {
-    u8::try_from(site + 1).expect("2 sites")
+pub(super) fn sc(site: usize) -> u8 {
+    u8::try_from(site + 1).expect("few sites")
 }
 
 impl Builder {
-    fn dev(&mut self, name: &str, os: Os, role: Role, site: usize, model: &'static str) -> usize {
+    pub(super) fn dev(
+        &mut self,
+        name: &str,
+        os: Os,
+        role: Role,
+        site: usize,
+        model: &'static str,
+    ) -> usize {
         let idx = self.e.devs.len();
         let n = u64::try_from(idx + 1).expect("few devices");
         let version = match os {
@@ -102,9 +109,14 @@ impl Builder {
             ),
             ifaces: Vec::new(),
             vlans: Vec::new(),
-            l3vni: None,
+            l3vnis: Vec::new(),
+            bgp_underlay: false,
+            ipv6: false,
+            nat_acl: None,
+            nat_statics: Vec::new(),
             bgp: None,
             ospf_redistribute_bgp: false,
+            ospf_default: false,
             vpc_domain: None,
             vpc_peer: None,
             vtep: None,
@@ -118,7 +130,7 @@ impl Builder {
     }
 
     /// Adds an interface with the next MAC of the device.
-    fn add(&mut self, dev: usize, mut i: Iface) -> &mut Iface {
+    pub(super) fn add(&mut self, dev: usize, mut i: Iface) -> &mut Iface {
         let d = &mut self.e.devs[dev];
         let has_mac = !matches!(i.mode, Mode::Loopback | Mode::Nve | Mode::PortChannel(_));
         if has_mac && i.mac.is_none() {
@@ -129,7 +141,7 @@ impl Builder {
         d.ifaces.last_mut().expect("just pushed")
     }
 
-    fn link(&mut self, a: usize, pa: &str, b: usize, pb: &str) {
+    pub(super) fn link(&mut self, a: usize, pa: &str, b: usize, pb: &str) {
         self.e.links.push(Link {
             a: (a, pa.to_string()),
             b: (b, pb.to_string()),
@@ -149,7 +161,7 @@ impl Builder {
 
     /// A routed link with a /31 of `range` between 2 new ports.
     #[allow(clippy::too_many_arguments)]
-    fn routed(
+    pub(super) fn routed(
         &mut self,
         range: [u8; 3],
         (a, pa, va, da): (usize, &str, &str, &str),
@@ -172,7 +184,7 @@ impl Builder {
         (x, y)
     }
 
-    fn host(&mut self, name: &str, ip: Ipv4Addr, dev: usize, port: &str, vlan: u16) {
+    pub(super) fn host(&mut self, name: &str, ip: Ipv4Addr, dev: usize, port: &str, vlan: u16) {
         self.e.hosts.push(Host {
             name: name.to_string(),
             mac: 0x025e_0000_0000 | u64::from(u32::from(ip)),
@@ -183,14 +195,20 @@ impl Builder {
         });
     }
 
-    fn loopback(&mut self, dev: usize, name: &str, addr: Ipv4Addr, ospf: bool) -> &mut Iface {
+    pub(super) fn loopback(
+        &mut self,
+        dev: usize,
+        name: &str,
+        addr: Ipv4Addr,
+        ospf: bool,
+    ) -> &mut Iface {
         let i = self.add(dev, Iface::new(name, "", Mode::Loopback));
         i.addr = Some((addr, 32));
         i.ospf = ospf;
         i
     }
 
-    fn mgmt(&mut self, dev: usize, name: &str, vrf: &str) {
+    pub(super) fn mgmt(&mut self, dev: usize, name: &str, vrf: &str) {
         let addr = self.e.devs[dev].mgmt;
         let site = self.e.devs[dev].site;
         let i = self.add(dev, Iface::new(name, "oob management", Mode::Mgmt));
@@ -204,7 +222,7 @@ impl Builder {
         });
     }
 
-    fn neighbor(&mut self, dev: usize, n: Neighbor) {
+    pub(super) fn neighbor(&mut self, dev: usize, n: Neighbor) {
         self.e.devs[dev]
             .bgp
             .as_mut()
@@ -214,7 +232,7 @@ impl Builder {
     }
 }
 
-fn nbr(vrf: &str, addr: Ipv4Addr, remote_as: u32, desc: &str) -> Neighbor {
+pub(super) fn nbr(vrf: &str, addr: Ipv4Addr, remote_as: u32, desc: &str) -> Neighbor {
     Neighbor {
         vrf: vrf.to_string(),
         addr,
@@ -224,6 +242,11 @@ fn nbr(vrf: &str, addr: Ipv4Addr, remote_as: u32, desc: &str) -> Neighbor {
         evpn: false,
         rr_client: false,
         up: true,
+        multihop: false,
+        next_hop_unchanged: false,
+        prepend: 0,
+        out: None,
+        inbound: None,
     }
 }
 
@@ -277,6 +300,8 @@ pub fn estate(cycle: usize) -> Estate {
                 asn: WAN_AS[site],
                 router_id: ip(10, s * 10 + 7, 0, u8::try_from(k + 1).expect("2")),
                 neighbors: Vec::new(),
+                networks: Vec::new(),
+                max_paths: 1,
             });
             b.e.devs[w].ospf_redistribute_bgp = true;
             b.mgmt(w, "MgmtEth0/RP0/CPU0/0", "MGMT");
@@ -319,6 +344,8 @@ pub fn estate(cycle: usize) -> Estate {
                 asn: FABRIC_AS[site],
                 router_id: id,
                 neighbors: Vec::new(),
+                networks: Vec::new(),
+                max_paths: 1,
             });
             b.mgmt(sp, "mgmt0", "management");
         }
@@ -353,11 +380,13 @@ pub fn estate(cycle: usize) -> Estate {
                 d.vtep = Some(shared);
                 d.vpc_domain = Some(u32::from(s) * 100 + u32::try_from(pair_no).expect("few"));
                 d.vpc_peer = Some(if m == 0 { l + 1 } else { l - 1 });
-                d.l3vni = Some((TENANT.into(), L3VNI, L3VNI_VLAN));
+                d.l3vnis = vec![(TENANT.into(), L3VNI, L3VNI_VLAN)];
                 d.bgp = Some(Bgp {
                     asn: FABRIC_AS[site],
                     router_id: id,
                     neighbors: Vec::new(),
+                    networks: Vec::new(),
+                    max_paths: 1,
                 });
                 d.vlans.push(Vlan {
                     id: L3VNI_VLAN,
@@ -725,6 +754,8 @@ pub fn estate(cycle: usize) -> Estate {
             asn: EDGE_AS,
             router_id: ip(10, s * 10 + 6, 255, 1),
             neighbors: Vec::new(),
+            networks: Vec::new(),
+            max_paths: 1,
         });
         let mut x = nbr(
             "default",
@@ -741,6 +772,8 @@ pub fn estate(cycle: usize) -> Estate {
             remote_port: "TenGigE0/0/0/7".into(),
             ip: isp,
             mac: 0x025e_ff00_0000 + u64::from(s),
+            routes: Vec::new(),
+            community: None,
         });
         b.mgmt(inet, "GigabitEthernet0", "Mgmt-intf");
     }
@@ -778,7 +811,7 @@ pub fn estate(cycle: usize) -> Estate {
 /// Makes each other interface of the default VRF with an address on an
 /// OSPF router a passive OSPF interface with the cost 1. On NX-OS only a
 /// routed port or a loopback runs OSPF.
-fn passive_ospf(e: &mut Estate) {
+pub(super) fn passive_ospf(e: &mut Estate) {
     for dev in &mut e.devs {
         if !dev.ifaces.iter().any(|i| i.ospf && i.vrf == "default") {
             continue;

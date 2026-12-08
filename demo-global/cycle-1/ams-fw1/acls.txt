@@ -1,0 +1,43 @@
+Extended IP access list PROD-IN
+    10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+    20 permit tcp 10.16.0.0 0.0.255.255 10.48.0.0 0.0.255.255 eq 8443
+    30 deny ip any 10.48.0.0 0.0.255.255
+    40 permit tcp 10.10.0.0 0.0.255.255 10.32.0.0 0.0.255.255 eq 22
+    50 deny ip any 10.32.0.0 0.0.255.255
+    60 permit ip any any
+Extended IP access list DEV-IN
+    10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+    20 permit udp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+    30 permit udp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+    40 permit tcp 10.32.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 443
+    50 permit tcp 10.32.0.0 0.0.255.255 eq 22 10.10.0.0 0.0.255.255
+    60 deny ip any 10.0.0.0 0.255.255.255
+    70 permit tcp 10.32.0.0 0.0.255.255 any eq 443
+    80 deny ip any any
+Extended IP access list PCI-IN
+    10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+    20 permit tcp 10.48.0.0 0.0.255.255 eq 8443 10.16.0.0 0.0.255.255
+    30 permit udp 10.48.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+    40 permit udp 10.48.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+    50 deny ip any any
+Extended IP access list SHARED-SVC-IN
+    10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+    20 permit udp 10.64.0.0 0.0.255.255 eq 53 10.0.0.0 0.255.255.255
+    30 permit udp 10.64.0.0 0.0.255.255 eq 123 10.0.0.0 0.255.255.255
+    40 permit tcp 10.64.0.0 0.0.255.255 eq 443 10.0.0.0 0.255.255.255
+    50 permit udp 10.64.0.0 0.0.255.255 any eq 53
+    60 permit tcp 10.64.0.0 0.0.255.255 any eq 443
+    70 deny ip any any
+Extended IP access list DMZ-IN
+    10 permit tcp 10.1.101.0 0.0.0.255 10.1.101.0 0.0.0.255
+    20 permit tcp 10.80.0.0 0.0.255.255 eq 443 any
+    30 permit tcp 10.80.0.0 0.0.255.255 10.16.0.0 0.0.255.255 eq 8443
+    40 permit udp 10.80.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 53
+    50 permit udp 10.80.0.0 0.0.255.255 10.64.0.0 0.0.255.255 eq 123
+    60 deny ip any any
+Extended IP access list OUTSIDE-IN
+    10 permit tcp 10.1.102.0 0.0.0.255 10.1.102.0 0.0.0.255
+    20 permit tcp any 10.80.0.0 0.0.255.255 eq 443
+    30 permit tcp any eq 443 10.0.0.0 0.255.255.255
+    40 permit udp any eq 53 10.64.0.0 0.0.255.255
+    50 deny ip any any

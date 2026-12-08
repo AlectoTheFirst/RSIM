@@ -4,6 +4,7 @@
 pub mod bgp;
 pub mod bgp_config;
 pub mod config;
+pub mod ipv6;
 mod layer2;
 pub mod lower;
 mod mask;
@@ -30,6 +31,10 @@ pub const SECTIONS: &[&str] = &[
     "rib",
     "rib_global",
     "arp",
+    "rib_ipv6",
+    "rib_ipv6_global",
+    "ipv6_neighbors",
+    "ipv6_neighbors_vrfs",
     "acls",
     "lldp",
     "cdp",

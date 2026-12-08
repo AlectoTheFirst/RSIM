@@ -398,7 +398,7 @@ async fn nxos_reads_the_global_table_when_the_switch_refuses_the_form_of_all_vrf
 }
 
 #[tokio::test(start_paused = true)]
-async fn nxos_with_all_reads_the_tables_of_each_ipv4_neighbour_with_native_json() {
+async fn nxos_with_all_reads_the_tables_of_each_neighbour_in_the_family_of_its_address() {
     let dir = tempfile::tempdir().unwrap();
     let t = transport(&base(Vendor::Nxos));
     t.reply(
@@ -421,9 +421,13 @@ async fn nxos_with_all_reads_the_tables_of_each_ipv4_neighbour_with_native_json(
         .iter()
         .filter(|c| c.contains("unicast neighbors"))
         .collect();
-    assert_eq!(routes.len(), 3 * 3, "{routes:?}");
+    assert_eq!(routes.len(), 4 * 3, "{routes:?}");
     assert!(routes.iter().all(|c| c.ends_with("| json native")));
-    assert!(!log.iter().any(|c| c.contains("2001:db8::2")));
+    assert!(t.sent("show bgp ipv6 unicast neighbors 2001:db8::2 routes | json native"));
+    assert!(
+        !log.iter()
+            .any(|c| c.contains("ipv4 unicast neighbors 2001:db8::2"))
+    );
     assert!(t.sent("show bgp ipv4 unicast neighbors 198.51.100.2 received-routes | json native"));
     let snap = c.store().latest().unwrap().unwrap();
     let e = snap.devices["r1"].section(bgp::ROUTES).unwrap();
@@ -536,6 +540,51 @@ async fn iosxe_with_all_reads_the_tables_of_each_neighbour_of_the_summaries() {
         SectionStatus::Fresh
     );
     assert_eq!(bytes(&e, bgp::NEIGHBORS), neighbors);
+}
+
+#[tokio::test(start_paused = true)]
+async fn iosxe_and_iosxr_read_the_ipv6_summaries_and_the_ipv6_tables_of_their_neighbours() {
+    for (vendor, config, v4, v6, table) in [
+        (
+            Vendor::Iosxe,
+            IOSXE_CONFIG,
+            "show ip bgp summary",
+            "iosxe/bgp_sessions_ipv6.txt",
+            "show bgp ipv6 unicast neighbors 2001:db8:0:1::2 routes",
+        ),
+        (
+            Vendor::Iosxr,
+            IOSXR_CONFIG,
+            "show bgp summary",
+            "iosxr/bgp_sessions_ipv6.txt",
+            "show bgp ipv6 unicast neighbors 2001:db8:0:1::2 routes",
+        ),
+    ] {
+        let mut e = env(vendor, CaptureBgp::All);
+        e.t.reply("show running-config", config);
+        e.t.reply(v4, "% BGP not active\n");
+        let summary = fixture(v6);
+        e.t.reply("show bgp ipv6 unicast summary", &summary);
+        e.t.reply(table, "\nTotal number of prefixes 0 \n");
+        e.c.run_cycle().await.unwrap();
+        assert_eq!(bytes(&e, bgp::SESSIONS_IPV6), summary, "{vendor:?}");
+        assert!(entry(&e, bgp::VRF_SESSIONS_IPV6).is_some(), "{vendor:?}");
+        let log = e.t.log.lock().unwrap().clone();
+        let tables: Vec<&String> = log
+            .iter()
+            .filter(|c| c.contains(" neighbors 2001"))
+            .collect();
+        assert_eq!(tables.len(), 3, "{vendor:?} {log:#?}");
+        assert!(
+            tables.iter().all(|c| c.contains("ipv6 unicast neighbors")),
+            "{tables:?}"
+        );
+        let routes = bytes(&e, bgp::ROUTES);
+        assert!(
+            routes.contains("NEIGHBOR: default 2001:db8:0:1::2 routes\n\nTotal number"),
+            "{routes}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

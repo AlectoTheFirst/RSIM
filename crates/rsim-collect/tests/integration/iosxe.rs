@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rsim_collect::fake::FakeTransport;
-use rsim_collect::iosxe::{ARP_VRFS, IosxeSource, arp_vrf_command, sections};
+use rsim_collect::iosxe::{
+    ARP_VRFS, IPV6_NEIGHBORS, IPV6_NEIGHBORS_VRFS, IosxeSource, RIB_IPV6, RIB_IPV6_GLOBAL,
+    arp_vrf_command, ipv6_neighbors_vrf_command, sections,
+};
 use rsim_collect::*;
 use rsim_store::{SectionStatus, Snapshot, Store};
 
@@ -110,7 +113,7 @@ fn refuse(t: &FakeTransport, command: &str) {
 
 fn load(t: &FakeTransport) {
     for s in sections() {
-        if s.name == ARP_VRFS {
+        if s.name == ARP_VRFS || s.name == IPV6_NEIGHBORS_VRFS {
             continue;
         }
         match file(s.name) {
@@ -120,6 +123,7 @@ fn load(t: &FakeTransport) {
     }
     for (vrf, f) in VRF_ARP {
         set_vrf(t, vrf, &fixture(f));
+        refuse(t, &ipv6_neighbors_vrf_command(vrf));
     }
 }
 
@@ -235,6 +239,46 @@ async fn the_first_cycle_keeps_each_text_answer() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_ipv6_sections_keep_their_answers_and_an_age_makes_no_snapshot() {
+    let mut e = env();
+    e.c.run_cycle().await.unwrap();
+    for s in [RIB_IPV6, RIB_IPV6_GLOBAL, IPV6_NEIGHBORS] {
+        assert!(matches!(status(&e, s), SectionStatus::Absent { .. }), "{s}");
+    }
+    assert_eq!(
+        blob(&e, IPV6_NEIGHBORS_VRFS),
+        "VRF: BLUE failed\nVRF: RED failed\n"
+    );
+    let nd = fixture("ipv6_neighbors.txt");
+    let blue = fixture("ipv6_neighbors_blue.txt");
+    set(&e.t, RIB_IPV6, &fixture("rib_ipv6.txt"));
+    set(&e.t, RIB_IPV6_GLOBAL, &fixture("rib_ipv6_global.txt"));
+    set(&e.t, IPV6_NEIGHBORS, &nd);
+    let reply = |c: &str, text: &str| e.t.reply("e1", c, Ok(text.as_bytes().to_vec()));
+    reply(&ipv6_neighbors_vrf_command("BLUE"), &blue);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+    for (s, f) in [
+        (RIB_IPV6, "rib_ipv6.txt"),
+        (RIB_IPV6_GLOBAL, "rib_ipv6_global.txt"),
+        (IPV6_NEIGHBORS, "ipv6_neighbors.txt"),
+    ] {
+        assert_eq!(status(&e, s), SectionStatus::Fresh, "{s}");
+        assert_eq!(blob(&e, s), fixture(f), "{s}");
+    }
+    assert_eq!(
+        blob(&e, IPV6_NEIGHBORS_VRFS),
+        format!("VRF: BLUE\n{blue}VRF: RED failed\n")
+    );
+    set(&e.t, IPV6_NEIGHBORS, &nd.replace("  7 0000", " 19 0000"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_none());
+    set(&e.t, IPV6_NEIGHBORS, &nd.replace("STALE", "REACH"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_arp_table_of_each_vrf_follows_its_line_in_name_order() {
     let mut e = env();
     e.c.run_cycle().await.unwrap().snapshot.unwrap();
@@ -246,8 +290,13 @@ async fn the_arp_table_of_each_vrf_follows_its_line_in_name_order() {
         "{log:#?}"
     );
     assert_eq!(
-        log[log.len() - 2..],
-        ["show ip arp vrf BLUE", "show ip arp vrf RED"],
+        log[log.len() - 4..],
+        [
+            "show ip arp vrf BLUE",
+            "show ip arp vrf RED",
+            "show ipv6 neighbors vrf BLUE",
+            "show ipv6 neighbors vrf RED"
+        ],
         "{log:#?}"
     );
     assert!(!log.iter().any(|c| c.contains('<')), "{log:#?}");

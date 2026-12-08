@@ -134,6 +134,9 @@ pub(crate) struct Hops<'a> {
     /// The static routes of the config and the routing defaults, for the
     /// computed route table of the RIB guard.
     pub(crate) config_statics: &'a [nxos::config::StaticRoute],
+    /// The VRFs whose IPv6 route table is in the route table section. The
+    /// IPv6 routes of each other VRF are not used.
+    pub(crate) ipv6: &'a BTreeSet<String>,
     /// The interface names of the device, for the interface of a static
     /// route.
     pub(crate) names: &'a crate::names::Names,
@@ -146,6 +149,22 @@ pub(crate) struct Hops<'a> {
     /// The BGP routes of each VRF from the BGP calculation.
     pub(crate) bgp: &'a BTreeMap<String, crate::bgp_build::VrfBgp>,
 }
+
+/// An IPv6 address of the config with its prefix length, other than a
+/// link-local address.
+pub(crate) fn global_ipv6(text: &str) -> Option<(IpAddr, u8)> {
+    let (ip, len) = iface_addr(text)?;
+    matches!(ip, IpAddr::V6(a) if !a.is_unicast_link_local()).then_some((ip, len))
+}
+
+/// True for a static route of the config of `vrf` in a family that the
+/// computed route table of the VRF holds.
+fn static_of(r: &nxos::config::StaticRoute, vrf: &str, v6: bool) -> bool {
+    r.vrf == vrf && (v6 || !r.prefix.contains(':'))
+}
+
+/// The IPv6 route codes of OSPF other than `O`.
+const OSPF_IPV6_CODES: &[&str] = &["OI", "OE1", "OE2", "ON1", "ON2"];
 
 /// The state of the interface of a static route.
 pub(crate) enum StaticInterface {
@@ -195,12 +214,27 @@ fn port(i: &Interface) -> nxos::config::Interface {
             .collect(),
         acl_in: i.acl_in.clone(),
         acl_out: i.acl_out.clone(),
+        acl6_in: i.acl6_in.clone(),
+        acl6_out: i.acl6_out.clone(),
         qos_in: i.qos_in.clone(),
         qos_out: i.qos_out.clone(),
         unhandled: i.unhandled.clone(),
         lines: i.lines,
         ..nxos::config::Interface::default()
     }
+}
+
+/// The IPv6 ACLs in the form of the shared ACL functions, with the entries
+/// that the config reader cannot read placed by [`place_unreadable`].
+fn acls6(cfg: &Config) -> BTreeMap<String, nxos::config::Acl> {
+    cfg.acls6
+        .iter()
+        .map(|(name, acl)| {
+            let mut acl = acl.clone();
+            place_unreadable(&mut acl);
+            (name.clone(), acl)
+        })
+        .collect()
 }
 
 /// The IPv4 ACLs in the form of the shared ACL functions, with the entries
@@ -369,7 +403,8 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         // operationally down.
         let down = s.and_then(|s| s.oper_up) == Some(false)
             && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
-        if down || i.addresses.is_empty() {
+        let ipv6 = !st.ipv6_vrfs.is_empty() && i.ipv6.iter().any(|a| global_ipv6(&a.0).is_some());
+        if down || (i.addresses.is_empty() && !ipv6) {
             continue;
         }
         let mut p = port(i);
@@ -416,6 +451,8 @@ pub fn igp_tables(
     let names = super::names(cfg);
     let shared = nxos::Config {
         acls: acls(cfg),
+        acls6: acls6(cfg),
+        acl6_implicit: super::profile::ACL6_IMPLICIT,
         ..nxos::Config::default()
     };
     let mut l = L::new(device, file, profile, &shared);
@@ -473,6 +510,7 @@ pub fn igp_tables(
         resolver: &resolver,
         computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
         config_statics: &cfg.static_routes,
+        ipv6: &st.ipv6_vrfs,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -512,6 +550,8 @@ pub fn lower_state(
     let names = super::names(cfg);
     let shared = nxos::Config {
         acls: acls(cfg),
+        acls6: acls6(cfg),
+        acl6_implicit: super::profile::ACL6_IMPLICIT,
         ..nxos::Config::default()
     };
     let mut l = L::new(device, file, profile, &shared);
@@ -582,6 +622,14 @@ pub fn lower_state(
 
     // The route lookup in the table of each VRF.
     let rib = st.rib.as_ref().and_then(|x| x.as_ref().ok());
+    for n in rib.iter().flat_map(|r| &r.notes) {
+        l.note(n.clone());
+    }
+    if let Some(Err(e)) = &st.nd {
+        l.note(format!(
+            "IPv6 neighbour section not read: {e}, IPv6 next hops not known"
+        ));
+    }
     if st.rib.is_none() {
         l.note("no route table section, each route lookup unknown".into());
     }
@@ -606,6 +654,7 @@ pub fn lower_state(
         resolver: &resolver,
         computed_through_default: super::profile::COMPUTED_THROUGH_DEFAULT,
         config_statics: &cfg.static_routes,
+        ipv6: &st.ipv6_vrfs,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -618,7 +667,9 @@ pub fn lower_state(
         let t = fib(&mut l, v, &active, rib, &vips, &hops);
         tables.insert(VrfId::new(v), t);
     }
-    l.note("IPv6 not lowered".into());
+    if st.ipv6_vrfs.is_empty() {
+        l.note("IPv6 not lowered".into());
+    }
     // The next-hop resolution and the egress exist when a route has a next
     // hop.
     let forwards = tables
@@ -765,7 +816,10 @@ pub(crate) fn inputs(
 ) {
     for p in active {
         let i = &p.i;
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
+        let filtered = i.acl_in.is_some()
+            || i.acl6_in.is_some()
+            || !i.unhandled.is_empty()
+            || !i.gates.is_empty();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -1428,7 +1482,13 @@ pub(crate) fn next_hops(
     svis: &BTreeMap<String, (FunctionId, Mac)>,
 ) {
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
-    for a in st.arp.iter().flatten().flatten() {
+    for a in st
+        .arp
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(st.nd.iter().flatten().flatten())
+    {
         rows.push((
             a.ip,
             Neighbour {
@@ -1458,7 +1518,9 @@ pub(crate) fn next_hops(
             );
         }
     }
-    let filtered_out = |i: &nxos::config::Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
+    let filtered_out = |i: &nxos::config::Interface| {
+        i.acl_out.is_some() || i.acl6_out.is_some() || !i.unhandled.is_empty()
+    };
     let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
         meta,
@@ -1678,7 +1740,10 @@ fn line_of(s: &SourceSpan) -> String {
 /// collected if its config has a dynamic routing protocol. The addresses of the interfaces of the VRF are
 /// local routes, as are the virtual addresses of the active HSRP and VRRP groups; the
 /// virtual address of a group whose state is not known has no next hop.
-/// Each IPv6 packet is unknown. The next hops go to the function of `hops`.
+/// In a VRF of `Hops::ipv6` with routes of the section, the IPv6 packets
+/// follow the IPv6 routes, and the IPv6 addresses of the interfaces other
+/// than the link-local addresses are local routes. In each other VRF, each
+/// IPv6 packet is unknown. The next hops go to the function of `hops`.
 pub(crate) fn fib(
     l: &mut L,
     vrf: &str,
@@ -1689,6 +1754,7 @@ pub(crate) fn fib(
 ) -> Fib {
     let mut t = Fib::new();
     let mut compared = false;
+    let v6 = hops.ipv6.contains(vrf);
     let all: Prefix = "0.0.0.0/0".parse().expect("a valid prefix");
     let unknown_all = |spans: Vec<SourceSpan>| Route::new(RouteKind::Static, Vec::new(), spans);
     // A VRF with a dynamic routing protocol and no route of the section.
@@ -1741,7 +1807,7 @@ pub(crate) fn fib(
                     }
                 }
             }
-            for r in hops.config_statics.iter().filter(|r| r.vrf == vrf) {
+            for r in hops.config_statics.iter().filter(|r| static_of(r, vrf, v6)) {
                 let Ok(p) = r.prefix.parse::<Prefix>() else {
                     continue;
                 };
@@ -1854,7 +1920,7 @@ pub(crate) fn fib(
                     not_collected(l).unwrap_or_else(|| unknown_all(Vec::new())),
                 );
             } else {
-                routes(l, &mut t, vrf, rib, &mine, hops);
+                routes(l, &mut t, vrf, rib, &mine, hops, v6);
                 compared = true;
             }
         }
@@ -1868,6 +1934,12 @@ pub(crate) fn fib(
                 );
             }
         }
+        for (ip, _) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+            t.insert(
+                Prefix::host(ip),
+                Route::new(RouteKind::Local, Vec::new(), vec![l.span(p.i.lines)]),
+            );
+        }
     }
     for v in vips.iter().filter(|v| v.vrf == vrf) {
         let kind = if v.local {
@@ -1880,10 +1952,12 @@ pub(crate) fn fib(
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    let v6: Prefix = "::/0".parse().expect("a valid prefix");
-    t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+    if !(v6 && compared) {
+        let all: Prefix = "::/0".parse().expect("a valid prefix");
+        t.insert(all, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+    }
     if compared && let Some(rib) = rib {
-        guard(l, &mut t, vrf, active, rib, hops);
+        guard(l, &mut t, vrf, active, rib, hops, v6);
     }
     t
 }
@@ -1893,8 +1967,10 @@ pub(crate) fn fib(
 /// the collected route table `t`, whose routes it marks. The class of a
 /// collected route comes from the code of its first path that is not a
 /// backup path. In a VRF with no static route of the config, a collected
-/// static route is seeded.
-fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &Hops) {
+/// static route is seeded. With `v6`, the table also has the connected and
+/// local routes of the IPv6 addresses, the IPv6 static routes and the
+/// OSPFv3 routes, and the collected IPv6 routes are compared.
+fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &Hops, v6: bool) {
     let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {
         interface: InterfaceId::new(iface),
         gateway: gw,
@@ -1921,8 +1997,23 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
                 }
             }
         }
+        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+            let span = vec![l.span(p.i.lines)];
+            cands.push(Candidate::new(
+                Prefix::host(ip),
+                zero,
+                Route::new(RouteKind::Local, Vec::new(), span.clone()),
+            ));
+            if len < 128 {
+                cands.push(Candidate::new(
+                    Prefix::new(ip, len),
+                    zero,
+                    Route::new(RouteKind::Connected, vec![hop(l, &p.i.name, None)], span),
+                ));
+            }
+        }
     }
-    for r in hops.config_statics.iter().filter(|r| r.vrf == vrf) {
+    for r in hops.config_statics.iter().filter(|r| static_of(r, vrf, v6)) {
         let Ok(p) = r.prefix.parse::<Prefix>() else {
             continue;
         };
@@ -1985,22 +2076,34 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
                 p.i.addresses.iter().any(|a| {
                     iface_addr(&a.prefix)
                         .is_some_and(|(ip, len)| len < 32 && Prefix::new(ip, len).contains(gw))
-                })
+                }) || (v6
+                    && p.ipv6
+                        .iter()
+                        .filter_map(|a| global_ipv6(a))
+                        .any(|(ip, len)| len < 128 && Prefix::new(ip, len).contains(gw)))
             })
             .map(|p| p.i.name.clone())
     };
     let mut igp = cands.clone();
     igp.extend(ospf.candidates(hops.platform, true, &|i, gw| hop(l, i, gw), &interface_of));
-    cands.extend(ospf.candidates(hops.platform, false, &|i, gw| hop(l, i, gw), &interface_of));
+    cands.extend(ospf.candidates(hops.platform, v6, &|i, gw| hop(l, i, gw), &interface_of));
     let bgp = hops.bgp.get(vrf).cloned();
     if let Some(b) = &bgp {
         cands.extend(b.candidates.iter().cloned());
     }
     // A VRF with no static route of the config takes its static routes from
     // the collected table.
-    let config_statics = hops.config_statics.iter().any(|r| r.vrf == vrf);
+    let config_statics = |ipv4: bool| {
+        hops.config_statics
+            .iter()
+            .any(|r| r.vrf == vrf && r.prefix.contains(':') != ipv4)
+    };
     let mut by_prefix: BTreeMap<Prefix, Vec<&RoutePath>> = BTreeMap::new();
-    for p in rib.paths.iter().filter(|p| p.vrf == vrf) {
+    for p in rib
+        .paths
+        .iter()
+        .filter(|p| p.vrf == vrf && (v6 || p.prefix.is_ipv4()))
+    {
         by_prefix.entry(p.prefix).or_default().push(p);
     }
     let mut routes = BTreeMap::new();
@@ -2009,11 +2112,11 @@ fn guard(l: &mut L, t: &mut Fib, vrf: &str, active: &[Port], rib: &Rib, hops: &H
             continue;
         };
         let c = code(&head.protocol);
-        let class = if c == "S" && !config_statics {
+        let class = if c == "S" && !config_statics(prefix.is_ipv4()) {
             rsim_guard::Class::Seeded
         } else if c == CONNECTED_CODE || c == LOCAL_CODE || c == "S" {
             rsim_guard::Class::Compared
-        } else if c == "O" {
+        } else if c == "O" || (!prefix.is_ipv4() && OSPF_IPV6_CODES.contains(&c)) {
             ospf.class(*prefix)
         } else if c == "B"
             && let Some(b) = &bgp
@@ -2151,15 +2254,20 @@ fn routes(
     rib: &Rib,
     mine: &dyn Fn(&Option<String>) -> bool,
     to: &Hops,
+    v6: bool,
 ) {
     let mut unread: BTreeMap<Prefix, Vec<&UnreadRoute>> = BTreeMap::new();
     for u in rib.unread.iter().filter(|u| mine(&u.vrf)) {
-        if let Some(p) = u.prefix {
+        if let Some(p) = u.prefix.filter(|p| v6 || p.is_ipv4()) {
             unread.entry(p).or_default().push(u);
         }
     }
     let mut by_prefix: BTreeMap<Prefix, Vec<&RoutePath>> = BTreeMap::new();
-    for p in rib.paths.iter().filter(|p| p.vrf == vrf) {
+    for p in rib
+        .paths
+        .iter()
+        .filter(|p| p.vrf == vrf && (v6 || p.prefix.is_ipv4()))
+    {
         by_prefix.entry(p.prefix).or_default().push(p);
     }
     let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {

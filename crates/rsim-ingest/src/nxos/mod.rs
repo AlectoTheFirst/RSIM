@@ -43,6 +43,7 @@ pub const SECTIONS: &[&str] = &[
     "nve_vnis",
     "nve_ir",
     "rib",
+    "rib_ipv6",
     "mroutes",
     "mac_table",
 ];

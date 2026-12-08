@@ -32,6 +32,11 @@ pub enum Role {
     Core,
     Access,
     Inet,
+    /// A leaf with the hand-off to the firewalls.
+    Service,
+    Firewall,
+    /// The router of a small site.
+    Branch,
 }
 
 /// A MAC address in its 48 bits.
@@ -119,6 +124,7 @@ pub struct Iface {
     /// The SVI of a layer 3 VNI.
     pub ip_forward: bool,
     pub acl_in: Option<String>,
+    pub nat: Option<NatSide>,
     /// The routing cost of the interface and the protocol of the routes
     /// that it learns. An interface with none is not a routing adjacency.
     pub routing: Option<(u32, Proto)>,
@@ -149,6 +155,7 @@ impl Iface {
             anycast: false,
             ip_forward: false,
             acl_in: None,
+            nat: None,
             routing: None,
             ospf: false,
             ospf_cost: 1,
@@ -190,6 +197,32 @@ pub struct Neighbor {
     pub evpn: bool,
     pub rr_client: bool,
     pub up: bool,
+    /// An eBGP session between loopbacks.
+    pub multihop: bool,
+    /// The EVPN routes go to the neighbour with their next hop.
+    pub next_hop_unchanged: bool,
+    /// The count of the AS of the device that the export policy adds.
+    pub prepend: u8,
+    /// The prefix list of the export policy.
+    pub out: Option<PrefixList>,
+    /// The prefix list of the import policy.
+    pub inbound: Option<PrefixList>,
+}
+
+/// A prefix list. An entry is a prefix and the longest length that it
+/// permits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixList {
+    pub name: String,
+    pub entries: Vec<((Ipv4Addr, u8), u8)>,
+}
+
+impl PrefixList {
+    pub fn permits(&self, p: (Ipv4Addr, u8)) -> bool {
+        self.entries
+            .iter()
+            .any(|((a, l), le)| p.1 >= *l && p.1 <= *le && network(p.0, *l) == *a)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -197,13 +230,18 @@ pub struct Bgp {
     pub asn: u32,
     pub router_id: Ipv4Addr,
     pub neighbors: Vec<Neighbor>,
+    /// The `network` statements, each with its VRF.
+    pub networks: Vec<(String, (Ipv4Addr, u8))>,
+    /// The `maximum-paths` value of the default VRF, with
+    /// `bestpath as-path multipath-relax` above 1.
+    pub max_paths: u8,
 }
 
 #[derive(Clone, Debug)]
 pub struct Acl {
     pub name: String,
-    /// The sequence number and the text of each entry, in the form of
-    /// NX-OS.
+    /// The sequence number and the text of each entry, in the form of the
+    /// operating system of the device.
     pub entries: Vec<(u32, String)>,
 }
 
@@ -212,7 +250,21 @@ pub struct Acl {
 pub struct Static {
     pub vrf: String,
     pub prefix: (Ipv4Addr, u8),
+    /// The next hop. 0.0.0.0 is the interface `Null0`.
     pub next_hop: Ipv4Addr,
+}
+
+impl Static {
+    pub fn null(&self) -> bool {
+        self.next_hop.is_unspecified()
+    }
+}
+
+/// The NAT role of an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatSide {
+    Inside,
+    Outside,
 }
 
 #[derive(Clone, Debug)]
@@ -228,11 +280,21 @@ pub struct Dev {
     pub mgmt: Ipv4Addr,
     pub ifaces: Vec<Iface>,
     pub vlans: Vec<Vlan>,
-    /// The VRF, the VNI and the VLAN of the layer 3 VNI.
-    pub l3vni: Option<(String, u32, u16)>,
+    /// The VRF, the VNI and the VLAN of each layer 3 VNI.
+    pub l3vnis: Vec<(String, u32, u16)>,
+    /// The switch runs eBGP on its fabric links and has no OSPF.
+    pub bgp_underlay: bool,
+    /// The switch has the IPv6 underlay of `v6`.
+    pub ipv6: bool,
+    /// The ACL of the sources that the outside NAT interface translates.
+    pub nat_acl: Option<String>,
+    /// The static NAT rules: the inside address and the outside address.
+    pub nat_statics: Vec<(Ipv4Addr, Ipv4Addr)>,
     pub bgp: Option<Bgp>,
     /// The OSPF process redistributes the routes of BGP.
     pub ospf_redistribute_bgp: bool,
+    /// The OSPF process originates the default route.
+    pub ospf_default: bool,
     pub vpc_domain: Option<u32>,
     pub vpc_peer: Option<usize>,
     /// The source address of the tunnel end.
@@ -251,6 +313,16 @@ impl Dev {
             .iter()
             .find(|i| i.name == name)
             .unwrap_or_else(|| panic!("{}: no interface {name}", self.name))
+    }
+
+    /// The layer 3 VNI of a VRF.
+    pub fn l3vni(&self, vrf: &str) -> Option<u32> {
+        self.l3vnis.iter().find(|x| x.0 == vrf).map(|x| x.1)
+    }
+
+    /// True for a VNI or a VLAN of a layer 3 VNI.
+    pub fn is_l3vni(&self, vni: u32) -> bool {
+        self.l3vnis.iter().any(|x| x.1 == vni)
     }
 
     pub fn has_vlan(&self, v: u16) -> bool {
@@ -285,6 +357,12 @@ pub struct External {
     pub remote_port: String,
     pub ip: Ipv4Addr,
     pub mac: Mac,
+    /// The prefixes that the router sends over BGP, for the BGP calculation.
+    /// With none, the router sends the prefixes of `bgp::PROVIDER` and the
+    /// calculation does not read them.
+    pub routes: Vec<(Ipv4Addr, u8)>,
+    /// The community of each route of `routes`, as `<AS>:<value>`.
+    pub community: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -310,7 +388,8 @@ impl Estate {
     }
 
     /// Checks that each address is on one device and each MAC on one
-    /// interface or host, except the shared gateway addresses and MACs.
+    /// interface or host, except the shared gateway addresses and MACs and
+    /// the router MAC of the SVIs of the layer 3 VNIs.
     pub fn check(&self) {
         let mut addrs: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
         let mut macs: BTreeMap<Mac, String> = BTreeMap::new();
@@ -332,7 +411,7 @@ impl Estate {
                     add_addr(a, format!("{}/{}", d.name, i.name));
                 }
             }
-            for i in &d.ifaces {
+            for i in d.ifaces.iter().filter(|i| !i.ip_forward) {
                 if let Some(m) = i.mac {
                     let who = format!("{}/{}", d.name, i.name);
                     if let Some(o) = macs.insert(m, who.clone()) {

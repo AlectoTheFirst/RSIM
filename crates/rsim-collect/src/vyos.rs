@@ -356,7 +356,12 @@ impl Source for VyosSource {
                     )
                     .and_then(|b| session_peers(&b));
                 let parts = match &peers {
-                    Ok(p) => Ok(bgp::route_parts(p, bgp_route_command)),
+                    Ok(p) => Ok(bgp::route_parts(p, |v, a, d| match a {
+                        std::net::IpAddr::V4(a) => bgp_route_command(v, a, d),
+                        std::net::IpAddr::V6(_) => {
+                            unreachable!("the session peers are IPv4 neighbours")
+                        }
+                    })),
                     Err(e) => Err(e.clone()),
                 };
                 let mut answers = match &parts {
@@ -544,7 +549,7 @@ fn session_peers(bytes: &[u8]) -> Result<BTreeSet<Peer>, TransportError> {
             return;
         };
         for p in peers.keys() {
-            if let Ok(address) = p.parse::<Ipv4Addr>() {
+            if let Ok(address) = p.parse::<Ipv4Addr>().map(std::net::IpAddr::V4) {
                 out.insert(Peer {
                     vrf: vrf.to_string(),
                     address,

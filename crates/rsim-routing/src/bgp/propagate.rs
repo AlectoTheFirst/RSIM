@@ -52,9 +52,9 @@ pub enum Resolution {
 /// The route table that the BGP calculation reads: the resolution of the
 /// next hops and the routes of the `network` statements.
 ///
-/// A next hop that resolves only through a BGP route gives
-/// `Resolution::Unknown`. `Resolution::Unresolved` removes the path as a
-/// candidate.
+/// A next hop that resolves only through a BGP route with no known cost
+/// gives `Resolution::Unknown`. `Resolution::Unresolved` removes the path as
+/// a candidate.
 pub trait IgpView: Sync {
     fn resolve(&self, device: &str, vrf: &str, next_hop: IpAddr) -> Resolution;
 
@@ -1100,6 +1100,23 @@ pub(crate) enum Choice {
     Unknown(Unknown),
 }
 
+/// `p` with no peer address, no peer router ID and no spans.
+fn no_peer_id(p: &BgpPath) -> BgpPath {
+    let mut q = p.clone();
+    q.peer.address = None;
+    q.peer.router_id = None;
+    q.spans.clear();
+    q
+}
+
+/// `o` with no peer address, no peer router ID and no spans on its path.
+fn offer_no_peer_id(o: Offer) -> Offer {
+    match o {
+        Offer::Path(p) => Offer::Path(no_peer_id(&p)),
+        o => o,
+    }
+}
+
 impl Choice {
     /// The best path that the forward pass takes: the first tied path for
     /// a tie.
@@ -1149,6 +1166,10 @@ pub(crate) struct Group<'n, 'a> {
     /// The leaks into the process of each variable, with the variable of
     /// the source.
     pub inleaks: Vec<Vec<(usize, usize)>>,
+    /// The leaks out of each variable, with the variable of the target.
+    pub outleaks: Vec<Vec<(usize, usize)>>,
+    /// True for a variable inside an aggregate of its process.
+    pub aggregated: Vec<bool>,
     /// True after the collected selection decides a tie of a variable.
     pub observed_used: Cell<bool>,
 }
@@ -1177,6 +1198,8 @@ impl<'n, 'a> Group<'n, 'a> {
             redistributed: vec![Vec::new(); vars.len()],
             seeds: vec![Vec::new(); vars.len()],
             inleaks: vec![Vec::new(); vars.len()],
+            outleaks: vec![Vec::new(); vars.len()],
+            aggregated: vec![false; vars.len()],
             observed_used: Cell::new(false),
             vars,
             index,
@@ -1264,6 +1287,16 @@ impl<'n, 'a> Group<'n, 'a> {
                     let offer = g.seed_offer(i, net.seeds[si]);
                     g.seeds[v].push((si, offer));
                 }
+            }
+        }
+        for u in 0..g.vars.len() {
+            for i in 0..g.inleaks[u].len() {
+                let (li, w) = g.inleaks[u][i];
+                g.outleaks[w].push((li, u));
+            }
+            for i in 0..g.contributors[u].len() {
+                let c = g.contributors[u][i];
+                g.aggregated[c] = true;
             }
         }
         g
@@ -1587,9 +1620,64 @@ impl<'n, 'a> Group<'n, 'a> {
     /// selection of `v` decides as [`Group::observe`] gives it.
     pub fn choose(&self, v: usize, cands: &[Cand]) -> Choice {
         match self.choose_unobserved(v, cands) {
-            Choice::Tie(t) => self.observe(v, t),
+            Choice::Tie(t) => match self.observe(v, t) {
+                Choice::Tie(t) => self.same_effect(v, t),
+                c => c,
+            },
             c => c,
         }
+    }
+
+    /// The first tied path of `tied` when the tied paths have the same
+    /// effect ([`Group::same_effect_paths`]) and their multipath paths are
+    /// equal with no peer address, no peer router ID and no spans. Else the
+    /// tie.
+    pub fn same_effect(&self, v: usize, tied: Vec<(Source, Selection)>) -> Choice {
+        fn paths(s: &Selection) -> Vec<BgpPath> {
+            let mut ps: Vec<BgpPath> = s.multipath().map(no_peer_id).collect();
+            ps.sort();
+            ps
+        }
+        let first = &tied[0].1;
+        let first_paths = paths(first);
+        let same = tied[1..].iter().all(|(_, s)| {
+            paths(s) == first_paths && self.same_effect_paths(v, &first.best, &s.best)
+        });
+        if same {
+            let (src, sel) = tied.into_iter().next().expect("a tie has 2 paths");
+            Choice::Best(src, Box::new(sel))
+        } else {
+            Choice::Tie(tied)
+        }
+    }
+
+    /// True if the eBGP paths `a` and `b` of `v` differ at most in the peer
+    /// address, the peer router ID and the spans, and give the same offer on
+    /// each link and each leak out of `v` with no peer address, no peer
+    /// router ID and no spans.
+    /// A variable inside an aggregate, a process of `v` or of the target of
+    /// a leak with `compare_routerid`, and a path of another session kind
+    /// give false.
+    pub fn same_effect_paths(&self, v: usize, a: &BgpPath, b: &BgpPath) -> bool {
+        let ebgp = |p: &BgpPath| p.peer.kind == SessionKind::Ebgp;
+        let compares_ids = |i: usize| self.net.procs[i].options.compare_routerid;
+        if self.aggregated[v]
+            || !ebgp(a)
+            || !ebgp(b)
+            || compares_ids(self.vars[v].0)
+            || self.outleaks[v]
+                .iter()
+                .any(|&(_, u)| compares_ids(self.vars[u].0))
+            || no_peer_id(a) != no_peer_id(b)
+        {
+            return false;
+        }
+        let (x, y) = (BestPath::Path(a.clone()), BestPath::Path(b.clone()));
+        self.outlinks[v].iter().all(|&l| {
+            offer_no_peer_id(self.transfer(l, v, &x)) == offer_no_peer_id(self.transfer(l, v, &y))
+        }) && self.outleaks[v].iter().all(|&(li, _)| {
+            offer_no_peer_id(self.leak(li, v, &x)) == offer_no_peer_id(self.leak(li, v, &y))
+        })
     }
 
     /// The tied path of `tied` that the collected selection of `v` marks,

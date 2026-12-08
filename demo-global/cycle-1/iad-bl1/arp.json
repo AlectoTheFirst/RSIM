@@ -1,0 +1,60 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Ethernet1/1",
+              "ip-addr-out": "10.2.103.0",
+              "mac": "025e.001f.0004",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 1,
+        "vrf-name-out": "PROD"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "Ethernet1/2",
+              "ip-addr-out": "10.0.100.0",
+              "mac": "025e.0009.000d",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/49",
+              "ip-addr-out": "10.2.100.24",
+              "mac": "025e.0011.0009",
+              "time-stamp": "00:04:12"
+            },
+            {
+              "intf-out": "Ethernet1/50",
+              "ip-addr-out": "10.2.100.26",
+              "mac": "025e.0012.0009",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 3,
+        "vrf-name-out": "default"
+      },
+      {
+        "TABLE_adj": {
+          "ROW_adj": [
+            {
+              "intf-out": "mgmt0",
+              "ip-addr-out": "10.255.2.1",
+              "mac": "025e.fe00.0001",
+              "time-stamp": "00:04:12"
+            }
+          ]
+        },
+        "cnt-total": 1,
+        "vrf-name-out": "management"
+      }
+    ]
+  }
+}

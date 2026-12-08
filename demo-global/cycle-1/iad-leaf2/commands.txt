@@ -1,0 +1,68 @@
+config.txt	show running-config
+version.json	show version | json
+interfaces.json	show interface | json
+lldp.json	show lldp neighbors detail | json
+cdp.json	show cdp neighbors | json
+vlans.json	show vlan | json
+bundle_members.txt	show port-channel summary
+vrfs.json	show vrf | json
+rib.json	show ip route vrf all | json
+mac_table.json	show mac address-table | json
+arp.json	show ip arp vrf all | json
+rib_ipv6.json	show ipv6 route vrf all | json
+ipv6_neighbors.json	show ipv6 neighbor vrf all | json
+vrf_interfaces.json	show vrf interface | json
+acl.json	show ip access-lists | json
+trunks.json	show interface trunk | json
+hsrp.json	show hsrp all | json
+vrrp.json	show vrrp detail | json
+vpc.json	show vpc | json
+stp.json	show spanning-tree | json
+nve_peers.json	show nve peers | json
+nve_vnis.json	show nve vni | json
+nve_ir.json	show nve vni ingress-replication | json
+spanning_tree.txt	show spanning-tree
+evpn_macs.json	show l2route evpn mac all | json
+evpn_mac_ips.json	show l2route evpn mac-ip all | json
+mroutes.json	show ip mroute vrf all | json
+pim_neighbors.json	show ip pim neighbor vrf all | json
+bgp_sessions.json	show bgp sessions vrf all | json
+bgp_neighbors.json	show bgp vrf all neighbors | json
+ospf.json	show ip ospf vrf all | json
+ospf_interfaces.json	show ip ospf interface vrf all | json
+ospf_neighbors.json	show ip ospf neighbors vrf all | json
+ospf_lsdb_router.json	show ip ospf database router detail vrf all | json
+ospf_lsdb_network.json	show ip ospf database network detail vrf all | json
+ospf_lsdb_summary.json	show ip ospf database summary detail vrf all | json
+ospf_lsdb_asbr_summary.json	show ip ospf database asbr-summary detail vrf all | json
+ospf_lsdb_external.json	show ip ospf database external detail vrf all | json
+ospf_lsdb_nssa_external.json	show ip ospf database nssa-external detail vrf all | json
+ospfv3.json	show ospfv3 vrf all | json
+ospfv3_interfaces.json	show ospfv3 interface vrf all | json
+ospfv3_neighbors.json	show ospfv3 neighbors vrf all | json
+ospfv3_lsdb_router.json	show ospfv3 database router detail vrf all | json
+ospfv3_lsdb_network.json	show ospfv3 database network detail vrf all | json
+ospfv3_lsdb_inter_area_prefix.json	show ospfv3 database inter-area-prefix detail vrf all | json
+ospfv3_lsdb_inter_area_router.json	show ospfv3 database inter-area-router detail vrf all | json
+ospfv3_lsdb_external.json	show ospfv3 database external detail vrf all | json
+ospfv3_lsdb_nssa.json	show ospfv3 database nssa detail vrf all | json
+ospfv3_lsdb_link.json	show ospfv3 database link detail vrf all | json
+ospfv3_lsdb_intra_area_prefix.json	show ospfv3 database intra-area-prefix detail vrf all | json
+bgp_routes.default.10.2.100.4.received-routes.json	show bgp ipv4 unicast neighbors 10.2.100.4 received-routes | json
+bgp_routes.default.10.2.100.4.routes.json	show bgp ipv4 unicast neighbors 10.2.100.4 routes | json
+bgp_routes.default.10.2.100.4.advertised-routes.json	show bgp ipv4 unicast neighbors 10.2.100.4 advertised-routes | json
+bgp_routes.default.10.2.0.1.received-routes.json	show bgp ipv4 unicast neighbors 10.2.0.1 received-routes | json
+bgp_routes.default.10.2.0.1.routes.json	show bgp ipv4 unicast neighbors 10.2.0.1 routes | json
+bgp_routes.default.10.2.0.1.advertised-routes.json	show bgp ipv4 unicast neighbors 10.2.0.1 advertised-routes | json
+bgp_routes.default.10.2.100.6.received-routes.json	show bgp ipv4 unicast neighbors 10.2.100.6 received-routes | json
+bgp_routes.default.10.2.100.6.routes.json	show bgp ipv4 unicast neighbors 10.2.100.6 routes | json
+bgp_routes.default.10.2.100.6.advertised-routes.json	show bgp ipv4 unicast neighbors 10.2.100.6 advertised-routes | json
+bgp_routes.default.10.2.0.2.received-routes.json	show bgp ipv4 unicast neighbors 10.2.0.2 received-routes | json
+bgp_routes.default.10.2.0.2.routes.json	show bgp ipv4 unicast neighbors 10.2.0.2 routes | json
+bgp_routes.default.10.2.0.2.advertised-routes.json	show bgp ipv4 unicast neighbors 10.2.0.2 advertised-routes | json
+bgp_routes.default.2001-db8-a02-6404--1.received-routes.json	show bgp ipv6 unicast neighbors 2001:db8:a02:6404::1 received-routes | json
+bgp_routes.default.2001-db8-a02-6404--1.routes.json	show bgp ipv6 unicast neighbors 2001:db8:a02:6404::1 routes | json
+bgp_routes.default.2001-db8-a02-6404--1.advertised-routes.json	show bgp ipv6 unicast neighbors 2001:db8:a02:6404::1 advertised-routes | json
+bgp_routes.default.2001-db8-a02-6406--1.received-routes.json	show bgp ipv6 unicast neighbors 2001:db8:a02:6406::1 received-routes | json
+bgp_routes.default.2001-db8-a02-6406--1.routes.json	show bgp ipv6 unicast neighbors 2001:db8:a02:6406::1 routes | json
+bgp_routes.default.2001-db8-a02-6406--1.advertised-routes.json	show bgp ipv6 unicast neighbors 2001:db8:a02:6406::1 advertised-routes | json

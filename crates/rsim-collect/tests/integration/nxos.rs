@@ -490,6 +490,53 @@ async fn an_answer_of_another_shape_is_an_extract_error() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_ipv6_sections_add_their_routes_and_neighbours_and_a_time_makes_no_snapshot() {
+    let mut e = env();
+    e.c.run_cycle().await.unwrap();
+    for s in ["rib_ipv6", "ipv6_neighbors"] {
+        assert!(matches!(status(&e, s), SectionStatus::Absent { .. }), "{s}");
+    }
+    let (routes, neighbours) = (rows(&e, &ROUTES).len(), rows(&e, &NEIGHBOURS).len());
+    set(&e.t, "rib_ipv6", &fixture("route_ipv6.json"));
+    let nd = fixture("ipv6_neighbors.json");
+    set(&e.t, "ipv6_neighbors", &nd);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let r = e.c.run_cycle().await.unwrap();
+    assert!(r.snapshot.is_some() && r.extract_errors.is_empty(), "{r:?}");
+    let all = rows(&e, &ROUTES);
+    assert_eq!(all.len(), routes + 2);
+    assert!(all.contains(&v(&[
+        "default",
+        "2001:db8:100::/48",
+        "bgp-65001",
+        "true",
+        "20",
+        "0",
+        "2001:db8:0:1::2",
+        "Ethernet1/1",
+        "-"
+    ])));
+    let all = rows(&e, &NEIGHBOURS);
+    assert_eq!(all.len(), neighbours + 2);
+    assert!(all.contains(&v(&[
+        "Ethernet1/1",
+        "fe80::200:5eff:fe00:5311",
+        "00:00:5e:00:53:11",
+        "-"
+    ])));
+    set(&e.t, "ipv6_neighbors", &nd.replace("00:04:12", "00:09:59"));
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_none());
+    set(
+        &e.t,
+        "ipv6_neighbors",
+        &nd.replace("0000.5e00.5311", "0000.5e00.5399"),
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_absent_arp_section_leaves_no_rows() {
     let mut e = env();
     e.c.run_cycle().await.unwrap();

@@ -1,0 +1,85 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_afi": {
+          "ROW_afi": [
+            {
+              "TABLE_adj": {
+                "ROW_adj": [
+                  {
+                    "intf-out": "Ethernet1/1",
+                    "ipv6-addr": "2001:db8:a02:6400::2",
+                    "mac": "025e.0013.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/2",
+                    "ipv6-addr": "2001:db8:a02:6404::2",
+                    "mac": "025e.0014.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/3",
+                    "ipv6-addr": "2001:db8:a02:6408::2",
+                    "mac": "025e.0015.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/4",
+                    "ipv6-addr": "2001:db8:a02:640c::2",
+                    "mac": "025e.0016.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/5",
+                    "ipv6-addr": "2001:db8:a02:6410::2",
+                    "mac": "025e.0017.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/6",
+                    "ipv6-addr": "2001:db8:a02:6414::2",
+                    "mac": "025e.0018.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/7",
+                    "ipv6-addr": "2001:db8:a02:6418::2",
+                    "mac": "025e.0019.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  },
+                  {
+                    "intf-out": "Ethernet1/8",
+                    "ipv6-addr": "2001:db8:a02:641c::2",
+                    "mac": "025e.001a.0003",
+                    "owner": "icmpv6",
+                    "pref": "50",
+                    "time-stamp": "00:04:12"
+                  }
+                ]
+              },
+              "afi": "ipv6",
+              "count": 8
+            }
+          ]
+        },
+        "vrf-name-out": "default"
+      }
+    ]
+  }
+}

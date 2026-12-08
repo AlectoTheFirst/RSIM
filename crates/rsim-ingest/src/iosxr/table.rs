@@ -64,6 +64,8 @@ const ENTRIES: &[Entry] = &[
     e("interface */ipv6 address ..", Handled, Subtree),
     e("interface */ipv4 access-group * ingress", Handled, Subtree),
     e("interface */ipv4 access-group * egress", Handled, Subtree),
+    e("interface */ipv6 access-group * ingress", Handled, Subtree),
+    e("interface */ipv6 access-group * egress", Handled, Subtree),
     e("interface */encapsulation dot1q ..", Handled, Subtree),
     e("interface */bundle id * mode ..", Handled, Subtree),
     e("interface */service-policy input *", Handled, Subtree),
@@ -71,6 +73,7 @@ const ENTRIES: &[Entry] = &[
     e("interface */mtu *", Handled, Subtree),
     e("interface */ipv4 mtu *", Handled, Subtree),
     e("interface */ipv6 mtu *", Handled, Subtree),
+    e("interface */ipv6 nd ..", Irrelevant, Subtree),
     e("interface */bandwidth *", Handled, Subtree),
     e("interface */description ..", Handled, Subtree),
     e("interface */load-interval ..", Irrelevant, Subtree),
@@ -87,7 +90,8 @@ const ENTRIES: &[Entry] = &[
     e("vrf */description ..", Irrelevant, Subtree),
     e("ipv4 access-list *", Handled, Node),
     e("ipv4 access-list */*", Handled, Subtree),
-    e("ipv6 access-list ..", Irrelevant, Subtree),
+    e("ipv6 access-list *", Handled, Node),
+    e("ipv6 access-list */*", Handled, Subtree),
 ];
 
 /// The lines of an IPv4 HSRP group: the addresses, the priority, the
@@ -123,9 +127,9 @@ const VRRP_GROUP: &[(&str, State)] = &[
     ("bfd ..", Irrelevant),
 ];
 
-/// The entries of `router hsrp` and `router vrrp`. IPv6 groups are
-/// known-irrelevant, because each IPv6 packet is unknown at the route
-/// lookup.
+/// The entries of `router hsrp` and `router vrrp`. The lines of the IPv6
+/// groups are known-irrelevant. The interface of such a group is in
+/// `Config::hsrp_other` or `Config::vrrp_other`.
 fn push_groups(t: &mut Table) {
     for (router, word, delay, lines) in [
         ("router hsrp", "hsrp", "hsrp delay ..", HSRP_GROUP),
@@ -179,8 +183,7 @@ const PROCESSES: &[&str] = &[
 /// policies and the sets are known-irrelevant only if each VRF with a
 /// dynamic protocol has rows. The `end-policy` and
 /// `end-set` lines that close a policy or a set get the state of the policy
-/// or the set. IPv6 access lists are known-irrelevant, because each IPv6
-/// packet is unknown at the route lookup.
+/// or the set.
 pub fn table(tables: &RouteTables) -> Table {
     let mut t = Table::new(ENTRIES).with_mask(super::mask);
     push_groups(&mut t);
