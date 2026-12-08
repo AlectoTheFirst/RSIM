@@ -196,6 +196,9 @@ pub struct Summary {
     pub arp: Vec<(Option<u16>, IpAddr, Mac, SourceSpan)>,
     pub neighbours: Vec<Neighbour>,
     pub neighbour_section: bool,
+    /// The ports whose neighbour record is an uplink record. The neighbour
+    /// section of the far end has no row for such a record.
+    pub uplink_records: BTreeSet<String>,
     /// The next hops of the routes of the switch.
     pub next_hops: BTreeSet<IpAddr>,
     /// The physical facts of each port.
@@ -1009,7 +1012,8 @@ pub fn join_with(
     }
 
     // The links: a port that names a far end, confirmed by the far end if it
-    // has a neighbour section.
+    // has a neighbour section. An uplink record needs no report back from a
+    // far port with no neighbour row.
     let mut links: Vec<(End, End, Vec<SourceSpan>)> = Vec::new();
     for (here, (far, spans)) in &named {
         let Some(far) = far else {
@@ -1025,7 +1029,11 @@ pub fn join_with(
         } else {
             match named.get(far) {
                 Some((Some(back), _)) => back == here,
-                _ => false,
+                Some((None, _)) => false,
+                None => {
+                    let s = &switches[&here.0];
+                    s.uplink_records.iter().any(|p| s.port(p) == here.1)
+                }
             }
         };
         if !confirmed {
