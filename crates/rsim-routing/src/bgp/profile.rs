@@ -87,11 +87,29 @@
 //!   states that a receiver acts only through a route policy, and that the
 //!   community goes to an eBGP peer only with `send-community-gshut-ebgp`
 //!   (https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/bgp/bgp-config-cisco8000/r-wrapper-for-graceful-maintenance/c-bgp-graceful-maintenance.html).
+//!   The same guide states that the routes received from a neighbour in
+//!   graceful maintenance get a local `graceful-shut` attribute with the
+//!   lowest preference in the route selection. The step of that attribute
+//!   in the decision is not stated.
 //!   The IP Routing Configuration Guide, Cisco IOS XE 17.x, "BGP Graceful
 //!   Shutdown", gives only a receiver policy and states that the sender
 //!   sends the community, with no rule for a neighbour with no
 //!   `send-community` line
 //!   (https://www.cisco.com/c/en/us/td/docs/routers/ios/config/17-x/ip-routing/b-ip-routing/m_irg-grace-shut.html).
+//!   That guide gives no rule for the paths that a router receives from a
+//!   neighbour in graceful shutdown.
+//! - A path received from a neighbour in graceful shutdown: FRR
+//!   `bgpd/bgp_route.c` `bgp_update` (tag frr-10.7.1) adds the community
+//!   with the local preference 0 (`bgp_attr_add_gshut_community`) to a path
+//!   from an eBGP peer with `PEER_FLAG_GRACEFUL_SHUTDOWN`, after the inbound
+//!   route map, and changes no path from an iBGP or a confederation peer
+//!   (https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c).
+//!   The NX-OS, IOS-XE and IOS-XR guides above give no such rule, so the
+//!   path is not known on these platforms.
+//! - The NX-OS guide above gives no local preference that the router sends
+//!   to an iBGP or a confederation peer for a path with the
+//!   GRACEFUL_SHUTDOWN community under `graceful-shutdown aware`, so that
+//!   path is not known.
 //! - A path that is leaked from another VRF or imported from EVPN: FRR
 //!   `bgpd/bgp_route.c` `subgroup_announce_check` (tag frr-10.7.1) sends an
 //!   imported path to an iBGP peer with no reflection check, and sets the
@@ -208,9 +226,22 @@ pub enum GshutReceive {
     /// The receiver lowers the preference by a value that is not known.
     NotKnown,
     /// The path keeps its local preference, and ranks below each path with
-    /// no GRACEFUL_SHUTDOWN community in the decision. `no
-    /// graceful-shutdown aware` turns the rule off.
+    /// no GRACEFUL_SHUTDOWN community in the decision. The local preference
+    /// that the router sends to an iBGP or a confederation peer for the
+    /// path is not known. `no graceful-shutdown aware` turns the rule off.
     LowestPreference,
+}
+
+/// The action of a receiver on a path from a neighbour with
+/// `graceful_shutdown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GshutNeighbor {
+    /// A path from an eBGP peer gets the GRACEFUL_SHUTDOWN community and
+    /// the local preference 0 after the import policy. A path from another
+    /// peer keeps its attributes.
+    EbgpTagged,
+    /// The rule is not known.
+    NotKnown,
 }
 
 /// The sessions on which a sender with `graceful-shutdown` sends the
@@ -307,6 +338,7 @@ pub struct BgpProfile {
     pub remove_private: RemovePrivate,
     pub gshut_receive: GshutReceive,
     pub gshut_send: GshutSend,
+    pub gshut_neighbor: GshutNeighbor,
     pub leaked_ibgp: LeakedIbgp,
     pub network_med: NetworkMed,
 }
@@ -356,6 +388,7 @@ impl BgpProfile {
             },
             gshut_receive: GshutReceive::Ignore,
             gshut_send: GshutSend::WithSendCommunity,
+            gshut_neighbor: GshutNeighbor::NotKnown,
             leaked_ibgp: LeakedIbgp::NotKnown,
             network_med: NetworkMed::FromIgp,
         };
@@ -428,6 +461,7 @@ impl BgpProfile {
                     },
                     gshut_receive: GshutReceive::EbgpLowest,
                     gshut_send: GshutSend::WithSendCommunity,
+                    gshut_neighbor: GshutNeighbor::EbgpTagged,
                     leaked_ibgp: LeakedIbgp::NextHopSelf,
                     network_med: NetworkMed::Fixed(0),
                     ..base

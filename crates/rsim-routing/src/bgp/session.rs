@@ -52,6 +52,9 @@
 //!   on the sessions of the send rule of the profile, a send rule that is
 //!   not known gives `Unknown`, and the path gets the local
 //!   preference 0 to an iBGP or a confederation peer.
+//! - Under `GshutReceive::LowestPreference` with no `no graceful-shutdown
+//!   aware`, a path with the GRACEFUL_SHUTDOWN community to an iBGP or a
+//!   confederation peer gives `Unknown`.
 //! - The sent path has the sender as its peer, the IGP cost 0, no tag and no
 //!   leak.
 //!
@@ -66,9 +69,9 @@
 //!   loses its local preference and, with a `local-as` with no
 //!   `no-prepend`, gets the local AS prepended.
 //! - The import policy of the neighbour runs on this path.
-//! - With `graceful_shutdown` of the neighbour, the path gets the local
-//!   preference 0. Else a path with the GRACEFUL_SHUTDOWN community follows
-//!   the receive rule of the profile.
+//! - With `graceful_shutdown` of the neighbour, the path follows the
+//!   `GshutNeighbor` rule of the profile. Then a path with the
+//!   GRACEFUL_SHUTDOWN community follows the receive rule of the profile.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -78,7 +81,7 @@ use super::policy::{
     policy_reads,
 };
 use super::process::{BgpProcess, Neighbor, NextHopSelf, PolicySet, RemovePrivateAs};
-use super::profile::{BgpProfile, GshutReceive, GshutSend, LeakedIbgp, PrivateRule};
+use super::profile::{BgpProfile, GshutNeighbor, GshutReceive, GshutSend, LeakedIbgp, PrivateRule};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
     AsPath, Asn, BgpPath, Community, Family, Peer, Reason, RouteKey, SegmentKind, SessionKind,
@@ -398,6 +401,19 @@ fn export_with(
     if !neighbor.send_community_extended {
         q.ext_communities.clear();
     }
+    if out != SessionKind::Ebgp
+        && profile.gshut_receive == GshutReceive::LowestPreference
+        && sender.options.graceful_shutdown_aware != Some(false)
+        && best.communities.contains(&Community::GRACEFUL_SHUTDOWN)
+    {
+        return Offer::Unknown(Unknown::new(
+            Reason::VendorRuleNotKnown,
+            format!(
+                "local preference of a graceful shutdown path to neighbor {} at {}",
+                neighbor.address, sender.device
+            ),
+        ));
+    }
     if neighbor.graceful_shutdown {
         let send = match profile.gshut_send {
             GshutSend::WithSendCommunity => neighbor.send_community,
@@ -648,10 +664,10 @@ pub(crate) fn receive_with_local(
         local_address.or(neighbor.local_address),
     );
     let offer = match policy_offer(result) {
-        Offer::Path(mut path) if neighbor.graceful_shutdown => {
-            path.local_pref = Some(0);
-            Offer::Path(path)
-        }
+        Offer::Path(path) => drained_receipt(profile, receiver, neighbor, kind, path),
+        other => other,
+    };
+    let offer = match offer {
         Offer::Path(mut path) if path.communities.contains(&Community::GRACEFUL_SHUTDOWN) => {
             match profile.gshut_receive {
                 GshutReceive::Ignore => Offer::Path(path),
@@ -676,6 +692,36 @@ pub(crate) fn receive_with_local(
     match (offer, id_unknown) {
         (Offer::Path(_), Some(why)) => Offer::Unknown(Unknown::new(Reason::RouterIdNotKnown, why)),
         (offer, _) => offer,
+    }
+}
+
+/// The receipt rule of `graceful_shutdown` of `neighbor` on `path`, a path
+/// of a session of `kind` at `receiver` after the import policy.
+pub(crate) fn drained_receipt(
+    profile: BgpProfile,
+    receiver: &BgpProcess,
+    neighbor: &Neighbor,
+    kind: SessionKind,
+    mut path: BgpPath,
+) -> Offer {
+    if !neighbor.graceful_shutdown {
+        return Offer::Path(path);
+    }
+    match profile.gshut_neighbor {
+        GshutNeighbor::EbgpTagged => {
+            if kind == SessionKind::Ebgp {
+                path.communities.insert(Community::GRACEFUL_SHUTDOWN);
+                path.local_pref = Some(0);
+            }
+            Offer::Path(path)
+        }
+        GshutNeighbor::NotKnown => Offer::Unknown(Unknown::new(
+            Reason::VendorRuleNotKnown,
+            format!(
+                "path from neighbor {} in graceful shutdown at {}",
+                neighbor.address, receiver.device
+            ),
+        )),
     }
 }
 

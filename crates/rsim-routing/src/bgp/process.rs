@@ -134,8 +134,9 @@ pub struct Neighbor {
     /// The families that the config deactivates (`no neighbor activate`).
     pub deactivated: BTreeSet<Family>,
     pub shutdown: bool,
-    /// RFC 8326 graceful shutdown: tag exported paths with `GRACEFUL_SHUTDOWN`
-    /// (`65535:0`) and lower local preference to 0 on exported/received paths.
+    /// RFC 8326 graceful shutdown of the neighbour. The sent and the
+    /// received paths follow the `GshutSend` and `GshutNeighbor` rules of
+    /// the BGP profile.
     pub graceful_shutdown: bool,
     pub spans: Vec<SourceSpan>,
 }

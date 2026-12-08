@@ -2009,12 +2009,13 @@ impl L<'_> {
             let ingress = interface_scope(&mut m.inbound_interface);
             let egress = interface_scope(&mut m.outbound_interface);
             let p = self.predicate(&m, &r.unhandled, Some(family), &rname);
-            out.push((
-                ingress,
-                egress,
-                states,
-                FRule::new(rname, p, action).with_span(span),
-            ));
+            let rule = if r.unknown_set {
+                self.note(format!("{rname}: action of the set options not known"));
+                FRule::unhandled_within(rname, p, span)
+            } else {
+                FRule::new(rname, p, action).with_span(span)
+            };
+            out.push((ingress, egress, states, rule));
         }
         let dname = format!("{name}/default");
         let span = self.span(rs.lines);

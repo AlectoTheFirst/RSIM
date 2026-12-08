@@ -169,6 +169,9 @@ pub struct Rule {
     /// The options with no handler. A rule with such an option is
     /// unhandled.
     pub unhandled: Vec<String>,
+    /// True if a `set` option of the rule has no handler. The action of the
+    /// rule on the matched packets is then not known.
+    pub unknown_set: bool,
     pub lines: Lines,
 }
 
@@ -420,10 +423,10 @@ pub fn read(doc: &Document) -> Config {
     }
     if let Some(nat) = r.at(root, &["nat"]) {
         if let Some(src) = r.at(nat, &["source", "rule"]) {
-            c.source_nat = read_rules(&mut r, src);
+            c.source_nat = read_rules(&mut r, src, false);
         }
         if let Some(dst) = r.at(nat, &["destination", "rule"]) {
-            c.destination_nat = read_rules(&mut r, dst);
+            c.destination_nat = read_rules(&mut r, dst, false);
         }
     }
     if let Some(policy) = root.get("policy") {
@@ -438,7 +441,7 @@ pub fn read(doc: &Document) -> Config {
                 r.mark(p);
                 let rules = r
                     .at(p, &["rule"])
-                    .map(|x| read_rules(&mut r, x))
+                    .map(|x| read_rules(&mut r, x, true))
                     .unwrap_or_default();
                 c.policy_routes.push(PolicyRoute {
                     family,
@@ -745,7 +748,7 @@ fn read_firewall(r: &mut Reader, fw: &Stanza, c: &mut Config) {
             r.mark(n);
             let rules = r
                 .at(n, &["rule"])
-                .map(|x| read_rules(r, x))
+                .map(|x| read_rules(r, x, false))
                 .unwrap_or_default();
             c.rule_sets.push(RuleSet {
                 family,
@@ -875,7 +878,9 @@ fn read_groups(g: &Stanza, field: &str) -> Groups {
     out
 }
 
-fn read_rules(r: &mut Reader, rules: &Stanza) -> Vec<Rule> {
+/// The rules of `rules`. Only a policy route rule (`reads_table`) reads
+/// `set table`.
+fn read_rules(r: &mut Reader, rules: &Stanza, reads_table: bool) -> Vec<Rule> {
     let mut out = Vec::new();
     for x in members(rules) {
         r.mark(x);
@@ -944,14 +949,20 @@ fn read_rules(r: &mut Reader, rules: &Stanza) -> Vec<Rule> {
             }
             None => (None, None),
         };
+        let mut unknown_set = false;
         let table = x.get("set").and_then(|s| {
             r.mark(s);
             for o in members(s) {
-                if o.key != "table" {
+                if !(reads_table && o.key == "table") {
                     unhandled.push(format!("set {}", o.key));
+                    unknown_set = true;
                 }
             }
-            r.text(s, "table")
+            if reads_table {
+                r.text(s, "table")
+            } else {
+                None
+            }
         });
         let state = r.texts(x, "state");
         if state.is_empty() && x.get("state").is_some() {
@@ -974,6 +985,7 @@ fn read_rules(r: &mut Reader, rules: &Stanza) -> Vec<Rule> {
             translation_port,
             table,
             unhandled,
+            unknown_set,
             lines: Lines::of(x),
         });
     }
