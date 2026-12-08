@@ -375,38 +375,67 @@ fn order(list: &mut [Candidate]) {
 /// The bound on the passes of the next hop resolution.
 pub const PASSES: usize = 64;
 
-/// The distance and the metric of each known route of `fib`, the install of
-/// `candidates`, from the candidates of its prefix with its kind. The
-/// distance is known when these candidates have one distance, and the
-/// metric when they have one metric.
+/// The distances and the metrics of the installed candidates of each known
+/// route of `fib`, the install of `candidates`. The installed candidates of
+/// a prefix have the kind of its route and the distance at which the
+/// selection over the routes of `fib` gives that route, with
+/// `COMPUTED_THROUGH_DEFAULT` true or false. If neither selection gives
+/// the route, they are the candidates of its kind at each distance. A
+/// candidate with no next hop that resolves in that selection, or in
+/// neither selection, is not installed. A candidate with no metric adds
+/// `None` to the metrics.
 pub fn installed_attributes(
     candidates: &[Candidate],
     fib: &Fib,
-) -> BTreeMap<Prefix, (Option<u8>, Option<u32>)> {
-    let mut by_prefix: BTreeMap<Prefix, Vec<&Candidate>> = BTreeMap::new();
+) -> BTreeMap<Prefix, (BTreeSet<u8>, BTreeSet<Option<u32>>)> {
+    let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
-        by_prefix.entry(c.prefix).or_default().push(c);
+        by_prefix.entry(c.prefix).or_default().push(c.clone());
+    }
+    for list in by_prefix.values_mut() {
+        order(list);
+    }
+    let routes: BTreeMap<Prefix, Installed> = fib
+        .entries()
+        .into_iter()
+        .map(|(p, r)| (p, (r, BTreeSet::new())))
+        .collect();
+    let mut trie: TriePrefixTable<bool> = TriePrefixTable::new();
+    for p in routes.keys() {
+        trie.insert(*p, true);
     }
     let mut out = BTreeMap::new();
     for (p, r) in fib.entries() {
         if unknown(&r) {
             continue;
         }
-        let same: Vec<&Candidate> = by_prefix
-            .get(&p)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|c| c.route.kind == r.kind)
-            .collect();
-        let one = |values: Vec<Option<u32>>| -> Option<u32> {
-            let first = *values.first()?;
-            values.iter().all(|v| *v == first).then_some(first)?
+        let list = by_prefix.get(&p).map(Vec::as_slice).unwrap_or(&[]);
+        let table = |through_default| Table {
+            routes: &routes,
+            trie: &trie,
+            through_default,
         };
-        let distance = one(same.iter().map(|c| Some(u32::from(c.distance))).collect())
-            .and_then(|d| u8::try_from(d).ok());
-        let metric = one(same.iter().map(|c| c.metric).collect());
-        out.insert(p, (distance, metric));
+        let selected = [false, true].into_iter().find_map(|through_default| {
+            select(list, &table(through_default))
+                .filter(|((route, _), _)| *route == r)
+                .map(|(_, (distance, _))| (distance, through_default))
+        });
+        let same: Vec<&Candidate> = list
+            .iter()
+            .filter(|c| c.route.kind == r.kind)
+            .filter(|c| selected.is_none_or(|(d, _)| c.distance == d))
+            .filter(|c| {
+                let absent =
+                    |through_default| matches!(state(c, &table(through_default)), State::Absent);
+                match selected {
+                    Some((_, through_default)) => !absent(through_default),
+                    None => !(absent(false) && absent(true)),
+                }
+            })
+            .collect();
+        let distances = same.iter().map(|c| c.distance).collect();
+        let metrics = same.iter().map(|c| c.metric).collect();
+        out.insert(p, (distances, metrics));
     }
     out
 }

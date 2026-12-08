@@ -6130,30 +6130,69 @@ fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::
 
 /// The database guard rows of a device: each built database against the
 /// collected database of the same VRF, version and process, else the one
-/// collected database of the same VRF and version. A version whose
-/// collected sections are not read in full is not compared.
+/// collected database of the same VRF and version when it is the one built
+/// database of that VRF and version and no other built database takes it,
+/// else an empty database.
+/// Then each collected database that no built database takes, against an
+/// empty database. A version whose collected sections are not read in full
+/// is not compared.
 fn ospf_guard(
     built: &[rsim_routing::ospf::Database],
     collected: &crate::ospf::DeviceOspf,
 ) -> Vec<rsim_guard::ospf::LsaRow> {
     use crate::bgp::Outcome;
-    let mut rows = Vec::new();
-    for b in built {
-        let complete = matches!(
-            collected.outcomes.get(&b.version).map(|o| o.outcome),
+    use rsim_routing::ospf::Database;
+    let complete = |v: rsim_routing::ospf::Version| {
+        matches!(
+            collected.outcomes.get(&v).map(|o| o.outcome),
             Some(Outcome::Complete | Outcome::CompleteEmpty)
-        );
-        if !complete {
+        )
+    };
+    let mut rows = Vec::new();
+    let mut taken: BTreeSet<usize> = BTreeSet::new();
+    for b in built {
+        if !complete(b.version) {
             continue;
         }
-        let same: Vec<&rsim_routing::ospf::Database> = collected.of(b.version, &b.vrf).collect();
+        let same: Vec<usize> = collected
+            .databases
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.version == b.version && c.vrf == b.vrf)
+            .map(|(i, _)| i)
+            .collect();
+        let built_same = built
+            .iter()
+            .filter(|x| x.version == b.version && x.vrf == b.vrf)
+            .count();
         let pick = same
             .iter()
-            .find(|c| c.process == b.process)
-            .or_else(|| (same.len() == 1).then(|| &same[0]));
-        if let Some(c) = pick {
-            rows.extend(rsim_guard::ospf::compare_databases(b, c));
+            .copied()
+            .find(|i| collected.databases[*i].process == b.process)
+            .or(match same.as_slice() {
+                [one] if !taken.contains(one) && built_same == 1 => Some(*one),
+                _ => None,
+            });
+        match pick {
+            Some(i) => {
+                taken.insert(i);
+                rows.extend(rsim_guard::ospf::compare_databases(
+                    b,
+                    &collected.databases[i],
+                ));
+            }
+            None => {
+                let empty = Database::new(b.version, &b.vrf, &b.process);
+                rows.extend(rsim_guard::ospf::compare_databases(b, &empty));
+            }
         }
+    }
+    for (i, c) in collected.databases.iter().enumerate() {
+        if taken.contains(&i) || !complete(c.version) {
+            continue;
+        }
+        let empty = Database::new(c.version, &c.vrf, &c.process);
+        rows.extend(rsim_guard::ospf::compare_databases(&empty, c));
     }
     rows
 }
@@ -6744,6 +6783,85 @@ mod layer_tests {
         assert!(c_osc.route.next_hops().is_empty());
         assert_eq!(c_stable.route.unknown_reason(), None);
         assert_eq!(c_stable.route.next_hops().len(), 1);
+    }
+
+    /// An OSPFv2 database of the VRF `vrf` and the process `process` with
+    /// the router LSA of 192.0.2.1 in area 0.0.0.0.
+    fn ospf_database(vrf: &str, process: &str) -> rsim_routing::ospf::Database {
+        use rsim_routing::ospf::{Body, Database, LinkKind, Lsa, LsaType, RouterLink, Version};
+        let rid: std::net::Ipv4Addr = "192.0.2.1".parse().unwrap();
+        let mut db = Database::new(Version::V2, vrf, process);
+        db.router_id = Some(rid);
+        db.insert(Lsa {
+            lsa_type: LsaType::Router,
+            area: Some("0.0.0.0".parse().unwrap()),
+            lsid: rid,
+            adv_router: rid,
+            seq: Some(0x8000_0001),
+            age: Some(10),
+            body: Body::Router {
+                links: vec![RouterLink {
+                    kind: LinkKind::Stub,
+                    id: "203.0.113.0".parse().unwrap(),
+                    data: Some("255.255.255.0".parse().unwrap()),
+                    metric: 10,
+                    interface_id: None,
+                    neighbor_interface_id: None,
+                }],
+            },
+            span: SourceSpan::line("r1/ospf", 1),
+        });
+        db
+    }
+
+    #[test]
+    fn the_database_guard_compares_a_database_that_only_one_side_holds() {
+        use rsim_guard::ospf::Category;
+        let collected = crate::ospf::DeviceOspf::built(vec![
+            ospf_database("default", "1"),
+            ospf_database("RED", "2"),
+        ]);
+        let built = [ospf_database("default", "1")];
+        let rows = ospf_guard(&built, &collected);
+        let got: Vec<(String, Category)> =
+            rows.iter().map(|r| (r.vrf.clone(), r.category)).collect();
+        assert_eq!(
+            got,
+            [
+                ("default".to_string(), Category::Match),
+                ("RED".to_string(), Category::OnlyCollected),
+            ]
+        );
+
+        let built = [ospf_database("default", "1"), ospf_database("BLUE", "3")];
+        let collected = crate::ospf::DeviceOspf::built(vec![ospf_database("default", "1")]);
+        let rows = ospf_guard(&built, &collected);
+        let got: Vec<(String, Category)> =
+            rows.iter().map(|r| (r.vrf.clone(), r.category)).collect();
+        assert_eq!(
+            got,
+            [
+                ("default".to_string(), Category::Match),
+                ("BLUE".to_string(), Category::OnlyBuilt),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_collected_database_of_another_process_is_not_compared_with_2_built_databases_of_its_vrf() {
+        use rsim_guard::ospf::Category;
+        let collected = crate::ospf::DeviceOspf::built(vec![ospf_database("default", "7")]);
+        let built = [ospf_database("default", "1"), ospf_database("default", "2")];
+        let rows = ospf_guard(&built, &collected);
+        let got: Vec<Category> = rows.iter().map(|r| r.category).collect();
+        assert_eq!(
+            got,
+            [
+                Category::OnlyBuilt,
+                Category::OnlyBuilt,
+                Category::OnlyCollected
+            ]
+        );
     }
 }
 

@@ -11,7 +11,7 @@ use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::collected::{Collected, LinkRow, NeighbourRow, RouteRow, row_span};
 use rsim_ingest::estate::{Estate, Input, assemble};
 use rsim_ingest::ospf::DeviceOspf;
-use rsim_ingest::scenario::OSPF_DATABASE_DIFFERS;
+use rsim_ingest::scenario::{OSPF_DATABASE_DIFFERS, SEED_GATEWAY_NOT_CONNECTED};
 use rsim_routing::ospf::{Body, Database, LinkKind, Lsa, LsaType, Neighbor, RouterLink, Version};
 
 use delta::assemble_scenario;
@@ -1511,6 +1511,140 @@ fn a_collected_ospf_database_that_differs_from_the_base_makes_a_changed_ospf_rou
         // A route that the layer does not change keeps the collected route.
         assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
     }
+}
+
+/// A collected static route row of the VRF `default` of switch `device`.
+fn static_row(
+    device: &str,
+    prefix: &str,
+    hop: &str,
+    interface: Option<&str>,
+    distance: u8,
+) -> RouteRow {
+    RouteRow {
+        vrf: "default".into(),
+        prefix: prefix.into(),
+        protocol: "static".into(),
+        selected: true,
+        next_hop: Some(hop.into()),
+        interface: interface.map(Into::into),
+        kind: None,
+        span: row_span(device, "routes", "b1", 900),
+        distance: Some(distance),
+        metric: None,
+    }
+}
+
+/// The collected route rows of switch `device` in `inputs`.
+fn routes_of<'a>(inputs: &'a mut [Input], device: &str) -> &'a mut Vec<RouteRow> {
+    inputs
+        .iter_mut()
+        .find_map(|i| match i {
+            Input::Nxos {
+                name, collected, ..
+            } if name == device => Some(&mut collected.routes),
+            _ => None,
+        })
+        .expect("the switch is in the inputs")
+}
+
+#[test]
+fn a_recursive_seeded_static_route_whose_gateway_route_a_remote_layer_withdraws_is_unknown() {
+    let all = [1, 2, 3];
+    let with_static = || {
+        let mut inputs = ospf_inputs(true, Lsdb::Same, &all);
+        routes_of(&mut inputs, "r1").push(static_row(
+            "r1",
+            "198.51.100.128/25",
+            "203.0.113.74",
+            None,
+            1,
+        ));
+        inputs
+    };
+    let down = [Layer::parse("link-down r2:Ethernet1/3").unwrap()];
+    let t = ospf_scenario(with_static(), &down);
+    let a = run(&t, "198.51.100.130");
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string()], VerdictKind::Unknown),
+        "{:#?}",
+        text(&a)
+    );
+    assert!(
+        last_reason(&a).contains(SEED_GATEWAY_NOT_CONNECTED),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+#[test]
+fn a_seeded_floating_static_route_does_not_hide_an_ospf_route_that_a_layer_adds() {
+    let inputs = || {
+        let mut inputs = inputs_of(triangle::ospf_devices(true));
+        routes_of(&mut inputs, "r1").push(static_row(
+            "r1",
+            "198.51.100.64/26",
+            "198.51.100.6",
+            Some("Ethernet1/2"),
+            250,
+        ));
+        for i in &mut inputs {
+            if let Input::Nxos {
+                name, collected, ..
+            } = i
+                && name == "r2"
+            {
+                collected.links.push(LinkRow {
+                    interface: "Ethernet1/4".into(),
+                    mac: Some(triangle::mac(2, 4).into()),
+                    admin_up: None,
+                    oper_state: None,
+                    parent: None,
+                    vlan: None,
+                    span: row_span(name, "links", "b2", 9),
+                });
+            }
+        }
+        inputs
+    };
+    let base = twin(assemble(inputs()));
+    let a = run(&base, "198.51.100.65");
+    assert_eq!(path(&a).0, ["r1", "r3"], "{:#?}", text(&a));
+    let layers = [merge(
+        "r2",
+        "interface Ethernet1/4\n  no switchport\n  ip address 198.51.100.65/26\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n",
+    )];
+    let t = ospf_scenario(inputs(), &layers);
+    let a = run(&t, "198.51.100.65");
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string()], VerdictKind::Unknown),
+        "{:#?}",
+        text(&a)
+    );
+}
+
+#[test]
+fn an_ospf_route_of_a_differing_area_that_the_scenario_withdraws_is_unknown() {
+    let all = [1, 2, 3];
+    let down = [
+        Layer::parse("link-down r1:Ethernet1/1").unwrap(),
+        Layer::parse("link-down r1:Ethernet1/2").unwrap(),
+    ];
+    let t = ospf_scenario(ospf_inputs(true, Lsdb::Differ, &all), &down);
+    let a = run(&t, "203.0.113.74");
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string()], VerdictKind::Unknown),
+        "{:#?}",
+        text(&a)
+    );
+    assert!(
+        last_reason(&a).contains(OSPF_DATABASE_DIFFERS),
+        "{:#?}",
+        text(&a)
+    );
 }
 
 #[test]
