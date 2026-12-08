@@ -761,6 +761,42 @@ pub fn lower(
             }
         }
     }
+    // The addresses of the routed far ends of the other ports of the site,
+    // where the table has no entry for the address.
+    for &d in &devices {
+        let Some(ext) = joins.external.get(&d.name) else {
+            continue;
+        };
+        for (port, m) in &ext.far_macs {
+            if l.is_port_down(d, port) {
+                continue;
+            }
+            let spans: Vec<SourceSpan> = ext
+                .peers
+                .get(port)
+                .into_iter()
+                .flatten()
+                .flat_map(|p| p.provenance.iter().cloned())
+                .collect();
+            let addrs = ext
+                .far_addresses
+                .get(port)
+                .into_iter()
+                .flat_map(|v| v.values());
+            for (a, _) in addrs.flatten() {
+                let p = Prefix::host(*a);
+                if hosts.get(&p).is_none() {
+                    hosts.insert(
+                        p,
+                        HostMac {
+                            mac: *m,
+                            spans: spans.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
 
     for &d in &devices {
         let dports = ports(d);

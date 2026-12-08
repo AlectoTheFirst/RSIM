@@ -451,11 +451,13 @@ pub const VLAN_MAPPING_ENABLED: bool = true;
 pub const VLAN_MAPPING_RESERVED: &[(u16, u16)] = &[(1002, 1005)];
 
 /// The member states of `show etherchannel summary`, after HST
-/// `cisco_common.parse_mtu`: `P` is a member that forwards.
+/// `cisco_common.parse_mtu`: `P` is a member that forwards. The
+/// flag `I` of a member that forwards on its own is not in `known`, so the
+/// port channel of such a member gives `Unknown`.
 pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
     form: crate::bundles::Form::Summary,
     bundled: "P",
-    known: &["P", "D", "H", "I", "s", "r", "M", "w"],
+    known: &["P", "D", "H", "s", "r", "M", "w"],
 };
 
 /// The scope of each unhandled top-level stanza and VRF stanza

@@ -203,12 +203,17 @@ fn spec(e: &End, tpid: u16, port: &Port) -> Spec {
                 "the DOT1Q end on the Fabric port {port} has no tag"
             )),
         },
-        Some("QINQ") => match (vlan(e.s_tag).or(vlan(e.tag)), vlan(e.c_tag)) {
-            (Some(o), Some(i)) => Spec::Tags(Tags::two(outer(o), VlanTag::dot1q(i))),
-            (Some(o), None) => Spec::Tags(Tags::outer_only(outer(o))),
+        Some("QINQ") => match (vlan(e.s_tag).or(vlan(e.tag)), e.c_tag) {
             (None, _) => Spec::Bad(format!(
                 "the QINQ end on the Fabric port {port} has no outer tag"
             )),
+            (Some(o), None) => Spec::Tags(Tags::outer_only(outer(o))),
+            (Some(o), Some(c)) => match vlan(Some(c)) {
+                Some(i) => Spec::Tags(Tags::two(outer(o), VlanTag::dot1q(i))),
+                None => Spec::Bad(format!(
+                    "the QINQ end on the Fabric port {port} has the inner tag {c} outside the VLANs 1 to 4094"
+                )),
+            },
         },
         Some("UNTAGGED" | "NULL") => Spec::PortBased,
         Some(t) => Spec::Bad(format!(

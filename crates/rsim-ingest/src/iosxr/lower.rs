@@ -331,6 +331,22 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
 fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active: Vec<Port> = Vec::new();
+    let bundle_unknown = match &st.bundles {
+        Some(m) => {
+            let channel: BTreeMap<String, String> = cfg
+                .interfaces
+                .iter()
+                .filter_map(|i| {
+                    Some((
+                        i.name.clone(),
+                        format!("Bundle-Ether{}", i.bundle.as_ref()?.0),
+                    ))
+                })
+                .collect();
+            crate::bundles::unknown(&channel, m)
+        }
+        None => BTreeMap::new(),
+    };
     for i in &cfg.interfaces {
         let s = states.and_then(|m| m.get(&i.name));
         let admin = if i.shutdown {
@@ -354,6 +370,9 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         let mut p = port(i);
         p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
+        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+            p.unhandled.push(why.clone());
+        }
         if admin.is_none() {
             p.unhandled.push("admin state not known".into());
         }

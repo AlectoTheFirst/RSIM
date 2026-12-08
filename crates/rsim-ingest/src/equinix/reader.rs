@@ -257,6 +257,8 @@ fn cross_connects(p: J<'_>) -> Vec<String> {
 /// The first item of each uuid, in the order of the items. An item whose
 /// repeated items differ in a field other than the span (`same` false) gets
 /// the conflict `the <n> items of the <what> <uuid> differ` and a note.
+/// The first item with no conflict of its own takes the conflict of the
+/// first later item with one.
 fn unique<T>(
     list: Vec<T>,
     uuid: impl Fn(&T) -> &str,
@@ -269,12 +271,16 @@ fn unique<T>(
     // The count of the items of each entry of `out`, and whether they differ.
     let mut items: Vec<(usize, bool)> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
-    for x in list {
+    for mut x in list {
         match at.get(uuid(&x)) {
             Some(&i) => {
                 let differ = !same(&out[i], &x);
                 items[i].0 += 1;
                 items[i].1 |= differ;
+                let first = conflict(&mut out[i]);
+                if first.is_none() {
+                    *first = conflict(&mut x).take();
+                }
             }
             None => {
                 at.insert(uuid(&x).to_string(), out.len());

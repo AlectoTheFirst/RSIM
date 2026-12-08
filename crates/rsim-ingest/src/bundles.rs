@@ -37,7 +37,8 @@ pub struct Member {
     pub status: String,
     /// True for a member that forwards in an aggregate that is up, false for
     /// a known state of a member that does not, and `None` for a state word
-    /// that the reader does not know.
+    /// that the reader does not know or a member of an aggregate whose state
+    /// the answer does not give.
     pub bundled: Option<bool>,
 }
 /// The members of each port channel or bundle of the answer `text`, by the
@@ -101,11 +102,15 @@ pub fn read(text: &str, rules: &Rules, names: &Names) -> Result<BTreeMap<String,
         for (port, status) in found {
             let eligible = status == rules.bundled;
             let known = rules.known.contains(&status.as_str());
+            let bundled = match (known, up) {
+                (true, Some(up)) => Some(eligible && up),
+                (true, None) | (false, _) => None,
+            };
             out.insert(
                 names.resolve(&port),
                 Member {
                     aggregate: names.resolve(agg),
-                    bundled: known.then_some(eligible && up == Some(true)),
+                    bundled,
                     status,
                 },
             );
@@ -144,9 +149,9 @@ fn summary_head(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// The `(port, flag)` pairs of a line of a port channel summary: a word of
-/// word characters, `/`, `.` and `-`, followed by `(<letters>)`. The port
-/// starts at the first ASCII letter of the word and holds a digit after
-/// that letter.
+/// word characters, `/`, `.` and `-`, followed by `(<flag>)`, where the
+/// flag holds visible ASCII characters other than `(`. The port starts at
+/// the first ASCII letter of the word and holds a digit after that letter.
 fn summary_members(line: &str) -> Vec<(String, String)> {
     let word_char = |c: char| c.is_alphanumeric() || "_/.-".contains(c);
     let mut out = Vec::new();
@@ -165,7 +170,9 @@ fn summary_members(line: &str) -> Vec<(String, String)> {
         if let Some(close) = close
             && !word.is_empty()
             && close > 0
-            && after[..close].chars().all(|c| c.is_ascii_alphabetic())
+            && after[..close]
+                .chars()
+                .all(|c| c.is_ascii_graphic() && c != '(')
             && let Some(first) = word.find(|c: char| c.is_ascii_alphabetic())
             && word[first + 1..].chars().any(|c| c.is_ascii_digit())
         {
@@ -188,6 +195,46 @@ fn xr_member_name(token: &str) -> bool {
         }
     }
     false
+}
+
+/// The reason of each port channel or bundle of `channel`, the port channel
+/// of each member port of the config, whose state `members` does not give:
+/// each port channel of `channel` when the answer is not read, and the port
+/// channel of each member whose state the reader does not know. The keys
+/// are the names of the port channels in `channel`. The first member in the
+/// order of the ports gives the reason.
+pub fn unknown(
+    channel: &BTreeMap<String, String>,
+    members: &Result<BTreeMap<String, Member>, String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (port, ch) in channel {
+        let why = match members {
+            Err(e) => format!("section bundle_members not read: {e}"),
+            Ok(m) => match m.get(port) {
+                Some(Member {
+                    aggregate,
+                    status,
+                    bundled: None,
+                }) if aggregate.eq_ignore_ascii_case(ch) => {
+                    format!("member state {status} of {port} not known")
+                }
+                Some(_) | None => continue,
+            },
+        };
+        out.entry(ch.clone()).or_insert(why);
+    }
+    out
+}
+
+/// The reason of [`unknown`] in `unknown` for the interface `name`, or for
+/// the parent port of the sub-interface `name`, with case ignored.
+pub fn reason<'a>(unknown: &'a BTreeMap<String, String>, name: &str) -> Option<&'a String> {
+    let port = name.split_once('.').map_or(name, |x| x.0);
+    unknown
+        .iter()
+        .find(|(ch, _)| ch.eq_ignore_ascii_case(port))
+        .map(|(_, why)| why)
 }
 
 /// Removes from `channel`, the port channel of each member port of the
@@ -350,6 +397,37 @@ Bundle-Ether1
         let notes = keep_bundled(&mut channel, &Ok(members));
         assert_eq!(channel.keys().collect::<Vec<_>>(), ["a", "c"]);
         assert_eq!(notes.len(), 3);
+    }
+
+    #[test]
+    fn a_port_channel_with_a_member_state_that_is_not_known_or_no_answer_is_unknown() {
+        let channel = BTreeMap::from([
+            ("a".to_string(), "Po1".to_string()),
+            ("b".to_string(), "Po1".to_string()),
+            ("c".to_string(), "Po2".to_string()),
+        ]);
+        let member = |status: &str, bundled| Member {
+            aggregate: "Po1".into(),
+            status: status.into(),
+            bundled,
+        };
+        let members = BTreeMap::from([
+            ("a".to_string(), member("P", Some(true))),
+            ("b".to_string(), member("I", None)),
+        ]);
+        assert_eq!(
+            unknown(&channel, &Ok(members)),
+            BTreeMap::from([(
+                "Po1".to_string(),
+                "member state I of b not known".to_string()
+            )])
+        );
+        let all = unknown(&channel, &Err("the answer is an error".into()));
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["Po1", "Po2"]);
+        assert_eq!(
+            reason(&all, "po2.10").map(String::as_str),
+            Some("section bundle_members not read: the answer is an error")
+        );
     }
 
     #[test]
