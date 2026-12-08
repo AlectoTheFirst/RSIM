@@ -1804,6 +1804,89 @@ fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interfa
     );
 }
 
+/// The routed port `Ethernet1/4` of r1 or r2 with an address of
+/// 198.51.100.20/30, and its sub-interface `Ethernet1/4.100` of the VLAN 10
+/// in OSPF area 0 with an address of 198.51.100.12/30, the lines `network`
+/// and the OSPF cost `cost`.
+fn ospf_sub(device: &str, parent: &str, address: &str, network: &str, cost: u32) -> Layer {
+    merge(
+        device,
+        &format!(
+            "interface Ethernet1/4\n  no switchport\n  ip address {parent}/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address {address}/30\n{network}  ip ospf cost {cost}\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
+        ),
+    )
+}
+
+const P2P: &str = "  ip ospf network point-to-point\n";
+
+#[test]
+fn an_added_link_between_ospf_sub_interfaces_carries_the_ospf_routes() {
+    let layers = [
+        ospf_sub("r1", "198.51.100.21", "198.51.100.13", P2P, 5),
+        ospf_sub("r2", "198.51.100.22", "198.51.100.14", P2P, 5),
+        Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
+    ];
+    let e = build_layers(&layers).expect("the scenario builds");
+    for p in &e.previews {
+        assert!(
+            !p.impact_domains
+                .contains(&rsim_ingest::scenario::ImpactDomain::Filter),
+            "{p:#?}"
+        );
+    }
+    let t = twin(e);
+    // The new link has the cost 5, and the link of the base the cost 10.
+    let a = run(&t, "203.0.113.74");
+    let route = step(&a, "r1/route");
+    assert!(
+        route.contains("via 198.51.100.14 on Ethernet1/4.100"),
+        "{route}"
+    );
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+}
+
+#[test]
+fn an_added_link_between_ospf_sub_interfaces_of_2_network_types_is_a_gap_of_its_adjacency() {
+    let layers = [
+        ospf_sub("r1", "198.51.100.21", "198.51.100.13", P2P, 15),
+        ospf_sub(
+            "r2",
+            "198.51.100.22",
+            "198.51.100.14",
+            "  ip ospf network broadcast\n",
+            15,
+        ),
+        Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
+    ];
+    let t = twin(build_layers(&layers).expect("the scenario builds"));
+    // A path of r1 over the new link costs at least 15, and the path of the
+    // base to the LAN of r2 costs 20.
+    let a = run(&t, "203.0.113.74");
+    let lines = text(&a);
+    assert!(
+        a.branches()
+            .all(|b| b.verdict.kind() == VerdictKind::Unknown),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|s| s.contains(
+            "the network types differ on the added link of r1 Ethernet1/4.100 and r2 Ethernet1/4.100, and the adjacency is not known"
+        )),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|s| !s.contains("router LSA of the calculating router")),
+        "{lines:#?}"
+    );
+    // A path of r3 over the new link costs at least 25, and the path to the
+    // LAN of r1 costs 20.
+    let back = run_from(&t, "r3", "203.0.113.138", "203.0.113.10");
+    assert_eq!(path(&back).0, ["r3", "r1"], "{:#?}", text(&back));
+    assert_eq!(last_reason(&back), LAN_EGRESS, "{:#?}", text(&back));
+}
+
 #[test]
 fn a_link_override_on_both_ends_of_a_point_to_point_ospf_link_keeps_the_path() {
     let layers = [Layer::parse("link-override r1:Ethernet1/1 mtu 1400").unwrap()];

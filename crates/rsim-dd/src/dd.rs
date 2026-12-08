@@ -2182,4 +2182,16 @@ mod tests {
     fn an_arena_with_a_level_at_the_free_level_is_refused() {
         let _ = Dd::new(u32::MAX);
     }
+
+    #[test]
+    fn the_first_split_level_with_an_offset_at_least_the_stride_starts_at_the_offset() {
+        let mut dd = Dd::new(6);
+        let f = dd.literals(&[(3, true)]).unwrap();
+        assert_eq!(dd.first_split_level(f, 2, 3).unwrap(), Some(5));
+        assert_eq!(dd.first_split_level(f, 2, 1).unwrap(), Some(1));
+        let g = dd.literals(&[(0, true)]).unwrap();
+        assert_eq!(dd.first_split_level(g, 2, 3).unwrap(), Some(3));
+        assert_eq!(dd.first_split_level(g, 4, 5).unwrap(), Some(5));
+        assert_eq!(dd.first_split_level(Edge::TRUE, 2, 4).unwrap(), Some(4));
+    }
 }

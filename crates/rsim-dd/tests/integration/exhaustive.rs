@@ -147,14 +147,15 @@ proptest! {
     }
 }
 
-/// A truth table, up to 4 literals, and a stride with an offset below it.
+/// A truth table, up to 4 literals, a stride and an offset up to the
+/// stride plus 3.
 fn query_case() -> impl Strategy<Value = (u32, Tt, Vec<(u32, bool)>, u32, u32)> {
     (1u32..=8).prop_flat_map(|n| {
         (
             Just(n),
             prop::collection::vec(prop::bool::weighted(0.3), 1usize << n),
             prop::collection::vec((0..n, any::<bool>()), 0..=4),
-            (1u32..=3).prop_flat_map(|stride| (Just(stride), 0..stride)),
+            (1u32..=3).prop_flat_map(|stride| (Just(stride), 0..stride + 4)),
         )
             .prop_map(|(n, t, lits, (stride, offset))| (n, t, lits, stride, offset))
     })
@@ -174,7 +175,7 @@ fn explicit_queries(
     let all = (0..size).all(|i| !t[i] || sat(i));
     let any = (0..size).any(|i| t[i] && sat(i));
     let split = (0..n)
-        .filter(|&l| l % stride == offset)
+        .filter(|&l| l >= offset && (l - offset).is_multiple_of(stride))
         .find(|&l| (0..size).any(|i| t[i] && !bit(i, l)) && (0..size).any(|i| t[i] && bit(i, l)));
     (all, any, split)
 }

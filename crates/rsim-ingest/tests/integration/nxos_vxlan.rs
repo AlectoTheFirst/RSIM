@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rsim_core::{
-    Attr, Branch, Context, FieldValue, FlowState, FunctionId, Header, Outcome, PROTO_TCP,
-    PROTO_UDP, PacketSet, VerdictKind, VrfId,
+    Attr, Branch, Context, FieldValue, FlowState, FunctionId, Header, InterfaceId, Outcome,
+    PROTO_TCP, PROTO_UDP, PacketSet, PortId, VerdictKind, VrfId,
 };
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
@@ -1078,6 +1078,54 @@ fn decap_in(t: &Twin, dst: &str, vni: u32, ctx: &Context) -> Vec<Branch> {
     let out = f.apply(&input, ctx, &FlowState::default());
     check_partition(&input, &out).unwrap();
     out
+}
+
+#[test]
+fn a_frame_out_of_the_tunnel_comes_in_on_the_tunnel_port_from_each_underlay_ingress() {
+    // The underlay VRF, the ingress interface and the ingress port of the
+    // VXLAN packet.
+    for (underlay, interface, port) in [
+        (None, "Ethernet1/49", "Ethernet1/49"),
+        (None, "Ethernet1/49.20", "Ethernet1/49"),
+        (None, "port-channel1", "port-channel1"),
+        (None, "Vlan20", "Ethernet1/49"),
+        (Some("UNDERLAY"), "Ethernet1/49", "Ethernet1/49"),
+    ] {
+        let o = Opts {
+            underlay,
+            ..Opts::default()
+        };
+        let t = estate(&o).builder.build().expect("the twin builds");
+        let ctx = Context {
+            vrf: Attr::Known(VrfId::new(underlay.unwrap_or("default"))),
+            ingress_interface: Attr::Known(InterfaceId::new(interface)),
+            ingress_port: Attr::Known(PortId::new(port)),
+            ..Context::default()
+        };
+        let b = decap_in(&t, "192.0.2.2", 10010, &ctx);
+        let to_mac: Vec<&Branch> = b
+            .iter()
+            .filter(|x| x.outcome == Outcome::Forward(FunctionId::new("leaf2/mac-tunnel")))
+            .collect();
+        assert_eq!(to_mac.len(), 1, "{interface}: {b:#?}");
+        let x = to_mac[0];
+        assert_eq!(
+            x.ctx.ingress_port,
+            Attr::Known(PortId::new("nve1")),
+            "{interface}"
+        );
+        for f in ["leaf2/mac-tunnel", "leaf2/flood-tunnel"] {
+            let out = t
+                .function(&FunctionId::new(f))
+                .expect("the function is in the twin")
+                .apply(&x.packets, &x.ctx, &x.state);
+            assert!(!out.is_empty(), "{interface} {f}");
+            assert!(
+                out.iter().all(|y| y.outcome != Outcome::Unknown),
+                "{interface} {f}: {out:#?}"
+            );
+        }
+    }
 }
 
 #[test]

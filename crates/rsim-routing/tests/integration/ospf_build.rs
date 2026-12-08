@@ -3003,3 +3003,138 @@ fn an_ospfv3_move_of_a_loopback_of_another_router_with_no_known_prefixes_is_a_ga
         }
     }
 }
+
+/// The router `r` with its interface `eth1` on a link of a scenario to the
+/// interface `eth1` of `far`.
+fn added(mut r: RouterInput, far: &str) -> RouterInput {
+    r.added_links.insert(
+        "eth1".to_string(),
+        (far.to_string(), Some("eth1".to_string())),
+    );
+    r
+}
+
+#[test]
+fn an_added_link_forms_its_adjacency_only_with_its_far_end() {
+    let built = twin(vec![
+        (
+            "r1",
+            added(
+                v2(
+                    "203.0.113.1",
+                    vec![p2p("eth1", BACKBONE, "198.51.100.1/29")],
+                ),
+                "r2",
+            ),
+        ),
+        (
+            "r2",
+            added(
+                v2(
+                    "203.0.113.2",
+                    vec![p2p("eth1", BACKBONE, "198.51.100.2/29")],
+                ),
+                "r1",
+            ),
+        ),
+        (
+            "r3",
+            v2(
+                "203.0.113.3",
+                vec![p2p("eth1", BACKBONE, "198.51.100.3/29")],
+            ),
+        ),
+    ]);
+    let d1 = db(&built, "r1", Version::V2);
+    assert_eq!(
+        router_links(d1, BACKBONE, "203.0.113.1"),
+        vec![
+            v2_link(LinkKind::PointToPoint, "203.0.113.2", "198.51.100.1", 10),
+            v2_link(LinkKind::Stub, "198.51.100.0", "255.255.255.248", 10),
+        ]
+    );
+    for device in ["r1", "r2", "r3"] {
+        assert!(
+            !kinds(&built, device).contains(&"ospf-point-to-point-ambiguous".to_string()),
+            "{device}: {:#?}",
+            built.notes
+        );
+    }
+}
+
+#[test]
+fn an_added_link_whose_ends_differ_in_the_network_type_is_a_gap_from_the_cost_of_its_ends() {
+    let mut a = p2p("eth1", BACKBONE, "198.51.100.1/30");
+    a.cost = Some(15);
+    let mut b = lan("eth1", BACKBONE, "198.51.100.2/30");
+    b.cost = Some(15);
+    let mut office = lan("eth2", BACKBONE, "203.0.113.65/26");
+    office.passive = true;
+    let built = twin(vec![
+        (
+            "r1",
+            added(
+                v2(
+                    "203.0.113.1",
+                    vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), a],
+                ),
+                "r2",
+            ),
+        ),
+        (
+            "r2",
+            added(
+                v2(
+                    "203.0.113.2",
+                    vec![
+                        p2p("eth0", BACKBONE, "192.0.2.2/30"),
+                        b,
+                        lo(BACKBONE, "203.0.113.2/32"),
+                        office,
+                    ],
+                ),
+                "r1",
+            ),
+        ),
+    ]);
+    let detail = "the network types differ on the added link of r1 eth1 and r2 eth1, and the adjacency is not known";
+    let ends = vec![(ip("203.0.113.1"), 15), (ip("203.0.113.2"), 15)];
+    let d1 = db(&built, "r1", Version::V2);
+    assert!(
+        d1.gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::Adjacency(ends.clone())),
+        "{:#?}",
+        d1.gaps
+    );
+    let c = calc(&built, "r1", "203.0.113.1");
+    // A path over the added link costs at least 15.
+    assert_eq!(
+        route(&c, "203.0.113.2/32"),
+        (
+            PathType::IntraArea,
+            11,
+            vec!["192.0.2.2 on eth0".to_string()]
+        )
+    );
+    let office = c
+        .route(pfx("203.0.113.64/26"))
+        .expect("a route of the office of r2");
+    assert_eq!(
+        office.unknown.as_deref(),
+        Some(format!("database gap: {detail}").as_str())
+    );
+    assert!(
+        c.gaps
+            .iter()
+            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(15)),
+        "{:#?}",
+        c.gaps
+    );
+    for device in ["r1", "r2"] {
+        assert!(
+            !kinds(&built, device).contains(&"ospf-unhandled-line".to_string()),
+            "{device}"
+        );
+    }
+}
