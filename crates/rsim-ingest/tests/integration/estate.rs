@@ -320,7 +320,7 @@ fn second_ssid(n: &str, b: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn two_clients_of_one_network_on_2_ssids_reach_each_other_unless_the_ssids_isolate_them() {
+fn two_clients_of_one_network_on_2_ssids_of_one_access_point_reach_each_other() {
     let t = estate_with(second_ssid, Vec::new())
         .builder
         .build()
@@ -347,14 +347,6 @@ fn two_clients_of_one_network_on_2_ssids_reach_each_other_unless_the_ssids_isola
         Vec::new(),
     );
     let t = isolated.builder.build().unwrap();
-    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
-    match a.verdict() {
-        Some(Verdict::Unknown(r)) => {
-            assert_eq!(r.code, ReasonCode::UnhandledStanza);
-            assert!(r.detail.contains("reach from port"), "{}", r.detail);
-        }
-        v => panic!("{v:?}"),
-    }
     // The gateway and the wired hosts stay reachable.
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
     assert!(
@@ -1897,14 +1889,14 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         1,
     );
     assert_ne!(config.as_bytes(), VYOS);
-    let build = |texts: &[&str]| {
+    let build_with = |texts: &[&str], change: fn(&str, Vec<u8>) -> Vec<u8>| {
         let layers: Vec<Layer> = texts
             .iter()
             .map(|t| Layer::parse(t).expect("a valid layer"))
             .collect();
         let inputs = inputs_from(
             config.as_bytes(),
-            second_ssid,
+            change,
             vec![route("198.18.0.0/15", "static", "pppoe0")],
             Vec::new(),
         );
@@ -1914,6 +1906,9 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
             .build()
             .expect("the twin builds")
     };
+    let build = |texts: &[&str]| build_with(texts, |_, b| b);
+    // g2 is on the SSID guest-b of ap1.
+    let local = |texts: &[&str]| build_with(texts, second_ssid);
     let is_exit = |a: &Answer| {
         a.verdict()
             == Some(&Verdict::Exit(ExitPoint {
@@ -1935,7 +1930,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_deliver(&run(&local(&[text]), "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
@@ -1947,7 +1942,7 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
         assert!(is_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443)), "{text}");
         assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)), "{text}");
         assert!(
-            is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)),
+            is_deliver(&run(&local(&[text]), "192.0.2.70", "192.0.2.71", 443)),
             "{text}"
         );
     }
@@ -1972,7 +1967,12 @@ fn a_link_down_or_device_down_across_vyos_and_unifi_breaks_only_the_affected_pat
     let t = build(&["device-down sw1"]);
     assert!(is_drop(&run(&t, "192.0.2.50", "198.18.0.1", 443)));
     assert!(is_drop(&run(&t, "192.0.2.70", "198.18.0.1", 443)));
-    assert!(is_deliver(&run(&t, "192.0.2.70", "192.0.2.71", 443)));
+    assert!(is_deliver(&run(
+        &local(&["device-down sw1"]),
+        "192.0.2.70",
+        "192.0.2.71",
+        443
+    )));
 
     // Unknown UniFi port names are still refused.
     let missing = [Layer::parse("link-down sw1:port/999").unwrap()];

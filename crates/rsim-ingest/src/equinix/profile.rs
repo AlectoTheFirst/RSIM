@@ -10,8 +10,20 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 ///   `equinix-sdk-go`
 ///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L54395-L54412>).
 ///   Each other port state is `Unknown`.
-/// - The handled circuit state is `ACTIVE`, from HST. No enum of the same
-///   document holds the `state` of a connection.
+/// - The handled circuit state is `ACTIVE`. The same document has no enum
+///   for the `state` of a connection. Its response example `Colo2Sp` of
+///   `POST /fabric/v4/connections`
+///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L4734-L4743>)
+///   and its response example `genericConnectionResponse` of
+///   `GET /fabric/v4/connections/{connectionId}`, with
+///   `operation.equinixStatus` `PROVISIONED`
+///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L7227-L7236>),
+///   have `state: ACTIVE`. The pull requests
+///   <https://github.com/equinix/equinix-sdk-go/pull/184> and
+///   <https://github.com/equinix/equinix-sdk-go/pull/185> add the `state`
+///   of a connection with the enum `ConnectionState` to the patched document,
+///   and that enum holds `ACTIVE`. A circuit is lowered only with the
+///   operational status [`OPERATIONAL_UP`] too.
 /// - `DEPROVISIONED`, `DELETED` and `CANCELLED` end a circuit. They are
 ///   values of the enum `EquinixStatus` ("Connection status") of the same
 ///   document

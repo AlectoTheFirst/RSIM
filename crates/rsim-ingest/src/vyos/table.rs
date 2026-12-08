@@ -270,7 +270,6 @@ const SYSTEM: &[&str] = &[
     "domain-name",
     "domain-search",
     "flow-accounting",
-    "frr",
     "host-name",
     "lcd",
     "login",
@@ -308,6 +307,8 @@ pub fn table(tables: &RouteTables) -> Table {
     for s in SYSTEM {
         t.push(&format!("system/{s}"), Irrelevant, Subtree);
     }
+    t.push("system/frr", Handled, Node);
+    t.push("system/frr/profile", Handled, Subtree);
     for g in RULE_ONLY_GROUPS {
         t.push(&format!("firewall/group/{g}"), Irrelevant, Subtree);
     }

@@ -310,6 +310,8 @@ pub struct Config {
     pub vrf_without_table: bool,
     /// The value of `system frr profile`.
     pub frr_profile: Option<String>,
+    /// The lines of `system frr`.
+    pub frr_lines: Lines,
     /// The UDP ports of `service broadcast-relay id * port`, `None` when an
     /// id has no port that the reader can read.
     pub broadcast_relay_ports: Option<Vec<u16>>,
@@ -500,6 +502,7 @@ pub fn read(doc: &Document) -> Config {
     }
     if let Some(frr) = r.at(root, &["system", "frr"]) {
         c.frr_profile = r.text(frr, "profile");
+        c.frr_lines = Lines::of(frr);
     }
     if let Some(names) = r.at(root, &["vrf", "name"]) {
         for v in members(names) {

@@ -190,10 +190,13 @@ pub const ACE_WORDS: AceWords = AceWords {
 /// port for a static rule with no port.
 pub const STATIC_NAT_KEEPS_PORT: bool = false;
 
-/// NX-OS keeps state only for a NAT translation: a flow that no rule
-/// translates gets no session. The NX-OS interface and system management
-/// guides describe no connection tracking for routed traffic. Not confirmed
-/// against a device.
+/// NX-OS keeps state only for a NAT translation, and a flow that no rule
+/// translates gets no session. The chapter "Configuring Static and Dynamic
+/// NAT Translation" of the "Cisco Nexus 9000 Series NX-OS Interfaces
+/// Configuration Guide, Release 10.4(x)", section "Dynamic NAT Overview"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/104x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-104x/m_configuring_static_and_dynamic_nat_translation_9x.html>),
+/// states "Dynamic NAT translations do not exist in the NAT translation
+/// table until a device receives traffic that requires translation".
 pub const KEEPS_UNTRANSLATED_FLOWS: bool = false;
 
 /// The function where an encapsulated packet enters the layer 3 chain of

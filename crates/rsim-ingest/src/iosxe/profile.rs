@@ -138,9 +138,22 @@ pub const UP_WITHOUT_SHUTDOWN: bool = true;
 /// rule of the type `ip nat inside source static local-ip global-ip`.
 pub const STATIC_NAT_KEEPS_PORT: bool = true;
 
-/// IOS-XE with no zone-based firewall keeps state only for a NAT
-/// translation: a flow that no rule translates gets no session. Not
-/// confirmed against a device.
+/// IOS-XE keeps state only for a NAT translation, and a flow that no rule
+/// translates gets no session. The chapter "Configuring Network Address
+/// Translation" of the "IP Addressing Services Configuration Guide, Cisco
+/// IOS XE 17.14.x (Catalyst 9300 Switches)", section "Using Network Address
+/// Translation to Route Packets to the Outside Network (Inside Source
+/// Address Translation)"
+/// (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-14/configuration_guide/ip/b_1714_ip_9300_cg/configuring_network_address_translation.html>),
+/// states "The NAT module inserts a fully qualified flow entry corresponding
+/// to the translated packet, into its translation database" and "The packet
+/// gets forwarded without any address translation in the absence of a
+/// successful rule match". The stateful zone-based firewall is not lowered.
+/// `iosxe/table.rs` has no entry for `zone security`, `zone-pair security`,
+/// `policy-map type inspect` and `zone-member security`, so they are
+/// unhandled. A `zone-member security` line makes each packet `Unknown` at
+/// the input and the output ACL of its interface, and `zone-pair security`
+/// has the gate scope of the device.
 pub const KEEPS_UNTRANSLATED_FLOWS: bool = false;
 
 /// The words of `show interfaces`: the interface state and the line

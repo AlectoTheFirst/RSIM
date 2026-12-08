@@ -242,13 +242,19 @@ pub const STATIC_WORDS: &[&str] = &["static", "kernel", "table"];
 ///   profile` takes `traditional` or `datacenter` and has
 ///   `<defaultValue>traditional</defaultValue>`.
 ///
-/// The profile `traditional` and a config with no profile give true. Each
-/// other profile gives false, and such a route is `Unknown`. The line
-/// `system ip nht no-resolve-via-default` is in the unhandled stanza
-/// `system ip`.
+/// The profile `traditional` and a config with no profile give true. The
+/// profile `datacenter` gives false, and a computed route whose next hop
+/// resolves only through a default route is not installed. A profile
+/// outside [`FRR_PROFILES`] makes each packet that enters the router
+/// `Unknown`. The line `system ip nht no-resolve-via-default` is in the
+/// unhandled stanza `system ip`.
 pub fn computed_through_default(frr_profile: Option<&str>) -> bool {
     frr_profile.is_none_or(|p| p == "traditional")
 }
+
+/// The values of `system frr profile` in `vyos-1x`
+/// `interface-definitions/system_frr.xml.in`.
+pub const FRR_PROFILES: &[&str] = &["traditional", "datacenter"];
 
 /// The label of the version line of `show version`, for example
 /// `Version:          VyOS 1.4.0`. The word after [`VERSION_NAME`] is the
@@ -275,6 +281,7 @@ pub const IMPACT: &ImpactTable = &[
     ("protocols/ospf", &[Igp]),
     ("protocols/ospfv3", &[Igp]),
     ("protocols/static", &[ForwardingOnly, Igp, Bgp]),
+    ("system/frr/profile", &[ForwardingOnly, Igp, Bgp]),
     ("interfaces/bridge", &[L2Topology, ForwardingOnly, Igp, Bgp]),
     ("interfaces/*/*/address", &[ForwardingOnly, Igp, Bgp]),
     (

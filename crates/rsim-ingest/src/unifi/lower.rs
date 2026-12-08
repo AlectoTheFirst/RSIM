@@ -476,19 +476,26 @@ pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u
 
 /// The enabled WLAN of an SSID on an access point: the WLAN that the access
 /// point names, or else the one WLAN of the SSID. `Err` if the access point
-/// names no WLAN and the WLANs of the SSID have more than one network.
+/// names no WLAN and the WLANs of the SSID have more than one network, and
+/// for a WLAN with a guest policy.
 fn vap_wlan<'s>(site: &'s Site, v: &Vap) -> Result<Option<&'s Wlan>, String> {
-    if let Some(id) = &v.wlan {
-        return Ok(site.wlans.iter().find(|w| w.id == *id && w.enabled));
+    let wlan = match &v.wlan {
+        Some(id) => site.wlans.iter().find(|w| w.id == *id && w.enabled),
+        None => {
+            let mut wlans = site.wlans.iter().filter(|w| w.ssid == v.ssid && w.enabled);
+            let first = wlans.next();
+            if let Some(f) = first
+                && wlans.any(|w| w.network != f.network)
+            {
+                return Err(format!("SSID {} has more than one network", v.ssid));
+            }
+            first
+        }
+    };
+    if wlan.is_some_and(|w| w.guest) {
+        return Err(format!("SSID {}: guest policy not lowered", v.ssid));
     }
-    let mut wlans = site.wlans.iter().filter(|w| w.ssid == v.ssid && w.enabled);
-    let first = wlans.next();
-    if let Some(f) = first
-        && wlans.any(|w| w.network != f.network)
-    {
-        return Err(format!("SSID {} has more than one network", v.ssid));
-    }
-    Ok(first)
+    Ok(wlan)
 }
 
 /// An SSID port of an access point: the WLAN of its vaps and their radios.
@@ -651,14 +658,6 @@ pub fn lower(
                     ports.iter().collect()
                 };
                 match chosen.as_slice() {
-                    [p] if p.wlan.guest => {
-                        not_placed(
-                            ap,
-                            format!("SSID {ssid}: guest policy not lowered"),
-                            &mut l.out.notes,
-                        );
-                        continue;
-                    }
                     [p] => {
                         client_wlan.insert(c.index, p.wlan);
                         ((ap.clone(), p.port.clone()), site.network(&p.wlan.network))

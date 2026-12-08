@@ -835,7 +835,7 @@ impl L<'_> {
                                 let tagged_rule = FRule::new(
                                     "tagged frame",
                                     RulePredicate::exact(MatchFields {
-                                        vlan: PortCond::In(vec![(0, 4095)]),
+                                        vlan: PortCond::In(vec![(1, 4094)]),
                                         ..MatchFields::any()
                                     }),
                                     RuleAction::Permit,

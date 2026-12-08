@@ -134,6 +134,15 @@ impl L<'_> {
                     .iter()
                     .map(|(p, x)| (self.dev.to_string(), p.clone(), *x)),
             );
+            if let Some(p) = self.cfg.frr_profile.as_deref()
+                && !super::profile::FRR_PROFILES.contains(&p)
+            {
+                items.push((
+                    self.dev.to_string(),
+                    format!("system/frr/profile {p}"),
+                    self.cfg.frr_lines,
+                ));
+            }
             items.extend(
                 self.cfg
                     .qos
@@ -759,21 +768,35 @@ pub fn lower_in(
             Some(a) => a.parse::<IpAddr>().ok(),
             None => None,
         };
-        // A translation port of one number sets the source port. A range or
-        // a name is not lowered.
+        // A translation port of one number sets the source port. vyos-1x
+        // `src/conf_mode/nat.py` (`verify_rule`) refuses a translation port
+        // with a protocol other than `tcp`, `udp` and `tcp_udp`.
         let port = match r.translation_port.as_deref() {
-            None => Some(profile.snat_port),
-            Some(t) => t
-                .parse::<u16>()
-                .ok()
-                .map(rsim_functions::PortTranslation::To),
+            None => Ok(profile.snat_port),
+            Some(t) => match r.matches.protocol.as_deref() {
+                Some("tcp" | "udp" | "tcp_udp") => match t.parse::<u16>() {
+                    Ok(0) => Err(format!("{name}: translation port {t} not lowered")),
+                    Ok(p) => Ok(rsim_functions::PortTranslation::To(p)),
+                    Err(_) if t.contains('-') => {
+                        Err(format!("{name}: translation port range {t} not lowered"))
+                    }
+                    Err(_) => Err(format!("{name}: translation port {t} not lowered")),
+                },
+                Some(_) | None => Err(format!(
+                    "{name}: translation port with no tcp or udp protocol"
+                )),
+            },
         };
         let rule = match (addr, port) {
-            (Some(a), Some(port)) => {
+            (Some(a), Ok(port)) => {
                 let p = l.predicate(&m, &r.unhandled, Some(Family::V4), &name);
                 FRule::new(name, p, NatAction::Translate { addr: a, port }).with_span(span)
             }
-            _ => {
+            (_, Err(note)) => {
+                l.note(note);
+                FRule::unhandled(name, span)
+            }
+            (None, Ok(_)) => {
                 l.note(format!(
                     "{name}: translation address of {} not known",
                     out_if.as_deref().unwrap_or("the rule")
