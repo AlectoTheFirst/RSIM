@@ -11,7 +11,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rsim_functions::{RouteKind, RouteProtocol};
+use rsim_core::{Prefix, SourceSpan};
+use rsim_functions::{Fib, Route, RouteKind, RouteProtocol};
+
+use crate::collected::ROUTES_NOT_READ;
 
 use crate::coverage::{Reach, State, Table};
 use crate::stanza::Stanza;
@@ -160,6 +163,21 @@ impl RouteTables {
             State::Unhandled
         }
     }
+}
+
+/// The FIB of a VRF with an unread route row: `0.0.0.0/0` and `::/0` are
+/// unknown with the reason [`ROUTES_NOT_READ`] and the spans `spans` of the
+/// unread rows.
+pub fn unread_fib(spans: &[SourceSpan]) -> Fib {
+    let mut t = Fib::new();
+    for all in ["0.0.0.0/0", "::/0"] {
+        let p: Prefix = all.parse().expect("a valid prefix");
+        t.insert(
+            p,
+            Route::unknown(RouteKind::Static, ROUTES_NOT_READ, spans.to_vec()),
+        );
+    }
+    t
 }
 
 /// The kind of a collected route that is not connected, local or a discard

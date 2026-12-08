@@ -22,10 +22,10 @@ use super::config::{
     AclAction, AddrSpec, Config, Interface, Lines, NatKind, NatRole, NatTarget, PortSpec,
 };
 use super::names::Names;
-use crate::collected::{Collected, RouteProtocol, Typed};
+use crate::collected::{Collected, ROUTES_NOT_READ, RouteProtocol, Typed};
 use crate::links::{External, Summary};
 use crate::resolve::{Origin, Path, Resolver, Target, through_default};
-use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind};
+use crate::route_tables::{TABLE_NOT_COLLECTED, route_kind, unread_fib};
 use crate::vyos::Lowered;
 use rsim_routing::{Candidate, Platform, install};
 
@@ -1694,8 +1694,14 @@ impl L<'_> {
             next: l.id(next),
         };
         let collected = col.routes.iter().any(|r| *r.vrf == *vrf);
+        let unread = col.unread_routes_of(vrf);
         let added = matches!(vx.pass, crate::scenario::Pass::Scenario(sc) if sc.added_device);
-        if !collected {
+        if !unread.is_empty() {
+            self.note(format!(
+                "VRF {vrf}: {ROUTES_NOT_READ}, each route lookup unknown"
+            ));
+            t = unread_fib(&unread);
+        } else if !collected {
             let mut cands = self.config_candidates(vrf, active, names, next);
             if added {
                 let ospf = OspfRoutes::of(col.ospf.as_ref(), vrf, PLATFORM);
@@ -1925,7 +1931,7 @@ impl L<'_> {
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
-        if collected {
+        if collected && unread.is_empty() {
             self.guard(&mut t, vrf, active, col, names, next, vx, guard);
         }
         t
@@ -2271,6 +2277,9 @@ fn resolver(col: &Collected, names: &Names, st: &super::state::State) -> Resolve
         by.entry((&r.vrf, r.prefix.text())).or_default().push(r);
     }
     let mut out = Resolver::new();
+    for (vrf, spans) in col.unread_route_vrfs() {
+        out.unknown_vrf(&vrf, spans);
+    }
     for ((vrf, prefix), rows) in by {
         let Ok(p) = prefix.parse::<Prefix>() else {
             continue;

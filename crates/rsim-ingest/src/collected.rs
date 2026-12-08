@@ -18,7 +18,8 @@ use rsim_store::{
     TableSchema,
 };
 
-/// A value with a canonical text.
+/// A value with a canonical text. 2 values are equal exactly when their
+/// canonical texts are equal.
 pub trait Canonical: FromStr + Copy {
     /// The canonical text of the value.
     fn canonical(&self) -> String;
@@ -45,11 +46,25 @@ impl Canonical for Mac {
 /// A cell of a typed column: the value when the text of the cell is the
 /// canonical text of the value, else the text. 2 cells are equal when their
 /// texts are equal.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Typed<T> {
     Value(T),
     Text(Arc<str>),
 }
+
+impl<T: Canonical + PartialEq> PartialEq for Typed<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Typed::Value(a), Typed::Value(b)) => a == b,
+            (Typed::Value(v), Typed::Text(t)) | (Typed::Text(t), Typed::Value(v)) => {
+                v.canonical() == **t
+            }
+            (Typed::Text(a), Typed::Text(b)) => a == b,
+        }
+    }
+}
+
+impl<T: Canonical + Eq> Eq for Typed<T> {}
 
 impl<T: Canonical> Typed<T> {
     /// The cell of the text `text`.
@@ -354,6 +369,19 @@ pub struct RouteRow {
     pub span: SourceSpan,
 }
 
+/// A route row with no VRF, prefix, protocol or selected value. Each
+/// route lookup of its VRF is unknown, and of each VRF for a row with no
+/// VRF.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadRoute {
+    /// The VRF of the row, `None` for a row with no VRF.
+    pub vrf: Option<Word>,
+    pub span: SourceSpan,
+}
+
+/// The reason of a route lookup in a VRF with an unread route row.
+pub const ROUTES_NOT_READ: &str = "collected route rows not read";
+
 /// An entry of the ARP or the IPv6 neighbour table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeighbourRow {
@@ -407,6 +435,8 @@ pub struct Collected {
     /// True if the route rows come from a routes table of version 1, which
     /// has no column `kind`.
     pub routes_v1: bool,
+    /// The route rows that are not read.
+    pub unread_routes: Vec<UnreadRoute>,
     pub neighbours: Vec<NeighbourRow>,
     pub links: Vec<LinkRow>,
     /// The MTU of each interface whose `links` row holds one.
@@ -418,6 +448,35 @@ pub struct Collected {
     pub lldp: Option<Result<Vec<crate::links::Neighbour>, String>>,
     /// The OSPF databases of the device, if its vendor reads OSPF.
     pub ospf: Option<crate::ospf::DeviceOspf>,
+}
+
+impl Collected {
+    /// The spans of the unread route rows of the VRF `vrf` and of the
+    /// unread route rows with no VRF.
+    pub fn unread_routes_of(&self, vrf: &str) -> Vec<SourceSpan> {
+        self.unread_routes
+            .iter()
+            .filter(|u| u.vrf.as_deref().is_none_or(|v| v == vrf))
+            .map(|u| u.span.clone())
+            .collect()
+    }
+
+    /// The spans of [`Self::unread_routes_of`] for each VRF of the read and
+    /// the unread route rows that has at least 1 unread row.
+    pub fn unread_route_vrfs(&self) -> BTreeMap<String, Vec<SourceSpan>> {
+        let vrfs: BTreeSet<&str> = self
+            .routes
+            .iter()
+            .map(|r| &*r.vrf)
+            .chain(self.unread_routes.iter().filter_map(|u| u.vrf.as_deref()))
+            .collect();
+        vrfs.into_iter()
+            .filter_map(|v| {
+                let spans = self.unread_routes_of(v);
+                (!spans.is_empty()).then(|| (v.to_string(), spans))
+            })
+            .collect()
+    }
 }
 
 /// The row span of a row: the device, the table, the blob of its section
@@ -502,7 +561,7 @@ struct Cols<'a> {
 }
 
 impl<'a> Cols<'a> {
-    fn new(batch: &'a RecordBatch, device: &'a str, table: &'a str) -> Self {
+    fn new(batch: &'a RecordBatch, device: &'a str, table: &'a str) -> Result<Self, StoreError> {
         let mut c = Cols {
             batch,
             blob: Text(None),
@@ -511,28 +570,47 @@ impl<'a> Cols<'a> {
             device,
             table,
         };
-        c.blob = c.text("blob");
-        c.index = c.num("index");
-        c
+        c.blob = c.text("blob")?;
+        c.index = c.num("index")?;
+        Ok(c)
     }
 
-    fn text(&self, name: &str) -> Text<'a> {
-        Text(
-            self.batch
-                .column_by_name(name)
-                .map(|c| c.as_string::<i32>()),
-        )
+    /// The error of the column `name` of another Arrow type than `kind`.
+    fn mismatch(&self, name: &str, kind: &str) -> StoreError {
+        StoreError::Table(format!(
+            "{} of {}: column {name} is not a {kind} column",
+            self.table, self.device
+        ))
     }
 
-    fn num(&self, name: &str) -> Num<'a> {
-        Num(self
-            .batch
-            .column_by_name(name)
-            .map(|c| c.as_primitive::<UInt64Type>()))
+    fn text(&self, name: &str) -> Result<Text<'a>, StoreError> {
+        match self.batch.column_by_name(name) {
+            None => Ok(Text(None)),
+            Some(c) => c
+                .as_string_opt::<i32>()
+                .map(|a| Text(Some(a)))
+                .ok_or_else(|| self.mismatch(name, "text")),
+        }
     }
 
-    fn flag(&self, name: &str) -> Flag<'a> {
-        Flag(self.batch.column_by_name(name).map(|c| c.as_boolean()))
+    fn num(&self, name: &str) -> Result<Num<'a>, StoreError> {
+        match self.batch.column_by_name(name) {
+            None => Ok(Num(None)),
+            Some(c) => c
+                .as_primitive_opt::<UInt64Type>()
+                .map(|a| Num(Some(a)))
+                .ok_or_else(|| self.mismatch(name, "u64")),
+        }
+    }
+
+    fn flag(&self, name: &str) -> Result<Flag<'a>, StoreError> {
+        match self.batch.column_by_name(name) {
+            None => Ok(Flag(None)),
+            Some(c) => c
+                .as_boolean_opt()
+                .map(|a| Flag(Some(a)))
+                .ok_or_else(|| self.mismatch(name, "boolean")),
+        }
     }
 
     /// The row span of the row `row`, with one file `Arc` for each blob. The
@@ -558,20 +636,20 @@ fn rows<T>(
     table: &TableSchema,
     only: Option<&str>,
     words: &mut Words,
-    f: impl Fn(&mut Cols, &mut Words) -> Vec<T>,
+    f: impl Fn(&mut Cols, &mut Words) -> Result<Vec<T>, StoreError>,
 ) -> Result<BTreeMap<String, Vec<T>>, StoreError> {
     let mut out: BTreeMap<String, Vec<T>> = BTreeMap::new();
     let keep = |d: &str| only.is_none_or(|x| x == d);
     for (d, batch) in store.read_table_of(snapshot, table, keep)? {
-        let found = f(&mut Cols::new(&batch, &d, table.name), words);
+        let found = f(&mut Cols::new(&batch, &d, table.name)?, words)?;
         out.entry(d).or_default().extend(found);
     }
     Ok(out)
 }
 
-fn address_rows(c: &mut Cols, w: &mut Words) -> Vec<AddressRow> {
-    let (interface, prefix) = (c.text("interface"), c.text("prefix"));
-    (0..c.batch.num_rows())
+fn address_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<AddressRow>, StoreError> {
+    let (interface, prefix) = (c.text("interface")?, c.text("prefix")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(AddressRow {
                 interface: w.get(interface.get(i)?),
@@ -579,21 +657,33 @@ fn address_rows(c: &mut Cols, w: &mut Words) -> Vec<AddressRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn route_rows(c: &mut Cols, w: &mut Words) -> Vec<RouteRow> {
-    let (vrf, prefix, protocol) = (c.text("vrf"), c.text("prefix"), c.text("protocol"));
-    let (selected, next_hop) = (c.flag("selected"), c.text("next_hop"));
-    let (interface, kind) = (c.text("interface"), c.text("kind"));
-    let (distance, metric) = (c.num("distance"), c.num("metric"));
-    (0..c.batch.num_rows())
-        .filter_map(|i| {
-            Some(RouteRow {
-                vrf: w.word(vrf.get(i)?),
-                prefix: Typed::read(prefix.get(i)?, w),
-                protocol: RouteProtocol::read(protocol.get(i)?, w),
-                selected: selected.get(i).unwrap_or(false),
+/// A route row, or the row with no VRF, prefix, protocol or selected value.
+type RouteCell = Result<RouteRow, UnreadRoute>;
+
+fn route_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<RouteCell>, StoreError> {
+    let (vrf, prefix, protocol) = (c.text("vrf")?, c.text("prefix")?, c.text("protocol")?);
+    let (selected, next_hop) = (c.flag("selected")?, c.text("next_hop")?);
+    let (interface, kind) = (c.text("interface")?, c.text("kind")?);
+    let (distance, metric) = (c.num("distance")?, c.num("metric")?);
+    Ok((0..c.batch.num_rows())
+        .map(|i| {
+            let row_vrf = vrf.get(i);
+            let (Some(v), Some(p), Some(proto), Some(sel)) =
+                (row_vrf, prefix.get(i), protocol.get(i), selected.get(i))
+            else {
+                return Err(UnreadRoute {
+                    vrf: row_vrf.map(|v| w.word(v)),
+                    span: c.span(i),
+                });
+            };
+            Ok(RouteRow {
+                vrf: w.word(v),
+                prefix: Typed::read(p, w),
+                protocol: RouteProtocol::read(proto, w),
+                selected: sel,
                 next_hop: next_hop.get(i).map(|s| Typed::read(s, w)),
                 interface: interface.get(i).map(|s| w.word(s)),
                 kind: kind.get(i).map(|s| w.word(s)),
@@ -602,13 +692,31 @@ fn route_rows(c: &mut Cols, w: &mut Words) -> Vec<RouteRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Vec<NeighbourRow> {
-    let (interface, ip) = (c.text("interface"), c.text("ip"));
-    let (mac, state) = (c.text("mac"), c.text("state"));
-    (0..c.batch.num_rows())
+/// True for a routes table of version 1, false for version 2. Another
+/// version and a device with no routes table in its manifest are errors.
+fn route_version(version: Option<u32>) -> Result<bool, StoreError> {
+    match version {
+        Some(1) => Ok(true),
+        Some(2) => Ok(false),
+        Some(found) => Err(StoreError::SchemaVersion {
+            table: ROUTES.name.to_string(),
+            found,
+            expected: ROUTES.version,
+        }),
+        None => Err(StoreError::Integrity(format!(
+            "{}: rows of a device with no such table in its manifest",
+            ROUTES.name
+        ))),
+    }
+}
+
+fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<NeighbourRow>, StoreError> {
+    let (interface, ip) = (c.text("interface")?, c.text("ip")?);
+    let (mac, state) = (c.text("mac")?, c.text("state")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(NeighbourRow {
                 interface: w.get(interface.get(i)?),
@@ -618,14 +726,15 @@ fn neighbour_rows(c: &mut Cols, w: &mut Words) -> Vec<NeighbourRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn link_rows(c: &mut Cols, w: &mut Words) -> Vec<(LinkRow, Option<u64>)> {
-    let (interface, mac, admin_up) = (c.text("interface"), c.text("mac"), c.flag("admin_up"));
-    let (oper_state, parent) = (c.text("oper_state"), c.text("parent"));
-    let (vlan, mtu) = (c.num("vlan"), c.num("mtu"));
-    (0..c.batch.num_rows())
+fn link_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<(LinkRow, Option<u64>)>, StoreError> {
+    let (interface, mac) = (c.text("interface")?, c.text("mac")?);
+    let admin_up = c.flag("admin_up")?;
+    let (oper_state, parent) = (c.text("oper_state")?, c.text("parent")?);
+    let (vlan, mtu) = (c.num("vlan")?, c.num("mtu")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             let row = LinkRow {
                 interface: w.get(interface.get(i)?),
@@ -638,12 +747,12 @@ fn link_rows(c: &mut Cols, w: &mut Words) -> Vec<(LinkRow, Option<u64>)> {
             };
             Some((row, mtu.get(i)))
         })
-        .collect()
+        .collect())
 }
 
-fn speed_rows(c: &mut Cols, w: &mut Words) -> Vec<SpeedRow> {
-    let (interface, mbps, duplex) = (c.text("interface"), c.num("mbps"), c.text("duplex"));
-    (0..c.batch.num_rows())
+fn speed_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<SpeedRow>, StoreError> {
+    let (interface, mbps, duplex) = (c.text("interface")?, c.num("mbps")?, c.text("duplex")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(SpeedRow {
                 interface: w.get(interface.get(i)?),
@@ -652,13 +761,13 @@ fn speed_rows(c: &mut Cols, w: &mut Words) -> Vec<SpeedRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
-fn mac_rows(c: &mut Cols, w: &mut Words) -> Vec<MacRow> {
-    let (vlan, mac) = (c.num("vlan"), c.text("mac"));
-    let (port, kind) = (c.text("port"), c.text("kind"));
-    (0..c.batch.num_rows())
+fn mac_rows(c: &mut Cols, w: &mut Words) -> Result<Vec<MacRow>, StoreError> {
+    let (vlan, mac) = (c.num("vlan")?, c.text("mac")?);
+    let (port, kind) = (c.text("port")?, c.text("kind")?);
+    Ok((0..c.batch.num_rows())
         .filter_map(|i| {
             Some(MacRow {
                 vlan: vlan.get(i)?,
@@ -668,7 +777,7 @@ fn mac_rows(c: &mut Cols, w: &mut Words) -> Vec<MacRow> {
                 span: c.span(i),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Reads the collected state of a device at a snapshot.
@@ -697,13 +806,19 @@ fn collect(
         out.entry(d).or_default().addresses = v;
     }
     for (d, v) in rows(store, snapshot, &ROUTES, only, &mut w, route_rows)? {
-        let v1 = snapshot
+        let version = snapshot
             .devices
             .get(&d)
             .and_then(|m| m.tables.get(ROUTES.name))
-            .is_some_and(|r| r.version == 1);
+            .map(|r| r.version);
+        let v1 = route_version(version)?;
         let c = out.entry(d).or_default();
-        c.routes = v;
+        for r in v {
+            match r {
+                Ok(r) => c.routes.push(r),
+                Err(u) => c.unread_routes.push(u),
+            }
+        }
         c.routes_v1 = v1;
     }
     for (d, v) in rows(store, snapshot, &NEIGHBOURS, only, &mut w, neighbour_rows)? {
