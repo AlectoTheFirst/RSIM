@@ -599,14 +599,16 @@ pub fn policies(root: &Stanza, file: SourceFile<'_>, read: &mut BTreeSet<u32>) -
 }
 
 /// The selected BGP routes of the collected route rows by VRF and prefix,
-/// with the next hops of their rows.
+/// with the next hops of their rows. A VRF with an unread route row has no
+/// route.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
+    let gated = col.unread_route_vrfs();
     let mut by: BTreeMap<(String, String), CollectedBgp> = BTreeMap::new();
-    for r in col
-        .routes
-        .iter()
-        .filter(|r| r.selected && r.protocol == crate::collected::RouteProtocol::Bgp)
-    {
+    for r in col.routes.iter().filter(|r| {
+        r.selected
+            && r.protocol == crate::collected::RouteProtocol::Bgp
+            && !gated.contains_key(&*r.vrf)
+    }) {
         let Some(prefix) = r.prefix.value() else {
             continue;
         };

@@ -371,7 +371,8 @@ pub struct RouteRow {
 
 /// A route row with no VRF, prefix, protocol or selected value. Each
 /// route lookup of its VRF is unknown, and of each VRF for a row with no
-/// VRF.
+/// VRF. A selected row whose prefix text is not a prefix is unread in its
+/// VRF too ([`Collected::unread_routes_of`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreadRoute {
     /// The VRF of the row, `None` for a row with no VRF.
@@ -451,14 +452,21 @@ pub struct Collected {
 }
 
 impl Collected {
-    /// The spans of the unread route rows of the VRF `vrf` and of the
-    /// unread route rows with no VRF.
+    /// The spans of the unread route rows of the VRF `vrf`, of the unread
+    /// route rows with no VRF, and of the selected route rows of `vrf`
+    /// whose prefix text is not a prefix.
     pub fn unread_routes_of(&self, vrf: &str) -> Vec<SourceSpan> {
-        self.unread_routes
+        let unread = self
+            .unread_routes
             .iter()
             .filter(|u| u.vrf.as_deref().is_none_or(|v| v == vrf))
-            .map(|u| u.span.clone())
-            .collect()
+            .map(|u| u.span.clone());
+        let unparsed = self
+            .routes
+            .iter()
+            .filter(|r| r.selected && *r.vrf == *vrf && r.prefix.value().is_none())
+            .map(|r| r.span.clone());
+        unread.chain(unparsed).collect()
     }
 
     /// The spans of [`Self::unread_routes_of`] for each VRF of the read and

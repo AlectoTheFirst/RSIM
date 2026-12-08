@@ -652,6 +652,20 @@ impl L<'_> {
                 .iter()
                 .filter_map(|r| r.next_hop.as_deref()?.parse::<IpAddr>().ok()),
         );
+        // A neighbour address in a VRF with an unread route row is a next
+        // hop. A neighbour on an interface that is not active is in each VRF.
+        let gated = |vrf: &str| !col.unread_routes_of(vrf).is_empty();
+        let any_gated = !col.unread_route_vrfs().is_empty();
+        for n in &col.neighbours {
+            let iface = names.resolve(&n.interface);
+            let in_gated = match active.iter().find(|i| i.name == iface) {
+                Some(i) => gated(i.vrf.as_deref().unwrap_or(super::lower::DEFAULT_VRF)),
+                None => any_gated || gated(super::lower::DEFAULT_VRF),
+            };
+            if let (true, Some(ip)) = (in_gated, n.ip.value()) {
+                sum.next_hops.insert(ip);
+            }
+        }
         for n in &col.neighbours {
             let iface = names.resolve(&n.interface);
             if let (Some(v), Some(ip), Some(m)) = (

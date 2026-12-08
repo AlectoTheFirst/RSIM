@@ -2759,17 +2759,16 @@ fn assemble_pass(
                     })
                     .collect();
                 let statics = vyos_statics(&cfg.static_routes);
-                ospf_in.insert(
-                    name.clone(),
-                    ospf_inputs::router_input(
-                        ospf_cfg,
-                        rsim_routing::Platform::FrrTraditional,
-                        &ifaces,
-                        &statics,
-                        p.defaults.clone(),
-                        p.bandwidths.clone(),
-                    ),
+                let mut input = ospf_inputs::router_input(
+                    ospf_cfg,
+                    rsim_routing::Platform::FrrTraditional,
+                    &ifaces,
+                    &statics,
+                    p.defaults.clone(),
+                    p.bandwidths.clone(),
                 );
+                input.default_route_unknown = p.defaults_unknown.clone();
+                ospf_in.insert(name.clone(), input);
                 let (coverage, unread) =
                     covered.of(&name, patches, hidden, doc, table, &cfg.read, vyos::unread);
                 vyos::config::set_unhandled(&mut cfg, &coverage.at);
@@ -2833,25 +2832,24 @@ fn assemble_pass(
                 }
                 plan.passive(&name, &mut ospf_cfg, &mut ospf_seen);
                 plan.costs(&name, &mut ospf_cfg, &mut cost_seen);
-                ospf_in.insert(
-                    name.clone(),
-                    ospf_inputs::router_input(
-                        ospf_cfg,
-                        rsim_routing::Platform::Nxos,
-                        &cisco_ifaces(cfg.interfaces.iter().map(|i| {
-                            (
-                                i.name.as_str(),
-                                i.vrf.clone(),
-                                i.admin_up != Some(false),
-                                i.addresses.iter().map(|a| a.prefix.as_str()).collect(),
-                                i.ipv6.iter().map(|(a, _)| a.as_str()).collect(),
-                            )
-                        })),
-                        &cisco_statics(&cfg.static_routes),
-                        p.defaults.clone(),
-                        p.bandwidths.clone(),
-                    ),
+                let mut input = ospf_inputs::router_input(
+                    ospf_cfg,
+                    rsim_routing::Platform::Nxos,
+                    &cisco_ifaces(cfg.interfaces.iter().map(|i| {
+                        (
+                            i.name.as_str(),
+                            i.vrf.clone(),
+                            i.admin_up != Some(false),
+                            i.addresses.iter().map(|a| a.prefix.as_str()).collect(),
+                            i.ipv6.iter().map(|(a, _)| a.as_str()).collect(),
+                        )
+                    })),
+                    &cisco_statics(&cfg.static_routes),
+                    p.defaults.clone(),
+                    p.bandwidths.clone(),
                 );
+                input.default_route_unknown = p.defaults_unknown.clone();
+                ospf_in.insert(name.clone(), input);
                 bgp_in.insert(
                     name.clone(),
                     (
@@ -3741,12 +3739,12 @@ fn assemble_pass(
     // The VRFs of the next hops of the collected route tables.
     for (d, r) in &routers {
         if let Some(s) = summaries.get_mut(d) {
-            s.next_hop_vrfs = hop_vrfs(&r.col.routes);
+            s.next_hop_vrfs = hop_vrfs(&r.col);
         }
     }
     for (d, (_, col, _, _)) in &switches {
         if let Some(s) = summaries.get_mut(d) {
-            s.next_hop_vrfs = hop_vrfs(&col.routes);
+            s.next_hop_vrfs = hop_vrfs(col);
         }
     }
     // The Network Edge interfaces of the bound devices, by MAC.
@@ -4780,21 +4778,18 @@ fn pve_host_routes(
     let rows = routers
         .iter()
         .flat_map(|(d, r)| {
-            r.col
-                .routes
-                .iter()
-                .filter(|x| x.protocol == collected::RouteProtocol::Bgp)
+            selected_bgp_rows(&r.col, |p| *p == collected::RouteProtocol::Bgp)
+                .into_iter()
                 .map(move |x| (d, x))
         })
         .chain(switches.iter().flat_map(|(d, (_, col, _, _))| {
-            col.routes
-                .iter()
-                .filter(|x| x.protocol.as_str().split('-').next() == Some("bgp"))
+            selected_bgp_rows(col, |p| p.as_str().split('-').next() == Some("bgp"))
+                .into_iter()
                 .map(move |x| (d, x))
         }));
     let mut groups: BTreeMap<(&String, String, String), Vec<&collected::RouteRow>> =
         BTreeMap::new();
-    for (d, r) in rows.filter(|(_, r)| r.selected) {
+    for (d, r) in rows {
         groups
             .entry((d, r.vrf.to_string(), r.prefix.text()))
             .or_default()
@@ -4825,6 +4820,19 @@ fn pve_host_routes(
         }
     }
     out
+}
+
+/// The selected route rows of `col` whose protocol `bgp` takes, with no row
+/// of a VRF with an unread route row.
+fn selected_bgp_rows(
+    col: &Collected,
+    bgp: fn(&collected::RouteProtocol) -> bool,
+) -> Vec<&collected::RouteRow> {
+    let gated = col.unread_route_vrfs();
+    col.routes
+        .iter()
+        .filter(|r| r.selected && bgp(&r.protocol) && !gated.contains_key(&*r.vrf))
+        .collect()
 }
 
 /// The metric and the metric type of the AS-external LSA of the default
@@ -5633,6 +5641,9 @@ pub(crate) struct Parsed {
     bgp: crate::bgp_config::DeviceBgp,
     collected_bgp: Vec<crate::bgp_build::CollectedBgp>,
     defaults: BTreeSet<(String, rsim_routing::ospf::Version)>,
+    /// The VRFs and OSPF versions of the OSPF processes whose default route
+    /// is not known ([`unknown_defaults`]).
+    defaults_unknown: BTreeSet<(String, rsim_routing::ospf::Version)>,
     bandwidths: BTreeMap<String, Option<u64>>,
 }
 
@@ -5668,13 +5679,20 @@ impl Parsed {
                 let cfg = vyos::read(&doc);
                 let src = source(patches, name, file);
                 let ospf = vyos::ospf_config::read(&doc, src);
-                let bgp = vyos::bgp_config::read(&doc.root, &cfg.bgp, src, &mut BTreeSet::new());
+                let mut bgp =
+                    vyos::bgp_config::read(&doc.root, &cfg.bgp, src, &mut BTreeSet::new());
+                crate::bgp_config::unread_route_gaps(&mut bgp, col);
+                let defaults_unknown = unknown_defaults(
+                    col,
+                    ospf.processes.iter().map(|p| (p.vrf.clone(), p.version)),
+                );
                 Parsed {
                     name: name.clone(),
                     ospf,
                     bgp,
                     collected_bgp: vyos::bgp_config::collected(col),
                     defaults: collected_defaults(col),
+                    defaults_unknown,
                     bandwidths: vyos_bandwidths(col),
                     config: ParsedConfig::Vyos(cfg),
                     doc,
@@ -5697,12 +5715,17 @@ impl Parsed {
                 let cfg = nxos::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = nxos::ospf_config::read(&doc, &cfg, src);
-                let bgp = nxos::bgp_config::read(
+                let mut bgp = nxos::bgp_config::read(
                     &doc,
                     &cfg.bgp,
                     src,
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
+                );
+                crate::bgp_config::unread_route_gaps(&mut bgp, col);
+                let defaults_unknown = unknown_defaults(
+                    col,
+                    ospf.processes.iter().map(|p| (p.vrf.clone(), p.version)),
                 );
                 let st = nxos::lower::state_of(&cfg, col, sections);
                 Parsed {
@@ -5711,6 +5734,7 @@ impl Parsed {
                     bgp,
                     collected_bgp: nxos::bgp_config::collected(col),
                     defaults: collected_defaults(col),
+                    defaults_unknown,
                     bandwidths: known(nxos::interface_bandwidths(sections)),
                     config: ParsedConfig::Nxos(cfg, st),
                     doc,
@@ -5748,6 +5772,7 @@ impl Parsed {
                     bgp,
                     collected_bgp,
                     defaults: iosxr::rib_defaults(sections),
+                    defaults_unknown: BTreeSet::new(),
                     bandwidths: known(iosxr::interface_bandwidths(sections)),
                     config: ParsedConfig::Iosxr(cfg, st),
                     doc,
@@ -5785,6 +5810,7 @@ impl Parsed {
                     bgp,
                     collected_bgp,
                     defaults: iosxe::rib_defaults(sections),
+                    defaults_unknown: BTreeSet::new(),
                     bandwidths: known(iosxe::interface_bandwidths(sections)),
                     config: ParsedConfig::Iosxe(cfg, st),
                     doc,
@@ -6064,11 +6090,13 @@ fn device_addresses(summaries: &BTreeMap<String, Summary>) -> BTreeSet<IpAddr> {
     out
 }
 
-/// The VRFs of the next hops of the rows of a route table: the VRF of a
-/// `%<vrf>` suffix, else the VRF of the row.
-fn hop_vrfs(rows: &[collected::RouteRow]) -> BTreeMap<IpAddr, BTreeSet<String>> {
+/// The VRFs of the next hops of the route rows of `col`: the VRF of a
+/// `%<vrf>` suffix, else the VRF of the row. The rows of a VRF with an
+/// unread route row are left out.
+fn hop_vrfs(col: &Collected) -> BTreeMap<IpAddr, BTreeSet<String>> {
+    let gated = col.unread_route_vrfs();
     let mut out: BTreeMap<IpAddr, BTreeSet<String>> = BTreeMap::new();
-    for r in rows {
+    for r in col.routes.iter().filter(|r| !gated.contains_key(&*r.vrf)) {
         let Some(hop) = r.next_hop.as_ref().map(Typed::text) else {
             continue;
         };
@@ -6369,6 +6397,18 @@ fn vyos_bandwidths(col: &Collected) -> BTreeMap<String, Option<u64>> {
 /// The bandwidths of a Cisco section as known values.
 fn known(b: BTreeMap<String, u64>) -> BTreeMap<String, Option<u64>> {
     b.into_iter().map(|(k, v)| (k, Some(v))).collect()
+}
+
+/// The keys of `keys` whose VRF has an unread route row and whose VRF and
+/// version have no collected default route ([`collected_defaults`]).
+fn unknown_defaults(
+    col: &Collected,
+    keys: impl IntoIterator<Item = (String, rsim_routing::ospf::Version)>,
+) -> BTreeSet<(String, rsim_routing::ospf::Version)> {
+    let known = collected_defaults(col);
+    keys.into_iter()
+        .filter(|k| !known.contains(k) && !col.unread_routes_of(&k.0).is_empty())
+        .collect()
 }
 
 fn collected_defaults(col: &Collected) -> BTreeSet<(String, rsim_routing::ospf::Version)> {

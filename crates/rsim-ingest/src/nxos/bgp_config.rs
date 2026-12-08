@@ -740,14 +740,15 @@ fn mark_af(s: &Stanza, read: &mut BTreeSet<u32>) {
 
 /// The selected BGP routes of the collected route rows by VRF and prefix,
 /// with the next hops of their rows. A next hop with a `%vrf` suffix gives
-/// its address.
+/// its address. A VRF with an unread route row has no route.
 pub fn collected(col: &crate::collected::Collected) -> Vec<CollectedBgp> {
+    let gated = col.unread_route_vrfs();
     let mut by: BTreeMap<(String, String), (Vec<IpAddr>, Vec<SourceSpan>)> = BTreeMap::new();
-    for r in col
-        .routes
-        .iter()
-        .filter(|r| r.selected && super::profile::protocol_word(r.protocol.as_str()) == "bgp")
-    {
+    for r in col.routes.iter().filter(|r| {
+        r.selected
+            && super::profile::protocol_word(r.protocol.as_str()) == "bgp"
+            && !gated.contains_key(&*r.vrf)
+    }) {
         let e = by.entry((r.vrf.to_string(), r.prefix.text())).or_default();
         let hop = r
             .next_hop

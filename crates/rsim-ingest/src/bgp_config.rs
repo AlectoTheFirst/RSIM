@@ -70,6 +70,27 @@ impl DeviceBgp {
     }
 }
 
+/// Adds a gap of both unicast families with the reason
+/// [`crate::collected::ROUTES_NOT_READ`] for each VRF of a process of `bgp`
+/// and of the route rows of `col` with an unread route row.
+pub fn unread_route_gaps(bgp: &mut DeviceBgp, col: &crate::collected::Collected) {
+    let mut gated = col.unread_route_vrfs();
+    for p in &bgp.processes {
+        let spans = col.unread_routes_of(&p.vrf);
+        if !spans.is_empty() {
+            gated.insert(p.vrf.clone(), spans);
+        }
+    }
+    for (vrf, spans) in gated {
+        bgp.gap(
+            &vrf,
+            &[Family::Ipv4Unicast, Family::Ipv6Unicast],
+            crate::collected::ROUTES_NOT_READ,
+            spans,
+        );
+    }
+}
+
 /// The family of the name of a family of the session sections, for
 /// example `ipv4-unicast`. `None` for a family other than IPv4 and IPv6
 /// unicast.
