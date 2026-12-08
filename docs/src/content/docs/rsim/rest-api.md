@@ -3,7 +3,7 @@ title: REST API
 description: HTTP resources, Streamable HTTP MCP transport, snapshot reloads and authentication in rsim-api.
 ---
 
-`rsim-api` serves the twins, tables, search, topology, queries, claims, differences, named scenarios, guardrail suites, impact reports, blast radius and link-failure sweeps as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`, rendered in the [REST API reference](/RSIM/rsim/api-reference/).
+`rsim-api` serves the twins, tables, search, topology, queries, claims, differences, named scenarios, drafts, GitHub sources, guardrail suites, impact reports, blast radius and link-failure sweeps as REST resources. The contract is the OpenAPI 3.1 document in `crates/rsim-api/openapi.json`, rendered in the [REST API reference](/RSIM/rsim/api-reference/).
 
 ```sh
 cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
@@ -27,13 +27,29 @@ cargo run -p rsim-api -- --listen 127.0.0.1:8787 --store <data folder>
 | The claim catalog | `GET /v1/claims` |
 | A claim on the twin or on a query | `GET /v1/twins/store/claims/<claim>` or `GET <query resource>/claims/no-unknown` |
 | A claim difference | `GET /v1/twins/store/claims/<claim>/diff?against=<twin>` |
-| Named scenarios and layers | `GET /v1/scenarios`, `POST /v1/scenarios`, `GET /v1/scenarios/<name>`, `POST /v1/scenarios/<name>/layers` (plus `PATCH`, `DELETE`, `clone`, `rebase` and `revert`, with `--scenarios <folder>`) |
-| Guardrail suites | `GET /v1/suites` and `GET /v1/twins/store/suites/<suite>` (with `--suites <folder>`) |
+| Named scenarios and layers | `GET /v1/scenarios`, `POST /v1/scenarios`, `GET /v1/scenarios/<name>`, `POST /v1/scenarios/<name>/layers`, plus `PATCH` (the base, the description, the suites and the name), `DELETE`, `clone` and `revert` |
+| The export and the import of a scenario | `GET /v1/scenarios/<name>/export?format=spec\|file` and `POST /v1/scenarios/import` |
+| Drafts | `GET /v1/drafts`, `POST /v1/drafts`, `GET /v1/drafts/<draft>`, `POST /v1/drafts/<draft>/layers`, plus `PATCH`, `DELETE`, `revert`, `export` and `POST /v1/drafts/<draft>/promote` |
+| GitHub sources | `GET /v1/github-sources`, `PUT` and `DELETE /v1/github-sources/<slug>`, and `POST /v1/github-sources/<slug>/sync` (with `--inventory`) |
+| The GitHub webhook of a source | `POST /v1/webhooks/github/<slug>` with the header `X-Hub-Signature-256` |
+| Guardrail suites | `GET /v1/suites`, `PUT` and `DELETE /v1/suites/<suite>` (with `--inventory` and no `--suites`), and `GET /v1/twins/store/suites/<suite>` |
 | An impact report | `GET /v1/twins/<twin>/impact` (optional `against`, `suite`, `limit` and `down`) |
 | A blast radius or link-failure sweep | `POST /v1/twins/<twin>/blast-radius` and `POST /v1/twins/<twin>/sweep` |
 | Masked source lines of a span | `GET /v1/twins/store/sources?file=<file>&lines=a-b` |
 
-The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. Named scenario twins use `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
+The routes under `/queries`, `/tables`, `/claims`, `/search`, `/suites`, `/impact`, `/blast-radius` and `/sweep` take the repeatable query parameter `down=<device>:<interface>` to build a link-down scenario on a store snapshot. The twin of a named scenario or of a draft uses `<snapshot>~<scenario>~<hash>` as the `{twin}` path segment.
+
+## Scenarios, drafts and suites
+
+| Start options | Named scenarios | Guardrail suites |
+|---|---|---|
+| `--scenarios <folder>`, `--suites <folder>` | The scenario files of the folder | The suite files of the folder, read only |
+| `--inventory` with no folder | The inventory database | The inventory database |
+| No folder and no `--inventory` | Memory | None |
+
+A draft is a private scenario of one user with the name `d-<16 hex digits>`. A user has a maximum of 8 drafts, and a draft stays for 24 hours after its last use. `POST /v1/drafts/<draft>/promote` changes the draft into a named scenario.
+
+A GitHub source is a repository branch with a scenario folder and a suite folder. A sync writes the scenarios and the suites of the branch and the scenarios of its open pull requests as `<name>--pr-<number>`. A sync runs on a webhook `push` or `pull_request` event, at the poll interval of the source, and on request. The token and the webhook secret are sealed with `RSIM_SECRET_KEY`, and no response returns them.
 
 ## Streamable HTTP MCP and snapshot reload
 

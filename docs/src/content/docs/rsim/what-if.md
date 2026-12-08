@@ -1,0 +1,181 @@
+---
+title: What-if scenarios
+description: Scenario layers and edits, scenario files, guardrail suites, impact reports, blast radius and sweeps in rsim.
+---
+
+A scenario is a list of layers on a snapshot of the store. rsim builds the twin of the scenario in memory, computes OSPF and BGP again, and writes nothing to the store. A layer holds 1 to 256 edits and has a toggle.
+
+## Scenario kinds
+
+| Kind | Layers | Interfaces |
+|---|---|---|
+| Unnamed scenario | `link-down` only | `--down <device>:<interface>` of `rsim`, the argument `down` of the MCP tools and the query parameter `down` of the REST API |
+| Named scenario | Each edit kind | `rsim scenario`, the scenario tools of `rsim-mcp`, `/v1/scenarios` and the view What-If |
+| Draft | Each edit kind | `/v1/drafts` and the view What-If |
+
+The twin of a named scenario or of a draft has the identifier `<snapshot>~<scenario>~<hash>`. Each table, query, claim and difference runs on it.
+
+## Edit kinds
+
+An edit is a JSON object with the field `kind`. The kinds `state`, `semantic` and `macro` take the field `text`. `rsim scenario add-layer --edit` accepts the text alone or the JSON object.
+
+### State
+
+| Text | Result |
+|---|---|
+| `link-down <device>:<interface>` | The interface and the far end of each of its links are down |
+| `device-down <device>` | Each interface of the device and the far end of each of its links are down |
+| `link-add <device>:<interface> <device>:<interface>` | A link between 2 ports that have no link |
+| `link-override <device>:<interface> mtu <68 to 65535>` | The MTU of the interface and of the far end of each of its links |
+| `session-down bgp <device> <vrf> <neighbor>` | The BGP session is down at both ends |
+| `session-up bgp <device> <vrf> <neighbor>` | A BGP session that is shut down comes up |
+| `session-down ospf <device>:<interface>` | The interface and the far end of its link are passive |
+| `session-up ospf <device>:<interface>` | A passive OSPF interface forms its adjacency |
+| `external-route inject <device> <vrf> <neighbor> <prefix>` | A route from a BGP neighbour outside the twin |
+| `external-route modify <device> <vrf> <neighbor> <prefix>` | Other attributes for a route of that neighbour |
+| `external-route withdraw <device> <vrf> <neighbor> <prefix>` | No route of that prefix from that neighbour |
+
+`inject` and `modify` take the optional attributes `next-hop`, `as-path`, `origin`, `med`, `local-pref` and `communities` in this order, each as a name and a value.
+
+### Semantic
+
+| Text | Result |
+|---|---|
+| `ospf-cost <device>:<interface> <1 to 65535>` | The OSPF cost of the interface in each process |
+| `bgp-graceful-shutdown <device> <vrf> <neighbor>` | The graceful shutdown of RFC 8326 on the session |
+
+### Macro
+
+| Text | Result |
+|---|---|
+| `drain-device <device>` | The OSPF cost 65535 on each OSPF interface that is up and not passive, and a graceful shutdown on each active BGP session |
+| `fail-selector devices <device>[,<device>]...` | A `device-down` layer for each device |
+| `fail-selector links <device>,<device>` | A `link-down` layer for each link between the 2 devices |
+
+### Config
+
+The config edits apply to the section `config` of a VyOS, NX-OS, IOS-XR or IOS-XE device, in the order of the layers.
+
+| `kind` | Fields | Result |
+|---|---|---|
+| `replace-section` | `device`, `section`, `base_hash`, `text` | The text replaces the config. `base_hash` is the hash of the section in the base snapshot. |
+| `merge-snippet` | `device`, `section`, `text` | The text merges into the config. The text is a JSON object on VyOS and config lines on the other vendors. |
+| `patch-stanza` | `device`, `section`, `path`, `op`, `text` | The operation `set`, `delete`, `insert-before` or `insert-after` on the stanza at the path of keys |
+| `add-device` | `device`, `vendor`, `text` | A new device of the vendor `vyos`, `nxos`, `iosxr` or `iosxe` with the config of the text and no collected state |
+
+The answer of a write has a preview of each config edit: the stanzas that it adds, changes and removes, the unhandled stanzas, and the impact domains `ForwardingOnly`, `Filter`, `L2Topology`, `Igp`, `Bgp` and `LinkAttributes`.
+
+## Revisions
+
+Each change of the layers or of the base adds a revision and removes none. The revision `r1` of a new scenario has no layer.
+
+| Operation | Rule |
+|---|---|
+| Create | The base is a snapshot name, or the newest snapshot |
+| Add layer | The layer goes after the layers of the newest revision |
+| Change layer, delete layer | The request gives the ETag of the layer. Another ETag is the error `twin_changed`. |
+| Rebase | The new revision has the new base. `base_hashes` sets the base hash of each `replace-section` edit. |
+| Revert | The new revision has the base and the layers of an older revision. The revision name `base` gives no layer. |
+| Clone | The revision `r1` of the new scenario has the base and the layers of one revision of the source |
+
+A write builds the twin of the new revision before it stores the scenario. A layer that the build refuses is the error `layer_conflict` with the label of the layer, and the scenario does not change. The label is `<n>` for the layer `n`, and `<n>.<k>` for the edit `k` of a layer with 2 or more edits.
+
+## Scenario files
+
+A scenario folder holds one file `<name>.json` for each scenario, with `rsim_scenario` set to 1, the layers, the revisions, an optional description and the suite names. A name has 1 to 63 lower-case letters, digits and `-`. The file holds the config text of its edits and has the mode 0600. rsim refuses a scenario folder that is in the data folder of a store.
+
+The portable scenario holds the layers of one revision with no base and no revision list. The export and the import of the REST API and of the view What-If use it, and a GitHub source reads it.
+
+```json
+{
+  "rsim_scenario_spec": 1,
+  "name": "core1-maintenance",
+  "description": "Drain of core1",
+  "suites": ["core"],
+  "layers": [
+    {
+      "title": "Drain",
+      "enabled": true,
+      "edits": [
+        { "kind": "macro", "text": "drain-device core1" },
+        { "kind": "state", "text": "link-down core1:eth1" }
+      ]
+    }
+  ]
+}
+```
+
+## Guardrail suites
+
+A suite is a named list of assertions. An assertion is a claim with its scope and the result that it must give.
+
+```json
+{
+  "rsim_suite": 1,
+  "name": "core",
+  "assertions": [
+    { "name": "mtu", "claim": "path-mtu", "min": 1500 },
+    { "name": "peers", "claim": "bgp-peers-up", "devices": ["core1", "core2"] },
+    {
+      "name": "guest-isolated",
+      "claim": "isolated",
+      "query": {
+        "source.ip": "192.0.2.10",
+        "destination.ip": "198.51.100.53",
+        "network.transport": "udp",
+        "destination.port": 53
+      }
+    }
+  ]
+}
+```
+
+| Field | Content |
+|---|---|
+| `devices` | The device scope of the claim |
+| `query` | The fields of a path query, for a claim on a query |
+| `min` | The minimum MTU of `path-mtu` |
+| `expect` | `confirmed`, `refuted` or `unknown`. The default is `confirmed`. |
+
+An assertion passes when the claim gives the expected result. It is unknown when the claim is unknown and another result is expected. Each other result is a failure. A suite fails with a failed assertion, is unknown with an unknown assertion and no failure, and else passes.
+
+## Impact report
+
+The impact report compares the twin of a scenario with its base. It has 3 buckets.
+
+| Bucket | Content |
+|---|---|
+| `confirmed` | The changed routes with a known route, the changed BGP sessions and OSPF adjacencies with a known state, the changed convergence states, the assertions whose result changes to pass or fail, and the flows whose stateful symmetry changes to a known state |
+| `uncertain` | One entry for each cause, with its reason, the data that it needs, and the routes, sessions, convergence states, ports, unhandled lines, assertions and flows of that cause |
+| `unchanged` | The compared items, the devices with no difference, and the VRFs with an equal forwarding table on the devices with a difference |
+
+Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
+
+The gate of `rsim impact` is the exit code. It is 1 if an assertion that passes on the base fails on the scenario, 3 if an assertion is unknown on the scenario and none fails, and else 0.
+
+## Blast radius and sweep
+
+The blast radius runs one set query on the base and on the scenario, and gives the packet sets and the paths whose result changes. The sweep takes each selected link down in turn and compares each result with the twin. Over HTTP, a sweep takes 16 links by default and a maximum of 32.
+
+## Uncertain results
+
+A scenario gives `Unknown` where the collected state of the base does not prove the result. These reasons occur only in a scenario.
+
+| Reason | Condition |
+|---|---|
+| `route table guard mismatch` | The computed route of the base differs from the collected route, and a layer can change the route |
+| `routing not recomputed` | A learned route of a table that rsim does not compute, such as a route of a UniFi, VeloCloud or Equinix device |
+| `spanning tree state not known after link down` | A port that does not forward, in a VLAN of a port that a layer takes down |
+| `spanning tree state not known after topology change` | A bridge-facing port in a VLAN of a `link-add` layer or of a config edit with the domain `L2Topology` |
+| `port channel state not known after a member link down` | A port channel with a member that is down and a member that is up |
+| `session filters not decided` | A config edit changes a filter on the path of a BGP session or an OSPF adjacency, and the packets of the session do not have one result |
+
+A next hop on a link of a `link-add` layer with no collected ARP row resolves through a synthesized neighbour, and the trace step has the assumption.
+
+## Limits
+
+- The macro `fail-site` and the layer `ha-active` are refused. The twin has no sites and no HA pair.
+- `link-override` sets only the MTU, and `link-add` takes no attributes.
+- `fail-selector` takes device names only, with no name pattern and no session selector.
+- The sweep fails links only. It does not fail devices or sessions.
+- The base of a scenario in `rsim-api` and `rsim-mcp` is the current or the previous snapshot. Another base is the error `snapshot_replaced`.

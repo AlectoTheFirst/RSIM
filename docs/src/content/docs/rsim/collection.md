@@ -43,4 +43,4 @@ The demo estate is a synthetic Cisco enterprise of 40 devices in 2 sites, Frankf
 rsim-collect --data <data folder> seed --demo demo
 ```
 
-`cargo run -p rsim-collect --example demo_enterprise -- demo` generates `demo/` again from `crates/rsim-collect/examples/demo_enterprise/`, and `cargo test -p rsim-collect --test demo` fails when `demo/` does not match its output.
+`cargo run -p rsim-collect --example demo_enterprise -- demo` generates `demo/` again from `crates/rsim-collect/examples/demo_enterprise/`, and `cargo test -p rsim-collect --test integration demo::` fails when `demo/` does not match its output.
