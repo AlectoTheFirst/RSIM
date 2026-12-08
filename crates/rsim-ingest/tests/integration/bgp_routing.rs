@@ -818,20 +818,19 @@ fn a_drain_device_layer_sets_graceful_shutdown_on_each_bgp_session_and_keeps_ses
     );
     assert!(!process("x1").neighbors[&ip("192.0.2.2")].shutdown);
     assert!(!process("x1").neighbors[&ip("192.0.2.3")].graceful_shutdown);
-    // Single-homed prefix 192.0.2.64/27 of x2 remains reachable as fallback with LP 0
-    // and the RFC 8326 GRACEFUL_SHUTDOWN community.
-    assert!(installed(&s, "x1").contains(&"192.0.2.64/27".to_string()));
+    // The path of 192.0.2.64/27 that x2 in graceful maintenance sends to x1
+    // is not known on IOS-XR.
     let res = b.result.as_deref().unwrap().as_ref().unwrap();
     let key = rsim_routing::bgp::RouteKey::unicast("192.0.2.64/27".parse().unwrap());
     let state = res.routes.route("x1", "default", &key).unwrap();
-    let rsim_routing::bgp::RouteState::Selected(sel) = &*state else {
-        panic!("expected selected route for 192.0.2.64/27 at x1");
+    let rsim_routing::bgp::RouteState::Unknown(u) = &*state else {
+        panic!("{state:?}");
     };
-    assert_eq!(sel.best.local_pref, Some(0));
+    let text = rsim_routing::bgp::Reason::VendorRuleNotKnown.text();
     assert!(
-        sel.best
-            .communities
-            .contains(&rsim_routing::bgp::Community::GRACEFUL_SHUTDOWN)
+        u.reason == rsim_routing::bgp::Reason::VendorRuleNotKnown
+            || u.details.iter().any(|d| d.starts_with(text)),
+        "{u}"
     );
     // The drain of x1 sets graceful shutdown on its 3 sessions, also the session to n1.
     let s = scenario(&["drain-device x1"]);

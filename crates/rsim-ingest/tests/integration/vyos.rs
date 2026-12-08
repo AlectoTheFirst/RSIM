@@ -1368,6 +1368,34 @@ mod twin {
     }
 
     #[test]
+    fn the_packets_of_a_policy_route_rule_with_a_set_option_other_than_table_are_unknown() {
+        for set in [
+            serde_json::json!({"table": "main", "dscp": "46"}),
+            serde_json::json!({"table": "main", "mark": "7"}),
+            serde_json::json!({"table": "main", "tcp-mss": "1400"}),
+            serde_json::json!({"table": "main", "connection-mark": "7"}),
+        ] {
+            let config = super::edited(|v| {
+                super::put(
+                    v,
+                    &["policy", "route", "PBR-LAN", "rule", "10", "set"],
+                    set.clone(),
+                );
+            });
+            let (t, _) = build_from(&config);
+            // Rule 10 and the packets that no rule matches both take the
+            // main table.
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", "192.0.2.200", 443));
+            let (detail, _, unknown) = step(&a, "r1/pbr");
+            assert!(unknown, "{set}: {detail}");
+            // A packet outside the match of the rule keeps its route.
+            let a = run(&t, "eth0.10", tcp("192.0.2.30", "203.0.113.99", 443));
+            let (detail, _, unknown) = step(&a, "r1/pbr");
+            assert!(!unknown, "{set}: {detail}");
+        }
+    }
+
+    #[test]
     fn the_packets_of_a_firewall_rule_with_set_table_are_unknown() {
         let config = super::edited(|v| {
             super::put(

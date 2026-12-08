@@ -1731,15 +1731,89 @@ fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform
         n.export_policy = Some("OUT".into());
         n.graceful_shutdown = true;
         n.send_community = send_community;
-        sent(&transfer(&lab, &ebgp("10.9.9.9", &[64500])).0)
-            .communities
-            .contains(&Community::GRACEFUL_SHUTDOWN)
+        match transfer(&lab, &ebgp("10.9.9.9", &[64500])).0 {
+            Offer::Path(p) => Ok(p.communities.contains(&Community::GRACEFUL_SHUTDOWN)),
+            Offer::Unknown(u) => Err(u.reason),
+            o => panic!("{o:?}"),
+        }
     };
-    assert!(!tagged(Platform::Nxos, 65002, false));
-    assert!(tagged(Platform::Nxos, 65002, true));
-    assert!(!tagged(Platform::Iosxr, 65002, true));
-    assert!(tagged(Platform::Iosxr, 65001, true));
-    assert!(tagged(Platform::Iosxe, 65002, true));
+    assert_eq!(tagged(Platform::Nxos, 65002, false), Ok(false));
+    assert_eq!(tagged(Platform::Nxos, 65002, true), Ok(true));
+    // IOS-XR states no default local preference and AS path prepend.
+    assert_eq!(
+        tagged(Platform::Iosxr, 65002, true),
+        Err(Reason::VendorRuleNotKnown)
+    );
+    assert_eq!(
+        tagged(Platform::Iosxr, 65001, true),
+        Err(Reason::VendorRuleNotKnown)
+    );
+    assert_eq!(tagged(Platform::Iosxe, 65002, true), Ok(true));
+    assert_eq!(tagged(Platform::FrrDatacenter, 65002, true), Ok(true));
+}
+
+#[test]
+fn an_frr_sender_in_graceful_shutdown_lowers_the_local_preference_to_an_ibgp_peer_and_tags_an_ebgp_path()
+ {
+    let sent_by = |r2_as: u32| {
+        let mut lab = Lab::default();
+        lab.router("r1", Platform::FrrDatacenter, 64496, "192.0.2.1");
+        lab.router("r2", Platform::Iosxe, r2_as, "192.0.2.2");
+        lab.peer("r1", "198.51.100.1", "r2", "198.51.100.2");
+        lab.neighbor_mut("r1", "198.51.100.2").graceful_shutdown = true;
+        let p = ebgp("203.0.113.9", &[64511]);
+        let o = transfer_between(&lab, &p, "198.51.100.2", "198.51.100.1").0;
+        let s = sent(&o);
+        (
+            s.local_pref,
+            s.communities.contains(&Community::GRACEFUL_SHUTDOWN),
+        )
+    };
+    assert_eq!(sent_by(64496), (Some(0), false));
+    assert_eq!(sent_by(64497), (None, true));
+}
+
+#[test]
+fn the_path_that_a_cisco_sender_in_graceful_shutdown_sends_follows_its_platform() {
+    let sent_by = |sender: Platform, r2_as: u32| {
+        let mut lab = Lab::default();
+        lab.router("r1", sender, 64496, "192.0.2.1");
+        lab.router("r2", Platform::Iosxe, r2_as, "192.0.2.2");
+        lab.peer("r1", "198.51.100.1", "r2", "198.51.100.2");
+        lab.proc("r1").policy.policies.insert(
+            "OUT".into(),
+            RoutePolicy {
+                name: "OUT".into(),
+                body: PolicyBody::RouteMap(vec![Clause::new(10, true)]),
+                spans: Vec::new(),
+            },
+        );
+        let n = lab.neighbor_mut("r1", "198.51.100.2");
+        n.export_policy = Some("OUT".into());
+        n.graceful_shutdown = true;
+        let p = ebgp("203.0.113.9", &[64511]);
+        match transfer_between(&lab, &p, "198.51.100.2", "198.51.100.1").0 {
+            Offer::Path(p) => Ok((
+                p.local_pref,
+                p.communities.contains(&Community::GRACEFUL_SHUTDOWN),
+            )),
+            Offer::Unknown(u) => Err(u.reason),
+            o => panic!("{sender:?} {r2_as}: {o:?}"),
+        }
+    };
+    for sender in [Platform::Nxos, Platform::Iosxe, Platform::Iosxr] {
+        assert_eq!(
+            sent_by(sender, 64496),
+            Err(Reason::VendorRuleNotKnown),
+            "{sender:?}"
+        );
+    }
+    assert_eq!(sent_by(Platform::Nxos, 64497), Ok((None, true)));
+    assert_eq!(sent_by(Platform::Iosxe, 64497), Ok((None, true)));
+    assert_eq!(
+        sent_by(Platform::Iosxr, 64497),
+        Err(Reason::VendorRuleNotKnown)
+    );
 }
 
 #[test]
