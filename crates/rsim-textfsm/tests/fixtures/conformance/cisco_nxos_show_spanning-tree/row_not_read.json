@@ -10,5 +10,5 @@
   "PORT_ID",
   "TYPE"
  ],
- "error": "Error: \"port row not read\". Rule Line: 18. Input Line: Eth1/46          Desg F-W-D 2       128.178  P2p."
+ "error": "Error: \"port row not read\". Rule Line: 26. Input Line: Eth1/46          Desg F-W-D 2       128.178  P2p."
 }

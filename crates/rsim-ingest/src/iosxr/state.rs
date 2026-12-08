@@ -521,17 +521,29 @@ pub(crate) fn hsrp(p: &Parsed, names: &Names) -> Result<Vec<HsrpRow>, String> {
     p.records()
         .map(|(r, span)| {
             let group = p.text(r, "GROUP");
+            let address: Option<IpAddr> = p
+                .text(r, "GROUP_ADDR")
+                .parse()
+                .or_else(|_| p.text(r, "VIRTUAL_IP_ADDRESS").parse())
+                .ok();
+            let family = p.text(r, "FAMILY");
+            match (family, address) {
+                ("IPv4", Some(IpAddr::V4(_))) | ("IPv6", Some(IpAddr::V6(_))) | ("", _) => {}
+                (f, a) => {
+                    return Err(format!(
+                        "row at line {} under {f} Virtual Routers has the address {}",
+                        span.first_line,
+                        a.map_or_else(|| "that is not read".to_string(), |a| a.to_string())
+                    ));
+                }
+            }
             Ok(HsrpRow {
                 interface: names.resolve(p.text(r, "INTERFACE")),
                 group: group
                     .parse()
                     .map_err(|_| format!("group {group:?} not a number"))?,
                 state: p.text(r, "STATE").to_string(),
-                address: p
-                    .text(r, "GROUP_ADDR")
-                    .parse()
-                    .or_else(|_| p.text(r, "VIRTUAL_IP_ADDRESS").parse())
-                    .ok(),
+                address,
                 span,
             })
         })

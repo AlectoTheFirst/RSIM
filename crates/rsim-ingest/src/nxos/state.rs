@@ -73,17 +73,40 @@ pub struct NveVni {
 /// VNI, or why the peers of the VNI are not read.
 pub type IrPeers = BTreeMap<u32, Result<Vec<(std::net::IpAddr, SourceSpan)>, String>>;
 
-/// Reads the section `nve_ir`. The keys `TABLE_nve_vni_ingress_replication`,
-/// `vni`, `TABLE_peer` and `repl-ip` are not confirmed on a device. A
-/// missing key is an error, never an empty list.
+/// The table names of the rows of `show nve vni ingress-replication | json`
+/// without the prefixes `TABLE_` and `ROW_`. No Cisco reference gives the
+/// answer, so no key is confirmed on a device.
+const IR_TABLES: [&str; 2] = ["nve_vni_ingress_replication", "nve_vni_ingr_repl"];
+
+/// Reads the section `nve_ir`. The rows are under one table of
+/// [`IR_TABLES`]. The keys of the tables, `vni`, `TABLE_peer` and `repl-ip`
+/// are not confirmed on a device. A missing key and 2 tables are errors,
+/// never an empty list. A VNI with more than one row has no peer list.
 fn nve_ir(bytes: &[u8], file: &str) -> Result<IrPeers, String> {
     let v: Value =
         serde_json::from_slice(bytes).map_err(|_| "the section nve_ir is not JSON".to_string())?;
+    let present: Vec<&str> = IR_TABLES
+        .into_iter()
+        .filter(|t| v.get(format!("TABLE_{t}")).is_some())
+        .collect();
+    let rows = match present.as_slice() {
+        [t] => table_rows(&v, t, "nve_ir")?,
+        [] => {
+            return Err(format!(
+                "the expected JSON table key TABLE_{} or TABLE_{} is missing in the section nve_ir",
+                IR_TABLES[0], IR_TABLES[1]
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "the section nve_ir has both JSON table keys TABLE_{} and TABLE_{}",
+                IR_TABLES[0], IR_TABLES[1]
+            ));
+        }
+    };
     let mut out = IrPeers::new();
-    for (i, r) in table_rows(&v, "nve_vni_ingress_replication", "nve_ir")?
-        .iter()
-        .enumerate()
-    {
+    let mut count: BTreeMap<u32, usize> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
         let vni = text(r, "vni")
             .and_then(|x| x.parse::<u32>().ok())
             .ok_or_else(|| format!("row {} of the section nve_ir has no VNI", i + 1))?;
@@ -98,7 +121,14 @@ fn nve_ir(bytes: &[u8], file: &str) -> Result<IrPeers, String> {
                 })
                 .collect()
         });
+        *count.entry(vni).or_default() += 1;
         out.insert(vni, peers);
+    }
+    for (vni, n) in count.into_iter().filter(|(_, n)| *n > 1) {
+        out.insert(
+            vni,
+            Err(format!("VNI {vni} has {n} rows in the section nve_ir")),
+        );
     }
     Ok(out)
 }

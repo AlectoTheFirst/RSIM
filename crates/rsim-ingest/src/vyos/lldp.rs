@@ -5,8 +5,10 @@
 //! value is the member `value` of an object of such a list:
 //! `{"lldp": [{"interface": [{"name": "eth1", "chassis": [{"id": [{"type":
 //! "mac", "value": ...}], "name": [{"value": ...}]}], "port": [{"id":
-//! [{"type": "ifname", "value": ...}]}]}]}]}`. The form is not confirmed on
-//! a device.
+//! [{"type": "ifname", "value": ...}]}]}]}]}`. The `json0` writer of
+//! lldpd (`src/client/json_writer.c`, <https://github.com/lldpd/lldpd>) puts
+//! each element in a list of one object, so an answer with no neighbour is
+//! `{"lldp": [{}]}`. The form is not confirmed on a device.
 
 use rsim_core::SourceSpan;
 use serde_json::Value;
@@ -50,50 +52,50 @@ fn id(v: &Value) -> Result<(Option<&str>, Option<&str>), String> {
 /// index in the section, from 1. The local port is the member `name` of the
 /// interface, the name is the chassis name, the remote port is the value of
 /// the port identifier, and an identifier of the type `mac` gives the port
-/// MAC or the chassis MAC. A section with no member `lldp`, or with a member
-/// of another shape, is not read.
+/// MAC or the chassis MAC. A section that is not one object with the list
+/// `lldp` of one object, an object of that list with a member other than
+/// `interface`, and a neighbour with no chassis or no port are not read.
 pub fn read(bytes: &[u8], file: &str) -> Result<Vec<Neighbour>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
     let Some(Value::Array(tops)) = v.get("lldp") else {
         return Err("no list lldp".into());
     };
+    let [Value::Object(top)] = tops.as_slice() else {
+        return Err(format!(
+            "the list lldp has {} items, not 1 object",
+            tops.len()
+        ));
+    };
+    if let Some(k) = top.keys().find(|k| *k != "interface") {
+        return Err(format!("the object of the list lldp has the member {k}"));
+    }
     let mut out = Vec::new();
-    for top in tops {
-        let interfaces = match top.get("interface") {
-            None => continue,
-            Some(Value::Array(list)) => list,
-            Some(_) => return Err("interface is not a list".into()),
-        };
-        for i in interfaces {
-            let port = i
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or("an interface has no name")?;
-            let chassis = first(i, "chassis")?;
-            let (chassis_type, chassis_id) = match chassis {
-                Some(c) => id(c)?,
-                None => (None, None),
-            };
-            let name = match chassis {
-                Some(c) => value(c, "name")?,
-                None => None,
-            };
-            let (port_type, port_id) = match first(i, "port")? {
-                Some(p) => id(p)?,
-                None => (None, None),
-            };
-            let index = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
-            out.push(Neighbour {
-                port: port.to_string(),
-                name: name.and_then(neighbour_name),
-                remote_port: port_id.map(str::to_string),
-                chassis: chassis_id
-                    .filter(|_| chassis_type == Some("mac"))
-                    .and_then(mac),
-                port_mac: port_id.filter(|_| port_type == Some("mac")).and_then(mac),
-                span: SourceSpan::row(file, index),
-            });
-        }
+    let interfaces = match top.get("interface") {
+        None => return Ok(out),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err("interface is not a list".into()),
+    };
+    for i in interfaces {
+        let port = i
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("an interface has no name")?;
+        let chassis = first(i, "chassis")?.ok_or_else(|| format!("{port}: no chassis"))?;
+        let (chassis_type, chassis_id) = id(chassis)?;
+        let name = value(chassis, "name")?;
+        let (port_type, port_id) =
+            id(first(i, "port")?.ok_or_else(|| format!("{port}: no port"))?)?;
+        let index = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
+        out.push(Neighbour {
+            port: port.to_string(),
+            name: name.and_then(neighbour_name),
+            remote_port: port_id.map(str::to_string),
+            chassis: chassis_id
+                .filter(|_| chassis_type == Some("mac"))
+                .and_then(mac),
+            port_mac: port_id.filter(|_| port_type == Some("mac")).and_then(mac),
+            span: SourceSpan::row(file, index),
+        });
     }
     Ok(out)
 }

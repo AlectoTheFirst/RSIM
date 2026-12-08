@@ -256,11 +256,14 @@ fn end_text(e: &End, ports: &BTreeMap<&str, &Port>) -> String {
 }
 
 /// Two items of one circuit agree when they have the same type, the same
-/// state and the same 2 ends with the same tags, in either order.
+/// state, the same operation statuses and the same 2 ends with the same
+/// tags, in either order.
 fn agree(x: &Connection, y: &Connection) -> bool {
     x.kind == y.kind
         && x.state == y.state
         && x.operational == y.operational
+        && x.equinix_status == y.equinix_status
+        && x.provider_status == y.provider_status
         && ((x.a == y.a && x.z == y.z) || (x.a == y.z && x.z == y.a))
 }
 
@@ -520,6 +523,22 @@ pub fn lower_with(
                 Some(s) => format!("the operational status {s} of the circuit is not handled"),
                 None => "the circuit has no operational status".to_string(),
             })
+        } else if let Some(s) = c
+            .equinix_status
+            .as_deref()
+            .filter(|s| *s != super::profile::CONNECTION_PROVISIONED)
+        {
+            Some(format!(
+                "the equinixStatus {s} of the circuit is not handled"
+            ))
+        } else if let Some(s) = c
+            .provider_status
+            .as_deref()
+            .filter(|s| *s != super::profile::CONNECTION_PROVISIONED)
+        {
+            Some(format!(
+                "the providerStatus {s} of the circuit is not handled"
+            ))
         } else {
             match &plan.ends {
                 [At::Port(p, _), At::Port(q, _)] if p.uuid == q.uuid => {

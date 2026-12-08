@@ -704,7 +704,7 @@ fn a_vni_with_no_ingress_replication_row_or_no_peer_table_makes_the_flood_unknow
         ),
         (
             r#"{"TABLE_vni":{"ROW_vni":[]}}"#,
-            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingress_replication is missing in the section nve_ir",
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingress_replication or TABLE_nve_vni_ingr_repl is missing in the section nve_ir",
         ),
     ] {
         let copies = tunnel_copies(Opts {

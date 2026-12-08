@@ -97,3 +97,15 @@ pub const MEMBER_STATUS: &str = "PROVISIONED";
 /// `equinix-sdk-go`. A port of `PARTIAL` or `DOWN`, a connection of `DOWN`,
 /// and an item with no operational status are `Unknown`.
 pub const OPERATIONAL_UP: &str = "UP";
+
+/// The value of `operation.equinixStatus` and of `operation.providerStatus`
+/// of a connection that forwards: `PROVISIONED` of `EquinixStatus`
+/// ("Connection status") and of `ProviderStatus` ("Connection provider
+/// readiness status") of `ConnectionOperation` in the Equinix Fabric v4
+/// models of `equinix-sdk-go` (`services/fabricv4/model_equinix_status.go`
+/// and `model_provider_status.go`, <https://github.com/equinix/equinix-sdk-go>).
+/// Each other value of the 2 enums, such as `DEPROVISIONING`,
+/// `PENDING_APPROVAL` or `NOT_AVAILABLE`, is `Unknown`. A connection with
+/// no `equinixStatus` or no `providerStatus` follows its
+/// `operationalStatus` only.
+pub const CONNECTION_PROVISIONED: &str = "PROVISIONED";

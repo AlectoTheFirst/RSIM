@@ -50,7 +50,8 @@ pub enum EndKind {
     },
     /// Another type.
     Other(String),
-    /// An end with no type, or a `COLO` end with no port uuid.
+    /// An end with no type, a `COLO` end with no port uuid, a `VD` end with
+    /// no device uuid, or an `SP` end with no profile name or uuid.
     Missing,
 }
 
@@ -75,6 +76,10 @@ pub struct Connection {
     pub state: Option<String>,
     /// `operation.operationalStatus`.
     pub operational: Option<String>,
+    /// `operation.equinixStatus`.
+    pub equinix_status: Option<String>,
+    /// `operation.providerStatus`.
+    pub provider_status: Option<String>,
     pub bandwidth: Option<i64>,
     pub a: End,
     pub z: End,
@@ -206,23 +211,25 @@ fn end(j: Option<J<'_>>) -> End {
             Some(u) => EndKind::Port(u),
             None => EndKind::Missing,
         },
-        Some("SP") => {
-            let profile = ap.and_then(|a| a.obj("profile"));
-            EndKind::ServiceProfile(
-                profile
-                    .and_then(|p| p.text("name").or_else(|| p.text("uuid")))
-                    .unwrap_or_default(),
-            )
-        }
+        Some("SP") => match ap
+            .and_then(|a| a.obj("profile"))
+            .and_then(|p| p.text("name").or_else(|| p.text("uuid")))
+        {
+            Some(n) => EndKind::ServiceProfile(n),
+            None => EndKind::Missing,
+        },
         Some("VD") => {
             let interface = ap.and_then(|a| a.obj("interface"));
-            EndKind::Device {
-                device: ap
-                    .and_then(|a| a.obj("virtualDevice"))
-                    .and_then(|d| d.text("uuid"))
-                    .unwrap_or_default(),
-                interface: interface.and_then(|i| i.text("uuid")),
-                interface_id: interface.and_then(|i| i.text("id")),
+            match ap
+                .and_then(|a| a.obj("virtualDevice"))
+                .and_then(|d| d.text("uuid"))
+            {
+                Some(device) => EndKind::Device {
+                    device,
+                    interface: interface.and_then(|i| i.text("uuid")),
+                    interface_id: interface.and_then(|i| i.text("id")),
+                },
+                None => EndKind::Missing,
             }
         }
         Some(t) => EndKind::Other(t.to_string()),
@@ -363,12 +370,15 @@ pub fn read(device: &str, p: &Parsed) -> Account {
                     .push(format!("{section}: item {} has no uuid", n + 1));
                 continue;
             };
+            let operation = x.obj("operation");
             a.connections.push(Connection {
                 uuid,
                 name: x.text("name"),
                 kind: x.text("type"),
                 state: x.text("state"),
-                operational: x.obj("operation").and_then(|o| o.text("operationalStatus")),
+                operational: operation.and_then(|o| o.text("operationalStatus")),
+                equinix_status: operation.and_then(|o| o.text("equinixStatus")),
+                provider_status: operation.and_then(|o| o.text("providerStatus")),
                 bandwidth: x.int("bandwidth").filter(|b| *b > 0),
                 a: end(x.obj("aSide")),
                 z: end(x.obj("zSide")),
@@ -414,7 +424,7 @@ pub fn read(device: &str, p: &Parsed) -> Account {
 }
 
 /// The Network Edge devices of `edge_devices`, one for each uuid. An item
-/// with no uuid is left out with a note.
+/// with no uuid and an interface with no name are left out with a note.
 fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
     let mut out: Vec<EdgeDevice> = Vec::new();
     for (n, x) in p
@@ -428,27 +438,31 @@ fn edge_devices(p: &Parsed, notes: &mut Vec<String>) -> Vec<EdgeDevice> {
             notes.push(format!("edge_devices: item {} has no uuid", n + 1));
             continue;
         };
-        let interfaces = x
-            .list("interfaces")
-            .into_iter()
-            .filter_map(|i| {
-                let (operation_status, operation_conflict) =
-                    match (i.text("operationalStatus"), i.text("operationStatus")) {
-                        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => (None, Some((a, b))),
-                        (a, b) => (a.or(b), None),
-                    };
-                Some(EdgeInterface {
-                    name: i.text("name")?,
-                    id: i.text("id"),
-                    uuid: i.text("uuid"),
-                    kind: i.text("type"),
-                    mac: i.str("macAddress").and_then(|m| m.trim().parse().ok()),
-                    status: i.text("status"),
-                    operation_status,
-                    operation_conflict,
-                })
-            })
-            .collect();
+        let mut interfaces = Vec::new();
+        for (k, i) in x.list("interfaces").into_iter().enumerate() {
+            let Some(name) = i.text("name") else {
+                notes.push(format!(
+                    "edge_devices: interface {} of the Network Edge device {uuid} has no name",
+                    k + 1
+                ));
+                continue;
+            };
+            let (operation_status, operation_conflict) =
+                match (i.text("operationalStatus"), i.text("operationStatus")) {
+                    (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => (None, Some((a, b))),
+                    (a, b) => (a.or(b), None),
+                };
+            interfaces.push(EdgeInterface {
+                name,
+                id: i.text("id"),
+                uuid: i.text("uuid"),
+                kind: i.text("type"),
+                mac: i.str("macAddress").and_then(|m| m.trim().parse().ok()),
+                status: i.text("status"),
+                operation_status,
+                operation_conflict,
+            });
+        }
         let host_name = x.text("hostName");
         out.push(EdgeDevice {
             name: x
