@@ -205,8 +205,9 @@ pub const ARP_VRF_LINE: &str = "VRF: ";
 pub const ARP_VRF_FAILED: &str = " failed";
 
 /// A switch port with a `switchport` line and no `switchport mode` line
-/// negotiates its mode with its neighbour (DTP), so its mode is not known.
-/// Not confirmed against a device.
+/// negotiates its mode with its neighbour (DTP), so its mode is not known:
+/// "the default switchport mode is dynamic auto", section "Default IEEE
+/// 802.1Q Tunneling Configuration" of [`TUNNEL_GUIDE`].
 pub const MODE_WITHOUT_LINE: &str = "no switchport mode line, mode negotiated";
 
 /// The route codes of `show ip route` of a route that a routing protocol
@@ -423,14 +424,25 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 /// The same document: "a switchport configured in 802.1Q tunnel mode
 /// accepts traffic with 802.1Q tags too", "The SVLAN tag is added to the
 /// received VLAN stack", and the tunnel port at the far end "strips off the
-/// SVLAN tag" and keeps the customer tag. No section states the handling of
-/// an untagged frame; it takes the tag of the access VLAN as a tagged frame
-/// does. A frame with 2
-/// tags on a tunnel port is `Unknown`. The switch forwards a frame with 2
+/// SVLAN tag" and keeps the customer tag. A frame with 2 tags on a tunnel
+/// port is `Unknown`. The switch forwards a frame with 2
 /// tags by its outer tag in the VLAN of a tunnel port, a trunk keeps the
 /// inner tag of such a frame, and in each other VLAN a frame with 2 tags is
 /// `Unknown`. Not confirmed against a device.
 pub const TUNNEL_TPID: u16 = rsim_core::bits::TPID_8021Q;
+
+/// The chapter "Configuring IEEE 802.1Q Tunneling" of the "Layer 2
+/// Configuration Guide, Cisco IOS XE 17.15.x (Catalyst 9300 Switches)".
+pub const TUNNEL_GUIDE: &str = "https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-15/configuration_guide/lyr2/b_1715_lyr2_9300_cg/configuring_ieee_802_1q_tunneling.html";
+
+/// True: a `dot1q-tunnel` port puts an untagged frame in its access VLAN.
+/// Section "IEEE 802.1Q Tunnel Ports in a Service Provider Network" of
+/// [`TUNNEL_GUIDE`]: the packets of a tunnel port "are treated as untagged
+/// packets, whether they are untagged or already tagged with IEEE 802.1Q
+/// headers", and "The packets are encapsulated with the metro tag VLAN ID
+/// (set to the access VLAN of the tunnel port)". Not confirmed against a
+/// device.
+pub const TUNNEL_TAKES_UNTAGGED: bool = true;
 
 /// A VLAN mapping of IOS-XE needs no line other than its own. "Layer 2
 /// Configuration Guide, Cisco IOS XE 17.9.x (Catalyst 9300 Switches)",

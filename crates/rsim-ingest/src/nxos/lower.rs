@@ -556,9 +556,32 @@ pub fn lower_state(
     let inside = nat_ifs(NatRole::Inside);
     let outside = nat_ifs(NatRole::Outside);
 
+    // The VXLAN packets to a local tunnel end, which are `Unknown` at an
+    // underlay interface with an input ACL or a NAT role
+    // (`profile::VXLAN_ENTRY`).
+    let to_tunnel_end = match &tunnel {
+        super::vxlan::Plan::Exact(t) => Some((
+            t.underlay.clone(),
+            RulePredicate::exact(MatchFields {
+                dst_ip: AddrCond::In(t.local_ends().into_iter().map(Prefix::host).collect()),
+                protocol: ValueCond::one(rsim_core::PROTO_UDP),
+                dst_port: PortCond::one(super::profile::VXLAN_UDP_PORT),
+                ..MatchFields::any()
+            }),
+        )),
+        super::vxlan::Plan::None | super::vxlan::Plan::Unknown { .. } => None,
+    };
+    let vxlan_gate = |i: &Interface| -> Option<RulePredicate> {
+        let (underlay, to_end) = to_tunnel_end.as_ref()?;
+        (vrf_of(i) == underlay.as_str() && (i.acl_in.is_some() || i.nat.is_some()))
+            .then(|| to_end.clone())
+    };
+
     // Ingress and the input ACLs.
     for i in &active {
-        let filtered = i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty();
+        let gate = vxlan_gate(i);
+        let filtered =
+            i.acl_in.is_some() || !i.unhandled.is_empty() || !i.gates.is_empty() || gate.is_some();
         let after_qos = if filtered {
             format!("acl-in/{}", i.name)
         } else {
@@ -579,7 +602,22 @@ pub fn lower_state(
             l.add(f);
         }
         if filtered {
-            let f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
+            let mut f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
+            if let Some(to_end) = gate {
+                let span = l.span(i.lines);
+                f.rules.insert(
+                    0,
+                    FRule::unhandled_within(
+                        format!(
+                            "{}: input ACL or NAT role on a VXLAN packet to the tunnel end",
+                            i.name
+                        ),
+                        to_end,
+                        span,
+                    )
+                    .with_span(SourceSpan::line(super::profile::VXLAN_ACL_GUIDE, 1)),
+                );
+            }
             l.add(f);
         }
     }
@@ -794,18 +832,18 @@ pub fn lower_state(
         }
     }
     let filtered_out = |i: &Interface| i.acl_out.is_some() || !i.unhandled.is_empty();
-    // The next hops of the outer header of a VXLAN packet: no source states
-    // whether an output ACL of the egress applies to it, so such an egress
-    // gives Unknown.
+    // The next hops of the outer header of a VXLAN packet. An egress with an
+    // output ACL, a NAT role or a line not lowered gives Unknown
+    // (`profile::VXLAN_ENTRY`).
     if encapsulates {
         let mut egress = BTreeMap::new();
         for i in &active {
-            let f = if filtered_out(i) {
+            let f = if filtered_out(i) || i.nat.is_some() {
                 let f = format!("vxlan/acl-out/{}", i.name);
                 let s = l.sink(
                     &f,
                     format!(
-                        "{}: output ACL or line not lowered on the egress of a VXLAN packet",
+                        "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
                         i.name
                     ),
                     l.span(i.lines),

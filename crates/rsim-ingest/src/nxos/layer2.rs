@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rsim_core::{
     BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MacCond, Match, MatchFields,
-    ObjectId, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan,
+    ObjectId, PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
@@ -253,6 +253,16 @@ impl L<'_> {
             crate::iosxe::profile::TUNNEL_TPID
         } else {
             super::profile::TUNNEL_TPID
+        }
+    }
+
+    /// True if a `dot1q-tunnel` port of the vendor of the profile puts an
+    /// untagged frame in its access VLAN.
+    fn tunnel_takes_untagged(&self) -> bool {
+        if self.profile.name == "iosxe" {
+            crate::iosxe::profile::TUNNEL_TAKES_UNTAGGED
+        } else {
+            super::profile::TUNNEL_TAKES_UNTAGGED
         }
     }
 
@@ -793,8 +803,33 @@ impl L<'_> {
                                 tpid: self.tunnel_tpid(),
                             };
                             let tun_f = format!("port/{name}/tunnel");
+                            let push_f = if self.tunnel_takes_untagged() {
+                                in_f.clone()
+                            } else {
+                                let push_f = format!("port/{name}/push");
+                                let tagged_rule = FRule::new(
+                                    "tagged frame",
+                                    RulePredicate::exact(MatchFields {
+                                        vlan: PortCond::In(vec![(0, 4095)]),
+                                        ..MatchFields::any()
+                                    }),
+                                    RuleAction::Permit,
+                                );
+                                let untagged_rule = FRule::unhandled(
+                                    format!("untagged frame on the dot1q-tunnel port {name}"),
+                                    span.clone(),
+                                );
+                                self.add(AclMatch {
+                                    meta: self.meta(&in_f, vec![span.clone()]),
+                                    acl: ObjectId::new(format!("{}:{in_f}", self.dev)),
+                                    rules: vec![tagged_rule, untagged_rule],
+                                    default: RuleAction::Deny,
+                                    next: self.id(&push_f),
+                                });
+                                push_f
+                            };
                             self.add(TagStack {
-                                meta: self.meta(&in_f, vec![span.clone()]),
+                                meta: self.meta(&push_f, vec![span.clone()]),
                                 port: pid.clone(),
                                 op: TagOp::Push(tag),
                                 next: self.id(&tun_f),

@@ -79,12 +79,27 @@ pub fn scoped(path: &str) -> bool {
 }
 
 /// True: the policy route runs before the destination NAT on the
-/// prerouting hook. The `vyos-1x` templates of VyOS 1.4 and 1.5 put the
-/// chain `VYOS_PBR_PREROUTING` of the table `vyos_mangle` at the priority
-/// -150 (`data/templates/firewall/nftables-policy.j2`), and the chain
-/// `PREROUTING` of the table `vyos_nat` at the priority -100
-/// (`data/templates/firewall/nftables-nat.j2`).
+/// prerouting hook. The `vyos-1x` templates of the branches
+/// `sagitta-public-unmaintained` (VyOS 1.4), `circinus-public-unmaintained`
+/// (VyOS 1.5) and `rolling` put the chain `VYOS_PBR_PREROUTING` of the
+/// table `vyos_mangle` at the priority -150
+/// (<https://github.com/vyos/vyos-1x/blob/rolling/data/templates/firewall/nftables-policy.j2>),
+/// and the chain `PREROUTING` of the table `vyos_nat` at the priority -100
+/// (<https://github.com/vyos/vyos-1x/blob/rolling/data/templates/firewall/nftables-nat.j2>).
 pub const PBR_BEFORE_DNAT: bool = true;
+
+/// The route tables of the action `set table` of a policy route rule other
+/// than `main`: 1 to 200, the validator `numeric --range 1-200` of
+/// `interface-definitions/include/firewall/set-packet-modifications-table-and-vrf.xml.i`
+/// of `vyos-1x`, branch `rolling`. A VRF has a table from 100 to 65535
+/// (`interface-definitions/vrf.xml.in`), and the commit refuses a VRF with
+/// no table with the error "table id is mandatory" in
+/// `src/conf_mode/vrf.py` of the branches `sagitta-public-unmaintained`,
+/// `circinus-public-unmaintained` and `rolling`
+/// (<https://github.com/vyos/vyos-1x/blob/rolling/src/conf_mode/vrf.py>). A
+/// rule with a table of a VRF, with a table outside this range, or in a
+/// config with a VRF with no table is `Unknown`.
+pub const PBR_TABLES: std::ops::RangeInclusive<u32> = 1..=200;
 
 /// The DSCP of the outer header of a WireGuard packet. The Linux driver sets
 /// the outer TOS with `ip_tunnel_ecn_encap(0, ...)` in
@@ -159,10 +174,13 @@ pub fn vif_s_tpid(protocol: Option<&str>) -> Option<u16> {
 ///   show. `unzoned_interface` stays unknown for an interface that the
 ///   lowering does not know.
 ///
-/// The values come from the VyOS documentation of the zone-based firewall
-/// and of NAT, and from the nftables zone template of `vyos-1x` on the
-/// branches `sagitta` and `circinus`. They are not confirmed against a
-/// device.
+/// The values come from the VyOS documentation, Configuration, Firewall,
+/// "Zone Based Firewall"
+/// (<https://docs.vyos.io/en/latest/configuration/firewall/zone.html>), and
+/// from the chains `VYOS_ZONE_FORWARD` and `VZONE_<zone>` of the template
+/// `data/templates/firewall/nftables-zone.j2` of `vyos-1x` on the branches
+/// `sagitta-public-unmaintained` and `circinus-public-unmaintained`. They
+/// are not confirmed against a device.
 pub fn profile() -> VendorProfile {
     VendorProfile {
         name: "vyos".to_string(),

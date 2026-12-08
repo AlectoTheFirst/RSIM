@@ -588,31 +588,29 @@ pub fn lower_in(
                 let name = format!("{}/{}", p.name, r.number);
                 let span = l.span(r.lines);
                 let target = match r.table.as_deref() {
-                    Some("main") => Some(main.clone()),
-                    Some(t)
-                        if t.parse::<u32>().is_ok() && !cfg.vrf_tables.iter().any(|v| v == t) =>
-                    {
+                    Some("main") => Ok(main.clone()),
+                    Some(t) => pbr_table(t, cfg).map(|t| {
                         tables.insert(t.to_string());
-                        Some(l.id(&if pbr_first {
+                        l.id(&if pbr_first {
                             format!("dnat/route-table-{t}")
                         } else {
                             format!("route-table-{t}")
-                        }))
-                    }
-                    _ => None,
+                        })
+                    }),
+                    None => Err("action not a route table".to_string()),
                 };
                 let rule = match target {
-                    Some(_) if r.unknown_set => {
+                    Ok(_) if r.unknown_set => {
                         l.note(format!("{name}: action of the set options not known"));
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::unhandled_within(name, pr, span)
                     }
-                    Some(t) => {
+                    Ok(t) => {
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::new(name, pr, t).with_span(span)
                     }
-                    None => {
-                        l.note(format!("{name}: action not a route table"));
+                    Err(why) => {
+                        l.note(format!("{name}: {why}"));
                         unhandled_in(Family::V4, name, span)
                     }
                 };
@@ -2205,6 +2203,20 @@ fn local_zones(cfg: &Config) -> usize {
 
 /// A match of all packets of a family, or of all packets.
 /// An unhandled rule for the packets of one address family.
+/// The route table `t` of the action `set table` of a policy route rule,
+/// or why the lowering does not read it ([`super::profile::PBR_TABLES`]).
+fn pbr_table<'t>(t: &'t str, cfg: &Config) -> Result<&'t str, String> {
+    match t.parse::<u32>() {
+        Ok(n) if !super::profile::PBR_TABLES.contains(&n) => {
+            Err(format!("route table {t} outside the policy route tables"))
+        }
+        Ok(_) if cfg.vrf_tables.iter().any(|v| v == t) => Err(format!("route table {t} of a VRF")),
+        Ok(_) if cfg.vrf_without_table => Err(format!("route table {t} with a VRF with no table")),
+        Ok(_) => Ok(t),
+        Err(_) => Err("action not a route table".to_string()),
+    }
+}
+
 fn unhandled_in<A>(family: Family, name: String, span: SourceSpan) -> FRule<A> {
     FRule::unhandled_within(name, RulePredicate::exact(family_match(Some(family))), span)
 }

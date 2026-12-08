@@ -51,7 +51,11 @@ pub const LINK_PROTOCOLS: &[(&str, &[&str])] = &[
 pub const EDGE_PORT_TPIDS: &[u16] = &[];
 
 /// The TPID of a `DOT1Q` port with no `tagProtocolId`: 0x8100, the TPID of
-/// 802.1Q in the Equinix Community answer on the TPIDs of Fabric ports.
+/// an IEEE 802.1Q tag. The `encapsulation.type` `DOT1Q` of a port of the
+/// Equinix Fabric API v4 is the IEEE 802.1Q encapsulation, and the IANA
+/// registry "IEEE 802 Numbers", table "Ethertypes", gives 8100 as the
+/// "Customer VLAN Tag Type (C-Tag, formerly called the Q-Tag)"
+/// (<https://www.iana.org/assignments/ieee-802-numbers/ieee-802-numbers.xhtml>).
 pub const DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 
 /// The outer TPID of a `QINQ` port with no `tagProtocolId`: 0x8100.

@@ -57,11 +57,30 @@ pub const ACCESS_VLAN: u16 = 1;
 /// against a device.
 pub const NATIVE_VLAN: u16 = 1;
 
+/// The chapter "Configuring Layer 2 Interfaces" of the "Cisco Nexus 9000
+/// Series NX-OS Interfaces Configuration Guide, Release 10.6(x)".
+pub const LAYER2_GUIDE: &str = "https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-106x/m_configuring_layer_2_interfaces_9x.html";
+
 /// The mode of a switch port with `switchport` and no `switchport mode` is
-/// access. A trunk drops untagged frames when its native VLAN is not
-/// allowed. No source states these 2 rules; they are not confirmed against
-/// a device.
+/// access: "On Cisco NX-OS interfaces, the default value of interface mode
+/// is access", section "Guidelines and Limitations for Layer 2 Interfaces"
+/// of [`LAYER2_GUIDE`].
+///
+/// A trunk drops the untagged frames when its native VLAN is not in its
+/// allowed VLANs. The same chapter, section "Native VLAN IDs for Trunk
+/// Ports": "all untagged traffic travels on the default port VLAN ID for
+/// the trunk port", and section "Allowed VLANs": "You can remove VLANs from
+/// this inclusive list to prevent traffic from the specified VLANs from
+/// passing over the trunk".
+///
+/// Not confirmed against a device.
 pub const DEFAULT_MODE_IS_ACCESS: bool = true;
+
+/// True if a `dot1q-tunnel` port puts an untagged frame in its access VLAN.
+/// The chapter "Configuring Q-in-Q VLAN Tunnels" of [`TUNNEL_TPID`] states
+/// only the push of the tag on a tagged frame, so an untagged frame on a
+/// tunnel port is `Unknown`.
+pub const TUNNEL_TAKES_UNTAGGED: bool = false;
 
 /// The platform of the NX-OS text sections in the index of `rsim-textfsm`.
 pub const PLATFORM: &str = "cisco_nxos";
@@ -146,14 +165,28 @@ pub const ACE_WORDS: AceWords = AceWords {
 pub const KEEPS_UNTRANSLATED_FLOWS: bool = false;
 
 /// The function where an encapsulated packet enters the layer 3 chain of
-/// the switch: a route lookup of the default VRF whose next hops go to a
-/// next-hop resolution of the outer header. The NAT and the sessions of the
-/// switch do not apply to the outer header, and an egress with an output
-/// ACL gives Unknown. On a switch that receives it, the outer header goes
-/// through the input ACL, the NAT and the route lookup of the default VRF
-/// as each other packet. No source states the order; it is not confirmed
-/// against a device.
+/// the switch: a route lookup of the underlay VRF whose next hops go to a
+/// next-hop resolution of the outer header. The sessions of the switch do
+/// not apply to the outer header.
+///
+/// The chapter "Configuring VXLAN ACL" of the "Cisco Nexus 9000 Series
+/// NX-OS VXLAN Configuration Guide, Release 10.6(x)" ([`VXLAN_ACL_GUIDE`])
+/// gives no filter of the outer header by a router ACL of an uplink: table
+/// 1, "ACL Options That Can Be Used for VXLAN Traffic on Cisco Nexus
+/// 9300-FX/FX2/FX3/GX/GX2/H2R/H1", scenarios 4 and 5, and section
+/// "Guidelines and Limitations for VXLAN ACLs": "A router ACL (RACL) on an
+/// SVI and the Layer 3 uplink ports is not supported to filter the
+/// encapsulated VXLAN traffic". No section states the NAT of the outer
+/// header. So these packets are `Unknown`:
+///
+/// - the outer header at an egress with an output ACL or a NAT role,
+/// - a VXLAN packet to a local tunnel end at an underlay interface with an
+///   input ACL or a NAT role.
 pub const VXLAN_ENTRY: &str = "vxlan/route";
+
+/// The chapter "Configuring VXLAN ACL" of the VXLAN guide of
+/// [`VXLAN_ENTRY`].
+pub const VXLAN_ACL_GUIDE: &str = "https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-106x/m_configuring_acl.html";
 
 /// The status words that the lowering reads: the vPC peer status `peer-ok`,
 /// the HSRP states `Active` and `Standby`, and the VRRP states `Master` and
@@ -410,14 +443,16 @@ pub fn port_tags(trunk: bool, native: Option<u16>) -> rsim_functions::TagRules {
 /// The TPID of the tag that a `dot1q-tunnel` port pushes. The source of the
 /// Q-in-Q tunnels and the VLAN mapping of NX-OS is "Cisco Nexus 9000 Series
 /// NX-OS Interfaces Configuration Guide, Release 10.6(x)", chapter
-/// "Configuring Q-in-Q VLAN Tunnels".
+/// "Configuring Q-in-Q VLAN Tunnels"
+/// (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/106x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-106x/m_configuring_q-in-q_vlan_tunnels_9x.html>).
 ///
-/// - A `dot1q-tunnel` port puts each customer frame in its access VLAN and
-///   pushes the tag of that VLAN: "You assign the tunnel port interface to
-///   an access VLAN ID that is unique to each customer", section "Q-in-Q
-///   Tunneling". No section states the handling of an untagged frame on a
-///   tunnel port; it takes the tag of the access VLAN as a tagged frame
-///   does. A frame with 2 tags on the port is `Unknown`:
+/// - A `dot1q-tunnel` port puts each tagged customer frame in its access
+///   VLAN and pushes the tag of that VLAN: "You assign the tunnel port
+///   interface to an access VLAN ID that is unique to each customer",
+///   section "Q-in-Q Tunneling". No section states the handling of an
+///   untagged frame on a tunnel port, and such a frame is `Unknown`
+///   ([`TUNNEL_TAKES_UNTAGGED`]). A frame with 2 tags on the port is
+///   `Unknown`:
 ///   "Hierarchical tagging, or multi-level dot1q tagging Q-in-Q, is not
 ///   supported".
 /// - The switch forwards a frame with 2 tags by its outer tag in the VLAN

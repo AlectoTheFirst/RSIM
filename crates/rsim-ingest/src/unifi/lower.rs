@@ -150,30 +150,51 @@ pub fn device_name(d: &Device) -> String {
     d.name.clone()
 }
 
-/// The default network of a site: the enabled network with no VLAN.
-fn default_network_of(site: &Site) -> Option<&Network> {
-    site.networks
-        .iter()
-        .find(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled)
+/// The native network of a port, or why it is not known: the enabled
+/// network that the port names, else the one enabled network of the site
+/// with no VLAN and no purpose `wan`. A port that names a network that is
+/// not in the site or that is disabled, and a port with no name in a site
+/// with no such network or with more than one, have no known native
+/// network. A disabled port has no native network.
+fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String> {
+    if p.forward == Forward::Disabled {
+        return Ok(None);
+    }
+    match p.native.as_deref() {
+        Some(id) => match site.networks.iter().find(|n| n.id == id) {
+            Some(n) if n.enabled => Ok(Some(n)),
+            Some(n) => Err(format!("native network {} disabled", n.name)),
+            None => Err(format!("native network {id} not in the site")),
+        },
+        None => {
+            let mut untagged = site
+                .networks
+                .iter()
+                .filter(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled);
+            match (untagged.next(), untagged.next()) {
+                (Some(n), None) => Ok(Some(n)),
+                (None, _) => Err("no native network and no network with no VLAN".to_string()),
+                (Some(_), Some(_)) => {
+                    Err("no native network and more than one network with no VLAN".to_string())
+                }
+            }
+        }
+    }
 }
 
-/// The native bridge domain and the tagged bridge domains of a port. A
+/// The native network of a port ([`native_of`]) and its tagged networks. A
 /// port carries no disabled network.
-fn membership_of<'a>(site: &'a Site, p: &Port) -> (Option<&'a Network>, Vec<&'a Network>) {
-    let named = p
-        .native
-        .as_deref()
-        .and_then(|id| site.networks.iter().find(|n| n.id == id));
-    let native = match named {
-        Some(n) => n.enabled.then_some(n),
-        None => default_network_of(site),
+type Membership<'a> = (Result<Option<&'a Network>, String>, Vec<&'a Network>);
+
+fn membership_of<'a>(site: &'a Site, p: &Port) -> Membership<'a> {
+    let native = native_of(site, p);
+    let native_id = match &native {
+        Ok(Some(n)) => Some(n.id.as_str()),
+        Ok(None) | Err(_) => None,
     };
     let others = || {
         site.networks.iter().filter(|n| {
-            n.vlan.is_some()
-                && n.purpose != "wan"
-                && n.enabled
-                && Some(n.id.as_str()) != native.map(|x| x.id.as_str())
+            n.vlan.is_some() && n.purpose != "wan" && n.enabled && Some(n.id.as_str()) != native_id
         })
     };
     let tagged = match (p.forward, &p.tagged) {
@@ -181,11 +202,6 @@ fn membership_of<'a>(site: &'a Site, p: &Port) -> (Option<&'a Network>, Vec<&'a 
         (Forward::Customize, Some(ids)) => others().filter(|n| ids.contains(&n.id)).collect(),
         (Forward::Customize, None) => others().filter(|n| !p.excluded.contains(&n.id)).collect(),
         (Forward::Native | Forward::Disabled | Forward::Unstated | Forward::Other, _) => Vec::new(),
-    };
-    let native = if p.forward == Forward::Disabled {
-        None
-    } else {
-        native
     };
     (native, tagged)
 }
@@ -219,7 +235,7 @@ impl<'a> L<'a> {
     fn bd(&self, n: &Network) -> BridgeDomainId {
         BridgeDomainId::new(format!("{}/{}", self.prefix, n.name))
     }
-    fn membership(&self, p: &Port) -> (Option<&'a Network>, Vec<&'a Network>) {
+    fn membership(&self, p: &Port) -> Membership<'a> {
         membership_of(self.site, p)
     }
 
@@ -428,6 +444,13 @@ pub fn bridge_ports(site: &Site) -> BTreeMap<(String, String), Option<BTreeSet<u
     for d in site.devices.iter().filter(|d| d.kind != DeviceKind::Other) {
         for p in ports(d) {
             let (native, tagged) = membership_of(site, &p);
+            let native = match native {
+                Ok(n) => n,
+                Err(_) => {
+                    out.insert((device_name(d), format!("port/{}", p.idx)), None);
+                    continue;
+                }
+            };
             let below = site.devices.iter().any(|x| {
                 x.kind != DeviceKind::Other
                     && x.uplink_peer.as_ref() == Some(&(d.mac.clone(), p.idx))
@@ -586,7 +609,14 @@ pub fn lower(
             (Some((sw, p)), _) => {
                 let dev = site.device(sw);
                 let port = dev.and_then(|d| ports(d).into_iter().find(|x| x.idx == *p));
-                let net = port.and_then(|p| l.membership(&p).0);
+                let net = match port.map(|p| l.membership(&p).0) {
+                    Some(Ok(n)) => n,
+                    Some(Err(why)) => {
+                        not_placed(sw, format!("port {p}: {why}"), &mut l.out.notes);
+                        continue;
+                    }
+                    None => None,
+                };
                 ((sw.clone(), format!("port/{p}")), net)
             }
             (None, Some((ap, ssid))) => {
@@ -622,6 +652,14 @@ pub fn lower(
                     ports.iter().collect()
                 };
                 match chosen.as_slice() {
+                    [p] if p.wlan.guest => {
+                        not_placed(
+                            ap,
+                            format!("SSID {ssid}: guest policy not lowered"),
+                            &mut l.out.notes,
+                        );
+                        continue;
+                    }
                     [p] => {
                         client_wlan.insert(c.index, p.wlan);
                         ((ap.clone(), p.port.clone()), site.network(&p.wlan.network))
@@ -854,6 +892,40 @@ pub fn lower(
             let pid = PortId::new(&pid_str);
             let p_down = l.is_port_down(d, &pid_str);
             let span = l.dev_span(d);
+            // A port with no known native network is `Unknown` both ways, and
+            // a flood of each network of the site reaches it.
+            let native = match native {
+                Ok(n) => n,
+                Err(why) => {
+                    let why = format!("{} port {}: {why}", d.name, p.idx);
+                    l.out.notes.push(why.clone());
+                    for f in [format!("port/{}/in", p.idx), format!("port/{}/out", p.idx)] {
+                        let id = l.id(d, &f);
+                        l.out.functions.push(Arc::new(AclMatch {
+                            meta: l.meta(d, &f, vec![span.clone()]),
+                            acl: ObjectId::new(id.to_string()),
+                            rules: vec![Rule::unhandled(why.clone(), span.clone())],
+                            default: RuleAction::Deny,
+                            next: id,
+                        }));
+                    }
+                    let out_id = l.id(d, &format!("port/{}/out", p.idx));
+                    egress.insert(pid.clone(), out_id.clone());
+                    if !p_down && p.forwarding() {
+                        for n in site
+                            .networks
+                            .iter()
+                            .filter(|n| n.purpose != "wan" && n.enabled)
+                        {
+                            flood
+                                .entry(l.bd(n))
+                                .or_default()
+                                .push((pid.clone(), out_id.clone()));
+                        }
+                    }
+                    continue;
+                }
+            };
             if p.aggregated {
                 l.out.notes.push(format!(
                     "{} port {}: link aggregation not lowered",
@@ -1179,6 +1251,9 @@ pub fn lower(
                 continue;
             };
             let (native, tagged) = l.membership(&xp);
+            let Ok(native) = native else {
+                continue;
+            };
             let Some(toward) = l.port_toward(d, Some(&(dev.clone(), port.clone()))) else {
                 continue;
             };
@@ -1382,12 +1457,6 @@ pub fn lower(
         if !points.insert((d.mac.clone(), loc.1.clone())) {
             continue;
         }
-        let guest = client_wlan.get(&c.index).is_some_and(|w| w.guest);
-        if guest {
-            l.out
-                .notes
-                .push(format!("{} {}: guest policy not lowered", d.name, loc.1));
-        }
         let (local, gateway) = network_facts(router, base_router, net);
         let next = if l.is_port_down(d, &loc.1) {
             let down_name = format!("{}/down", loc.1);
@@ -1436,6 +1505,9 @@ pub fn lower(
             continue;
         };
         let (native, tagged) = l.membership(&xp);
+        let Ok(native) = native else {
+            continue;
+        };
         for (tag, net) in native
             .map(|n| (None, n))
             .into_iter()
@@ -1612,23 +1684,35 @@ pub fn link_summary(site: &Site, files: &Files) -> BTreeMap<String, crate::links
 pub const PORT_TPIDS: &[u16] = &[rsim_core::bits::TPID_8021Q];
 
 /// The largest Ethernet frame with the FCS of a port of a UniFi device with
-/// the flag `jumboframe_enabled` off. Not confirmed against a device.
-pub const FRAME_BYTES: u64 = 1518;
+/// the flag `jumboframe_enabled` off: not known. The UniFi switch pages of
+/// techspecs.ui.com give no frame size, so the MTU of such a port is not
+/// known.
+pub const FRAME_BYTES: Option<u64> = None;
 
 /// The largest Ethernet frame with the FCS of a port of a UniFi device with
-/// the flag `jumboframe_enabled` on. Not confirmed against a device.
-pub const JUMBO_FRAME_BYTES: u64 = 9216;
+/// the flag `jumboframe_enabled` on: not known. The UniFi switch pages of
+/// techspecs.ui.com list "Jumbo Frames" with no size, so the MTU of such a
+/// port is not known.
+pub const JUMBO_FRAME_BYTES: Option<u64> = None;
 
 /// The bytes of a frame with the FCS on top of the layer 3 packet: the
 /// Ethernet header and the FCS.
 pub const FRAME_OVERHEAD_BYTES: u64 = 18;
 
 /// The MTU of each port of each device of a site with the flag
-/// `jumboframe_enabled`, with the span of the device record.
+/// `jumboframe_enabled` and a known frame size for the value of the flag,
+/// with the span of the device record.
 pub fn mtus(site: &Site, files: &Files) -> crate::mtu::Mtus {
     let mut out = crate::mtu::Mtus::new();
     for d in &site.devices {
         let Some(jumbo) = d.jumbo else {
+            continue;
+        };
+        let Some(frame) = (if jumbo {
+            JUMBO_FRAME_BYTES
+        } else {
+            FRAME_BYTES
+        }) else {
             continue;
         };
         let span = SourceSpan::row(
@@ -1639,11 +1723,7 @@ pub fn mtus(site: &Site, files: &Files) -> crate::mtu::Mtus {
             out.insert(
                 (device_name(d), format!("port/{}", p.idx)),
                 crate::mtu::InterfaceMtu {
-                    bytes: if jumbo {
-                        JUMBO_FRAME_BYTES
-                    } else {
-                        FRAME_BYTES
-                    } - FRAME_OVERHEAD_BYTES,
+                    bytes: frame.saturating_sub(FRAME_OVERHEAD_BYTES),
                     span: span.clone(),
                     layer: false,
                 },
