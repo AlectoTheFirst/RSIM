@@ -51,8 +51,9 @@ pub use process::{
     OspfRouteType, PolicySet, RedistSource, Redistribution, RemovePrivateAs, VrfTargets,
 };
 pub use profile::{
-    BgpProfile, ConfedMed, DECISION_ORDER, GshutNeighbor, GshutReceive, GshutSend, MatchReads,
-    NetworkMed, PrivateRule, RedistributeDefaults, RemovePrivate, UndefinedPolicy,
+    BgpProfile, ConfedMed, DECISION_ORDER, GshutNeighbor, GshutReceive, GshutSend,
+    GshutSendPreference, MatchReads, NetworkMed, PrivateRule, RedistributeDefaults, RemovePrivate,
+    UndefinedPolicy,
 };
 pub use propagate::{
     BestPath, BgpInput, IgpView, InputError, Multipath, NetworkRoute, Observed, OriginateInput,

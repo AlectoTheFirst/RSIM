@@ -49,9 +49,10 @@
 //!   removed. Without `send_community_extended` the extended communities
 //!   are removed. The fields hold the effective settings of the platform.
 //! - With `graceful_shutdown`, the path gets the GRACEFUL_SHUTDOWN community
-//!   on the sessions of the send rule of the profile, a send rule that is
-//!   not known gives `Unknown`, and the path gets the local
-//!   preference 0 to an iBGP or a confederation peer.
+//!   on the sessions of the send rule of the profile, and a send rule
+//!   that is not known gives `Unknown`. The `GshutSendPreference` rule of
+//!   the profile gives the local preference 0 to an iBGP or a
+//!   confederation peer, or `Unknown`.
 //! - Under `GshutReceive::LowestPreference` with no `no graceful-shutdown
 //!   aware`, a path with the GRACEFUL_SHUTDOWN community to an iBGP or a
 //!   confederation peer gives `Unknown`.
@@ -81,7 +82,10 @@ use super::policy::{
     policy_reads,
 };
 use super::process::{BgpProcess, Neighbor, NextHopSelf, PolicySet, RemovePrivateAs};
-use super::profile::{BgpProfile, GshutNeighbor, GshutReceive, GshutSend, LeakedIbgp, PrivateRule};
+use super::profile::{
+    BgpProfile, GshutNeighbor, GshutReceive, GshutSend, GshutSendPreference, LeakedIbgp,
+    PrivateRule,
+};
 use super::stage::{ObjectRef, RoutingStage};
 use super::{
     AsPath, Asn, BgpPath, Community, Family, Peer, Reason, RouteKey, SegmentKind, SessionKind,
@@ -415,8 +419,23 @@ fn export_with(
         ));
     }
     if neighbor.graceful_shutdown {
+        let lowest = match (profile.gshut_send_preference, out) {
+            (GshutSendPreference::IbgpLowest, SessionKind::Ebgp) => false,
+            (GshutSendPreference::IbgpLowest, _) => true,
+            (GshutSendPreference::EbgpUnchanged, SessionKind::Ebgp) => false,
+            (GshutSendPreference::EbgpUnchanged, _) | (GshutSendPreference::NotKnown, _) => {
+                return Offer::Unknown(Unknown::new(
+                    Reason::VendorRuleNotKnown,
+                    format!(
+                        "preference of a path to neighbor {} in graceful shutdown at {}",
+                        neighbor.address, sender.device
+                    ),
+                ));
+            }
+        };
         let send = match profile.gshut_send {
             GshutSend::WithSendCommunity => neighbor.send_community,
+            GshutSend::EbgpWithSendCommunity => out == SessionKind::Ebgp && neighbor.send_community,
             GshutSend::NotEbgp => out != SessionKind::Ebgp,
             GshutSend::NotKnown if neighbor.send_community => true,
             GshutSend::NotKnown => {
@@ -432,7 +451,7 @@ fn export_with(
         if send {
             q.communities.insert(Community::GRACEFUL_SHUTDOWN);
         }
-        if out != SessionKind::Ebgp {
+        if lowest {
             q.local_pref = Some(0);
         }
     }

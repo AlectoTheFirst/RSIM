@@ -602,6 +602,11 @@ pub fn lower_in(
                     _ => None,
                 };
                 let rule = match target {
+                    Some(_) if r.unknown_set => {
+                        l.note(format!("{name}: action of the set options not known"));
+                        let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
+                        FRule::unhandled_within(name, pr, span)
+                    }
                     Some(t) => {
                         let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
                         FRule::new(name, pr, t).with_span(span)
