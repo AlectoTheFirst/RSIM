@@ -6477,6 +6477,50 @@ mod layer_tests {
     }
 
     #[test]
+    fn a_link_override_on_a_network_with_an_ospf_interface_that_is_no_end_leaves_out_the_network() {
+        let port = |d: &str, i: &str, a: &str, len: u8| crate::session_check::OspfPort {
+            device: d.into(),
+            interface: i.into(),
+            address: a.parse().unwrap(),
+            len,
+        };
+        let ports = [
+            port("r1", "eth1", "198.51.100.17", 29),
+            port("r2", "eth1", "198.51.100.18", 29),
+            port("r3", "eth1", "198.51.100.19", 29),
+            port("r4", "eth2", "198.51.100.1", 30),
+            port("r5", "eth2", "198.51.100.2", 30),
+        ];
+        let span = SourceSpan::line("layer 1: link-override", 1);
+        let ends: Vec<((String, String), SourceSpan)> = [
+            ("r1", "eth1"),
+            ("r2", "eth1"),
+            ("r4", "eth2"),
+            ("r5", "eth2"),
+        ]
+        .into_iter()
+        .map(|(d, i)| (end(d, i), span.clone()))
+        .collect();
+        let gaps = mtu_gaps(&ends, &ports, &BTreeMap::new());
+        let at: Vec<(&str, Option<&str>)> = gaps
+            .iter()
+            .map(|g| (g.device.as_str(), g.interface.as_deref()))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                ("r1", Some("eth1")),
+                ("r2", Some("eth1")),
+                ("r3", Some("eth1"))
+            ]
+        );
+        assert_eq!(
+            gaps[2].text,
+            "adjacency on eth1: the MTU check of the network 198.51.100.16/29 is not known after a link-override layer"
+        );
+    }
+
+    #[test]
     fn a_layer_on_each_member_of_a_port_channel_takes_down_the_channel_and_its_far_end() {
         let e = estate(&[
             (("r1", "port-channel1"), &[("r2", "port-channel1")]),
