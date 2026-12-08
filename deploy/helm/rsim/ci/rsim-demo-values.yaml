@@ -9,6 +9,7 @@ collector:
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
 demo:
   seed: true
+  estate: demo-global
 api:
   trustedProxies: ["10.244.0.0/16"]
 ingress:

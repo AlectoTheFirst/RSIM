@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/github/license/AlectoTheFirst/RSIM)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?logo=rust)](Cargo.toml)
 [![Edition](https://img.shields.io/badge/edition-2024-orange)](Cargo.toml)
-[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.4-0F1689?logo=helm)](deploy/helm/rsim)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-0.1.5-0F1689?logo=helm)](deploy/helm/rsim)
 [![Container images](https://img.shields.io/badge/images-ghcr.io-2496ED?logo=docker)](https://github.com/AlectoTheFirst/RSIM/pkgs/container/rsim)
 
 rsim builds an in-memory digital twin of a network from collected device configs and operational state. It compiles each device directly into typed network functions, computes OSPF and BGP routing, and runs reachability queries, guardrail claims and what-if scenarios on the compiled graph. Every trace step keeps the config file and line range that produced it, and any result the engine cannot prove returns `Unknown` with a reason.
@@ -378,7 +378,7 @@ The command palette accepts the `rsim` CLI commands without the twin argument, i
 
 ## Containers
 
-`Containerfile` builds 2 images: `rsim` with `rsim-api`, `rsim-inventory` and `rsim`, and `rsim-collect` with the collector and the demo estate in `/usr/share/rsim/demo`. `compose.yaml` starts a local instance with sign-in: PostgreSQL 17.12, `rsim-api` on `http://localhost:8787` and, with the profile `collect`, the collector. It works with `podman compose` and with Docker Compose.
+`Containerfile` builds 2 images: `rsim` with `rsim-api`, `rsim-inventory` and `rsim`, and `rsim-collect` with the collector, the demo estate in `/usr/share/rsim/demo` and the global demo estate in `/usr/share/rsim/demo-global`. `compose.yaml` starts a local instance with sign-in: PostgreSQL 17.12, `rsim-api` on `http://localhost:8787` and, with the profile `collect`, the collector. It works with `podman compose` and with Docker Compose.
 
 1. Write the database password in the file `.env`, which Git ignores: `echo "RSIM_DB_PASSWORD=$(openssl rand -hex 16)" > .env`.
 2. Write the key of the managed credentials in an env file outside the repository, and write the path of that file in `.env`: `echo "RSIM_SECRET_KEY=$(openssl rand -hex 32)" >> <env file>` and `echo "RSIM_ENV_FILE=<env file>" >> .env`. Keep the key, because another key cannot open the stored secrets. The same env file holds the secrets of the credentials of the source `env` or `env-url`. `rsim-api` reads only `RSIM_SECRET_KEY`.
@@ -401,7 +401,8 @@ helm install rsim deploy/helm/rsim -n rsim --create-namespace -f <values file>
 | `image`, `collector.image` | The images `rsim` and `rsim-collect`, by `digest` or `tag` |
 | `secrets.existingSecret` | A Secret with the key `postgres-password` and the optional key `secret-key`. Use hex digits only for the password, because the password goes into the database URL. `secret-key` is 64 hex digits from `openssl rand -hex 32`, passed to `rsim-api` and the collector as `RSIM_SECRET_KEY`. With no key, the API refuses managed secrets. Keep the key across upgrades. |
 | `collector.enabled`, `collector.envSecret` | The collector container and the optional Secret with its env file under the key `collect.env` for `env` and `env-url` credential secrets. With no env file, the collector uses only managed credentials. |
-| `demo.seed` | Runs an init container with the collector image to seed `/usr/share/rsim/demo` when the store is empty |
+| `demo.seed` | Runs an init container with the collector image to seed `/usr/share/rsim/<demo.estate>` when the store is empty |
+| `demo.estate` | The folder of the demo estate in the collector image, `demo` or `demo-global`. The default is `demo` |
 | `ingress.host`, `ingress.tls.secretName`, `api.trustedProxies` | The host behind the ingress. An HTTPS host needs the address of the proxy in `api.trustedProxies`. |
 | `networkPolicy.apiFrom` | The peers that can reach the API port, by default the namespace `traefik` |
 

@@ -1,7 +1,9 @@
 # The images of rsim:
 #   rsim          rsim-api, rsim-inventory and rsim
 #   rsim-collect  the collector, with the replies of the demo estate in
-#                 /usr/share/rsim/demo for `rsim-collect --data /data seed --demo /usr/share/rsim/demo --if-empty`
+#                 /usr/share/rsim/demo and of the global demo estate in
+#                 /usr/share/rsim/demo-global for
+#                 `rsim-collect --data /data seed --demo /usr/share/rsim/demo --if-empty`
 # Build one with `podman build --target rsim -t rsim .` or through compose.yaml.
 # Behind a proxy that signs TLS with its own CA, add `--secret id=ca,src=<CA PEM file>`:
 # cargo then trusts that CA and the public roots of the image.
@@ -45,6 +47,7 @@ VOLUME /data
 FROM runtime AS rsim-collect
 COPY --from=build /out/bin/rsim-collect /usr/local/bin/
 COPY demo/ /usr/share/rsim/demo/
+COPY demo-global/ /usr/share/rsim/demo-global/
 ENTRYPOINT ["/usr/local/bin/rsim-collect"]
 CMD ["--env", "/run/rsim/collect.env", "--data", "/data", "run", "--repeat"]
 
