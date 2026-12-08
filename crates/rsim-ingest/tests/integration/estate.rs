@@ -1158,20 +1158,21 @@ fn a_client_of_a_guest_wlan_is_unknown() {
 
 #[test]
 fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
+    // h1 is on port 2 of sw1.
     let e = estate_replacing(
         "devices",
-        r#""forward": "customize", "native_networkconf_id": "n-default""#,
-        r#""forward": "customize", "native_networkconf_id": "n-missing""#,
+        r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan""#,
+        r#"{"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-missing""#,
     );
     let notes = &e.notes["site1"];
     assert!(
         notes
             .iter()
-            .any(|n| n == "sw1 port 3: native network n-missing not in the site"),
+            .any(|n| n == "sw1 port 2: native network n-missing not in the site"),
         "{notes:?}"
     );
     let t = e.builder.build().unwrap();
-    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
     assert!(
         matches!(a.verdict(), Some(Verdict::Unknown(_))),
         "{:?}",
@@ -1180,20 +1181,32 @@ fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
 }
 
 #[test]
-fn a_port_with_no_native_network_is_unknown() {
-    let e = estate();
+fn an_untagged_frame_on_a_port_with_no_native_network_is_unknown() {
+    // sw1 sends the network GUEST untagged to ap1, whose uplink port names
+    // no native network.
+    let e = estate_replacing(
+        "devices",
+        r#""forward": "customize", "native_networkconf_id": "n-default""#,
+        r#""forward": "customize", "native_networkconf_id": "n-guest""#,
+    );
     let notes = &e.notes["site1"];
     assert!(
         notes.iter().any(|n| n == "ap1 port 1: no native network"),
         "{notes:?}"
     );
     let t = e.builder.build().unwrap();
-    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    assert!(
-        matches!(a.verdict(), Some(Verdict::Unknown(_))),
-        "{:?}",
-        a.verdict()
-    );
+    let a = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert!(
+                r.detail
+                    .contains("ap1 port 1: no native network, untagged frame"),
+                "{}",
+                r.detail
+            );
+        }
+        v => panic!("{v:?}"),
+    }
 }
 
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with

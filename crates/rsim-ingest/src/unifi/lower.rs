@@ -6,8 +6,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use rsim_core::{
-    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, NetFunction, ObjectId, PortId,
-    Prefix, PrefixTable, SourceSpan, TriePrefixTable,
+    BridgeDomainId, EndpointId, FunctionId, InterfaceId, Mac, MatchFields, NetFunction, ObjectId,
+    PortCond, PortId, Prefix, PrefixTable, RulePredicate, SourceSpan, TriePrefixTable,
 };
 use rsim_engine::{AttachmentKind, AttachmentRecord, Endpoint};
 use rsim_functions::{
@@ -856,6 +856,10 @@ pub fn lower(
         let mut mac_tables: BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>> = BTreeMap::new();
         let mut flood: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = BTreeMap::new();
         let mut egress: BTreeMap<PortId, FunctionId> = BTreeMap::new();
+        // The sink of each port with no known native network, with the
+        // networks that the port carries tagged.
+        let mut native_sinks: BTreeMap<PortId, (FunctionId, BTreeSet<BridgeDomainId>)> =
+            BTreeMap::new();
 
         // Ports.
         let parent = l.parent(d);
@@ -878,38 +882,41 @@ pub fn lower(
             let pid = PortId::new(&pid_str);
             let p_down = l.is_port_down(d, &pid_str);
             let span = l.dev_span(d);
-            // A port with no known native network is `Unknown` both ways, and
-            // a flood of each network of the site reaches it.
-            let native = match native {
-                Ok(n) => n,
+            // On a port with no known native network, an untagged frame in
+            // is `Unknown` at `port/<n>/in`, and a frame out in a network that
+            // the port does not carry tagged goes to `port/<n>/native`, which
+            // gives `Unknown`.
+            let (native, native_unknown) = match native {
+                Ok(n) => (n, None),
                 Err(why) => {
                     let why = format!("{} port {}: {why}", d.name, p.idx);
                     l.out.notes.push(why.clone());
-                    for f in [format!("port/{}/in", p.idx), format!("port/{}/out", p.idx)] {
-                        let id = l.id(d, &f);
-                        l.out.functions.push(Arc::new(AclMatch {
-                            meta: l.meta(d, &f, vec![span.clone()]),
-                            acl: ObjectId::new(id.to_string()),
-                            rules: vec![Rule::unhandled(why.clone(), span.clone())],
-                            default: RuleAction::Deny,
-                            next: id,
-                        }));
-                    }
-                    let out_id = l.id(d, &format!("port/{}/out", p.idx));
-                    egress.insert(pid.clone(), out_id.clone());
+                    let f = format!("port/{}/native", p.idx);
+                    let id = l.id(d, &f);
+                    l.out.functions.push(Arc::new(AclMatch {
+                        meta: l.meta(d, &f, vec![span.clone()]),
+                        acl: ObjectId::new(id.to_string()),
+                        rules: vec![Rule::unhandled(why.clone(), span.clone())],
+                        default: RuleAction::Deny,
+                        next: id.clone(),
+                    }));
+                    let carried: BTreeSet<BridgeDomainId> = tagged
+                        .iter()
+                        .filter(|n| n.vlan.is_some())
+                        .map(|n| l.bd(n))
+                        .collect();
+                    native_sinks.insert(pid.clone(), (id.clone(), carried.clone()));
                     if !p_down && p.forwarding() {
-                        for n in site
-                            .networks
-                            .iter()
-                            .filter(|n| n.purpose != "wan" && n.enabled)
-                        {
+                        for n in site.networks.iter().filter(|n| {
+                            n.purpose != "wan" && n.enabled && !carried.contains(&l.bd(n))
+                        }) {
                             flood
                                 .entry(l.bd(n))
                                 .or_default()
-                                .push((pid.clone(), out_id.clone()));
+                                .push((pid.clone(), id.clone()));
                         }
                     }
-                    continue;
+                    (None, Some(why))
                 }
             };
             if p.aggregated {
@@ -919,7 +926,32 @@ pub fn lower(
                 ));
             }
             let in_id = format!("port/{}/in", p.idx);
-            let meta = l.meta(d, &in_id, vec![span.clone()]);
+            let tagged_in = match &native_unknown {
+                Some(why) => {
+                    let tagged_in = format!("port/{}/tagged", p.idx);
+                    let id = l.id(d, &in_id);
+                    l.out.functions.push(Arc::new(AclMatch {
+                        meta: l.meta(d, &in_id, vec![span.clone()]),
+                        acl: ObjectId::new(id.to_string()),
+                        rules: vec![
+                            Rule::new(
+                                "tagged frame",
+                                RulePredicate::exact(MatchFields {
+                                    vlan: PortCond::In(vec![(0, 4095)]),
+                                    ..MatchFields::any()
+                                }),
+                                RuleAction::Permit,
+                            ),
+                            Rule::unhandled(format!("{why}, untagged frame"), span.clone()),
+                        ],
+                        default: RuleAction::Deny,
+                        next: l.id(d, &tagged_in),
+                    }));
+                    tagged_in
+                }
+                None => in_id.clone(),
+            };
+            let meta = l.meta(d, &tagged_in, vec![span.clone()]);
             l.out.functions.push(Arc::new(PortIngress {
                 tags: rsim_functions::TagRules::not_known(PORT_TPIDS, None),
                 meta,
@@ -1314,6 +1346,20 @@ pub fn lower(
                             port: PortId::new(&toward),
                             spans,
                         });
+                }
+            }
+        }
+        // A MAC behind a port with no known native network, in a network
+        // that the port does not carry tagged, is on the port
+        // `port/<n>/native`, whose egress is the sink of the port.
+        for (bd, table) in &mut mac_tables {
+            for e in table.values_mut() {
+                if let Some((sink, carried)) = native_sinks.get(&e.port)
+                    && !carried.contains(bd)
+                {
+                    let native_port = PortId::new(format!("{}/native", e.port));
+                    egress.insert(native_port.clone(), sink.clone());
+                    e.port = native_port;
                 }
             }
         }
