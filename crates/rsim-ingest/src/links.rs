@@ -767,20 +767,23 @@ pub fn join(
 }
 
 /// An interface of a collected device whose MAC is not known: the device,
-/// the port and the tag of the interface, and the reason. A port of `None`
-/// is an interface that is not known.
+/// the port and the tag of the interface, the VLAN of an SVI, and the
+/// reason. A port of `None` is an interface that is not known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnknownMac {
     pub device: String,
     pub port: Option<String>,
     pub tag: Option<u16>,
+    /// The VLAN of the interface when it is an SVI of the device.
+    pub svi: Option<u16>,
     pub reason: String,
 }
 
 /// [`join`] with the interfaces `macs_unknown` whose MAC is not known. A
 /// host learned in a VLAN of a switch in the layer 2 component of such an
-/// interface is not an endpoint. The layer 2 component of an interface
-/// whose port and tag give no VLAN is each component of its device.
+/// interface is not an endpoint. The layer 2 component of an SVI is the
+/// component of its VLAN. The layer 2 component of another interface whose
+/// port and tag give no VLAN is each component of its device.
 pub fn join_with(
     devices: &BTreeMap<String, Summary>,
     next_hops: &BTreeSet<IpAddr>,
@@ -2984,15 +2987,18 @@ fn unknown_mac_vlans(
             continue;
         };
         // The nodes of the interface, else of the device.
-        let at: Option<Vec<L2Node>> = u.port.as_ref().and_then(|p| match sum.ports.get(p) {
-            Some(Some(pv)) => port_vlans(pv, u.tag).map(|vs| {
-                vs.into_iter()
-                    .map(|v| (u.device.clone(), Some(v)))
-                    .collect()
+        let at: Option<Vec<L2Node>> = match u.svi {
+            Some(v) => Some(vec![(u.device.clone(), Some(v))]),
+            None => u.port.as_ref().and_then(|p| match sum.ports.get(p) {
+                Some(Some(pv)) => port_vlans(pv, u.tag).map(|vs| {
+                    vs.into_iter()
+                        .map(|v| (u.device.clone(), Some(v)))
+                        .collect()
+                }),
+                Some(None) => None,
+                None => far_nodes(switches, out, &u.device, p, u.tag),
             }),
-            Some(None) => None,
-            None => far_nodes(switches, out, &u.device, p, u.tag),
-        });
+        };
         let start: Vec<L2Node> = match at {
             Some(nodes) => nodes,
             None => {

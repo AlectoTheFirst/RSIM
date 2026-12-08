@@ -942,6 +942,7 @@ fn unknown_mac(device: &str, port: Option<&str>) -> UnknownMac {
         device: device.to_string(),
         port: port.map(str::to_string),
         tag: None,
+        svi: None,
         reason: format!("{device}: links row not read"),
     }
 }

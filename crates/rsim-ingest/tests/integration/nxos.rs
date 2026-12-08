@@ -2047,8 +2047,7 @@ fn a_mac_of_a_collected_device_that_is_not_known_gates_the_endpoints_of_its_laye
         hosts_of(estate_of(CONFIG, collected()), "192.0.2.10"),
         placed
     );
-    // An unread links row of an SVI of the switch: the SVI has no switch
-    // port, so the MAC gates each layer 2 component of the switch.
+    // An unread links row of the SVI Vlan10 gates the component of VLAN 10.
     let mut col = collected();
     col.unread_rows.push(unread("links", Some("Vlan10"), 7));
     let e = estate_of(CONFIG, col);
@@ -2060,7 +2059,7 @@ fn a_mac_of_a_collected_device_that_is_not_known_gates_the_endpoints_of_its_laye
         ),
         "{notes:#?}"
     );
-    assert_eq!(hosts_of(e, "192.0.2.10"), Vec::<String>::new());
+    assert_eq!(hosts_of(e, "192.0.2.10"), [placed[1]]);
     // A links row of an Ethernet interface of a VyOS router with no MAC and
     // no link: the router has no layer 2 component with the switch.
     let router = |mac: Option<&str>| Collected {

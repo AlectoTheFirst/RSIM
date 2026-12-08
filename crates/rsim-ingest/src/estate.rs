@@ -3513,9 +3513,14 @@ fn assemble_pass(
     }
     for (d, (cfg, col, _, _)) in &switches {
         let names = nxos::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
-        macs_unknown.extend(unknown_device_macs(d, col, &BTreeSet::new(), |i| {
-            (names.resolve(i), None)
-        }));
+        macs_unknown.extend(
+            unknown_device_macs(d, col, &BTreeSet::new(), |i| (names.resolve(i), None))
+                .into_iter()
+                .map(|u| crate::links::UnknownMac {
+                    svi: u.port.as_deref().and_then(nxos::layer2::svi_vlan),
+                    ..u
+                }),
+        );
     }
     for r in routers.values() {
         device_macs.extend(
@@ -6457,6 +6462,7 @@ fn unknown_device_macs(
                 device: device.to_string(),
                 tag: at.as_ref().and_then(|(_, t)| *t),
                 port: at.map(|(p, _)| p),
+                svi: None,
                 reason: format!("{device}: links row {} not read", u.span),
             }
         })
@@ -6485,6 +6491,7 @@ fn unknown_device_macs(
             device: device.to_string(),
             port,
             tag,
+            svi: None,
             reason,
         });
     }
