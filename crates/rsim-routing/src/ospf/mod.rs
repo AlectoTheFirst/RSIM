@@ -662,8 +662,11 @@ impl OspfProfile {
     ///   stub link of a loopback with the cost 0 and ignores `ip ospf cost`
     ///   (FRR issue 2922).
     /// - FRR OSPFv3: the collected cost, else the configured cost, else 0.
-    ///   `ospf6d` takes `ipv6 ospf6 cost` from FRR 9.1 (FRR pull request
-    ///   14787), and the releases before it take 0. With no configured
+    ///   `ospf6d` takes `ipv6 ospf6 cost` in FRR 9.0.2 and from FRR 9.1
+    ///   (<https://github.com/FRRouting/frr/pull/14787>, commit `aa521c6e`,
+    ///   on `stable/9.0` <https://github.com/FRRouting/frr/pull/14793> and on
+    ///   `stable/9.1` <https://github.com/FRRouting/frr/pull/14794>), and
+    ///   FRR 9.0.1 and the releases before it take 0. With no configured
     ///   cost, both take 0 (`ospf6_interface_get_cost` in
     ///   `ospf6d/ospf6_interface.c`). A configured cost that differs from the
     ///   collected cost, a collected cost other than 0 with no configured
