@@ -6460,9 +6460,6 @@ mod layer_tests {
         use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
         use rsim_routing::Platform;
         use rsim_routing::bgp::{Asn, BgpProcess};
-        use rsim_routing::ospf::Version;
-        use rsim_routing::ospf::build::RouterInput;
-        use rsim_routing::ospf::config::{Process as OspfProcess, RouterConfig};
 
         let moving: Prefix = "203.0.113.0/24".parse().unwrap();
         let still: Prefix = "198.51.100.0/24".parse().unwrap();
@@ -6493,7 +6490,7 @@ mod layer_tests {
             BTreeMap::from([(r1.clone(), BTreeSet::from([moving]))])
         );
 
-        // r1 and r2 have a session. r2 and r3 have OSPF in the VRF and no
+        // r1 and r2 have a session. r2 and r3 have an OSPF adjacency and no
         // session. r4 has neither.
         let mut bgp_devices = BTreeMap::new();
         let mut ospf_in = BTreeMap::new();
@@ -6520,32 +6517,8 @@ mod layer_tests {
                 },
             );
         }
-        for name in ["r2", "r3"] {
-            let ospf_proc = OspfProcess {
-                version: Version::V2,
-                vrf: "default".into(),
-                process: "1".into(),
-                router_id: None,
-                reference_bandwidth_mbps: None,
-                max_paths: None,
-                areas: BTreeMap::new(),
-                interfaces: Vec::new(),
-                redistribute: Vec::new(),
-                default_originate: None,
-                passive_default: false,
-                unhandled: Vec::new(),
-                span: SourceSpan::line("config", 1),
-            };
-            ospf_in.insert(
-                name.to_string(),
-                RouterInput::new(
-                    RouterConfig {
-                        processes: vec![ospf_proc],
-                    },
-                    Platform::Iosxe,
-                ),
-            );
-        }
+        ospf_in.insert("r2".to_string(), ospf_router("192.0.2.2", "198.51.100.1"));
+        ospf_in.insert("r3".to_string(), ospf_router("192.0.2.3", "198.51.100.2"));
         let mut adj = BTreeMap::from([
             (r1.clone(), BTreeSet::from([r2.clone()])),
             (r2.clone(), BTreeSet::from([r1.clone()])),
@@ -6862,6 +6835,197 @@ mod layer_tests {
                 Category::OnlyCollected
             ]
         );
+    }
+
+    /// The BGP input of a device with one process in the VRF `default` and
+    /// the `redistribute connected` statement with `redistribute`.
+    fn bgp_device(name: &str, asn: u32, redistribute: bool) -> crate::bgp_build::DeviceInput {
+        use rsim_routing::Platform;
+        use rsim_routing::bgp::{Asn, BgpProcess, Family, RedistSource, Redistribution};
+        let mut p = BgpProcess::new(
+            name,
+            "default",
+            Some(Platform::Iosxe),
+            Asn(asn),
+            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap(),
+        );
+        if redistribute {
+            p.redistributions.push(Redistribution {
+                family: Family::Ipv4Unicast,
+                source: RedistSource::Connected,
+                ospf_match: None,
+                policy: None,
+                metric: None,
+                spans: Vec::new(),
+            });
+        }
+        crate::bgp_build::DeviceInput {
+            platform: Platform::Iosxe,
+            bgp: crate::bgp_config::DeviceBgp {
+                processes: vec![p],
+                gaps: Vec::new(),
+            },
+            igp: BTreeMap::new(),
+            tables: Vec::new(),
+            collected: Vec::new(),
+            router_ids: BTreeMap::new(),
+            evpn_next_hop: None,
+        }
+    }
+
+    /// The OSPF input of a device with process 1 in the VRF `default`, the
+    /// router ID `rid` and an up point-to-point interface `eth1` in area 0
+    /// with the address `addr`/30.
+    fn ospf_router(rid: &str, addr: &str) -> rsim_routing::ospf::build::RouterInput {
+        use rsim_routing::Platform;
+        use rsim_routing::ospf::Version;
+        use rsim_routing::ospf::build::RouterInput;
+        use rsim_routing::ospf::config::{
+            NetworkType, OspfInterface, Process as OspfProcess, RouterConfig,
+        };
+        let span = SourceSpan::line("config", 1);
+        let interface = OspfInterface {
+            name: "eth1".into(),
+            area: "0.0.0.0".parse().unwrap(),
+            address: Some((addr.parse().unwrap(), 30)),
+            secondaries: Vec::new(),
+            cost: Some(10),
+            bandwidth_kbps: None,
+            network: NetworkType::PointToPoint,
+            loopback: false,
+            passive: false,
+            priority: 1,
+            up: true,
+            span: span.clone(),
+        };
+        let process = OspfProcess {
+            version: Version::V2,
+            vrf: "default".into(),
+            process: "1".into(),
+            router_id: Some(rid.parse().unwrap()),
+            reference_bandwidth_mbps: None,
+            max_paths: None,
+            areas: BTreeMap::new(),
+            interfaces: vec![interface],
+            redistribute: Vec::new(),
+            default_originate: None,
+            passive_default: false,
+            unhandled: Vec::new(),
+            span,
+        };
+        RouterInput::new(
+            RouterConfig {
+                processes: vec![process],
+            },
+            Platform::Iosxe,
+        )
+    }
+
+    #[test]
+    fn rounds_that_do_not_settle_leave_out_a_site_whose_ospf_has_no_adjacency_to_the_component() {
+        use crate::bgp_build::{Installed, Rounds};
+        let moving: Prefix = "203.0.113.0/24".parse().unwrap();
+        let dv = |d: &str| (d.to_string(), "default".to_string());
+        let inst = |ps: &[Prefix]| Installed {
+            routes: ps.iter().map(|p| (*p, false)).collect(),
+            unknown: BTreeSet::new(),
+            next_hops: BTreeMap::new(),
+        };
+        let prev = Rounds::from([(dv("r1"), inst(&[moving]))]);
+        let last = Rounds::from([(dv("r1"), inst(&[]))]);
+        let mut changed = BTreeMap::new();
+        add_changed(&mut changed, &prev, &last);
+        // r1 and r2 have a session. The OSPF of r2 and r3 is adjacent on
+        // 198.51.100.0/30. r5 has OSPF in the VRF `default` on another
+        // network, and r6 has only `redistribute connected`.
+        let bgp_devices = BTreeMap::from([
+            ("r1".to_string(), bgp_device("r1", 64501, false)),
+            ("r2".to_string(), bgp_device("r2", 64502, false)),
+            ("r3".to_string(), bgp_device("r3", 64503, false)),
+            ("r5".to_string(), bgp_device("r5", 64505, false)),
+            ("r6".to_string(), bgp_device("r6", 64506, true)),
+        ]);
+        let ospf_in = BTreeMap::from([
+            ("r2".to_string(), ospf_router("192.0.2.2", "198.51.100.1")),
+            ("r3".to_string(), ospf_router("192.0.2.3", "198.51.100.2")),
+            ("r5".to_string(), ospf_router("192.0.2.5", "198.51.100.9")),
+        ]);
+        let mut adj = BTreeMap::from([
+            (dv("r1"), BTreeSet::from([dv("r2")])),
+            (dv("r2"), BTreeSet::from([dv("r1")])),
+        ]);
+        connect_igp(&mut adj, &bgp_devices, &ospf_in);
+        let unsettled = unsettled_components(&changed, &[&prev, &last], &adj);
+        let members: Vec<&str> = unsettled.keys().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(members, ["r1", "r2", "r3"]);
+    }
+
+    #[test]
+    fn a_cycle_marks_the_prefixes_of_a_process_that_ospf_joins_with_no_session() {
+        use crate::bgp_build::{BgpBuild, VrfBgp};
+        use rsim_functions::{Route, RouteKind, RouteNextHop, RouteProtocol};
+        let p: Prefix = "203.0.113.0/24".parse().unwrap();
+        let dv = |d: &str| (d.to_string(), "default".to_string());
+        // r1 and r3 have no session, and their OSPF is adjacent. r5 has
+        // OSPF on another network.
+        let bgp_devices = BTreeMap::from([
+            ("r1".to_string(), bgp_device("r1", 64501, true)),
+            ("r3".to_string(), bgp_device("r3", 64503, false)),
+            ("r5".to_string(), bgp_device("r5", 64505, false)),
+        ]);
+        let ospf_in = BTreeMap::from([
+            ("r1".to_string(), ospf_router("192.0.2.1", "198.51.100.1")),
+            ("r3".to_string(), ospf_router("192.0.2.3", "198.51.100.2")),
+            ("r5".to_string(), ospf_router("192.0.2.5", "198.51.100.9")),
+        ]);
+        let hop = RouteNextHop {
+            interface: rsim_core::InterfaceId::new("eth1"),
+            gateway: None,
+            next: rsim_core::FunctionId::new("out"),
+        };
+        let bgp_kind = RouteKind::Learned(RouteProtocol::Bgp);
+        let vrf_bgp = || {
+            let mut v = VrfBgp::default();
+            v.candidates.push(rsim_routing::Candidate::new(
+                p,
+                20,
+                Route::new(bgp_kind, vec![hop.clone()], Vec::new()),
+            ));
+            v
+        };
+        let mut build = BgpBuild {
+            input: Default::default(),
+            igp: BTreeMap::new(),
+            result: None,
+            vrfs: BTreeMap::from([
+                ("r3".into(), BTreeMap::from([("default".into(), vrf_bgp())])),
+                ("r5".into(), BTreeMap::from([("default".into(), vrf_bgp())])),
+            ]),
+            gaps: BTreeMap::new(),
+            notes: BTreeMap::new(),
+            installed: Default::default(),
+            refused: Vec::new(),
+            changed: Vec::new(),
+            reads: Vec::new(),
+        };
+        let oscillating = BTreeMap::from([(dv("r1"), BTreeSet::from([p]))]);
+        let why = "routing rounds: a cycle of 2 rounds from round 1";
+        mark_oscillating(
+            &mut build,
+            &bgp_devices,
+            &BTreeMap::new(),
+            &ospf_in,
+            &oscillating,
+            why,
+            rsim_routing::bgp::ConvergenceKind::NoConvergence,
+        );
+        let at = |d: &str| {
+            build.vrfs[d]["default"].candidates[0]
+                .route
+                .unknown_reason()
+        };
+        assert_eq!(at("r3"), Some(why));
+        assert_eq!(at("r5"), None);
     }
 }
 
