@@ -207,6 +207,36 @@ impl L<'_> {
         })
     }
 
+    /// The egress `wireguard/<name>` of a WireGuard interface with a gate of
+    /// the interface, in place of its encapsulation: each packet is
+    /// unknown. `None` with no such gate.
+    fn wireguard_gate(&self, i: &Interface) -> Option<AclMatch> {
+        let gates: Vec<&(String, SourceSpan)> = self
+            .iface_gates
+            .iter()
+            .filter(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            .collect();
+        if gates.is_empty() {
+            return None;
+        }
+        let f = out_name(i);
+        Some(AclMatch {
+            meta: self.meta(&f, gates.iter().map(|(_, sp)| sp.clone()).collect()),
+            acl: ObjectId::new(format!("{}:{f}", self.dev)),
+            rules: gates
+                .iter()
+                .map(|(g, sp)| {
+                    FRule::unhandled(
+                        format!("{g}: {}", crate::collected::LINKS_NOT_READ),
+                        sp.clone(),
+                    )
+                })
+                .collect(),
+            default: RuleAction::Permit,
+            next: self.id(&f),
+        })
+    }
+
     /// The packets that a relay of the device gate changes: UDP to the
     /// ports of the relay. `None` for each other path.
     fn gate_scope(&self, path: &str) -> Option<Match> {
@@ -714,7 +744,7 @@ pub fn lower_in(
     let exits = exit_marks(&active, &main_fib, twin, twin_read, &addrs);
     let wireguard: Vec<WireguardEncap> = active
         .iter()
-        .filter(|i| i.kind == Kind::Wireguard)
+        .filter(|i| i.kind == Kind::Wireguard && l.wireguard_gate(i).is_none())
         .map(|i| {
             let zone = local_zone.as_deref().filter(|_| local_zones(cfg) == 1);
             l.wireguard(i, &main_fib, &main_addrs, zone)
@@ -946,6 +976,9 @@ pub fn lower_in(
             });
         }
         if i.kind == Kind::Wireguard {
+            if let Some(s) = l.wireguard_gate(i) {
+                l.add(s);
+            }
             continue;
         }
         if let Some(s) = l.unhandled_sink(i, &format!("out/{}", i.name)) {
