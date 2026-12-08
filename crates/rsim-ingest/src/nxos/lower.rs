@@ -680,21 +680,31 @@ pub fn lower_state(
     }
     l.local_input(&cfg.gates);
 
+    // The NAT, the next hops and the routed egress exist when a route
+    // sends packets to the NAT.
+    let snat_id = l.id("snat");
+    let routed = l
+        .out
+        .functions
+        .iter()
+        .any(|f| f.successors().contains(&snat_id));
     // NAT in the inside to outside direction, after the route lookup.
-    let snat = l.source_nat(&active, &inside, &outside);
-    let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
-    l.add(SourceNat::with_scopes(
-        meta,
-        ObjectId::new(format!("{device}:nat:inside")),
-        snat,
-        l.id("session-commit"),
-    ));
-    let meta = l.meta("session-commit", vec![l.first_line()]);
-    l.add(SessionCommit {
-        meta,
-        next: l.id("nexthop"),
-        keep_untranslated: super::profile::KEEPS_UNTRANSLATED_FLOWS,
-    });
+    if routed {
+        let snat = l.source_nat(&active, &inside, &outside);
+        let meta = l.meta("snat", crate::source::rule_spans(snat.iter().map(|x| &x.1)));
+        l.add(SourceNat::with_scopes(
+            meta,
+            ObjectId::new(format!("{device}:nat:inside")),
+            snat,
+            l.id("session-commit"),
+        ));
+        let meta = l.meta("session-commit", vec![l.first_line()]);
+        l.add(SessionCommit {
+            meta,
+            next: l.id("nexthop"),
+            keep_untranslated: super::profile::KEEPS_UNTRANSLATED_FLOWS,
+        });
+    }
 
     // Next hops, the output ACLs and egress.
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
@@ -770,7 +780,7 @@ pub fn lower_state(
         });
     }
     let meta = l.meta("nexthop", vec![l.first_line()]);
-    l.add(NextHopResolution {
+    let nexthop = NextHopResolution {
         meta,
         neighbours,
         complete: false,
@@ -799,18 +809,24 @@ pub fn lower_state(
             }
             _ => BTreeMap::new(),
         },
-    });
+    };
+    if routed {
+        l.add(nexthop);
+    }
     for i in &active {
+        // True if `nexthop` or `vxlan/nexthop` sends packets to the egress
+        // functions of the interface.
+        let reached = routed || (encapsulates && !filtered_out(i));
         let out = format!("out/{}", i.name);
         let after_acl = match &i.qos_out {
             Some(_) => format!("qos-out/{}", i.name),
             None => out.clone(),
         };
-        if filtered_out(i) {
+        if routed && filtered_out(i) {
             let f = l.interface_acl(i, i.acl_out.as_ref(), "out", &after_acl);
             l.add(f);
         }
-        if let Some((policy, lines)) = &i.qos_out {
+        if reached && let Some((policy, lines)) = &i.qos_out {
             let f = l.qos(&after_acl, policy, *lines, &out);
             l.add(f);
         }
@@ -890,16 +906,18 @@ pub fn lower_state(
                 exit: None,
             });
         }
-        l.add(Egress {
-            mtu: None,
-            meta,
-            interface: InterfaceId::new(&i.name),
-            mode: EgressMode::Routed,
-            links: link.clone(),
-            rewrite: rewrite.clone(),
-            tag,
-            exit: None,
-        });
+        if reached {
+            l.add(Egress {
+                mtu: None,
+                meta,
+                interface: InterfaceId::new(&i.name),
+                mode: EgressMode::Routed,
+                links: link.clone(),
+                rewrite: rewrite.clone(),
+                tag,
+                exit: None,
+            });
+        }
     }
 
     // The hand-off of a routed port with one or more links: the MACs of the

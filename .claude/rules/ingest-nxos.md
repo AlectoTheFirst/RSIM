@@ -24,6 +24,8 @@ An interface `service-policy` line is handled only as `service-policy input`, `o
 
 Each function of an NX-OS switch has a source span. `vrf` has the spans of the `vrf context` stanzas, `dnat` and `snat` the spans of their NAT rules, `mroute` the spans of the received multicast routes, `vxlan/route` and `vxlan/nexthop` the spans of the tunnel end, and `mac`, `mac-svi`, `flood` and `flood-peer` the spans of the `vlan` stanzas (`Config::vlan_lines`). `route`, `local`, `deliver`, `session-lookup`, `session-commit`, `nexthop` and each function whose stanzas give no span have the span of line 1 of the config (`L::meta`). The link of a routed SVI egress has the span of the SVI.
 
+`snat`, `session-commit` and `nexthop` exist when a route lookup sends packets to `snat`. The routed egress `out/<interface>`, with its `qos-out/<interface>`, exists when `nexthop` exists or when `vxlan/nexthop` sends packets to it, and `acl-out/<interface>` exists when `nexthop` exists.
+
 ## Commands
 
 | Task | Command |
