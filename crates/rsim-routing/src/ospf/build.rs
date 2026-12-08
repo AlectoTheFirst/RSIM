@@ -3169,6 +3169,27 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     built
 }
 
+/// The OSPF domain of each process of the routers: the least key of the
+/// processes that the adjacencies of the routers join to it, the process
+/// included. A process with no router ID forms no adjacency.
+pub fn domains(routers: &BTreeMap<String, RouterInput>) -> BTreeMap<ProcessKey, ProcessKey> {
+    let mut b = Builder::new(routers);
+    b.adjacencies();
+    b.scopes();
+    let mut least: BTreeMap<usize, &ProcessKey> = BTreeMap::new();
+    for (pi, p) in b.procs.iter().enumerate() {
+        let e = least.entry(b.as_of(pi)).or_insert(&p.key);
+        if p.key < **e {
+            *e = &p.key;
+        }
+    }
+    b.procs
+        .iter()
+        .enumerate()
+        .filter_map(|(pi, p)| Some((p.key.clone(), (*least.get(&b.as_of(pi))?).clone())))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

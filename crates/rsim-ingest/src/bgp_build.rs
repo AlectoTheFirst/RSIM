@@ -546,6 +546,9 @@ pub struct Scenario<'a> {
     /// The addresses of the interfaces of each device that the scenario
     /// takes down.
     pub down_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
+    /// The addresses of the port channels of each device whose state the
+    /// scenario does not know ([`crate::scenario::DeviceScenario::uncertain`]).
+    pub uncertain_addresses: &'a BTreeMap<String, BTreeSet<IpAddr>>,
     pub sessions: &'a [SessionEdit],
     pub graceful: &'a [GracefulEdit],
     /// The sessions that the filters of the scenario take down, and the
@@ -1569,6 +1572,11 @@ pub fn build(
     let mut filtered: Vec<SessionEnd> = Vec::new();
     if let Some(sc) = scenario {
         let dead = |d: &str, a: IpAddr| sc.down_addresses.get(d).is_some_and(|s| s.contains(&a));
+        let doubt = |d: &str, a: IpAddr| {
+            sc.uncertain_addresses
+                .get(d)
+                .is_some_and(|s| s.contains(&a))
+        };
         let base_igp = sc.base.map(|b| &b.igp);
         let state = |d: &str, v: &str, peer: IpAddr, outside: bool, was_up: bool| {
             let key = (d.to_string(), v.to_string());
@@ -1653,6 +1661,17 @@ pub fn build(
                 );
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
+            }
+            if doubt(&s.a.device, s.b.neighbor) || doubt(&s.b.device, s.a.neighbor) {
+                mark(
+                    &mut changed,
+                    &[&s.a, &s.b],
+                    crate::control::SessionState::Unknown,
+                    crate::scenario::CHANNEL_NOT_KNOWN,
+                );
+                for x in [&s.a, &s.b] {
+                    gaps.push(unknown(x, crate::scenario::CHANNEL_NOT_KNOWN));
+                }
             }
             let same = |f: &&crate::session_check::FilterCheck| {
                 (f.session.a == s.a && f.session.b == s.b)

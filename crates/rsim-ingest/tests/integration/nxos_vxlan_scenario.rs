@@ -15,7 +15,7 @@ use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow,
 use rsim_ingest::estate::{Input, assemble};
 
 use delta::assemble_scenario;
-use rsim_ingest::scenario::Layer;
+use rsim_ingest::scenario::{Layer, SourcePatch};
 use rsim_test_support::delta;
 use rsim_test_support::spans;
 
@@ -340,4 +340,31 @@ fn a_tunnel_route_takes_the_other_uplink_when_a_layer_takes_one_down() {
         steps,
         "leaf2/mac-tunnel 00:00:5e:00:53:12 on port Ethernet1/5"
     ));
+}
+
+#[test]
+fn a_layer_on_the_tunnel_end_of_one_leaf_makes_the_nve_peers_of_the_other_leaf_unknown() {
+    let layers = [Layer::Source(SourcePatch::MergeSnippet {
+        device: "leaf2".into(),
+        section: "config".into(),
+        text: "interface nve1\n  shutdown\n".into(),
+    })];
+    let (e, reused) = delta::held_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    assert!(!reused.lowered.contains("leaf1"), "{reused:?}");
+    let t = e.builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
+    let branches = show(&run(&t));
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    let (verdict, steps) = &branches[0];
+    assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(
+            steps,
+            "NVE peer 192.0.2.2: NVE peer state not known after a layer changes a tunnel end"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(steps, "leaf2/mac-tunnel"), "{steps:#?}");
 }

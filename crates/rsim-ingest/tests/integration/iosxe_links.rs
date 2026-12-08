@@ -2052,6 +2052,23 @@ fn a_source_layer_of_the_layer_2_topology_makes_a_blocked_port_unknown_in_each_v
 }
 
 #[test]
+fn the_build_on_a_held_base_lowers_again_a_switch_whose_spanning_tree_a_layer_changes() {
+    let (config, stp) = second_trunk();
+    let macs = ACC1_MAC_TABLE.replace("  10    0000.5e00.53b0    DYNAMIC     Gi1/0/2\n", "");
+    let sections = acc1_sections(&[("mac_table", &macs), ("spanning_tree", &stp)]);
+    let inputs = vec![
+        xe("acc1", &config, sections.clone()),
+        xe("acc2", &config, sections),
+        dist1(),
+    ];
+    let layers = [Layer::parse("device-down acc2").unwrap()];
+    let (_, reused) = delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &layers)
+        .expect("the scenario builds");
+    let reused = reused.expect("the twin of the snapshot builds");
+    assert!(!reused.lowered.contains("acc1"), "{reused:?}");
+}
+
+#[test]
 fn a_frame_to_a_mac_on_a_downed_port_is_unknown() {
     let t = with_host(ring(&["link-down acc1:Port-channel1"]));
     let (verdict, steps) = only(&query(

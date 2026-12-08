@@ -67,6 +67,7 @@ fn summary(ent: &Enterprise, e: &Edge) -> Summary {
                 address: a,
                 vlan: None,
                 vrf: vrf(seg),
+                interface: Some(i.name.clone()),
                 spans: vec![i.span.clone()],
             });
         }
@@ -95,6 +96,7 @@ fn summary(ent: &Enterprise, e: &Edge) -> Summary {
                 address: a,
                 vlan: None,
                 vrf: None,
+                interface: Some(port.clone()),
                 spans: l.spans.clone(),
             });
         }
