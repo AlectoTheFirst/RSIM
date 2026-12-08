@@ -2178,6 +2178,84 @@ fn a_routed_port_has_its_layer_3_addresses_in_the_summary() {
     );
 }
 
+/// The lowering of the NX-OS config `text` with the collected state `col`
+/// and the sections `sections`.
+fn nxos_lowered(
+    text: &str,
+    col: &Collected,
+    sections: &BTreeMap<String, (Vec<u8>, String)>,
+) -> (rsim_ingest::vyos::Lowered, rsim_ingest::links::Summary) {
+    let doc = nxos::read_text(text.as_bytes());
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(false, nxos::dynamic_vrfs(&doc))),
+    );
+    nxos::lower(
+        "sw9",
+        "sw9/config".into(),
+        &nxos::profile(),
+        &cfg,
+        col,
+        sections,
+        &Default::default(),
+    )
+}
+
+#[test]
+fn a_routed_port_channel_with_a_bundle_section_that_is_not_read_is_unknown() {
+    let col = Collected {
+        links: vec![link("port-channel2", "00:00:5e:00:53:92")],
+        ..Collected::default()
+    };
+    let ids = |sections: &BTreeMap<String, (Vec<u8>, String)>| -> Vec<String> {
+        let (low, _) = nxos_lowered(CHANNELS, &col, sections);
+        low.functions.iter().map(|f| f.id().to_string()).collect()
+    };
+    let acl = "sw9/acl-in/port-channel2".to_string();
+    assert!(!ids(&BTreeMap::new()).contains(&acl));
+    let sections = BTreeMap::from([(
+        "bundle_members".to_string(),
+        (
+            b"% Invalid command at '^' marker.\n".to_vec(),
+            "sw9/bundle_members".to_string(),
+        ),
+    )]);
+    let ids = ids(&sections);
+    assert!(ids.contains(&acl), "{ids:#?}");
+}
+
+#[test]
+fn the_arp_rows_of_a_routed_sub_interface_have_its_vlan() {
+    let text = format!(
+        "{CHANNELS}interface port-channel2.20
+  encapsulation dot1q 20
+  ip address 192.0.2.13/30
+  no shutdown
+"
+    );
+    let col = Collected {
+        links: vec![link("port-channel2", "00:00:5e:00:53:92")],
+        neighbours: vec![
+            arp("port-channel2.20", "192.0.2.14", "00:00:5e:00:53:a7", 0),
+            arp("port-channel2", "192.0.2.10", "00:00:5e:00:53:a8", 1),
+        ],
+        ..Collected::default()
+    };
+    let (_, sum) = nxos_lowered(&text, &col, &BTreeMap::new());
+    let rows: Vec<(Option<u16>, String)> = sum
+        .arp
+        .iter()
+        .map(|(v, a, m, _)| (*v, format!("{a} {m:?}")))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (Some(20), "192.0.2.14 00:00:5e:00:53:a7".to_string()),
+            (None, "192.0.2.10 00:00:5e:00:53:a8".to_string()),
+        ]
+    );
+}
+
 #[test]
 fn a_routed_sub_interface_has_its_layer_3_addresses_under_its_vlan_in_the_summary() {
     let text = format!(

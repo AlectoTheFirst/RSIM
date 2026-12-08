@@ -460,6 +460,15 @@ fn addressed_router(name: &str, addr: &str, vrf: Option<&str>) -> Summary {
     s
 }
 
+/// The untagged address `addr` with the prefix length `len` on the port
+/// `port` of `s`.
+fn on_link(s: &mut Summary, port: &str, addr: &str, len: u8) {
+    s.l3.insert(
+        port.to_string(),
+        BTreeMap::from([(None, vec![(addr.parse().unwrap(), len)])]),
+    );
+}
+
 /// The address `addr` as the gateway of the port `wan` of `edge`, in the
 /// VRF `vrf`.
 fn gateway(edge: &mut Summary, addr: &str, vrf: Option<&str>) {
@@ -476,6 +485,7 @@ fn an_address_of_one_port_gives_a_link() {
     let mut edge = by_address("edge", "lan", "192.0.2.40", Some("corp"));
     edge.entries
         .insert("wan".to_string(), FunctionId::new("edge/in/wan"));
+    on_link(&mut edge, "wan", "198.51.100.10", 24);
     gateway(&mut edge, "198.51.100.1", None);
     let devices = BTreeMap::from([
         ("edge".to_string(), edge),
@@ -1763,4 +1773,219 @@ fn a_neighbour_name_resolves_the_full_host_name_before_the_short_name() {
     let (peers, notes) = peers(&devices);
     assert_eq!(peers["a:e1"], ["b2/in/q1"], "{notes:?}");
     assert_eq!(peers["a:e2"], ["leaf2/in/q1"], "{notes:?}");
+}
+
+#[test]
+fn a_gateway_outside_the_subnets_of_the_port_gives_no_link() {
+    let mut edge = by_address("edge", "wan", "198.51.100.10", None);
+    on_link(&mut edge, "wan", "198.51.100.10", 24);
+    gateway(&mut edge, "203.0.113.1", None);
+    let devices = BTreeMap::from([
+        ("edge".to_string(), edge),
+        ("r".to_string(), addressed_router("r", "203.0.113.1", None)),
+    ]);
+    let (links, notes) = peers(&devices);
+    assert!(links.is_empty(), "{links:?}");
+    assert!(
+        notes.contains(&"wan: 203.0.113.1 is in no subnet of the port, no link".to_string()),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_gateway_on_a_port_with_a_neighbour_link_keeps_that_link() {
+    let mut edge = by_address("edge", "wan", "198.51.100.10", None);
+    on_link(&mut edge, "wan", "198.51.100.10", 24);
+    gateway(&mut edge, "198.51.100.1", None);
+    let mut r = addressed_router("r", "198.51.100.1", None);
+    r.neighbour_section = true;
+    r.neighbours.push(Neighbour {
+        port: "eth1".to_string(),
+        name: Some("sw".to_string()),
+        remote_port: Some("e1".to_string()),
+        chassis: None,
+        port_mac: None,
+        span: SourceSpan::line("r/neighbours", 1),
+    });
+    let sw = device(
+        "sw",
+        &[("e1", "00:00:5e:00:53:01")],
+        &[("e1", Some("r"), "eth1", None)],
+        true,
+    );
+    let devices = BTreeMap::from([
+        ("edge".to_string(), edge),
+        ("r".to_string(), r),
+        ("sw".to_string(), sw),
+    ]);
+    let (links, notes) = peers(&devices);
+    assert_eq!(links["r:eth1"], ["sw/in/e1"], "{notes:?}");
+    assert_eq!(links["sw:e1"], ["r/in/eth1"]);
+    assert!(!links.contains_key("edge:wan"), "{links:?}");
+    assert!(
+        notes.contains(
+            &"wan: 198.51.100.1 is on r eth1, which has a link of the neighbour records, no link"
+                .to_string()
+        ),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_bound_port_and_tag_at_the_end_of_2_circuits_lead_to_no_endpoint() {
+    let mut acct = account(&[
+        ("fp-a", "sw-a", "e1"),
+        ("fp-b", "sw-b", "e1"),
+        ("fp-c", "sw-c", "e1"),
+    ]);
+    acct.entries
+        .insert("port/fp-c".into(), FunctionId::new("acct/port/fp-c/in"));
+    for (c, far) in [("c1", "port/fp-b"), ("c2", "port/fp-c")] {
+        acct.transits.push(Transit {
+            circuit: c.into(),
+            a: ("port/fp-a".into(), Some(10)),
+            b: (far.into(), Some(10)),
+            span: SourceSpan::line("acct/connections", 1),
+        });
+    }
+    let m = mac("00:00:5e:00:53:41");
+    let mut sw_a = trunk("sw-a", &[10]);
+    sw_a.arp.push((
+        Some(10),
+        "192.0.2.41".parse().unwrap(),
+        m,
+        SourceSpan::line("arp", 1),
+    ));
+    sw_a.macs
+        .insert((10, m), ("e1".into(), SourceSpan::line("macs", 1)));
+    let host_switch = |name: &str| {
+        let mut s = trunk(name, &[10]);
+        s.ports.insert(
+            "e5".into(),
+            Some(PortVlans {
+                native: Some(10),
+                edge: true,
+                ..PortVlans::default()
+            }),
+        );
+        s.macs
+            .insert((10, m), ("e5".into(), SourceSpan::line("macs", 1)));
+        s
+    };
+    let devices = BTreeMap::from([
+        ("acct".to_string(), acct),
+        ("sw-a".to_string(), sw_a),
+        ("sw-b".to_string(), host_switch("sw-b")),
+        ("sw-c".to_string(), host_switch("sw-c")),
+    ]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    for d in ["sw-b", "sw-c"] {
+        assert!(
+            j.devices.get(d).is_none_or(|x| x.endpoints.is_empty()),
+            "{d}: {:?}",
+            j.notes
+        );
+    }
+    let notes: Vec<&String> = j.notes.values().flatten().collect();
+    assert!(
+        notes.iter().any(|n| n.as_str()
+            == "circuit c2: sw-a e1 VLAN 10 is the end of another circuit, no transit"),
+        "{notes:?}"
+    );
+}
+
+/// A router `r` with the routed port `eth1`, linked to the trunk `up` of
+/// VLAN 10 of the switch `sw`, with the address `192.0.2.2/24` on the
+/// sub-interface of VLAN 10 of `eth1`.
+fn router_on_a_trunk(sw: &mut Summary) -> Summary {
+    let mut r = device(
+        "r",
+        &[("eth1", "00:00:5e:00:53:21")],
+        &[("eth1", Some("sw"), "up", None)],
+        true,
+    );
+    r.ports.clear();
+    r.l3.insert(
+        "eth1".into(),
+        BTreeMap::from([(Some(10), vec![("192.0.2.2".parse().unwrap(), 24)])]),
+    );
+    sw.entries.insert("up".into(), FunctionId::new("sw/in/up"));
+    sw.ports.insert(
+        "up".into(),
+        Some(PortVlans {
+            tagged: BTreeSet::from([10]),
+            ..PortVlans::default()
+        }),
+    );
+    sw.neighbours.push(Neighbour {
+        port: "up".to_string(),
+        name: Some("r".to_string()),
+        remote_port: Some("eth1".to_string()),
+        chassis: None,
+        port_mac: None,
+        span: SourceSpan::line("sw/neighbours", 1),
+    });
+    r
+}
+
+#[test]
+fn a_router_sub_interface_on_a_linked_trunk_is_in_the_host_table_of_the_vlan() {
+    let mut sw = device("sw", &[("p1", "00:00:5e:00:53:01")], &[], true);
+    host_on(&mut sw, "p1", 10, "192.0.2.41", "00:00:5e:00:53:41");
+    sw.vlans.insert(
+        10,
+        VlanInfo {
+            gateway: Some(HostMac {
+                mac: mac("00:00:5e:00:53:a1"),
+                spans: Vec::new(),
+            }),
+            local: vec![Prefix::new("192.0.2.0".parse().unwrap(), 24)],
+            ..VlanInfo::default()
+        },
+    );
+    let r = router_on_a_trunk(&mut sw);
+    let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let e = &j.devices["sw"].endpoints;
+    assert_eq!(e.len(), 1, "{:?}", j.notes);
+    assert_eq!(
+        host_mac(&*e[0].hosts, "192.0.2.2"),
+        Some(mac("00:00:5e:00:53:21"))
+    );
+}
+
+#[test]
+fn an_arp_row_of_a_router_sub_interface_leads_across_its_link_to_an_endpoint() {
+    let mut sw = device("sw", &[("p1", "00:00:5e:00:53:01")], &[], true);
+    sw.ports.insert(
+        "p1".to_string(),
+        Some(PortVlans {
+            native: Some(10),
+            edge: true,
+            ..PortVlans::default()
+        }),
+    );
+    let h = mac("00:00:5e:00:53:41");
+    sw.macs
+        .insert((10, h), ("p1".into(), SourceSpan::line("sw/macs", 1)));
+    let mut r = router_on_a_trunk(&mut sw);
+    r.arp.push((
+        Some(10),
+        "192.0.2.41".parse().unwrap(),
+        h,
+        SourceSpan::line("r/arp", 1),
+    ));
+    let devices = BTreeMap::from([("r".to_string(), r), ("sw".to_string(), sw)]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    let e = j.devices.get("sw").map_or(&[][..], |x| &x.endpoints[..]);
+    assert_eq!(e.len(), 1, "{:?}", j.notes);
+    assert_eq!(e[0].port, "p1");
+    assert_eq!(host_mac(&*e[0].hosts, "192.0.2.41"), Some(h));
+    assert_eq!(
+        host_mac(&*e[0].hosts, "192.0.2.2"),
+        Some(mac("00:00:5e:00:53:21"))
+    );
+    assert_eq!(e[0].local, [Prefix::new("192.0.2.0".parse().unwrap(), 24)]);
+    let gateways: Vec<Mac> = e[0].gateway.iter().map(|g| g.mac).collect();
+    assert_eq!(gateways, [mac("00:00:5e:00:53:21")]);
 }

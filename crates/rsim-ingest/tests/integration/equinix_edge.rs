@@ -413,6 +413,58 @@ fn a_network_edge_device_with_bindings_to_2_devices_is_not_bound() {
 }
 
 #[test]
+fn a_network_edge_device_with_2_bindings_refuses_no_other_device_of_its_bound_device() {
+    let a = account(json!([
+        {"edge_device": FW, "device": "fw-a"},
+        {"edge_device": "lab-fw", "device": "fw-b"},
+        {"edge_device": RTR, "device": "fw-a"},
+    ]));
+    let (bound, notes) = equinix::edge::bound(&a);
+    assert_eq!(
+        bound,
+        BTreeMap::from([(RTR.to_string(), "fw-a".to_string())]),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_binding_that_names_2_network_edge_devices_refuses_both() {
+    let mut devices = edge_devices();
+    devices[2]["hostName"] = json!("lab-rtr");
+    let a = account_of_with_bindings(
+        devices,
+        json!([
+            {"edge_device": "lab-rtr", "device": "rtr-a"},
+            {"edge_device": RTR, "device": "rtr-a"},
+        ]),
+    );
+    let (bound, refused, notes) = equinix::edge::bindings(&a);
+    assert!(bound.is_empty(), "{bound:?} {notes:?}");
+    let r = "the binding of lab-rtr names 2 Network Edge devices";
+    assert_eq!(refused.get(RTR).map(String::as_str), Some(r));
+    assert_eq!(refused.get(HUB).map(String::as_str), Some(r));
+}
+
+#[test]
+fn a_repeated_device_link_group_keeps_the_conflict_of_each_item() {
+    let repeated = json!({"deviceUuid": RTR, "interfaceId": 6, "status": "DEPROVISIONED"});
+    let links = json!([
+        {"uuid": "g-x", "groupName": "lab-x", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), repeated.clone()]},
+        {"uuid": "g-x", "groupName": "lab-x", "status": "PROVISIONED",
+         "linkDevices": [member(HUB, 2), repeated, member(RTR, 6)]},
+    ]);
+    let a = account_of(edge_devices(), links, json!([]));
+    let g = a.link_groups.iter().find(|g| g.uuid == "g-x").unwrap();
+    assert_eq!(
+        g.conflict.as_deref(),
+        Some(&*format!(
+            "the items of the member {RTR} interface 6 of the device link group g-x differ"
+        ))
+    );
+}
+
+#[test]
 fn a_bound_interface_binds_to_the_one_port_with_its_mac() {
     let a = account(json!([{"edge_device": FW, "device": "fw-a"}]));
     let s = equinix::summary(&a);
@@ -607,6 +659,18 @@ fn account_of(devices: Value, links: Value, circuits: Value) -> equinix::Account
         ("edge_links", links),
         ("edge_connections", circuits),
         ("bindings", json!([])),
+    ]));
+    equinix::read(ACCT, &p)
+}
+
+fn account_of_with_bindings(devices: Value, bindings: Value) -> equinix::Account {
+    let p = Parsed::new(&sections(&[
+        ("ports", port()),
+        ("connections", json!([])),
+        ("edge_devices", devices),
+        ("edge_links", edge_links()),
+        ("edge_connections", edge_connections()),
+        ("bindings", bindings),
     ]));
     equinix::read(ACCT, &p)
 }

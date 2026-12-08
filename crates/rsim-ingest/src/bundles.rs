@@ -303,6 +303,33 @@ Bundle-Ether2
     }
 
     #[test]
+    fn a_member_of_show_bundle_with_no_status_line_has_a_state_that_is_not_known() {
+        let text = "\
+Bundle-Ether1
+  Port                  Device           State        Port ID         B/W, kbps
+  Gi0/0/0/0             Local            Active       0x8000, 0x0001     1000000
+  Gi0/0/0/1             Local            Standby      0x8000, 0x0002     1000000
+";
+        let m = read(text, &BUNDLE, &Names::default()).unwrap();
+        assert_eq!(m["Gi0/0/0/0"].bundled, None);
+        assert_eq!(m["Gi0/0/0/1"].bundled, None);
+    }
+
+    #[test]
+    fn a_member_flag_with_a_sign_or_the_standalone_flag_has_a_state_that_is_not_known() {
+        let text = "\
+10    Po10(SU)    Eth      LACP      Eth1/1(P*)   Eth1/2(I-)   Eth1/3(I)
+                                     Eth1/4(P)
+";
+        let m = read(text, &SUMMARY, &Names::default()).unwrap();
+        let state = |p: &str| m.get(p).map(|x| (x.status.as_str(), x.bundled));
+        assert_eq!(state("Eth1/1"), Some(("P*", None)));
+        assert_eq!(state("Eth1/2"), Some(("I-", None)));
+        assert_eq!(state("Eth1/3"), Some(("I", None)));
+        assert_eq!(state("Eth1/4"), Some(("P", Some(true))));
+    }
+
+    #[test]
     fn a_member_that_is_not_bundled_leaves_the_channel_map() {
         let mut channel = BTreeMap::from([
             ("a".to_string(), "Po1".to_string()),

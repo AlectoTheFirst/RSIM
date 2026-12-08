@@ -2518,6 +2518,104 @@ fn an_ipv6_traffic_filter_makes_its_switch_port_unknown() {
     assert!(says(&steps, "ipv6 traffic-filter"), "{steps:#?}");
 }
 
+/// The notes of the lowering of acc1 with the section `bundle_members`
+/// `text`.
+fn acc1_notes_with_bundles(text: &str) -> Vec<String> {
+    let mut sections = fixtures("acc1", "switch-");
+    sections.insert(
+        "bundle_members".into(),
+        (text.as_bytes().to_vec(), "acc1/bundle_members".into()),
+    );
+    let doc = iosxe::read_text(ACC1);
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    let (lowered, _) = iosxe::lower(
+        "acc1",
+        "acc1/config".into(),
+        &iosxe::profile(),
+        &cfg,
+        &sections,
+        &Default::default(),
+    );
+    lowered.notes
+}
+
+#[test]
+fn a_port_channel_whose_member_state_is_not_known_is_unknown() {
+    let head = "Group  Port-channel  Protocol    Ports\n\
+------+-------------+-----------+-----------------------------------------------\n";
+    for (members, why) in [
+        (
+            "Gi1/0/47(P)     Gi1/0/48(I)",
+            "member state I of GigabitEthernet1/0/48 not known",
+        ),
+        (
+            "Gi1/0/47(P*)    Gi1/0/48(P)",
+            "member state P* of GigabitEthernet1/0/47 not known",
+        ),
+        (
+            "Gi1/0/47(P)     Gi1/0/48(x)",
+            "member state x of GigabitEthernet1/0/48 not known",
+        ),
+    ] {
+        let text = format!("{head}1      Po1(SU)         LACP      {members}\n");
+        let notes = acc1_notes_with_bundles(&text);
+        let want = format!("Port-channel1: {why}");
+        assert!(notes.contains(&want), "{members}: {notes:#?}");
+    }
+    let notes = acc1_notes_with_bundles("% Invalid input detected at '^' marker.\n");
+    let want = "Port-channel1: section bundle_members not read: the answer is an error";
+    assert!(notes.iter().any(|n| n == want), "{notes:#?}");
+}
+
+/// pe1 of [`pe1`] with the section `bundle_members` `text`.
+fn pe1_with_bundles(text: &str) -> Input {
+    let Input::Iosxr {
+        name,
+        config,
+        file,
+        collected,
+        mut sections,
+    } = pe1()
+    else {
+        unreachable!("pe1 is an IOS-XR router")
+    };
+    sections.insert(
+        "bundle_members".into(),
+        (text.as_bytes().to_vec(), "pe1/bundle_members".into()),
+    );
+    Input::Iosxr {
+        name,
+        config,
+        file,
+        collected,
+        sections,
+    }
+}
+
+#[test]
+fn a_routed_bundle_with_a_bundle_section_that_is_not_read_is_unknown() {
+    let t = twin_of(assemble(vec![
+        xe("edge1", EDGE1, fixtures("edge1", "")),
+        pe1_with_bundles("% Invalid input detected at '^' marker.\n"),
+        pe3(),
+    ]));
+    let (verdict, steps) = only(&query(
+        &t,
+        "pe1",
+        "Bundle-Ether10",
+        "198.51.100.2",
+        "192.0.2.10",
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        says(&steps, "section bundle_members not read"),
+        "{steps:#?}"
+    );
+}
+
 #[test]
 fn a_member_that_the_etherchannel_summary_does_not_bundle_keeps_its_port_name() {
     let mut sections = fixtures("acc1", "switch-");
