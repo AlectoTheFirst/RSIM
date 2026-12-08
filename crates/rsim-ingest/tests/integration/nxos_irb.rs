@@ -514,7 +514,17 @@ fn a_tunnel_end_with_an_unread_route_row_with_no_vrf_builds_and_a_routed_packet_
             .collect(),
     );
     let t = e.builder.build().expect("the twin builds");
-    let branches = show(&run(&t));
+    let h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let a = Executor::new(&t)
+        .run(
+            &Query::path(&t, &h)
+                .with_ingress("leaf1", "Vlan10")
+                .without_reply(),
+        )
+        .expect("the query runs");
+    let branches = show(&a);
     assert!(!branches.is_empty());
     for (verdict, steps) in &branches {
         assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
