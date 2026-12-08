@@ -137,4 +137,26 @@ mod tests {
         assert!(read(br#"{"lldp":[{"interface":[{"via":"LLDP"}]}]}"#, "f").is_err());
         assert!(read(b"lldpcli: unable to connect", "f").is_err());
     }
+
+    #[test]
+    fn an_answer_whose_schema_drifted_is_not_read() {
+        for answer in [
+            // 2 objects in the list lldp.
+            r#"{"lldp":[{},{}]}"#,
+            // An empty list lldp.
+            r#"{"lldp":[]}"#,
+            // Another key than interface.
+            r#"{"lldp":[{"interfaces":[{"name":"eth1"}]}]}"#,
+            // A neighbour with no chassis and no port.
+            r#"{"lldp":[{"interface":[{"name":"eth1","via":"LLDP"}]}]}"#,
+            // A neighbour with no port.
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "chassis":[{"id":[{"type":"mac","value":"00:00:5e:00:53:a0"}]}]}]}]}"#,
+            // A neighbour with no chassis.
+            r#"{"lldp":[{"interface":[{"name":"eth1",
+                "port":[{"id":[{"type":"ifname","value":"eth0"}]}]}]}]}"#,
+        ] {
+            assert!(read(answer.as_bytes(), "f").is_err(), "{answer}");
+        }
+    }
 }

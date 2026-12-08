@@ -467,6 +467,43 @@ async fn an_assigned_interface_with_no_operational_status_is_read_from_its_devic
 }
 
 #[tokio::test]
+async fn an_interface_read_with_an_item_with_no_id_fails_the_edge_devices() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let devices = json!([provisioned(
+        "d1",
+        json!([{"id": 3, "name": "GigabitEthernet3", "status": "ASSIGNED"}])
+    )]);
+    ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));
+    ok(&t, &get(EDGE_DEVICES, 0, 100), page(devices, 1));
+    ok(&t, &get(EDGE_LINKS, 0, 100), page(json!([]), 0));
+    ok(
+        &t,
+        &search(DEVICE_PROPERTIES, &["d1"], 0, 100),
+        page(json!([]), 0),
+    );
+    ok(
+        &t,
+        &edge_interfaces("d1"),
+        json!([{"interfaceId": 3, "name": "GigabitEthernet3", "operationStatus": "UP"}])
+            .to_string()
+            .into_bytes(),
+    );
+    let src = source(
+        &t,
+        Account {
+            network_edge: true,
+            page_size: 100,
+            ..Account::default()
+        },
+    );
+    let out = fetch(&src).await;
+    let Err(TransportError::Command(e)) = by_name(&out, "edge_devices") else {
+        panic!("the edge devices are read: {out:?}");
+    };
+    assert!(e.contains("has no id"), "{e}");
+}
+
+#[tokio::test]
 async fn an_account_with_no_network_edge_has_the_edge_sections_absent() {
     let t = Arc::new(FakeTransport::new(Duration::ZERO));
     ok(&t, &get(PORTS, 0, 100), page(json!([]), 0));

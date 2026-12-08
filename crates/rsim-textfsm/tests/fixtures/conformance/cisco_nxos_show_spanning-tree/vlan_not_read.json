@@ -1,0 +1,14 @@
+{
+ "template": "cisco_nxos_show_spanning-tree.textfsm",
+ "header": [
+  "VLAN_ID",
+  "INTERFACE",
+  "ROLE",
+  "STATUS",
+  "COST",
+  "PORT_PRIORITY",
+  "PORT_ID",
+  "TYPE"
+ ],
+ "error": "Error: \"VLAN header not read\". Rule Line: 18. Input Line: VLAN 20."
+}

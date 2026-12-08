@@ -1,0 +1,18 @@
+Mon Nov 16 10:42:07.311 UTC
+
+IPv4 Virtual Routers:
+
+                      A indicates IP address owner
+                      | P indicates configured to preempt
+                      | |
+Interface   vrID Prio A P State    Master addr     VRouter addr
+BE20.300       1  110   P Master   local           198.51.100.1
+
+IPv6 Virtual Routers:
+
+                      A indicates IP address owner
+                      | P indicates configured to preempt
+                      | |
+Interface   vrID Prio A P State    Master addr     VRouter addr
+BE20.300       1  110   P Master   local           FE80::100
+Gi0/0/0/4      2  100     Init     unknown         ::

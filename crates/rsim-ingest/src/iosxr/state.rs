@@ -705,4 +705,56 @@ mod tests {
         assert!(!is_time_line("VRF: default"));
         assert!(!is_time_line("Tue is a day"));
     }
+
+    fn vrrp_rows(text: &str) -> Section<Vec<HsrpRow>> {
+        let sections = BTreeMap::from([(
+            "vrrp".to_string(),
+            (text.as_bytes().to_vec(), "pe1/vrrp@x".to_string()),
+        )]);
+        read(&sections, &Names::default()).vrrp
+    }
+
+    #[test]
+    fn the_vrrp_rows_under_the_ipv4_and_ipv6_headers_are_read() {
+        let text = include_str!(
+            "../../../rsim-textfsm/tests/fixtures/conformance/cisco_xr_show_vrrp/families.txt"
+        );
+        let rows = vrrp_rows(text).unwrap().unwrap();
+        let got: Vec<(&str, u32, &str, Option<IpAddr>)> = rows
+            .iter()
+            .map(|r| (r.interface.as_str(), r.group, r.state.as_str(), r.address))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "BE20.300",
+                    1,
+                    "Master",
+                    Some("198.51.100.1".parse().unwrap())
+                ),
+                ("BE20.300", 1, "Master", Some("fe80::100".parse().unwrap())),
+                ("Gi0/0/0/4", 2, "Init", Some("::".parse().unwrap())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vrrp_row_of_another_address_family_or_form_is_an_error() {
+        let head = "Interface   vrID Prio A P State    Master addr     VRouter addr\n";
+        for text in [
+            format!(
+                "IPv6 Virtual Routers:\n\n{head}BE20.300       1  110   P Master   local           198.51.100.1\n"
+            ),
+            format!(
+                "IPv4 Virtual Routers:\n\n{head}BE20.300       1  110   P Master   local           2001:db8::1\n"
+            ),
+            format!(
+                "{head}BE20.300       1  110   P Master   local           198.51.100.1 secondary\n"
+            ),
+            format!("IPv5 Virtual Routers:\n\n{head}"),
+        ] {
+            assert!(matches!(vrrp_rows(&text), Some(Err(_))), "{text}");
+        }
+    }
 }

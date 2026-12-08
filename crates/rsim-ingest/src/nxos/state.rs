@@ -819,4 +819,96 @@ mod tests {
         assert_eq!(mac("0000.5e00.530"), None);
         assert_eq!(mac("0000.5e00.53zz"), None);
     }
+
+    fn ir_peers_of(m: &IrPeers, vni: u32) -> Result<Vec<std::net::IpAddr>, String> {
+        m[&vni]
+            .clone()
+            .map(|ps| ps.into_iter().map(|p| p.0).collect())
+    }
+
+    #[test]
+    fn the_ingress_replication_rows_read_under_each_table_key() {
+        for t in ["nve_vni_ingress_replication", "nve_vni_ingr_repl"] {
+            let mut v = serde_json::Map::new();
+            v.insert(
+                format!("TABLE_{t}"),
+                serde_json::json!({format!("ROW_{t}"): [
+                    {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
+                ]}),
+            );
+            let bytes = serde_json::to_vec(&Value::Object(v)).unwrap();
+            let m = nve_ir(&bytes, "s1/nve_ir").unwrap();
+            assert_eq!(
+                ir_peers_of(&m, 10010),
+                Ok(vec!["192.0.2.2".parse().unwrap()]),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ingress_replication_answer_of_another_schema_is_an_error() {
+        for v in [
+            serde_json::json!({"TABLE_nve_vni": {"ROW_nve_vni": [{"vni": "10010"}]}}),
+            serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni": []}}),
+            serde_json::json!({
+                "TABLE_nve_vni_ingress_replication": {"ROW_nve_vni_ingress_replication": []},
+                "TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": []},
+            }),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").is_err(),
+                "{v}"
+            );
+        }
+        assert!(nve_ir(b"% Invalid command", "s1/nve_ir").is_err());
+    }
+
+    #[test]
+    fn a_vni_with_2_ingress_replication_rows_has_no_peer_list() {
+        let v = serde_json::json!({"TABLE_nve_vni_ingress_replication": {
+        "ROW_nve_vni_ingress_replication": [
+            {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
+            {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.3"}]}},
+            {"vni": "10020", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.4"}]}},
+        ]}});
+        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        assert_eq!(
+            ir_peers_of(&m, 10010),
+            Err("VNI 10010 has 2 rows in the section nve_ir".to_string())
+        );
+        assert_eq!(
+            ir_peers_of(&m, 10020),
+            Ok(vec!["192.0.2.4".parse().unwrap()])
+        );
+    }
+
+    const STP_HEAD: &str = "  Spanning tree enabled protocol rstp
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+";
+
+    #[test]
+    fn a_spanning_tree_block_that_is_not_read_is_an_error() {
+        let names = crate::nxos::names::new(["Ethernet1/45", "Ethernet1/46"]);
+        let good = format!(
+            "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\
+             VLAN0020\n{STP_HEAD}Eth1/46          Altn BLK 2         128.178  P2p\n"
+        );
+        let m = stp(good.as_bytes(), "s1/spanning_tree", &names).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[&("Ethernet1/46".to_string(), 20)].0, Some(false));
+        let vlan = format!(
+            "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\
+             VLAN 20\n{STP_HEAD}Eth1/46          Altn BLK 2         128.178  P2p\n"
+        );
+        assert!(stp(vlan.as_bytes(), "s1/spanning_tree", &names).is_err());
+        let row = format!(
+            "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\
+             Eth1/46          Desg FWD\n"
+        );
+        assert!(stp(row.as_bytes(), "s1/spanning_tree", &names).is_err());
+    }
 }
