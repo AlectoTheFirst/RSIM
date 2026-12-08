@@ -320,7 +320,8 @@ fn second_ssid(n: &str, b: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn two_clients_on_2_ssids_of_one_access_point_reach_each_other_and_are_unknown_when_isolated() {
+fn two_clients_on_2_ssids_of_one_access_point_reach_each_other_and_are_unknown_when_one_is_isolated()
+ {
     let t = estate_with(second_ssid, Vec::new())
         .builder
         .build()
@@ -362,6 +363,34 @@ fn two_clients_on_2_ssids_of_one_access_point_reach_each_other_and_are_unknown_w
         "{:?}",
         a.verdict()
     );
+    // g1 is on the WLAN guest with no isolation, and g2 is on the isolated
+    // WLAN guest-b of the same access point.
+    let one_isolated = estate_with(
+        |n, b| {
+            let b = second_ssid(n, b);
+            if n == "wlans" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replace(
+                        r#""name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": false"#,
+                        r#""name": "guest-b", "networkconf_id": "n-guest", "enabled": true, "wpa_mode": "wpa2", "l2_isolation": true"#,
+                    )
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+    );
+    let t = one_isolated.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
+    match a.verdict() {
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("reach from port"), "{}", r.detail);
+        }
+        v => panic!("{v:?}"),
+    }
 }
 
 #[test]
