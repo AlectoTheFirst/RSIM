@@ -2369,6 +2369,9 @@ type LinkSpans = (End, End, Vec<SourceSpan>);
 /// end of 2 circuits with different far ends.
 type TransitMap = BTreeMap<(String, String, Option<u16>), Option<(String, String, Option<u16>)>>;
 
+/// The place of an endpoint: the switch, the port and the VLAN.
+type Place = (String, String, u16);
+
 /// The far ends of each switch port with a link. A port that ends a vPC
 /// link toward the 2 switches of a pair has 2 far ends.
 type L2Far = BTreeMap<(String, String), Vec<(String, String)>>;
@@ -2635,7 +2638,7 @@ fn place(
                     continue;
                 }
             };
-            let mut found: Vec<(Option<(String, String, u16)>, Vec<SourceSpan>)> = Vec::new();
+            let mut found: Vec<(Option<Place>, Vec<SourceSpan>)> = Vec::new();
             for (d0, v0) in starts {
                 let mut sp = Vec::new();
                 let place = walk(
