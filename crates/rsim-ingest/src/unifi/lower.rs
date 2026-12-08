@@ -151,10 +151,8 @@ pub fn device_name(d: &Device) -> String {
 }
 
 /// The native network of a port, or why it is not known: the enabled
-/// network that the port names, else the one enabled network of the site
-/// with no VLAN and no purpose `wan`. A port that names a network that is
-/// not in the site or that is disabled, and a port with no name in a site
-/// with no such network or with more than one, have no known native
+/// network that the port names. A port that names no network, or a network
+/// that is not in the site or that is disabled, has no known native
 /// network. A disabled port has no native network.
 fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String> {
     if p.forward == Forward::Disabled {
@@ -166,19 +164,7 @@ fn native_of<'a>(site: &'a Site, p: &Port) -> Result<Option<&'a Network>, String
             Some(n) => Err(format!("native network {} disabled", n.name)),
             None => Err(format!("native network {id} not in the site")),
         },
-        None => {
-            let mut untagged = site
-                .networks
-                .iter()
-                .filter(|n| n.vlan.is_none() && n.purpose != "wan" && n.enabled);
-            match (untagged.next(), untagged.next()) {
-                (Some(n), None) => Ok(Some(n)),
-                (None, _) => Err("no native network and no network with no VLAN".to_string()),
-                (Some(_), Some(_)) => {
-                    Err("no native network and more than one network with no VLAN".to_string())
-                }
-            }
-        }
+        None => Err("no native network".to_string()),
     }
 }
 
@@ -879,8 +865,8 @@ pub fn lower(
             None
         };
         // The frames of an isolated port go to the MAC lookup `mac/isolated`
-        // and the flood `flood/isolated`, which do not reach the other
-        // isolated ports of the device.
+        // and the flood `flood/isolated`, which give `Unknown` toward the
+        // other isolated ports of the device.
         let isolated: BTreeSet<PortId> = dports
             .iter()
             .filter(|p| p.isolation)
@@ -1333,8 +1319,8 @@ pub fn lower(
         }
         // An SSID port can send a frame back out to another client of the
         // SSID, unless its WLAN has client isolation. Then the frames of the
-        // SSID port cannot reach the wireless clients of the WLAN on any
-        // access point.
+        // SSID port to the wireless clients of the WLAN on any access point
+        // are `Unknown`.
         let mut hairpin = BTreeSet::new();
         let mut blocked: BTreeMap<PortId, BTreeSet<Mac>> = BTreeMap::new();
         for sp in &ssids {
@@ -1374,11 +1360,34 @@ pub fn lower(
                 hairpin: hairpin.clone(),
                 blocked,
             }));
+            let span = l.dev_span(d);
+            let mut sinks: BTreeMap<PortId, FunctionId> = BTreeMap::new();
+            for pid in &isolated {
+                let f = format!("flood/isolated/{pid}");
+                let id = l.id(d, &f);
+                l.out.functions.push(Arc::new(AclMatch {
+                    meta: l.meta(d, &f, vec![span.clone()]),
+                    acl: ObjectId::new(id.to_string()),
+                    rules: vec![Rule::unhandled(
+                        format!(
+                            "{} {pid}: isolation from another isolated port not known",
+                            d.name
+                        ),
+                        span.clone(),
+                    )],
+                    default: RuleAction::Deny,
+                    next: id.clone(),
+                }));
+                sinks.insert(pid.clone(), id);
+            }
             let ports: BTreeMap<BridgeDomainId, Vec<(PortId, FunctionId)>> = flood
                 .iter()
                 .map(|(bd, v)| {
-                    let open = v.iter().filter(|(p, _)| !isolated.contains(p)).cloned();
-                    (bd.clone(), open.collect())
+                    let copies = v.iter().map(|(p, f)| match sinks.get(p) {
+                        Some(sink) => (p.clone(), sink.clone()),
+                        None => (p.clone(), f.clone()),
+                    });
+                    (bd.clone(), copies.collect())
                 })
                 .collect();
             let meta = l.meta(d, "flood/isolated", vec![l.dev_span(d)]);

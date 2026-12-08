@@ -925,8 +925,9 @@ pub struct MacLookup {
     pub flood: FunctionId,
     /// The ports that can send a frame back out of the port it came in on.
     pub hairpin: BTreeSet<PortId>,
-    /// The MACs that the frames of an ingress port cannot reach, for
-    /// example the clients of an SSID with client isolation.
+    /// The MACs behind an isolation of an ingress port, for example the
+    /// clients of an SSID with client isolation. A frame of the ingress port
+    /// to such a MAC is `Unknown`.
     pub blocked: BTreeMap<PortId, BTreeSet<Mac>>,
     /// The bridge domains whose frames can have an inner tag.
     pub stacked: BTreeSet<BridgeDomainId>,
@@ -1022,11 +1023,11 @@ impl NetFunction for MacLookup {
                             state,
                         )
                     } else if isolated {
-                        self.meta.drop(
+                        self.meta.unknown(
                             matched,
-                            ReasonCode::Denied,
+                            ReasonCode::UnhandledStanza,
                             format!(
-                                "{named} isolated from port {}",
+                                "{named}: isolation from port {} not known",
                                 inport.expect("an isolated port is known")
                             ),
                             ctx,
