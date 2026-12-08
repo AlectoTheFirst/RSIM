@@ -482,7 +482,12 @@ interface Ethernet1/1
     let a = run(&t, "192.0.2.50", "192.0.2.40", 443);
     let steps: Vec<String> = a
         .branches()
-        .flat_map(|b| b.steps.iter().map(|s| s.function.as_str().to_string()))
+        .flat_map(|b| {
+            b.steps
+                .iter()
+                .map(|s| s.function.as_str().to_string())
+                .collect::<Vec<_>>()
+        })
         .collect();
     assert!(
         steps.iter().any(|f| f.starts_with("leafx/")),
