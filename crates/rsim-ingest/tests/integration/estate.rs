@@ -446,15 +446,21 @@ interface Ethernet1/1
 }
 
 #[test]
-fn a_host_of_the_site_reaches_the_address_of_a_second_router_on_its_vlan() {
+fn a_host_of_the_site_resolves_the_address_of_a_second_router_on_its_vlan() {
+    // sw2 has no uplink peer, and its gateway MAC is the MAC of the routed
+    // port Ethernet1/1 of leafx.
+    let sw2 = r#"{"data": [
+  {"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
+   "uplink": {"port_idx": 1, "type": "wire"},
+   "port_table": [
+     {"port_idx": 1, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}
+   ]},"#;
     let config = "hostname leafx
 interface Ethernet1/1
   no switchport
   no shutdown
   ip address 192.0.2.40/26
 ";
-    let lldp = r#"{"TABLE_nbor_detail":{"ROW_nbor_detail":[
-        {"l_port_id":"Ethernet1/1","sys_name":"sw1","chassis_id":"0000.5e00.53a1","port_id":"port/4"}]}}"#;
     let router = Input::Nxos {
         name: "leafx".into(),
         config: config.as_bytes().to_vec(),
@@ -473,10 +479,6 @@ interface Ethernet1/1
         },
         sections: BTreeMap::from([
             (
-                "lldp".to_string(),
-                (lldp.as_bytes().to_vec(), "leafx/lldp".to_string()),
-            ),
-            (
                 "interfaces".to_string(),
                 (
                     br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/1","admin_state":"up","state":"up"}]}}"#.to_vec(),
@@ -492,7 +494,20 @@ interface Ethernet1/1
             ),
         ]),
     };
-    let e = estate_more(|_, b| b, Vec::new(), vec![router]);
+    let e = estate_more(
+        |n, b| {
+            if n == "devices" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replacen(r#"{"data": ["#, sw2, 1)
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+        vec![router],
+    );
     let notes = format!("{:#?}", e.notes);
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "192.0.2.50", "192.0.2.40", 443);
@@ -506,7 +521,7 @@ interface Ethernet1/1
         })
         .collect();
     assert!(
-        steps.iter().any(|f| f.starts_with("leafx/")),
+        steps.iter().any(|f| f == "sw1/port/2/in"),
         "{:?} {steps:#?} {notes}",
         a.verdict()
     );
