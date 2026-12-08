@@ -2426,6 +2426,42 @@ mod twin {
     }
 
     #[test]
+    fn a_links_row_of_an_interface_that_is_not_read_makes_only_that_interface_unknown() {
+        let mut col = collected();
+        col.unread_rows.push(unread("links", Some("eth0.10"), 2));
+        let (t, _) = build_with(CONFIG, &col);
+        // The ingress.
+        let a = run(&t, "eth0.10", tcp("192.0.2.20", "198.51.100.9", 443));
+        let (_, v) = first(&a);
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        let (detail, _, unknown) = step(&a, "r1/in/eth0.10/unhandled");
+        assert!(unknown, "{detail}");
+        assert!(
+            detail.contains(&format!("eth0.10: {LINKS_NOT_READ}")),
+            "{detail}"
+        );
+        // The egress of a route on another interface.
+        let (path, v) = first(&run(&t, "eth0.110", tcp("192.0.2.70", "192.0.2.50", 8123)));
+        assert_eq!(
+            path.last().map(String::as_str),
+            Some("r1/out/eth0.10"),
+            "{path:?}"
+        );
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        // Another interface of the router keeps its result.
+        let (base, _) = build();
+        for (iface, h) in [
+            ("eth0", tcp("192.0.2.200", "198.51.100.9", 443)),
+            ("eth0.110", tcp("192.0.2.70", "203.0.113.150", 443)),
+        ] {
+            let (_, want) = first(&run(&base, iface, h.clone()));
+            let (_, got) = first(&run(&t, iface, h));
+            assert!(!matches!(want, Verdict::Unknown(_)), "{iface}: {want:?}");
+            assert_eq!(got, want, "{iface}");
+        }
+    }
+
+    #[test]
     fn an_address_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
         for iface in [Some("eth1"), None] {
             let mut col = collected();

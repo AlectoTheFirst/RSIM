@@ -1881,6 +1881,54 @@ fn a_links_row_that_is_not_read_makes_each_packet_of_the_switch_unknown() {
 }
 
 #[test]
+fn a_links_row_of_an_interface_that_is_not_read_makes_only_that_interface_unknown() {
+    let path = |iface: &str| {
+        let mut col = collected();
+        col.unread_rows.push(UnreadRow {
+            table: "links",
+            interface: Some(iface.into()),
+            span: row_span("leaf1", "links", "b9", 3),
+        });
+        let t = estate_of(CONFIG, col)
+            .builder
+            .build()
+            .expect("the twin builds");
+        show(&run(
+            &t,
+            "Vlan30",
+            "192.0.2.130",
+            "192.0.2.10",
+            PROTO_TCP,
+            443,
+        ))
+    };
+    // The ingress.
+    let v = path("Vlan30");
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, &format!("acl-in/Vlan30 Vlan30: {LINKS_NOT_READ}"))),
+        "{v:#?}"
+    );
+    // The egress of the route.
+    let v = path("Vlan10");
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Unknown
+            && has(s, &format!("acl-out/Vlan10 Vlan10: {LINKS_NOT_READ}"))),
+        "{v:#?}"
+    );
+    // Another interface of the switch.
+    let v = path("Vlan50");
+    assert!(
+        v.iter().all(|(k, s)| *k == VerdictKind::Deliver
+            && has(
+                s,
+                "deliver to leaf1/vlan10/00:00:5e:00:53:a2 on port Ethernet1/6"
+            )),
+        "{v:#?}"
+    );
+}
+
+#[test]
 fn a_mac_table_row_that_is_not_read_makes_each_mac_lookup_of_the_switch_unknown() {
     let path = |col: Collected| {
         let t = estate_of(CONFIG, col)
@@ -1988,7 +2036,7 @@ fn hosts_of(e: Estate, addr: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_mac_of_a_collected_device_that_is_not_known_places_no_endpoint() {
+fn a_mac_of_a_collected_device_that_is_not_known_gates_the_endpoints_of_its_layer_2_component() {
     let placed = [
         "leaf1/vlan10/00:00:5e:00:53:a2",
         "leaf1/vlan60/00:00:5e:00:53:d1",
@@ -2010,7 +2058,8 @@ fn a_mac_of_a_collected_device_that_is_not_known_places_no_endpoint() {
         "{notes:#?}"
     );
     assert_eq!(hosts_of(e, "192.0.2.10"), Vec::<String>::new());
-    // A links row of an Ethernet interface of a VyOS router with no MAC.
+    // A links row of an Ethernet interface of a VyOS router with no MAC and
+    // no link: the router has no layer 2 component with the switch.
     let router = |mac: Option<&str>| Collected {
         links: vec![LinkRow {
             mac: mac.map(Into::into),
@@ -2035,17 +2084,15 @@ fn a_mac_of_a_collected_device_that_is_not_known_places_no_endpoint() {
             },
         ])
     };
-    assert!(!hosts_of(with_router(router(Some("00:00:5e:00:53:77"))), "192.0.2.10").is_empty());
+    let base = hosts_of(with_router(router(Some("00:00:5e:00:53:77"))), "192.0.2.10");
+    assert!(!base.is_empty());
     let e = with_router(router(None));
     assert!(
-        has(
-            &e.notes["leaf1"],
-            "MAC of a collected device not known (r1: no MAC of eth1)"
-        ),
+        !has(&e.notes["leaf1"], "MAC of a collected device not known"),
         "{:#?}",
         e.notes["leaf1"]
     );
-    assert_eq!(hosts_of(e, "192.0.2.10"), Vec::<String>::new());
+    assert_eq!(hosts_of(e, "192.0.2.10"), base);
 }
 
 #[test]

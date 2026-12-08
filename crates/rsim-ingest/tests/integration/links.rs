@@ -7,8 +7,8 @@ use rsim_core::{FunctionId, Mac, Prefix, PrefixTable, SourceSpan};
 use rsim_functions::HostMac;
 use rsim_ingest::links::{
     AddressPeer, Behind, Binding, Declared, FabricPortName, FhrpFacts, Neighbour, PortAddress,
-    PortVlans, Sighting, Summary, Transit, TunnelSummary, VlanInfo, cable_ids, join,
-    names_fabric_port,
+    PortVlans, Sighting, Summary, Transit, TunnelSummary, UnknownMac, VlanInfo, cable_ids, join,
+    join_with, names_fabric_port,
 };
 
 fn mac(s: &str) -> Mac {
@@ -933,6 +933,97 @@ fn the_endpoints_of_one_vlan_share_one_host_table() {
     let t = &*e[0].hosts;
     assert_eq!(host_mac(t, "192.0.2.41"), Some(mac("00:00:5e:00:53:41")));
     assert_eq!(host_mac(t, "192.0.2.42"), Some(mac("00:00:5e:00:53:42")));
+}
+
+/// An interface of the device `device` on the port `port` whose MAC is not
+/// known.
+fn unknown_mac(device: &str, port: Option<&str>) -> UnknownMac {
+    UnknownMac {
+        device: device.to_string(),
+        port: port.map(str::to_string),
+        tag: None,
+        reason: format!("{device}: links row not read"),
+    }
+}
+
+/// The ids of the endpoints of each device of a join.
+fn placed(j: &rsim_ingest::links::Joined) -> Vec<String> {
+    j.devices
+        .values()
+        .flat_map(|x| x.endpoints.iter().map(|e| e.id.clone()))
+        .collect()
+}
+
+#[test]
+fn a_mac_that_is_not_known_skips_only_the_hosts_of_its_layer_2_component() {
+    let ports = [
+        ("p1", "00:00:5e:00:53:01"),
+        ("p2", "00:00:5e:00:53:02"),
+        ("p3", "00:00:5e:00:53:03"),
+    ];
+    let mut sw = device("sw", &ports, &[], false);
+    host_on(&mut sw, "p1", 10, "192.0.2.41", "00:00:5e:00:53:41");
+    host_on(&mut sw, "p2", 20, "192.0.2.42", "00:00:5e:00:53:42");
+    sw.ports.insert(
+        "p3".to_string(),
+        Some(PortVlans {
+            native: Some(10),
+            ..PortVlans::default()
+        }),
+    );
+    let devices = BTreeMap::from([("sw".to_string(), sw)]);
+    let places = |unknown: &[UnknownMac]| {
+        let j = join_with(&devices, &BTreeSet::new(), &BTreeSet::new(), unknown);
+        (placed(&j), j.notes.get("sw").cloned().unwrap_or_default())
+    };
+    let (h10, h20) = ("sw/vlan10/00:00:5e:00:53:41", "sw/vlan20/00:00:5e:00:53:42");
+    assert_eq!(places(&[]).0, [h10, h20]);
+    // The interface on p3 is in VLAN 10.
+    let (ids, notes) = places(&[unknown_mac("sw", Some("p3"))]);
+    assert_eq!(ids, [h20]);
+    assert!(
+        notes.contains(
+            &"sw/vlan10/00:00:5e:00:53:41: MAC of a collected device not known (sw: links row not read), not an endpoint"
+                .to_string()
+        ),
+        "{notes:?}"
+    );
+    // An interface that is not known gates each VLAN of its device.
+    assert_eq!(places(&[unknown_mac("sw", None)]).0, Vec::<String>::new());
+    // A device that is not in the join gates no VLAN.
+    assert_eq!(places(&[unknown_mac("r9", None)]).0, [h10, h20]);
+}
+
+#[test]
+fn a_mac_that_is_not_known_skips_the_hosts_across_a_tunnel_segment() {
+    let a = (10, "192.0.2.41", "00:00:5e:00:53:41");
+    let b = (20, "192.0.2.42", "00:00:5e:00:53:42");
+    let c = (10, "192.0.2.43", "00:00:5e:00:53:43");
+    let devices = BTreeMap::from([
+        (
+            "leaf1".to_string(),
+            vtep("leaf1", "198.51.100.1", "198.51.100.2", 10010, a),
+        ),
+        (
+            "leaf2".to_string(),
+            vtep("leaf2", "198.51.100.2", "198.51.100.1", 10010, b),
+        ),
+        (
+            "leaf3".to_string(),
+            vtep("leaf3", "198.51.100.3", "198.51.100.1", 10020, c),
+        ),
+    ]);
+    let base = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(placed(&base).len(), 3, "{:?}", placed(&base));
+    // The interface on p1 of leaf1 is in VLAN 10, which segment 10010 joins
+    // to VLAN 20 of leaf2.
+    let j = join_with(
+        &devices,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &[unknown_mac("leaf1", Some("p1"))],
+    );
+    assert_eq!(placed(&j), ["leaf3/vlan10/00:00:5e:00:53:43"]);
 }
 
 /// A switch `name` with the tunnel end `addr` that knows `peer`, and the

@@ -1625,6 +1625,7 @@ mod tests {
             unread("link_speeds", None, 1),
             unread("mac_table", None, 1),
             unread("links", None, 3),
+            unread("links", Some("eth1"), 6),
             unread("addresses", Some("eth0"), 4),
         ];
         let kept: Vec<&str> = col.read_neighbours().map(|n| &*n.interface).collect();
@@ -1644,7 +1645,13 @@ mod tests {
                 "{vrf}"
             );
         }
-        assert_eq!(col.unread_notes().len(), 5);
+        assert_eq!(
+            col.interface_gates(),
+            [("eth1".to_string(), row_span("r1", "links", "b1", 6))]
+        );
+        assert!(gates_interface("eth1", "eth1.10"));
+        assert!(!gates_interface("eth1", "eth10"));
+        assert_eq!(col.unread_notes().len(), 6);
         col.unread_rows.push(unread("neighbours", None, 5));
         assert_eq!(col.read_neighbours().count(), 0);
     }
