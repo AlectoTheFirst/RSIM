@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use rsim_core::{
     Attr, Branch, Context, ContextAttr, Dependency, FlowState, FunctionId, FunctionKind,
-    HeaderField, InterfaceId, NetFunction, ObjectId, PacketSet, ReasonCode, RulePredicate,
-    SessionMatch, SourceSpan, Tri, ZoneId,
+    HEADER_FIELDS, HeaderField, InterfaceId, NetFunction, ObjectId, PacketSet, ReasonCode, Rewrite,
+    RulePredicate, SessionMatch, SourceSpan, Tri, ZoneId,
 };
 
 use crate::common::{Meta, push_nonempty};
@@ -141,6 +141,232 @@ impl NetFunction for AclMatch {
             ctx,
             state,
         )
+    }
+}
+
+/// The packets of a NAT rule at an ACL whose order to the NAT is not known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NatOrder {
+    pub name: String,
+    /// The packets that the rule translates. `None` holds each packet.
+    pub within: Option<RulePredicate>,
+    /// The rewrite of the rule. `None` makes each packet of `within`
+    /// unknown.
+    pub rewrite: Option<Rewrite>,
+    /// `true` makes only the packets that the ACL denies before the rewrite
+    /// unknown.
+    pub only_denied: bool,
+    pub spans: Vec<SourceSpan>,
+}
+
+/// A stateless ACL with ordered rules whose order to the NAT rules `nat` is
+/// not known. A packet of a NAT rule whose ACL action before the rewrite of
+/// the rule differs from its ACL action after the rewrite is unknown. Each
+/// other packet gets the action of the ACL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NatOrderAcl {
+    pub meta: Meta,
+    pub acl: ObjectId,
+    pub rules: Vec<Rule<RuleAction>>,
+    /// From the vendor profile.
+    pub default: RuleAction,
+    pub next: FunctionId,
+    pub nat: Vec<NatOrder>,
+}
+
+impl NatOrderAcl {
+    /// The members of `a` whose ACL action is `Deny`, or `Permit` with
+    /// `only_denied` false, before the rewrite `rw` and is another action or
+    /// unknown after it.
+    fn differ(&self, a: &PacketSet, rw: &Rewrite, only_denied: bool) -> PacketSet {
+        let actions = |parts: Vec<(PacketSet, Decision<RuleAction>)>| {
+            let (mut deny, mut permit, mut unknown) = (a.empty(), a.empty(), a.empty());
+            for (s, d) in parts {
+                match d {
+                    Decision::Action {
+                        action: RuleAction::Deny,
+                        ..
+                    } => deny = deny.union(&s),
+                    Decision::Action {
+                        action: RuleAction::Permit,
+                        ..
+                    } => permit = permit.union(&s),
+                    Decision::Unknown { .. } => unknown = unknown.union(&s),
+                }
+            }
+            (deny, permit, unknown)
+        };
+        let (pre_deny, pre_permit, _) =
+            actions(evaluate(&self.rules, &self.default, a, &|_| Tri::True));
+        let after = a.rewrite(rw);
+        let (deny, permit, unknown) =
+            actions(evaluate(&self.rules, &self.default, &after, &|_| Tri::True));
+        // The ACL action after the rewrite reads only the fields that the
+        // rewrite keeps. The projection to those fields maps it back to the
+        // members of `a`.
+        let written = rewritten_fields(rw);
+        let kept: Vec<HeaderField> = HEADER_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| !written.contains(f))
+            .collect();
+        let back = |s: &PacketSet| a.intersect(&s.project(&kept));
+        let (deny, permit, unknown) = (back(&deny), back(&permit), back(&unknown));
+        let same_deny = pre_deny
+            .intersect(&deny)
+            .difference(&permit)
+            .difference(&unknown);
+        let same_permit = pre_permit
+            .intersect(&permit)
+            .difference(&deny)
+            .difference(&unknown);
+        if only_denied {
+            pre_deny.difference(&same_deny)
+        } else {
+            pre_deny
+                .union(&pre_permit)
+                .difference(&same_deny.union(&same_permit))
+        }
+    }
+}
+
+/// The header fields that `rw` writes.
+fn rewritten_fields(rw: &Rewrite) -> Vec<HeaderField> {
+    let Rewrite {
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        dscp,
+        ecn,
+        src_mac,
+        dst_mac,
+        vlan,
+        l2_priority,
+        inner_l2_priority,
+        mpls_tc,
+    } = rw;
+    [
+        (src_ip.is_some(), HeaderField::SrcIp),
+        (dst_ip.is_some(), HeaderField::DstIp),
+        (src_port.is_some(), HeaderField::SrcPort),
+        (dst_port.is_some(), HeaderField::DstPort),
+        (dscp.is_some(), HeaderField::Dscp),
+        (ecn.is_some(), HeaderField::Ecn),
+        (src_mac.is_some(), HeaderField::SrcMac),
+        (dst_mac.is_some(), HeaderField::DstMac),
+        (vlan.is_some(), HeaderField::Vlan),
+        (l2_priority.is_some(), HeaderField::L2Priority),
+        (inner_l2_priority.is_some(), HeaderField::InnerL2Priority),
+        (mpls_tc.is_some(), HeaderField::MplsTrafficClass),
+    ]
+    .into_iter()
+    .filter_map(|(w, f)| w.then_some(f))
+    .collect()
+}
+
+impl NetFunction for NatOrderAcl {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        &self.meta.id
+    }
+    fn kind(&self) -> FunctionKind {
+        FunctionKind::AclMatch
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        Some(&self.meta.device)
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        &self.meta.provenance
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        each_rule_span(&self.meta.provenance, &self.rules, f);
+        for s in self.nat.iter().flat_map(|n| &n.spans) {
+            f(s);
+        }
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        qos_reads_of(&self.rules)
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        Vec::new()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        vec![
+            Dependency::Object(self.acl.clone()),
+            Dependency::VendorProfile(self.meta.profile.clone()),
+        ]
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        vec![self.next.clone()]
+    }
+    fn predicates(&self) -> Vec<&RulePredicate> {
+        let mut v = predicates_of(&self.rules);
+        v.extend(self.nat.iter().filter_map(|n| n.within.as_ref()));
+        v
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let what = format!("ACL {}", self.acl);
+        let mut out = Vec::new();
+        let mut rest = input.clone();
+        for n in &self.nat {
+            if rest.is_empty() {
+                break;
+            }
+            let a = match &n.within {
+                None => rest.clone(),
+                Some(p) => {
+                    let s = rest.split(p);
+                    s.matched.union(&s.uncertain)
+                }
+            };
+            if a.is_empty() {
+                continue;
+            }
+            let unknown = match &n.rewrite {
+                None => a,
+                Some(rw) => self.differ(&a, rw, n.only_denied),
+            };
+            if unknown.is_empty() {
+                continue;
+            }
+            rest = rest.difference(&unknown);
+            let rule = Rule::<RuleAction> {
+                name: n.name.clone(),
+                body: crate::rules::RuleBody::Unhandled,
+                spans: n.spans.clone(),
+            };
+            let (text, spans) = explain(
+                std::slice::from_ref(&rule),
+                &what,
+                &crate::rules::UnknownCause::Unhandled { rule: 0 },
+                &unknown,
+            );
+            let b = self
+                .meta
+                .unknown(unknown, ReasonCode::UnhandledStanza, text, ctx, state)
+                .with_spans(spans);
+            push_nonempty(&mut out, b);
+        }
+        let parts = evaluate(&self.rules, &self.default, &rest, &|_| Tri::True);
+        out.extend(branches_of(
+            &self.meta,
+            &self.rules,
+            &what,
+            parts,
+            &self.next,
+            ctx,
+            state,
+        ));
+        out
     }
 }
 

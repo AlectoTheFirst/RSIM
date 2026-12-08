@@ -35,7 +35,7 @@ pub use layer2::{
 };
 pub use multicast::{McastRoute, MulticastLookup, group_mac};
 pub use nat::{DestinationNat, NatAction, NatScope, SourceNat};
-pub use policy::{AclMatch, ConnState, FirewallPolicy, ZoneScope};
+pub use policy::{AclMatch, ConnState, FirewallPolicy, NatOrder, NatOrderAcl, ZoneScope};
 pub use profile::{Overhead, PortTranslation, RuleAction, UnzonedInterface, VendorProfile};
 pub use qos::QosNotEvaluated;
 pub use routing::{

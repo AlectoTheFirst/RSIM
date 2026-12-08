@@ -13,9 +13,10 @@ use rsim_core::{
 use rsim_engine::EdgeInterface;
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Link, LocalInput,
-    Meta, NatAction, NatScope, Neighbour, NextHopResolution, PortTranslation, QosNotEvaluated,
-    Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule, RuleAction, SessionCommit,
-    SessionLookup, SourceNat, StateActions, Tag, VendorProfile, VrfSelection,
+    Meta, NatAction, NatOrder, NatOrderAcl, NatScope, Neighbour, NextHopResolution,
+    PortTranslation, QosNotEvaluated, Route, RouteKind, RouteLookup, RouteNextHop, Rule as FRule,
+    RuleAction, SessionCommit, SessionLookup, SourceNat, StateActions, Tag, VendorProfile,
+    VrfSelection,
 };
 
 use super::config::{
@@ -641,31 +642,6 @@ pub fn lower_state(
         }
         if filtered {
             let mut f = l.interface_acl(i, i.acl_in.as_ref(), "in", "vrf");
-            if i.nat.is_some() && i.acl_in.is_some() {
-                let at = f
-                    .rules
-                    .iter()
-                    .position(|r| {
-                        matches!(
-                            r.body,
-                            rsim_functions::RuleBody::Handled {
-                                action: RuleAction::Deny,
-                                ..
-                            }
-                        )
-                    })
-                    .unwrap_or(f.rules.len());
-                let id = InterfaceId::new(&i.name);
-                let span = l.span(i.lines);
-                let gates = nat_gates
-                    .iter()
-                    .filter(|(on, _, _)| on.as_ref().is_none_or(|s| s.contains(&id)))
-                    .map(|(_, name, within)| match within {
-                        Some(p) => FRule::unhandled_within(name.clone(), p.clone(), span.clone()),
-                        None => FRule::unhandled(name.clone(), span.clone()),
-                    });
-                f.rules.splice(at..at, gates);
-            }
             if let Some(to_end) = gate {
                 let span = l.span(i.lines);
                 f.rules.insert(
@@ -680,7 +656,31 @@ pub fn lower_state(
                     ),
                 );
             }
-            l.add(f);
+            let id = InterfaceId::new(&i.name);
+            let nat: Vec<NatOrder> = nat_gates
+                .iter()
+                .filter(|_| i.nat.is_some() && i.acl_in.is_some())
+                .filter(|(on, _)| on.as_ref().is_none_or(|s| s.contains(&id)))
+                .map(|(_, n)| {
+                    let mut n = n.clone();
+                    if n.spans.is_empty() {
+                        n.spans.push(l.span(i.lines));
+                    }
+                    n
+                })
+                .collect();
+            if nat.is_empty() {
+                l.add(f);
+            } else {
+                l.add(NatOrderAcl {
+                    meta: f.meta,
+                    acl: f.acl,
+                    rules: f.rules,
+                    default: f.default,
+                    next: f.next,
+                    nat,
+                });
+            }
         }
     }
     let vrf_spans = cfg.vrfs.values().map(|v| l.span(*v)).collect();
@@ -1264,41 +1264,30 @@ fn nat_acl_order(
     }
 }
 
-/// A rule of an input ACL of a NAT interface before its first deny: the
-/// interfaces where it applies (`None` for each NAT interface), its name, and
-/// the packets that a NAT rule can translate or reverse (`None` for each
-/// packet). The packets of a NAT rule are its match set on its ingress
-/// interfaces, and the replies to its translated address on its egress
-/// interfaces. Empty when the order of the NAT and an ACL is known.
-#[allow(clippy::type_complexity)]
+/// The NAT rules at an input ACL of a NAT interface, each with the
+/// interfaces where it applies (`None` for each NAT interface). A NAT rule
+/// applies with its match set and its rewrite on its ingress interfaces,
+/// where the ACL action of a packet that the ACL permits before the rewrite
+/// stays, and with its replies on its egress interfaces. A reply gets an
+/// unknown address and, for a translated port, an unknown port. Empty when
+/// the order of the NAT and an ACL is known.
 fn nat_acl_gates(
     dnat: &[FRule<NatAction>],
     dnat_scopes: &[Option<BTreeSet<InterfaceId>>],
     snat: &[(NatScope, FRule<NatAction>)],
-) -> Vec<(Option<BTreeSet<InterfaceId>>, String, Option<RulePredicate>)> {
+) -> Vec<(Option<BTreeSet<InterfaceId>>, NatOrder)> {
     use rsim_functions::RuleBody;
     if super::profile::NAT_ACL_ORDER_KNOWN {
         return Vec::new();
     }
-    let reply = |is_dnat: bool, addr: IpAddr, port: PortTranslation| {
-        let port = match port {
-            PortTranslation::To(p) => PortCond::one(p),
-            PortTranslation::Preserve | PortTranslation::Allocate => PortCond::Any,
-        };
-        let host = AddrCond::In(vec![Prefix::host(addr)]);
-        RulePredicate::exact(if is_dnat {
-            MatchFields {
-                src_ip: host,
-                src_port: port,
-                ..MatchFields::any()
-            }
-        } else {
-            MatchFields {
-                dst_ip: host,
-                dst_port: port,
-                ..MatchFields::any()
-            }
-        })
+    let port_of = |port: PortTranslation| match port {
+        PortTranslation::To(p) => Some(FieldValue::Known(p)),
+        PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::Preserve => None,
+    };
+    let reply_port = |port: PortTranslation| match port {
+        PortTranslation::To(_) | PortTranslation::Allocate => Some(FieldValue::Unknown),
+        PortTranslation::Preserve => None,
     };
     let sides = dnat
         .iter()
@@ -1311,25 +1300,77 @@ fn nat_acl_gates(
     let mut out = Vec::new();
     for (is_dnat, r, ingress, egress) in sides {
         let name = format!("{}: order of the NAT and an ACL not known", r.name);
+        let order = |within, rewrite, only_denied| NatOrder {
+            name: name.clone(),
+            within,
+            rewrite,
+            only_denied,
+            spans: r.spans.clone(),
+        };
         match &r.body {
             RuleBody::Handled {
                 predicate,
                 action: NatAction::Translate { addr, port },
             } => {
-                out.push((ingress, name.clone(), Some(predicate.clone())));
-                out.push((egress, name, Some(reply(is_dnat, *addr, *port))));
+                let host = AddrCond::In(vec![Prefix::host(*addr)]);
+                let reply_match = match port {
+                    PortTranslation::To(p) => PortCond::one(*p),
+                    PortTranslation::Preserve | PortTranslation::Allocate => PortCond::Any,
+                };
+                let (forward, reply, back) = if is_dnat {
+                    (
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Known(*addr)),
+                            dst_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            src_ip: host,
+                            src_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            src_ip: Some(FieldValue::Unknown),
+                            src_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                } else {
+                    (
+                        Rewrite {
+                            src_ip: Some(FieldValue::Known(*addr)),
+                            src_port: port_of(*port),
+                            ..Rewrite::default()
+                        },
+                        MatchFields {
+                            dst_ip: host,
+                            dst_port: reply_match,
+                            ..MatchFields::any()
+                        },
+                        Rewrite {
+                            dst_ip: Some(FieldValue::Unknown),
+                            dst_port: reply_port(*port),
+                            ..Rewrite::default()
+                        },
+                    )
+                };
+                out.push((ingress, order(Some(predicate.clone()), Some(forward), true)));
+                out.push((
+                    egress,
+                    order(Some(RulePredicate::exact(reply)), Some(back), false),
+                ));
             }
             RuleBody::Handled {
                 action: NatAction::NoTranslate,
                 ..
             } => {}
             RuleBody::UnhandledWithin { within } => {
-                out.push((ingress, name.clone(), Some(within.clone())));
-                out.push((egress, name, None));
+                out.push((ingress, order(Some(within.clone()), None, false)));
+                out.push((egress, order(None, None, false)));
             }
             RuleBody::Unhandled => {
-                out.push((ingress, name.clone(), None));
-                out.push((egress, name, None));
+                out.push((ingress, order(None, None, false)));
+                out.push((egress, order(None, None, false)));
             }
         }
     }
