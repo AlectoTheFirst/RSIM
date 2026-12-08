@@ -445,6 +445,88 @@ interface Ethernet1/1
     e.builder.build().expect("the twin builds");
 }
 
+#[test]
+fn a_host_of_the_site_resolves_the_address_of_a_second_router_on_its_vlan() {
+    // sw2 follows sw1 in the device list, has no uplink peer, and has the
+    // MAC of the routed port Ethernet1/1 of leafx as its gateway MAC.
+    let sw2 = r#"{"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
+   "uplink": {"port_idx": 1, "type": "wire"},
+   "port_table": [
+     {"port_idx": 1, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}
+   ]},
+  {"mac": "00:00:5e:00:53:b1""#;
+    let config = "hostname leafx
+interface Ethernet1/1
+  no switchport
+  no shutdown
+  ip address 192.0.2.40/26
+";
+    let router = Input::Nxos {
+        name: "leafx".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leafx/config".into(),
+        collected: Collected {
+            links: vec![LinkRow {
+                interface: "Ethernet1/1".into(),
+                mac: Some("00:00:5e:00:53:e9".into()),
+                admin_up: None,
+                oper_state: None,
+                parent: None,
+                vlan: None,
+                span: row_span("leafx", "links", "b1", 0),
+            }],
+            ..Collected::default()
+        },
+        sections: BTreeMap::from([
+            (
+                "interfaces".to_string(),
+                (
+                    br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/1","admin_state":"up","state":"up"}]}}"#.to_vec(),
+                    "leafx/interfaces".to_string(),
+                ),
+            ),
+            (
+                "version".to_string(),
+                (
+                    br#"{"host_name":"leafx"}"#.to_vec(),
+                    "leafx/version".to_string(),
+                ),
+            ),
+        ]),
+    };
+    let e = estate_more(
+        |n, b| {
+            if n == "devices" {
+                String::from_utf8(b)
+                    .unwrap()
+                    .replacen(r#"{"mac": "00:00:5e:00:53:b1""#, sw2, 1)
+                    .into_bytes()
+            } else {
+                b
+            }
+        },
+        Vec::new(),
+        vec![router],
+    );
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.50", "192.0.2.40", 443);
+    let steps: Vec<String> = a
+        .branches()
+        .flat_map(|b| {
+            b.steps
+                .iter()
+                .map(|s| s.function.as_str().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        steps.iter().any(|f| f == "sw1/port/2/in"),
+        "{:?} {steps:#?} {notes}",
+        a.verdict()
+    );
+}
+
 /// The estate with the text `from` replaced by `to` in the UniFi section
 /// `name`.
 fn estate_replacing(name: &str, from: &str, to: &str) -> Estate {

@@ -227,6 +227,7 @@ fn active_interfaces(
     added: bool,
 ) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
+    let bundle_unknown = super::layer2::bundle_unknown(cfg, st);
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
         let admin = i
@@ -266,6 +267,9 @@ fn active_interfaces(
         if i.acl_out.is_some() && i.nat.is_some() {
             i.unhandled
                 .push("ip access-group out on an interface with a NAT role".into());
+        }
+        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+            i.unhandled.push(why.clone());
         }
         if let Some(v) = super::layer2::svi_vlan(&i.name) {
             let has = |ranges: &[(u16, u16)]| ranges.iter().any(|(a, b)| (*a..=*b).contains(&v));
@@ -455,14 +459,29 @@ pub fn lower_state(
         list.extend(i.addresses.iter().filter_map(|a| iface_addr(&a.prefix)));
         list.extend(i.ipv6.iter().filter_map(|(a, _)| iface_addr(a)));
     }
+    // The ARP rows of the routed ports: `None` for the untagged interface,
+    // and the VLAN of each sub-interface with a dot1q VLAN.
     for n in &col.neighbours {
         let iface = names.resolve(&n.interface);
+        let port = iface.split_once('.').map_or(iface.as_str(), |x| x.0);
+        let vlan = if port == iface {
+            None
+        } else {
+            match active
+                .iter()
+                .find(|i| i.name == iface)
+                .and_then(|i| i.dot1q)
+            {
+                Some(v) => Some(v),
+                None => continue,
+            }
+        };
         if let (true, Some(ip), Some(m)) = (
-            sum.routed.contains(&iface),
+            sum.routed.contains(port),
             n.ip.value(),
             n.mac.as_ref().and_then(|m| super::state::mac(&m.text())),
         ) {
-            sum.arp.push((None, ip, m, n.span.clone()));
+            sum.arp.push((vlan, ip, m, n.span.clone()));
         }
     }
     for r in &col.links {

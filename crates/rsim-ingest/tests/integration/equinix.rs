@@ -560,6 +560,37 @@ fn a_qinq_end_with_no_inner_tag_keeps_the_inner_tag_of_the_frame() {
 }
 
 #[test]
+fn a_qinq_end_with_an_inner_tag_outside_the_vlan_range_is_unknown() {
+    let qinq = |s: i64, c: i64| json!({"type": "QINQ", "vlanSTag": s, "vlanCTag": c});
+    let sections = sections(&[
+        (
+            "ports",
+            json!([
+                port("q1", "ACTIVE", "QINQ", Some("0x88A8")),
+                port("q2", "ACTIVE", "QINQ", Some("0x88A8")),
+            ]),
+        ),
+        (
+            "connections",
+            json!([
+                active("c-zero", colo("q1", qinq(370, 0)), colo("q2", qinq(371, 7))),
+                active(
+                    "c-high",
+                    colo("q1", qinq(372, 4095)),
+                    colo("q2", qinq(373, 7))
+                ),
+            ]),
+        ),
+    ]);
+    let account = equinix::read(ACCT, &Parsed::new(&sections));
+    let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    for (c, tag) in [("c-zero", 0), ("c-high", 4095)] {
+        let r = unknown(&l, c);
+        assert!(r.contains(&format!("the inner tag {tag}")), "{c}: {r}");
+    }
+}
+
+#[test]
 fn a_tpid_as_a_decimal_string_or_a_number_reads() {
     for tpid in [json!("34984"), json!(34984), json!("0x88a8")] {
         let mut p3 = port("p3", "ACTIVE", "QINQ", None);

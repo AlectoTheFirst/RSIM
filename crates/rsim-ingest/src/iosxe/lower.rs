@@ -677,6 +677,26 @@ fn vrf_span(l: &L, cfg: &Config, rib: Option<&crate::iosxr::state::Rib>, vrf: &s
 fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
     let states = st.l3.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active = Vec::new();
+    let bundle_unknown = match &st.l3.bundles {
+        Some(m) => {
+            let channel: BTreeMap<String, String> = cfg
+                .interfaces
+                .iter()
+                .filter_map(|i| {
+                    let n = i.channel_group.as_ref()?.0;
+                    let want = format!("port-channel{n}");
+                    let name = cfg
+                        .interfaces
+                        .iter()
+                        .find(|x| x.name.eq_ignore_ascii_case(&want))
+                        .map_or_else(|| format!("Port-channel{n}"), |x| x.name.clone());
+                    Some((i.name.clone(), name))
+                })
+                .collect();
+            crate::bundles::unknown(&channel, m)
+        }
+        None => BTreeMap::new(),
+    };
     for i in &cfg.interfaces {
         if i.switchport == Some(true) {
             continue;
@@ -708,8 +728,12 @@ fn ports(l: &mut L, cfg: &Config, st: &State) -> Vec<Port> {
         if i.addresses.is_empty() {
             continue;
         }
+        let mut lowered = port(i, admin, cfg, st);
+        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
+            lowered.unhandled.push(why.clone());
+        }
         active.push(Port {
-            i: port(i, admin, cfg, st),
+            i: lowered,
             state: s.map(|s| s.span.clone()),
             dot1q: i
                 .dot1q

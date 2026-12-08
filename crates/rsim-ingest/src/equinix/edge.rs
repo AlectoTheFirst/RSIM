@@ -103,8 +103,9 @@ pub fn twin_device(account: &str, d: &EdgeDevice) -> String {
 /// The device of the store that each bound Network Edge device names, by
 /// the uuid of the Network Edge device, and the notes. A binding matches
 /// the uuid first, then the name or the host name, with case ignored. A
-/// Network Edge device with bindings to 2 devices, and 2 Network Edge
-/// devices bound to one device, are not bound.
+/// Network Edge device with bindings to 2 devices, a Network Edge device of
+/// a binding that names more than one, and 2 Network Edge devices bound to
+/// one device, are not bound.
 pub fn bound(account: &Account) -> (BTreeMap<String, String>, Vec<String>) {
     let (out, _, notes) = bindings(account);
     (out, notes)
@@ -163,12 +164,19 @@ pub fn bindings(
                     out.insert(d.uuid.clone(), b.device.clone());
                 }
             },
-            many => notes.push(format!(
-                "the binding of {key} names {} Network Edge devices",
-                many.len()
-            )),
+            many => {
+                let r = format!(
+                    "the binding of {key} names {} Network Edge devices",
+                    many.len()
+                );
+                notes.push(r.clone());
+                for d in many {
+                    refused.entry(d.uuid.clone()).or_insert_with(|| r.clone());
+                }
+            }
         }
     }
+    out.retain(|uuid, _| !refused.contains_key(uuid));
     let mut by_device: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (uuid, device) in &out {
         by_device.entry(device).or_default().push(uuid);

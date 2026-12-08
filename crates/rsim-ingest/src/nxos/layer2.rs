@@ -17,7 +17,7 @@ use rsim_functions::{
     MacLookup, PortEgress, PortIngress, PortPeer, Rule as FRule, RuleAction, TagOp, TagStack,
 };
 
-use super::config::{FhrpKind, Interface, Lines, PortMode, VpcPort};
+use super::config::{Config, FhrpKind, Interface, Lines, PortMode, VpcPort};
 use super::lower::{L, iface_addr};
 use super::names::Names;
 use super::profile::{ACCESS_VLAN, DEFAULT_MODE_IS_ACCESS, NATIVE_VLAN, STATE_WORDS, VPC_GUIDE};
@@ -64,6 +64,33 @@ fn is_switch_port(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     !l.contains('.')
         && (l.starts_with("port-channel") || l.contains("ethernet") || l.contains("gige"))
+}
+
+/// The port channel of each member port of the config, with the name of the
+/// port channel in the config.
+pub(crate) fn config_channel(cfg: &Config) -> BTreeMap<String, String> {
+    let mut channel = BTreeMap::new();
+    for i in &cfg.interfaces {
+        if let Some(n) = i.channel_group {
+            let want = format!("port-channel{n}");
+            let name = cfg
+                .interfaces
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(&want))
+                .map_or(want, |x| x.name.clone());
+            channel.insert(i.name.clone(), name);
+        }
+    }
+    channel
+}
+
+/// The port channels of the config whose member state the section
+/// `bundle_members` does not give, with the reason ([`crate::bundles::unknown`]).
+pub(crate) fn bundle_unknown(cfg: &Config, st: &State) -> BTreeMap<String, String> {
+    match &st.bundles {
+        Some(m) => crate::bundles::unknown(&config_channel(cfg), m),
+        None => BTreeMap::new(),
+    }
 }
 
 /// The plan of a switch port.
@@ -306,20 +333,8 @@ impl L<'_> {
             .collect();
         let l3: BTreeSet<&str> = active.iter().map(|i| i.name.as_str()).collect();
 
-        // The port channel of each member port, with the name of the
-        // config.
-        let mut channel: BTreeMap<String, String> = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if let Some(n) = i.channel_group {
-                let want = format!("port-channel{n}");
-                let name = cfg
-                    .interfaces
-                    .iter()
-                    .find(|x| x.name.eq_ignore_ascii_case(&want))
-                    .map_or(want, |x| x.name.clone());
-                channel.insert(i.name.clone(), name);
-            }
-        }
+        let mut channel = config_channel(cfg);
+        let bundle_unknown = bundle_unknown(cfg, st);
         if let Some(m) = &st.bundles {
             for n in crate::bundles::keep_bundled(&mut channel, m) {
                 self.note(n);
@@ -412,6 +427,9 @@ impl L<'_> {
                 None if !relevant => continue,
                 Some(false) => continue,
                 None => Plan::Unknown("port mode not known".into(), i.lines),
+                Some(true) if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) => {
+                    Plan::Unknown(why.clone(), i.lines)
+                }
                 Some(true) if i.vpc.is_some() && !vpc_ok => {
                     Plan::Unknown("vPC domain not known".into(), i.lines)
                 }
