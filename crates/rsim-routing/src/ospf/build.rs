@@ -509,6 +509,9 @@ struct Builder<'a> {
     as_wide_gaps: BTreeMap<usize, Vec<Gap>>,
     /// The adjacencies of the added links that the configs do not settle.
     unsettled: Vec<Unsettled>,
+    /// The area and the processes of the ends of each adjacency of
+    /// `unsettled`.
+    unsettled_ends: Vec<(AreaId, Vec<usize>)>,
 }
 
 /// The subnet of the address of an interface of the family of `version`.
@@ -679,6 +682,7 @@ impl<'a> Builder<'a> {
             as_gaps: BTreeMap::new(),
             as_wide_gaps: BTreeMap::new(),
             unsettled: Vec::new(),
+            unsettled_ends: Vec::new(),
         };
         for (device, input) in routers {
             for cfg in &input.config.processes {
@@ -1350,6 +1354,8 @@ impl<'a> Builder<'a> {
     /// both ends.
     fn adjacency_gaps(&mut self) {
         for u in std::mem::take(&mut self.unsettled) {
+            self.unsettled_ends
+                .push((u.area, u.ends.iter().map(|&(pi, ..)| pi).collect()));
             let reach = GapReach::Adjacency(u.ends.iter().map(|&(_, rid, c)| (rid, c)).collect());
             let insts: BTreeSet<usize> = u
                 .ends
@@ -2919,6 +2925,37 @@ impl<'a> Builder<'a> {
         {
             db.gaps.extend(gaps.iter().cloned());
         }
+        let mut far_insts = BTreeSet::new();
+        let mut far_as = BTreeSet::new();
+        for (area, ends) in &self.unsettled_ends {
+            let Some(own) = areas.contains(area).then(|| self.inst(pi, *area)).flatten() else {
+                continue;
+            };
+            if !ends.iter().any(|q| self.inst(*q, *area) == Some(own)) {
+                continue;
+            }
+            for q in ends {
+                if let Some(i) = self.inst(*q, *area).filter(|i| *i != own) {
+                    far_insts.insert(i);
+                }
+                if externals && normal && self.as_of(*q) != self.as_of(pi) {
+                    far_as.insert(self.as_of(*q));
+                }
+            }
+        }
+        for i in far_insts {
+            db.beyond.extend(self.area_store.get(&i).cloned());
+            db.beyond_gaps
+                .extend(self.area_gaps.get(&i).into_iter().flatten().cloned());
+        }
+        for a in far_as {
+            db.beyond.extend(self.as_store.get(&a).cloned());
+            for gaps in [self.as_gaps.get(&a), self.as_wide_gaps.get(&a)] {
+                db.beyond_gaps.extend(gaps.into_iter().flatten().cloned());
+            }
+        }
+        db.beyond_gaps.sort();
+        db.beyond_gaps.dedup();
         let (own, others): (Vec<Gap>, Vec<Gap>) =
             db.gaps.drain(..).partition(|g| Some(g.lsid) == p.rid);
         db.gaps = others;

@@ -1924,8 +1924,8 @@ fn an_added_link_between_ospf_sub_interfaces_of_2_network_types_is_a_gap_of_its_
         Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
     ];
     let t = twin(build_layers(&layers).expect("the scenario builds"));
-    // A path of r1 over the new link costs at least 15, and the path of the
-    // base to the LAN of r2 costs 20.
+    // A path of r1 over the new link costs 15, more than the path of cost 10
+    // of the base to r2, so the route of r1 to the LAN of r2 stays.
     let a = run(&t, "203.0.113.74");
     let lines = text(&a);
     assert!(
@@ -1933,8 +1933,17 @@ fn an_added_link_between_ospf_sub_interfaces_of_2_network_types_is_a_gap_of_its_
             .all(|b| b.verdict.kind() == VerdictKind::Unknown),
         "{lines:#?}"
     );
+    assert_eq!(
+        path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string()],
+            VerdictKind::Unknown
+        ),
+        "{lines:#?}"
+    );
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{lines:#?}");
     assert!(
-        lines.iter().any(|s| s.contains(
+        lines.iter().all(|s| !s.contains(
             "the network types differ on the added link of r1 Ethernet1/4.100 and r2 Ethernet1/4.100, and the adjacency is not known"
         )),
         "{lines:#?}"
@@ -2011,8 +2020,8 @@ fn an_added_link_whose_smaller_mtu_end_has_mtu_ignore_carries_the_ospf_routes() 
 #[test]
 fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
     let t = sub_link(MTU_1500, "", 15);
-    // A path of r1 over the new link costs at least 15, and the path of the
-    // base to the LAN of r2 costs 20.
+    // A path of r1 over the new link costs 15, more than the path of cost 10
+    // of the base to r2, so the route of r1 to the LAN of r2 stays.
     let a = run(&t, "203.0.113.74");
     let lines = text(&a);
     assert!(
@@ -2020,8 +2029,17 @@ fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
             .all(|b| b.verdict.kind() == VerdictKind::Unknown),
         "{lines:#?}"
     );
+    assert_eq!(
+        path(&a),
+        (
+            vec!["r1".to_string(), "r2".to_string()],
+            VerdictKind::Unknown
+        ),
+        "{lines:#?}"
+    );
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{lines:#?}");
     assert!(
-        lines.iter().any(|s| s.contains(
+        lines.iter().all(|s| !s.contains(
             "the MTU of r2 Ethernet1/4.100 is not known on the added link of r1 Ethernet1/4.100 and r2 Ethernet1/4.100, and the adjacency is not known"
         )),
         "{lines:#?}"

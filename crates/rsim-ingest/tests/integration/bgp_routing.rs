@@ -1607,25 +1607,27 @@ fn a_filter_with_an_unknown_result_on_an_adjacency_makes_the_lsas_of_its_2_route
     assert!(!matches!(ospf("x3", "192.0.2.2/32"), Some(Ok(_))));
     assert!(!matches!(ospf("x2", "192.0.2.1/32"), Some(Ok(_))));
     // The session of x1 and x2 runs over TenGigE0/0/0/1 of x1, so its
-    // filters are not decided. The routes of x1 to x2 and to x3 cost 10 or
-    // more, the bound of the gap at x1, and x2 has no route to x1. The route
-    // of x3 to x1 costs 11, below the bound 20 at x3, and is the route of
-    // the base. The first gap of the sorted database names the end of x2.
-    let why = "ospfv2 database gap: adjacency on TenGigE0/0/0/0: session filters not decided: the result of the filters is not known at layer 1: merge-snippet x1/config line 1";
+    // filters are not decided. With the adjacency, x1 reaches x2 at 10 and
+    // 192.0.2.2/32 at 11, x2 reaches x1 at 10 and x3 at 20, and x3 reaches x2
+    // at 20. The route of x1 to 192.0.2.3/32 at 11 and of x3 to 192.0.2.1/32
+    // at 11 stay. The collected route of x1 to 192.0.2.2/32 and of x2 to
+    // 192.0.2.1/32 has no computed route and is in the gap. The first gap of
+    // the sorted database names the end of x2.
+    let gap = "database gap: adjacency on TenGigE0/0/0/0: session filters not decided: the result of the filters is not known at layer 1: merge-snippet x1/config line 1";
     let filters = "session filters not decided: the result of the filters is not known";
+    let to_x2 = format!("route 192.0.2.2/32 unknown: {gap}");
+    let to_x1 = format!("route 192.0.2.1/32 unknown: {gap}");
     assert_eq!(
         gaps(&s),
         [
             format!("x1: bgp gap: neighbor 192.0.2.2: {filters} on x1"),
-            format!("x1: bgp gap: neighbor 192.0.2.2: session transport not known: {why} on x1"),
-            format!("x1: bgp gap: neighbor 192.0.2.3: session transport not known: {why} on x1"),
+            format!("x1: bgp gap: neighbor 192.0.2.2: session transport not known: {to_x2} on x1"),
             format!("x2: bgp gap: neighbor 192.0.2.1: {filters} on x2"),
-            format!("x2: bgp gap: neighbor 192.0.2.1: session transport not known: {why} on x2"),
+            format!("x2: bgp gap: neighbor 192.0.2.1: session transport not known: {to_x1} on x2"),
         ]
     );
     // The fixture has no collected session rows. A session that no layer
-    // marks keeps the row of the base. The transport of x3 to x1 is up, so
-    // x3 has no gap and its row is the row of the base.
+    // marks keeps the row of the base.
     use rsim_ingest::control::SessionState;
     let base = assemble(inputs());
     let row = |e: &Estate, d: &str, peer: &str| {
@@ -1643,24 +1645,43 @@ fn a_filter_with_an_unknown_result_on_an_adjacency_makes_the_lsas_of_its_2_route
     ));
     for (d, peer) in [
         ("x3", "192.0.2.1"),
+        ("x1", "192.0.2.3"),
         ("x1", "198.51.100.1"),
         ("n1", "198.51.100.2"),
     ] {
         assert_eq!(row(&s, d, peer), not_collected, "{d} {peer}");
         assert_eq!(row(&s, d, peer), row(&base, d, peer), "{d} {peer}");
     }
-    let transport = Some((
-        SessionState::Unknown,
-        format!("session transport not known: {why}"),
-        true,
-    ));
-    for (d, peer) in [
-        ("x1", "192.0.2.2"),
-        ("x1", "192.0.2.3"),
-        ("x2", "192.0.2.1"),
+    let transport = |why: &str| {
+        Some((
+            SessionState::Unknown,
+            format!("session transport not known: {why}"),
+            true,
+        ))
+    };
+    assert_eq!(row(&s, "x1", "192.0.2.2"), transport(&to_x2));
+    assert_eq!(row(&s, "x2", "192.0.2.1"), transport(&to_x1));
+    // The OSPF routes that the adjacency can change.
+    let unknown = |d: &str, prefix: &str| {
+        let p: rsim_core::Prefix = prefix.parse().unwrap();
+        b.igp[&(d.to_string(), "default".to_string())]
+            .gap_prefixes
+            .contains_key(&p)
+    };
+    for (d, prefix, open) in [
+        ("x1", "192.0.2.2/32", true),
+        ("x1", "192.0.2.3/32", false),
+        ("x3", "192.0.2.2/32", true),
+        ("x3", "192.0.2.1/32", false),
+        ("x3", "198.51.100.4/30", false),
+        ("x2", "192.0.2.1/32", true),
+        ("x2", "192.0.2.3/32", true),
+        ("x2", "198.51.100.8/30", true),
     ] {
-        assert_eq!(row(&s, d, peer), transport, "{d} {peer}");
+        assert_eq!(unknown(d, prefix), open, "{d} {prefix}");
     }
+    assert_eq!(ospf("x1", "192.0.2.3/32"), Some(Ok(11)));
+    assert_eq!(ospf("x3", "198.51.100.4/30"), Some(Ok(20)));
 }
 
 #[test]

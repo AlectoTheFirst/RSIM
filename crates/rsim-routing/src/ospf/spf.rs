@@ -323,6 +323,10 @@ struct Cx<'a> {
     by_address: BTreeMap<IpAddr, &'a str>,
     by_id: BTreeMap<u32, &'a str>,
     own_addresses: BTreeSet<IpAddr>,
+    /// The links that the calculation adds in each area: the router, the far
+    /// router and the cost. Empty except in the calculation of
+    /// [`adjacency_reach`].
+    extra: BTreeMap<AreaId, Vec<(RouterId, RouterId, u32)>>,
 }
 
 impl Cx<'_> {
@@ -925,25 +929,143 @@ fn direct_hops(
     }
 }
 
-/// The gaps of the database `gaps` for one calculation, in the order of
-/// `gaps`. A gap of an adjacency gets the reach `FromCost` with the least
-/// cost of an end in the tree of its area plus the cost of the link of the
-/// end as the bound. It is `None` when the tree of its area has no end.
-fn adjacency_bounds(gaps: &[Gap], trees: &BTreeMap<AreaId, Tree>) -> Vec<Option<Gap>> {
-    gaps.iter()
+/// The next hop of a path that leaves the calculating router on a link of
+/// `Cx::extra`.
+static ADDED_HOP: std::sync::LazyLock<NextHop> = std::sync::LazyLock::new(|| NextHop {
+    gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    interface: Some("link of an adjacency that is not known".to_string()),
+});
+
+/// An adjacency that is not known: its area, and the router ID and the cost
+/// of the interface of each end.
+type Adjacency = (AreaId, Vec<(RouterId, u32)>);
+
+/// The prefixes whose route differs between `a` and `b`: a prefix with a
+/// route in only one table, or with another path type, cost, next hop,
+/// area, origin or forwarding address.
+fn changed(a: &BTreeMap<Prefix, NetEntry>, b: &BTreeMap<Prefix, NetEntry>) -> BTreeSet<Prefix> {
+    let key = |e: &NetEntry| {
+        (
+            e.path_type,
+            e.cost,
+            e.forward_cost,
+            e.hops.clone(),
+            e.area,
+            e.advertising_router,
+            e.lsa_type,
+            e.tag,
+            e.forwarding,
+            e.direct,
+        )
+    };
+    a.keys()
+        .chain(b.keys())
+        .filter(|p| a.get(*p).map(key) != b.get(*p).map(key))
+        .copied()
+        .collect()
+}
+
+/// The gaps of the database `db` for the calculation of `root`, in the order
+/// of `Database::gaps`. A gap of an adjacency in an attached area gets the
+/// reach `Prefixes` with each prefix whose route differs between `base`, the
+/// table of the calculation, and the table of the calculation over `db` and
+/// the stores of `Database::beyond` with a link from each end of the
+/// adjacency to each other end at the cost of the first end. Of 2 or more
+/// adjacencies, each gap also gets each prefix that differs only with the
+/// links of all adjacencies. With a gap of `Database::beyond_gaps` that is
+/// not one of these adjacencies, a gap of an adjacency gets the reach
+/// `FromCost` with the least cost of an end in `routers` plus the cost of
+/// its link, and it is `None` with no end in `routers`. A gap of an
+/// adjacency in an area that is not attached is `None`.
+fn adjacency_reach(
+    db: &Database,
+    root: RouterId,
+    profile: &OspfProfile,
+    attached: &[AreaId],
+    base: &BTreeMap<Prefix, NetEntry>,
+    routers: &RouterTable,
+) -> Vec<Option<Gap>> {
+    let mut groups: BTreeMap<Adjacency, BTreeSet<Prefix>> = BTreeMap::new();
+    for g in &db.gaps {
+        if let (GapReach::Adjacency(ends), Some(area)) = (&g.reach, g.area)
+            && attached.contains(&area)
+        {
+            groups.insert((area, ends.clone()), BTreeSet::new());
+        }
+    }
+    let foreign = db.beyond_gaps.iter().any(|g| match (&g.reach, g.area) {
+        (GapReach::Adjacency(ends), Some(area)) => !groups.contains_key(&(area, ends.clone())),
+        _ => true,
+    });
+    if foreign {
+        return db
+            .gaps
+            .iter()
+            .map(|g| {
+                let GapReach::Adjacency(ends) = &g.reach else {
+                    return Some(g.clone());
+                };
+                let area = g.area.filter(|a| attached.contains(a))?;
+                let bound = ends
+                    .iter()
+                    .filter_map(|(rid, metric)| {
+                        Some(routers.get(rid)?.get(&area)?.cost.saturating_add(*metric))
+                    })
+                    .min()?;
+                Some(Gap {
+                    reach: GapReach::FromCost(bound),
+                    ..g.clone()
+                })
+            })
+            .collect();
+    }
+    if !groups.is_empty() {
+        let mut joined = db.clone();
+        joined.shared.extend(db.beyond.iter().cloned());
+        let mut cx = context(&joined, root, profile);
+        let edges = |(area, ends): &Adjacency| {
+            let mut out = Vec::new();
+            for &(a, cost) in ends {
+                for &(b, _) in ends {
+                    if a != b {
+                        out.push((*area, (a, b, cost)));
+                    }
+                }
+            }
+            out
+        };
+        let mut run = |list: Vec<(AreaId, (RouterId, RouterId, u32))>| {
+            cx.extra.clear();
+            for (area, e) in list {
+                cx.extra.entry(area).or_default().push(e);
+            }
+            let (table, _, _) = tables(&cx, &mut Out::default(), &mut HopPool::new(), attached);
+            changed(base, &table)
+        };
+        let keys: Vec<Adjacency> = groups.keys().cloned().collect();
+        for k in &keys {
+            let set = run(edges(k));
+            groups.insert(k.clone(), set);
+        }
+        if keys.len() > 1 {
+            let mut rest = run(keys.iter().flat_map(edges).collect());
+            for set in groups.values() {
+                rest.retain(|p| !set.contains(p));
+            }
+            for set in groups.values_mut() {
+                set.extend(rest.iter().copied());
+            }
+        }
+    }
+    db.gaps
+        .iter()
         .map(|g| {
             let GapReach::Adjacency(ends) = &g.reach else {
                 return Some(g.clone());
             };
-            let tree = g.area.and_then(|a| trees.get(&a))?;
-            let costs: BTreeMap<RouterId, u32> =
-                tree.routers().map(|(rid, v)| (rid, v.cost)).collect();
-            let bound = ends
-                .iter()
-                .filter_map(|(rid, metric)| Some(costs.get(rid)?.saturating_add(*metric)))
-                .min()?;
+            let set = groups.get(&(g.area?, ends.clone()))?;
             Some(Gap {
-                reach: GapReach::FromCost(bound),
+                reach: GapReach::Prefixes(set.iter().copied().collect()),
                 ..g.clone()
             })
         })
@@ -1067,6 +1189,26 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
                             front.offer(&tree, pool, fv, next, hops, false);
                         }
                     }
+                }
+                for &(_, far, metric) in cx
+                    .extra
+                    .get(&area)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(near, ..)| *near == rid)
+                {
+                    let Some(fv) = ax.router_vertex(far) else {
+                        continue;
+                    };
+                    if ax.routers[fv - ax.networks.len()].1.expired {
+                        continue;
+                    }
+                    let hops = if rid == root {
+                        pool.intern(BTreeSet::from([ADDED_HOP.clone()]))
+                    } else {
+                        vertex.hops
+                    };
+                    front.offer(&tree, pool, fv, cost.saturating_add(metric), hops, false);
                 }
             }
             Vid::Network(key) => {
@@ -1932,14 +2074,59 @@ fn own_addresses(db: &Database, index: &Index, router_id: RouterId) -> BTreeSet<
     out
 }
 
-/// The OSPF routes that the router `router_id` computes from its database
-/// `db`, with the defaults of `profile`. A database with no router LSA of
-/// the router gives no route and a gap. The gaps of the calculation include
-/// the gaps of the database.
-pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+/// The routing table of the calculation over the areas `attached`, the
+/// routers of each area, and true if the router is an area border router:
+/// the trees of 16.1, the inter-area routes of 16.2 and the external routes
+/// of 16.4.
+fn tables(
+    cx: &Cx<'_>,
+    out: &mut Out,
+    pool: &mut HopPool,
+    attached: &[AreaId],
+) -> (BTreeMap<Prefix, NetEntry>, RouterTable, bool) {
+    let trees: BTreeMap<AreaId, Tree> = attached
+        .iter()
+        .map(|a| (*a, spf(cx, out, pool, *a)))
+        .collect();
+    let mut table: BTreeMap<Prefix, NetEntry> = BTreeMap::new();
+    let mut routers: RouterTable = BTreeMap::new();
+    for (area, tree) in &trees {
+        for (rid, v) in tree.routers() {
+            routers.entry(rid).or_default().insert(
+                *area,
+                RouterPath {
+                    cost: v.cost,
+                    hops: pool.get(v.hops).clone(),
+                    area: *area,
+                    path_type: PathType::IntraArea,
+                },
+            );
+        }
+        for (prefix, entry) in &tree.prefixes {
+            install_intra(&mut table, *prefix, entry, *area);
+        }
+    }
+    let active_backbone = trees
+        .get(&BACKBONE)
+        .is_some_and(|t| t.routers().nth(1).is_some());
+    let abr = attached.len() > 1 && active_backbone;
+    let summary_areas = if abr {
+        vec![BACKBONE]
+    } else {
+        attached.to_vec()
+    };
+    for area in summary_areas {
+        inter_area(cx, out, area, &mut table, &mut routers);
+    }
+    externals(cx, out, attached, &mut table, &routers);
+    (table, routers, abr)
+}
+
+/// The context of the calculation of the router `router_id` over `db`.
+fn context<'a>(db: &'a Database, router_id: RouterId, profile: &OspfProfile) -> Cx<'a> {
     let index = Index::new(db);
     let own = own_addresses(db, &index, router_id);
-    let cx = Cx {
+    Cx {
         db,
         index,
         root: router_id,
@@ -1955,7 +2142,16 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             .filter_map(|i| i.interface_id.map(|id| (id, i.name.as_str())))
             .collect(),
         own_addresses: own,
-    };
+        extra: BTreeMap::new(),
+    }
+}
+
+/// The OSPF routes that the router `router_id` computes from its database
+/// `db`, with the defaults of `profile`. A database with no router LSA of
+/// the router gives no route and a gap. The gaps of the calculation include
+/// the gaps of the database.
+pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    let cx = context(db, router_id, profile);
     let mut out = Out::default();
     let root = router_id;
     let attached: Vec<AreaId> = cx
@@ -1986,52 +2182,19 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
         );
         calc.gaps = out.gap_list();
         calc.gaps.extend(
-            adjacency_bounds(&db.gaps, &BTreeMap::new())
-                .into_iter()
-                .flatten(),
+            db.gaps
+                .iter()
+                .filter(|g| !matches!(g.reach, GapReach::Adjacency(_)))
+                .cloned(),
         );
         calc.notes = out.notes;
         return calc;
     }
     let mut pool = HopPool::new();
-    let trees: BTreeMap<AreaId, Tree> = attached
-        .iter()
-        .map(|a| (*a, spf(&cx, &mut out, &mut pool, *a)))
-        .collect();
-    let mut table: BTreeMap<Prefix, NetEntry> = BTreeMap::new();
-    let mut routers: RouterTable = BTreeMap::new();
-    for (area, tree) in &trees {
-        for (rid, v) in tree.routers() {
-            routers.entry(rid).or_default().insert(
-                *area,
-                RouterPath {
-                    cost: v.cost,
-                    hops: pool.get(v.hops).clone(),
-                    area: *area,
-                    path_type: PathType::IntraArea,
-                },
-            );
-        }
-        for (prefix, entry) in &tree.prefixes {
-            install_intra(&mut table, *prefix, entry, *area);
-        }
-    }
-    let active_backbone = trees
-        .get(&BACKBONE)
-        .is_some_and(|t| t.routers().nth(1).is_some());
-    let abr = attached.len() > 1 && active_backbone;
-    let summary_areas = if abr {
-        vec![BACKBONE]
-    } else {
-        attached.clone()
-    };
-    for area in summary_areas {
-        inter_area(&cx, &mut out, area, &mut table, &mut routers);
-    }
-    externals(&cx, &mut out, &attached, &mut table, &routers);
+    let (table, routers, abr) = tables(&cx, &mut out, &mut pool, &attached);
     let covered = std::mem::take(&mut out.covered);
 
-    let mut db_gaps = adjacency_bounds(&db.gaps, &trees);
+    let mut db_gaps = adjacency_reach(db, root, profile, &attached, &table, &routers);
     for (i, prefix) in covered {
         if let Some(g) = &mut db_gaps[i]
             && let GapReach::Prefixes(p) = &mut g.reach

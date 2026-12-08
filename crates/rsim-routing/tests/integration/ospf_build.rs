@@ -3112,7 +3112,8 @@ fn an_added_link_whose_ends_differ_in_the_network_type_is_a_gap_from_the_cost_of
         d1.gaps
     );
     let c = calc(&built, "r1", "203.0.113.1");
-    // A path over the added link costs at least 15.
+    // A path over the added link costs 15, more than the path of cost 10
+    // over eth0, so no route of r1 changes.
     assert_eq!(
         route(&c, "203.0.113.2/32"),
         (
@@ -3121,17 +3122,18 @@ fn an_added_link_whose_ends_differ_in_the_network_type_is_a_gap_from_the_cost_of
             vec!["192.0.2.2 on eth0".to_string()]
         )
     );
-    let office = c
-        .route(pfx("203.0.113.64/26"))
-        .expect("a route of the office of r2");
     assert_eq!(
-        office.unknown.as_deref(),
-        Some(format!("database gap: {detail}").as_str())
+        route(&c, "203.0.113.64/26"),
+        (
+            PathType::IntraArea,
+            20,
+            vec!["192.0.2.2 on eth0".to_string()]
+        )
     );
     assert!(
         c.gaps
             .iter()
-            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(15)),
+            .any(|g| g.detail == detail && g.reach == GapReach::Prefixes(Vec::new())),
         "{:#?}",
         c.gaps
     );
@@ -3257,10 +3259,12 @@ fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
     assert!(
         c.gaps
             .iter()
-            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(10)),
+            .any(|g| g.detail == detail
+                && g.reach == GapReach::Prefixes(vec![pfx("203.0.113.2/32")])),
         "{:#?}",
         c.gaps
     );
+    assert!(c.route(pfx("203.0.113.2/32")).is_none());
     for device in ["r1", "r2"] {
         let kinds = kinds(&built, device);
         assert!(
@@ -3380,7 +3384,7 @@ fn an_undecided_interface_is_a_gap_of_its_adjacency_and_keeps_the_other_adjacenc
         links.iter().all(|l| l.id != ip("203.0.113.3")),
         "{links:#?}"
     );
-    // A path of r1 over eth1 costs at least 100.
+    // A path of r1 over eth1 costs 100 and reaches only r3.
     let c1 = calc(&built, "r1", "203.0.113.1");
     assert_eq!(
         route(&c1, "203.0.113.2/32"),
@@ -3393,18 +3397,37 @@ fn an_undecided_interface_is_a_gap_of_its_adjacency_and_keeps_the_other_adjacenc
     assert!(
         c1.gaps
             .iter()
-            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(100)),
+            .any(|g| g.detail == detail
+                && g.reach == GapReach::Prefixes(vec![pfx("203.0.113.3/32")])),
         "{:#?}",
         c1.gaps
     );
-    // A path of r2 over the link of r1 and r3 costs at least 110.
+    // A path of r2 over the link of r1 and r3 reaches r3 at 110 and the
+    // stub of r3 in 198.51.100.0/30 at 120, more than the stub of r1 at 110.
     let c2 = calc(&built, "r2", "203.0.113.2");
     assert!(
         c2.gaps
             .iter()
-            .any(|g| g.detail == detail && g.reach == GapReach::FromCost(110)),
+            .any(|g| g.detail == detail
+                && g.reach == GapReach::Prefixes(vec![pfx("203.0.113.3/32")])),
         "{:#?}",
         c2.gaps
+    );
+    assert_eq!(
+        route(&c2, "198.51.100.0/30"),
+        (
+            PathType::IntraArea,
+            110,
+            vec!["192.0.2.1 on eth0".to_string()]
+        )
+    );
+    // A path of r3 over the link reaches r1 at 10 and r2 at 20.
+    let c3 = calc(&built, "r3", "203.0.113.3");
+    assert!(
+        c3.gaps.iter().any(|g| g.detail == detail
+            && g.reach == GapReach::Prefixes(vec![pfx("192.0.2.0/30"), pfx("203.0.113.2/32")])),
+        "{:#?}",
+        c3.gaps
     );
     for device in ["r1", "r3"] {
         let kinds = kinds(&built, device);
