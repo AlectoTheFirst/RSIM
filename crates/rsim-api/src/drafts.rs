@@ -155,9 +155,9 @@ impl Drafts {
 
 /// A new draft name from 8 random bytes.
 fn new_name() -> Result<String, Problem> {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut bytes = [0u8; 8];
-    ring::rand::SystemRandom::new()
+    aws_lc_rs::rand::SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| problem(500, "internal", "no random bytes".into()))?;
     Ok(format!(

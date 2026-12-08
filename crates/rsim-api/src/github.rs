@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use rsim_cli::scenarios::{Bases, File, Plan};
 use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::scenario::{ScenarioSpec, is_draft_name, is_scenario_name};

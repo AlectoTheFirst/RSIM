@@ -9,13 +9,13 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::hmac;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use ring::hmac;
 use rsim_api::handler::{Request, Response, Settings, State, handle};
 use rsim_api::inventory::InventoryHandle;
 use rsim_cli::scenarios::Scenarios;

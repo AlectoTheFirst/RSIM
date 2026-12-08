@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::digest::{SHA256, digest};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -367,6 +367,33 @@ mod tests {
         assert!(k.open_github("other", GithubSecret::Token, &s).is_err());
         assert!(key().open_github("infra", GithubSecret::Token, &s).is_err());
         assert!(k.seal_github("infra", GithubSecret::Webhook, "").is_err());
+    }
+
+    #[test]
+    fn a_stored_sealed_secret_opens() {
+        let unhex = |t: &str| -> Vec<u8> {
+            (0..t.len() / 2)
+                .map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16).unwrap())
+                .collect()
+        };
+        let k =
+            SecretKey::parse("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .unwrap();
+        // The format byte, the nonce, and the ciphertext with the tag of
+        // ChaCha20-Poly1305 of RFC 8439.
+        let mut bytes = vec![FORMAT];
+        bytes.extend(unhex("404142434445464748494a4b"));
+        bytes.extend(unhex(
+            "9d2c1dec02268b2c2ca09d65d5e77b710c535c675cbc517c97fb5f2740",
+        ));
+        let s = Sealed {
+            key_id: k.id.clone(),
+            bytes,
+        };
+        assert_eq!(
+            k.open_github("lab", GithubSecret::Token, &s).unwrap(),
+            "example-token"
+        );
     }
 
     #[test]
