@@ -1411,10 +1411,10 @@ pub fn lower(
                 }
             }
         }
-        // A frame of an SSID port to a client of the same SSID port is
-        // `Unknown`. With client isolation, a frame of the SSID port to a
-        // wireless client of the WLAN on any access point, or to a client of
-        // another isolated WLAN on the same access point, is `Unknown`.
+        // A frame of an SSID port to a client of the same SSID port, or to a
+        // client of an isolated WLAN on the same access point, is `Unknown`.
+        // With client isolation, a frame of the SSID port to a wireless
+        // client of the WLAN on any access point is `Unknown`.
         let hairpin = BTreeSet::new();
         let mut blocked: BTreeMap<PortId, BTreeSet<Mac>> = BTreeMap::new();
         for sp in &ssids {
@@ -1433,7 +1433,11 @@ pub fn lower(
             } else {
                 let macs = located
                     .iter()
-                    .filter(|(_, loc, _)| loc.0 == d.mac && loc.1 == sp.port)
+                    .filter(|(c, loc, _)| {
+                        loc.0 == d.mac
+                            && (loc.1 == sp.port
+                                || client_wlan.get(&c.index).is_some_and(|w| w.isolation))
+                    })
                     .filter_map(|(c, _, _)| mac(&c.mac))
                     .collect();
                 blocked.insert(pid, macs);

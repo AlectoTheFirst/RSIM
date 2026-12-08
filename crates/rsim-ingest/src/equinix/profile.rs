@@ -15,15 +15,18 @@ use rsim_functions::{PortTranslation, RuleAction, UnzonedInterface, VendorProfil
 ///   `POST /fabric/v4/connections`
 ///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L4734-L4743>)
 ///   and its response example `genericConnectionResponse` of
-///   `GET /fabric/v4/connections/{connectionId}`, with
-///   `operation.equinixStatus` `PROVISIONED`
-///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L7227-L7236>),
-///   have `state: ACTIVE`. The pull requests
-///   <https://github.com/equinix/equinix-sdk-go/pull/184> and
-///   <https://github.com/equinix/equinix-sdk-go/pull/185> add the `state`
-///   of a connection with the enum `ConnectionState` to the patched document,
-///   and that enum holds `ACTIVE`. A circuit is lowered only with the
-///   operational status [`OPERATIONAL_UP`] too.
+///   `GET /fabric/v4/connections/{connectionId}`
+///   (<https://github.com/equinix/equinix-sdk-go/blob/bce79e6eaae9cf4ad5476fc0a6837b3dd19d47c2/spec/services/fabricv4/oas3.fetched/openapi.yaml#L7227-L7236>)
+///   have `state: ACTIVE`. The pull request
+///   <https://github.com/equinix/equinix-sdk-go/pull/184> adds the `state`
+///   of a connection with the enum `ConnectionState` to the patched
+///   document, and the Go model `ConnectionState` at its merge commit
+///   (<https://github.com/equinix/equinix-sdk-go/blob/6663b574397ca989b2b4c8b5855de3822a20565f/services/fabricv4/model_connection_state.go#L20>)
+///   holds `ACTIVE`. A circuit in the state `ACTIVE` gives a definite
+///   result only with the operational status [`OPERATIONAL_UP`], the
+///   `equinixStatus` [`CONNECTION_PROVISIONED`], and the `providerStatus`
+///   [`CONNECTION_PROVISIONED`] or [`PROVIDER_AVAILABLE`] with the end types
+///   of [`PROVIDER_AVAILABLE_ENDS`].
 /// - `DEPROVISIONED`, `DELETED` and `CANCELLED` end a circuit. They are
 ///   values of the enum `EquinixStatus` ("Connection status") of the same
 ///   document
