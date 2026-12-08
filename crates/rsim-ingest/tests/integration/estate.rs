@@ -9,7 +9,9 @@ use rsim_core::{
 };
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::State;
-use rsim_ingest::collected::{AddressRow, Collected, LinkRow, RouteRow, SpeedRow, row_span};
+use rsim_ingest::collected::{
+    AddressRow, Collected, LinkRow, NeighbourRow, RouteRow, SpeedRow, UnreadRoute, row_span,
+};
 use rsim_ingest::estate::{Estate, Input, assemble};
 
 use delta::assemble_scenario;
@@ -403,6 +405,31 @@ fn a_client_that_is_a_next_hop_is_not_an_endpoint() {
         matches!(a.verdict(), Some(Verdict::Unknown(_))),
         "{:?}",
         a.verdict()
+    );
+}
+
+#[test]
+fn a_neighbour_of_the_router_in_a_vrf_with_an_unread_route_row_is_not_an_endpoint() {
+    let mut inputs = inputs_from(VYOS, |_, b| b, Vec::new(), Vec::new());
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        panic!("the first input is the router");
+    };
+    collected.neighbours.push(NeighbourRow {
+        interface: "eth0.10".into(),
+        ip: "192.0.2.50".into(),
+        mac: Some("00:00:5e:00:53:50".into()),
+        state: Some("REACHABLE".into()),
+        span: row_span("r1", "neighbours", "b3", 0),
+    });
+    collected.unread_routes.push(UnreadRoute {
+        vrf: Some("default".into()),
+        span: row_span("r1", "routes", "b1", 9),
+    });
+    let e = assemble(inputs);
+    assert!(
+        e.notes["site1"].contains(&"client h1: next hop of a route, not an endpoint".to_string()),
+        "{:?}",
+        e.notes
     );
 }
 

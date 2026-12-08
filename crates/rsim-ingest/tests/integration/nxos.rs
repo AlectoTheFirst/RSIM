@@ -1662,6 +1662,27 @@ fn a_route_row_that_is_not_read_makes_each_lookup_of_its_vrf_unknown() {
 }
 
 #[test]
+fn an_ipv6_packet_in_a_vrf_with_an_unread_route_row_is_unknown() {
+    let t = with_unread_route(Some("RED"))
+        .builder
+        .build()
+        .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "2001:db8:20::70",
+        "2001:db8:99::9",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, &format!("in VRF RED, {ROUTES_NOT_READ}")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
 fn a_selected_route_whose_prefix_does_not_parse_makes_its_vrf_unknown() {
     let mut col = collected();
     col.routes
