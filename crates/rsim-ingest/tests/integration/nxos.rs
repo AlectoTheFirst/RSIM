@@ -1977,6 +1977,77 @@ fn a_speed_row_that_is_not_read_leaves_out_each_speed_of_the_switch() {
     assert_eq!(facts(true), Vec::<String>::new());
 }
 
+/// The hosts of the attachments of the address `addr`.
+fn hosts_of(e: Estate, addr: &str) -> Vec<String> {
+    let t = e.builder.build().expect("the twin builds");
+    t.attachments()
+        .iter()
+        .filter(|a| a.address == ip(addr))
+        .map(|a| a.host.clone())
+        .collect()
+}
+
+#[test]
+fn a_mac_of_a_collected_device_that_is_not_known_places_no_endpoint() {
+    let placed = [
+        "leaf1/vlan10/00:00:5e:00:53:a2",
+        "leaf1/vlan60/00:00:5e:00:53:d1",
+    ];
+    assert_eq!(
+        hosts_of(estate_of(CONFIG, collected()), "192.0.2.10"),
+        placed
+    );
+    // An unread links row of the switch.
+    let mut col = collected();
+    col.unread_rows.push(unread("links", None, 7));
+    let e = estate_of(CONFIG, col);
+    let notes = &e.notes["leaf1"];
+    assert!(
+        has(
+            notes,
+            "leaf1/vlan10/00:00:5e:00:53:a2: MAC of a collected device not known (leaf1: links row"
+        ),
+        "{notes:#?}"
+    );
+    assert_eq!(hosts_of(e, "192.0.2.10"), Vec::<String>::new());
+    // A links row of an Ethernet interface of a VyOS router with no MAC.
+    let router = |mac: Option<&str>| Collected {
+        links: vec![LinkRow {
+            mac: mac.map(Into::into),
+            ..link("eth1", "00:00:5e:00:53:77")
+        }],
+        ..Collected::default()
+    };
+    let with_router = |router: Collected| {
+        assemble(vec![
+            Input::Nxos {
+                name: "leaf1".into(),
+                config: CONFIG.to_vec(),
+                file: "leaf1/config@000000000000".into(),
+                collected: collected(),
+                sections: sections(),
+            },
+            Input::Vyos {
+                name: "r1".into(),
+                config: include_bytes!("../fixtures/vyos/r1-config.json").to_vec(),
+                file: "r1/config".into(),
+                collected: router,
+            },
+        ])
+    };
+    assert!(!hosts_of(with_router(router(Some("00:00:5e:00:53:77"))), "192.0.2.10").is_empty());
+    let e = with_router(router(None));
+    assert!(
+        has(
+            &e.notes["leaf1"],
+            "MAC of a collected device not known (r1: no MAC of eth1)"
+        ),
+        "{:#?}",
+        e.notes["leaf1"]
+    );
+    assert_eq!(hosts_of(e, "192.0.2.10"), Vec::<String>::new());
+}
+
 #[test]
 fn a_next_hop_in_another_vrf_resolves_in_that_vrf() {
     let (_, steps) = only(&run(

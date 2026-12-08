@@ -1535,12 +1535,26 @@ mod tests {
                 ]
             )
         );
-        let b = batch_of(vec![("interface", text(&[Some("eth0"), None]))], 2);
+        // The third row has no admin state.
+        let b = batch_of(
+            vec![
+                ("interface", text(&[Some("eth0"), None, Some("eth2")])),
+                (
+                    "admin_up",
+                    Arc::new(BooleanArray::from(vec![Some(true), Some(true), None])) as ArrayRef,
+                ),
+            ],
+            3,
+        );
         let mut c = Cols::new(&b, "r1", LINKS.name).unwrap();
         assert_eq!(
             unread_cells(link_rows(&mut c, &mut w).unwrap()),
-            (1, vec![unread("links", None, 1)])
+            (
+                1,
+                vec![unread("links", None, 1), unread("links", Some("eth2"), 2)]
+            )
         );
+        let b = batch_of(vec![("interface", text(&[Some("eth0"), None]))], 2);
         let mut c = Cols::new(&b, "r1", LINK_SPEEDS.name).unwrap();
         assert_eq!(
             unread_cells(speed_rows(&mut c, &mut w).unwrap()),
