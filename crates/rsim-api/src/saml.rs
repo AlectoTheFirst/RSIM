@@ -1524,12 +1524,16 @@ mod tests {
     use super::*;
 
     fn test_idp_cert_and_key() -> (String, EcdsaKeyPair) {
-        let ck = rcgen::generate_simple_self_signed(vec!["idp.example.net".into()]).unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["idp.example.net".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
         let pem = format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            BASE64_STD.encode(ck.cert.der().as_ref())
+            BASE64_STD.encode(cert.der().as_ref())
         );
-        let pkcs8 = ck.signing_key.serialize_der();
+        let pkcs8 = key.serialize_der();
         let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8).unwrap();
         (pem, kp)
     }

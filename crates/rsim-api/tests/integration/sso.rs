@@ -636,16 +636,17 @@ fn saml_end_to_end_metadata_login_acs_replay_and_deny() {
     };
     let admin = setup_admin(&s);
 
-    let ck = rcgen::generate_simple_self_signed(vec!["idp.example.net".into()]).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["idp.example.net".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
     let idp_pem = format!(
         "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        BASE64_STD.encode(ck.cert.der().as_ref())
+        BASE64_STD.encode(cert.der().as_ref())
     );
-    let kp = EcdsaKeyPair::from_pkcs8(
-        &ECDSA_P256_SHA256_FIXED_SIGNING,
-        &ck.signing_key.serialize_der(),
-    )
-    .unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &key.serialize_der()).unwrap();
 
     let sp_entity = "https://rsim.example.net/sp";
     let idp_entity = "https://idp.example.net/saml";
