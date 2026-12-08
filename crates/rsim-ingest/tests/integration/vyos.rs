@@ -378,7 +378,9 @@ mod twin {
         SessionMatch, SetSpec, Verdict, VrfId, ZoneId,
     };
     use rsim_engine::{Answer, Executor, Query, Summary, Twin, TwinBuilder};
-    use rsim_ingest::collected::{AddressRow, Collected, NeighbourRow, RouteRow, row_span};
+    use rsim_ingest::collected::{
+        AddressRow, Collected, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+    };
     use rsim_ingest::{read_json, vyos};
 
     use super::{CONFIG, edited, put};
@@ -426,6 +428,7 @@ mod twin {
             lldp: None,
             ospf: None,
             routes_v1: false,
+            unread_routes: Vec::new(),
         }
     }
 
@@ -993,6 +996,31 @@ mod twin {
                 == "route 198.51.100.0/24: no next hop and no interface in a routes table of version 1, which has no kind of next hop"),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_route_row_that_is_not_read_makes_each_lookup_of_the_main_table_unknown() {
+        for vrf in [Some("default"), None] {
+            let mut col = collected();
+            col.unread_routes.push(UnreadRoute {
+                vrf: vrf.map(Into::into),
+                span: row_span("r1", "routes", "b1", 9),
+            });
+            let (t, notes) = build_with(CONFIG, &col);
+            assert!(
+                notes.iter().any(|n| n.contains(ROUTES_NOT_READ)),
+                "{vrf:?}: {notes:?}"
+            );
+            for dst in ["198.51.100.9", "203.0.113.150"] {
+                let a = run(&t, "eth0", tcp("192.0.2.200", dst, 443));
+                let (_, v) = first(&a);
+                assert!(matches!(v, Verdict::Unknown(_)), "{vrf:?} {dst}: {v:?}");
+                assert_eq!(code(&v), Some(ReasonCode::IncompleteTable), "{v:?}");
+                let b = a.branches().next().unwrap();
+                let detail = &b.steps.last().unwrap().reason.detail;
+                assert!(detail.contains(ROUTES_NOT_READ), "{vrf:?} {dst}: {detail}");
+            }
+        }
     }
 
     #[test]

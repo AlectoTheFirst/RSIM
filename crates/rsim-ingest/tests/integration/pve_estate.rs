@@ -170,6 +170,7 @@ fn collected() -> Collected {
         lldp: None,
         ospf: None,
         routes_v1: false,
+        unread_routes: Vec::new(),
     }
 }
 

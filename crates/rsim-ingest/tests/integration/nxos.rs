@@ -10,7 +10,9 @@ use rsim_core::{
 };
 use rsim_engine::{Answer, Executor, Query, Twin, check_partition};
 use rsim_functions::RouteLookup;
-use rsim_ingest::collected::{Collected, LinkRow, MacRow, NeighbourRow, RouteRow, row_span};
+use rsim_ingest::collected::{
+    Collected, LinkRow, MacRow, NeighbourRow, ROUTES_NOT_READ, RouteRow, UnreadRoute, row_span,
+};
 use rsim_ingest::estate::{Estate, Input, assemble};
 use rsim_ingest::route_tables::RouteTables;
 use rsim_ingest::{State, classify, nxos};
@@ -1609,6 +1611,73 @@ fn a_vrf_with_bgp_and_no_rows_is_unknown_outside_its_connected_routes() {
         has(&steps, "route 192.0.2.0/26 in VRF RED connected on Vlan60"),
         "{steps:#?}"
     );
+}
+
+/// The estate of the switch with a route row of the VRF `vrf` that is not
+/// read.
+fn with_unread_route(vrf: Option<&str>) -> Estate {
+    let mut col = collected();
+    col.unread_routes.push(UnreadRoute {
+        vrf: vrf.map(Into::into),
+        span: row_span("leaf1", "routes", "b1", 20),
+    });
+    estate_of(CONFIG, col)
+}
+
+#[test]
+fn a_route_row_that_is_not_read_makes_each_lookup_of_its_vrf_unknown() {
+    let e = with_unread_route(Some("RED"));
+    assert!(
+        e.notes["leaf1"]
+            .iter()
+            .any(|n| n == &format!("VRF RED: {ROUTES_NOT_READ}, each route lookup unknown")),
+        "{:?}",
+        e.notes["leaf1"]
+    );
+    let t = e.builder.build().expect("the twin builds");
+    for dst in ["192.0.2.10", "203.0.113.200"] {
+        let (verdict, steps) = only(&run(&t, "Vlan20", "192.0.2.70", dst, PROTO_TCP, 443));
+        assert_eq!(verdict, VerdictKind::Unknown, "{dst}");
+        assert!(
+            has(&steps, &format!("in VRF RED, {ROUTES_NOT_READ}")),
+            "{steps:#?}"
+        );
+    }
+    // The VRF default keeps its collected routes.
+    let (_, steps) = only(&run(
+        &t,
+        "Vlan30",
+        "192.0.2.130",
+        "203.0.113.200",
+        PROTO_TCP,
+        443,
+    ));
+    assert!(
+        has(
+            &steps,
+            "route 0.0.0.0/0 in VRF default via 198.51.100.2 on Ethernet1/2"
+        ),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_route_row_with_no_vrf_that_is_not_read_makes_each_lookup_unknown() {
+    let t = with_unread_route(None)
+        .builder
+        .build()
+        .expect("the twin builds");
+    for (ingress, src, vrf) in [
+        ("Vlan30", "192.0.2.130", "default"),
+        ("Vlan20", "192.0.2.70", "RED"),
+    ] {
+        let (verdict, steps) = only(&run(&t, ingress, src, "203.0.113.200", PROTO_TCP, 443));
+        assert_eq!(verdict, VerdictKind::Unknown, "{vrf}");
+        assert!(
+            has(&steps, &format!("in VRF {vrf}, {ROUTES_NOT_READ}")),
+            "{steps:#?}"
+        );
+    }
 }
 
 #[test]

@@ -778,13 +778,32 @@ mod tests {
         .unwrap()
     }
 
+    /// The read rows and the unread rows of a route batch.
+    fn read_routes(batch: &RecordBatch) -> (Vec<RouteRow>, Vec<UnreadRoute>) {
+        let mut w = Words::default();
+        let mut c = Cols::new(batch, "r1", "routes").expect("the columns have their types");
+        let (mut rows, mut unread) = (Vec::new(), Vec::new());
+        for r in route_rows(&mut c, &mut w).expect("the columns have their types") {
+            match r {
+                Ok(r) => rows.push(r),
+                Err(u) => unread.push(u),
+            }
+        }
+        (rows, unread)
+    }
+
     #[test]
     fn a_typed_cell_keeps_the_text_and_gives_the_value_of_a_parse_of_the_text() {
-        let batch = route_batch();
-        let mut w = Words::default();
-        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (rows, unread) = read_routes(&route_batch());
         // A row with no VRF is not read.
         assert_eq!(rows.len(), 5);
+        assert_eq!(
+            unread,
+            [UnreadRoute {
+                vrf: None,
+                span: row_span("r1", "routes", "b1", 5),
+            }]
+        );
         for (i, r) in rows.iter().enumerate() {
             assert_eq!(r.prefix.to_string(), PREFIXES[i]);
             assert_eq!(r.prefix.value(), PREFIXES[i].parse::<Prefix>().ok());
@@ -812,6 +831,174 @@ mod tests {
     }
 
     #[test]
+    fn a_route_row_with_no_vrf_prefix_protocol_or_selected_value_is_unread_in_its_vrf() {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "vrf",
+                text(&[
+                    Some("default"),
+                    Some("default"),
+                    Some("RED"),
+                    Some("BLUE"),
+                    None,
+                ]),
+            ),
+            (
+                "prefix",
+                text(&[
+                    Some("192.0.2.0/24"),
+                    None,
+                    Some("198.51.100.0/24"),
+                    Some("203.0.113.0/24"),
+                    Some("192.0.2.128/25"),
+                ]),
+            ),
+            (
+                "protocol",
+                text(&[Some("bgp"), Some("bgp"), Some("bgp"), None, Some("bgp")]),
+            ),
+            (
+                "selected",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(true),
+                    None,
+                    Some(true),
+                    Some(true),
+                ])) as ArrayRef,
+            ),
+            ("blob", text(&[Some("b5"); 5])),
+            ("index", index(5)),
+        ])
+        .unwrap();
+        let (rows, unread) = read_routes(&batch);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].prefix, "192.0.2.0/24");
+        let vrfs: Vec<Option<&str>> = unread.iter().map(|u| u.vrf.as_deref()).collect();
+        assert_eq!(vrfs, [Some("default"), Some("RED"), Some("BLUE"), None]);
+        let col = Collected {
+            routes: rows,
+            unread_routes: unread,
+            ..Collected::default()
+        };
+        let span = |i| row_span("r1", "routes", "b5", i);
+        // A row with no VRF is unread in each VRF.
+        assert_eq!(col.unread_routes_of("default"), [span(1), span(4)]);
+        assert_eq!(col.unread_routes_of("RED"), [span(2), span(4)]);
+        assert_eq!(col.unread_routes_of("GREEN"), [span(4)]);
+    }
+
+    #[test]
+    fn a_column_of_another_arrow_type_is_an_error_of_the_read() {
+        let n = 2;
+        let numbers = || Arc::new(UInt64Array::from(vec![1u64; n])) as ArrayRef;
+        let flags = || Arc::new(BooleanArray::from(vec![true; n])) as ArrayRef;
+        let routes = |name: &str, column: ArrayRef| {
+            let mut cols = vec![
+                ("vrf", text(&[Some("default"); 2])),
+                ("prefix", text(&[Some("192.0.2.0/24"); 2])),
+                ("protocol", text(&[Some("bgp"); 2])),
+                ("selected", flags()),
+                ("distance", numbers()),
+                ("blob", text(&[Some("b6"); 2])),
+                ("index", index(n as u64)),
+            ];
+            for c in cols.iter_mut().filter(|c| c.0 == name) {
+                c.1 = column.clone();
+            }
+            RecordBatch::try_from_iter(cols).unwrap()
+        };
+        let mut w = Words::default();
+        for (name, column) in [
+            ("prefix", numbers()),
+            ("selected", text(&[Some("true"); 2])),
+            ("distance", flags()),
+        ] {
+            let batch = routes(name, column);
+            let mut c = Cols::new(&batch, "r1", "routes").expect("blob and index are read");
+            assert!(
+                matches!(route_rows(&mut c, &mut w), Err(StoreError::Table(_))),
+                "{name}"
+            );
+        }
+        for (name, column) in [("blob", numbers()), ("index", flags())] {
+            let batch = routes(name, column);
+            assert!(
+                matches!(Cols::new(&batch, "r1", "routes"), Err(StoreError::Table(_))),
+                "{name}"
+            );
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            ("interface", text(&[Some("eth0"); 2])),
+            ("ip", text(&[Some("192.0.2.1"); 2])),
+            ("mac", flags()),
+            ("blob", text(&[Some("b6"); 2])),
+            ("index", index(n as u64)),
+        ])
+        .unwrap();
+        let mut c = Cols::new(&batch, "r1", "neighbours").unwrap();
+        assert!(matches!(
+            neighbour_rows(&mut c, &mut w),
+            Err(StoreError::Table(_))
+        ));
+    }
+
+    #[test]
+    fn a_routes_table_of_a_version_other_than_1_or_2_is_an_error() {
+        assert!(matches!(route_version(Some(1)), Ok(true)));
+        assert!(matches!(route_version(Some(2)), Ok(false)));
+        for v in [0, 3, u32::MAX] {
+            assert!(
+                matches!(
+                    route_version(Some(v)),
+                    Err(StoreError::SchemaVersion { found, .. }) if found == v
+                ),
+                "{v}"
+            );
+        }
+        assert!(route_version(None).is_err());
+    }
+
+    #[test]
+    fn cells_with_one_text_are_equal() {
+        let p: Prefix = "192.0.2.0/24".parse().unwrap();
+        assert_eq!(
+            Typed::<Prefix>::Text("192.0.2.0/24".into()),
+            Typed::Value(p)
+        );
+        assert_eq!(
+            Typed::Value(p),
+            Typed::<Prefix>::Text("192.0.2.0/24".into())
+        );
+        let a: IpAddr = "2001:db8::1".parse().unwrap();
+        assert_eq!(Typed::<IpAddr>::Text("2001:db8::1".into()), Typed::Value(a));
+        assert_ne!(Typed::<IpAddr>::Text("2001:DB8::1".into()), Typed::Value(a));
+        let m: Mac = "00:00:5e:00:53:01".parse().unwrap();
+        assert_eq!(
+            Typed::<Mac>::Text("00:00:5e:00:53:01".into()),
+            Typed::Value(m)
+        );
+        let texts = [
+            "192.0.2.0/24",
+            "192.0.2.1/24",
+            "2001:db8::/32",
+            "2001:DB8::/32",
+            "x",
+        ];
+        let cells = |t: &str| -> [Typed<Prefix>; 2] { [Typed::new(t), Typed::Text(t.into())] };
+        for a in texts {
+            for b in texts {
+                for x in cells(a) {
+                    for y in cells(b) {
+                        assert_eq!(x == y, a == b, "{a} {b}");
+                        assert_eq!(x == y, x.text() == y.text(), "{a} {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_mac_cell_of_another_form_keeps_its_text_and_gives_no_value() {
         let macs = [
             Some("00:00:5e:00:53:01"),
@@ -836,7 +1023,8 @@ mod tests {
         ])
         .unwrap();
         let mut w = Words::default();
-        let rows = neighbour_rows(&mut Cols::new(&batch, "r1", "neighbours"), &mut w);
+        let mut c = Cols::new(&batch, "r1", "neighbours").unwrap();
+        let rows = neighbour_rows(&mut c, &mut w).unwrap();
         assert_eq!(rows.len(), 4);
         for (r, m) in rows.iter().zip(macs) {
             assert_eq!(r.mac.as_ref().map(Typed::text).as_deref(), m);
@@ -884,6 +1072,10 @@ mod tests {
                 text(&texts.iter().copied().map(Some).collect::<Vec<_>>()),
             ),
             (
+                "selected",
+                Arc::new(BooleanArray::from(vec![true; n])) as ArrayRef,
+            ),
+            (
                 "distance",
                 Arc::new(UInt64Array::from(
                     (0..n as u64).map(|i| 250 + i).collect::<Vec<u64>>(),
@@ -901,8 +1093,8 @@ mod tests {
             ("index", index(n as u64)),
         ])
         .unwrap();
-        let mut w = Words::default();
-        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (rows, unread) = read_routes(&batch);
+        assert!(unread.is_empty(), "{unread:?}");
         assert_eq!(rows.len(), n);
         for (i, (r, t)) in rows.iter().zip(texts).enumerate() {
             assert_eq!(r.protocol.as_str(), t);
@@ -929,14 +1121,18 @@ mod tests {
             ("vrf", text(&[Some("default"); 2])),
             ("prefix", text(&[Some("192.0.2.0/24"); 2])),
             ("protocol", text(&[Some("ospf-1"); 2])),
+            (
+                "selected",
+                Arc::new(BooleanArray::from(vec![true; 2])) as ArrayRef,
+            ),
             ("next_hop", text(&[Some("198.51.100.1%RED"); 2])),
             ("interface", text(&[Some("Eth1/1"); 2])),
             ("blob", text(&[Some("b4"); 2])),
             ("index", index(2)),
         ])
         .unwrap();
-        let mut w = Words::default();
-        let rows = route_rows(&mut Cols::new(&batch, "r1", "routes"), &mut w);
+        let (rows, unread) = read_routes(&batch);
+        assert!(unread.is_empty(), "{unread:?}");
         let (RouteProtocol::Other(a), RouteProtocol::Other(b)) =
             (&rows[0].protocol, &rows[1].protocol)
         else {
