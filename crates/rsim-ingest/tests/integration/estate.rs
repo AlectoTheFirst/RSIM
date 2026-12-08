@@ -553,6 +553,124 @@ interface Ethernet1/1
         "{:?} {steps:#?} {notes}",
         a.verdict()
     );
+    assert_eq!(
+        dst_mac_at(&a, "sw1/port/2/in"),
+        Some(FieldValue::Known(
+            "00:00:5e:00:53:e9".parse::<rsim_core::Mac>().unwrap()
+        )),
+        "{notes}"
+    );
+}
+
+/// The destination MAC after the step of the function `f` in the first
+/// branch of `a` with that step.
+fn dst_mac_at(a: &Answer, f: &str) -> Option<FieldValue<rsim_core::Mac>> {
+    a.branches().find_map(|b| {
+        let s = b.steps.iter().find(|s| s.function.as_str() == f)?;
+        Some(s.output.witness()?.current.dst_mac.clone())
+    })
+}
+
+#[test]
+fn a_host_of_a_switch_reaches_the_routed_sub_interface_of_the_router_of_its_uplink() {
+    // sw2 has no uplink peer, has the MAC of Ethernet1/1 of leafx as its
+    // gateway MAC, and carries VLAN 10 tagged on its uplink. The host h3 is
+    // on port 2 of sw2 in VLAN 10.
+    let sw2 = r#"{"mac": "00:00:5e:00:53:a2", "name": "sw2", "type": "usw", "gateway_mac": "00:00:5e:00:53:e9",
+   "uplink": {"port_idx": 1, "type": "wire"},
+   "port_table": [
+     {"port_idx": 1, "up": true, "enable": true, "forward": "customize", "native_networkconf_id": "n-default", "tagged_networkconf_ids": ["n-lan"], "stp_state": "forwarding"},
+     {"port_idx": 2, "up": true, "enable": true, "forward": "native", "native_networkconf_id": "n-lan", "stp_state": "forwarding"}
+   ]},
+  {"mac": "00:00:5e:00:53:b1""#;
+    let h3 = r#"{"mac": "00:00:5e:00:53:55", "name": "h3", "ip": "192.0.2.51", "network_id": "n-lan", "is_wired": true, "sw_mac": "00:00:5e:00:53:a2", "sw_port": 2},
+  {"mac": "00:00:5e:00:53:53""#;
+    let config = "hostname leafx
+interface Ethernet1/1
+  no switchport
+  no shutdown
+interface Ethernet1/1.10
+  encapsulation dot1q 10
+  ip address 192.0.2.40/26
+  no shutdown
+";
+    let row = |name: &str, n: u64| LinkRow {
+        interface: name.into(),
+        mac: Some("00:00:5e:00:53:e9".into()),
+        admin_up: None,
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("leafx", "links", "b1", n),
+    };
+    let router = Input::Nxos {
+        name: "leafx".into(),
+        config: config.as_bytes().to_vec(),
+        file: "leafx/config".into(),
+        collected: Collected {
+            links: vec![row("Ethernet1/1", 0), row("Ethernet1/1.10", 1)],
+            ..Collected::default()
+        },
+        sections: BTreeMap::from([
+            (
+                "interfaces".to_string(),
+                (
+                    br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/1","admin_state":"up","state":"up"},{"interface":"Ethernet1/1.10","admin_state":"up","state":"up"}]}}"#.to_vec(),
+                    "leafx/interfaces".to_string(),
+                ),
+            ),
+            (
+                "version".to_string(),
+                (
+                    br#"{"host_name":"leafx"}"#.to_vec(),
+                    "leafx/version".to_string(),
+                ),
+            ),
+        ]),
+    };
+    let e = estate_more(
+        |n, b| {
+            let text = String::from_utf8(b).unwrap();
+            match n {
+                "devices" => text.replacen(r#"{"mac": "00:00:5e:00:53:b1""#, sw2, 1),
+                "clients" => text.replacen(r#"{"mac": "00:00:5e:00:53:53""#, h3, 1),
+                _ => text,
+            }
+            .into_bytes()
+        },
+        Vec::new(),
+        vec![router],
+    );
+    let notes = format!("{:#?}", e.notes);
+    let t = e.builder.build().expect("the twin builds");
+    let a = run(&t, "192.0.2.51", "192.0.2.40", 443);
+    let steps: Vec<String> = a
+        .branches()
+        .flat_map(|b| {
+            b.steps
+                .iter()
+                .map(|s| format!("{} {}", s.function, s.reason.detail))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Deliver(_))),
+        "{:?} {steps:#?} {notes}",
+        a.verdict()
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|f| f.starts_with("leafx/in/Ethernet1/1.10")),
+        "{steps:#?}"
+    );
+    assert_eq!(
+        dst_mac_at(&a, "sw2/port/2/in"),
+        Some(FieldValue::Known(
+            "00:00:5e:00:53:e9".parse::<rsim_core::Mac>().unwrap()
+        )),
+        "{steps:#?}"
+    );
 }
 
 /// The estate with the text `from` replaced by `to` in the UniFi section

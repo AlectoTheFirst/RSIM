@@ -2376,6 +2376,108 @@ fn a_routed_port_channel_with_a_bundle_section_that_is_not_read_is_unknown() {
     )]);
     let ids = ids(&sections);
     assert!(ids.contains(&acl), "{ids:#?}");
+    let t = channels_twin(&sections);
+    let (verdict, steps) = only(&run(
+        &t,
+        "port-channel2",
+        "192.0.2.10",
+        "192.0.2.9",
+        PROTO_TCP,
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+}
+
+/// The twin of the switch `leaf1` with the config [`CHANNELS`], the link row
+/// of port-channel2 and the sections `sections`.
+fn channels_twin(sections: &BTreeMap<String, (Vec<u8>, String)>) -> Twin {
+    assemble(vec![Input::Nxos {
+        name: "leaf1".into(),
+        config: CHANNELS.as_bytes().to_vec(),
+        file: "leaf1/config".into(),
+        collected: Collected {
+            links: vec![link("port-channel2", "00:00:5e:00:53:92")],
+            ..Collected::default()
+        },
+        sections: sections.clone(),
+    }])
+    .builder
+    .build()
+    .expect("the twin builds")
+}
+
+/// The section `bundle_members` with the text `members`, and with
+/// `down` the section `interfaces` with the port `down` operationally down.
+fn bundle_sections(members: &str, down: Option<&str>) -> BTreeMap<String, (Vec<u8>, String)> {
+    let mut out = BTreeMap::from([(
+        "bundle_members".to_string(),
+        (
+            members.as_bytes().to_vec(),
+            "sw9/bundle_members".to_string(),
+        ),
+    )]);
+    if let Some(port) = down {
+        let text = format!(
+            r#"{{"TABLE_interface":{{"ROW_interface":[{{"interface":"{port}","admin_state":"up","state":"down"}}]}}}}"#
+        );
+        out.insert(
+            "interfaces".to_string(),
+            (text.into_bytes(), "sw9/interfaces".to_string()),
+        );
+    }
+    out
+}
+
+#[test]
+fn a_routed_port_channel_with_a_standalone_member_is_unknown() {
+    let sections = bundle_sections(
+        "2     Po2(RU)     Eth      LACP      Eth1/3(P)    Eth1/4(I)\n",
+        None,
+    );
+    let t = channels_twin(&sections);
+    let (verdict, steps) = only(&run(
+        &t,
+        "port-channel2",
+        "192.0.2.10",
+        "192.0.2.9",
+        PROTO_TCP,
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(&steps, "member state I of Ethernet1/4 not known"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_port_channel_that_is_down_with_a_standalone_member_is_unknown() {
+    let col = Collected {
+        links: vec![link("port-channel2", "00:00:5e:00:53:92")],
+        ..Collected::default()
+    };
+    let ids = |sections: &BTreeMap<String, (Vec<u8>, String)>| -> Vec<String> {
+        let (low, _) = nxos_lowered(CHANNELS, &col, sections);
+        low.functions.iter().map(|f| f.id().to_string()).collect()
+    };
+    let routed = bundle_sections(
+        "2     Po2(RD)     Eth      LACP      Eth1/3(D)    Eth1/4(I)\n",
+        Some("port-channel2"),
+    );
+    let ids_routed = ids(&routed);
+    assert!(
+        ids_routed.contains(&"sw9/acl-in/port-channel2".to_string()),
+        "{ids_routed:#?}"
+    );
+    let switched = bundle_sections(
+        "1     Po1(SD)     Eth      LACP      Eth1/1(I)    Eth1/2(D)\n",
+        Some("port-channel1"),
+    );
+    let ids_switched = ids(&switched);
+    assert!(
+        ids_switched.contains(&"sw9/port/port-channel1/in".to_string()),
+        "{ids_switched:#?}"
+    );
 }
 
 #[test]
