@@ -3317,10 +3317,10 @@ fn place(
             Some("a next hop of a route".to_string())
         } else if linked {
             Some("a port with a link".to_string())
-        } else if let Some(u) = unknown_at.get(&(dev.clone(), a.vlan)) {
-            Some(format!("MAC of a collected device not known ({u})"))
         } else {
-            None
+            unknown_at
+                .get(&(dev.clone(), a.vlan))
+                .map(|u| format!("MAC of a collected device not known ({u})"))
         };
         if let Some(why) = why {
             out.notes
