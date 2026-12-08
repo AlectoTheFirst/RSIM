@@ -10,7 +10,7 @@ Value OWNER (A)
 Value PREEMPT (P)
 Value STATE (\w+)
 Value MASTER_ADDR (\S+)
-Value VIRTUAL_IP_ADDRESS ((?:\d+\.?){4}|(?:[a-fA-F0-9]*:){1,7}[a-fA-F0-9]*)
+Value VIRTUAL_IP_ADDRESS ((?:\d+\.){3}\d+|(?:[a-fA-F0-9]*:){1,7}[a-fA-F0-9]*)
 
 Start
   ^${INTERFACE}\s+${GROUP}\s+${PRIO}\s+(?:${OWNER}\s+)?(?:${PREEMPT}\s+)?${STATE}\s+${MASTER_ADDR}\s+${VIRTUAL_IP_ADDRESS}\s*$$ -> Record

@@ -426,10 +426,13 @@ fn stp(bytes: &[u8], file: &str, names: &Names) -> Result<StpPorts, String> {
         } else {
             None
         };
-        out.insert(
-            (names.resolve(p.text(r, "INTERFACE")), vlan),
-            (forwards, span),
-        );
+        let port = names.resolve(p.text(r, "INTERFACE"));
+        let line = span.first_line;
+        if out.insert((port.clone(), vlan), (forwards, span)).is_some() {
+            return Err(format!(
+                "a second row of the port {port} in VLAN {vlan} at line {line}"
+            ));
+        }
     }
     Ok(out)
 }

@@ -64,9 +64,11 @@ const LLDP_VOLATILE: &[&str] = &[
     "/lldp/*/interface/*/port/*/ttl",
 ];
 
-/// Checks the shape of an answer of [`LLDP_COMMAND`]: one object with the
-/// list `lldp` of one object, whose only member is `interface`, a list of
-/// objects with a text `name`. The `json0` writer of lldpd
+/// Checks the shape of an answer of [`LLDP_COMMAND`]: one object with only
+/// the list `lldp` of one object, whose only member is `interface`, a list
+/// of objects with a text `name` that is not empty and a chassis id and a
+/// port id with a text `value` that is not empty. The chassis id and the
+/// port id are mandatory TLVs of LLDP (IEEE 802.1AB). The `json0` writer of lldpd
 /// (`src/client/json_writer.c`, <https://github.com/lldpd/lldpd>) puts each
 /// element in a list of one object, so an answer with no neighbour is
 /// `{"lldp": [{}]}`. An answer of another shape, such as the text of a
@@ -75,6 +77,9 @@ fn lldp_answer(result: Result<Vec<u8>, TransportError>) -> Result<Vec<u8>, Trans
     let bytes = result?;
     let bad = |why: String| TransportError::Command(format!("the lldp answer {why}"));
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| bad(format!("is not JSON: {e}")))?;
+    if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| *k != "lldp")) {
+        return Err(bad(format!("has the member {k}")));
+    }
     let Some(Value::Array(tops)) = v.get("lldp") else {
         return Err(bad("has no list lldp".into()));
     };
@@ -90,14 +95,30 @@ fn lldp_answer(result: Result<Vec<u8>, TransportError>) -> Result<Vec<u8>, Trans
     match top.get("interface") {
         None => Ok(bytes),
         Some(Value::Array(list))
-            if list
-                .iter()
-                .all(|i| i.get("name").is_some_and(Value::is_string)) =>
+            if list.iter().all(|i| {
+                i.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    && lldp_id(i, "chassis")
+                    && lldp_id(i, "port")
+            }) =>
         {
             Ok(bytes)
         }
         Some(_) => Err(bad("has an interface list of another shape".into())),
     }
+}
+
+/// True if the first object of the list `key` of the interface `i` has an
+/// `id` list whose first object has a text `value` that is not empty.
+fn lldp_id(i: &Value, key: &str) -> bool {
+    i.get(key)
+        .and_then(|l| l.get(0))
+        .and_then(|x| x.get("id"))
+        .and_then(|l| l.get(0))
+        .and_then(|x| x.get("value"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
 }
 
 /// True if the config has `service lldp`, which runs `lldpd`.
