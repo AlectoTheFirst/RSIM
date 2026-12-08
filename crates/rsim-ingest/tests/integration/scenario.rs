@@ -1763,19 +1763,24 @@ fn a_link_down_on_one_of_2_members_of_a_port_channel_makes_the_paths_over_the_ch
 
 #[test]
 fn an_added_link_between_sub_interfaces_resolves_the_next_hop_on_the_sub_interface_of_its_vlan() {
-    // The sub-interface Ethernet1/4.100 carries the VLAN 10. Only the
-    // sub-interface runs OSPF.
-    let sub = |device: &str, parent: &str, address: &str| {
+    // The sub-interface Ethernet1/4.100 carries the VLAN 10. The static
+    // route of r1 to the LAN of r2 goes over it.
+    let sub = |device: &str, parent: &str, address: &str, extra: &str| {
         merge(
             device,
             &format!(
-                "interface Ethernet1/4\n  no switchport\n  ip address {parent}/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address {address}/30\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n"
+                "interface Ethernet1/4\n  no switchport\n  ip address {parent}/30\n  no shutdown\ninterface Ethernet1/4.100\n  encapsulation dot1q 10\n  ip address {address}/30\n  no shutdown\n{extra}"
             ),
         )
     };
     let layers = [
-        sub("r1", "198.51.100.21", "198.51.100.13"),
-        sub("r2", "198.51.100.22", "198.51.100.14"),
+        sub(
+            "r1",
+            "198.51.100.21",
+            "198.51.100.13",
+            "ip route 203.0.113.64/26 198.51.100.14\n",
+        ),
+        sub("r2", "198.51.100.22", "198.51.100.14", ""),
         Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
     ];
     let t = twin(build_layers(&layers).expect("the scenario builds"));
@@ -1804,9 +1809,8 @@ fn a_link_override_on_both_ends_of_a_point_to_point_ospf_link_keeps_the_path() {
     let layers = [Layer::parse("link-override r1:Ethernet1/1 mtu 1400").unwrap()];
     let t = twin(build_layers(&layers).expect("the scenario builds"));
     let a = run(&t, "203.0.113.74");
-    let (devices, verdict) = path(&a);
-    assert_eq!(verdict, VerdictKind::Deliver, "{:#?}", text(&a));
-    assert_eq!(devices, ["r1", "r2"], "{:#?}", text(&a));
+    assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
+    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
 }
 
 #[test]

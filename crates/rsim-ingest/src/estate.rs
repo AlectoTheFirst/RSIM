@@ -3782,7 +3782,7 @@ fn assemble_pass(
         };
         for (d, sum) in &mut summaries {
             let dev_off = off.contains(d);
-            sum.tunnel_changed = sc.tunnel_changed.contains(d);
+            sum.tunnel_changed = sc.tunnel_changed.contains(d) && !sc.added_devices.contains(d);
             sum.entries.retain(|p, _| !port_gone(d, p));
             sum.port_macs.retain(|p, _| !port_gone(d, p));
             sum.l3.retain(|p, _| !port_gone(d, p));
