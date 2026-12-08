@@ -7,7 +7,7 @@ use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
 use crate::nxos::names::Types;
-use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, LinkAttributes};
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
@@ -258,6 +258,10 @@ pub const IMPACT: &ImpactTable = &[
     ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("interface */ipv4 access-group ..", &[Filter]),
     ("interface */ipv6 access-group ..", &[Filter]),
+    (
+        "interface */encapsulation ..",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */bandwidth ..", &[LinkAttributes]),
     ("interface */ipv4 address ..", &[ForwardingOnly, Igp, Bgp]),

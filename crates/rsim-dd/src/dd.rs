@@ -1832,9 +1832,10 @@ impl Dd {
         Ok(false)
     }
 
-    /// The smallest level `l < self.levels` with `l % stride == offset` for
-    /// which `f` has at least one satisfying assignment with `l = 0` and at
-    /// least one with `l = 1`. Allocates no diagram nodes.
+    /// The smallest level `l < self.levels` of the form `offset + k * stride`
+    /// with `k >= 0` for which `f` has at least one satisfying assignment
+    /// with `l = 0` and at least one with `l = 1`. Allocates no diagram
+    /// nodes.
     pub fn first_split_level(
         &self,
         f: Edge,

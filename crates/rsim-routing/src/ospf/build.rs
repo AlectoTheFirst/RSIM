@@ -34,6 +34,15 @@
 //!   interface prefixes and its redistributed prefixes. The AS has a gap of
 //!   AS-external LSAs when the process redistributes from a source that is
 //!   not evaluated or has `default-information originate`.
+//! - An interface of `RouterInput::added_links` is a neighbour only of its
+//!   far interface (RFC 2328 10.5). The pair forms no adjacency when an end
+//!   is passive or a loopback, when both ends are on one device (RFC 2328
+//!   8.2), or when the ends differ in the area or the area type. The
+//!   adjacency of a pair that differs in the network type or the subnet,
+//!   or with an end whose cost is not known, is not settled. It is a gap of
+//!   the router LSAs of both ends (`GapReach::Adjacency`), and the end with
+//!   no cost has a gap of its prefix. The process of such an end is not
+//!   left out.
 //! - An adjacency on an interface of `RouterInput::direct` with a neighbour
 //!   on another device than the far end of the link of its port is a gap
 //!   of the router LSAs of both ends that reaches each route of the area
@@ -116,6 +125,12 @@ pub struct RouterInput {
     /// 1 routed port of another router. That device is then the only other
     /// router on the segment of the interface.
     pub direct: BTreeMap<String, String>,
+    /// By interface name: the far device of a link that a scenario layer
+    /// adds to the port of the interface, and the interface of the far port
+    /// in the same VLAN, or `None` if the far port has no interface in that
+    /// VLAN. The far interface is the only router of the segment of the
+    /// interface.
+    pub added_links: BTreeMap<String, (String, Option<String>)>,
     /// By interface name: the IPv6 link-local address for OSPFv3.
     pub link_local: BTreeMap<String, Ipv6Addr>,
     /// By VRF, version and process: the router ID and the interface costs
@@ -178,6 +193,7 @@ impl RouterInput {
             bandwidths: BTreeMap::new(),
             neighbors: BTreeMap::new(),
             direct: BTreeMap::new(),
+            added_links: BTreeMap::new(),
             collected: BTreeMap::new(),
         }
     }
@@ -309,9 +325,21 @@ struct Proc<'a> {
     left_out: bool,
     /// The up interfaces.
     ifs: Vec<If<'a>>,
-    /// The area, the prefix and the detail of each passive interface whose
-    /// cost is not known.
+    /// The area, the prefix and the detail of each passive interface and
+    /// each interface of `RouterInput::added_links` whose cost is not known.
     unknown_stubs: Vec<(AreaId, Prefix, String)>,
+    /// The up interfaces of `RouterInput::added_links` that are not passive
+    /// and whose cost is not known.
+    uncosted: Vec<&'a OspfInterface>,
+}
+
+/// An adjacency of an added link that the configs do not settle.
+struct Unsettled {
+    /// The process, the router ID and the cost of the link of each end, 1
+    /// for a cost that is not known.
+    ends: [(usize, RouterId, u32); 2],
+    area: AreaId,
+    detail: String,
 }
 
 impl Proc<'_> {
@@ -465,6 +493,16 @@ struct Builder<'a> {
     /// The gaps of each AS that stay in the database of each router of the
     /// AS, also of the router of the link-state ID of the gap.
     as_wide_gaps: BTreeMap<usize, Vec<Gap>>,
+    /// The adjacencies of the added links that the configs do not settle.
+    unsettled: Vec<Unsettled>,
+}
+
+/// The subnet of the address of an interface of the family of `version`.
+fn subnet(version: Version, cfg: &OspfInterface) -> Option<Prefix> {
+    match cfg.address {
+        Some((a, len)) if family_ok(version, a) && len <= max_len(a) => Some(Prefix::new(a, len)),
+        _ => None,
+    }
 }
 
 fn secondary_prefixes(version: Version, cfg: &OspfInterface) -> Vec<Prefix> {
@@ -626,6 +664,7 @@ impl<'a> Builder<'a> {
             area_gaps: BTreeMap::new(),
             as_gaps: BTreeMap::new(),
             as_wide_gaps: BTreeMap::new(),
+            unsettled: Vec::new(),
         };
         for (device, input) in routers {
             for cfg in &input.config.processes {
@@ -978,6 +1017,7 @@ impl<'a> Builder<'a> {
         let mut no_address = Vec::new();
         let mut no_cost = Vec::new();
         let mut unknown_stubs = Vec::new();
+        let mut uncosted = Vec::new();
         let collected = input
             .collected
             .get(&(cfg.vrf.clone(), version, cfg.process.clone()));
@@ -1042,6 +1082,19 @@ impl<'a> Builder<'a> {
                         ),
                     ));
                 }
+                continue;
+            } else if input.added_links.contains_key(&f.name) {
+                if let Some(p) = prefix {
+                    unknown_stubs.push((
+                        f.area,
+                        p,
+                        format!(
+                            "the interface {} of an added link has no configured cost and no known bandwidth, and its stub link is left out",
+                            f.name
+                        ),
+                    ));
+                }
+                uncosted.push(f);
                 continue;
             } else {
                 no_cost.push(f.name.clone());
@@ -1120,6 +1173,7 @@ impl<'a> Builder<'a> {
             left_out: !cfg.unhandled.is_empty() || !no_address.is_empty() || !no_cost.is_empty(),
             ifs,
             unknown_stubs,
+            uncosted,
         });
         self.notes.push(notes);
     }
@@ -1132,25 +1186,156 @@ impl<'a> Builder<'a> {
         &self.procs[r.0].ifs[r.1]
     }
 
+    /// The pairs of interfaces of the added links that form a segment of
+    /// their own, and the adjacencies of the added links that the configs
+    /// do not settle. A pair is an interface of `RouterInput::added_links`
+    /// and its far interface, both in a process of one version with a
+    /// router ID. A pair forms no adjacency when an end is passive or a
+    /// loopback, or when both ends are on one device. A pair in 2 areas or 2
+    /// area types is a segment where the ends form no adjacency.
+    fn added_link_pairs(&self) -> (Vec<[Ref; 2]>, Vec<Unsettled>) {
+        let mut ends = BTreeMap::new();
+        for (pi, p) in self.procs.iter().enumerate() {
+            if p.rid.is_none() {
+                continue;
+            }
+            let (device, version) = (p.key.0.as_str(), p.version());
+            for (ii, f) in p.ifs.iter().enumerate() {
+                if p.input.added_links.contains_key(&f.cfg.name) {
+                    ends.insert(
+                        (device, version, f.cfg.name.as_str()),
+                        (pi, Some(ii), f.cfg),
+                    );
+                }
+            }
+            for f in p.uncosted.iter().copied() {
+                ends.insert((device, version, f.name.as_str()), (pi, None, f));
+            }
+        }
+        let mut pairs = Vec::new();
+        let mut unsettled = Vec::new();
+        for (&(device, version, name), &(pi, ii, a)) in &ends {
+            let Some((far_device, Some(far_name))) = self.procs[pi].input.added_links.get(name)
+            else {
+                continue;
+            };
+            if (device, name) >= (far_device.as_str(), far_name.as_str()) {
+                continue;
+            }
+            let Some(&(qi, qj, b)) = ends.get(&(far_device.as_str(), version, far_name.as_str()))
+            else {
+                continue;
+            };
+            let quiet =
+                |f: &OspfInterface| f.passive || f.loopback || f.network == NetworkType::Loopback;
+            if device == far_device.as_str() || quiet(a) || quiet(b) {
+                continue;
+            }
+            let (p, q) = (&self.procs[pi], &self.procs[qi]);
+            if a.area != b.area || p.area_type(a.area) != q.area_type(b.area) {
+                if let (Some(ii), Some(qj)) = (ii, qj) {
+                    pairs.push([(pi, ii), (qi, qj)]);
+                }
+                continue;
+            }
+            let mut why: Vec<String> = Vec::new();
+            if a.network != b.network {
+                why.push("the network types differ".to_string());
+            }
+            match (subnet(version, a), subnet(version, b)) {
+                (Some(x), Some(y)) if x == y => {}
+                _ => why.push("the ends are not in one subnet".to_string()),
+            }
+            for (i, f, d) in [(ii, a, device), (qj, b, far_device.as_str())] {
+                if i.is_none() {
+                    why.push(format!("the cost of {d} {} is not known", f.name));
+                }
+            }
+            let (Some(rp), Some(rq)) = (p.rid, q.rid) else {
+                continue;
+            };
+            match (why.is_empty(), ii, qj) {
+                (true, Some(ii), Some(qj)) => pairs.push([(pi, ii), (qi, qj)]),
+                _ => {
+                    let cost =
+                        |pi: usize, i: Option<usize>| i.map_or(1, |i| self.procs[pi].ifs[i].cost);
+                    unsettled.push(Unsettled {
+                        ends: [(pi, rp, cost(pi, ii)), (qi, rq, cost(qi, qj))],
+                        area: a.area,
+                        detail: format!(
+                            "{} on the added link of {device} {name} and {far_device} {far_name}, and the adjacency is not known",
+                            why.join(" and ")
+                        ),
+                    });
+                }
+            }
+        }
+        (pairs, unsettled)
+    }
+
+    /// The gap of the router LSAs of both ends of each adjacency of an
+    /// added link that the configs do not settle, in the area instances of
+    /// both ends.
+    fn adjacency_gaps(&mut self) {
+        for u in std::mem::take(&mut self.unsettled) {
+            let reach = GapReach::Adjacency(u.ends.iter().map(|&(_, rid, c)| (rid, c)).collect());
+            let insts: BTreeSet<usize> = u
+                .ends
+                .iter()
+                .filter_map(|&(pi, ..)| self.inst(pi, u.area))
+                .collect();
+            for &(pi, ..) in &u.ends {
+                let gap = self.stated(
+                    pi,
+                    LsaType::Router,
+                    Some(u.area),
+                    reach.clone(),
+                    u.detail.clone(),
+                );
+                for inst in &insts {
+                    self.area_gaps.entry(*inst).or_default().push(gap.clone());
+                }
+                self.note(pi, "ospf-adjacency-not-known", u.detail.clone());
+            }
+        }
+    }
+
     /// The neighbours of each interface and the designated routers.
     fn adjacencies(&mut self) {
-        let mut segments: BTreeMap<(String, Version, Prefix), Vec<Ref>> = BTreeMap::new();
+        let (pairs, unsettled) = self.added_link_pairs();
+        self.unsettled = unsettled;
+        let mut segments: BTreeMap<(String, Version, Prefix, Option<usize>), Vec<Ref>> =
+            BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if p.rid.is_none() {
                 continue;
             }
             for (ii, f) in p.ifs.iter().enumerate() {
-                if f.cfg.passive || f.cfg.loopback || f.cfg.network == NetworkType::Loopback {
+                if f.cfg.passive
+                    || f.cfg.loopback
+                    || f.cfg.network == NetworkType::Loopback
+                    || p.input.added_links.contains_key(&f.cfg.name)
+                {
                     continue;
                 }
                 let Some(prefix) = f.prefix else { continue };
                 segments
-                    .entry((p.cfg.vrf.clone(), p.version(), prefix))
+                    .entry((p.cfg.vrf.clone(), p.version(), prefix, None))
                     .or_default()
                     .push((pi, ii));
             }
         }
-        for ((_, _, prefix), members) in segments {
+        for (k, pair) in pairs.into_iter().enumerate() {
+            let p = &self.procs[pair[0].0];
+            let Some(prefix) = self.iface(pair[0]).prefix else {
+                continue;
+            };
+            segments
+                .entry((p.cfg.vrf.clone(), p.version(), prefix, Some(k)))
+                .or_default()
+                .extend(pair);
+        }
+        for ((_, _, prefix, _), members) in segments {
             let mut parts: BTreeMap<(AreaId, NetworkType, AreaType), Vec<Ref>> = BTreeMap::new();
             for r in members {
                 let f = self.iface(r);
@@ -2317,7 +2502,12 @@ impl<'a> Builder<'a> {
                 .get(&inst)
                 .into_iter()
                 .flatten()
-                .filter(|g| matches!(g.reach, GapReach::All | GapReach::FromCost(_)))
+                .filter(|g| {
+                    matches!(
+                        g.reach,
+                        GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_)
+                    )
+                })
                 .map(|g| g.lsid)
                 .collect();
             let mut elected = None;
@@ -2938,7 +3128,10 @@ impl<'a> Builder<'a> {
             match &g.reach {
                 GapReach::Prefixes(x) => gap_prefixes.extend(x.iter().copied()),
                 GapReach::External => {}
-                GapReach::All | GapReach::FromCost(_) | GapReach::InterArea => wide = true,
+                GapReach::All
+                | GapReach::FromCost(_)
+                | GapReach::InterArea
+                | GapReach::Adjacency(_) => wide = true,
             }
         }
         let mut notes = Vec::new();
@@ -3172,6 +3365,7 @@ pub fn build(routers: &BTreeMap<String, RouterInput>) -> Built {
     let contradicted = b.check_neighbors();
     b.scopes();
     b.link_gaps();
+    b.adjacency_gaps();
     b.originate_intra();
     b.originate_externals();
     b.left_out_gaps();

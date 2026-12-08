@@ -398,6 +398,10 @@ pub const IMPACT: &ImpactTable = &[
         "interface */no switchport",
         &[L2Topology, ForwardingOnly, Igp, Bgp],
     ),
+    (
+        "interface */encapsulation ..",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */ip mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),

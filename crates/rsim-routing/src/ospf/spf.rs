@@ -925,6 +925,31 @@ fn direct_hops(
     }
 }
 
+/// The gaps of the database `gaps` for one calculation, in the order of
+/// `gaps`. A gap of an adjacency gets the reach `FromCost` with the least
+/// cost of an end in the tree of its area plus the cost of the link of the
+/// end as the bound. It is `None` when the tree of its area has no end.
+fn adjacency_bounds(gaps: &[Gap], trees: &BTreeMap<AreaId, Tree>) -> Vec<Option<Gap>> {
+    gaps.iter()
+        .map(|g| {
+            let GapReach::Adjacency(ends) = &g.reach else {
+                return Some(g.clone());
+            };
+            let tree = g.area.and_then(|a| trees.get(&a))?;
+            let costs: BTreeMap<RouterId, u32> =
+                tree.routers().map(|(rid, v)| (rid, v.cost)).collect();
+            let bound = ends
+                .iter()
+                .filter_map(|(rid, metric)| Some(costs.get(rid)?.saturating_add(*metric)))
+                .min()?;
+            Some(Gap {
+                reach: GapReach::FromCost(bound),
+                ..g.clone()
+            })
+        })
+        .collect()
+}
+
 /// RFC 2328 16.1 over one area.
 fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
     let root = cx.root;
@@ -1960,7 +1985,11 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             Reach::All,
         );
         calc.gaps = out.gap_list();
-        calc.gaps.extend(db.gaps.iter().cloned());
+        calc.gaps.extend(
+            adjacency_bounds(&db.gaps, &BTreeMap::new())
+                .into_iter()
+                .flatten(),
+        );
         calc.notes = out.notes;
         return calc;
     }
@@ -2002,17 +2031,18 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
     externals(&cx, &mut out, &attached, &mut table, &routers);
     let covered = std::mem::take(&mut out.covered);
 
-    let mut gaps = out.gap_list();
-    let first = gaps.len();
-    gaps.extend(db.gaps.iter().cloned());
+    let mut db_gaps = adjacency_bounds(&db.gaps, &trees);
     for (i, prefix) in covered {
-        if let GapReach::Prefixes(p) = &mut gaps[first + i].reach
+        if let Some(g) = &mut db_gaps[i]
+            && let GapReach::Prefixes(p) = &mut g.reach
             && !p.contains(&prefix)
         {
             p.push(prefix);
             p.sort();
         }
     }
+    let mut gaps = out.gap_list();
+    gaps.extend(db_gaps.into_iter().flatten());
     let all = gaps.iter().find(|g| g.reach == GapReach::All);
     let bound = gaps
         .iter()
@@ -2047,7 +2077,7 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                     GapReach::Prefixes(p) => p.contains(&prefix),
                     GapReach::InterArea => true,
                     GapReach::External => path_type != PathType::InterArea,
-                    GapReach::All | GapReach::FromCost(_) => false,
+                    GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
                 })
             }),
         });

@@ -827,6 +827,13 @@ pub enum GapReach {
     /// Each external route, and each prefix with no route. The prefixes of
     /// the left-out external LSAs are not known.
     External,
+    /// An adjacency that the build does not settle, with the router ID of
+    /// each end and the cost of its link, 1 for a cost that is not known.
+    /// The gap is in a database and in no calculation. [`compute`] gives it
+    /// the reach `FromCost` with the least cost of an end in the shortest
+    /// path tree of the area of the gap plus the cost of its link as the
+    /// bound, and leaves it out when the tree has no end.
+    Adjacency(Vec<(RouterId, u32)>),
 }
 
 /// An LSA that the calculation needs and that the database does not hold,
@@ -876,9 +883,11 @@ impl Calculation {
     /// that prefix.
     pub fn absent_gap(&self, prefix: Prefix) -> Option<&Gap> {
         self.gaps.iter().find(|g| match &g.reach {
-            GapReach::All | GapReach::FromCost(_) | GapReach::InterArea | GapReach::External => {
-                true
-            }
+            GapReach::All
+            | GapReach::FromCost(_)
+            | GapReach::InterArea
+            | GapReach::External
+            | GapReach::Adjacency(_) => true,
             GapReach::Prefixes(p) => p.contains(&prefix),
         })
     }

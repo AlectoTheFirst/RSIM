@@ -4085,8 +4085,13 @@ fn assemble_pass(
             .collect(),
         _ => BTreeSet::new(),
     };
+    let mut added_ospf = match &plan {
+        Plan::Scenario(sc) => added_links(&sc.added, &summaries),
+        _ => BTreeMap::new(),
+    };
     for (d, input) in ospf_in.iter_mut() {
         input.direct = direct_links(d, &summaries, &joined, &ospf_routers, &added_ends);
+        input.added_links = added_ospf.remove(d).unwrap_or_default();
     }
     let scenario_pass = matches!(plan, Plan::Scenario(_));
     let mut ospf_calls = OspfCalls {
@@ -5424,6 +5429,52 @@ fn direct_links(
             .is_some_and(|a| !a.is_empty());
         if untagged && routed(near, port) && routed(far, far_port) {
             out.insert(port.clone(), far_device.clone());
+        }
+    }
+    out
+}
+
+/// The interfaces of the ports of the links of the link-add layers, by
+/// device, each with the far device and the interface of the far port in
+/// the same VLAN, or `None` if the far port has no interface in that VLAN.
+/// The untagged interface of a port is in no VLAN. Both ports are routed
+/// ports: neither is a switch port or a member of a port channel.
+fn added_links(
+    added: &[AddedLink],
+    summaries: &BTreeMap<String, crate::links::Summary>,
+) -> BTreeMap<String, BTreeMap<String, (String, Option<String>)>> {
+    let routed =
+        |s: &crate::links::Summary, p: &str| !s.ports.contains_key(p) && !s.channel.contains_key(p);
+    // The interface of each VLAN of a port. An address of a VLAN with no
+    // known interface gives no entry.
+    let vlans = |s: &crate::links::Summary, port: &str| -> BTreeMap<Option<u16>, String> {
+        s.port_addresses
+            .iter()
+            .filter(|x| x.port == port)
+            .filter_map(|x| {
+                let name = match x.vlan {
+                    None => x.interface.clone().unwrap_or_else(|| port.to_string()),
+                    Some(_) => x.interface.clone()?,
+                };
+                Some((x.vlan, name))
+            })
+            .collect()
+    };
+    let mut out: BTreeMap<String, BTreeMap<String, (String, Option<String>)>> = BTreeMap::new();
+    for a in added {
+        for ((d1, p1), (d2, p2)) in [(&a.near, &a.far), (&a.far, &a.near)] {
+            let (Some(s1), Some(s2)) = (summaries.get(d1), summaries.get(d2)) else {
+                continue;
+            };
+            if !routed(s1, p1) || !routed(s2, p2) {
+                continue;
+            }
+            let far = vlans(s2, p2);
+            for (vlan, name) in vlans(s1, p1) {
+                out.entry(d1.clone())
+                    .or_default()
+                    .insert(name, (d2.clone(), far.get(&vlan).cloned()));
+            }
         }
     }
     out
