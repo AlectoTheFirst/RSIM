@@ -43,6 +43,8 @@ struct State {
     /// The 429 replies of the paths `/limited/..`, each with its
     /// `Retry-After` value or with none.
     limits: Mutex<VecDeque<Option<String>>>,
+    /// The key exchange group of each TLS handshake.
+    groups: Mutex<Vec<rustls::NamedGroup>>,
 }
 
 impl State {
@@ -221,7 +223,7 @@ async fn serve(versions: &[&'static rustls::SupportedProtocolVersion]) -> Fixtur
     let pin = certificate_pin(&der);
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(versions)
     .unwrap()
@@ -253,6 +255,9 @@ async fn serve_config(config: rustls::ServerConfig) -> (String, Arc<State>) {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
                 };
+                if let Some(group) = tls.get_ref().1.negotiated_key_exchange_group() {
+                    st.groups.lock().unwrap().push(group.name());
+                }
                 let open = st.open.fetch_add(1, Ordering::SeqCst) + 1;
                 st.open_peak.fetch_max(open, Ordering::SeqCst);
                 let service = service_fn({
@@ -323,7 +328,7 @@ impl Ca {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// A server with a certificate of the CA. With `client_ca`, the server
@@ -499,6 +504,17 @@ async fn tls_1_2_and_tls_1_3_both_work() {
         let out = t.get(&device(&f.address, "default"), "/a").await;
         assert!(out.is_ok(), "{version:?}: {out:?}");
     }
+}
+
+#[tokio::test]
+async fn tls_1_3_uses_the_hybrid_ml_kem_key_exchange() {
+    let f = serve(&[&rustls::version::TLS13]).await;
+    let t = HttpsTransport::new(credentials(password()), pinned(&f), HttpsLimits::default());
+    t.get(&device(&f.address, "default"), "/a").await.unwrap();
+    assert_eq!(
+        *f.state.groups.lock().unwrap(),
+        [rustls::NamedGroup::X25519MLKEM768]
+    );
 }
 
 #[tokio::test]

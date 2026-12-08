@@ -1,18 +1,18 @@
 //! SP-initiated SAML 2.0 authentication: SP metadata, HTTP-Redirect
 //! AuthnRequest, HTTP-POST Assertion Consumer Service, pure-Rust XML DOM,
 //! Exclusive XML Canonicalization (`xml-exc-c14n#`), X.509 SPKI extraction
-//! and XML-DSig verification over `ring`.
+//! and XML-DSig verification over `aws-lc-rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use ring::digest::{SHA256, SHA384, SHA512, digest};
-use ring::signature::{
+use aws_lc_rs::digest::{SHA256, SHA384, SHA512, digest};
+use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, RSA_PKCS1_2048_8192_SHA256,
     RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, UnparsedPublicKey,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use rsim_inventory::SsoProviderRecord;
 use url::Url;
 
@@ -1518,8 +1518,8 @@ fn parse_iso8601_utc(input: &str) -> Result<i64, String> {
 
 #[cfg(test)]
 mod tests {
-    use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 
     use super::*;
 
@@ -1530,8 +1530,7 @@ mod tests {
             BASE64_STD.encode(ck.cert.der().as_ref())
         );
         let pkcs8 = ck.signing_key.serialize_der();
-        let rng = SystemRandom::new();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8).unwrap();
         (pem, kp)
     }
 
