@@ -471,10 +471,26 @@ interface Ethernet1/1
             }],
             ..Collected::default()
         },
-        sections: BTreeMap::from([(
-            "lldp".to_string(),
-            (lldp.as_bytes().to_vec(), "leafx/lldp".to_string()),
-        )]),
+        sections: BTreeMap::from([
+            (
+                "lldp".to_string(),
+                (lldp.as_bytes().to_vec(), "leafx/lldp".to_string()),
+            ),
+            (
+                "interfaces".to_string(),
+                (
+                    br#"{"TABLE_interface":{"ROW_interface":[{"interface":"Ethernet1/1","admin_state":"up","state":"up"}]}}"#.to_vec(),
+                    "leafx/interfaces".to_string(),
+                ),
+            ),
+            (
+                "version".to_string(),
+                (
+                    br#"{"host_name":"leafx"}"#.to_vec(),
+                    "leafx/version".to_string(),
+                ),
+            ),
+        ]),
     };
     let e = estate_more(|_, b| b, Vec::new(), vec![router]);
     let notes = format!("{:#?}", e.notes);
@@ -491,7 +507,8 @@ interface Ethernet1/1
         .collect();
     assert!(
         steps.iter().any(|f| f.starts_with("leafx/")),
-        "{steps:#?} {notes}"
+        "{:?} {steps:#?} {notes}",
+        a.verdict()
     );
 }
 
