@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-api"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -3257,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow-array",
  "arrow-ord",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-collect"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow-array",
  "aws-lc-rs",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-contract"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "schemars",
  "serde",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "proptest",
  "rsim-dd",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-dd"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "oxidd",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "proptest",
@@ -3357,14 +3357,14 @@ dependencies = [
 
 [[package]]
 name = "rsim-functions"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rsim-core",
 ]
 
 [[package]]
 name = "rsim-guard"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rsim-core",
  "rsim-functions",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-ingest"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow-array",
  "blake3",
@@ -3390,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-inventory"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-mcp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "boon",
  "getrandom 0.4.3",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-routing"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rsim-core",
  "rsim-functions",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-scenario"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "rsim-contract",
@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-test-support"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "getrandom 0.4.3",
  "rsim-engine",
@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-textfsm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "regex",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-topologies"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rsim-core",
  "rsim-engine",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "rsim-tui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "getrandom 0.4.3",
