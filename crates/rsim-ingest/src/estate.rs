@@ -348,11 +348,12 @@ struct CostEdit {
     cost: u32,
 }
 
-/// An OSPF process whose LSAs the filter check makes unknown.
+/// An OSPF interface whose adjacencies the filter check, the MTU check or
+/// a port channel make unknown.
 struct OspfGap {
     device: String,
-    /// The interface of an OSPFv2 process. `None` for each OSPFv3 process
-    /// of the device.
+    /// The interface of an OSPFv2 process. `None` for each interface of each
+    /// OSPFv3 process of the device.
     interface: Option<String>,
     /// True if the gap also holds each process with a sub-interface of
     /// `interface`.
@@ -415,6 +416,9 @@ struct ScenarioPlan {
     /// The ends of the links of the link-override layers, each with the
     /// span of its layer.
     mtu: Vec<((String, String), SourceSpan)>,
+    /// The MTU of each interface of a link-override layer, by device and
+    /// interface. A later layer of an interface replaces an earlier one.
+    mtu_layers: BTreeMap<(String, String), u32>,
     /// The devices whose tunnel stanzas a source layer changes.
     tunnel_changed: BTreeSet<String>,
 }
@@ -565,6 +569,20 @@ impl Plan {
             Plan::Snapshot => false,
             Plan::Base(added) => added.contains(device),
             Plan::Scenario(sc) => sc.added_devices.contains(device),
+        }
+    }
+
+    /// The ports of `device` on a link of a `link-add` layer.
+    fn added_ports(&self, device: &str) -> BTreeSet<String> {
+        match self {
+            Plan::Scenario(sc) => sc
+                .added
+                .iter()
+                .flat_map(|a| [&a.near, &a.far])
+                .filter(|(d, _)| d == device)
+                .map(|(_, p)| p.clone())
+                .collect(),
+            _ => BTreeSet::new(),
         }
     }
 
@@ -1753,6 +1771,7 @@ fn assemble_layers(
                 let LinkAttribute::Mtu(bytes) = attribute;
                 for end in std::iter::once(key).chain(far) {
                     plan.mtu.push((end.clone(), span.clone()));
+                    plan.mtu_layers.insert(end.clone(), *bytes);
                     overrides.insert(
                         end,
                         crate::mtu::InterfaceMtu {
@@ -3138,22 +3157,33 @@ fn assemble_pass(
                 let Some(input) = ospf_in.get_mut(&g.device) else {
                     continue;
                 };
-                for p in &mut input.config.processes {
-                    let hit = match &g.interface {
-                        Some(i) => {
-                            let on = |name: &str| {
-                                name == i
-                                    || (g.subs
-                                        && name
-                                            .strip_prefix(i.as_str())
-                                            .is_some_and(|rest| rest.starts_with('.')))
-                            };
-                            p.version == Version::V2 && p.interfaces.iter().any(|x| on(&x.name))
-                        }
-                        None => p.version == Version::V3 && !p.interfaces.is_empty(),
-                    };
-                    if hit {
-                        p.unhandled.push((g.text.clone(), g.span.clone()));
+                let on = |version: Version, name: &str| match &g.interface {
+                    Some(i) => {
+                        version == Version::V2
+                            && (name == i
+                                || (g.subs
+                                    && name
+                                        .strip_prefix(i.as_str())
+                                        .is_some_and(|rest| rest.starts_with('.'))))
+                    }
+                    None => version == Version::V3,
+                };
+                let names: BTreeSet<(Version, String)> = input
+                    .config
+                    .processes
+                    .iter()
+                    .flat_map(|p| {
+                        p.interfaces
+                            .iter()
+                            .map(move |x| (p.version, x.name.clone()))
+                    })
+                    .filter(|(v, name)| on(*v, name))
+                    .collect();
+                let detail = format!("{} at {} line {}", g.text, g.span.file, g.span.first_line);
+                for key in names {
+                    let reasons = input.undecided.entry(key).or_default();
+                    if !reasons.contains(&detail) {
+                        reasons.push(detail.clone());
                     }
                 }
             }
@@ -3333,6 +3363,7 @@ fn assemble_pass(
         }
         let ext = crate::links::External {
             pass: plan.summary_pass(d),
+            added_ports: plan.added_ports(d),
             ..Default::default()
         };
         let (low, sum) = nxos::lower::lower_state(
@@ -3937,6 +3968,18 @@ fn assemble_pass(
                     if pa.port != *p2 {
                         continue;
                     }
+                    let assumption = match pa.vlan {
+                        Some(v)
+                            if near_sum.port_mac_subs.contains(&(p1.clone(), v))
+                                || far_sum.port_mac_subs.contains(&(p2.clone(), v)) =>
+                        {
+                            format!(
+                                "{assumption}; {}",
+                                crate::scenario::ADDED_SUB_INTERFACE_MAC_ASSUMPTION
+                            )
+                        }
+                        _ => assumption.clone(),
+                    };
                     let local_iface = match pa.vlan {
                         None => p1.clone(),
                         Some(v) => {
@@ -4085,8 +4128,38 @@ fn assemble_pass(
             .collect(),
         _ => BTreeSet::new(),
     };
+    let mut added_ospf = match &plan {
+        Plan::Scenario(sc) => added_links(&sc.added, &summaries),
+        _ => BTreeMap::new(),
+    };
     for (d, input) in ospf_in.iter_mut() {
         input.direct = direct_links(d, &summaries, &joined, &ospf_routers, &added_ends);
+        input.added_links = added_ospf.remove(d).unwrap_or_default();
+        for name in input.added_links.keys() {
+            let key = (d.clone(), name.clone());
+            let collected = link_mtu
+                .get(&key)
+                .copied()
+                .or_else(|| e.mtu.get(&key).map(|m| m.bytes))
+                .and_then(|m| u32::try_from(m).ok());
+            if let Some(m) = collected {
+                input.mtus.insert(name.clone(), m);
+            }
+        }
+        if let Plan::Scenario(sc) = &plan {
+            for x in input
+                .config
+                .processes
+                .iter_mut()
+                .flat_map(|p| p.interfaces.iter_mut())
+            {
+                if let Some(m) = sc.mtu_layers.get(&(d.clone(), x.name.clone()))
+                    && input.added_links.contains_key(&x.name)
+                {
+                    x.mtu = Some(*m);
+                }
+            }
+        }
     }
     let scenario_pass = matches!(plan, Plan::Scenario(_));
     let mut ospf_calls = OspfCalls {
@@ -4592,6 +4665,7 @@ fn assemble_pass(
         let mut ext = joined.devices.remove(device).unwrap_or_default();
         ext.pass = plan.pass(device);
         ext.bgp = bgp_vrfs.remove(device).unwrap_or_default();
+        ext.added_ports = plan.added_ports(device);
         let state = vendor_states.nxos.remove(device).unwrap_or_default();
         let held = held_for(device, &e.reused).filter(|h| {
             h.steady_in(&ext.pass, true)
@@ -5429,6 +5503,52 @@ fn direct_links(
     out
 }
 
+/// The interfaces of the ports of the links of the link-add layers, by
+/// device, each with the far device and the interface of the far port in
+/// the same VLAN, or `None` if the far port has no interface in that VLAN.
+/// The untagged interface of a port is in no VLAN. Both ports are routed
+/// ports: neither is a switch port or a member of a port channel.
+fn added_links(
+    added: &[AddedLink],
+    summaries: &BTreeMap<String, crate::links::Summary>,
+) -> BTreeMap<String, BTreeMap<String, (String, Option<String>)>> {
+    let routed =
+        |s: &crate::links::Summary, p: &str| !s.ports.contains_key(p) && !s.channel.contains_key(p);
+    // The interface of each VLAN of a port. An address of a VLAN with no
+    // known interface gives no entry.
+    let vlans = |s: &crate::links::Summary, port: &str| -> BTreeMap<Option<u16>, String> {
+        s.port_addresses
+            .iter()
+            .filter(|x| x.port == port)
+            .filter_map(|x| {
+                let name = match x.vlan {
+                    None => x.interface.clone().unwrap_or_else(|| port.to_string()),
+                    Some(_) => x.interface.clone()?,
+                };
+                Some((x.vlan, name))
+            })
+            .collect()
+    };
+    let mut out: BTreeMap<String, BTreeMap<String, (String, Option<String>)>> = BTreeMap::new();
+    for a in added {
+        for ((d1, p1), (d2, p2)) in [(&a.near, &a.far), (&a.far, &a.near)] {
+            let (Some(s1), Some(s2)) = (summaries.get(d1), summaries.get(d2)) else {
+                continue;
+            };
+            if !routed(s1, p1) || !routed(s2, p2) {
+                continue;
+            }
+            let far = vlans(s2, p2);
+            for (vlan, name) in vlans(s1, p1) {
+                out.entry(d1.clone())
+                    .or_default()
+                    .insert(name, (d2.clone(), far.get(&vlan).cloned()));
+            }
+        }
+    }
+    out
+}
+
 /// The parsed sections of each NX-OS, IOS-XR and IOS-XE device of a pass.
 #[derive(Default)]
 struct States {
@@ -5994,6 +6114,7 @@ fn bgp_igp(
         {
             let ext = crate::links::External {
                 pass: plan.summary_pass(device),
+                added_ports: plan.added_ports(device),
                 ..Default::default()
             };
             let fibs = nxos::lower::igp_tables(
@@ -7419,6 +7540,9 @@ mod layer_tests {
             loopback: false,
             passive: false,
             priority: 1,
+            mtu: None,
+            mtu_ignore: false,
+            mtu_cap: None,
             up: true,
             span: span.clone(),
         };

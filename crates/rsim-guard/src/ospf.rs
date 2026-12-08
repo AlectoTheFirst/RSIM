@@ -463,8 +463,9 @@ impl<'a> Index<'a> {
 /// The first gap of `gaps` that reaches an LSA of the type `lsa_type` in
 /// `area` from `adv` with the prefix `prefix`. The gap must have `adv` as
 /// its link-state ID, `area` as its area and `lsa_type` as its type. It
-/// reaches the LSA if its reach is `All`, `InterArea` or `External`, or if
-/// its reach is `Prefixes` and holds the prefix of the LSA. For a router
+/// reaches the LSA if its reach is `All`, `InterArea` or `External`, if its
+/// reach is `Prefixes` and holds the prefix of the LSA, or if its reach is
+/// `Adjacency` and the LSA is a router LSA. For a router
 /// LSA, `links` holds the scopes of its differing links, and a gap with
 /// prefixes reaches it if `links` is not empty and each scope is within
 /// the prefixes of the gap. A gap of a router with no router ID has the
@@ -487,6 +488,7 @@ fn reaching_gap<'a>(
                     !links.is_empty() && links.iter().all(|s| s.within(list))
                 }
                 GapReach::Prefixes(list) => prefix.is_some_and(|p| list.contains(&p)),
+                GapReach::Adjacency(_) => lsa_type == LsaType::Router,
                 GapReach::FromCost(_) => false,
             }
     })

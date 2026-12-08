@@ -199,6 +199,9 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
                     loopback: false,
                     passive: p.passive,
                     priority: p.priority,
+                    mtu: None,
+                    mtu_ignore: false,
+                    mtu_cap: None,
                     up: p.up,
                     span: SourceSpan::line(&p.name, 1),
                 });
@@ -216,6 +219,9 @@ fn inputs(c: &Case) -> BTreeMap<String, RouterInput> {
                 loopback: true,
                 passive: false,
                 priority: 1,
+                mtu: None,
+                mtu_ignore: false,
+                mtu_cap: None,
                 up: true,
                 span: SourceSpan::line("lo0", 1),
             });

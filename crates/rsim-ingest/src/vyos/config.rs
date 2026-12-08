@@ -55,6 +55,9 @@ pub struct Interface {
     pub peers: Vec<WireguardPeer>,
     /// The text of the `description` option.
     pub description: Option<(String, Lines)>,
+    /// The IP MTU of the `mtu` option, `None` with no option or with a
+    /// value that is not a number. The OSPF reader reads it from the stanza.
+    pub mtu: Option<u32>,
     /// The path and the lines of each unhandled stanza of the interface,
     /// from the coverage report ([`set_unhandled`]).
     pub unhandled: Vec<(String, Lines)>,
@@ -698,6 +701,7 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
         source_interface: r.text(s, "source-interface"),
         vrf: r.text(s, "vrf"),
         port: r.text(s, "port"),
+        mtu: r.text(s, "mtu").and_then(|t| t.parse().ok()),
         peers,
         unhandled: Vec::new(),
         tags: Vec::new(),

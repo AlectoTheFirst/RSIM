@@ -48,7 +48,12 @@ pub struct Interface {
     pub second_dot1q: Option<u16>,
     /// The bundle of a member port, from `bundle id`.
     pub bundle: Option<(u32, Lines)>,
+    /// The layer 2 MTU of the `mtu` line.
     pub mtu: Option<(u32, Lines)>,
+    /// The IPv4 MTU of the `ipv4 mtu` line.
+    pub ipv4_mtu: Option<(u32, Lines)>,
+    /// The IPv6 MTU of the `ipv6 mtu` line.
+    pub ipv6_mtu: Option<(u32, Lines)>,
     /// The `bandwidth` of the interface in kb/s.
     pub bandwidth: Option<(u64, Lines)>,
     /// The text of the `description` line.
@@ -482,6 +487,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             ["mtu", n] => {
                 match n.parse() {
                     Ok(n) => i.mtu = Some((n, lines)),
+                    Err(_) => unreadable = true,
+                }
+                true
+            }
+            [family @ ("ipv4" | "ipv6"), "mtu", n] => {
+                match n.parse() {
+                    Ok(n) if *family == "ipv4" => i.ipv4_mtu = Some((n, lines)),
+                    Ok(n) => i.ipv6_mtu = Some((n, lines)),
                     Err(_) => unreadable = true,
                 }
                 true

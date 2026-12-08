@@ -416,6 +416,12 @@ pub struct Database {
     /// The LSAs that the build of the twin leaves out for the router of the
     /// database itself. [`compute`] does not read these gaps.
     pub own_gaps: Vec<Gap>,
+    /// The area and AS stores of the other area instances and the other AS
+    /// that an adjacency gap of `gaps` joins. [`compute`] reads them only
+    /// for the reach of the adjacency gaps.
+    pub beyond: Vec<SharedLsas>,
+    /// The gaps of the stores of `beyond`.
+    pub beyond_gaps: Vec<Gap>,
     /// The subnets of the passive interfaces of the router whose stub links
     /// the build of the twin leaves out. [`compute`] gives no route of them.
     pub own_stubs: Vec<Prefix>,
@@ -440,6 +446,8 @@ impl Database {
             shared: Vec::new(),
             gaps: Vec::new(),
             own_gaps: Vec::new(),
+            beyond: Vec::new(),
+            beyond_gaps: Vec::new(),
             own_stubs: Vec::new(),
             notes: Vec::new(),
             max_paths: None,
@@ -827,6 +835,14 @@ pub enum GapReach {
     /// Each external route, and each prefix with no route. The prefixes of
     /// the left-out external LSAs are not known.
     External,
+    /// An adjacency that the build does not settle, with the router ID of
+    /// each end and the cost of its link, 1 for a cost that is not known.
+    /// The gap is in a database and in no calculation. [`compute`] gives it
+    /// the reach `Prefixes` with each prefix whose route differs when the
+    /// calculation adds a link from each end to each other end at the cost
+    /// of the first end, and leaves it out when the router is not in the
+    /// area of the gap.
+    Adjacency(Vec<(RouterId, u32)>),
 }
 
 /// An LSA that the calculation needs and that the database does not hold,
@@ -876,9 +892,11 @@ impl Calculation {
     /// that prefix.
     pub fn absent_gap(&self, prefix: Prefix) -> Option<&Gap> {
         self.gaps.iter().find(|g| match &g.reach {
-            GapReach::All | GapReach::FromCost(_) | GapReach::InterArea | GapReach::External => {
-                true
-            }
+            GapReach::All
+            | GapReach::FromCost(_)
+            | GapReach::InterArea
+            | GapReach::External
+            | GapReach::Adjacency(_) => true,
             GapReach::Prefixes(p) => p.contains(&prefix),
         })
     }

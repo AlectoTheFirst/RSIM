@@ -7,7 +7,7 @@ use rsim_core::{SourceSpan, VrfId};
 use rsim_functions::{PortTranslation, RouteProtocol, RuleAction, UnzonedInterface, VendorProfile};
 
 use crate::nxos::names::Types;
-use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, LinkAttributes};
+use crate::scenario::ImpactDomain::{Bgp, Filter, ForwardingOnly, Igp, L2Topology, LinkAttributes};
 use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
@@ -173,10 +173,30 @@ pub const STATIC_CODES: &[&str] = &["S", "U"];
 /// it.
 pub const COMPUTED_THROUGH_DEFAULT: bool = false;
 
-/// The bytes of the Ethernet header that the MTU of `show interfaces`
-/// holds on top of the layer 3 packet, for the encapsulation `ARPA`. Not
-/// confirmed against a device.
+/// The bytes of the Ethernet header that the layer 2 MTU of the `mtu` line
+/// and of `show interfaces` holds on top of the layer 3 packet, for the
+/// encapsulation `ARPA`. "MTU Behavior on Cisco IOS XR and Cisco IOS
+/// Routers", Cisco document 116350: "the mtu command that configures the L2
+/// MTU includes 14 bytes for an Ethernet interface (without dot1q)". Cisco
+/// 8000 Interfaces and Hardware Component Configuration Guide, "IP MTU":
+/// "When Ethernet MTU and no IP MTU is configured, IP MTU value in the
+/// hardware is Ethernet MTU-14B."
 pub const ETHERNET_HEADER_BYTES: u64 = 14;
+
+/// The interface types whose layer 2 MTU holds the Ethernet header of
+/// [`ETHERNET_HEADER_BYTES`], as the lower case names of
+/// [`INTERFACE_TYPES`].
+pub const ETHERNET_TYPES: &[&str] = &[
+    "gigabitethernet",
+    "tengige",
+    "twentyfivegige",
+    "fortygige",
+    "fiftygige",
+    "hundredgige",
+    "fourhundredgige",
+    "bundle-ether",
+    "mgmteth",
+];
 
 /// The TPID of both tags of a sub-interface with `encapsulation dot1q
 /// <outer> second-dot1q <inner>`: "Understand IOS XR L2VPN Services and
@@ -191,9 +211,11 @@ pub const SECOND_DOT1Q_TPID: u16 = rsim_core::bits::TPID_8021Q;
 /// frame with another TPID is `Unknown`.
 pub const PORT_TPIDS: &[u16] = &[SECOND_DOT1Q_TPID];
 
-/// The bytes of one 802.1Q tag that the MTU of `show interfaces` holds on
-/// top of the Ethernet header, for the encapsulation `802.1Q Virtual LAN`
-/// with one VLAN. Not confirmed against a device.
+/// The bytes of one 802.1Q tag that the layer 2 MTU of a sub-interface and
+/// of `show interfaces` holds on top of the Ethernet header, for the
+/// encapsulation `802.1Q Virtual LAN` with one VLAN. Cisco document 116350:
+/// "The sub-interface MTU is computed from the main interface MTU (1514);
+/// add 4 bytes for each dot1q tag."
 pub const DOT1Q_TAG_BYTES: u64 = 4;
 
 /// The encapsulation words of `show interfaces`.
@@ -258,6 +280,10 @@ pub const IMPACT: &ImpactTable = &[
     ("ipv6 access-list ..", &[Filter, ForwardingOnly, Igp, Bgp]),
     ("interface */ipv4 access-group ..", &[Filter]),
     ("interface */ipv6 access-group ..", &[Filter]),
+    (
+        "interface */encapsulation ..",
+        &[L2Topology, ForwardingOnly, Igp, Bgp],
+    ),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */bandwidth ..", &[LinkAttributes]),
     ("interface */ipv4 address ..", &[ForwardingOnly, Igp, Bgp]),

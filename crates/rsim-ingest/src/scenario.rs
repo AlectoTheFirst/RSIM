@@ -96,6 +96,12 @@ impl StpChange {
 pub const ADDED_LINK_ARP_ASSUMPTION: &str = "added link uses synthetic neighbor resolution";
 
 /// Assumption text recorded when a trace traverses a synthesized neighbour
+/// entry of a sub-interface whose MAC, or the MAC of its far sub-interface,
+/// is the MAC of its port with no collected row.
+pub const ADDED_SUB_INTERFACE_MAC_ASSUMPTION: &str =
+    "added link sub-interface uses the MAC of its port";
+
+/// Assumption text recorded when a trace traverses a synthesized neighbour
 /// entry for an added device (whose admin state and MACs are synthesized).
 pub const ADDED_DEVICE_ASSUMPTION: &str =
     "added device uses configured admin state and synthetic MAC";

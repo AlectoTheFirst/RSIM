@@ -210,6 +210,7 @@ const ENTRIES: &[Entry] = &[
     e("system default switchport", Handled, Subtree),
     e("no system default switchport", Handled, Subtree),
     e("interface */description ..", Handled, Subtree),
+    e("interface */mtu *", Handled, Subtree),
     e("interface */mtu ..", Irrelevant, Subtree),
     e("interface */speed ..", Irrelevant, Subtree),
     e("interface */duplex ..", Irrelevant, Subtree),
