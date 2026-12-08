@@ -2687,7 +2687,7 @@ pub fn sub_interface_mac(
 /// `sum`: the MAC of the port for `None`, and for a tag the MAC of its
 /// sub-interface when that MAC is the MAC of the port. `Err` holds the
 /// reason that the addresses have no MAC.
-fn address_mac(sum: &Summary, port: &str, tag: Option<u16>) -> Result<HostMac, String> {
+pub(crate) fn address_mac(sum: &Summary, port: &str, tag: Option<u16>) -> Result<HostMac, String> {
     let Some(mac) = sum.port_macs.get(port).copied() else {
         return Err(format!("{port}: no MAC of the port"));
     };

@@ -4334,7 +4334,7 @@ fn assemble_pass(
     for (device, site, files) in &parsed {
         // The far end of the link of the device with no uplink peer, from
         // the join.
-        let router = site
+        let mut router = site
             .devices
             .iter()
             .filter(|d| d.uplink_peer.is_none())
@@ -4361,6 +4361,23 @@ fn assemble_pass(
                     provenance: p.provenance.clone(),
                 })
             });
+        // The router keeps the addresses of a VLAN only when the MAC of the
+        // sub-interface of the VLAN is the MAC of the port.
+        if let Some(r) = &mut router
+            && let Some(far) = summaries.get(&r.device)
+        {
+            let mut dropped = Vec::new();
+            let (dev, port) = (r.device.clone(), r.interface.clone());
+            r.vlans
+                .retain(|tag, _| match crate::links::address_mac(far, &port, *tag) {
+                    Ok(_) => true,
+                    Err(why) => {
+                        dropped.push(format!("router {dev} {why}, no router address on the site"));
+                        false
+                    }
+                });
+            e.notes.entry(device.clone()).or_default().extend(dropped);
+        }
         if matches!(plan, Plan::Base(_))
             && let Some(r) = &router
         {
