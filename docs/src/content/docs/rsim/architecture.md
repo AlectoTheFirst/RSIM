@@ -46,7 +46,7 @@ flowchart LR
     RT --> GD
   end
   subgraph TF["rsim-textfsm"]
-    TX["templates of IOS-XR and IOS-XE"]
+    TX["templates of NX-OS, IOS-XR and IOS-XE"]
   end
   subgraph F["rsim-functions"]
     FN["function types"]
@@ -138,9 +138,9 @@ flowchart LR
 | Vendor | Roles | Function chain and vendor-specific functions |
 |---|---|---|
 | VyOS | L3 router, firewall | `Layer3HandOff`, `Ingress`, `VrfSelection`, `ZoneLookup`, `SessionLookup`, `DestinationNat`, `PolicyRoute`, `RouteLookup`, `FirewallPolicy`, `SourceNat`, `SessionCommit`, `NextHopResolution`, `WireguardEncap`, `QosNotEvaluated`, `Egress` |
-| NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood`, `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
+| NX-OS | L2/L3 fabric switch | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (anycast SVI), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `MulticastLookup`, `RouteLookup`, `VxlanEncap`, `VxlanDecap` |
 | IOS-XE | L2/L3 router, Catalyst | L2 `PortIngress`, `MacLookup`, `Flood` (spanning tree), `Layer3HandOff` (HSRP and VRRP), L3 input and output `AclMatch`, `SessionLookup`, outside and inside NAT, `RouteLookup`, `QosNotEvaluated` |
-| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
+| IOS-XR | L3 WAN router | `Layer3HandOff` (HSRP and VRRP), `Ingress`, input `AclMatch`, `VrfSelection`, `RouteLookup`, `NextHopResolution`, output `AclMatch`, `QosNotEvaluated`, `Egress` |
 | UniFi | L2 switch, WLAN | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood` (spanning tree), `PortEgress` |
 | Proxmox VE | Hypervisor bridge | `HostResolution`, `HostPort`, `Unplaced`, `PortIngress`, `MacLookup`, `Flood`, `PortEgress` |
 | VeloCloud | SD-WAN edge, transport | `Ingress`, `VrfSelection`, `SessionLookup`, `SessionBypass`, `AclMatch`, `RouteLookup`, `PolicyRoute`, `OverlaySelect`, `SessionCommit`, `VcmpEncap`, `TransportLookup`, `VcmpDecap`, `SourceNat` |
