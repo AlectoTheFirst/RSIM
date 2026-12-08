@@ -614,8 +614,7 @@ pub fn lower_state(
                         ),
                         to_end,
                         span,
-                    )
-                    .with_span(SourceSpan::line(super::profile::VXLAN_ACL_GUIDE, 1)),
+                    ),
                 );
             }
             l.add(f);
