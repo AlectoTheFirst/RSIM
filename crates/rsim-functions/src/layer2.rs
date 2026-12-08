@@ -2300,8 +2300,8 @@ mod tests {
                     )
                 ),
                 (
-                    Outcome::Drop,
-                    format!("{:?} isolated from port port/1", doc_mac(0x21))
+                    Outcome::Unknown,
+                    format!("{:?}: isolation from port port/1 not known", doc_mac(0x21))
                 ),
             ]
         );

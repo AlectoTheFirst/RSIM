@@ -295,7 +295,7 @@ fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
 }
 
 #[test]
-fn two_clients_of_one_ssid_reach_each_other_unless_the_ssid_isolates_them() {
+fn two_clients_of_one_ssid_reach_each_other_and_an_isolating_ssid_is_unknown() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
     assert_eq!(
@@ -320,9 +320,9 @@ fn two_clients_of_one_ssid_reach_each_other_unless_the_ssid_isolates_them() {
     let t = isolated.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.71", 443);
     match a.verdict() {
-        Some(Verdict::Drop(r)) => {
-            assert_eq!(r.code, ReasonCode::Denied);
-            assert!(r.detail.contains("isolated"), "{}", r.detail);
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("isolation from port"), "{}", r.detail);
         }
         v => panic!("{v:?}"),
     }
@@ -1083,7 +1083,7 @@ fn two_lan_hosts(isolation: bool) -> Estate {
 }
 
 #[test]
-fn a_host_on_an_isolated_port_reaches_no_host_on_another_isolated_port() {
+fn a_host_on_an_isolated_port_is_unknown_toward_a_host_on_another_isolated_port() {
     let t = two_lan_hosts(false).builder.build().unwrap();
     let a = run(&t, "192.0.2.50", "192.0.2.52", 443);
     assert_eq!(
@@ -1095,9 +1095,9 @@ fn a_host_on_an_isolated_port_reaches_no_host_on_another_isolated_port() {
     let t = two_lan_hosts(true).builder.build().unwrap();
     let a = run(&t, "192.0.2.50", "192.0.2.52", 443);
     match a.verdict() {
-        Some(Verdict::Drop(r)) => {
-            assert_eq!(r.code, ReasonCode::Denied);
-            assert!(r.detail.contains("isolated"), "{}", r.detail);
+        Some(Verdict::Unknown(r)) => {
+            assert_eq!(r.code, ReasonCode::UnhandledStanza);
+            assert!(r.detail.contains("isolation from port"), "{}", r.detail);
         }
         v => panic!("{v:?}"),
     }
@@ -1180,17 +1180,11 @@ fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
 }
 
 #[test]
-fn a_port_with_no_native_network_in_a_site_with_2_networks_with_no_vlan_is_unknown() {
-    let e = estate_replacing(
-        "networks",
-        r#"], "meta""#,
-        r#", {"_id": "n-mgmt", "name": "MGMT", "purpose": "corporate", "vlan_enabled": false}], "meta""#,
-    );
+fn a_port_with_no_native_network_is_unknown() {
+    let e = estate();
     let notes = &e.notes["site1"];
     assert!(
-        notes
-            .iter()
-            .any(|n| n == "ap1 port 1: no native network and more than one network with no VLAN"),
+        notes.iter().any(|n| n == "ap1 port 1: no native network"),
         "{notes:?}"
     );
     let t = e.builder.build().unwrap();
