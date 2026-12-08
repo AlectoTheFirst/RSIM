@@ -724,8 +724,9 @@ pub fn lower_state(
         });
     }
 
-    // NAT in the outside to inside direction, before the route lookup. The
-    // reply of a translated packet enters on an inside interface.
+    // NAT in the outside to inside direction, before the route lookup. An
+    // input ACL of an inside interface meets the replies at the gates of
+    // `nat_acl_gates`.
     let dnat = dnat
         .into_iter()
         .zip(&dnat_scopes)
@@ -734,7 +735,7 @@ pub fn lower_state(
                 r,
                 ingress.as_ref(),
                 None,
-                Some(&inside),
+                Some(&outside),
                 &acl_in_ifs,
                 &acl_out_ifs,
             )

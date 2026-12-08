@@ -558,10 +558,11 @@ fn a_vxlan_packet_at_an_underlay_acl_of_an_unknown_tunnel_end_is_unknown() {
     let (verdict, steps) = &branches[0];
     assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(
-        has(
-            steps,
-            "leaf1/acl-in/Ethernet1/49 Ethernet1/49: input ACL or NAT role on a VXLAN packet to the tunnel end"
-        ),
+        has(steps, "leaf1/acl-in/Ethernet1/49")
+            && has(
+                steps,
+                "Ethernet1/49: input ACL or NAT role on a VXLAN packet to the tunnel end"
+            ),
         "{steps:#?}"
     );
 }
