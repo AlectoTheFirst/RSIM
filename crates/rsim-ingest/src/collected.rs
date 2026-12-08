@@ -469,6 +469,23 @@ impl Collected {
         unread.chain(unparsed).collect()
     }
 
+    /// The address of each neighbour row on an interface of a VRF with an
+    /// unread route row. `vrf_of` gives the VRF of an interface name, and
+    /// `None` for an interface that is not known. A neighbour on such an
+    /// interface counts when a VRF has an unread route row.
+    pub fn gated_neighbours(&self, vrf_of: impl Fn(&str) -> Option<String>) -> Vec<IpAddr> {
+        let any = !self.unread_route_vrfs().is_empty()
+            || self.unread_routes.iter().any(|u| u.vrf.is_none());
+        self.neighbours
+            .iter()
+            .filter(|n| match vrf_of(&n.interface) {
+                Some(vrf) => !self.unread_routes_of(&vrf).is_empty(),
+                None => any,
+            })
+            .filter_map(|n| n.ip.value())
+            .collect()
+    }
+
     /// The spans of [`Self::unread_routes_of`] for each VRF of the read and
     /// the unread route rows that has at least 1 unread row.
     pub fn unread_route_vrfs(&self) -> BTreeMap<String, Vec<SourceSpan>> {

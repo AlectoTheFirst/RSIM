@@ -999,6 +999,16 @@ pub fn lower_state(
             });
         }
     }
+    // With no `nexthop`, no function sends packets to `vxlan/encap-l3`. With
+    // no route of the underlay to a tunnel end, no function sends packets to
+    // `vxlan/nexthop`.
+    if let (false, Some(encap)) = (routed, &encap_l3) {
+        crate::route_tables::remove_with_successors(&mut l.out.functions, encap);
+    }
+    let tunnel_hops = l.id("vxlan/nexthop");
+    if !crate::route_tables::has_predecessor(&l.out.functions, std::slice::from_ref(&tunnel_hops)) {
+        crate::route_tables::remove_with_successors(&mut l.out.functions, &tunnel_hops);
+    }
     (l.out, sum)
 }
 
@@ -1819,8 +1829,9 @@ impl L<'_> {
                 by_prefix.entry(r.prefix.text()).or_default().push(r);
             }
             for (prefix, rows) in by_prefix {
+                // `Collected::unread_routes_of` holds each selected row whose
+                // prefix does not parse, so the gate above takes its VRF.
                 let Ok(p) = prefix.parse::<Prefix>() else {
-                    self.note(format!("route {prefix} in VRF {vrf}, prefix not valid"));
                     continue;
                 };
                 let spans: Vec<SourceSpan> = rows.iter().map(|r| r.span.clone()).collect();
@@ -1944,8 +1955,11 @@ impl L<'_> {
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
         }
-        let v6: Prefix = "::/0".parse().expect("a valid prefix");
-        t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
+        if unread.is_empty() {
+            let v6: Prefix = "::/0".parse().expect("a valid prefix");
+            t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+        }
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.

@@ -3282,6 +3282,15 @@ fn assemble_pass(
                 .flat_map(|x| x.gateways.iter())
                 .filter_map(|g| g.parse::<IpAddr>().ok()),
         );
+        // A neighbour address in a VRF with an unread route row is a next
+        // hop.
+        next_hops.extend(r.col.gated_neighbours(|name| {
+            r.cfg.interfaces.iter().find(|i| i.name == name).map(|i| {
+                i.vrf
+                    .clone()
+                    .unwrap_or_else(|| vyos::lower::VRF.to_string())
+            })
+        }));
     }
 
     // The first lowering of each NX-OS, IOS-XR and IOS-XE device runs on the
