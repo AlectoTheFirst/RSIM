@@ -458,15 +458,21 @@ mod twin {
 
     /// The config of r1 whose masquerade rules 10 and 100 have the
     /// translation port 40000.
+    /// The fixture config with the translation port 40000 on rule 10, the
+    /// source port of the inner packets, and 51821 on rule 100, the listen
+    /// port of wg0.
     fn with_snat_port() -> Vec<u8> {
-        let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+        let mut text = String::from_utf8(CONFIG.to_vec()).unwrap();
         let from = r#""translation": {"address": "masquerade"}"#;
         assert_eq!(text.matches(from).count(), 2);
-        text.replace(
-            from,
-            r#""translation": {"address": "masquerade", "port": "40000"}"#,
-        )
-        .into_bytes()
+        for port in ["40000", "51821"] {
+            text = text.replacen(
+                from,
+                &format!(r#""translation": {{"address": "masquerade", "port": "{port}"}}"#),
+                1,
+            );
+        }
+        text.into_bytes()
     }
 
     fn build() -> (Twin, Vec<String>) {
