@@ -150,7 +150,8 @@ fn account_with_tpid(p2_tpid: Option<&str>) -> BTreeMap<String, (Vec<u8>, String
         ("ports", json!([port("p1"), port("p2")])),
         (
             "connections",
-            json!([{"uuid": "c1", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
+            json!([{"uuid": "c1", "type": "EVPL_VC", "state": "ACTIVE",
+                    "operation": {"operationalStatus": "UP", "equinixStatus": "PROVISIONED", "providerStatus": "PROVISIONED"},
                     "aSide": colo("p1", 100), "zSide": colo("p2", 200)}]),
         ),
         (
@@ -480,7 +481,8 @@ fn edge_account() -> BTreeMap<String, (Vec<u8>, String)> {
         ("edge_links", json!([])),
         (
             "edge_connections",
-            json!([{"uuid": "c-ne", "type": "EVPL_VC", "state": "ACTIVE", "operation": {"operationalStatus": "UP"},
+            json!([{"uuid": "c-ne", "type": "EVPL_VC", "state": "ACTIVE",
+                    "operation": {"operationalStatus": "UP", "equinixStatus": "PROVISIONED", "providerStatus": "PROVISIONED"},
                     "aSide": {"accessPoint": {"type": "COLO", "port": {"uuid": "p1"},
                               "linkProtocol": {"type": "DOT1Q", "vlanTag": 100}}},
                     "zSide": {"accessPoint": {"type": "VD", "interface": {"id": 1},

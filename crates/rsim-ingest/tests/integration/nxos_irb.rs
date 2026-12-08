@@ -392,7 +392,7 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
         (
             "nve_ir".to_string(),
             format!(
-                r#"{{"TABLE_nve_vni_ingress_replication":{{"ROW_nve_vni_ingress_replication":[{{"vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}"}}]}}}},{{"vni":"10020","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}"}}]}}}}]}}}}"#
+                r#"{{"TABLE_nve_vni_ingr_repl":{{"ROW_nve_vni_ingr_repl":[{{"vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}"}}]}}}},{{"vni":"10020","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}"}}]}}}}]}}}}"#
             ),
         ),
         ("rib".to_string(), rib),

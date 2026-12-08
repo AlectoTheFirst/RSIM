@@ -677,11 +677,11 @@ mod tests {
     #[test]
     fn a_page_is_a_data_list_with_a_total_or_a_list() {
         let (items, total, n) = page_items(
-            json!({"data": [{"uuid": "a"}, null], "pagination": {"total": 3}}),
+            json!({"data": [{"uuid": "a"}], "pagination": {"total": 3}}),
             PORTS,
         )
         .unwrap();
-        assert_eq!((items, total, n), (vec![json!({"uuid": "a"})], Some(3), 2));
+        assert_eq!((items, total, n), (vec![json!({"uuid": "a"})], Some(3), 1));
         let (items, total, n) = page_items(json!([{"uuid": "b"}]), PORTS).unwrap();
         assert_eq!((items, total, n), (vec![json!({"uuid": "b"})], None, 1));
         assert!(page_items(json!({"items": []}), PORTS).is_err());
@@ -692,6 +692,7 @@ mod tests {
     fn a_page_with_an_item_that_is_not_an_object_is_an_error() {
         for page in [
             json!({"data": [{"uuid": "a"}, 7], "pagination": {"total": 3}}),
+            json!({"data": [{"uuid": "a"}, null], "pagination": {"total": 3}}),
             json!([{"uuid": "b"}, "p1"]),
             json!([["c"]]),
         ] {

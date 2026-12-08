@@ -777,7 +777,7 @@ fn nve_ir(e: &Estate, dev: &Dev) -> String {
             Some(json!({"if-name": "nve1", "vni": vni.to_string(), "TABLE_peer": {"ROW_peer": peers}}))
         })
         .collect();
-    pretty(&json!({"TABLE_nve_vni_ingress_replication": {"ROW_nve_vni_ingress_replication": rows}}))
+    pretty(&json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": rows}}))
 }
 
 /// The text of `show spanning-tree`: each port of each VLAN forwards.

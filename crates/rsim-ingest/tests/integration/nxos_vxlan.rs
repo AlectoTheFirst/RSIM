@@ -320,7 +320,7 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
             m.insert(
                 "nve_ir".into(),
                 format!(
-                    r#"{{"TABLE_nve_vni_ingress_replication":{{"ROW_nve_vni_ingress_replication":[{{"if-name":"nve1","vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}","source":"BGP-IMET","up-time":"P1D"}}]}}}}]}}}}"#
+                    r#"{{"TABLE_nve_vni_ingr_repl":{{"ROW_nve_vni_ingr_repl":[{{"if-name":"nve1","vni":"10010","TABLE_peer":{{"ROW_peer":[{{"repl-ip":"192.0.2.{peer}","source":"BGP-IMET","up-time":"P1D"}}]}}}}]}}}}"#
                 ),
             );
         }
@@ -692,19 +692,28 @@ fn the_flood_goes_only_to_the_ingress_replication_peers_of_its_vni() {
 }
 
 #[test]
-fn a_vni_with_no_ingress_replication_row_or_no_peer_table_makes_the_flood_unknown() {
+fn a_vni_with_no_ingress_replication_row_no_peer_table_or_another_table_key_makes_the_flood_unknown()
+ {
     for (raw, why) in [
         (
-            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10020","TABLE_peer":{"ROW_peer":[{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[{"vni":"10020","TABLE_peer":{"ROW_peer":[{"repl-ip":"192.0.2.2"}]}}]}}"#,
             "ingress replication peer list for VNI 10010 not collected",
         ),
         (
-            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10010"}]}}"#,
+            r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[{"vni":"10010"}]}}"#,
             "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_peer is missing in the section nve_ir",
         ),
         (
             r#"{"TABLE_vni":{"ROW_vni":[]}}"#,
-            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingress_replication or TABLE_nve_vni_ingr_repl is missing in the section nve_ir",
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingr_repl is missing in the section nve_ir",
+        ),
+        (
+            r#"{"TABLE_nve_vni_ingress_replication":{"ROW_nve_vni_ingress_replication":[{"vni":"10010","TABLE_peer":{"ROW_peer":[{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            "ingress replication peer list for VNI 10010 not collected: the expected JSON table key TABLE_nve_vni_ingr_repl is missing in the section nve_ir",
+        ),
+        (
+            r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[]}}"#,
+            "ingress replication peer list for VNI 10010 not collected",
         ),
     ] {
         let copies = tunnel_copies(Opts {

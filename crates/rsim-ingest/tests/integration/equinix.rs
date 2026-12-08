@@ -41,7 +41,8 @@ fn dot1q(tag: i64) -> Value {
 
 fn circuit(uuid: &str, state: Option<&str>, a: Value, z: Value) -> Value {
     let mut c = json!({"uuid": uuid, "type": "EVPL_VC", "aSide": a, "zSide": z,
-                       "operation": {"operationalStatus": "UP"}});
+                       "operation": {"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                                     "providerStatus": "PROVISIONED"}});
     if let Some(s) = state {
         c["state"] = json!(s);
     }
@@ -627,7 +628,7 @@ fn a_tpid_as_a_decimal_string_or_a_number_reads() {
 }
 
 #[test]
-fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_is_unknown() {
+fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_or_missing_is_unknown() {
     let with = |uuid: &str, tag: i64, operation: Value| {
         let mut c = active(uuid, colo("p1", dot1q(tag)), colo("p2", dot1q(tag)));
         c["operation"] = operation;
@@ -652,7 +653,8 @@ fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_is_unknown() {
                 with(
                     "c-pr",
                     200,
-                    json!({"operationalStatus": "UP", "providerStatus": "PENDING_APPROVAL"})
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "PENDING_APPROVAL"})
                 ),
                 with(
                     "c-ok",
@@ -661,6 +663,22 @@ fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_is_unknown() {
                            "providerStatus": "PROVISIONED"})
                 ),
                 with("c-none", 400, json!({"operationalStatus": "UP"})),
+                with(
+                    "c-no-eq",
+                    500,
+                    json!({"operationalStatus": "UP", "providerStatus": "PROVISIONED"})
+                ),
+                with(
+                    "c-no-pr",
+                    600,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED"})
+                ),
+                with(
+                    "c-na",
+                    700,
+                    json!({"operationalStatus": "UP", "equinixStatus": "PROVISIONED",
+                           "providerStatus": "NOT_AVAILABLE"})
+                ),
             ]),
         ),
     ]));
@@ -675,7 +693,13 @@ fn a_circuit_whose_equinix_or_provider_status_is_not_provisioned_is_unknown() {
         "the providerStatus PENDING_APPROVAL of the circuit is not handled"
     );
     assert_eq!(verdict(&l, "c-ok"), Verdict::Lowered);
-    assert_eq!(verdict(&l, "c-none"), Verdict::Lowered);
+    assert_eq!(unknown(&l, "c-none"), "the circuit has no equinixStatus");
+    assert_eq!(unknown(&l, "c-no-eq"), "the circuit has no equinixStatus");
+    assert_eq!(unknown(&l, "c-no-pr"), "the circuit has no providerStatus");
+    assert_eq!(
+        unknown(&l, "c-na"),
+        "the providerStatus NOT_AVAILABLE of the circuit is not handled"
+    );
     let cov = equinix::coverage::classify(&parsed);
     assert!(
         !cov.unhandled.keys().any(|p| p.contains("operation")),

@@ -857,22 +857,45 @@ mod tests {
     }
 
     #[test]
-    fn the_ingress_replication_rows_read_under_each_table_key() {
-        for t in ["nve_vni_ingress_replication", "nve_vni_ingr_repl"] {
-            let mut v = serde_json::Map::new();
-            v.insert(
-                format!("TABLE_{t}"),
-                serde_json::json!({format!("ROW_{t}"): [
-                    {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
-                ]}),
-            );
-            let bytes = serde_json::to_vec(&Value::Object(v)).unwrap();
-            let m = nve_ir(&bytes, "s1/nve_ir").unwrap();
-            assert_eq!(
-                ir_peers_of(&m, 10010),
-                Ok(vec!["192.0.2.2".parse().unwrap()]),
-                "{t}"
-            );
+    fn the_ingress_replication_rows_read_under_the_table_key() {
+        let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": [
+            {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
+        ]}});
+        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        assert_eq!(
+            ir_peers_of(&m, 10010),
+            Ok(vec!["192.0.2.2".parse().unwrap()])
+        );
+    }
+
+    #[test]
+    fn the_ingress_replication_rows_under_another_table_key_are_an_error() {
+        let v = serde_json::json!({"TABLE_nve_vni_ingress_replication": {
+        "ROW_nve_vni_ingress_replication": [
+            {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
+        ]}});
+        assert_eq!(
+            nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir"),
+            Err(
+                "the expected JSON table key TABLE_nve_vni_ingr_repl is missing in the section nve_ir"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_ingress_replication_table_has_no_vni() {
+        let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": []}});
+        let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir").unwrap();
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn an_empty_spanning_tree_answer_has_no_port_state() {
+        let names = Names::default();
+        for text in ["", "\n\n"] {
+            let m = stp(text.as_bytes(), "s1/spanning_tree", &names).unwrap();
+            assert!(m.is_empty(), "{text:?}");
         }
     }
 
@@ -881,10 +904,6 @@ mod tests {
         for v in [
             serde_json::json!({"TABLE_nve_vni": {"ROW_nve_vni": [{"vni": "10010"}]}}),
             serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni": []}}),
-            serde_json::json!({
-                "TABLE_nve_vni_ingress_replication": {"ROW_nve_vni_ingress_replication": []},
-                "TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": []},
-            }),
             serde_json::json!({}),
         ] {
             assert!(
@@ -897,8 +916,8 @@ mod tests {
 
     #[test]
     fn a_vni_with_2_ingress_replication_rows_has_no_peer_list() {
-        let v = serde_json::json!({"TABLE_nve_vni_ingress_replication": {
-        "ROW_nve_vni_ingress_replication": [
+        let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {
+        "ROW_nve_vni_ingr_repl": [
             {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
             {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.3"}]}},
             {"vni": "10020", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.4"}]}},
