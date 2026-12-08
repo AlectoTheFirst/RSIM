@@ -40,6 +40,8 @@ struct Opts {
     leaf1_knows_host2: bool,
     /// More lines of Ethernet1/49 of leaf1.
     uplink_extra: &'static str,
+    /// More top-level lines of leaf1.
+    leaf1_extra: &'static str,
     /// The bytes of the NVE VNI section of leaf2 in place of the fixture.
     leaf2_vnis: Option<&'static str>,
     /// The bytes of the NVE peer section of leaf1 in place of the fixture.
@@ -73,6 +75,7 @@ impl Default for Opts {
             vni_state: "Up",
             leaf1_knows_host2: true,
             uplink_extra: "",
+            leaf1_extra: "",
             leaf2_vnis: None,
             leaf1_peers: None,
             leaf2_no_macs: false,
@@ -119,8 +122,9 @@ evpn
     route-target import auto
 router bgp 65000
   neighbor 172.16.0.{peer}
-",
+{top}",
         extra = o.nve_extra,
+        top = if n == 1 { o.leaf1_extra } else { "" },
         uplink = if n == 1 { o.uplink_extra } else { "" },
         member = o.member,
         lo_vrf = match o.underlay {
@@ -738,6 +742,71 @@ fn an_output_acl_on_the_egress_of_the_outer_header_is_unknown() {
     assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
     assert!(
         has(&branches[0].1, "leaf1/vxlan/acl-out/Ethernet1/49"),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn a_nat_role_on_the_egress_of_the_outer_header_is_unknown() {
+    let o = Opts {
+        uplink_extra: "  ip nat outside\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "leaf1/vxlan/acl-out/Ethernet1/49") && has(&branches[0].1, "NAT role"),
+        "{branches:#?}"
+    );
+}
+
+#[test]
+fn an_input_acl_on_the_underlay_makes_a_vxlan_packet_to_the_tunnel_end_unknown() {
+    let o = Opts {
+        uplink_extra: "  ip access-group FABRIC in\n",
+        leaf1_extra: "ip access-list FABRIC\n  10 permit ip any any\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    let a = run(&t, "198.51.100.11", "198.51.100.12");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
+    // The reply crosses the tunnel into the input ACL of leaf1.
+    let reply = show(a.reply_of(0).expect("the reply ran"));
+    assert_eq!(reply.len(), 1, "{reply:#?}");
+    assert_eq!(reply[0].0, VerdictKind::Unknown, "{reply:#?}");
+    assert!(
+        has(&reply[0].1, "leaf1/acl-in/Ethernet1/49")
+            && has(
+                &reply[0].1,
+                "input ACL or NAT role on a VXLAN packet to the tunnel end"
+            ),
+        "{reply:#?}"
+    );
+}
+
+#[test]
+fn a_nat_role_on_the_underlay_makes_a_vxlan_packet_to_the_tunnel_end_unknown() {
+    let o = Opts {
+        uplink_extra: "  ip nat outside\n",
+        ..Opts::default()
+    };
+    let t = estate(&o).builder.build().expect("the twin builds");
+    // The packet that leaf2 sends to the tunnel end of leaf1.
+    let a = run(&t, "198.51.100.12", "198.51.100.11");
+    let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:#?}");
+    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert!(
+        has(&branches[0].1, "leaf1/acl-in/Ethernet1/49")
+            && has(
+                &branches[0].1,
+                "input ACL or NAT role on a VXLAN packet to the tunnel end"
+            ),
         "{branches:#?}"
     );
 }

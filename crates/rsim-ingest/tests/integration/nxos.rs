@@ -3033,24 +3033,10 @@ fn a_tunnel_port_pushes_the_tag_of_its_vlan_and_a_trunk_keeps_the_customer_tag()
     let (end, why, got) = one_end(
         &t,
         "leaf1/port/Ethernet1/20/in",
-        frames(&t, to_trunk, None, None),
-    );
-    assert_eq!(end, "leaf1/port/Ethernet1/21/out");
-    assert_eq!(why, "no known host or link on port Ethernet1/21");
-    assert_eq!(
-        got,
-        (
-            FieldValue::Known(300),
-            FieldValue::Known(0x8100),
-            FieldValue::Absent
-        )
-    );
-    let (end, _, got) = one_end(
-        &t,
-        "leaf1/port/Ethernet1/20/in",
         frames(&t, to_trunk, Some(20), None),
     );
     assert_eq!(end, "leaf1/port/Ethernet1/21/out");
+    assert_eq!(why, "no known host or link on port Ethernet1/21");
     assert_eq!(
         got,
         (
@@ -3065,8 +3051,28 @@ fn a_tunnel_port_pushes_the_tag_of_its_vlan_and_a_trunk_keeps_the_customer_tag()
         "leaf1/port/Ethernet1/20/in",
         frames(&t, to_trunk, Some(20), Some(5)),
     );
-    assert_eq!(end, "leaf1/port/Ethernet1/20/in");
+    assert_eq!(end, "leaf1/port/Ethernet1/20/push");
     assert_eq!(why, "2 VLAN tags before the push on port Ethernet1/20");
+}
+
+#[test]
+fn an_untagged_frame_on_a_tunnel_port_is_unknown() {
+    let (t, _) = qinq_twin("");
+    let ends = walk(
+        &t,
+        "leaf1/port/Ethernet1/20/in",
+        frames(&t, "00:00:5e:00:53:32", None, None),
+    );
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    let (way, b) = &ends[0];
+    assert_eq!(way.last().unwrap(), "leaf1/port/Ethernet1/20/in");
+    assert_eq!(b.outcome, Outcome::Unknown, "{b:#?}");
+    assert!(
+        b.reason
+            .detail
+            .contains("untagged frame on the dot1q-tunnel port Ethernet1/20"),
+        "{b:#?}"
+    );
 }
 
 #[test]

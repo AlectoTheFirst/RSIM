@@ -1587,6 +1587,27 @@ mod twin {
     }
 
     #[test]
+    fn a_policy_route_to_a_table_in_a_config_with_a_vrf_with_no_table_is_unknown() {
+        let config = super::edited(|v| {
+            super::put(
+                v,
+                &["vrf", "name", "BLUE"],
+                serde_json::json!({"description": "no table"}),
+            );
+        });
+        let (t, notes) = build_from(&config);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("route table 100 with a VRF with no table")),
+            "{notes:?}"
+        );
+        let a = run(&t, "eth0.10", tcp("192.0.2.10", "203.0.113.99", 443));
+        let (detail, _, unknown) = step(&a, "r1/pbr");
+        assert!(unknown, "{detail}");
+    }
+
+    #[test]
     fn the_packets_of_an_interface_in_a_vrf_are_unknown_at_the_route_lookup() {
         let config = super::edited(|v| {
             super::put(

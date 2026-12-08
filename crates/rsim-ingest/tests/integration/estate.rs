@@ -1133,6 +1133,75 @@ fn a_disabled_network_is_in_no_bridge_domain() {
     );
 }
 
+#[test]
+fn a_client_of_a_guest_wlan_is_unknown() {
+    let e = estate_replacing(
+        "wlans",
+        r#""l2_isolation": false"#,
+        r#""l2_isolation": false, "is_guest": true"#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "client g1: SSID guest: guest policy not lowered"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
+    let e = estate_replacing(
+        "devices",
+        r#""forward": "customize", "native_networkconf_id": "n-default""#,
+        r#""forward": "customize", "native_networkconf_id": "n-missing""#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "sw1 port 3: native network n-missing not in the site"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
+#[test]
+fn a_port_with_no_native_network_in_a_site_with_2_networks_with_no_vlan_is_unknown() {
+    let e = estate_replacing(
+        "networks",
+        r#"], "meta""#,
+        r#", {"_id": "n-mgmt", "name": "MGMT", "purpose": "corporate", "vlan_enabled": false}], "meta""#,
+    );
+    let notes = &e.notes["site1"];
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "ap1 port 1: no native network and more than one network with no VLAN"),
+        "{notes:?}"
+    );
+    let t = e.builder.build().unwrap();
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    assert!(
+        matches!(a.verdict(), Some(Verdict::Unknown(_))),
+        "{:?}",
+        a.verdict()
+    );
+}
+
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with
 /// its `forward` field.
 const PORT3: &str = r#""port_idx": 3, "up": true, "enable": true, "forward": "customize", "#;
@@ -1197,7 +1266,7 @@ fn the_uplink_port_of_an_access_point_with_no_forward_mode_carries_each_network(
 }
 
 #[test]
-fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
+fn the_jumbo_frame_flag_of_a_unifi_device_gives_no_mtu_of_its_ports() {
     let jumbo = |on: bool| {
         estate_with(
             move |n, b| {
@@ -1216,12 +1285,10 @@ fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
             Vec::new(),
         )
     };
-    let key = |port: &str| ("sw1".to_string(), port.to_string());
     let on = jumbo(true);
-    assert_eq!(on.mtu[&key("port/1")].bytes, 9198);
-    assert_eq!(on.mtu[&key("port/4")].bytes, 9198);
-    assert_eq!(&*on.mtu[&key("port/1")].span.file, "site1/devices#row");
-    assert_eq!(jumbo(false).mtu[&key("port/2")].bytes, 1500);
+    assert!(on.mtu.keys().all(|(d, _)| d != "sw1"), "{:?}", on.mtu);
+    let off = jumbo(false);
+    assert!(off.mtu.keys().all(|(d, _)| d != "sw1"), "{:?}", off.mtu);
     let t = on.builder.build().expect("the twin builds");
     let port = |p: &str| {
         t.functions().find_map(|f| {
@@ -1230,7 +1297,7 @@ fn the_jumbo_frame_flag_of_a_unifi_device_gives_the_mtu_of_its_ports() {
             (e.meta.device.as_str() == "sw1" && e.port.as_str() == p).then_some(e.mtu)
         })
     };
-    assert_eq!(port("port/1"), Some(Some(9198)));
+    assert_eq!(port("port/1"), Some(None));
     assert!(
         estate().mtu.keys().all(|(d, _)| d != "sw1"),
         "no flag, no MTU"
