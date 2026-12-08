@@ -1004,6 +1004,40 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_route_row_whose_prefix_does_not_parse_is_unread_in_its_vrf() {
+        let row = |vrf: &str, prefix: &str, selected: bool, i: u64| RouteRow {
+            vrf: vrf.into(),
+            prefix: prefix.into(),
+            protocol: "static".into(),
+            selected,
+            next_hop: None,
+            interface: Some("eth0".into()),
+            kind: None,
+            span: row_span("r1", "routes", "b7", i),
+            distance: None,
+            metric: None,
+        };
+        let col = Collected {
+            routes: vec![
+                row("default", "192.0.2.0/24", true, 0),
+                row("RED", "192.0.2.1/24", true, 1),
+                row("BLUE", "not a prefix", false, 2),
+            ],
+            ..Collected::default()
+        };
+        assert!(col.unread_routes_of("default").is_empty());
+        assert_eq!(
+            col.unread_routes_of("RED"),
+            [row_span("r1", "routes", "b7", 1)]
+        );
+        assert!(col.unread_routes_of("BLUE").is_empty());
+        assert_eq!(
+            col.unread_route_vrfs().into_keys().collect::<Vec<_>>(),
+            ["RED"]
+        );
+    }
+
+    #[test]
     fn a_column_of_another_arrow_type_is_an_error_of_the_read() {
         let n = 2;
         let numbers = || Arc::new(UInt64Array::from(vec![1u64; n])) as ArrayRef;

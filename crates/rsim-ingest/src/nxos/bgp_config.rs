@@ -1795,4 +1795,40 @@ router bgp 64500
         let (_, read) = lowered();
         assert!(!read.is_empty());
     }
+
+    #[test]
+    fn the_collected_selection_leaves_out_each_vrf_with_an_unread_route_row() {
+        const PROTOCOL: &str = "bgp-64496";
+        let row = |vrf: &str, prefix: &str, i: u64| crate::collected::RouteRow {
+            vrf: vrf.into(),
+            prefix: prefix.into(),
+            protocol: PROTOCOL.into(),
+            selected: true,
+            next_hop: Some("192.0.2.1".into()),
+            interface: None,
+            kind: None,
+            span: crate::collected::row_span("r1", "routes", "b1", i),
+            distance: None,
+            metric: None,
+        };
+        let mut col = crate::collected::Collected {
+            routes: vec![
+                row("default", "198.51.100.0/24", 0),
+                row("BLUE", "198.51.100.0/24", 1),
+                row("RED", "198.51.100.0/24", 2),
+                row("RED", "not a prefix", 3),
+            ],
+            unread_routes: vec![crate::collected::UnreadRoute {
+                vrf: Some("default".into()),
+                span: crate::collected::row_span("r1", "routes", "b1", 4),
+            }],
+            ..crate::collected::Collected::default()
+        };
+        let vrfs = |col: &crate::collected::Collected| -> Vec<String> {
+            collected(col).into_iter().map(|c| c.vrf).collect()
+        };
+        assert_eq!(vrfs(&col), ["BLUE"]);
+        col.unread_routes[0].vrf = None;
+        assert!(vrfs(&col).is_empty());
+    }
 }

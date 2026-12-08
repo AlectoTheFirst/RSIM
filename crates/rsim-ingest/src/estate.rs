@@ -7435,3 +7435,114 @@ mod direct_link_tests {
         assert!(direct_links("r1", &s, &j, &only_r1, &none).is_empty());
     }
 }
+
+#[cfg(test)]
+mod collected_route_tests {
+    use super::*;
+    use crate::collected::{RouteRow, UnreadRoute, row_span};
+    use rsim_routing::ospf::Version;
+
+    fn row(vrf: &str, prefix: &str, protocol: &str, hop: Option<&str>, i: u64) -> RouteRow {
+        RouteRow {
+            vrf: vrf.into(),
+            prefix: prefix.into(),
+            protocol: protocol.into(),
+            selected: true,
+            next_hop: hop.map(Into::into),
+            interface: None,
+            kind: None,
+            span: row_span("r1", "routes", "b1", i),
+            distance: None,
+            metric: None,
+        }
+    }
+
+    /// The rows `routes` with an unread row of the VRF `vrf`.
+    fn with_unread(routes: Vec<RouteRow>, vrf: Option<&str>) -> Collected {
+        Collected {
+            routes,
+            unread_routes: vec![UnreadRoute {
+                vrf: vrf.map(Into::into),
+                span: row_span("r1", "routes", "b1", 9),
+            }],
+            ..Collected::default()
+        }
+    }
+
+    #[test]
+    fn the_default_route_of_a_vrf_with_an_unread_route_row_is_not_known() {
+        let routes = vec![
+            row("default", "0.0.0.0/0", "static", Some("192.0.2.1"), 0),
+            row("RED", "192.0.2.0/24", "static", Some("192.0.2.1"), 1),
+        ];
+        let key = |v: &str, version| (v.to_string(), version);
+        let keys = [
+            key("default", Version::V2),
+            key("RED", Version::V2),
+            key("RED", Version::V3),
+            key("BLUE", Version::V2),
+        ];
+        let col = with_unread(routes.clone(), Some("RED"));
+        assert_eq!(
+            unknown_defaults(&col, keys.clone()),
+            BTreeSet::from([key("RED", Version::V2), key("RED", Version::V3)])
+        );
+        // A read default route stays known with a row with no VRF.
+        let col = with_unread(routes, None);
+        assert_eq!(
+            unknown_defaults(&col, keys),
+            BTreeSet::from([
+                key("RED", Version::V2),
+                key("RED", Version::V3),
+                key("BLUE", Version::V2)
+            ])
+        );
+    }
+
+    #[test]
+    fn the_next_hops_of_a_vrf_with_an_unread_route_row_have_no_vrf() {
+        let col = with_unread(
+            vec![
+                row("default", "198.51.100.0/24", "static", Some("192.0.2.1"), 0),
+                row("RED", "198.51.100.0/24", "static", Some("192.0.2.2"), 1),
+                row(
+                    "BLUE",
+                    "198.51.100.0/24",
+                    "static",
+                    Some("192.0.2.3%default"),
+                    2,
+                ),
+            ],
+            Some("RED"),
+        );
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let vrfs = |v: &str| BTreeSet::from([v.to_string()]);
+        assert_eq!(
+            hop_vrfs(&col),
+            BTreeMap::from([
+                (ip("192.0.2.1"), vrfs("default")),
+                (ip("192.0.2.3"), vrfs("default"))
+            ])
+        );
+        assert!(hop_vrfs(&with_unread(col.routes.clone(), None)).is_empty());
+    }
+
+    #[test]
+    fn the_bgp_rows_of_a_vrf_with_an_unread_route_row_are_left_out() {
+        let col = with_unread(
+            vec![
+                row("default", "192.0.2.10/32", "bgp", Some("192.0.2.1"), 0),
+                row("RED", "192.0.2.11/32", "bgp", Some("192.0.2.1"), 1),
+                row("default", "192.0.2.12/32", "static", Some("192.0.2.1"), 2),
+            ],
+            Some("RED"),
+        );
+        let bgp = |p: &collected::RouteProtocol| *p == collected::RouteProtocol::Bgp;
+        let prefixes: Vec<String> = selected_bgp_rows(&col, bgp)
+            .iter()
+            .map(|r| r.prefix.text())
+            .collect();
+        assert_eq!(prefixes, ["192.0.2.10/32"]);
+        assert!(selected_bgp_rows(&with_unread(col.routes.clone(), None), bgp).is_empty());
+    }
+}

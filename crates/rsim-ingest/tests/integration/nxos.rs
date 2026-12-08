@@ -1662,6 +1662,70 @@ fn a_route_row_that_is_not_read_makes_each_lookup_of_its_vrf_unknown() {
 }
 
 #[test]
+fn a_selected_route_whose_prefix_does_not_parse_makes_its_vrf_unknown() {
+    let mut col = collected();
+    col.routes
+        .push(route("RED", "not a prefix", "static", "Vlan20", None));
+    let t = estate_of(CONFIG, col)
+        .builder
+        .build()
+        .expect("the twin builds");
+    let (verdict, steps) = only(&run(
+        &t,
+        "Vlan20",
+        "192.0.2.70",
+        "192.0.2.10",
+        PROTO_TCP,
+        443,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown);
+    assert!(
+        has(&steps, &format!("in VRF RED, {ROUTES_NOT_READ}")),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn each_address_of_a_vrf_with_an_unread_route_row_is_a_next_hop_in_the_summary() {
+    let mut col = collected();
+    col.unread_routes.push(UnreadRoute {
+        vrf: Some("RED".into()),
+        span: row_span("leaf1", "routes", "b1", 20),
+    });
+    let doc = nxos::read_text(CONFIG);
+    let cfg = nxos::read(
+        &doc,
+        &nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc))),
+    );
+    let (_, sum) = nxos::lower(
+        "leaf1",
+        "leaf1/config".into(),
+        &nxos::profile(),
+        &cfg,
+        &col,
+        &sections(),
+        &Default::default(),
+    );
+    // The ARP rows of Vlan20 and Vlan60 are in RED.
+    assert!(
+        sum.next_hops.contains(&ip("192.0.2.70")),
+        "{:?}",
+        sum.next_hops
+    );
+    assert!(
+        sum.next_hops.contains(&ip("192.0.2.10")),
+        "{:?}",
+        sum.next_hops
+    );
+    // An ARP row of Vlan30 is in the VRF default.
+    assert!(
+        !sum.next_hops.contains(&ip("192.0.2.130")),
+        "{:?}",
+        sum.next_hops
+    );
+}
+
+#[test]
 fn a_route_row_with_no_vrf_that_is_not_read_makes_each_lookup_unknown() {
     let t = with_unread_route(None)
         .builder

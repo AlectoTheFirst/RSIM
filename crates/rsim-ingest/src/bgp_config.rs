@@ -310,3 +310,34 @@ pub fn families_of(family: Option<Family>) -> Vec<Family> {
         None => UNICAST.to_vec(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collected::{Collected, ROUTES_NOT_READ, UnreadRoute, row_span};
+
+    #[test]
+    fn each_vrf_with_an_unread_route_row_is_a_gap_of_both_unicast_families() {
+        let span = row_span("r1", "routes", "b1", 0);
+        let col = Collected {
+            unread_routes: vec![UnreadRoute {
+                vrf: Some("RED".into()),
+                span: span.clone(),
+            }],
+            ..Collected::default()
+        };
+        let mut bgp = DeviceBgp::default();
+        unread_route_gaps(&mut bgp, &col);
+        assert_eq!(
+            bgp.gaps,
+            [Gap {
+                vrf: "RED".into(),
+                families: [Family::Ipv4Unicast, Family::Ipv6Unicast]
+                    .into_iter()
+                    .collect(),
+                text: ROUTES_NOT_READ.into(),
+                spans: vec![span],
+            }]
+        );
+    }
+}

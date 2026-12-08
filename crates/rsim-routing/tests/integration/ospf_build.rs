@@ -1242,6 +1242,35 @@ fn default_information_originate_needs_always_or_a_default_route() {
 }
 
 #[test]
+fn a_default_route_that_is_not_known_leaves_out_the_default_lsa_as_a_gap() {
+    let make = |always: bool| {
+        let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
+        r.platform = Platform::Iosxr;
+        r.config.processes[0].default_originate = Some(DefaultOriginate {
+            always,
+            metric: None,
+            metric_type: None,
+            route_map: None,
+            span: SourceSpan::line("default", 1),
+        });
+        r.default_route_unknown
+            .insert(("default".to_string(), Version::V2));
+        twin(vec![("r1", r)])
+    };
+    let built = make(false);
+    let d = db(&built, "r1", Version::V2);
+    assert!(find(d, LsaType::External, "203.0.113.1").is_empty());
+    assert_eq!(d.own_gaps.len(), 1, "{:?}", d.own_gaps);
+    assert_eq!(d.own_gaps[0].lsa_type, LsaType::External);
+    assert!(kinds(&built, "r1").contains(&"ospf-default-unknown".to_string()));
+    // With `always`, the router originates the default route.
+    let built = make(true);
+    let d = db(&built, "r1", Version::V2);
+    assert_eq!(find(d, LsaType::External, "203.0.113.1").len(), 1);
+    assert!(d.own_gaps.is_empty(), "{:?}", d.own_gaps);
+}
+
+#[test]
 fn a_default_route_with_a_route_map_on_nx_os_takes_the_metric_of_the_collected_default_lsa() {
     let make = |platform: Platform, collected: Option<(u32, ExternalType)>| {
         let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
